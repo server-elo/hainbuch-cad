@@ -182,8 +182,10 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
         || input.poissons_ratio >= 0.495
         || !input.yield_strength_mpa.is_finite()
         || input.yield_strength_mpa <= 0.0
+        || !input.tangent_modulus_mpa.is_finite()
+        || input.tangent_modulus_mpa < 0.0
     {
-        return Err("Invalid elastic/yield parameters for elastoplastic FEM".into());
+        return Err("Invalid elastic/yield/tangent parameters for elastoplastic FEM".into());
     }
     let e_mpa = input.youngs_modulus_mpa;
     let nu = input.poissons_ratio;
@@ -604,6 +606,14 @@ pub fn solve_multibody_contact_fem(
     if !n_len.is_finite() || n_len < 1e-9 {
         return Err("Contact normal must be finite and non-zero".into());
     }
+    if let ContactMode::FrictionalCompressionOnly { friction_mu } = input.contact_mode {
+        if !friction_mu.is_finite() || friction_mu < 0.0 {
+            return Err("Coulomb friction coefficient friction_mu must be finite and >= 0".into());
+        }
+    }
+    if !input.contact_tolerance_mm.is_finite() || input.contact_tolerance_mm <= 0.0 {
+        return Err("Contact tolerance must be finite and positive".into());
+    }
     let nc = [
         input.contact_normal_a_to_b[0] / n_len,
         input.contact_normal_a_to_b[1] / n_len,
@@ -612,8 +622,8 @@ pub fn solve_multibody_contact_fem(
     let tol = input.contact_tolerance_mm.max(1e-3);
     let tol_sq = tol * tol;
 
-    // 1. Discover closest surface-node contact pairs within `contact_tolerance_mm`
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // 1. Discover closest surface-node contact pairs within `contact_tolerance_mm`, recording initial signed gap g0
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
     for (ib, pb) in input.body_b.nodes_mm.iter().enumerate() {
         let mut best_d2 = tol_sq;
         let mut best_ia: Option<usize> = None;
@@ -625,7 +635,11 @@ pub fn solve_multibody_contact_fem(
             }
         }
         if let Some(ia) = best_ia {
-            pairs.push((ia, ib));
+            let pa = input.body_a.nodes_mm[ia];
+            let raw_g0 =
+                (pb[0] - pa[0]) * nc[0] + (pb[1] - pa[1]) * nc[1] + (pb[2] - pa[2]) * nc[2];
+            let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
+            pairs.push((ia, ib, g0));
         }
     }
     if pairs.is_empty() {
@@ -767,7 +781,7 @@ pub fn solve_multibody_contact_fem(
     }
     if input.bolt_pretension_n.is_finite() && input.bolt_pretension_n > 0.0 {
         let f_per = input.bolt_pretension_n / (pairs.len() as f64);
-        for &(ia, ib) in &pairs {
+        for &(ia, ib, _) in &pairs {
             for (axis, &nc_a) in nc.iter().enumerate() {
                 let da = 3 * ia + axis;
                 let db = 3 * (na + ib) + axis;
@@ -785,7 +799,11 @@ pub fn solve_multibody_contact_fem(
     // Penalty contact stiffness scaled cleanly relative to elastic diagonal stiffness (avoids ill-conditioning)
     let k_pen = (max_diag_k * 200.0).max(1e6);
     let k_stab = (max_diag_k * 1e-6).max(1e-2);
-    let mut active = vec![true; pairs.len()];
+    let is_bonded = matches!(input.contact_mode, ContactMode::Bonded);
+    let mut active: Vec<bool> = pairs
+        .iter()
+        .map(|&(_, _, g0)| is_bonded || g0 <= 1e-9)
+        .collect();
     let mut kt_pair = vec![
         match input.contact_mode {
             ContactMode::Bonded => k_pen,
@@ -814,7 +832,8 @@ pub fn solve_multibody_contact_fem(
     for _it in 0..max_as_iters {
         as_iters += 1;
         let mut triplets = base_triplets.clone();
-        for (pi, &(ia, ib)) in pairs.iter().enumerate() {
+        let mut rhs = f_vec.clone();
+        for (pi, &(ia, ib, g0)) in pairs.iter().enumerate() {
             let da_base = 3 * ia;
             let db_base = 3 * (na + ib);
             let kn = if active[pi] { k_pen } else { k_stab };
@@ -858,13 +877,26 @@ pub fn solve_multibody_contact_fem(
                     }
                 }
             }
+            if !is_bonded && active[pi] && g0.abs() > 0.0 {
+                for (axis, &nc_a) in nc.iter().enumerate() {
+                    let f_gap = k_pen * g0 * nc_a;
+                    let da = da_base + axis;
+                    let db = db_base + axis;
+                    if !fixed_dof_set.contains(&db) {
+                        rhs[db] -= f_gap;
+                    }
+                    if !fixed_dof_set.contains(&da) {
+                        rhs[da] += f_gap;
+                    }
+                }
+            }
         }
 
         let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
-        let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
+        let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
         u_vec = u_sol;
 
-        if matches!(input.contact_mode, ContactMode::Bonded) {
+        if is_bonded {
             converged = true;
             break;
         }
@@ -874,14 +906,15 @@ pub fn solve_multibody_contact_fem(
             ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
             _ => 0.0,
         };
-        for (pi, &(ia, ib)) in pairs.iter().enumerate() {
+        for (pi, &(ia, ib, g0)) in pairs.iter().enumerate() {
             let du = [
                 u_vec[3 * (na + ib)] - u_vec[3 * ia],
                 u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1],
                 u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2],
             ];
-            let gn = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-            let should_be_active = gn <= 1e-9;
+            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+            let g = g0 + du_n;
+            let should_be_active = if g0 > 1e-9 { g < 0.0 } else { g <= 1e-9 };
             if should_be_active != active[pi] {
                 active[pi] = should_be_active;
                 changed = true;
@@ -897,9 +930,13 @@ pub fn solve_multibody_contact_fem(
                     }
                     kt_pair[pi] = k_stab;
                 } else {
-                    let ut = [du[0] - gn * nc[0], du[1] - gn * nc[1], du[2] - gn * nc[2]];
+                    let ut = [
+                        du[0] - du_n * nc[0],
+                        du[1] - du_n * nc[1],
+                        du[2] - du_n * nc[2],
+                    ];
                     let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
-                    let fn_comp = (-k_pen * gn).max(0.0);
+                    let fn_comp = (-k_pen * g).max(0.0);
                     let ft_limit = mu * fn_comp;
                     let kt_stick = k_pen * 0.5;
                     let ft_trial = kt_stick * ut_mag;
@@ -928,18 +965,23 @@ pub fn solve_multibody_contact_fem(
     let mut transmitted_tangential_force_n = 0.0_f64;
     let mut active_pairs = 0usize;
     let mut sliding_pairs = 0usize;
-    for (pi, &(ia, ib)) in pairs.iter().enumerate() {
+    for (pi, &(ia, ib, g0)) in pairs.iter().enumerate() {
         let du = [
             u_vec[3 * (na + ib)] - u_vec[3 * ia],
             u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1],
             u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2],
         ];
-        let gn = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+        let g = if is_bonded { du_n } else { g0 + du_n };
         if active[pi] {
             active_pairs += 1;
-            let fn_comp = (-k_pen * gn).max(0.0);
+            let fn_comp = (-k_pen * g).max(0.0);
             transmitted_normal_force_n += fn_comp;
-            let ut = [du[0] - gn * nc[0], du[1] - gn * nc[1], du[2] - gn * nc[2]];
+            let ut = [
+                du[0] - du_n * nc[0],
+                du[1] - du_n * nc[1],
+                du[2] - du_n * nc[2],
+            ];
             let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
             let kt_eff = match input.contact_mode {
                 ContactMode::Bonded => k_pen,
@@ -980,7 +1022,7 @@ pub fn solve_multibody_contact_fem(
             nc[2] * t1[0] - nc[0] * t1[2],
             nc[0] * t1[1] - nc[1] * t1[0],
         ];
-        for &(ia, _) in &pairs {
+        for &(ia, _, _) in &pairs {
             let p = input.body_a.nodes_mm[ia];
             let u = p[0] * t1[0] + p[1] * t1[1] + p[2] * t1[2];
             let v = p[0] * t2[0] + p[1] * t2[1] + p[2] * t2[2];
@@ -1102,14 +1144,16 @@ pub struct NBodyContactResult {
     pub dof_count: usize,
 }
 
-fn estimate_contact_patch_outward_normal(
-    body: &ContactBodyMesh,
-    contact_nodes: &HashSet<usize>,
-) -> Option<[f64; 3]> {
+struct BodyExteriorSurface {
+    is_surface: Vec<bool>,
+    /// Per-node incident exterior boundary triangle `(unit_outward_normal, area_mm2)`.
+    incident_facets: Vec<Vec<([f64; 3], f64)>>,
+}
+
+fn extract_body_exterior_surface(body: &ContactBodyMesh) -> BodyExteriorSurface {
     let n_nodes = body.nodes_mm.len();
-    // Map sorted triangle key -> (ordered_vertices, opp_vertex, count)
     let mut face_counts: std::collections::HashMap<[usize; 3], ([usize; 3], usize, usize)> =
-        std::collections::HashMap::new();
+        std::collections::HashMap::with_capacity(body.tets.len() * 2);
     const TET_FACES: [([usize; 3], usize); 4] = [
         ([0, 1, 2], 3),
         ([0, 1, 3], 2),
@@ -1131,14 +1175,11 @@ fn estimate_contact_patch_outward_normal(
                 .or_insert((tri, opp, 1));
         }
     }
-    let mut sum_n = [0.0_f64; 3];
+    let mut is_surface = vec![false; n_nodes];
+    let mut incident_facets: Vec<Vec<([f64; 3], f64)>> = vec![Vec::new(); n_nodes];
     for (_key, (tri, opp, count)) in face_counts {
         if count != 1 {
-            continue; // interior shared face
-        }
-        let touches = tri.iter().filter(|id| contact_nodes.contains(id)).count();
-        if touches < 2 {
-            continue;
+            continue; // strictly exclude shared interior faces!
         }
         let p0 = body.nodes_mm[tri[0]];
         let p1 = body.nodes_mm[tri[1]];
@@ -1151,21 +1192,96 @@ fn estimate_contact_patch_outward_normal(
             e1[2] * e2[0] - e1[0] * e2[2],
             e1[0] * e2[1] - e1[1] * e2[0],
         ];
+        let len = (nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]).sqrt();
+        if !len.is_finite() || len <= 1e-12 {
+            continue;
+        }
         let to_opp = [po[0] - p0[0], po[1] - p0[1], po[2] - p0[2]];
         if nf[0] * to_opp[0] + nf[1] * to_opp[1] + nf[2] * to_opp[2] > 0.0 {
             nf = [-nf[0], -nf[1], -nf[2]];
         }
-        let w = if touches == 3 { 1.0 } else { 0.25 };
-        sum_n[0] += w * nf[0];
-        sum_n[1] += w * nf[1];
-        sum_n[2] += w * nf[2];
+        let unit_nf = [nf[0] / len, nf[1] / len, nf[2] / len];
+        let area = 0.5 * len;
+        for &vid in &tri {
+            is_surface[vid] = true;
+            incident_facets[vid].push((unit_nf, area));
+        }
     }
-    let len = (sum_n[0] * sum_n[0] + sum_n[1] * sum_n[1] + sum_n[2] * sum_n[2]).sqrt();
-    if len.is_finite() && len > 1e-9 {
-        Some([sum_n[0] / len, sum_n[1] / len, sum_n[2] / len])
-    } else {
-        None
+    BodyExteriorSurface {
+        is_surface,
+        incident_facets,
     }
+}
+
+type OpposingNormalPair = ([f64; 3], [f64; 3], [f64; 3], f64);
+type BestOpposingCandidate = (usize, [f64; 3], [f64; 3], [f64; 3], f64);
+
+/// Computes the opposing surface normal pair `(n_pair, na, nb, curvature_spread)` between exterior
+/// boundary node `ni` (on `bi`) and `nj` (on `bj`), filtering out non-opposing side/back faces.
+fn compute_opposing_pair_normal(
+    facets_i: &[([f64; 3], f64)],
+    facets_j: &[([f64; 3], f64)],
+) -> Option<OpposingNormalPair> {
+    if facets_i.is_empty() || facets_j.is_empty() {
+        return None;
+    }
+    let mut opp_i: Vec<([f64; 3], f64)> = Vec::new();
+    for &(nfa, area_a) in facets_i {
+        let opposes = facets_j
+            .iter()
+            .any(|&(nfb, _)| nfa[0] * nfb[0] + nfa[1] * nfb[1] + nfa[2] * nfb[2] < -0.35);
+        if opposes {
+            opp_i.push((nfa, area_a));
+        }
+    }
+    if opp_i.is_empty() {
+        return None;
+    }
+    let mut opp_j: Vec<([f64; 3], f64)> = Vec::new();
+    for &(nfb, area_b) in facets_j {
+        let opposes = opp_i
+            .iter()
+            .any(|&(nfa, _)| nfa[0] * nfb[0] + nfa[1] * nfb[1] + nfa[2] * nfb[2] < -0.35);
+        if opposes {
+            opp_j.push((nfb, area_b));
+        }
+    }
+    if opp_j.is_empty() {
+        return None;
+    }
+
+    let avg_unit = |list: &[([f64; 3], f64)]| -> Option<([f64; 3], f64)> {
+        let mut s = [0.0_f64; 3];
+        for &(n, w) in list {
+            s[0] += n[0] * w;
+            s[1] += n[1] * w;
+            s[2] += n[2] * w;
+        }
+        let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+        if !l.is_finite() || l <= 1e-12 {
+            return None;
+        }
+        let u = [s[0] / l, s[1] / l, s[2] / l];
+        let mut max_spread = 0.0_f64;
+        for &(n, _) in list {
+            let dot = (n[0] * u[0] + n[1] * u[1] + n[2] * u[2]).clamp(-1.0, 1.0);
+            max_spread = max_spread.max((2.0 * (1.0 - dot)).max(0.0).sqrt());
+        }
+        Some((u, max_spread))
+    };
+
+    let (na, spread_i) = avg_unit(&opp_i)?;
+    let (nb, spread_j) = avg_unit(&opp_j)?;
+    if na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] > -0.25 {
+        return None;
+    }
+    let diff = [na[0] - nb[0], na[1] - nb[1], na[2] - nb[2]];
+    let dl = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
+    if !dl.is_finite() || dl <= 1e-9 {
+        return None;
+    }
+    let n_pair = [diff[0] / dl, diff[1] / dl, diff[2] / dl];
+    Some((n_pair, na, nb, spread_i + spread_j))
 }
 
 fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -1194,10 +1310,19 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
     if input.fixed_body_index >= n_bodies || input.loaded_body_index >= n_bodies {
         return Err("fixed_body_index or loaded_body_index out of bounds".into());
     }
+    if let ContactMode::FrictionalCompressionOnly { friction_mu } = input.contact_mode {
+        if !friction_mu.is_finite() || friction_mu < 0.0 {
+            return Err("Coulomb friction coefficient friction_mu must be finite and >= 0".into());
+        }
+    }
+    if !input.contact_tolerance_mm.is_finite() || input.contact_tolerance_mm <= 0.0 {
+        return Err("Contact tolerance must be finite and positive".into());
+    }
 
     let mut node_offsets = Vec::with_capacity(n_bodies);
     let mut total_nodes = 0usize;
     let mut bboxes = Vec::with_capacity(n_bodies);
+    let mut body_surfaces = Vec::with_capacity(n_bodies);
     for (bi, b) in input.bodies.iter().enumerate() {
         if b.nodes_mm.len() < 4 || b.tets.is_empty() {
             return Err(format!(
@@ -1226,16 +1351,25 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         node_offsets.push(total_nodes);
         total_nodes += b.nodes_mm.len();
         bboxes.push(body_bbox_and_centroid(&b.nodes_mm));
+        body_surfaces.push(extract_body_exterior_surface(b));
     }
 
     let tol = input.contact_tolerance_mm.max(1e-3);
     let tol_sq = tol * tol;
 
+    #[derive(Clone, Copy)]
+    struct ContactNodePair {
+        ni: usize,
+        nj: usize,
+        n_pair: [f64; 3],
+        g0: f64,
+    }
+
     struct DiscoveredInterface {
         bi: usize,
         bj: usize,
         normal: [f64; 3],
-        pairs: Vec<(usize, usize, f64)>, // (local_node_i, local_node_j, initial_signed_gap_g0_mm)
+        pairs: Vec<ContactNodePair>,
     }
 
     let mut interfaces_raw: Vec<DiscoveredInterface> = Vec::new();
@@ -1252,61 +1386,70 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             {
                 continue;
             }
-            let mut raw_pairs = Vec::new();
+            let surf_i = &body_surfaces[bi];
+            let surf_j = &body_surfaces[bj];
+            let mut pairs: Vec<ContactNodePair> = Vec::new();
+            let mut sum_n = [0.0_f64; 3];
+
             for (nj, pj) in input.bodies[bj].nodes_mm.iter().enumerate() {
+                if !surf_j.is_surface[nj] {
+                    continue;
+                }
                 let mut best_d2 = tol_sq;
-                let mut best_ni: Option<usize> = None;
+                let mut best_cand: Option<BestOpposingCandidate> = None;
                 for (ni, pi) in input.bodies[bi].nodes_mm.iter().enumerate() {
+                    if !surf_i.is_surface[ni] {
+                        continue;
+                    }
                     let d2 =
                         (pj[0] - pi[0]).powi(2) + (pj[1] - pi[1]).powi(2) + (pj[2] - pi[2]).powi(2);
                     if d2 <= best_d2 {
-                        best_d2 = d2;
-                        best_ni = Some(ni);
+                        if let Some((n_pair, na, nb, spread)) = compute_opposing_pair_normal(
+                            &surf_i.incident_facets[ni],
+                            &surf_j.incident_facets[nj],
+                        ) {
+                            best_d2 = d2;
+                            best_cand = Some((ni, n_pair, na, nb, spread));
+                        }
                     }
                 }
-                if let Some(ni) = best_ni {
-                    raw_pairs.push((ni, nj));
+                if let Some((ni, n_pair, na, nb, spread)) = best_cand {
+                    let xi = input.bodies[bi].nodes_mm[ni];
+                    let xj = *pj;
+                    let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                    let g_i = dx[0] * na[0] + dx[1] * na[1] + dx[2] * na[2];
+                    let g_j = -(dx[0] * nb[0] + dx[1] * nb[1] + dx[2] * nb[2]);
+                    let g_sym = 0.5 * (g_i + g_j);
+                    let g_proj = dx[0] * n_pair[0] + dx[1] * n_pair[1] + dx[2] * n_pair[2];
+                    let dt = [
+                        dx[0] - g_proj * n_pair[0],
+                        dx[1] - g_proj * n_pair[1],
+                        dx[2] - g_proj * n_pair[2],
+                    ];
+                    let t_off = (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]).sqrt();
+                    // Compensate curved-mesh tangential facet chord discretization error (0.0 on flat faces!)
+                    let chord_relief = 0.25 * t_off * spread;
+                    let raw_g0 = g_sym + chord_relief;
+                    let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
+                    sum_n[0] += n_pair[0];
+                    sum_n[1] += n_pair[1];
+                    sum_n[2] += n_pair[2];
+                    pairs.push(ContactNodePair { ni, nj, n_pair, g0 });
                 }
             }
-            if !raw_pairs.is_empty() {
-                let cnodes_i: HashSet<usize> = raw_pairs.iter().map(|&(ni, _)| ni).collect();
-                let cnodes_j: HashSet<usize> = raw_pairs.iter().map(|&(_, nj)| nj).collect();
-                let surf_ni = estimate_contact_patch_outward_normal(&input.bodies[bi], &cnodes_i);
-                let surf_nj = estimate_contact_patch_outward_normal(&input.bodies[bj], &cnodes_j);
-                let d = [cj[0] - ci[0], cj[1] - ci[1], cj[2] - ci[2]];
-                let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                let normal = match (surf_ni, surf_nj) {
-                    (Some(na), Some(nb)) => {
-                        let diff = [na[0] - nb[0], na[1] - nb[1], na[2] - nb[2]];
-                        let l = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
-                        if l > 1e-6 {
-                            [diff[0] / l, diff[1] / l, diff[2] / l]
-                        } else {
-                            na
-                        }
-                    }
-                    (Some(na), None) => na,
-                    (None, Some(nb)) => [-nb[0], -nb[1], -nb[2]],
-                    (None, None) => {
-                        if dl > 1e-9 {
-                            [d[0] / dl, d[1] / dl, d[2] / dl]
-                        } else {
-                            [0.0, 1.0, 0.0]
-                        }
+            if !pairs.is_empty() {
+                let nl = (sum_n[0] * sum_n[0] + sum_n[1] * sum_n[1] + sum_n[2] * sum_n[2]).sqrt();
+                let normal = if nl > 1e-6 {
+                    [sum_n[0] / nl, sum_n[1] / nl, sum_n[2] / nl]
+                } else {
+                    let d = [cj[0] - ci[0], cj[1] - ci[1], cj[2] - ci[2]];
+                    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    if dl > 1e-9 {
+                        [d[0] / dl, d[1] / dl, d[2] / dl]
+                    } else {
+                        pairs[0].n_pair
                     }
                 };
-                let pairs: Vec<(usize, usize, f64)> = raw_pairs
-                    .into_iter()
-                    .map(|(ni, nj)| {
-                        let xi = input.bodies[bi].nodes_mm[ni];
-                        let xj = input.bodies[bj].nodes_mm[nj];
-                        let raw_g0 = (xj[0] - xi[0]) * normal[0]
-                            + (xj[1] - xi[1]) * normal[1]
-                            + (xj[2] - xi[2]) * normal[2];
-                        let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
-                        (ni, nj, g0)
-                    })
-                    .collect();
                 interfaces_raw.push(DiscoveredInterface {
                     bi,
                     bj,
@@ -1442,10 +1585,10 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             let f_per = input.bolt_pretension_n / (iface.pairs.len() as f64);
             let off_i = node_offsets[iface.bi];
             let off_j = node_offsets[iface.bj];
-            for &(ni, nj, _) in &iface.pairs {
-                for (axis, &nc_a) in iface.normal.iter().enumerate() {
-                    let da = 3 * (off_i + ni) + axis;
-                    let db = 3 * (off_j + nj) + axis;
+            for pair in &iface.pairs {
+                for (axis, &nc_a) in pair.n_pair.iter().enumerate() {
+                    let da = 3 * (off_i + pair.ni) + axis;
+                    let db = 3 * (off_j + pair.nj) + axis;
                     if !fixed_dof_set.contains(&db) {
                         f_vec[db] -= f_per * nc_a;
                     }
@@ -1501,8 +1644,13 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         for iface in &interfaces_raw {
             let off_i = node_offsets[iface.bi];
             let off_j = node_offsets[iface.bj];
-            for &(ni, nj, _) in &iface.pairs {
-                push_sym_pair_block(&mut triplets, 3 * (off_i + ni), 3 * (off_j + nj), &c_bonded);
+            for pair in &iface.pairs {
+                push_sym_pair_block(
+                    &mut triplets,
+                    3 * (off_i + pair.ni),
+                    3 * (off_j + pair.nj),
+                    &c_bonded,
+                );
             }
         }
         let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
@@ -1522,10 +1670,10 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         let mut gp = 0usize;
         let mut max_press_fit_force = 0.0_f64;
         for iface in &interfaces_raw {
-            for &(_, _, g0) in &iface.pairs {
-                if g0 < 0.0 {
+            for pair in &iface.pairs {
+                if pair.g0 < 0.0 {
                     active[gp] = true;
-                    max_press_fit_force = max_press_fit_force.max(-k_pen * g0);
+                    max_press_fit_force = max_press_fit_force.max(-k_pen * pair.g0);
                 }
                 gp += 1;
             }
@@ -1538,10 +1686,11 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             for iface in &interfaces_raw {
                 let off_i = node_offsets[iface.bi];
                 let off_j = node_offsets[iface.bj];
-                let nc = iface.normal;
-                for &(ni, nj, g0) in &iface.pairs {
-                    let da_base = 3 * (off_i + ni);
-                    let db_base = 3 * (off_j + nj);
+                for pair in &iface.pairs {
+                    let nc = pair.n_pair;
+                    let g0 = pair.g0;
+                    let da_base = 3 * (off_i + pair.ni);
+                    let db_base = 3 * (off_j + pair.nj);
                     let (kn, kt) = if active[gp] {
                         let kt_s = if mu > 0.0 { k_pen * 0.5 } else { k_stab };
                         (k_pen, kt_s)
@@ -1582,14 +1731,14 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             for iface in &interfaces_raw {
                 let off_i = node_offsets[iface.bi];
                 let off_j = node_offsets[iface.bj];
-                let nc = iface.normal;
-                for &(ni, nj, g0) in &iface.pairs {
-                    let da = 3 * (off_i + ni);
-                    let db = 3 * (off_j + nj);
+                for pair in &iface.pairs {
+                    let nc = pair.n_pair;
+                    let da = 3 * (off_i + pair.ni);
+                    let db = 3 * (off_j + pair.nj);
                     let du_n = (u_vec[db] - u_vec[da]) * nc[0]
                         + (u_vec[db + 1] - u_vec[da + 1]) * nc[1]
                         + (u_vec[db + 2] - u_vec[da + 2]) * nc[2];
-                    let g = g0 + du_n;
+                    let g = pair.g0 + du_n;
                     let now_active = g < 0.0;
                     if now_active != active[gp] {
                         active[gp] = now_active;
@@ -1613,13 +1762,13 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             for iface in &interfaces_raw {
                 let off_i = node_offsets[iface.bi];
                 let off_j = node_offsets[iface.bj];
-                let nc = iface.normal;
-                for &(ni, nj, g0) in &iface.pairs {
-                    let da = 3 * (off_i + ni);
-                    let db = 3 * (off_j + nj);
+                for pair in &iface.pairs {
+                    let nc = pair.n_pair;
+                    let da = 3 * (off_i + pair.ni);
+                    let db = 3 * (off_j + pair.nj);
                     let du = [u[db] - u[da], u[db + 1] - u[da + 1], u[db + 2] - u[da + 2]];
                     let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-                    let g = g0 + du_n;
+                    let g = pair.g0 + du_n;
                     let is_act = g < 0.0;
                     act_flags.push(is_act);
 
@@ -1687,17 +1836,17 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             for iface in &interfaces_raw {
                 let off_i = node_offsets[iface.bi];
                 let off_j = node_offsets[iface.bj];
-                let nc = iface.normal;
-                for &(ni, nj, g0) in &iface.pairs {
-                    let da_base = 3 * (off_i + ni);
-                    let db_base = 3 * (off_j + nj);
+                for pair in &iface.pairs {
+                    let nc = pair.n_pair;
+                    let da_base = 3 * (off_i + pair.ni);
+                    let db_base = 3 * (off_j + pair.nj);
                     let du = [
                         u_vec[db_base] - u_vec[da_base],
                         u_vec[db_base + 1] - u_vec[da_base + 1],
                         u_vec[db_base + 2] - u_vec[da_base + 2],
                     ];
                     let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-                    let g = g0 + du_n;
+                    let g = pair.g0 + du_n;
 
                     let mut c_blk = [[k_stab, 0.0, 0.0], [0.0, k_stab, 0.0], [0.0, 0.0, k_stab]];
                     if g < 0.0 {
@@ -1783,17 +1932,17 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         for iface in &interfaces_raw {
             let off_i = node_offsets[iface.bi];
             let off_j = node_offsets[iface.bj];
-            let nc = iface.normal;
-            for &(ni, nj, g0) in &iface.pairs {
-                let da = 3 * (off_i + ni);
-                let db = 3 * (off_j + nj);
+            for pair in &iface.pairs {
+                let nc = pair.n_pair;
+                let da = 3 * (off_i + pair.ni);
+                let db = 3 * (off_j + pair.nj);
                 let du = [
                     u_vec[db] - u_vec[da],
                     u_vec[db + 1] - u_vec[da + 1],
                     u_vec[db + 2] - u_vec[da + 2],
                 ];
                 let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-                let g = g0 + du_n;
+                let g = pair.g0 + du_n;
                 active[gp] = g < 0.0;
                 if active[gp] && mu > 0.0 {
                     let ut = [
@@ -1824,14 +1973,15 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
     for iface in &interfaces_raw {
         let off_i = node_offsets[iface.bi];
         let off_j = node_offsets[iface.bj];
-        let nc = iface.normal;
         let mut act = 0usize;
         let mut slp = 0usize;
         let mut fn_sum = 0.0_f64;
         let mut ft_sum = 0.0_f64;
-        for &(ni, nj, g0) in &iface.pairs {
-            let da = 3 * (off_i + ni);
-            let db = 3 * (off_j + nj);
+        for pair in &iface.pairs {
+            let nc = pair.n_pair;
+            let g0 = pair.g0;
+            let da = 3 * (off_i + pair.ni);
+            let db = 3 * (off_j + pair.nj);
             let du = [
                 u_vec[db] - u_vec[da],
                 u_vec[db + 1] - u_vec[da + 1],

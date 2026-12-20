@@ -867,6 +867,12 @@ impl EvalState {
                     ));
                 } else if let Some(base) = self.take_solid() {
                     let frame = plane.to_frame();
+                    let hole_world_pre = frame.to_world(*x_mm, *y_mm).to_array();
+                    let pre_slab_bounds = if *through_all && thread_designation.is_some() {
+                        local_ray_slab_bounds(&base, hole_world_pre, frame.normal)
+                    } else {
+                        None
+                    };
                     let r = (eff_dia * 0.5).max(0.2);
                     let d = if *through_all {
                         dynamic_through_all_depth(&base)
@@ -970,7 +976,19 @@ impl EvalState {
                         let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
                         let n = frame.normal;
                         let (thread_start, thread_len) = if *through_all {
-                            let (t_lo, t_hi) = solid_axial_bounds_along(&acc, hole_world, n);
+                            let (t_lo, t_hi) = pre_slab_bounds
+                                .or_else(|| {
+                                    let tmp_mesh = acc.tessellate(0.5, 0.35);
+                                    mesh_local_hole_bounds_along(
+                                        &tmp_mesh,
+                                        hole_world,
+                                        n,
+                                        r.max(0.5 * *counterbore_dia_mm)
+                                            .max(0.5 * *countersink_dia_mm)
+                                            + 0.75,
+                                    )
+                                })
+                                .unwrap_or_else(|| solid_axial_bounds_along(&acc, hole_world, n));
                             let span = (t_hi - t_lo).clamp(pitch * 0.5, 500.0);
                             (
                                 [
@@ -987,6 +1005,17 @@ impl EvalState {
                         let left_hand = raw_desig.to_ascii_uppercase().contains("LH");
                         let mut thread_ok = true;
                         if *modeled_thread_3d {
+                            if pitch > 0.0 && thread_len > 80.0 * pitch {
+                                self.diagnostics.push(FeatureDiagnostic::warning(
+                                    feat.id,
+                                    DiagCode::InvalidParameter,
+                                    format!(
+                                        "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
+                                        canon_desig,
+                                        thread_len / pitch
+                                    ),
+                                ));
+                            }
                             match acc.apply_helical_thread(
                                 thread_start,
                                 n,
@@ -1269,18 +1298,71 @@ impl EvalState {
                         "Wandstärke (Shell) erfordert mindestens eine explizit ausgewählte Öffnungsfläche",
                     ));
                 } else if self.current_solid.is_some() {
-                    let has_tnp = self
-                        .tnp_face_refs
-                        .get(&feat.id)
-                        .is_some_and(|v| !v.is_empty());
-                    let target_ids = if !has_tnp && face_signatures.is_empty() {
+                    let tnp_keys_opt = self.tnp_face_refs.get(&feat.id).cloned();
+                    let has_combined_ov_tnp = !face_thickness_overrides.is_empty()
+                        && tnp_keys_opt.as_ref().is_some_and(|k| {
+                            k.len() == remove_face_ids.len() + face_thickness_overrides.len()
+                        });
+                    let has_tnp = tnp_keys_opt.as_ref().is_some_and(|v| !v.is_empty());
+
+                    let target_ids = if has_combined_ov_tnp {
+                        let rem_keys = &tnp_keys_opt.as_ref().unwrap()[..remove_face_ids.len()];
+                        let policy = if rem_keys.len() == 1 && remove_face_ids.len() == 1 {
+                            crate::tnp::TnpResolutionPolicy::ExactOne
+                        } else {
+                            crate::tnp::TnpResolutionPolicy::AllDescendants
+                        };
+                        let mut ids = Vec::new();
+                        let mut missing_idx = None;
+                        let mut ambig_idx = None;
+                        for (idx, k) in rem_keys.iter().enumerate() {
+                            match self.tnp_registry.resolve_face_with_policy(k, policy) {
+                                crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
+                                    for h in hits {
+                                        if !ids.contains(&h) {
+                                            ids.push(h);
+                                        }
+                                    }
+                                }
+                                crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
+                                    ambig_idx = Some(idx);
+                                    break;
+                                }
+                                crate::tnp::TnpResolutionOutcome::Missing => {
+                                    missing_idx = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(idx) = ambig_idx {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                format!("Flächenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                            ));
+                            return;
+                        }
+                        if let Some(idx) = missing_idx {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Flächenreferenz #{idx} nicht mehr gefunden"),
+                            ));
+                            return;
+                        }
+                        ids
+                    } else if !has_tnp && face_signatures.is_empty() {
                         remove_face_ids.clone()
                     } else {
-                        let res = self.resolve_faces_for_feature(
-                            feat.id,
-                            remove_face_ids,
-                            face_signatures,
-                        );
+                        let rem_sigs = if face_signatures.len() >= remove_face_ids.len()
+                            && !remove_face_ids.is_empty()
+                        {
+                            &face_signatures[..remove_face_ids.len()]
+                        } else {
+                            face_signatures.as_slice()
+                        };
+                        let res =
+                            self.resolve_faces_for_feature(feat.id, remove_face_ids, rem_sigs);
                         if let Some(&idx) = res.ambiguous.first() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -1306,15 +1388,65 @@ impl EvalState {
                         }
                         res.ids
                     };
+
+                    let resolved_overrides: Vec<(u32, f64)> = if face_thickness_overrides.is_empty()
+                    {
+                        Vec::new()
+                    } else if has_combined_ov_tnp {
+                        let ov_keys = &tnp_keys_opt.as_ref().unwrap()[remove_face_ids.len()..];
+                        let mut out_ov = Vec::with_capacity(face_thickness_overrides.len());
+                        for (k, &(raw_fid, ov_t)) in
+                            ov_keys.iter().zip(face_thickness_overrides.iter())
+                        {
+                            match self.tnp_registry.resolve_face_with_policy(
+                                k,
+                                crate::tnp::TnpResolutionPolicy::AllDescendants,
+                            ) {
+                                crate::tnp::TnpResolutionOutcome::Resolved(hits)
+                                    if !hits.is_empty() =>
+                                {
+                                    for h in hits {
+                                        if !target_ids.contains(&h)
+                                            && !out_ov.iter().any(|&(ef, _)| ef == h)
+                                        {
+                                            out_ov.push((h, ov_t));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if !target_ids.contains(&raw_fid) {
+                                        out_ov.push((raw_fid, ov_t));
+                                    }
+                                }
+                            }
+                        }
+                        out_ov
+                    } else if face_signatures.len()
+                        == remove_face_ids.len() + face_thickness_overrides.len()
+                    {
+                        let ov_sigs = &face_signatures[remove_face_ids.len()..];
+                        let raw_ov_ids: Vec<u32> =
+                            face_thickness_overrides.iter().map(|&(id, _)| id).collect();
+                        let mesh_opt = self.get_or_build_resolve_mesh();
+                        if let Some(m) = mesh_opt {
+                            let res = resolve_faces(m, &raw_ov_ids, ov_sigs);
+                            res.ids
+                                .into_iter()
+                                .zip(face_thickness_overrides.iter())
+                                .map(|(rid, &(_, t))| (rid, t))
+                                .collect()
+                        } else {
+                            face_thickness_overrides.clone()
+                        }
+                    } else {
+                        face_thickness_overrides.clone()
+                    };
+
                     let base = self.current_solid.as_ref().unwrap();
-                    let shell_res = if face_thickness_overrides.is_empty() {
+                    let shell_res = if resolved_overrides.is_empty() {
                         base.shell(&target_ids, *thickness_mm)
                     } else {
-                        base.multi_thickness_shell(
-                            &target_ids,
-                            *thickness_mm,
-                            face_thickness_overrides,
-                        )
+                        base.multi_thickness_shell(&target_ids, *thickness_mm, &resolved_overrides)
                     };
                     match shell_res {
                         Ok(res) => self.set_solid(Some(res)),
@@ -2939,6 +3071,17 @@ impl EvalState {
                             let mut thread_ok = true;
                             let mut body_mutated = false;
                             if *modeled_3d {
+                                if *pitch_mm > 0.0 && eff_len > 80.0 * *pitch_mm {
+                                    self.diagnostics.push(FeatureDiagnostic::warning(
+                                        feat.id,
+                                        DiagCode::InvalidParameter,
+                                        format!(
+                                            "3D-Helixgewinde '{}' überschreitet 80 Windungen ({:.1} > 80): hohe B-Rep-Komplexität – symbolisches Gewinde empfohlen",
+                                            designation,
+                                            eff_len / *pitch_mm
+                                        ),
+                                    ));
+                                }
                                 match acc.apply_helical_thread(
                                     start_origin,
                                     axis_dir,
@@ -4015,15 +4158,13 @@ impl EvalState {
                 match crate::sheet_metal::build_bent_3d_solid(&sm) {
                     Ok(solid) => {
                         let raw_copy = solid.deep_copy().ok();
-                        self.tnp_registry =
-                            crate::tnp::TnpRegistry::from_generated_solid(feat.id, &solid);
-                        self.tnp_advanced_inline = true;
-                        self.set_solid(Some(solid));
+                        let had_prior_solid = self.current_solid.is_some();
+                        self.apply_boolean_or_restore(feat.id, solid, false);
                         self.active_sheet_metal = Some(ActiveSheetMetalState {
                             part: sm,
                             last_raw_solid: raw_copy,
                             solid_generation: self.solid_generation,
-                            has_intermediate_edits: false,
+                            has_intermediate_edits: had_prior_solid,
                         });
                     }
                     Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
@@ -4117,7 +4258,21 @@ impl EvalState {
                                 sm.params.thickness_mm,
                                 false,
                             ) {
-                                Ok(flat_solid) => {
+                                Ok(mut flat_solid) => {
+                                    for h in &fp.holes {
+                                        let r = (h.diameter_mm * 0.5).max(0.1);
+                                        if let Ok(cutter) = BrepSolid::extrude_circle(
+                                            PlaneFrame::top().offset(-0.2),
+                                            [h.x_mm, h.y_mm],
+                                            r,
+                                            sm.params.thickness_mm + 0.4,
+                                            false,
+                                        ) {
+                                            if let Ok(cut_s) = flat_solid.cut(&cutter) {
+                                                flat_solid = cut_s;
+                                            }
+                                        }
+                                    }
                                     self.tnp_registry =
                                         crate::tnp::TnpRegistry::from_generated_solid(
                                             feat.id,
@@ -4356,6 +4511,194 @@ fn plane_frame_from_axis(origin: [f64; 3], axis_dir: [f64; 3]) -> Option<PlaneFr
         v_axis: v,
         normal: n,
     })
+}
+
+fn local_ray_slab_bounds(
+    solid: &BrepSolid,
+    origin: [f64; 3],
+    unit_dir: [f64; 3],
+) -> Option<(f64, f64)> {
+    let mesh = solid.tessellate(0.5, 0.35);
+    let dlen =
+        (unit_dir[0] * unit_dir[0] + unit_dir[1] * unit_dir[1] + unit_dir[2] * unit_dir[2]).sqrt();
+    if !dlen.is_finite() || dlen < 1e-9 || mesh.positions.is_empty() {
+        return None;
+    }
+    let dir = [unit_dir[0] / dlen, unit_dir[1] / dlen, unit_dir[2] / dlen];
+    let mut hits: Vec<f64> = Vec::new();
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if ia >= mesh.positions.len() || ib >= mesh.positions.len() || ic >= mesh.positions.len() {
+            continue;
+        }
+        let a = [
+            mesh.positions[ia][0] as f64,
+            mesh.positions[ia][1] as f64,
+            mesh.positions[ia][2] as f64,
+        ];
+        let b = [
+            mesh.positions[ib][0] as f64,
+            mesh.positions[ib][1] as f64,
+            mesh.positions[ib][2] as f64,
+        ];
+        let c = [
+            mesh.positions[ic][0] as f64,
+            mesh.positions[ic][1] as f64,
+            mesh.positions[ic][2] as f64,
+        ];
+        // Möller–Trumbore signed line-triangle intersection (`t` can be negative if plane is inside/behind)
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let h = [
+            dir[1] * e2[2] - dir[2] * e2[1],
+            dir[2] * e2[0] - dir[0] * e2[2],
+            dir[0] * e2[1] - dir[1] * e2[0],
+        ];
+        let det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let s = [origin[0] - a[0], origin[1] - a[1], origin[2] - a[2]];
+        let u = inv_det * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+        if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+            continue;
+        }
+        let q = [
+            s[1] * e1[2] - s[2] * e1[1],
+            s[2] * e1[0] - s[0] * e1[2],
+            s[0] * e1[1] - s[1] * e1[0],
+        ];
+        let v = inv_det * (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]);
+        if v < -1e-6 || u + v > 1.0 + 1e-6 {
+            continue;
+        }
+        let t = inv_det * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+        if t.is_finite() {
+            hits.push(t);
+        }
+    }
+    if hits.len() < 2 {
+        return None;
+    }
+    hits.sort_by(|a, b| a.total_cmp(b));
+    let mut dedup: Vec<f64> = Vec::with_capacity(hits.len());
+    for t in hits {
+        if dedup.last().is_none_or(|&prev| (t - prev).abs() > 1e-3) {
+            dedup.push(t);
+        }
+    }
+    if dedup.len() < 2 {
+        return None;
+    }
+    // Prefer the first solid [enter, exit] interval intersecting or ahead of `t = -1e-3`
+    for pair in dedup.as_chunks::<2>().0 {
+        if pair[1] >= -1e-3 && pair[1] > pair[0] + 1e-4 {
+            return Some((pair[0], pair[1]));
+        }
+    }
+    Some((dedup[0], dedup[1]))
+}
+
+fn mesh_local_hole_bounds_along(
+    mesh: &RenderMesh,
+    origin: [f64; 3],
+    unit_dir: [f64; 3],
+    max_radial_mm: f64,
+) -> Option<(f64, f64)> {
+    let dlen =
+        (unit_dir[0] * unit_dir[0] + unit_dir[1] * unit_dir[1] + unit_dir[2] * unit_dir[2]).sqrt();
+    if !dlen.is_finite() || dlen < 1e-9 || mesh.positions.is_empty() {
+        return None;
+    }
+    let dir = [unit_dir[0] / dlen, unit_dir[1] / dlen, unit_dir[2] / dlen];
+    let r2_max = max_radial_mm * max_radial_mm;
+
+    // 1. Check coaxial cylindrical bore faces first for exact slab interval
+    let mut cyl_intervals: Vec<(f64, f64)> = Vec::new();
+    for f in &mesh.faces {
+        if !(f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder)
+            || f.radius_mm > max_radial_mm
+        {
+            continue;
+        }
+        let fnrm = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
+        let align = (fnrm[0] * dir[0] + fnrm[1] * dir[1] + fnrm[2] * dir[2]).abs();
+        if align < 0.98 {
+            continue;
+        }
+        if let Some((ax_ref, ax_dir, t0, t1)) =
+            crate::threads::cylinder_face_axial_interval(f, mesh)
+        {
+            let dv = [
+                ax_ref[0] - origin[0],
+                ax_ref[1] - origin[1],
+                ax_ref[2] - origin[2],
+            ];
+            let proj = dv[0] * dir[0] + dv[1] * dir[1] + dv[2] * dir[2];
+            let perp = [
+                dv[0] - proj * dir[0],
+                dv[1] - proj * dir[1],
+                dv[2] - proj * dir[2],
+            ];
+            let lat2 = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2];
+            if lat2 <= 1.0 {
+                let p_lo = [
+                    ax_ref[0] + ax_dir[0] * t0,
+                    ax_ref[1] + ax_dir[1] * t0,
+                    ax_ref[2] + ax_dir[2] * t0,
+                ];
+                let p_hi = [
+                    ax_ref[0] + ax_dir[0] * t1,
+                    ax_ref[1] + ax_dir[1] * t1,
+                    ax_ref[2] + ax_dir[2] * t1,
+                ];
+                let s0 = (p_lo[0] - origin[0]) * dir[0]
+                    + (p_lo[1] - origin[1]) * dir[1]
+                    + (p_lo[2] - origin[2]) * dir[2];
+                let s1 = (p_hi[0] - origin[0]) * dir[0]
+                    + (p_hi[1] - origin[1]) * dir[1]
+                    + (p_hi[2] - origin[2]) * dir[2];
+                cyl_intervals.push((s0.min(s1), s0.max(s1)));
+            }
+        }
+    }
+    if !cyl_intervals.is_empty() {
+        cyl_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(lo, hi) in &cyl_intervals {
+            if hi >= -1e-3 && hi > lo + 1e-4 {
+                return Some((lo, hi));
+            }
+        }
+        return Some(cyl_intervals[0]);
+    }
+
+    // 2. Fallback (e.g. 3D modeled helical thread faces): filter mesh vertices within `max_radial_mm`
+    let mut ts: Vec<f64> = Vec::new();
+    for pos in &mesh.positions {
+        let dv = [
+            pos[0] as f64 - origin[0],
+            pos[1] as f64 - origin[1],
+            pos[2] as f64 - origin[2],
+        ];
+        let t = dv[0] * dir[0] + dv[1] * dir[1] + dv[2] * dir[2];
+        let perp = [dv[0] - t * dir[0], dv[1] - t * dir[1], dv[2] - t * dir[2]];
+        let r2 = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2];
+        if t.is_finite() && r2 <= r2_max {
+            ts.push(t);
+        }
+    }
+    if ts.len() < 2 {
+        return None;
+    }
+    ts.sort_by(|a, b| a.total_cmp(b));
+    let lo = ts[0];
+    let hi = ts[ts.len() - 1];
+    if hi > lo + 1e-4 {
+        Some((lo, hi))
+    } else {
+        None
+    }
 }
 
 fn mesh_axial_bounds_along(
@@ -4602,7 +4945,11 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 let world_pt = pf.to_world(*x_mm, *y_mm).to_array();
                 let n = pf.normal;
                 let (origin, eff_depth) = if *through_all {
-                    if let Some((t_lo, t_hi)) = mesh_axial_bounds_along(mesh, world_pt, n) {
+                    let search_r = (0.5 * nom.max(*diameter_mm)) + 0.85;
+                    if let Some((t_lo, t_hi)) =
+                        mesh_local_hole_bounds_along(mesh, world_pt, n, search_r)
+                            .or_else(|| mesh_axial_bounds_along(mesh, world_pt, n))
+                    {
                         let t_mid = 0.5 * (t_lo + t_hi);
                         (
                             [
@@ -4666,31 +5013,67 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                     })
                 });
                 let eff_face_id = face.map(|f| f.id).unwrap_or(*face_id);
-                let (origin, dir, diameter) = if let Some(f) = face {
-                    (
-                        [
+                let (origin, dir, diameter, eff_len) = if let Some(f) = face {
+                    let dia = (f.radius_mm * 2.0).max(3.0);
+                    if let Some((axis_ref, unit_dir, t_min, t_max)) =
+                        crate::threads::cylinder_face_axial_interval(f, mesh)
+                    {
+                        let span = (t_max - t_min).max(1.0);
+                        let len = if *length_mm > 0.0 {
+                            *length_mm
+                        } else {
+                            (span - *offset_mm).max(1.0)
+                        };
+                        let t_mid = t_min + *offset_mm + 0.5 * len;
+                        (
+                            [
+                                axis_ref[0] + unit_dir[0] * t_mid,
+                                axis_ref[1] + unit_dir[1] * t_mid,
+                                axis_ref[2] + unit_dir[2] * t_mid,
+                            ],
+                            unit_dir,
+                            dia,
+                            len,
+                        )
+                    } else {
+                        let f_orig = [
                             f.axis_origin[0] as f64,
                             f.axis_origin[1] as f64,
                             f.axis_origin[2] as f64,
-                        ],
-                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
-                        (f.radius_mm * 2.0).max(3.0),
-                    )
+                        ];
+                        let f_dir = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
+                        let len = if *length_mm > 0.0 { *length_mm } else { 10.0 };
+                        let orig = [
+                            f_orig[0] + f_dir[0] * *offset_mm,
+                            f_orig[1] + f_dir[1] * *offset_mm,
+                            f_orig[2] + f_dir[2] * *offset_mm,
+                        ];
+                        (orig, f_dir, dia, len)
+                    }
                 } else {
                     let pf = plane.to_frame();
+                    let n = pf.normal;
+                    let (t_lo, t_hi) =
+                        mesh_axial_bounds_along(mesh, pf.origin, n).unwrap_or((0.0, 20.0));
+                    let len = if *length_mm > 0.0 {
+                        *length_mm
+                    } else {
+                        (t_hi - t_lo - *offset_mm).max(1.0)
+                    };
+                    let t_mid = t_lo + *offset_mm + 0.5 * len;
                     let orig = [
-                        pf.origin[0] + pf.normal[0] * offset_mm,
-                        pf.origin[1] + pf.normal[1] * offset_mm,
-                        pf.origin[2] + pf.normal[2] * offset_mm,
+                        pf.origin[0] + n[0] * t_mid,
+                        pf.origin[1] + n[1] * t_mid,
+                        pf.origin[2] + n[2] * t_mid,
                     ];
-                    (orig, pf.normal, 20.0)
+                    (orig, n, 20.0, len)
                 };
                 knurls.push(DetectedKnurl::new(
                     eff_face_id,
                     *pattern,
                     *pitch_mm,
                     diameter,
-                    *length_mm,
+                    eff_len,
                     origin,
                     dir,
                 ));

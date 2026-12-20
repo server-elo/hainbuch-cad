@@ -108,11 +108,12 @@ pub fn ui_sketch_canvas(
             (lbl, frame, target_face)
         }
         FeatureKind::Sketch { plane, .. } => {
+            let unit = crate::ui::i18n::active_unit_system();
             let lbl = if plane.offset_mm.abs() > 1e-3 || plane.angle_deg.abs() > 1e-3 {
                 format!(
-                    "{} ({:+.1} mm, {:.1}°)",
+                    "{} ({}, {:.1}°)",
                     plane.base.label(),
-                    plane.offset_mm,
+                    unit.format_length(plane.offset_mm),
                     plane.angle_deg
                 )
             } else {
@@ -174,6 +175,28 @@ pub fn ui_sketch_canvas(
             st_col,
             RichText::new(format!("{st_lbl} | DOF: {}", report.degrees_of_freedom)).strong(),
         );
+        ui.separator();
+        if draw_icon_button(ui, CadIcon::Undo, "Rueckg.", false, false, state.can_undo())
+            .on_hover_text("Letzte Skizzenaktion rueckgaengig machen (Ctrl+Z)")
+            .clicked()
+            && state.undo(sk)
+        {
+            changed = true;
+        }
+        if draw_icon_button(
+            ui,
+            CadIcon::Redo,
+            "Wiederh.",
+            false,
+            false,
+            state.can_redo(),
+        )
+        .on_hover_text("Skizzenaktion wiederholen (Ctrl+Y)")
+        .clicked()
+            && state.redo(sk)
+        {
+            changed = true;
+        }
         ui.separator();
 
         for t in [
@@ -258,14 +281,18 @@ pub fn ui_sketch_canvas(
             .on_hover_text("Ausgewaehlten Punkt oder Linien-Startpunkt fixieren")
             .clicked()
         {
-            for &eid in &sel {
-                if let Some((a, _)) = sk.line_endpoints(eid) {
-                    sk.set_point_fixed(a, true);
-                    changed = true;
-                } else if sk.set_point_fixed(eid, true) {
-                    changed = true;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                let mut did = false;
+                for &eid in &sel {
+                    if let Some((a, _)) = sk.line_endpoints(eid) {
+                        sk.set_point_fixed(a, true);
+                        did = true;
+                    } else if sk.set_point_fixed(eid, true) {
+                        did = true;
+                    }
                 }
-            }
+                did
+            });
         }
         if ui
             .add_enabled(!sel.is_empty(), egui::Button::new("H").small())
@@ -273,8 +300,10 @@ pub fn ui_sketch_canvas(
             .clicked()
         {
             if let Some((a, b)) = resolve_point_pair(sk, &sel) {
-                sk.add_constraint(SketchConstraint::Horizontal { id: 0, a, b });
-                changed = true;
+                changed |= record_sketch_mutation(state, sk, |sk| {
+                    sk.add_constraint(SketchConstraint::Horizontal { id: 0, a, b });
+                    true
+                });
             }
         }
         if ui
@@ -283,87 +312,103 @@ pub fn ui_sketch_canvas(
             .clicked()
         {
             if let Some((a, b)) = resolve_point_pair(sk, &sel) {
-                sk.add_constraint(SketchConstraint::Vertical { id: 0, a, b });
-                changed = true;
+                changed |= record_sketch_mutation(state, sk, |sk| {
+                    sk.add_constraint(SketchConstraint::Vertical { id: 0, a, b });
+                    true
+                });
             }
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Koinzident").small())
             .clicked()
         {
-            sk.add_constraint(SketchConstraint::Coincident {
-                id: 0,
-                a: sel[0],
-                b: sel[1],
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.add_constraint(SketchConstraint::Coincident {
+                    id: 0,
+                    a: sel[0],
+                    b: sel[1],
+                });
+                true
             });
-            changed = true;
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Parallel").small())
             .clicked()
         {
-            sk.add_constraint(SketchConstraint::Parallel {
-                id: 0,
-                line_a: sel[0],
-                line_b: sel[1],
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.add_constraint(SketchConstraint::Parallel {
+                    id: 0,
+                    line_a: sel[0],
+                    line_b: sel[1],
+                });
+                true
             });
-            changed = true;
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Senkrecht").small())
             .clicked()
         {
-            sk.add_constraint(SketchConstraint::Perpendicular {
-                id: 0,
-                line_a: sel[0],
-                line_b: sel[1],
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.add_constraint(SketchConstraint::Perpendicular {
+                    id: 0,
+                    line_a: sel[0],
+                    line_b: sel[1],
+                });
+                true
             });
-            changed = true;
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Gleich").small())
             .clicked()
         {
-            let a_is_circle = matches!(
-                sk.entities.iter().find(|e| e.id() == sel[0]),
-                Some(SketchEntity::Circle { .. })
-            );
-            if a_is_circle {
-                sk.add_constraint(SketchConstraint::EqualRadius {
-                    id: 0,
-                    circle_a: sel[0],
-                    circle_b: sel[1],
-                });
-            } else {
-                sk.add_constraint(SketchConstraint::EqualLength {
-                    id: 0,
-                    line_a: sel[0],
-                    line_b: sel[1],
-                });
-            }
-            changed = true;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                let a_is_circle = matches!(
+                    sk.entities.iter().find(|e| e.id() == sel[0]),
+                    Some(SketchEntity::Circle { .. })
+                );
+                if a_is_circle {
+                    sk.add_constraint(SketchConstraint::EqualRadius {
+                        id: 0,
+                        circle_a: sel[0],
+                        circle_b: sel[1],
+                    });
+                } else {
+                    sk.add_constraint(SketchConstraint::EqualLength {
+                        id: 0,
+                        line_a: sel[0],
+                        line_b: sel[1],
+                    });
+                }
+                true
+            });
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Konzentrisch").small())
             .clicked()
         {
-            sk.add_constraint(SketchConstraint::Concentric {
-                id: 0,
-                circle_a: sel[0],
-                circle_b: sel[1],
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.add_constraint(SketchConstraint::Concentric {
+                    id: 0,
+                    circle_a: sel[0],
+                    circle_b: sel[1],
+                });
+                true
             });
-            changed = true;
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Tangential").small())
             .clicked()
         {
-            sk.add_constraint(SketchConstraint::TangentLineCircle {
-                id: 0,
-                line: sel[0],
-                circle: sel[1],
-            });
-            changed = true;
+            if let Some((line_id, circle_id)) = resolve_tangent_line_circle_pair(sk, &sel) {
+                changed |= record_sketch_mutation(state, sk, |sk| {
+                    sk.add_constraint(SketchConstraint::TangentLineCircle {
+                        id: 0,
+                        line: line_id,
+                        circle: circle_id,
+                    });
+                    true
+                });
+            }
         }
         ui.separator();
         let any_sel_const = sel.iter().any(|&eid| {
@@ -383,9 +428,10 @@ pub fn ui_sketch_canvas(
             "Gewaehlte Elemente zwischen Hilfslinie (Konstruktionsgeometrie) und Profilgeometrie umschalten",
         )
         .clicked()
-            && toggle_construction_for_entities(sk, &sel) > 0
         {
-            changed = true;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                toggle_construction_for_entities(sk, &sel) > 0
+            });
         }
         if let Some(s) = solid {
             let can_convert = !selected_edges.is_empty() || convert_face_id.is_some();
@@ -401,26 +447,36 @@ pub fn ui_sketch_canvas(
                 "Projiziert 3D-Flaechenkontur oder gewaehlte 3D-Kanten exakt in die aktive Skizze (Convert Entities)",
             )
             .clicked()
-                && convert_entities_into_sketch(sk, s, convert_frame, convert_face_id, selected_edges)
-                    > 0
             {
-                sk.solve();
-                changed = true;
+                changed |= record_sketch_mutation(state, sk, |sk| {
+                    if convert_entities_into_sketch(
+                        sk,
+                        s,
+                        convert_frame,
+                        convert_face_id,
+                        selected_edges,
+                    ) > 0
+                    {
+                        sk.solve();
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
         if draw_icon_button(ui, CadIcon::SketchMirror, "Spiegeln", false, false, true)
             .on_hover_text("Skizzengeometrie an der Y-Achse spiegeln")
             .clicked()
-            && sk.mirror_all(true) > 0
         {
-            changed = true;
+            changed |= record_sketch_mutation(state, sk, |sk| sk.mirror_all(true) > 0);
         }
         if draw_icon_button(ui, CadIcon::Offset, "Versatz", false, false, true)
             .on_hover_text("Parallelen Versatz (+2 mm) fuer Profil erzeugen")
             .clicked()
-            && sk.offset_all(state.offset_mm) > 0
         {
-            changed = true;
+            let off = state.offset_mm;
+            changed |= record_sketch_mutation(state, sk, |sk| sk.offset_all(off) > 0);
         }
         if draw_icon_button(
             ui,
@@ -432,9 +488,11 @@ pub fn ui_sketch_canvas(
         )
         .on_hover_text("Ecke zwischen 2 gewaehlten Linien verrunden")
         .clicked()
-            && sk.fillet_corner(sel[0], sel[1], state.fillet_r_mm).is_some()
         {
-            changed = true;
+            let r_mm = state.fillet_r_mm;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.fillet_corner(sel[0], sel[1], r_mm).is_some()
+            });
         }
         if draw_icon_button(
             ui,
@@ -446,9 +504,11 @@ pub fn ui_sketch_canvas(
         )
         .on_hover_text("Ecke zwischen 2 gewaehlten Linien fasen")
         .clicked()
-            && sk.chamfer_corner(sel[0], sel[1], state.chamfer_d_mm).is_some()
         {
-            changed = true;
+            let d_mm = state.chamfer_d_mm;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.chamfer_corner(sel[0], sel[1], d_mm).is_some()
+            });
         }
         if draw_icon_button(
             ui,
@@ -460,23 +520,33 @@ pub fn ui_sketch_canvas(
         )
         .on_hover_text("Geometrische Relationen (H/V/Koinzident) automatisch erkennen")
         .clicked()
-            && sk.infer_relations(1.0, 3.0) > 0
         {
-            changed = true;
+            changed |= record_sketch_mutation(state, sk, |sk| sk.infer_relations(1.0, 3.0) > 0);
         }
         if draw_icon_button(ui, CadIcon::Polygon, "+ Sechskant", false, false, true)
             .on_hover_text("Regelmaessiges Polygon im Ursprung einfuegen")
             .clicked()
         {
-            sk.add_polygon(0.0, 0.0, state.poly_radius_mm, state.poly_sides, false);
-            changed = true;
+            let pr = state.poly_radius_mm;
+            let ps = state.poly_sides;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                sk.add_polygon(0.0, 0.0, pr, ps, false);
+                true
+            });
         }
         if ui
             .add_enabled(!sel.is_empty(), egui::Button::new("Entfernen").small())
             .clicked()
         {
-            for eid in sel {
-                changed |= sk.trim_entity(eid);
+            let did_rm = record_sketch_mutation(state, sk, |sk| {
+                let mut rm = false;
+                for &eid in &sel {
+                    rm |= sk.trim_entity(eid);
+                }
+                rm
+            });
+            if did_rm {
+                changed = true;
             }
             state.selected_entities.clear();
         }
@@ -536,15 +606,18 @@ pub fn ui_sketch_canvas(
             });
 
         if apply_auto {
-            if sk.auto_repair().is_some() {
-                changed = true;
-            }
+            changed |= record_sketch_mutation(state, sk, |sk| sk.auto_repair().is_some());
         } else if let Some(cids) = apply_cids {
-            for cid in cids {
-                sk.remove_constraint(cid);
-            }
-            sk.solve();
-            changed = true;
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                let mut rm = false;
+                for cid in cids {
+                    rm |= sk.remove_constraint(cid);
+                }
+                if rm {
+                    sk.solve();
+                }
+                rm
+            });
         }
     }
 
@@ -639,16 +712,24 @@ pub fn ui_sketch_canvas(
             }
         });
         if let Some((cid, nv)) = upd_dim {
-            if sk.update_dimension_value(cid, nv) {
-                sk.solve();
-                changed = true;
-            }
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                if sk.update_dimension_value(cid, nv) {
+                    sk.solve();
+                    true
+                } else {
+                    false
+                }
+            });
         }
         if let Some(cid) = rm_cid {
-            if sk.remove_constraint(cid) {
-                sk.solve();
-                changed = true;
-            }
+            changed |= record_sketch_mutation(state, sk, |sk| {
+                if sk.remove_constraint(cid) {
+                    sk.solve();
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 
@@ -684,6 +765,26 @@ pub fn ui_sketch_canvas(
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.cancel_draft();
     }
+    if state.dim_prompt.is_none()
+        && !ui.ctx().wants_keyboard_input()
+        && !state.selected_entities.is_empty()
+        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+    {
+        let ids_to_del = state.selected_entities.clone();
+        if record_sketch_mutation(state, sk, |sk| {
+            let mut any_del = false;
+            for eid in &ids_to_del {
+                any_del |= sk.trim_entity(*eid);
+            }
+            if any_del {
+                sk.solve();
+            }
+            any_del
+        }) {
+            state.selected_entities.clear();
+            changed = true;
+        }
+    }
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
     if resp.hovered() && scroll.abs() > 0.1 {
         state.zoom = (state.zoom * (1.0 + scroll * 0.002)).clamp(0.4, 30.0);
@@ -712,8 +813,12 @@ pub fn ui_sketch_canvas(
             if let Some((mx, my)) = resp.interact_pointer_pos().map(to_mm) {
                 state.dragging_entity = state.hit_test_entity(sk, mx, my, hit_tol_mm);
                 state.drag_last_mm = Some([mx, my]);
+                state.drag_undo_committed = false;
                 if let Some(eid) = state.dragging_entity {
                     state.selected_entities = vec![eid];
+                    state.drag_pre_snapshot = Some(sk.clone());
+                } else {
+                    state.drag_pre_snapshot = None;
                 }
             }
         }
@@ -726,7 +831,17 @@ pub fn ui_sketch_canvas(
                 let dx = mx - last[0];
                 let dy = my - last[1];
                 if dx.hypot(dy) > 1e-4 {
-                    if sk.move_entity_delta(eid, dx, dy) {
+                    if !state.drag_undo_committed {
+                        let pre = state.drag_pre_snapshot.take().unwrap_or_else(|| sk.clone());
+                        if sk.move_entity_delta(eid, dx, dy) {
+                            state.push_undo_snapshot(pre);
+                            state.drag_undo_committed = true;
+                            sk.solve();
+                            changed = true;
+                        } else {
+                            state.drag_pre_snapshot = Some(pre);
+                        }
+                    } else if sk.move_entity_delta(eid, dx, dy) {
                         sk.solve();
                         changed = true;
                     }
@@ -737,6 +852,8 @@ pub fn ui_sketch_canvas(
         if resp.drag_stopped_by(egui::PointerButton::Primary) {
             state.dragging_entity = None;
             state.drag_last_mm = None;
+            state.drag_pre_snapshot = None;
+            state.drag_undo_committed = false;
         }
     }
 
@@ -950,7 +1067,6 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                let r = (*width * 0.5) as f32 * z;
                 let pa = to_scr(*x1, *y1);
                 let pb = to_scr(*x2, *y2);
                 draw_dash_dot_line(
@@ -962,23 +1078,18 @@ pub fn ui_sketch_canvas(
                     4.0,
                     2.5,
                 );
-                if *construction {
-                    for center_mm in [[*x1, *y1], [*x2, *y2]] {
-                        let rad_mm = *width * 0.5;
-                        let segs = 28usize;
-                        let mut pts = Vec::with_capacity(segs + 1);
-                        for i in 0..=segs {
-                            let ang = (i as f64) * std::f64::consts::TAU / (segs as f64);
-                            pts.push(to_scr(
-                                center_mm[0] + rad_mm * ang.cos(),
-                                center_mm[1] + rad_mm * ang.sin(),
-                            ));
+                let stadium_mm = sample_slot_stadium_points(*x1, *y1, *x2, *y2, *width, 20);
+                if stadium_mm.len() >= 3 {
+                    let mut scr_pts: Vec<Pos2> =
+                        stadium_mm.iter().map(|p| to_scr(p[0], p[1])).collect();
+                    if *construction {
+                        if let Some(&first) = scr_pts.first() {
+                            scr_pts.push(first);
                         }
-                        draw_dash_dot_polyline(&painter, &pts, stroke, 8.0, 3.5, 2.0);
+                        draw_dash_dot_polyline(&painter, &scr_pts, stroke, 10.0, 4.0, 2.5);
+                    } else {
+                        painter.add(egui::Shape::closed_line(scr_pts, stroke));
                     }
-                } else {
-                    painter.circle_stroke(pa, r, stroke);
-                    painter.circle_stroke(pb, r, stroke);
                 }
             }
             SketchEntity::Arc {
@@ -1133,6 +1244,7 @@ pub fn ui_sketch_canvas(
         })
     };
 
+    let active_unit = crate::ui::i18n::active_unit_system();
     for c in &sk.constraints {
         let cid = c.id();
         let is_bad = live_rep.conflicting_constraints.contains(&cid)
@@ -1202,7 +1314,7 @@ pub fn ui_sketch_canvas(
                     painter.text(
                         mid + Vec2::new(6.0, -14.0),
                         egui::Align2::CENTER_CENTER,
-                        format!("{value:.1} mm"),
+                        active_unit.format_length(value),
                         FontId::proportional(11.0),
                         badge_col(CAD_NAVY),
                     );
@@ -1215,7 +1327,7 @@ pub fn ui_sketch_canvas(
                     painter.text(
                         p + Vec2::new(14.0, -8.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("Ø {:.1}", value * 2.0),
+                        format!("Ø {}", active_unit.format_length(value * 2.0)),
                         FontId::proportional(11.0),
                         badge_col(CAD_NAVY),
                     );
@@ -1342,7 +1454,11 @@ pub fn ui_sketch_canvas(
                         draw_rel_badge(
                             &painter,
                             p + Vec2::new(0.0, -14.0),
-                            &format!("Rx{rx:.1}/Ry{ry:.1}"),
+                            &format!(
+                                "Rx{}/Ry{}",
+                                active_unit.format_length(rx),
+                                active_unit.format_length(ry)
+                            ),
                             badge_col(CAD_BLUE),
                         );
                     }
@@ -1370,7 +1486,7 @@ pub fn ui_sketch_canvas(
                     painter.text(
                         sp + Vec2::new(12.0, -12.0),
                         egui::Align2::LEFT_BOTTOM,
-                        format!("L={len:.1} mm  {ang:.1}°"),
+                        format!("L={}  {ang:.1}°", active_unit.format_length(len)),
                         FontId::proportional(11.0),
                         HAINBUCH_RED,
                     );
@@ -1386,7 +1502,11 @@ pub fn ui_sketch_canvas(
                     painter.text(
                         sp + Vec2::new(10.0, -10.0),
                         egui::Align2::LEFT_BOTTOM,
-                        format!("{w:.1} × {h:.1} mm"),
+                        format!(
+                            "{} × {}",
+                            active_unit.format_length(w),
+                            active_unit.format_length(h)
+                        ),
                         FontId::proportional(11.0),
                         HAINBUCH_RED,
                     );
@@ -1401,7 +1521,11 @@ pub fn ui_sketch_canvas(
                     painter.text(
                         sp + Vec2::new(10.0, -10.0),
                         egui::Align2::LEFT_BOTTOM,
-                        format!("Ø {:.1} mm (R{:.1})", rad * 2.0, rad),
+                        format!(
+                            "Ø {} (R {})",
+                            active_unit.format_length(rad * 2.0),
+                            active_unit.format_length(rad)
+                        ),
                         FontId::proportional(11.0),
                         HAINBUCH_RED,
                     );
@@ -1445,7 +1569,11 @@ pub fn ui_sketch_canvas(
                         painter.text(
                             sp + Vec2::new(10.0, -10.0),
                             egui::Align2::LEFT_BOTTOM,
-                            format!("a={rx:.1} mm  {:.1}°", rot.to_degrees()),
+                            format!(
+                                "a={}  {:.1}°",
+                                active_unit.format_length(rx),
+                                rot.to_degrees()
+                            ),
                             FontId::proportional(11.0),
                             HAINBUCH_RED,
                         );
@@ -1478,7 +1606,11 @@ pub fn ui_sketch_canvas(
                         painter.text(
                             sp + Vec2::new(10.0, -10.0),
                             egui::Align2::LEFT_BOTTOM,
-                            format!("a={rx:.1} mm  b={ry:.1} mm"),
+                            format!(
+                                "a={}  b={}",
+                                active_unit.format_length(rx),
+                                active_unit.format_length(ry)
+                            ),
                             FontId::proportional(11.0),
                             HAINBUCH_RED,
                         );
@@ -1556,9 +1688,33 @@ pub fn ui_sketch_canvas(
             SketchTool::Slot => {
                 if let Some(&(p0, _)) = state.draft_pts.first() {
                     let a = to_scr(p0[0], p0[1]);
-                    painter.line_segment([a, sp], preview_stroke);
-                    painter.circle_stroke(a, 5.0 * z, preview_stroke);
-                    painter.circle_stroke(sp, 5.0 * z, preview_stroke);
+                    draw_dash_dot_line(
+                        &painter,
+                        a,
+                        sp,
+                        Stroke::new(1.1_f32, CAD_MUTED),
+                        10.0,
+                        4.0,
+                        2.5,
+                    );
+                    let stadium_mm = sample_slot_stadium_points(p0[0], p0[1], sn.x, sn.y, 10.0, 18);
+                    if stadium_mm.len() >= 3 {
+                        let scr_pts: Vec<Pos2> =
+                            stadium_mm.iter().map(|p| to_scr(p[0], p[1])).collect();
+                        painter.add(egui::Shape::closed_line(scr_pts, preview_stroke));
+                    }
+                    let axis_len = (sn.x - p0[0]).hypot(sn.y - p0[1]);
+                    painter.text(
+                        sp + Vec2::new(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!(
+                            "L={}  B={}",
+                            active_unit.format_length(axis_len),
+                            active_unit.format_length(10.0)
+                        ),
+                        FontId::proportional(11.0),
+                        HAINBUCH_RED,
+                    );
                 }
             }
             SketchTool::Polygon => {
@@ -1579,7 +1735,7 @@ pub fn ui_sketch_canvas(
                     painter.text(
                         sp + Vec2::new(10.0, -10.0),
                         egui::Align2::LEFT_BOTTOM,
-                        format!("R={rad:.1} mm ({sides}-Eck)"),
+                        format!("R={} ({sides}-Eck)", active_unit.format_length(rad)),
                         FontId::proportional(11.0),
                         HAINBUCH_RED,
                     );
@@ -1633,9 +1789,9 @@ pub fn ui_sketch_canvas(
             rect.left_bottom() + Vec2::new(10.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             format!(
-                "X: {:.2} mm   Y: {:.2} mm  |  Werkzeug: {}  |  Rechtsklick/Esc: Kette beenden",
-                sn.x,
-                sn.y,
+                "X: {}   Y: {}  |  Werkzeug: {}  |  Rechtsklick/Esc: Kette beenden",
+                active_unit.format_length(sn.x),
+                active_unit.format_length(sn.y),
                 state.tool.label_de()
             ),
             FontId::proportional(11.0),
@@ -1644,6 +1800,81 @@ pub fn ui_sketch_canvas(
     }
 
     changed
+}
+
+fn record_sketch_mutation(
+    state: &mut SketchEditorState,
+    sk: &mut Sketch2D,
+    f: impl FnOnce(&mut Sketch2D) -> bool,
+) -> bool {
+    let before = sk.clone();
+    if f(sk) {
+        state.push_undo_snapshot(before);
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolves `(line_id, circle_or_arc_id)` in either selection order `(Line, Circle/Arc)` or `(Circle/Arc, Line)`.
+pub fn resolve_tangent_line_circle_pair(
+    sk: &Sketch2D,
+    sel: &[EntityId],
+) -> Option<(EntityId, EntityId)> {
+    if sel.len() < 2 {
+        return None;
+    }
+    let e0 = sk.entities.iter().find(|e| e.id() == sel[0])?;
+    let e1 = sk.entities.iter().find(|e| e.id() == sel[1])?;
+    let is_line = |e: &SketchEntity| matches!(e, SketchEntity::Line { .. });
+    let is_circular =
+        |e: &SketchEntity| matches!(e, SketchEntity::Circle { .. } | SketchEntity::Arc { .. });
+    if is_line(e0) && is_circular(e1) {
+        Some((sel[0], sel[1]))
+    } else if is_circular(e0) && is_line(e1) {
+        Some((sel[1], sel[0]))
+    } else {
+        None
+    }
+}
+
+/// Samples a true closed Stadium / Obround slot contour (two outer 180-deg semicircular end arcs
+/// connected by two parallel straight tangent side walls) in sketch mm coordinates.
+pub fn sample_slot_stadium_points(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    width_mm: f64,
+    arc_segs: usize,
+) -> Vec<[f64; 2]> {
+    let r = (width_mm * 0.5).abs();
+    if r < 1e-9 {
+        return vec![[x1, y1], [x2, y2]];
+    }
+    let segs = arc_segs.max(6);
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = dx.hypot(dy);
+    let theta = if len > 1e-9 { dy.atan2(dx) } else { 0.0 };
+    let half_pi = std::f64::consts::FRAC_PI_2;
+
+    let mut pts = Vec::with_capacity((segs + 1) * 2);
+    // Outer 180-deg semicircle around (x2, y2) from (theta - 90 deg) through theta to (theta + 90 deg)
+    for i in 0..=segs {
+        let t = i as f64 / segs as f64;
+        let ang = (theta - half_pi) + std::f64::consts::PI * t;
+        pts.push([x2 + r * ang.cos(), y2 + r * ang.sin()]);
+    }
+    // Straight tangent wall connects last point at (x2, y2) + r*n directly to first point below at (x1, y1) + r*n.
+    // Outer 180-deg semicircle around (x1, y1) from (theta + 90 deg) through (theta + 180 deg) to (theta + 270 deg)
+    for i in 0..=segs {
+        let t = i as f64 / segs as f64;
+        let ang = (theta + half_pi) + std::f64::consts::PI * t;
+        pts.push([x1 + r * ang.cos(), y1 + r * ang.sin()]);
+    }
+    // Closing the polyline connects last point at (x1, y1) - r*n directly back to pts[0] at (x2, y2) - r*n.
+    pts
 }
 
 fn resolve_point_pair(sk: &Sketch2D, sel: &[EntityId]) -> Option<(EntityId, EntityId)> {
@@ -1857,5 +2088,65 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn slot_stadium_contour_and_order_independent_tangent_pair_work() {
+        // 1. Slot Stadium/Obround contour: horizontal slot from (0,0) to (40,0) with width=20 (R=10)
+        // Rendered via `Shape::closed_line`, so `pts[0] = (40, -10)` and `pts.last() = (0, -10)` form the bottom tangent wall!
+        let pts = sample_slot_stadium_points(0.0, 0.0, 40.0, 0.0, 20.0, 16);
+        assert_eq!(pts.len(), 34);
+        assert!((pts[0][0] - 40.0).abs() < 1e-6 && (pts[0][1] + 10.0).abs() < 1e-6);
+        assert!(
+            (pts.last().unwrap()[0] - 0.0).abs() < 1e-6
+                && (pts.last().unwrap()[1] + 10.0).abs() < 1e-6
+        );
+        // Leftmost point (-10, 0) and rightmost point (50, 0) must appear on the outer caps
+        assert!(pts
+            .iter()
+            .any(|p| (p[0] + 10.0).abs() < 1e-4 && p[1].abs() < 1e-4));
+        assert!(pts
+            .iter()
+            .any(|p| (p[0] - 50.0).abs() < 1e-4 && p[1].abs() < 1e-4));
+        // Interior centerline points (10, 0) and (30, 0) from disconnected inner half-circles MUST NOT exist!
+        assert!(
+            !pts.iter()
+                .any(|p| (p[0] - 10.0).abs() < 0.5 && p[1].abs() < 0.5),
+            "stadium slot must not draw interior circle half at x = x1 + r"
+        );
+        assert!(
+            !pts.iter()
+                .any(|p| (p[0] - 30.0).abs() < 0.5 && p[1].abs() < 0.5),
+            "stadium slot must not draw interior circle half at x = x2 - r"
+        );
+
+        // 2. Order-independent Tangential constraint pair resolution
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 10.0, false);
+        let p1 = sk.add_point(30.0, 10.0, false);
+        let line_id = sk.add_line(p0, p1, false);
+        let circ_id = sk.add_circle(15.0, 0.0, 10.0, false);
+        let arc_id = sk
+            .add_arc_3pt(0.0, 0.0, 5.0, 5.0, 10.0, 0.0, false)
+            .unwrap();
+
+        assert_eq!(
+            resolve_tangent_line_circle_pair(&sk, &[line_id, circ_id]),
+            Some((line_id, circ_id))
+        );
+        assert_eq!(
+            resolve_tangent_line_circle_pair(&sk, &[circ_id, line_id]),
+            Some((line_id, circ_id)),
+            "(Circle, Line) selection order must resolve identically to (Line, Circle)"
+        );
+        assert_eq!(
+            resolve_tangent_line_circle_pair(&sk, &[arc_id, line_id]),
+            Some((line_id, arc_id)),
+            "(Arc, Line) selection order must resolve identically to (Line, Arc)"
+        );
+        assert_eq!(
+            resolve_tangent_line_circle_pair(&sk, &[circ_id, arc_id]),
+            None
+        );
     }
 }

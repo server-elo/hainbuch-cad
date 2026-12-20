@@ -209,6 +209,7 @@ impl PendingFeatureType {
                 | PendingFeatureType::SplitFace
                 | PendingFeatureType::TextEngrave
                 | PendingFeatureType::ThickenSurface
+                | PendingFeatureType::SurfaceExtend
         )
     }
 
@@ -1473,9 +1474,14 @@ impl PendingFeatureCmd {
                 face_id,
                 face_signature,
                 ..
+            }
+            | FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
             } => {
                 if let Some(&fid) = faces.last() {
-                    if fid != *face_id {
+                    if fid != *face_id || face_signature.is_none() {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid) {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));

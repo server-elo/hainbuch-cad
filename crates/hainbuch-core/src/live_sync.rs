@@ -88,7 +88,13 @@ pub fn file_mtime_and_len(path: &Path) -> Option<(SystemTime, u64)> {
 /// or unreadable.
 pub fn read_from(path: &Path) -> Option<LiveSyncEnvelope> {
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<LiveSyncEnvelope>(&raw).ok()
+    let mut env = serde_json::from_str::<LiveSyncEnvelope>(&raw).ok()?;
+    env.doc.repair_ids().ok()?;
+    if let Some(ref mut asm) = env.assembly {
+        asm.validate().ok()?;
+        asm.repair_ids().ok()?;
+    }
+    Some(env)
 }
 
 /// Atomically publishes `doc` (with `assembly: None`) to `path` with a strictly increasing

@@ -88,6 +88,7 @@ pub struct FemWorkspaceState {
     pub cached_vertex_stress: Option<Arc<Vec<f32>>>,
     pub cached_overlay_max: f32,
     pub overlay_revision: u64,
+    gmsh_cached: Option<bool>,
 }
 
 impl Default for FemWorkspaceState {
@@ -115,11 +116,17 @@ impl Default for FemWorkspaceState {
             cached_vertex_stress: None,
             cached_overlay_max: 1.0,
             overlay_revision: 0,
+            gmsh_cached: None,
         }
     }
 }
 
 impl FemWorkspaceState {
+    pub fn gmsh_available(&mut self) -> bool {
+        *self
+            .gmsh_cached
+            .get_or_insert_with(|| find_gmsh_binary().is_some())
+    }
     pub fn apply_result(&mut self, res: FemResult) {
         if res.status == FemStatus::Valid && !res.vertex_von_mises_mpa.is_empty() {
             self.cached_vertex_stress = Some(Arc::new(res.vertex_von_mises_mpa.clone()));
@@ -249,7 +256,7 @@ pub fn ui_fem(
         .small(),
     );
     state.fem_cfg.material = doc.material;
-    let gmsh_found = find_gmsh_binary().is_some();
+    let gmsh_found = state.gmsh_available();
 
     // Direct 3D-Viewport B-Rep Face Selection binding (supports exact fixed_face_ids / load_face_ids!)
     let sel_faces: Vec<u32> = selection.selected_faces.clone();
@@ -387,23 +394,26 @@ pub fn ui_fem(
                     ui.selectable_value(&mut state.fem_cfg.load_side, s, format!("{s:?}"));
                 }
             });
-        ui.add(
-            egui::DragValue::new(&mut state.fem_cfg.force_n[0])
-                .prefix("Fx ")
-                .suffix(" N")
-                .speed(50.0),
+        crate::ui::i18n::drag_force_n_prefixed(
+            ui,
+            &mut state.fem_cfg.force_n[0],
+            "Fx ",
+            50.0,
+            -5_000_000.0..=5_000_000.0,
         );
-        ui.add(
-            egui::DragValue::new(&mut state.fem_cfg.force_n[1])
-                .prefix("Fy ")
-                .suffix(" N")
-                .speed(50.0),
+        crate::ui::i18n::drag_force_n_prefixed(
+            ui,
+            &mut state.fem_cfg.force_n[1],
+            "Fy ",
+            50.0,
+            -5_000_000.0..=5_000_000.0,
         );
-        ui.add(
-            egui::DragValue::new(&mut state.fem_cfg.force_n[2])
-                .prefix("Fz ")
-                .suffix(" N")
-                .speed(50.0),
+        crate::ui::i18n::drag_force_n_prefixed(
+            ui,
+            &mut state.fem_cfg.force_n[2],
+            "Fz ",
+            50.0,
+            -5_000_000.0..=5_000_000.0,
         );
     });
 

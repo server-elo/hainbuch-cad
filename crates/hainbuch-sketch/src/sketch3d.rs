@@ -122,7 +122,7 @@ impl Sketch3D {
         }
         let idx = self.entities.len();
         self.entities.push(Sketch3DEntity::Spline3D {
-            points: points.to_vec(),
+            points: distinct,
             closed,
             construction,
         });

@@ -52,7 +52,7 @@
       color: #fff; background: var(--red); padding: 2px 5px; border-radius: 3px;
     }
 
-    .nav-tabs { display: flex; align-items: center; gap: 2px; height: 100%; overflow-x: auto; scrollbar-width: none; }
+    .nav-tabs { display: flex; align-items: center; gap: 2px; height: 100%; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; }
     .nav-tabs::-webkit-scrollbar, #ribbon::-webkit-scrollbar, #hud::-webkit-scrollbar { display: none; }
     .nav-tab {
       appearance: none; border: none; background: transparent; color: #9ca3af;
@@ -164,6 +164,7 @@
     #main { position: relative; flex: 1; display: flex; overflow: hidden; }
     #viewport {
       flex: 1; position: relative; overflow: hidden; touch-action: none;
+      -webkit-touch-callout: none; user-select: none;
       background: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #eef1f5 68%, #e2e7ee 100%);
     }
     #viewport canvas.webgl-canvas { display: block; width: 100%; height: 100%; }
@@ -225,6 +226,7 @@
     .feat-row {
       display: flex; align-items: center; gap: 6px; padding: 5px 7px;
       border-radius: 4px; font-size: 12px; cursor: pointer; color: var(--text);
+      -webkit-touch-callout: none; user-select: none;
     }
     .feat-row:hover { background: var(--surface-alt); }
     .feat-row.selected { background: var(--red-tint); color: var(--red); font-weight: 600; }
@@ -272,7 +274,8 @@
     .top-btn:disabled, .mini-btn:disabled { opacity: 0.38; cursor: default; pointer-events: none; }
 
     #ctx-menu {
-      position: fixed; z-index: 60; display: none; min-width: 210px; max-width: 270px;
+      position: fixed; z-index: 60; display: none; min-width: 210px;
+      max-width: min(270px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow-y: auto;
       background: var(--surface); border: 1px solid var(--border-strong);
       border-top: 2px solid var(--red); border-radius: 6px;
       box-shadow: 0 10px 28px rgba(15,23,42,0.18); padding: 4px 0;
@@ -409,7 +412,8 @@
     }
 
     @media (max-width: 720px) {
-      .top-right { display: none; }
+      .top-right { gap: 4px; }
+      #btn-shortcuts, #btn-top-sketch, .top-right a.top-btn { display: none; }
       .brand { padding-right: 8px; gap: 6px; }
       .nav-tab { padding: 0 9px; font-size: 11.5px; }
       #hud { left: 10px; transform: none; max-width: calc(100% - 116px); }
@@ -780,6 +784,22 @@
           <path class="ic-line" d="M8 12.2l2.8 2.8L16.5 9"/>
         </svg>
         <span>Schließen</span>
+      </button>
+      <button class="tool-btn" id="sk-tool-spline">
+        <svg viewBox="0 0 24 24">
+          <path class="ic-blue" d="M4 18C7 6 17 18 20 6" stroke-width="2"/>
+          <circle class="ic-accent-fill" cx="4" cy="18" r="1.6"/>
+          <circle class="ic-accent-fill" cx="12" cy="12" r="1.6"/>
+          <circle class="ic-accent-fill" cx="20" cy="6" r="1.6"/>
+        </svg>
+        <span>Spline</span>
+      </button>
+      <button class="tool-btn" id="sk-finish-spline" style="display:none">
+        <svg viewBox="0 0 24 24">
+          <circle class="ic-green" cx="12" cy="12" r="8.5"/>
+          <path class="ic-line" d="M8 12.2l2.8 2.8L16.5 9"/>
+        </svg>
+        <span>Spline fertig</span>
       </button>
     </div>
     <div class="tool-group ribbon-pane" data-pane="sketch" style="display:none">
@@ -1315,6 +1335,7 @@
       <!-- Clean Fullscreen / Hide-UI Floating Toggle -->
       <div id="floating-corner">
         <div id="floating-sk-quick">
+          <button class="mini-btn" id="fl-finish-spline" style="display:none">Spline fertig</button>
           <button class="mini-btn red" id="fl-boss">Austragen</button>
           <button class="mini-btn" id="fl-cut">Schnitt</button>
           <button class="mini-btn" id="fl-undo">Zurück</button>
@@ -1834,8 +1855,75 @@ let sketchStartPid = null;
 let sketchCursorUV = null;
 let snapTarget = null;
 let polyDraftPts = [];
+let splineDraftPts = [];
+let lastDraftTapTs = 0;
 let sketchUndoStack = [];
 let activePointerId = null;
+const skActivePointers = new Set();
+const vpActivePointers = new Set();
+const activeTouchPointers = new Set();
+const LONG_PRESS_MS = 450;
+const LONG_PRESS_MOVE_PX = 8;
+let vpLongPressTimer = null;
+let vpLongPressStart = null;
+let treeLongPressTimer = null;
+let treeLongPressStart = null;
+let treeSuppressClickUntil = 0;
+let ctxOpenedAt = 0;
+
+function clearVpLongPress() {
+  if (vpLongPressTimer !== null) { clearTimeout(vpLongPressTimer); vpLongPressTimer = null; }
+  vpLongPressStart = null;
+}
+function clearTreeLongPress() {
+  if (treeLongPressTimer !== null) { clearTimeout(treeLongPressTimer); treeLongPressTimer = null; }
+  treeLongPressStart = null;
+}
+window.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'touch') {
+    activeTouchPointers.add(e.pointerId);
+    if (activeTouchPointers.size > 1) {
+      clearVpLongPress();
+      clearTreeLongPress();
+    }
+  }
+}, { capture: true });
+window.addEventListener('pointerup', e => {
+  activeTouchPointers.delete(e.pointerId);
+}, { capture: true });
+window.addEventListener('pointercancel', e => {
+  activeTouchPointers.delete(e.pointerId);
+  clearVpLongPress();
+  clearTreeLongPress();
+}, { capture: true });
+
+function updateSplineFinishButton() {
+  const show = Boolean(sketchActive && sketchTool === 'spline' && splineDraftPts.length >= 2);
+  const btn = document.getElementById('sk-finish-spline');
+  if (btn) btn.style.display = show ? 'inline-flex' : 'none';
+  const flBtn = document.getElementById('fl-finish-spline');
+  if (flBtn) flBtn.style.display = show ? 'inline-block' : 'none';
+}
+
+function sampleCatmullRom2D(pts, closed = false, segsPerSpan = 10) {
+  if (!pts || pts.length < 2) return pts || [];
+  if (pts.length === 2 && !closed) return pts;
+  const out = [];
+  const n = pts.length;
+  const spanCount = closed ? n : n - 1;
+  const getPt = i => closed ? pts[(i + n) % n] : pts[Math.max(0, Math.min(n - 1, i))];
+  for (let s = 0; s < spanCount; s++) {
+    const p0 = getPt(s - 1), p1 = getPt(s), p2 = getPt(s + 1), p3 = getPt(s + 2);
+    for (let k = 0; k < segsPerSpan; k++) {
+      const t = k / segsPerSpan, t2 = t * t, t3 = t2 * t;
+      const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+      const y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+      out.push([x, y]);
+    }
+  }
+  if (!closed) out.push([pts[n - 1][0], pts[n - 1][1]]);
+  return out;
+}
 
 function pushSketchUndo() {
   if (!sketchDoc) return;
@@ -2095,11 +2183,12 @@ function drawSketchOverlay2D() {
       const sp = ent.Spline, pts = (sp.control_points || []).map(pid => getSketchPoint(pid)).filter(Boolean);
       if (pts.length < 2) continue;
       const stroke = entityStrokeColor(sp.id);
+      const sampled = sampleCatmullRom2D(pts.map(p => [p.x, p.y]), Boolean(sp.closed), 12);
       skCtx.strokeStyle = stroke; skCtx.fillStyle = (sp.closed && !sp.construction) ? 'rgba(21, 94, 194, 0.08)' : 'transparent'; skCtx.lineWidth = 2.0;
       if (sp.construction) skCtx.setLineDash([5, 3]);
       skCtx.beginPath();
-      pts.forEach((p, idx) => {
-        const s = planeUVToScreen(p.x, p.y);
+      sampled.forEach((p, idx) => {
+        const s = planeUVToScreen(p[0], p[1]);
         if (idx === 0) skCtx.moveTo(s.x, s.y); else skCtx.lineTo(s.x, s.y);
       });
       if (sp.closed) { skCtx.closePath(); if (!sp.construction) skCtx.fill(); }
@@ -2163,6 +2252,24 @@ function drawSketchOverlay2D() {
         drawDimTag(mid.x, mid.y - 16, `${fmtDe(len, 1)}${badge}`, true);
       }
     }
+  }
+
+  if (splineDraftPts.length >= 1) {
+    const rawPts = [...splineDraftPts];
+    if (sketchCursorUV && sketchTool === 'spline') rawPts.push(sketchCursorUV);
+    const sampled = sampleCatmullRom2D(rawPts.map(p => [p[0], p[1]]), false, 12);
+    skCtx.strokeStyle = '#c8102e'; skCtx.lineWidth = 2.2;
+    skCtx.beginPath();
+    sampled.forEach((p, i) => {
+      const s = planeUVToScreen(p[0], p[1]);
+      if (i === 0) skCtx.moveTo(s.x, s.y); else skCtx.lineTo(s.x, s.y);
+    });
+    skCtx.stroke();
+    splineDraftPts.forEach((p, i) => {
+      const s = planeUVToScreen(p[0], p[1]);
+      skCtx.fillStyle = i === 0 ? '#16a34a' : '#c8102e';
+      skCtx.beginPath(); skCtx.arc(s.x, s.y, i === 0 ? 5 : 3.2, 0, Math.PI * 2); skCtx.fill();
+    });
   }
 
   if (snapTarget) {
@@ -2237,7 +2344,9 @@ function enterSketchMode(planeRef) {
   sketchActive = true;
   sketchPlane = { angle_deg: 0, ...planeRef };
   sketchDoc = emptySketchDoc();
-  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = []; sketchUndoStack = [];
+  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null;
+  polyDraftPts = []; splineDraftPts = []; sketchUndoStack = []; skActivePointers.clear(); activePointerId = null;
+  clearVpLongPress();
   measureMode = false;
   document.getElementById('btn-measure').classList.remove('active');
   document.getElementById('btn-sketch-selected').classList.remove('visible');
@@ -2247,12 +2356,15 @@ function enterSketchMode(planeRef) {
   resize();
   snapCameraNormalTo(sketchPlane);
   setSketchTool('circle');
+  updateSplineFinishButton();
   updateSolveBadge();
 }
 
 function exitSketchMode() {
   sketchActive = false; sketchDoc = null; solveReport = null;
-  sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = []; sketchUndoStack = []; activePointerId = null;
+  sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null;
+  polyDraftPts = []; splineDraftPts = []; sketchUndoStack = []; activePointerId = null; skActivePointers.clear();
+  updateSplineFinishButton();
   camera.up.set(0, 1, 0); controls.enabled = true;
   skCanvas.classList.remove('drawing');
   document.getElementById('app').classList.remove('sketch-on');
@@ -2262,21 +2374,25 @@ function exitSketchMode() {
 }
 
 function setSketchTool(tool) {
-  sketchTool = tool; polyDraftPts = []; sketchDrag = null; sketchStartUV = null;
+  sketchTool = tool; polyDraftPts = []; splineDraftPts = []; sketchDrag = null; sketchStartUV = null;
+  skActivePointers.clear(); activePointerId = null;
   const isOrbit = (tool === 'orbit');
   controls.enabled = isOrbit;
   if (isOrbit) camera.up.set(0, 1, 0);
   skCanvas.classList.toggle('drawing', !isOrbit);
 
-  ['circle', 'rect', 'slot', 'poly', 'dim', 'trim', 'orbit'].forEach(t => {
-    document.getElementById(`sk-tool-${t}`).classList.toggle('active', t === tool);
+  ['circle', 'rect', 'slot', 'poly', 'spline', 'dim', 'trim', 'orbit'].forEach(t => {
+    const el = document.getElementById(`sk-tool-${t}`);
+    if (el) el.classList.toggle('active', t === tool);
   });
   document.getElementById('sk-close-poly').style.display = (tool === 'poly') ? 'inline-flex' : 'none';
+  updateSplineFinishButton();
   const hints = {
     circle: 'Kreis: Mittelpunkt antippen und Radius aufziehen',
     rect: 'Rechteck: Diagonal aufziehen',
     slot: 'Langloch: Von Mittelpunkt 1 nach Mittelpunkt 2 ziehen',
     poly: 'Linienzug: Punkte antippen (H/V-Fang aktiv), zum Schließen Startpunkt antippen',
+    spline: 'Spline: Stützpunkte antippen · Startpunkt zum Schließen oder „Spline fertig“ für offenen Spline',
     dim: 'Smart-Maß: Kontur antippen für exakte Millimeter-Bemaßung',
     trim: 'Trimmen: Skizzenelement antippen zum Entfernen',
     orbit: '3D-Ansicht: Frei drehen und zoomen',
@@ -2377,6 +2493,23 @@ function findNearestSketchEntity(u, v) {
 
 skCanvas.addEventListener('pointerdown', async e => {
   if (!sketchActive || sketchTool === 'orbit') return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  skActivePointers.add(e.pointerId);
+  if (skActivePointers.size > 1) {
+    // Multi-touch pinch gesture: immediately abort any single-finger draw/drag!
+    if (activePointerId !== null) {
+      try { skCanvas.releasePointerCapture(activePointerId); } catch {}
+    }
+    activePointerId = null;
+    sketchDrag = null;
+    sketchStartUV = null;
+    sketchStartPid = null;
+    if (performance.now() - lastDraftTapTs < 180) {
+      if (sketchTool === 'poly' && polyDraftPts.length) polyDraftPts.pop();
+      if (sketchTool === 'spline' && splineDraftPts.length) { splineDraftPts.pop(); updateSplineFinishButton(); }
+    }
+    return;
+  }
   e.preventDefault(); e.stopPropagation();
   activePointerId = e.pointerId;
   try { skCanvas.setPointerCapture(e.pointerId); } catch {}
@@ -2448,18 +2581,35 @@ skCanvas.addEventListener('pointerdown', async e => {
     if (polyDraftPts.length >= 3) {
       const [sx, sy] = polyDraftPts[0];
       if (Math.hypot(uv[0] - sx, uv[1] - sy) <= 7) {
-        await commitPolygonToSketchDoc(polyDraftPts);
+        const pts = polyDraftPts;
         polyDraftPts = [];
+        await commitPolygonToSketchDoc(pts);
         return;
       }
     }
     polyDraftPts.push(uv);
+    lastDraftTapTs = performance.now();
     document.getElementById('pick-hud').textContent = `Linienzug: ${polyDraftPts.length} Punkte (X ${uv[0]} · Y ${uv[1]} mm)`;
+  } else if (sketchTool === 'spline') {
+    if (splineDraftPts.length >= 3) {
+      const [sx, sy] = splineDraftPts[0];
+      if (Math.hypot(uv[0] - sx, uv[1] - sy) <= 7) {
+        const pts = splineDraftPts;
+        splineDraftPts = [];
+        updateSplineFinishButton();
+        await commitSplineToSketchDoc(pts, true);
+        return;
+      }
+    }
+    splineDraftPts.push(uv);
+    lastDraftTapTs = performance.now();
+    updateSplineFinishButton();
+    document.getElementById('pick-hud').textContent = `Spline: ${splineDraftPts.length} Stützpunkte (X ${uv[0]} · Y ${uv[1]} mm)${splineDraftPts.length >= 2 ? ' · „Spline fertig“ zum Abschließen' : ''}`;
   }
 });
 
 skCanvas.addEventListener('pointermove', e => {
-  if (!sketchActive || sketchTool === 'orbit') return;
+  if (!sketchActive || sketchTool === 'orbit' || skActivePointers.size > 1) return;
   const uv = rayIntersectSketchPlane(e.clientX, e.clientY);
   if (!uv) return;
   sketchCursorUV = uv;
@@ -2485,10 +2635,17 @@ skCanvas.addEventListener('pointermove', e => {
 });
 
 skCanvas.addEventListener('pointerup', async e => {
+  skActivePointers.delete(e.pointerId);
   if (!sketchActive || sketchTool === 'orbit' || activePointerId !== e.pointerId) return;
   e.preventDefault();
   try { skCanvas.releasePointerCapture(e.pointerId); } catch {}
   activePointerId = null;
+  if (skActivePointers.size > 0) {
+    sketchDrag = null;
+    sketchStartUV = null;
+    sketchStartPid = null;
+    return;
+  }
 
   if (sketchStartUV && sketchDrag) {
     pushSketchUndo();
@@ -2512,6 +2669,60 @@ skCanvas.addEventListener('pointerup', async e => {
   }
 });
 
+skCanvas.addEventListener('pointercancel', e => {
+  skActivePointers.delete(e.pointerId);
+  if (activePointerId === e.pointerId || skActivePointers.size === 0) {
+    try { skCanvas.releasePointerCapture(e.pointerId); } catch {}
+    activePointerId = null;
+    sketchDrag = null;
+    sketchStartUV = null;
+    sketchStartPid = null;
+  }
+});
+
+skCanvas.addEventListener('contextmenu', async e => {
+  if (!sketchActive) return;
+  e.preventDefault();
+  if (sketchTool === 'spline' && splineDraftPts.length >= 2) {
+    const pts = splineDraftPts;
+    splineDraftPts = [];
+    updateSplineFinishButton();
+    await commitSplineToSketchDoc(pts, false);
+  } else if (sketchTool === 'poly' && polyDraftPts.length >= 3) {
+    const pts = polyDraftPts;
+    polyDraftPts = [];
+    await commitPolygonToSketchDoc(pts);
+  }
+});
+
+async function commitSplineToSketchDoc(pts, closed = false) {
+  if (!pts || pts.length < 2) return;
+  pushSketchUndo();
+  const pids = pts.map(([x, y, existingPid], idx) => {
+    if (existingPid != null) return existingPid;
+    const pid = sketchDoc.next_entity_id++;
+    sketchDoc.entities.push({ Point: { id: pid, x, y, fixed: idx === 0, construction: false } });
+    return pid;
+  });
+  sketchDoc.entities.push({
+    Spline: {
+      id: sketchDoc.next_entity_id++,
+      control_points: pids,
+      closed: Boolean(closed),
+      construction: false,
+    },
+  });
+  await solveSketchLive();
+}
+
+async function finishActiveSplineOpen() {
+  if (splineDraftPts.length < 2) return;
+  const pts = splineDraftPts;
+  splineDraftPts = [];
+  updateSplineFinishButton();
+  await commitSplineToSketchDoc(pts, false);
+}
+
 async function commitPolygonToSketchDoc(pts) {
   pushSketchUndo();
   const pids = pts.map(([x, y, existingPid], idx) => {
@@ -2531,7 +2742,14 @@ async function commitPolygonToSketchDoc(pts) {
 }
 
 async function commitSketchAndFeature(mode) {
-  if (polyDraftPts.length >= 3) { await commitPolygonToSketchDoc(polyDraftPts); polyDraftPts = []; }
+  if (polyDraftPts.length >= 3) { const pts = polyDraftPts; polyDraftPts = []; await commitPolygonToSketchDoc(pts); }
+  if (splineDraftPts.length >= 2) {
+    const pts = splineDraftPts;
+    const autoClose = pts.length >= 3 && (!sketchDoc || !sketchDoc.entities.length);
+    splineDraftPts = [];
+    updateSplineFinishButton();
+    await commitSplineToSketchDoc(pts, autoClose);
+  }
   if (!sketchDoc || !sketchDoc.entities.length) {
     document.getElementById('pick-hud').textContent = 'Zuerst mindestens eine geschlossene Kontur zeichnen';
     return;
@@ -3080,6 +3298,7 @@ function renderUI() {
     row.append(grip, cb, code, lbl, del);
 
     row.onclick = (e) => {
+      if (performance.now() < treeSuppressClickUntil) return;
       hideContextMenu();
       if (e.shiftKey && lastClickedFeatureIdx !== null) {
         const lo = Math.min(lastClickedFeatureIdx, idx), hi = Math.max(lastClickedFeatureIdx, idx);
@@ -3106,6 +3325,7 @@ function renderUI() {
     };
     row.oncontextmenu = (e) => {
       e.preventDefault(); e.stopPropagation();
+      clearTreeLongPress();
       if (!selectedFeatureIds.has(f.id)) {
         selectedFeatureIds.clear(); selectedFeatureIds.add(f.id);
       }
@@ -3115,7 +3335,37 @@ function renderUI() {
       updateManipHandle();
       openFeatureContextMenu(e.clientX, e.clientY, f, idx);
     };
+    row.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch' || e.target.closest('input, button')) return;
+      if (activeTouchPointers.size > 1) { clearTreeLongPress(); return; }
+      clearTreeLongPress();
+      const sx = e.clientX, sy = e.clientY, pid = e.pointerId;
+      treeLongPressStart = { id: pid, x: sx, y: sy };
+      treeLongPressTimer = setTimeout(() => {
+        treeLongPressTimer = null;
+        if (!treeLongPressStart || treeLongPressStart.id !== pid || activeTouchPointers.size > 1) return;
+        treeSuppressClickUntil = performance.now() + 500;
+        if (!selectedFeatureIds.has(f.id)) {
+          selectedFeatureIds.clear(); selectedFeatureIds.add(f.id);
+        }
+        selectedFeatureId = f.id;
+        lastClickedFeatureIdx = idx;
+        renderUI();
+        updateManipHandle();
+        openFeatureContextMenu(sx, sy, f, idx);
+      }, LONG_PRESS_MS);
+    });
+    row.addEventListener('pointermove', (e) => {
+      if (treeLongPressStart && e.pointerId === treeLongPressStart.id) {
+        if (Math.hypot(e.clientX - treeLongPressStart.x, e.clientY - treeLongPressStart.y) > LONG_PRESS_MOVE_PX) {
+          clearTreeLongPress();
+        }
+      }
+    });
+    row.addEventListener('pointerup', clearTreeLongPress);
+    row.addEventListener('pointercancel', clearTreeLongPress);
     row.ondragstart = (e) => {
+      clearTreeLongPress();
       dragFeatureId = f.id;
       row.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
@@ -3212,28 +3462,126 @@ function addParamControl(container, label, val, min, max, step, unit, onChange) 
   div.append(hdr, rng); container.appendChild(div);
 }
 
+function addCheckboxControl(container, label, checked, onChange) {
+  const wrap = document.createElement('div');
+  wrap.className = 'prop-field';
+  wrap.style.marginBottom = '6px';
+  const lbl = document.createElement('label');
+  lbl.className = 'chk';
+  const chk = document.createElement('input');
+  chk.type = 'checkbox';
+  chk.checked = Boolean(checked);
+  chk.onchange = () => {
+    pushUndoSnapshot();
+    onChange(chk.checked);
+    pushDocNow();
+  };
+  const sp = document.createElement('span');
+  sp.textContent = label;
+  lbl.append(chk, sp);
+  wrap.appendChild(lbl);
+  container.appendChild(wrap);
+}
+
+function renderEquationsSection(container) {
+  const doc = currentState?.doc;
+  if (!doc) return;
+  doc.parameters = Array.isArray(doc.parameters) ? doc.parameters : [];
+  doc.parameter_bindings = Array.isArray(doc.parameter_bindings) ? doc.parameter_bindings : [];
+
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'margin-top:10px;padding-top:8px;border-top:1px solid var(--border)';
+  const hdr = document.createElement('div');
+  hdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px';
+  const hTitle = document.createElement('span');
+  hTitle.style.cssText = 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-3)';
+  hTitle.textContent = `Gleichungen (${doc.parameters.length})`;
+  const addBtn = document.createElement('button');
+  addBtn.className = 'mini-btn';
+  addBtn.textContent = '+ Gleichung';
+  addBtn.onclick = () => {
+    openInlineInput('Gleichung (Name = Ausdruck):', `D${doc.parameters.length + 1} = 50`, raw => {
+      const idxEq = raw.indexOf('=');
+      if (idxEq <= 0) return;
+      const name = raw.slice(0, idxEq).trim();
+      const expr = raw.slice(idxEq + 1).trim();
+      if (!name || !expr) return;
+      pushUndoSnapshot();
+      const existing = doc.parameters.find(p => p.name === name);
+      if (existing) existing.expr = expr;
+      else doc.parameters.push({ name, expr, unit: 'mm', comment: '' });
+      pushDocNow();
+    });
+  };
+  hdr.append(hTitle, addBtn);
+  wrap.appendChild(hdr);
+
+  doc.parameters.forEach((param, pIdx) => {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:5px;margin-bottom:4px;font-size:11.5px';
+    const nm = document.createElement('span');
+    nm.style.cssText = 'font-family:var(--mono);font-weight:700;color:var(--text)';
+    nm.textContent = `${param.name} =`;
+    const ex = document.createElement('input');
+    ex.type = 'text';
+    ex.className = 'num-input';
+    ex.style.cssText = 'flex:1;width:auto;text-align:left';
+    ex.value = param.expr;
+    ex.onchange = () => {
+      const nextExpr = ex.value.trim();
+      if (nextExpr && nextExpr !== param.expr) {
+        pushUndoSnapshot();
+        param.expr = nextExpr;
+        pushDocNow();
+      }
+    };
+    const delBtn = document.createElement('button');
+    delBtn.className = 'feat-del';
+    delBtn.title = 'Gleichung löschen';
+    delBtn.textContent = '×';
+    delBtn.onclick = () => {
+      pushUndoSnapshot();
+      const removedName = param.name;
+      doc.parameters.splice(pIdx, 1);
+      doc.parameter_bindings = doc.parameter_bindings.filter(b => b.expr.trim() !== removedName);
+      pushDocNow();
+    };
+    row.append(nm, ex, delBtn);
+    wrap.appendChild(row);
+  });
+  container.appendChild(wrap);
+}
+
 function renderProps() {
   const box = document.getElementById('props-body');
   box.innerHTML = '';
   const f = activeFeatureNode();
   if (!f) {
-    box.textContent = 'Wähle eine Ebene oder Bauteilfläche im 3D-Raum zum Skizzieren, oder klicke ein Feature im Modellbaum.';
+    const hint = document.createElement('div');
+    hint.textContent = 'Wähle eine Ebene oder Bauteilfläche im 3D-Raum zum Skizzieren, oder klicke ein Feature im Modellbaum.';
+    box.appendChild(hint);
+    renderEquationsSection(box);
     return;
   }
   const kindKey = featureKindKey(f.kind), k = (f.kind && typeof f.kind === 'object') ? f.kind[kindKey] : null;
   const title = document.createElement('div');
-  title.style.cssText = 'font-weight:700;font-size:12.5px;margin-bottom:10px;color:var(--text);padding-bottom:6px;border-bottom:1px solid var(--border)';
+  title.style.cssText = 'font-weight:700;font-size:12.5px;margin-bottom:8px;color:var(--text);padding-bottom:6px;border-bottom:1px solid var(--border)';
   title.textContent = `${f.name} — ${kindLabelDe(kindKey)}`;
   box.appendChild(title);
+  addCheckboxControl(box, 'Feature unterdrückt', f.suppressed, v => { f.suppressed = v; });
 
   if (kindKey === 'DeepHeal') {
     const info = document.createElement('div');
     info.style.cssText = 'font-size:11px;color:var(--text-3);line-height:1.45';
     info.textContent = 'Automatische mehrstufige Geometrieheilung (Toleranz-Fix, Flächen-Nähen & Solid-Rekonstruktion).';
     box.appendChild(info);
+    renderEquationsSection(box);
     return;
   }
-  if (!k) return;
+  if (!k) {
+    renderEquationsSection(box);
+    return;
+  }
 
   if (kindKey === 'Sketch') {
     k.plane.angle_deg = k.plane.angle_deg || 0;
@@ -3266,19 +3614,76 @@ function renderProps() {
     });
   } else if (kindKey === 'ExtrudeBoss' || kindKey === 'ExtrudeCut') {
     addParamControl(box, 'Tiefe / Höhe', k.depth_mm, 2, 160, 1, 'mm', v => k.depth_mm = v);
-    const revBtn = document.createElement('button');
-    revBtn.className = 'mini-btn' + (k.reverse ? ' red' : '');
-    revBtn.textContent = k.reverse ? 'Richtung umgekehrt' : 'Richtung umkehren';
-    revBtn.onclick = () => { k.reverse = !k.reverse; pushDocNow(); };
-    box.appendChild(revBtn);
+    if (kindKey === 'ExtrudeCut') {
+      addCheckboxControl(box, 'Durch alles', k.through_all, v => { k.through_all = v; });
+    }
+    addCheckboxControl(box, 'Symmetrisch (Mittig)', k.symmetric, v => { k.symmetric = v; });
+    addCheckboxControl(box, 'Richtung umkehren', k.reverse, v => { k.reverse = v; });
   } else if (kindKey === 'HoleWizard') {
+    const isoSizes = [
+      ['M3', 3.4, 2.5], ['M4', 4.5, 3.3], ['M5', 5.5, 4.2], ['M6', 6.6, 5.0],
+      ['M8', 9.0, 6.8], ['M10', 11.0, 8.5], ['M12', 13.5, 10.2], ['M16', 17.5, 14.0], ['M20', 22.0, 17.5],
+    ];
+    const stdWrap = document.createElement('div'); stdWrap.className = 'prop-field';
+    const stdLbl = document.createElement('div'); stdLbl.className = 'prop-hdr'; stdLbl.innerHTML = '<span>ISO-Norm / Größe</span>';
+    const stdRow = document.createElement('div'); stdRow.style.cssText = 'display:flex;gap:4px';
+    const stdSel = document.createElement('select'); stdSel.className = 'cad-select'; stdSel.style.cssText = 'flex:1;padding:3px 5px;font-size:11.5px';
+    [['clearance', 'ISO 273 Durchgang'], ['tap', 'ISO 261 Gewinde']].forEach(([val, txt]) => {
+      const o = document.createElement('option'); o.value = val; o.textContent = txt; stdSel.appendChild(o);
+    });
+    stdSel.value = k.thread_designation ? 'tap' : 'clearance';
+    const sizeSel = document.createElement('select'); sizeSel.className = 'cad-select'; sizeSel.style.cssText = 'width:76px;padding:3px 5px;font-size:11.5px';
+    const customOpt = document.createElement('option'); customOpt.value = ''; customOpt.textContent = 'Frei'; sizeSel.appendChild(customOpt);
+    isoSizes.forEach(([mName]) => {
+      const o = document.createElement('option'); o.value = mName; o.textContent = mName; sizeSel.appendChild(o);
+    });
+    const matchedIso = isoSizes.find(([mName, clrD, tapD]) =>
+      k.thread_designation === mName || Math.abs(k.diameter_mm - clrD) < 0.05 || Math.abs(k.diameter_mm - tapD) < 0.05
+    );
+    sizeSel.value = matchedIso ? matchedIso[0] : '';
+    const applyHoleStandard = () => {
+      const entry = isoSizes.find(x => x[0] === sizeSel.value) || isoSizes[3];
+      pushUndoSnapshot();
+      if (stdSel.value === 'tap') {
+        k.diameter_mm = entry[2];
+        k.thread_designation = entry[0];
+      } else {
+        k.diameter_mm = entry[1];
+        k.thread_designation = null;
+        k.modeled_thread_3d = false;
+      }
+      pushDocNow();
+    };
+    stdSel.onchange = applyHoleStandard;
+    sizeSel.onchange = () => { if (sizeSel.value) applyHoleStandard(); };
+    stdRow.append(stdSel, sizeSel);
+    stdWrap.append(stdLbl, stdRow);
+    box.appendChild(stdWrap);
+
     const presets = document.createElement('div'); presets.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px';
     [['M6', 6.6], ['M8', 9.0], ['M10', 11.0], ['M12', 13.5], ['M16', 17.5]].forEach(([lbl, d]) => {
       const b = document.createElement('button'); b.className = 'mini-btn'; b.textContent = lbl;
-      b.onclick = () => { k.diameter_mm = d; pushDocNow(); }; presets.appendChild(b);
+      b.onclick = () => {
+        pushUndoSnapshot();
+        if (stdSel.value === 'tap') {
+          const entry = isoSizes.find(x => x[0] === lbl);
+          k.diameter_mm = entry ? entry[2] : d;
+          k.thread_designation = lbl;
+        } else {
+          k.diameter_mm = d;
+          k.thread_designation = null;
+        }
+        pushDocNow();
+      };
+      presets.appendChild(b);
     });
     box.appendChild(presets);
     addParamControl(box, 'Bohrungs-Ø', k.diameter_mm, 2, 80, 0.5, 'mm', v => k.diameter_mm = v);
+    addParamControl(box, 'Tiefe', k.depth_mm, 1, 200, 1, 'mm', v => k.depth_mm = v);
+    addCheckboxControl(box, 'Durch alles', k.through_all, v => { k.through_all = v; });
+    if (k.thread_designation) {
+      addCheckboxControl(box, '3D-Gewinde modellieren', k.modeled_thread_3d, v => { k.modeled_thread_3d = v; });
+    }
     addParamControl(box, 'Position X', k.x_mm, -80, 80, 1, 'mm', v => k.x_mm = v);
     addParamControl(box, 'Position Y', k.y_mm, -80, 80, 1, 'mm', v => k.y_mm = v);
     addParamControl(box, 'Flachsenkung Ø', k.counterbore_dia_mm, 0, 90, 0.5, 'mm', v => k.counterbore_dia_mm = v);
@@ -3288,6 +3693,7 @@ function renderProps() {
     addParamControl(box, 'Bohrungs-Ø', k.hole_dia_mm, 2, 30, 0.5, 'mm', v => k.hole_dia_mm = v);
     addParamControl(box, 'Anzahl', k.count, 2, 16, 1, 'Stk', v => k.count = Math.round(v));
     addParamControl(box, 'Startwinkel', k.start_angle_deg, 0, 90, 5, '°', v => k.start_angle_deg = v);
+    addCheckboxControl(box, 'Durch alles', k.through_all, v => { k.through_all = v; });
   } else if (kindKey === 'Fillet' || kindKey === 'Chamfer') {
     if (kindKey === 'Fillet') addParamControl(box, 'Radius', k.radius_mm, 0.2, 6.0, 0.1, 'mm', v => k.radius_mm = v);
     else addParamControl(box, 'Abstand (45°)', k.distance_mm, 0.2, 6.0, 0.1, 'mm', v => k.distance_mm = v);
@@ -3348,10 +3754,12 @@ function renderProps() {
     addParamControl(box, 'Mitte Ø', k.mid_dia_mm, 10, 200, 1, 'mm', v => k.mid_dia_mm = v);
     addParamControl(box, 'Oben Ø', k.top_dia_mm, 10, 200, 1, 'mm', v => k.top_dia_mm = v);
     addParamControl(box, 'Höhe', k.height_mm, 10, 200, 1, 'mm', v => k.height_mm = v);
+    addCheckboxControl(box, 'Regelfläche (Ruled)', k.ruled, v => { k.ruled = v; });
   } else if (kindKey === 'RevolveBoss') {
     addParamControl(box, 'Drehwinkel', k.angle_deg, 15, 360, 5, '°', v => k.angle_deg = v);
   } else if (kindKey === 'MirrorBody') {
     addParamControl(box, 'Spiegelebene', k.plane.offset_mm, -100, 100, 1, 'mm', v => k.plane.offset_mm = v);
+    addCheckboxControl(box, 'Volumen verschmelzen', k.fuse, v => { k.fuse = v; });
   } else if (kindKey === 'SweepPipe') {
     addParamControl(box, 'Außen-Ø', k.outer_dia_mm, 3, 50, 0.5, 'mm', v => k.outer_dia_mm = v);
     addParamControl(box, 'Wandstärke', k.wall_mm, 0, 10, 0.5, 'mm', v => k.wall_mm = v);
@@ -3359,11 +3767,7 @@ function renderProps() {
       addParamControl(box, 'Bogen Z', k.spine_points[1][2], -35, 35, 1, 'mm', v => k.spine_points[1][2] = v);
       addParamControl(box, 'Höhe Y', k.spine_points[1][1], 5, 80, 1, 'mm', v => { k.spine_points.forEach(p => p[1] = v); });
     }
-    const cutBtn = document.createElement('button');
-    cutBtn.className = 'mini-btn' + (k.cut ? ' red' : '');
-    cutBtn.textContent = k.cut ? 'Modus: Kanal ausschneiden' : 'Modus: Rohr hinzufügen';
-    cutBtn.onclick = () => { k.cut = !k.cut; pushDocNow(); };
-    box.appendChild(cutBtn);
+    addCheckboxControl(box, 'Kanal ausschneiden', k.cut, v => { k.cut = v; });
   } else if (kindKey === 'Draft') {
     addParamControl(box, 'Formschräge', k.angle_deg, -20, 20, 0.5, '°', v => k.angle_deg = v);
     addParamControl(box, 'Neutrale Ebene', k.neutral_plane.offset_mm, -50, 80, 1, 'mm', v => k.neutral_plane.offset_mm = v);
@@ -3372,9 +3776,9 @@ function renderProps() {
     addParamControl(box, 'Rippen-Höhe', k.height_mm, 2, 60, 1, 'mm', v => k.height_mm = v);
     addParamControl(box, 'Ebenen-Höhe', k.plane.offset_mm, 0, 100, 1, 'mm', v => k.plane.offset_mm = v);
   } else if (kindKey === 'LinearPattern') {
-    addParamControl(box, 'Anzahl X', k.count_x, 1, 6, 1, 'Stk', v => k.count_x = Math.round(v));
+    addParamControl(box, 'Anzahl X', k.count_x, 1, 16, 1, 'Stk', v => k.count_x = Math.round(v));
     addParamControl(box, 'Abstand X', k.spacing_x_mm, 10, 160, 2, 'mm', v => k.spacing_x_mm = v);
-    addParamControl(box, 'Anzahl Z', k.count_z, 1, 6, 1, 'Stk', v => k.count_z = Math.round(v));
+    addParamControl(box, 'Anzahl Z', k.count_z, 1, 16, 1, 'Stk', v => k.count_z = Math.round(v));
     addParamControl(box, 'Abstand Z', k.spacing_z_mm, 10, 160, 2, 'mm', v => k.spacing_z_mm = v);
   } else if (kindKey === 'CircularBodyPattern') {
     const axes = currentState.doc.features.filter(x => x.kind.RefAxis && x.id !== f.id);
@@ -3390,17 +3794,20 @@ function renderProps() {
       sel.appendChild(o);
     });
     sel.value = k.axis_ref ? String(k.axis_ref) : '';
-    sel.onchange = () => { k.axis_ref = sel.value ? Number(sel.value) : null; pushDocNow(); };
+    sel.onchange = () => { pushUndoSnapshot(); k.axis_ref = sel.value ? Number(sel.value) : null; pushDocNow(); };
     selWrap.append(selLbl, sel); box.appendChild(selWrap);
-    addParamControl(box, 'Anzahl', k.count, 2, 12, 1, 'Stk', v => k.count = Math.round(v));
+    addParamControl(box, 'Anzahl', k.count, 2, 24, 1, 'Stk', v => k.count = Math.round(v));
     addParamControl(box, 'Winkel', k.total_angle_deg, 60, 360, 15, '°', v => k.total_angle_deg = v);
+  } else if (kindKey === 'CurveDrivenPattern') {
+    addParamControl(box, 'Anzahl', k.count, 2, 32, 1, 'Stk', v => k.count = Math.round(v));
+    addCheckboxControl(box, 'Tangential ausrichten', k.align_tangent, v => { k.align_tangent = v; });
   } else if (kindKey === 'RefPlane') {
     k.plane.angle_deg = k.plane.angle_deg || 0;
     const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:4px;margin-bottom:8px';
     [['Front','Vorne'],['Top','Oben'],['Right','Rechts']].forEach(([b, lbl]) => {
       const bt = document.createElement('button'); bt.className = 'mini-btn' + (k.plane.base === b ? ' red' : '');
       bt.textContent = lbl; bt.style.flex = '1';
-      bt.onclick = () => { k.plane.base = b; pushDocNow(); };
+      bt.onclick = () => { pushUndoSnapshot(); k.plane.base = b; pushDocNow(); };
       row.appendChild(bt);
     });
     box.appendChild(row);
@@ -3419,7 +3826,7 @@ function renderProps() {
       const active = Math.abs(k.direction[0]-vec[0]) < 1e-3 && Math.abs(k.direction[1]-vec[1]) < 1e-3 && Math.abs(k.direction[2]-vec[2]) < 1e-3;
       const bt = document.createElement('button'); bt.className = 'mini-btn' + (active ? ' red' : '');
       bt.textContent = lbl; bt.style.flex = '1';
-      bt.onclick = () => { k.direction = [...vec]; pushDocNow(); };
+      bt.onclick = () => { pushUndoSnapshot(); k.direction = [...vec]; pushDocNow(); };
       row.appendChild(bt);
     });
     box.appendChild(row);
@@ -3448,23 +3855,15 @@ function renderProps() {
     const txtInp = document.createElement('input');
     txtInp.type = 'text'; txtInp.value = k.text || ''; txtInp.maxLength = 64;
     txtInp.style.cssText = 'width:100%;height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font-size:12px';
-    txtInp.onchange = () => { k.text = txtInp.value; pushDocNow(); };
+    txtInp.onchange = () => { pushUndoSnapshot(); k.text = txtInp.value; pushDocNow(); };
     txtWrap.append(txtLbl, txtInp); box.appendChild(txtWrap);
     addParamControl(box, 'Texthöhe', k.height_mm, 1, 100, 0.5, 'mm', v => k.height_mm = v);
     addParamControl(box, 'Tiefe / Höhe', k.depth_mm, 0.1, 20, 0.1, 'mm', v => k.depth_mm = v);
     addParamControl(box, 'Abstand', k.spacing_mm ?? 1.5, 0, 20, 0.1, 'mm', v => k.spacing_mm = v);
-    const embBtn = document.createElement('button');
-    embBtn.className = 'mini-btn' + (k.emboss ? ' red' : '');
-    embBtn.textContent = k.emboss ? 'Modus: Erhaben (Prägung)' : 'Modus: Vertieft (Gravur)';
-    embBtn.onclick = () => { k.emboss = !k.emboss; pushDocNow(); };
-    box.appendChild(embBtn);
+    addCheckboxControl(box, 'Erhaben (Prägung)', k.emboss, v => { k.emboss = v; });
   } else if (kindKey === 'ThickenSurface') {
     addParamControl(box, 'Wanddicke', k.thickness_mm, 0.1, 50, 0.2, 'mm', v => k.thickness_mm = v);
-    const sideBtn = document.createElement('button');
-    sideBtn.className = 'mini-btn' + (k.both_sides ? ' red' : '');
-    sideBtn.textContent = k.both_sides ? 'Beidseitig (Symmetrisch)' : 'Einseitig';
-    sideBtn.onclick = () => { k.both_sides = !k.both_sides; pushDocNow(); };
-    box.appendChild(sideBtn);
+    addCheckboxControl(box, 'Beidseitig (Symmetrisch)', k.both_sides, v => { k.both_sides = v; });
   } else if (kindKey === 'FillPatch') {
     addParamControl(box, 'Dicke', k.thickness_mm, 0.1, 50, 0.2, 'mm', v => k.thickness_mm = v);
     const info = document.createElement('div');
@@ -3472,6 +3871,7 @@ function renderProps() {
     info.textContent = `3D-Randpunkte: ${(k.boundary_3d || []).length}`;
     box.appendChild(info);
   }
+  renderEquationsSection(box);
 }
 
 function edgeSig(em) {
@@ -3551,12 +3951,23 @@ function showContextMenu(x, y, title, items) {
     }
     ctxMenu.appendChild(btn);
   }
+  ctxMenu.style.left = '0px';
+  ctxMenu.style.top = '0px';
   ctxMenu.style.display = 'block';
-  const mw = ctxMenu.offsetWidth || 215, mh = ctxMenu.offsetHeight || 220;
-  ctxMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - mw - 8))}px`;
-  ctxMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - mh - 8))}px`;
+  ctxOpenedAt = performance.now();
+  const rect = ctxMenu.getBoundingClientRect();
+  const mw = rect.width || ctxMenu.offsetWidth || 215;
+  const mh = rect.height || ctxMenu.offsetHeight || 220;
+  const maxLeft = Math.max(8, window.innerWidth - mw - 8);
+  const maxTop = Math.max(8, window.innerHeight - mh - 8);
+  ctxMenu.style.left = `${Math.max(8, Math.min(x, maxLeft))}px`;
+  ctxMenu.style.top = `${Math.max(8, Math.min(y, maxTop))}px`;
 }
-document.addEventListener('click', e => { if (!ctxMenu.contains(e.target)) hideContextMenu(); });
+document.addEventListener('click', e => {
+  if (performance.now() - ctxOpenedAt < 350 && !ctxMenu.contains(e.target)) return;
+  if (!ctxMenu.contains(e.target)) hideContextMenu();
+});
+document.getElementById('tree').addEventListener('scroll', clearTreeLongPress, { passive: true });
 
 function openFeatureContextMenu(x, y, f, idx) {
   const doc = currentState.doc;
@@ -3581,7 +3992,7 @@ function openFeatureContextMenu(x, y, f, idx) {
     {
       label: 'Hier zurückstellen',
       disabled: targets.length > 1,
-      action: () => { doc.rollback_count = (idx + 1 >= doc.features.length) ? null : (idx + 1); pushDocNow(); },
+      action: () => { pushUndoSnapshot(); doc.rollback_count = (idx + 1 >= doc.features.length) ? null : (idx + 1); pushDocNow(); },
     },
     { sep: true },
     {
@@ -3630,30 +4041,65 @@ function openFeatureContextMenu(x, y, f, idx) {
 // 3D Part, Edge, Face & Direct Manipulation Picking
 let downPos = null;
 renderer.domElement.addEventListener('pointerdown', e => {
+  vpActivePointers.add(e.pointerId);
+  if (vpActivePointers.size > 1) {
+    // Multi-touch pinch-zoom/pan: cancel single-finger pick, manip drag & long-press timer!
+    clearVpLongPress();
+    downPos = null;
+    suppressNextPickUp = true;
+    if (activeManipDrag) {
+      activeManipDrag = null;
+      if (!sketchActive) controls.enabled = true;
+    }
+    return;
+  }
   hideContextMenu();
-  if (e.button !== 0) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
   pointerDownActive = true;
   downPos = { x: e.clientX, y: e.clientY };
-  if (sketchActive || !currentState || !manipPickMeshes.length) return;
-  const rect = renderer.domElement.getBoundingClientRect();
-  const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-  raycaster.setFromCamera(ndc, camera);
-  const hits = raycaster.intersectObjects(manipPickMeshes, false);
-  if (hits.length) {
-    const spec = hits[0].object.userData.manipSpec;
-    if (spec) {
-      pushUndoSnapshot();
-      controls.enabled = false;
-      activeManipDrag = {
-        spec,
-        startT: rayAxisParam(e.clientX, e.clientY, spec.axisOrigin, spec.axisDir),
-        startParam: spec.startVal,
-      };
+
+  let startedManip = false;
+  if (!sketchActive && currentState && manipPickMeshes.length) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObjects(manipPickMeshes, false);
+    if (hits.length) {
+      const spec = hits[0].object.userData.manipSpec;
+      if (spec) {
+        pushUndoSnapshot();
+        controls.enabled = false;
+        activeManipDrag = {
+          spec,
+          startT: rayAxisParam(e.clientX, e.clientY, spec.axisOrigin, spec.axisDir),
+          startParam: spec.startVal,
+        };
+        startedManip = true;
+      }
     }
+  }
+
+  if (e.pointerType === 'touch' && !startedManip && !sketchActive && currentState && vpActivePointers.size === 1) {
+    clearVpLongPress();
+    const sx = e.clientX, sy = e.clientY, pid = e.pointerId;
+    vpLongPressStart = { id: pid, x: sx, y: sy };
+    vpLongPressTimer = setTimeout(() => {
+      vpLongPressTimer = null;
+      if (!vpLongPressStart || vpLongPressStart.id !== pid || vpActivePointers.size !== 1 || activeTouchPointers.size > 1 || sketchActive || activeManipDrag) return;
+      suppressNextPickUp = true;
+      downPos = null;
+      openViewportContextMenu(sx, sy);
+    }, LONG_PRESS_MS);
   }
 });
 
 renderer.domElement.addEventListener('pointermove', e => {
+  if (vpLongPressStart && e.pointerId === vpLongPressStart.id) {
+    if (Math.hypot(e.clientX - vpLongPressStart.x, e.clientY - vpLongPressStart.y) > LONG_PRESS_MOVE_PX) {
+      clearVpLongPress();
+    }
+  }
+  if (vpActivePointers.size > 1) return;
   if (activeManipDrag) {
     const s = activeManipDrag.spec;
     const tNow = rayAxisParam(e.clientX, e.clientY, s.axisOrigin, s.axisDir);
@@ -3683,16 +4129,28 @@ renderer.domElement.addEventListener('pointermove', e => {
   updateHoverHighlight(hEdge, hFace);
 });
 
+renderer.domElement.addEventListener('pointercancel', e => {
+  vpActivePointers.delete(e.pointerId);
+  clearVpLongPress();
+  if (vpActivePointers.size === 0) pointerDownActive = false;
+  downPos = null;
+  activeManipDrag = null;
+  if (!sketchActive) controls.enabled = true;
+});
+
 renderer.domElement.addEventListener('pointerup', e => {
-  pointerDownActive = false;
+  vpActivePointers.delete(e.pointerId);
+  clearVpLongPress();
+  if (vpActivePointers.size === 0) pointerDownActive = false;
   if (activeManipDrag) {
-    controls.enabled = true;
+    if (!sketchActive) controls.enabled = true;
     activeManipDrag = null;
     suppressNextPickUp = true;
     pushDocNow();
     return;
   }
-  if (e.button !== 0 || suppressNextPickUp) { suppressNextPickUp = false; return; }
+  if (vpActivePointers.size > 0) return;
+  if ((e.pointerType === 'mouse' && e.button !== 0) || suppressNextPickUp) { suppressNextPickUp = false; return; }
   if (sketchActive || !downPos || !currentState) return;
   if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 7) return;
 
@@ -3799,10 +4257,18 @@ renderer.domElement.addEventListener('pointerup', e => {
         if (fmeta.is_planar) {
           const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid;
           let base = 'Top', off = cy;
-          if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) { base = 'Top'; off = cy; }
-          else if (Math.abs(nz) >= Math.abs(nx)) { base = 'Front'; off = cz; }
-          else { base = 'Right'; off = cx; }
-          selectWorkPlane(base, Math.round(off * 10) / 10, `Fläche #${fid} (${fmtDe(off,1)} mm)`);
+          if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) {
+            if (ny < 0) { base = 'Bottom'; off = -cy; }
+            else { base = 'Top'; off = cy; }
+          } else if (Math.abs(nz) >= Math.abs(nx)) {
+            if (nz < 0) { base = 'Back'; off = -cz; }
+            else { base = 'Front'; off = cz; }
+          } else {
+            if (nx < 0) { base = 'Left'; off = -cx; }
+            else { base = 'Right'; off = cx; }
+          }
+          const roff = Math.round(off * 10) / 10;
+          selectWorkPlane(base, roff, `Fläche #${fid} (${fmtDe(roff, 1)} mm)`);
           hud.textContent = `Ebene Fläche #${fid} · ${fmtDe(fmeta.area_mm2, 0)} mm²`;
         } else {
           hud.textContent = fmeta.is_cylindrical
@@ -3828,16 +4294,15 @@ renderer.domElement.addEventListener('pointerup', e => {
   }
 });
 
-renderer.domElement.addEventListener('contextmenu', e => {
-  e.preventDefault();
+function openViewportContextMenu(clientX, clientY) {
   if (sketchActive || !currentState) return;
-  const edgeId = pick3DEdge(e.clientX, e.clientY, 11);
+  const edgeId = pick3DEdge(clientX, clientY, 11);
   if (edgeId) {
     if (!selectedEdgeIds.has(edgeId)) {
       selectedEdgeIds.clear(); selectedFaceIds.clear(); selectedEdgeIds.add(edgeId);
       updateHighlightedEdgeMesh([...selectedEdgeIds]); updateHighlightedFaceMesh([]);
     }
-    showContextMenu(e.clientX, e.clientY, `Kante #${edgeId} (${selectedEdgeIds.size} aktiv)`, [
+    showContextMenu(clientX, clientY, `Kante #${edgeId} (${selectedEdgeIds.size} aktiv)`, [
       { label: 'Verrundung (R1,0)', action: () => document.getElementById('btn-add-fillet').click() },
       { label: 'Fase (1,0 mm)', action: () => document.getElementById('btn-add-chamfer').click() },
       { sep: true },
@@ -3847,7 +4312,7 @@ renderer.domElement.addEventListener('contextmenu', e => {
   }
 
   const rect = renderer.domElement.getBoundingClientRect();
-  const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   if (solidMesh && solidMesh.visible) {
     const hits = raycaster.intersectObject(solidMesh);
@@ -3877,7 +4342,7 @@ renderer.domElement.addEventListener('contextmenu', e => {
         const [rawHx, rawHy] = worldToPlaneUV(holePlane, new THREE.Vector3(cx, cy, cz));
         const hx = Math.round(rawHx * 10) / 10, hy = Math.round(rawHy * 10) / 10;
         const lbl = `Fläche #${fid} (${fmtDe(roff, 1)} mm)`;
-        showContextMenu(e.clientX, e.clientY, `Ebene Fläche #${fid}`, [
+        showContextMenu(clientX, clientY, `Ebene Fläche #${fid}`, [
           { label: 'Auf Fläche skizzieren', key: 'S', action: () => { selectWorkPlane(base, roff, lbl); enterSketchMode(selectedWorkPlane); } },
           { label: 'Bezugsebene auf Fläche', action: () => addFeature(`Bezugsebene #${fid}`, { RefPlane: { plane: { base, offset_mm: roff, angle_deg: 0 } } }) },
           { label: 'Senkrecht auf Fläche blicken', action: () => { selectWorkPlane(base, roff, lbl); snapCameraNormalTo(selectedWorkPlane); } },
@@ -3888,12 +4353,12 @@ renderer.domElement.addEventListener('contextmenu', e => {
           { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
         ]);
       } else if (fmeta?.is_cylindrical) {
-        showContextMenu(e.clientX, e.clientY, `Zylinderfläche #${fid} · Ø${fmtDe(fmeta.radius_mm * 2, 1)} mm`, [
+        showContextMenu(clientX, clientY, `Zylinderfläche #${fid} · Ø${fmtDe(fmeta.radius_mm * 2, 1)} mm`, [
           { label: 'Bezugsachse aus Zylinder', action: () => addFeature(`Achse Ø${fmtDe(fmeta.radius_mm * 2, 1)}`, { RefAxis: { origin: [...fmeta.centroid], direction: [...fmeta.normal] } }) },
           { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
         ]);
       } else {
-        showContextMenu(e.clientX, e.clientY, `Fläche #${fid}`, [
+        showContextMenu(clientX, clientY, `Fläche #${fid}`, [
           { label: 'Wandung (Fläche öffnen)', action: () => document.getElementById('btn-add-shell').click() },
           { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
         ]);
@@ -3902,7 +4367,7 @@ renderer.domElement.addEventListener('contextmenu', e => {
     }
   }
 
-  showContextMenu(e.clientX, e.clientY, 'Viewport', [
+  showContextMenu(clientX, clientY, 'Viewport', [
     { label: 'Einpassen (Fit)', key: 'F', action: fitCamera },
     { label: 'Isometrisch', key: '7', action: () => setView(1, 0.78, 1) },
     { label: showPlanes ? 'Ebenen ausblenden' : 'Ebenen einblenden', key: 'P', action: () => document.getElementById('v-planes').click() },
@@ -3910,6 +4375,12 @@ renderer.domElement.addEventListener('contextmenu', e => {
     { sep: true },
     { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
   ]);
+}
+
+renderer.domElement.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  clearVpLongPress();
+  openViewportContextMenu(e.clientX, e.clientY);
 });
 
 // UI Wiring
@@ -3928,6 +4399,7 @@ btnHideUi.onclick = () => {
 document.getElementById('fl-boss').onclick = () => commitSketchAndFeature('boss');
 document.getElementById('fl-cut').onclick = () => commitSketchAndFeature('cut');
 document.getElementById('fl-undo').onclick = () => document.getElementById('sk-undo').click();
+document.getElementById('fl-finish-spline').onclick = finishActiveSplineOpen;
 
 document.querySelectorAll('.plane-item').forEach(r => { r.onclick = () => selectWorkPlane(r.dataset.plane, 0); });
 document.querySelectorAll('[data-sketch-plane]').forEach(btn => {
@@ -3938,13 +4410,15 @@ document.getElementById('btn-start-sketch').onclick = () => enterSketchMode(sele
 document.getElementById('btn-top-sketch').onclick = () => enterSketchMode(selectedWorkPlane);
 document.getElementById('btn-sketch-selected').onclick = () => enterSketchMode(selectedWorkPlane);
 
-['circle', 'rect', 'slot', 'poly', 'dim', 'trim', 'orbit'].forEach(t => {
-  document.getElementById(`sk-tool-${t}`).onclick = () => setSketchTool(t);
+['circle', 'rect', 'slot', 'poly', 'spline', 'dim', 'trim', 'orbit'].forEach(t => {
+  const el = document.getElementById(`sk-tool-${t}`);
+  if (el) el.onclick = () => setSketchTool(t);
 });
 document.getElementById('sk-normal-to').onclick = () => snapCameraNormalTo(sketchPlane);
 document.getElementById('sk-close-poly').onclick = async () => {
-  if (polyDraftPts.length >= 3) { await commitPolygonToSketchDoc(polyDraftPts); polyDraftPts = []; }
+  if (polyDraftPts.length >= 3) { const pts = polyDraftPts; polyDraftPts = []; await commitPolygonToSketchDoc(pts); }
 };
+document.getElementById('sk-finish-spline').onclick = finishActiveSplineOpen;
 document.getElementById('sk-op-offset').onclick = () => {
   openInlineInput('Offset-Abstand (mm):', '5', async raw => {
     const v = parseFloat(raw.replace(',', '.'));
@@ -3984,7 +4458,10 @@ document.getElementById('sk-quick-add').onclick = () => {
   }
 };
 document.getElementById('sk-undo').onclick = async () => {
-  if (polyDraftPts.length) {
+  if (splineDraftPts.length) {
+    splineDraftPts.pop();
+    updateSplineFinishButton();
+  } else if (polyDraftPts.length) {
     polyDraftPts.pop();
   } else if (sketchUndoStack.length) {
     sketchDoc = JSON.parse(sketchUndoStack.pop());
@@ -3994,6 +4471,8 @@ document.getElementById('sk-undo').onclick = async () => {
     const removedIds = new Set();
     if (popped?.Circle) {
       removedIds.add(popped.Circle.id);
+    } else if (popped?.Spline) {
+      removedIds.add(popped.Spline.id);
     } else if (popped?.Line) {
       removedIds.add(popped.Line.id);
     } else if (popped?.Point) {
@@ -4013,9 +4492,9 @@ document.getElementById('sk-finish-cut').onclick = () => commitSketchAndFeature(
 document.getElementById('sk-finish-revolve').onclick = () => commitSketchAndFeature('revolve');
 document.getElementById('sk-cancel').onclick = exitSketchMode;
 
-document.getElementById('btn-rb-up').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur > 0) { currentState.doc.rollback_count = cur - 1; pushDocNow(); } };
-document.getElementById('btn-rb-down').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur < n) { currentState.doc.rollback_count = (cur + 1 >= n) ? null : (cur + 1); pushDocNow(); } };
-document.getElementById('btn-rb-end').onclick = () => { currentState.doc.rollback_count = null; pushDocNow(); };
+document.getElementById('btn-rb-up').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur > 0) { pushUndoSnapshot(); currentState.doc.rollback_count = cur - 1; pushDocNow(); } };
+document.getElementById('btn-rb-down').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur < n) { pushUndoSnapshot(); currentState.doc.rollback_count = (cur + 1 >= n) ? null : (cur + 1); pushDocNow(); } };
+document.getElementById('btn-rb-end').onclick = () => { if (currentState.doc.rollback_count != null) { pushUndoSnapshot(); currentState.doc.rollback_count = null; pushDocNow(); } };
 
 function addFeature(name, kind) {
   pushUndoSnapshot();
@@ -4152,7 +4631,7 @@ async function loadPreset(ep) {
   selectedFeatureId = null; selectedFeatureIds.clear();
   clearGeometrySelection();
   docUndoStack.length = 0; docRedoStack.length = 0; updateUndoButtons();
-  const r = await fetch(ep, { method: 'POST' });
+  const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
   if (!r.ok || reqSeq !== presetReqSeq || myDocSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return false;
   const data = await r.json();
   if (reqSeq !== presetReqSeq || myDocSeq !== docReqSeq) return false;
@@ -4225,12 +4704,29 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redoDoc(); return; }
+  if (e.key === 'Enter' && sketchActive) {
+    if (sketchTool === 'spline' && splineDraftPts.length >= 2) {
+      e.preventDefault();
+      finishActiveSplineOpen();
+      return;
+    }
+    if (sketchTool === 'poly' && polyDraftPts.length >= 3) {
+      e.preventDefault();
+      const pts = polyDraftPts;
+      polyDraftPts = [];
+      commitPolygonToSketchDoc(pts);
+      return;
+    }
+  }
   if (e.key === 'Escape') {
     if (scModal.classList.contains('visible')) { scModal.classList.remove('visible'); return; }
     if (ctxMenu.style.display === 'block') { hideContextMenu(); return; }
     if (sketchActive) {
       if (sketchStartUV || sketchDrag) {
         sketchDrag = null; sketchStartUV = null; sketchStartPid = null; activePointerId = null;
+      } else if (splineDraftPts.length > 0) {
+        splineDraftPts = [];
+        updateSplineFinishButton();
       } else if (polyDraftPts.length > 0) {
         polyDraftPts = [];
       } else {
@@ -4289,6 +4785,8 @@ async function loadAssembly(url, method = 'GET', body = null) {
   if (body !== null) {
     opts.headers = { 'Content-Type': 'application/json' };
     opts.body = JSON.stringify(body);
+  } else if (method === 'POST') {
+    opts.headers = { 'Content-Type': 'application/json' };
   }
   const r = await fetch(url, opts);
   if (!r.ok) return;

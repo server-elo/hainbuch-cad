@@ -73,9 +73,9 @@ const SHAFT_EI_S_SUB: [i32; 22] = [
 ];
 
 fn sub_diameter_band_index(nominal_mm: f64) -> Result<usize, String> {
-    if !nominal_mm.is_finite() || nominal_mm <= 0.0 || nominal_mm > 500.0 {
+    if !nominal_mm.is_finite() || !(1.0..=500.0).contains(&nominal_mm) {
         return Err(format!(
-            "ISO-286-Nenndurchmesser muss in (0, 500] mm liegen (erhalten: {nominal_mm})"
+            "ISO-286-Nenndurchmesser muss in [1, 500] mm liegen (erhalten: {nominal_mm})"
         ));
     }
     for (idx, &upper) in SUB_DIA_UPPER_BOUNDS.iter().enumerate() {
@@ -200,9 +200,9 @@ pub struct Iso286FitResult {
 }
 
 fn diameter_band_index(nominal_mm: f64) -> Result<usize, String> {
-    if !nominal_mm.is_finite() || nominal_mm <= 0.0 || nominal_mm > 500.0 {
+    if !nominal_mm.is_finite() || !(1.0..=500.0).contains(&nominal_mm) {
         return Err(format!(
-            "ISO-286-Nenndurchmesser muss in (0, 500] mm liegen (erhalten: {nominal_mm})"
+            "ISO-286-Nenndurchmesser muss in [1, 500] mm liegen (erhalten: {nominal_mm})"
         ));
     }
     for (idx, &ub) in DIA_UPPER_BOUNDS.iter().enumerate() {
@@ -299,8 +299,9 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
         },
         Iso286FeatureKind::Hole => {
             // Exact ISO 286-1 Table 3 Delta = IT_n - IT_{n-1}:
-            // - Applies to K, M, N for grades IT3..=IT8 (including IT5 via IT4_UM)
-            // - Applies to P, R, S ONLY for grades IT3..=IT7 (NOT IT8!)
+            // - For nominal diameters <= 3 mm (`band == 0`), Delta = 0 for all hole zones!
+            // - Above 3 mm: applies to K, M, N for grades IT3..=IT8 (including IT5 via IT4_UM)
+            // - Above 3 mm: applies to P, R, S ONLY for grades IT3..=IT7 (NOT IT8!)
             let it_prev = if parsed.grade == 5 {
                 IT4_UM[band] as f64
             } else if parsed.grade >= 6 {
@@ -308,12 +309,12 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
             } else {
                 0.0
             };
-            let delta_kmn = if (5..=8).contains(&parsed.grade) {
+            let delta_kmn = if band > 0 && (5..=8).contains(&parsed.grade) {
                 it - it_prev
             } else {
                 0.0
             };
-            let delta_prs = if (5..=7).contains(&parsed.grade) {
+            let delta_prs = if band > 0 && (5..=7).contains(&parsed.grade) {
                 it - it_prev
             } else {
                 0.0
@@ -565,5 +566,19 @@ mod tests {
         let js7 = evaluate_iso286(30.0, "JS7").expect("30 JS7");
         assert!((js7.upper_um - 10.0).abs() < 1e-6);
         assert!((js7.lower_um - (-10.0)).abs() < 1e-6);
+
+        // ISO 286-1 Table 3: for nominal_mm <= 3.0 (band == 0), Delta = 0 for all K..S zones!
+        let k7_small = evaluate_iso286(2.5, "K7").expect("2.5 K7");
+        assert!((k7_small.upper_um - 0.0).abs() < 1e-6);
+        assert!((k7_small.lower_um - (-10.0)).abs() < 1e-6);
+        let m7_small = evaluate_iso286(3.0, "M7").expect("3.0 M7");
+        assert!((m7_small.upper_um - (-2.0)).abs() < 1e-6);
+        assert!((m7_small.lower_um - (-12.0)).abs() < 1e-6);
+        let p7_small = evaluate_iso286(3.0, "P7").expect("3.0 P7");
+        assert!((p7_small.upper_um - (-6.0)).abs() < 1e-6);
+        assert!((p7_small.lower_um - (-16.0)).abs() < 1e-6);
+
+        // Out-of-table sub-1mm diameters (< 1.0 mm) must be rejected cleanly
+        assert!(evaluate_iso286(0.5, "d6").is_err());
     }
 }

@@ -51,9 +51,9 @@ fn require_flag_value<'a>(
     flag: &str,
 ) -> Result<&'a str, String> {
     match args.get(*i + 1) {
-        Some(v) if !v.is_empty() && !v.starts_with('-') => {
+        Some(v) if !v.trim().is_empty() && !v.starts_with('-') => {
             *i += 1;
-            Ok(v.as_str())
+            Ok(v.trim())
         }
         Some(v) if v.starts_with('-') => Err(format!(
             "Missing value for '{flag}' (found flag '{v}' instead)"
@@ -81,10 +81,11 @@ fn parse_mcp_cli_args(args: &[String]) -> Result<McpCliConfig, String> {
             let val = require_flag_value(args, &mut i, "--workspace-root")?;
             cfg.workspace_root = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--workspace-root=") {
-            if val.is_empty() {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
                 return Err("Missing value for '--workspace-root='".to_string());
             }
-            cfg.workspace_root = Some(PathBuf::from(val));
+            cfg.workspace_root = Some(PathBuf::from(trimmed));
         } else if arg == "--no-live-sync" {
             cfg.enable_live_sync = false;
         } else if arg == "--connect" {

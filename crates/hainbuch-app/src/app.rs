@@ -5,7 +5,8 @@ use crate::commands::sketch_cmd::toggle_construction_for_entities;
 use crate::commands::{HolePickStage, PendingFeatureCmd, PendingFeatureType, SketchTool};
 use crate::document::{
     autosave, commit_pdm_revision, extract_pdm_revision_to_temp, init_pdm_repo,
-    inspect_pdm_for_file, BackgroundResult, BackgroundWorker, DocumentController, LiveSyncBridge,
+    inspect_pdm_for_file, inspect_pdm_for_optional_file, BackgroundResult, BackgroundWorker,
+    DocumentController, LiveSyncBridge,
 };
 use crate::ui::dialogs::{draw_dialogs, DialogAction, MeasurePick};
 use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
@@ -195,6 +196,15 @@ fn assembly_doc_references_dir(
     })
 }
 
+fn fresh_drawing_doc_for_part(doc: &PartDocument) -> hainbuch_core::drawing::DrawingDocument {
+    hainbuch_core::drawing::DrawingDocument {
+        title: doc.name.clone(),
+        datum_tags: doc.pmi_datums.clone(),
+        gdt_callouts: doc.pmi_gdt.clone(),
+        ..hainbuch_core::drawing::DrawingDocument::default()
+    }
+}
+
 impl Drop for HainbuchCadApp {
     fn drop(&mut self) {
         self.force_cleanup_all_project_temp_dirs();
@@ -380,6 +390,9 @@ impl HainbuchCadApp {
         };
         if let Some(path) = initial_file {
             app.open_part_or_project_path(&path);
+        } else {
+            app.workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&app.ctrl.doc);
+            app.sync_pmi_from_part_to_drawing();
         }
         app
     }
@@ -391,7 +404,10 @@ impl HainbuchCadApp {
         let mut camera = OrbitCamera::default();
         Self::frame_camera_for_doc(&mut camera, &ctrl);
         let last_published_mesh_rev = ctrl.mesh_revision;
-        let workspaces = EngineeringWorkspaces::default();
+        let mut workspaces = EngineeringWorkspaces::default();
+        workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&ctrl.doc);
+        let mut dimxpert = DimXpertState::default();
+        dimxpert.sync_from_part_doc(&ctrl.doc);
         let last_published_asm_rev = workspaces.assembly.revision;
         let start_plane_pick = ctrl.doc.features.is_empty();
         Self {
@@ -427,7 +443,7 @@ impl HainbuchCadApp {
             tool: ViewportTool::Select,
             tree_state: FeatureManagerState::default(),
             config_state: ConfigManagerState::default(),
-            dimxpert: DimXpertState::default(),
+            dimxpert,
             task_pane: TaskPaneState::default(),
             mouse_gesture: MouseGestureState::default(),
             pending_cmd: None,
@@ -521,9 +537,16 @@ impl HainbuchCadApp {
     }
 
     fn clear_analysis_overlays_keep_temp_dir(&mut self) {
+        self.worker.cancel_current();
         self.workspaces.fem.clear_results();
+        self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
+        self.workspaces.fem.fem_cfg.load_face_ids.clear();
         self.workspaces.cam.clear_results();
+        self.workspaces.cam.cam_cfg.fixtures.clear();
         self.workspaces.drawing.drawing_out = None;
+        self.workspaces.sketch = crate::commands::SketchEditorState::default();
+        self.tree_state = FeatureManagerState::default();
+        self.dimxpert = DimXpertState::default();
         self.featureworks_report = None;
         self.show_featureworks_modal = false;
         self.visual_diff = None;
@@ -539,12 +562,33 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = false;
     }
 
+    fn reset_workspaces_for_standalone_part(&mut self) {
+        self.workspaces.drawing = crate::workspaces::drawing::DrawingWorkspaceState::default();
+        self.workspaces.drawing.drawing_cfg = fresh_drawing_doc_for_part(&self.ctrl.doc);
+        self.workspaces
+            .assembly
+            .load_assembly(hainbuch_core::assembly::AssemblyDocument::empty(
+                "Baugruppe",
+            ));
+        self.last_published_asm_rev = self.workspaces.assembly.revision;
+        self.dimxpert = DimXpertState::default();
+        self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+    }
+
+    pub(crate) fn sync_pmi_from_part_to_drawing(&mut self) {
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        self.workspaces.drawing.drawing_out = None;
+        self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+    }
+
     /// Clears all document-scoped analysis overlays, active modal reports, section cuts,
     /// pending commands, interactive sketch states, and any unreferenced `.hcproj` temp directory.
     /// Must be called on every document switch so stale overlays never leak across parts.
     #[cfg(test)]
     fn clear_analysis_overlays(&mut self) {
         self.clear_analysis_overlays_keep_temp_dir();
+        self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
         self.cleanup_project_temp_dir();
     }
 
@@ -563,6 +607,89 @@ impl HainbuchCadApp {
             + 1
     }
 
+    pub(crate) fn undo_active_sketch(&mut self) -> bool {
+        let Some(sid) = self.active_sketch_id else {
+            return false;
+        };
+        let undone = self
+            .ctrl
+            .doc
+            .feature_mut(sid)
+            .map(|f| match &mut f.kind {
+                FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                    self.workspaces.sketch.undo(sketch)
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if undone {
+            if self.ctrl.in_transaction() {
+                self.ctrl.mark_tx_modified_and_rebuild();
+            } else {
+                self.ctrl.dirty = true;
+                self.ctrl.rebuild();
+            }
+            self.status_toast = "Skizzen-Schritt rueckgaengig (Ctrl+Z)".into();
+        } else {
+            self.status_toast =
+                "Kein weiterer Skizzen-Schritt zum Rueckgaengigmachen (Skizze bleibt offen)".into();
+        }
+        undone
+    }
+
+    pub(crate) fn redo_active_sketch(&mut self) -> bool {
+        let Some(sid) = self.active_sketch_id else {
+            return false;
+        };
+        let redone = self
+            .ctrl
+            .doc
+            .feature_mut(sid)
+            .map(|f| match &mut f.kind {
+                FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                    self.workspaces.sketch.redo(sketch)
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if redone {
+            if self.ctrl.in_transaction() {
+                self.ctrl.mark_tx_modified_and_rebuild();
+            } else {
+                self.ctrl.dirty = true;
+                self.ctrl.rebuild();
+            }
+            self.status_toast = "Skizzen-Schritt wiederhergestellt (Ctrl+Y)".into();
+        }
+        redone
+    }
+
+    fn undo_active_sketch_steps(&mut self, count: usize) -> usize {
+        let Some(sid) = self.active_sketch_id else {
+            return 0;
+        };
+        let mut done = 0usize;
+        if let Some(f) = self.ctrl.doc.feature_mut(sid) {
+            if let FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } =
+                &mut f.kind
+            {
+                while done < count && self.workspaces.sketch.undo(sketch) {
+                    done += 1;
+                }
+            }
+        }
+        if done > 0 {
+            if self.ctrl.in_transaction() {
+                self.ctrl.mark_tx_modified_and_rebuild();
+            } else {
+                self.ctrl.dirty = true;
+                self.ctrl.rebuild();
+            }
+            self.status_toast = format!("{done} Skizzen-Schritt(e) rueckgaengig gemacht");
+        }
+        done
+    }
+
     fn open_existing_sketch_for_edit(&mut self, fid: FeatureId) {
         let Some(name) = self.ctrl.doc.feature(fid).map(|f| f.name.clone()) else {
             return;
@@ -572,6 +699,9 @@ impl HainbuchCadApp {
         self.pending_cmd = None;
         self.ctrl
             .begin_transaction(format!("Skizze bearbeiten: {name}"), Some(fid));
+        self.workspaces
+            .sketch
+            .reset_for_sketch(SketchTool::SelectDrag);
         self.tree_state.selected_feature = Some(fid);
         self.active_sketch_id = Some(fid);
         self.active_sketch_is_new = false;
@@ -585,6 +715,7 @@ impl HainbuchCadApp {
     fn finish_active_sketch(&mut self) -> Option<FeatureId> {
         let sid = self.active_sketch_id.take()?;
         self.active_sketch_is_new = false;
+        self.workspaces.sketch.clear_history();
         if self.ctrl.in_transaction() {
             self.ctrl.commit_transaction();
         } else {
@@ -605,12 +736,14 @@ impl HainbuchCadApp {
         };
         let was_new = self.active_sketch_is_new;
         self.active_sketch_is_new = false;
+        self.workspaces.sketch.clear_history();
         if self.ctrl.in_transaction() {
             self.ctrl.rollback_transaction();
         } else if was_new {
             let _ = self.ctrl.doc.delete_feature_checked(sid);
             self.ctrl.rebuild();
         }
+        self.tree_state.selected_feature = None;
         self.center_mode = CenterMode::Viewport3D;
         self.status_toast = "Skizzenbearbeitung abgebrochen (Bauteil unveraendert)".into();
     }
@@ -645,9 +778,10 @@ impl HainbuchCadApp {
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
         self.ctrl.commit_transaction();
-        self.ctrl.push_undo_atomic();
-        self.isolate_standard_plane_visibility(Some(plane));
         let n = self.next_sketch_index();
+        self.ctrl
+            .begin_transaction(format!("Neue Skizze{n} ({})", plane.label()), None);
+        self.isolate_standard_plane_visibility(Some(plane));
         let id = self.ctrl.doc.push_feature(
             format!("Skizze{n} ({})", plane.label()),
             FeatureKind::Sketch {
@@ -656,6 +790,10 @@ impl HainbuchCadApp {
                 sketch: Sketch2D::new(),
             },
         );
+        if let Some(ref mut tx) = self.ctrl.active_tx {
+            tx.feature_id = Some(id);
+            tx.modified = true;
+        }
         self.camera.align_normal_to_frame(&plane.frame());
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
@@ -665,8 +803,8 @@ impl HainbuchCadApp {
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
         let armed_tool = self.pending_sketch_tool.take().unwrap_or(SketchTool::Line);
-        self.workspaces.sketch.set_tool(armed_tool);
-        self.ctrl.rebuild();
+        self.workspaces.sketch.reset_for_sketch(armed_tool);
+        self.ctrl.rebuild_no_autosave();
         self.status_toast = format!(
             "Neue Skizze{n} auf {} geoeffnet (Werkzeug: {})",
             plane.label(),
@@ -697,9 +835,10 @@ impl HainbuchCadApp {
         self.banner_hover_plane = None;
         self.camera.align_normal_to_frame(&rp_frame);
         self.ctrl.commit_transaction();
-        self.ctrl.push_undo_atomic();
-        self.isolate_standard_plane_visibility(None);
         let n = self.next_sketch_index();
+        self.ctrl
+            .begin_transaction(format!("Neue Skizze{n} ({rp_name})"), None);
+        self.isolate_standard_plane_visibility(None);
         let id = self.ctrl.doc.push_feature(
             format!("Skizze{n} ({rp_name})"),
             FeatureKind::Sketch {
@@ -708,6 +847,10 @@ impl HainbuchCadApp {
                 sketch: Sketch2D::new(),
             },
         );
+        if let Some(ref mut tx) = self.ctrl.active_tx {
+            tx.feature_id = Some(id);
+            tx.modified = true;
+        }
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
         self.pending_cmd = None;
@@ -716,8 +859,8 @@ impl HainbuchCadApp {
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
         let armed_tool = self.pending_sketch_tool.take().unwrap_or(SketchTool::Line);
-        self.workspaces.sketch.set_tool(armed_tool);
-        self.ctrl.rebuild();
+        self.workspaces.sketch.reset_for_sketch(armed_tool);
+        self.ctrl.rebuild_no_autosave();
         self.status_toast = format!(
             "Neue parametrische Skizze{n} an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden (Werkzeug: {})",
             armed_tool.label_de()
@@ -993,7 +1136,8 @@ impl HainbuchCadApp {
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
         self.ctrl.commit_transaction();
-        self.ctrl.push_undo_atomic();
+        self.ctrl
+            .begin_transaction(format!("Neue Skizze auf Flaeche #{fid_num}"), None);
         self.isolate_standard_plane_visibility(None);
         let id = self.ctrl.doc.push_feature(
             format!("Skizze auf Flaeche #{fid_num}"),
@@ -1007,6 +1151,10 @@ impl HainbuchCadApp {
         self.ctrl
             .doc
             .auto_bind_tnp_for_feature(id, &self.ctrl.tnp_registry);
+        if let Some(ref mut tx) = self.ctrl.active_tx {
+            tx.feature_id = Some(id);
+            tx.modified = true;
+        }
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
         self.pending_cmd = None;
@@ -1015,8 +1163,8 @@ impl HainbuchCadApp {
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
         let armed_tool = self.pending_sketch_tool.take().unwrap_or(SketchTool::Line);
-        self.workspaces.sketch.set_tool(armed_tool);
-        self.ctrl.rebuild();
+        self.workspaces.sketch.reset_for_sketch(armed_tool);
+        self.ctrl.rebuild_no_autosave();
         self.status_toast = format!(
             "Neue Skizze auf planarer Flaeche #{fid_num} erstellt (Werkzeug: {})",
             armed_tool.label_de()
@@ -1236,9 +1384,8 @@ impl HainbuchCadApp {
     }
 
     fn start_feature_command(&mut self, cmd_type: PendingFeatureType) {
-        if cmd_type == PendingFeatureType::Sketch3D && self.center_mode == CenterMode::Sketch2D {
+        if self.active_sketch_id.is_some() {
             self.finish_active_sketch();
-            self.center_mode = CenterMode::Viewport3D;
         }
         self.awaiting_sketch_plane = false;
         self.banner_hover_plane = None;
@@ -1508,32 +1655,50 @@ impl HainbuchCadApp {
     }
 
     /// Unified document loader used by File -> Open, File -> Open Project Package,
-    /// Task Pane File Explorer, and CLI startup file opening.
-    /// Handles `.hcad`/`.hcpart`, `.hcproj`, `.hcasm`, `.step`/`.stp`, `.iges`/`.igs`,
-    /// `.brep`/`.brp`, and `.stl` uniformly with full overlay cleanup.
+    /// Task Pane File Explorer, drag-and-drop / Finder open, and CLI startup file opening.
+    /// Handles `.hcad`/`.hcpart`, `.hcproj`, `.hcasm`, `.hcdrw`, `.step`/`.stp`, `.iges`/`.igs`,
+    /// `.brep`/`.brp`, and `.stl` uniformly with full cross-document state cleanup.
     fn open_part_or_project_path(&mut self, path: &std::path::Path) {
         match StartupFileKind::from_path(path) {
             StartupFileKind::Project => {
                 let extract_dir = create_unique_project_extract_dir();
                 match ProjectPackage::open_hcproj(path, &extract_dir) {
-                    Ok(pkg) => {
+                    Ok(mut pkg) => {
                         self.clear_analysis_overlays_keep_temp_dir();
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
-                        self.tree_state.selected_feature = None;
                         self.selection.clear();
                         self.selected_plane = None;
                         self.appearance_override_rgb = None;
-                        if let Some(drw) = pkg.drawing {
+                        self.workspaces.drawing =
+                            crate::workspaces::drawing::DrawingWorkspaceState::default();
+                        if let Some(mut drw) = pkg.drawing {
+                            if pkg.part.pmi_datums.is_empty() && !drw.datum_tags.is_empty() {
+                                pkg.part.pmi_datums = drw.datum_tags.clone();
+                            } else if !pkg.part.pmi_datums.is_empty() {
+                                drw.datum_tags = pkg.part.pmi_datums.clone();
+                            }
+                            if pkg.part.pmi_gdt.is_empty() && !drw.gdt_callouts.is_empty() {
+                                pkg.part.pmi_gdt = drw.gdt_callouts.clone();
+                            } else if !pkg.part.pmi_gdt.is_empty() {
+                                drw.gdt_callouts = pkg.part.pmi_gdt.clone();
+                            }
                             self.workspaces.drawing.drawing_cfg = drw;
-                            self.workspaces.drawing.drawing_out = None;
+                        } else {
+                            self.workspaces.drawing.drawing_cfg =
+                                fresh_drawing_doc_for_part(&pkg.part);
                         }
                         if let Some(asm) = pkg.assembly {
                             self.workspaces.assembly.load_assembly(asm);
-                            self.last_published_asm_rev = self.workspaces.assembly.revision;
+                        } else {
+                            self.workspaces.assembly.load_assembly(
+                                hainbuch_core::assembly::AssemblyDocument::empty("Baugruppe"),
+                            );
                         }
+                        self.last_published_asm_rev = self.workspaces.assembly.revision;
                         self.ctrl
                             .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
+                        self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.set_project_temp_dir(extract_dir);
                         self.camera
                             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -1553,12 +1718,12 @@ impl HainbuchCadApp {
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
-                    self.tree_state.selected_feature = None;
                     self.selection.clear();
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
                     self.ctrl
                         .replace_document(loaded, Some(path.to_path_buf()), None, true);
+                    self.reset_workspaces_for_standalone_part();
                     self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -1570,7 +1735,7 @@ impl HainbuchCadApp {
                 match hainbuch_core::assembly::AssemblyDocument::load_from_file(path) {
                     Ok(asm) => {
                         self.clear_analysis_overlays_keep_temp_dir();
-                        self.tree_state.selected_feature = None;
+                        self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.selection.clear();
                         self.selected_plane = None;
                         let name = asm.name.clone();
@@ -1596,8 +1761,11 @@ impl HainbuchCadApp {
                     Ok(drw) => {
                         self.clear_analysis_overlays_keep_temp_dir();
                         let title = drw.title.clone();
+                        self.ctrl.doc.pmi_datums = drw.datum_tags.clone();
+                        self.ctrl.doc.pmi_gdt = drw.gdt_callouts.clone();
                         self.workspaces.drawing.drawing_cfg = drw;
                         self.workspaces.drawing.drawing_out = None;
+                        self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.ribbon_tab = RibbonTab::Drawing;
                         self.center_mode = CenterMode::Drawing;
                         self.status_toast =
@@ -1636,11 +1804,12 @@ impl HainbuchCadApp {
                 );
                 self.center_mode = CenterMode::Viewport3D;
                 self.ribbon_tab = RibbonTab::Features;
-                self.tree_state.selected_feature = Some(id);
                 self.selection.clear();
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
                 self.ctrl.replace_document(doc, None, None, true);
+                self.reset_workspaces_for_standalone_part();
+                self.tree_state.selected_feature = Some(id);
                 self.cleanup_project_temp_dir();
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -1650,6 +1819,24 @@ impl HainbuchCadApp {
             StartupFileKind::Unsupported => {
                 self.status_toast = format!("Nicht unterstuetztes Dateiformat: {}", path.display());
             }
+        }
+    }
+
+    pub(crate) fn handle_dropped_files(&mut self, dropped_files: &[egui::DroppedFile]) -> bool {
+        if dropped_files.is_empty() {
+            return false;
+        }
+        let chosen = dropped_files
+            .iter()
+            .filter_map(|df| df.path.as_deref())
+            .find(|p| StartupFileKind::from_path(p) != StartupFileKind::Unsupported)
+            .or_else(|| dropped_files.iter().find_map(|df| df.path.as_deref()));
+        if let Some(path) = chosen {
+            let p = path.to_path_buf();
+            self.open_part_or_project_path(&p);
+            true
+        } else {
+            false
         }
     }
 
@@ -1885,7 +2072,12 @@ impl HainbuchCadApp {
                             .map(|f| match &mut f.kind {
                                 FeatureKind::Sketch { sketch, .. }
                                 | FeatureKind::SketchOnFace { sketch, .. } => {
-                                    toggle_construction_for_entities(sketch, &ids)
+                                    let before = sketch.clone();
+                                    let cnt = toggle_construction_for_entities(sketch, &ids);
+                                    if cnt > 0 {
+                                        self.workspaces.sketch.push_undo_snapshot(before);
+                                    }
+                                    cnt
                                 }
                                 _ => 0,
                             })
@@ -1952,7 +2144,6 @@ impl HainbuchCadApp {
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
                 self.clear_analysis_overlays_keep_temp_dir();
-                self.tree_state.selected_feature = None;
                 self.selection.clear();
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
@@ -1963,6 +2154,7 @@ impl HainbuchCadApp {
                 self.center_mode = CenterMode::Viewport3D;
                 self.ctrl
                     .replace_document(Self::default_startup_document(), None, None, true);
+                self.reset_workspaces_for_standalone_part();
                 self.cleanup_project_temp_dir();
                 Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
                 self.status_toast =
@@ -1973,7 +2165,6 @@ impl HainbuchCadApp {
                 self.clear_analysis_overlays_keep_temp_dir();
                 self.center_mode = CenterMode::Viewport3D;
                 self.ribbon_tab = RibbonTab::Features;
-                self.tree_state.selected_feature = None;
                 self.selection.clear();
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
@@ -1983,6 +2174,7 @@ impl HainbuchCadApp {
                     None,
                     true,
                 );
+                self.reset_workspaces_for_standalone_part();
                 self.cleanup_project_temp_dir();
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -1991,15 +2183,16 @@ impl HainbuchCadApp {
             RibbonAction::OpenHcad => {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(
-                        "Hainbuch CAD (Teil / Projekt / Baugruppe / CAD)",
+                        "Hainbuch CAD (Teil / Projekt / Baugruppe / Zeichnung / CAD)",
                         &[
-                            "hcad", "hcpart", "hcproj", "hcasm", "step", "stp", "iges", "igs",
-                            "brep", "brp", "stl", "json",
+                            "hcad", "hcpart", "hcproj", "hcasm", "hcdrw", "step", "stp", "iges",
+                            "igs", "brep", "brp", "stl", "json",
                         ],
                     )
                     .add_filter("Hainbuch Teil", &["hcad", "hcpart", "json"])
                     .add_filter("Hainbuch Projektpaket", &["hcproj"])
                     .add_filter("Hainbuch Baugruppe", &["hcasm"])
+                    .add_filter("Hainbuch Zeichnung", &["hcdrw"])
                     .pick_file()
                 {
                     self.open_part_or_project_path(&p);
@@ -2049,8 +2242,8 @@ impl HainbuchCadApp {
                     .add_filter(
                         "Hainbuch CAD (Alle Formate)",
                         &[
-                            "hcproj", "hcad", "hcpart", "hcasm", "step", "stp", "iges", "igs",
-                            "brep", "brp", "stl", "json",
+                            "hcproj", "hcad", "hcpart", "hcasm", "hcdrw", "step", "stp", "iges",
+                            "igs", "brep", "brp", "stl", "json",
                         ],
                     )
                     .pick_file()
@@ -2060,6 +2253,8 @@ impl HainbuchCadApp {
             }
             RibbonAction::SaveProjectPackage => {
                 self.ctrl.commit_transaction();
+                self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+                self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
                 let default_name = format!("{}.hcproj", self.ctrl.doc.name);
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(default_name)
@@ -2220,6 +2415,10 @@ impl HainbuchCadApp {
                         .add_filter("STEP AP242 + PMI", &["step", "stp"])
                         .save_file(),
                 ) {
+                    self.workspaces.drawing.drawing_cfg.datum_tags =
+                        self.ctrl.doc.pmi_datums.clone();
+                    self.workspaces.drawing.drawing_cfg.gdt_callouts =
+                        self.ctrl.doc.pmi_gdt.clone();
                     let drw = hainbuch_core::drawing::generate_drawing(
                         &self.ctrl.doc,
                         solid,
@@ -2250,11 +2449,11 @@ impl HainbuchCadApp {
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
-                    self.tree_state.selected_feature = None;
                     self.selection.clear();
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
                     self.ctrl.replace_document(rec, None, None, true);
+                    self.reset_workspaces_for_standalone_part();
                     self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -2432,21 +2631,32 @@ impl HainbuchCadApp {
             RibbonAction::OpenShortcutsDialog => self.show_shortcuts_modal = true,
             RibbonAction::OpenAboutDialog => self.show_about_modal = true,
             RibbonAction::Undo => {
-                if self.ctrl.undo_step() {
+                if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
+                    self.undo_active_sketch();
+                } else if self.ctrl.undo_step() {
                     self.featureworks_report = None;
+                    self.sync_pmi_from_part_to_drawing();
                     self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
                 }
             }
             RibbonAction::UndoSteps(n) => {
-                let done = self.ctrl.undo_steps(n);
-                if done > 0 {
-                    self.featureworks_report = None;
-                    self.status_toast = format!("{done} Schritt(e) rueckgaengig gemacht");
+                if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
+                    self.undo_active_sketch_steps(n);
+                } else {
+                    let done = self.ctrl.undo_steps(n);
+                    if done > 0 {
+                        self.featureworks_report = None;
+                        self.sync_pmi_from_part_to_drawing();
+                        self.status_toast = format!("{done} Schritt(e) rueckgaengig gemacht");
+                    }
                 }
             }
             RibbonAction::Redo => {
-                if self.ctrl.redo_step() {
+                if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
+                    self.redo_active_sketch();
+                } else if self.ctrl.redo_step() {
                     self.featureworks_report = None;
+                    self.sync_pmi_from_part_to_drawing();
                     self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
                 }
             }
@@ -2498,7 +2708,7 @@ impl HainbuchCadApp {
                 &self.ctrl.doc,
                 &self.ctrl.resolved_planes,
                 self.ctrl.solid.as_ref(),
-                Some(&display_mesh),
+                Some(&self.ctrl.mesh),
             );
             if debounce_pending {
                 ctx.request_repaint_after(std::time::Duration::from_millis(20));
@@ -2666,7 +2876,7 @@ impl HainbuchCadApp {
                                     p0.x.max(p1.x) - rect.left(),
                                     p0.y.max(p1.y) - rect.top(),
                                 );
-                                let (faces, edges) = pick_marquee(
+                                let (raw_faces, raw_edges) = pick_marquee(
                                     &display_mesh,
                                     &self.camera,
                                     rect.width(),
@@ -2674,6 +2884,16 @@ impl HainbuchCadApp {
                                     bmin,
                                     bmax,
                                     mode,
+                                );
+                                let faces = self.section.map_marquee_faces(
+                                    &display_mesh,
+                                    &self.ctrl.mesh,
+                                    &raw_faces,
+                                );
+                                let edges = self.section.map_marquee_edges(
+                                    &display_mesh,
+                                    &self.ctrl.mesh,
+                                    &raw_edges,
                                 );
                                 self.selection.apply_marquee(faces, edges, ctrl_mod || shift);
                             }
@@ -2736,6 +2956,7 @@ impl HainbuchCadApp {
                                 self.plane_cycle_idx = 0;
                             }
 
+                            let mut resolved_hover_res: Option<SketchPlaneHover> = None;
                             match hover_res {
                                 Some(SketchPlaneHover::Plane(pt)) => {
                                     self.hover_plane = Some(pt);
@@ -2744,23 +2965,53 @@ impl HainbuchCadApp {
                                     if response.clicked_by(egui::PointerButton::Primary) {
                                         sketch_pick_plane = Some(pt);
                                     }
+                                    resolved_hover_res = Some(SketchPlaneHover::Plane(pt));
                                 }
-                                Some(SketchPlaneHover::PlanarFace(fid)) => {
+                                Some(SketchPlaneHover::PlanarFace(dfid)) => {
                                     self.hover_plane = None;
-                                    self.selection.hover_face = fid;
                                     self.selection.hover_edge = 0;
-                                    if response.clicked_by(egui::PointerButton::Primary) {
-                                        sketch_pick_face = Some(fid);
+                                    if let Some(bfid) = self.section.map_picked_face(
+                                        &display_mesh,
+                                        &self.ctrl.mesh,
+                                        dfid,
+                                        None,
+                                    ) {
+                                        self.selection.hover_face = bfid;
+                                        if response.clicked_by(egui::PointerButton::Primary) {
+                                            sketch_pick_face = Some(bfid);
+                                        }
+                                        resolved_hover_res =
+                                            Some(SketchPlaneHover::PlanarFace(bfid));
+                                    } else {
+                                        self.selection.hover_face = 0;
+                                        if response.clicked_by(egui::PointerButton::Primary) {
+                                            self.status_toast =
+                                                "Virtuelle Schnittebene kann nicht als Skizzenebene verwendet werden - bitte reale Planflaeche waehlen"
+                                                    .into();
+                                        }
                                     }
                                 }
-                                Some(SketchPlaneHover::NonPlanarFace(fid)) => {
+                                Some(SketchPlaneHover::NonPlanarFace(dfid)) => {
                                     self.hover_plane = None;
                                     self.selection.hover_face = 0;
                                     self.selection.hover_edge = 0;
-                                    if response.clicked_by(egui::PointerButton::Primary) {
-                                        self.status_toast = format!(
-                                            "Flaeche #{fid} ist nicht planar - bitte eine Ebene oder ebene 3D-Flaeche anklicken"
-                                        );
+                                    if !self.section.is_cap_face(dfid) {
+                                        let bfid = self
+                                            .section
+                                            .map_picked_face(
+                                                &display_mesh,
+                                                &self.ctrl.mesh,
+                                                dfid,
+                                                None,
+                                            )
+                                            .unwrap_or(dfid);
+                                        if response.clicked_by(egui::PointerButton::Primary) {
+                                            self.status_toast = format!(
+                                                "Flaeche #{bfid} ist nicht planar - bitte eine Ebene oder ebene 3D-Flaeche anklicken"
+                                            );
+                                        }
+                                        resolved_hover_res =
+                                            Some(SketchPlaneHover::NonPlanarFace(bfid));
                                     }
                                 }
                                 None => {
@@ -2769,7 +3020,7 @@ impl HainbuchCadApp {
                                     self.selection.hover_edge = 0;
                                 }
                             }
-                            sketch_cursor_hover = hover_res.map(|h| (pos, h));
+                            sketch_cursor_hover = resolved_hover_res.map(|h| (pos, h));
                         } else if let Some(hole_stage) = active_hole_stage {
                             let alt_mod = ui.input(|i| i.modifiers.alt);
                             let mesh_hit = pick_mesh_bvh(
@@ -2793,8 +3044,10 @@ impl HainbuchCadApp {
                                     }
                                     if let Some(hit) = mesh_hit {
                                         self.cursor_world_pos = Some(hit.hit_point.to_array());
-                                        if let Some(fid) = hit.face_id {
-                                            if cap_faces.contains(&fid) {
+                                        if let Some(dfid) = hit.face_id {
+                                            if cap_faces.contains(&dfid)
+                                                || self.section.is_cap_face(dfid)
+                                            {
                                                 self.selection.hover_face = 0;
                                                 hole_cursor_badge = Some((
                                                     pos,
@@ -2813,40 +3066,28 @@ impl HainbuchCadApp {
                                                     )
                                                     .into();
                                                 }
-                                            } else if let Some(fm) =
-                                                display_mesh.faces.iter().find(|f| f.id == fid)
+                                            } else if let Some(resolved_face) = self
+                                                .section
+                                                .map_picked_face(
+                                                    &display_mesh,
+                                                    &self.ctrl.mesh,
+                                                    dfid,
+                                                    Some(hit.hit_point.to_array()),
+                                                )
+                                                .and_then(|bfid| {
+                                                    self.ctrl
+                                                        .mesh
+                                                        .faces
+                                                        .iter()
+                                                        .find(|f| f.id == bfid)
+                                                        .cloned()
+                                                })
                                             {
-                                                if fm.is_planar {
-                                                    let resolved_face = if self.section.enabled {
-                                                        let hp = hit.hit_point.to_array();
-                                                        self.ctrl
-                                                            .mesh
-                                                            .faces
-                                                            .iter()
-                                                            .filter(|rf| rf.is_planar)
-                                                            .find(|rf| {
-                                                                let ndot = rf.normal[0]
-                                                                    * fm.normal[0]
-                                                                    + rf.normal[1] * fm.normal[1]
-                                                                    + rf.normal[2] * fm.normal[2];
-                                                                let pdist = ((hp[0]
-                                                                    - rf.centroid[0])
-                                                                    * rf.normal[0]
-                                                                    + (hp[1] - rf.centroid[1])
-                                                                        * rf.normal[1]
-                                                                    + (hp[2] - rf.centroid[2])
-                                                                        * rf.normal[2])
-                                                                    .abs();
-                                                                ndot > 0.999 && pdist < 0.35
-                                                            })
-                                                            .cloned()
-                                                            .unwrap_or_else(|| fm.clone())
-                                                    } else {
-                                                        fm.clone()
-                                                    };
+                                                let bfid = resolved_face.id;
+                                                if resolved_face.is_planar {
                                                     match PendingFeatureCmd::try_hole_plane_from_face(&resolved_face) {
                                                         Ok(_) => {
-                                                            self.selection.hover_face = fid;
+                                                            self.selection.hover_face = bfid;
                                                             let badge_txt = if crate::ui::i18n::active_language()
                                                                 == crate::ui::UiLanguage::En
                                                             {
@@ -2925,9 +3166,9 @@ impl HainbuchCadApp {
                                                     let badge_txt = if crate::ui::i18n::active_language()
                                                         == crate::ui::UiLanguage::En
                                                     {
-                                                        format!("F{fid} not planar - pick a planar face")
+                                                        format!("F{bfid} not planar - pick a planar face")
                                                     } else {
-                                                        format!("F{fid} nicht planar - ebene Flaeche waehlen")
+                                                        format!("F{bfid} nicht planar - ebene Flaeche waehlen")
                                                     };
                                                     hole_cursor_badge = Some((
                                                         pos,
@@ -2938,10 +3179,12 @@ impl HainbuchCadApp {
                                                         .clicked_by(egui::PointerButton::Primary)
                                                     {
                                                         self.status_toast = format!(
-                                                            "Flaeche F{fid} ist nicht planar - bitte eine ebene 3D-Flaeche anklicken."
+                                                            "Flaeche F{bfid} ist nicht planar - bitte eine ebene 3D-Flaeche anklicken."
                                                         );
                                                     }
                                                 }
+                                            } else {
+                                                self.selection.hover_face = 0;
                                             }
                                         }
                                     } else {
@@ -2954,9 +3197,19 @@ impl HainbuchCadApp {
                                         .pending_cmd
                                         .as_ref()
                                         .and_then(|c| c.hole_plane_frame());
+                                    let mapped_hit_fid = mesh_hit.and_then(|h| {
+                                        h.face_id.and_then(|dfid| {
+                                            self.section.map_picked_face(
+                                                &display_mesh,
+                                                &self.ctrl.mesh,
+                                                dfid,
+                                                Some(h.hit_point.to_array()),
+                                            )
+                                        })
+                                    });
                                     let hit_world: Option<[f32; 3]> =
                                         if let Some(hit) = mesh_hit {
-                                            if hit.face_id == Some(face_id) {
+                                            if mapped_hit_fid == Some(face_id) {
                                                 Some(hit.hit_point.to_array())
                                             } else {
                                                 frame_opt.and_then(|fr| {
@@ -3006,12 +3259,11 @@ impl HainbuchCadApp {
                                             })
                                         };
 
-                                    self.selection.hover_face =
-                                        match mesh_hit.and_then(|h| h.face_id) {
-                                            Some(hid) if face_id > 0 && hid == face_id => face_id,
-                                            Some(hid) if face_id == 0 => hid,
-                                            _ => 0,
-                                        };
+                                    self.selection.hover_face = match mapped_hit_fid {
+                                        Some(hid) if face_id > 0 && hid == face_id => face_id,
+                                        Some(hid) if face_id == 0 => hid,
+                                        _ => 0,
+                                    };
                                     if let Some(wpt) = hit_world {
                                         let snapped_local = self
                                             .pending_cmd
@@ -3075,8 +3327,12 @@ impl HainbuchCadApp {
                                                             self.ctrl.solid.as_ref(),
                                                             Some(&self.ctrl.mesh),
                                                         );
+                                                        let unit =
+                                                            crate::ui::i18n::active_unit_system();
                                                         self.status_toast = format!(
-                                                            "Bohrungspunkt auf F{face_id}: X = {ux:.1} mm, Y = {vy:.1} mm (Klick versetzt | OK bestaetigt)"
+                                                            "Bohrungspunkt auf F{face_id}: X = {}, Y = {} (Klick versetzt | OK bestaetigt)",
+                                                            unit.format_length(ux),
+                                                            unit.format_length(vy)
                                                         );
                                                     }
                                                     Err(err) => {
@@ -3138,8 +3394,10 @@ impl HainbuchCadApp {
                                 match (mesh_hit, plane_hit) {
                                     (None, Some(_)) => true,
                                     (Some(mh), Some(ph)) => {
-                                        let mesh_t = (mh.hit_point - self.camera.eye()).length();
-                                        ph.on_border && ph.t < mesh_t
+                                        let (ray_o, ray_d) =
+                                            self.camera.screen_ray(u, v, aspect_hover);
+                                        let mesh_t = (mh.hit_point - ray_o).dot(ray_d);
+                                        ph.on_border && ph.t <= mesh_t + 0.25
                                     }
                                     _ => false,
                                 }
@@ -3191,27 +3449,54 @@ impl HainbuchCadApp {
                                     }
                                 }
                             } else if let Some(hit) = mesh_hit {
-                                self.cursor_world_pos = Some(hit.hit_point.to_array());
+                                let hp = hit.hit_point.to_array();
+                                self.cursor_world_pos = Some(hp);
                                 self.hover_plane = None;
-                                self.selection.hover_face = hit.face_id.unwrap_or(0);
-                                self.selection.hover_edge = hit.edge_id.unwrap_or(0);
+                                let mapped_face = hit.face_id.and_then(|dfid| {
+                                    self.section.map_picked_face(
+                                        &display_mesh,
+                                        &self.ctrl.mesh,
+                                        dfid,
+                                        Some(hp),
+                                    )
+                                });
+                                let mapped_edge = hit.edge_id.and_then(|deid| {
+                                    self.section.map_picked_edge(
+                                        &display_mesh,
+                                        &self.ctrl.mesh,
+                                        deid,
+                                        Some(hp),
+                                    )
+                                });
+                                self.selection.hover_face = mapped_face.unwrap_or(0);
+                                self.selection.hover_edge = mapped_edge.unwrap_or(0);
 
                                 if response.clicked_by(egui::PointerButton::Primary) {
-                                    self.selected_plane = None;
-                                    self.selection.apply_click(
-                                        hit.face_id,
-                                        hit.edge_id,
-                                        ctrl_mod,
-                                        shift,
-                                        prefer_edges,
-                                    );
-                                    if self.tool == ViewportTool::Measure {
-                                        self.record_measure_pick(
-                                            &display_mesh,
-                                            hit.face_id,
-                                            hit.edge_id,
-                                            hit.hit_point,
+                                    if let Some(dfid) = hit.face_id {
+                                        if self.section.is_cap_face(dfid) && mapped_edge.is_none() {
+                                            self.status_toast =
+                                                "Virtuelle Schnittebene (Schnittkappe) ist nicht waehlbar - bitte reale Bauteilflaeche/-kante anklicken"
+                                                    .into();
+                                        }
+                                    }
+                                    if mapped_face.is_some() || mapped_edge.is_some() {
+                                        self.selected_plane = None;
+                                        self.selection.apply_click(
+                                            mapped_face,
+                                            mapped_edge,
+                                            ctrl_mod,
+                                            shift,
+                                            prefer_edges,
                                         );
+                                        if self.tool == ViewportTool::Measure {
+                                            let base_mesh = self.ctrl.mesh.clone();
+                                            self.record_measure_pick(
+                                                &base_mesh,
+                                                mapped_face,
+                                                mapped_edge,
+                                                hit.hit_point,
+                                            );
+                                        }
                                     }
                                 }
                             } else {
@@ -3255,7 +3540,7 @@ impl HainbuchCadApp {
                     None
                 };
                 let ctx_face_meta = ctx_face_id
-                    .and_then(|fid| display_mesh.faces.iter().find(|f| f.id == fid).cloned());
+                    .and_then(|fid| self.ctrl.mesh.faces.iter().find(|f| f.id == fid).cloned());
 
                 let mut ctx_new_sketch_std: Option<BasePlane> = None;
                 let mut ctx_new_sketch_ref: Option<FeatureId> = None;
@@ -3346,11 +3631,12 @@ impl HainbuchCadApp {
                                 }
                                 ui.separator();
                             } else if fm.is_cylindrical {
+                                let unit = crate::ui::i18n::active_unit_system();
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Zylinderflaeche #{} (Ø{:.1} mm)",
+                                        "Zylinderflaeche #{} (Ø{})",
                                         fm.id,
-                                        fm.radius_mm * 2.0
+                                        unit.format_length(fm.radius_mm * 2.0)
                                     ))
                                     .strong()
                                     .color(CAD_NAVY),
@@ -3555,7 +3841,8 @@ impl HainbuchCadApp {
                     self.selected_plane = None;
                 }
                 if ctx_pivot_sel {
-                    self.focus_pivot_on_selection(&display_mesh);
+                    let base_mesh = self.ctrl.mesh.clone();
+                    self.focus_pivot_on_selection(&base_mesh);
                 }
 
                 // Assemble dynamic GPU plane items from effective visible planes + live RefPlane preview
@@ -3605,9 +3892,28 @@ impl HainbuchCadApp {
                     }
                     _ => (None, 0, [0.14, 0.72, 0.46, 0.42]),
                 };
+                if self.visual_diff.is_some()
+                    && self.visual_diff_mesh_rev != self.ctrl.mesh_revision
+                {
+                    self.visual_diff = None;
+                }
+                let (diff_batches, diff_instanced_rev) = if let Some(ref diff) = self.visual_diff {
+                    (
+                        Some(std::sync::Arc::new(diff.build_gpu_batches())),
+                        diff.revision,
+                    )
+                } else {
+                    (None, 0)
+                };
+
                 // Resolve optional 3D FEM Von-Mises Heatmap OR 3D Modal Amplitude Overlay
+                // (strictly disabled while 3D Visual Revision Diff is active so Added/Removed/Unchanged
+                // instanced diff volumes render Green/Red/Gray instead of jet(0.0) dark blue!)
                 let (fem_vertex_stress, fem_max_stress_mpa, fem_overlay_revision) =
-                    if self.workspaces.fem.show_3d_heatmap && !self.section.enabled {
+                    if diff_batches.is_none()
+                        && self.workspaces.fem.show_3d_heatmap
+                        && !self.section.enabled
+                    {
                         if let Some(ref stress) = self.workspaces.fem.cached_vertex_stress {
                             (
                                 Some(stress.clone()),
@@ -3647,19 +3953,24 @@ impl HainbuchCadApp {
                 };
                 let cam_overlay_active = !cam_overlay_lines.is_empty();
 
-                if self.visual_diff.is_some()
-                    && self.visual_diff_mesh_rev != self.ctrl.mesh_revision
-                {
-                    self.visual_diff = None;
-                }
-                let (diff_batches, diff_instanced_rev) = if let Some(ref diff) = self.visual_diff {
-                    (
-                        Some(std::sync::Arc::new(diff.build_gpu_batches())),
-                        diff.revision,
+                let gpu_hover_face = self
+                    .section
+                    .base_face_to_display(
+                        (self.selection.hover_face != 0).then_some(self.selection.hover_face),
                     )
-                } else {
-                    (None, 0)
-                };
+                    .unwrap_or(0);
+                let gpu_hover_edge = self
+                    .section
+                    .base_edge_to_display(
+                        (self.selection.hover_edge != 0).then_some(self.selection.hover_edge),
+                    )
+                    .unwrap_or(0);
+                let gpu_selected_faces = self
+                    .section
+                    .base_faces_to_display(&self.selection.selected_faces);
+                let gpu_selected_edges = self
+                    .section
+                    .base_edges_to_display(&self.selection.selected_edges);
 
                 let cb = CadViewportCallback {
                     mesh: display_mesh.clone(),
@@ -3681,10 +3992,10 @@ impl HainbuchCadApp {
                     show_planes: render_planes,
                     plane_items,
                     plane_half_size,
-                    hover_face: self.selection.hover_face,
-                    hover_edge: self.selection.hover_edge,
-                    selected_faces: self.selection.selected_faces.clone(),
-                    selected_edges: self.selection.selected_edges.clone(),
+                    hover_face: gpu_hover_face,
+                    hover_edge: gpu_hover_edge,
+                    selected_faces: gpu_selected_faces,
+                    selected_edges: gpu_selected_edges,
                     cap_faces,
                     body_selected: self.selection.body_selected,
                     fem_vertex_stress,
@@ -3789,6 +4100,7 @@ impl HainbuchCadApp {
                 }
 
                 // Interactive 3D Direct-Manipulation Drag-Handle Gizmos (Extrude depth, RefPlane offset, Section offset)
+                let gizmo_unit = crate::ui::i18n::active_unit_system();
                 let gizmo_spec = if let Some(ref cmd) = self.pending_cmd {
                     match &cmd.kind {
                         FeatureKind::ExtrudeBoss {
@@ -3819,7 +4131,7 @@ impl HainbuchCadApp {
                                         (f.normal[2] * sign) as f32,
                                     ),
                                     value_mm: *depth_mm,
-                                    label: format!("Tiefe: {:.1} mm", *depth_mm),
+                                    label: format!("Tiefe: {}", gizmo_unit.format_length(*depth_mm)),
                                     color: if cmd.cmd_type.is_subtractive() {
                                         HAINBUCH_RED
                                     } else {
@@ -3861,7 +4173,10 @@ impl HainbuchCadApp {
                                         pf.normal[2] as f32,
                                     ),
                                     value_mm: *offset_mm,
-                                    label: format!("Versatz: {:.1} mm", *offset_mm),
+                                    label: format!(
+                                        "Versatz: {}",
+                                        gizmo_unit.format_length(*offset_mm)
+                                    ),
                                     color: CAD_AMBER,
                                 },
                             ))
@@ -3887,7 +4202,10 @@ impl HainbuchCadApp {
                                         pf.normal[2] as f32,
                                     ),
                                     value_mm: *offset_mm,
-                                    label: format!("Versatz: {:.1} mm", *offset_mm),
+                                    label: format!(
+                                        "Versatz: {}",
+                                        gizmo_unit.format_length(*offset_mm)
+                                    ),
                                     color: CAD_AMBER,
                                 },
                             )
@@ -3901,6 +4219,7 @@ impl HainbuchCadApp {
                             .iter()
                             .find(|f| f.id == *face_id && f.is_planar)
                             .map(|fm| {
+                                let sign_p = if *offset_mm >= 0.0 { "+" } else { "" };
                                 (
                                     3u8,
                                     DragGizmoSpec {
@@ -3915,7 +4234,10 @@ impl HainbuchCadApp {
                                             fm.normal[2],
                                         ),
                                         value_mm: *offset_mm,
-                                        label: format!("Versatz: {:+.1} mm", *offset_mm),
+                                        label: format!(
+                                            "Versatz: {sign_p}{}",
+                                            gizmo_unit.format_length(*offset_mm)
+                                        ),
                                         color: CAD_BLUE,
                                     },
                                 )
@@ -3941,7 +4263,10 @@ impl HainbuchCadApp {
                             base_world: mc,
                             axis_world: Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32),
                             value_mm: self.section.plane1.offset_mm as f64,
-                            label: format!("Schnitt: {:.1} mm", self.section.plane1.offset_mm),
+                            label: format!(
+                                "Schnitt: {}",
+                                gizmo_unit.format_length(self.section.plane1.offset_mm as f64)
+                            ),
                             color: HAINBUCH_RED,
                         },
                     ))
@@ -4022,8 +4347,10 @@ impl HainbuchCadApp {
                                         ),
                                         axis_length_mm: (plane_half_size * 0.45).max(18.0),
                                         label: Some(format!(
-                                            "Ref-Punkt ({:.1}, {:.1}, {:.1})",
-                                            position[0], position[1], position[2]
+                                            "Ref-Punkt ({}, {}, {})",
+                                            gizmo_unit.format_length(position[0]),
+                                            gizmo_unit.format_length(position[1]),
+                                            gizmo_unit.format_length(position[2]),
                                         )),
                                     },
                                 ))
@@ -4089,12 +4416,12 @@ impl HainbuchCadApp {
                                             position[2] += d.z as f64;
                                             cmd.preview_dirty = true;
                                             self.status_toast = format!(
-                                                "Ref-Punkt Triade {}: ({:.1}, {:.1}, {:.1}) mm (Raster {:.1} mm)",
+                                                "Ref-Punkt Triade {}: ({}, {}, {}) (Raster {})",
                                                 delta.axis.short_label(),
-                                                position[0],
-                                                position[1],
-                                                position[2],
-                                                delta.snap_step_mm
+                                                gizmo_unit.format_length(position[0]),
+                                                gizmo_unit.format_length(position[1]),
+                                                gizmo_unit.format_length(position[2]),
+                                                gizmo_unit.format_length(delta.snap_step_mm)
                                             );
                                         }
                                     }
@@ -4110,11 +4437,11 @@ impl HainbuchCadApp {
                                                 position[1] += d.y as f64;
                                                 position[2] += d.z as f64;
                                                 self.status_toast = format!(
-                                                    "Ref-Punkt #{fid} {}: ({:.1}, {:.1}, {:.1}) mm",
+                                                    "Ref-Punkt #{fid} {}: ({}, {}, {})",
                                                     delta.axis.short_label(),
-                                                    position[0],
-                                                    position[1],
-                                                    position[2]
+                                                    gizmo_unit.format_length(position[0]),
+                                                    gizmo_unit.format_length(position[1]),
+                                                    gizmo_unit.format_length(position[2])
                                                 );
                                             }
                                         }
@@ -4125,12 +4452,12 @@ impl HainbuchCadApp {
                                 _ => {
                                     self.camera.target += d;
                                     self.status_toast = format!(
-                                        "Triade {} Fokus: ({:+.1}, {:+.1}, {:+.1}) mm (Raster {:.1} mm)",
+                                        "Triade {} Fokus: ({}, {}, {}) (Raster {})",
                                         delta.axis.short_label(),
-                                        d.x,
-                                        d.y,
-                                        d.z,
-                                        delta.snap_step_mm
+                                        gizmo_unit.format_length(d.x as f64),
+                                        gizmo_unit.format_length(d.y as f64),
+                                        gizmo_unit.format_length(d.z as f64),
+                                        gizmo_unit.format_length(delta.snap_step_mm)
                                     );
                                 }
                             }
@@ -4564,14 +4891,19 @@ impl HainbuchCadApp {
                 }
 
                 // Live 3D MBD / PMI Viewport Overlay (ISO Datums & GD&T Feature Control Frames)
+                // Always driven by single source of truth `self.ctrl.doc.{pmi_datums, pmi_gdt}`!
                 if self.panels.show_3d_pmi
                     && self.active_sketch_id.is_none()
-                    && (!self.workspaces.drawing.drawing_cfg.datum_tags.is_empty()
-                        || !self.workspaces.drawing.drawing_cfg.gdt_callouts.is_empty())
+                    && (!self.ctrl.doc.pmi_datums.is_empty() || !self.ctrl.doc.pmi_gdt.is_empty())
                 {
-                    let pmi_callouts = crate::viewport::build_3d_pmi_anchors(
-                        &display_mesh,
-                        &self.workspaces.drawing.drawing_cfg,
+                    let mut pmi_drw = self.workspaces.drawing.drawing_cfg.clone();
+                    pmi_drw.datum_tags = self.ctrl.doc.pmi_datums.clone();
+                    pmi_drw.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+                    let datum_hints = self.dimxpert.datum_face_hints();
+                    let pmi_callouts = crate::viewport::build_3d_pmi_anchors_with_hints(
+                        &self.ctrl.mesh,
+                        &pmi_drw,
+                        &datum_hints,
                     );
                     crate::viewport::draw_3d_pmi_overlay(
                         &ui.painter_at(rect),
@@ -4589,7 +4921,9 @@ impl HainbuchCadApp {
                     || {
                         let pf = self.selection.primary_face();
                         pf != 0
-                            && display_mesh
+                            && self
+                                .ctrl
+                                .mesh
                                 .faces
                                 .iter()
                                 .any(|f| f.id == pf && f.is_planar)
@@ -5220,7 +5554,7 @@ impl HainbuchCadApp {
                 }
 
                 // Hover/selection geometry summary chip (bottom-left of viewport)
-                if let Some(info) = self.selection_summary(&display_mesh) {
+                if let Some(info) = self.selection_summary(&self.ctrl.mesh) {
                     ui.painter().text(
                         rect.left_bottom() + Vec2::new(12.0, -12.0),
                         egui::Align2::LEFT_BOTTOM,
@@ -5239,6 +5573,7 @@ impl HainbuchCadApp {
         edge_id: Option<u32>,
         pt: Vec3,
     ) {
+        let unit = crate::ui::i18n::active_unit_system();
         if self.measure_picks.len() >= 2 {
             self.measure_picks.clear();
         }
@@ -5246,13 +5581,13 @@ impl HainbuchCadApp {
             if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
                 let extra = if e.is_circular {
                     format!(
-                        "Kreis Ø{:.2} mm (R{:.2} mm) · L={:.2} mm",
-                        e.radius_mm * 2.0,
-                        e.radius_mm,
-                        e.length_mm
+                        "Kreis Ø{} (R{}) - L={}",
+                        unit.format_length(e.radius_mm * 2.0),
+                        unit.format_length(e.radius_mm),
+                        unit.format_length(e.length_mm)
                     )
                 } else {
-                    format!("Laenge {:.2} mm", e.length_mm)
+                    format!("Laenge {}", unit.format_length(e.length_mm))
                 };
                 self.measure_picks.push(MeasurePick {
                     label: format!("Kante #{eid}"),
@@ -5266,14 +5601,14 @@ impl HainbuchCadApp {
             if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
                 let extra = if f.is_cylindrical {
                     format!(
-                        "Zylinder Ø{:.2} mm · Flaeche {:.1} mm²",
-                        f.radius_mm * 2.0,
-                        f.area_mm2
+                        "Zylinder Ø{} - Flaeche {}",
+                        unit.format_length(f.radius_mm * 2.0),
+                        unit.format_area_mm2(f.area_mm2)
                     )
                 } else if f.is_planar {
-                    format!("Planflaeche · {:.1} mm²", f.area_mm2)
+                    format!("Planflaeche - {}", unit.format_area_mm2(f.area_mm2))
                 } else {
-                    format!("B-Rep Flaeche · {:.1} mm²", f.area_mm2)
+                    format!("B-Rep Flaeche - {}", unit.format_area_mm2(f.area_mm2))
                 };
                 self.measure_picks.push(MeasurePick {
                     label: format!("Flaeche #{fid}"),
@@ -5285,6 +5620,7 @@ impl HainbuchCadApp {
     }
 
     fn selection_summary(&self, mesh: &hainbuch_kernel::RenderMesh) -> Option<String> {
+        let unit = crate::ui::i18n::active_unit_system();
         let eid = if self.selection.hover_edge != 0 {
             self.selection.hover_edge
         } else {
@@ -5294,14 +5630,18 @@ impl HainbuchCadApp {
             if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
                 return Some(if e.is_circular {
                     format!(
-                        "Kante #{} · Kreis Ø{:.2} mm (R{:.2} mm) · L={:.2} mm",
+                        "Kante #{} - Kreis Ø{} (R{}) - L={}",
                         e.id,
-                        e.radius_mm * 2.0,
-                        e.radius_mm,
-                        e.length_mm
+                        unit.format_length(e.radius_mm * 2.0),
+                        unit.format_length(e.radius_mm),
+                        unit.format_length(e.length_mm)
                     )
                 } else {
-                    format!("Kante #{} · Laenge {:.2} mm", e.id, e.length_mm)
+                    format!(
+                        "Kante #{} - Laenge {}",
+                        e.id,
+                        unit.format_length(e.length_mm)
+                    )
                 });
             }
         }
@@ -5314,15 +5654,23 @@ impl HainbuchCadApp {
             if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
                 return Some(if f.is_cylindrical {
                     format!(
-                        "Flaeche #{} · Zylindrisch Ø{:.2} mm · {:.1} mm²",
+                        "Flaeche #{} - Zylindrisch Ø{} - {}",
                         f.id,
-                        f.radius_mm * 2.0,
-                        f.area_mm2
+                        unit.format_length(f.radius_mm * 2.0),
+                        unit.format_area_mm2(f.area_mm2)
                     )
                 } else if f.is_planar {
-                    format!("Flaeche #{} · Planar · {:.1} mm²", f.id, f.area_mm2)
+                    format!(
+                        "Flaeche #{} - Planar - {}",
+                        f.id,
+                        unit.format_area_mm2(f.area_mm2)
+                    )
                 } else {
-                    format!("Flaeche #{} · B-Rep · {:.1} mm²", f.id, f.area_mm2)
+                    format!(
+                        "Flaeche #{} - B-Rep - {}",
+                        f.id,
+                        unit.format_area_mm2(f.area_mm2)
+                    )
                 });
             }
         }
@@ -5336,6 +5684,42 @@ impl HainbuchCadApp {
             return Some(self.plane_hover_badge_text(pt));
         }
         None
+    }
+
+    pub(crate) fn delete_selected_tree_features(&mut self) {
+        let mut targets: Vec<FeatureId> = self.tree_state.multi_selected.clone();
+        if let Some(sel) = self.tree_state.selected_feature {
+            if !targets.contains(&sel) {
+                targets.push(sel);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        match self.ctrl.delete_features_checked_with_undo(&targets) {
+            Ok((deleted, errors)) => {
+                self.tree_state
+                    .multi_selected
+                    .retain(|id| !deleted.contains(id));
+                if let Some(sel) = self.tree_state.selected_feature {
+                    if deleted.contains(&sel) {
+                        self.tree_state.selected_feature = None;
+                    }
+                }
+                self.ctrl.rebuild();
+                self.featureworks_report = None;
+                self.status_toast = if deleted.len() == 1 && errors.is_empty() {
+                    format!("Feature #{} geloescht", deleted[0])
+                } else if errors.is_empty() {
+                    format!("{} Features geloescht", deleted.len())
+                } else {
+                    format!("{} Feature(s) geloescht ({})", deleted.len(), errors[0])
+                };
+            }
+            Err(msg) => {
+                self.status_toast = msg;
+            }
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -5381,28 +5765,34 @@ impl HainbuchCadApp {
             if i.key_pressed(egui::Key::E) && self.center_mode == CenterMode::Viewport3D {
                 do_toggle_plane_filter = true;
             }
-            if i.key_pressed(egui::Key::Num1) {
-                self.camera.transition_to_standard_view(StandardView::Front);
-            }
-            if i.key_pressed(egui::Key::Num2) {
-                self.camera.transition_to_standard_view(StandardView::Back);
-            }
-            if i.key_pressed(egui::Key::Num3) {
-                self.camera.transition_to_standard_view(StandardView::Top);
-            }
-            if i.key_pressed(egui::Key::Num4) {
-                self.camera
-                    .transition_to_standard_view(StandardView::Bottom);
-            }
-            if i.key_pressed(egui::Key::Num5) {
-                self.camera.transition_to_standard_view(StandardView::Right);
-            }
-            if i.key_pressed(egui::Key::Num6) {
-                self.camera.transition_to_standard_view(StandardView::Left);
-            }
-            if i.key_pressed(egui::Key::Num7) {
-                self.camera
-                    .transition_to_standard_view(StandardView::Isometric);
+            if self.center_mode == CenterMode::Viewport3D
+                && !i.modifiers.command
+                && !i.modifiers.ctrl
+                && !i.modifiers.alt
+            {
+                if i.key_pressed(egui::Key::Num1) {
+                    self.camera.transition_to_standard_view(StandardView::Front);
+                }
+                if i.key_pressed(egui::Key::Num2) {
+                    self.camera.transition_to_standard_view(StandardView::Back);
+                }
+                if i.key_pressed(egui::Key::Num3) {
+                    self.camera.transition_to_standard_view(StandardView::Top);
+                }
+                if i.key_pressed(egui::Key::Num4) {
+                    self.camera
+                        .transition_to_standard_view(StandardView::Bottom);
+                }
+                if i.key_pressed(egui::Key::Num5) {
+                    self.camera.transition_to_standard_view(StandardView::Right);
+                }
+                if i.key_pressed(egui::Key::Num6) {
+                    self.camera.transition_to_standard_view(StandardView::Left);
+                }
+                if i.key_pressed(egui::Key::Num7) {
+                    self.camera
+                        .transition_to_standard_view(StandardView::Isometric);
+                }
             }
             if i.key_pressed(egui::Key::Escape) {
                 do_esc = true;
@@ -5423,7 +5813,9 @@ impl HainbuchCadApp {
             if i.modifiers.command && i.key_pressed(egui::Key::S) {
                 do_save = true;
             }
-            if i.key_pressed(egui::Key::Delete) && self.center_mode == CenterMode::Viewport3D {
+            if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+                && self.center_mode == CenterMode::Viewport3D
+            {
                 do_delete = true;
             }
         });
@@ -5467,35 +5859,38 @@ impl HainbuchCadApp {
                 self.selected_plane = None;
             }
         }
-        if do_undo && self.ctrl.undo_step() {
-            self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+        if do_undo {
+            if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
+                self.undo_active_sketch();
+            } else if self.ctrl.undo_step() {
+                self.featureworks_report = None;
+                self.sync_pmi_from_part_to_drawing();
+                self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+            }
         }
-        if do_redo && self.ctrl.redo_step() {
-            self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+        if do_redo {
+            if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
+                self.redo_active_sketch();
+            } else if self.ctrl.redo_step() {
+                self.featureworks_report = None;
+                self.sync_pmi_from_part_to_drawing();
+                self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+            }
         }
         if do_save {
             self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
         }
         if do_delete {
-            if let Some(did) = self.tree_state.selected_feature {
-                match self.ctrl.delete_feature_checked_with_undo(did) {
-                    Ok(()) => {
-                        self.tree_state.selected_feature = None;
-                        self.ctrl.rebuild();
-                        self.status_toast = format!("Feature #{did} geloescht");
-                    }
-                    Err(msg) => self.status_toast = msg,
-                }
-            }
+            self.delete_selected_tree_features();
         }
     }
     fn apply_live_sync_envelope(&mut self, env: hainbuch_core::live_sync::LiveSyncEnvelope) {
         self.clear_analysis_overlays_keep_temp_dir();
         self.selection.clear();
         self.selected_plane = None;
-        self.tree_state.selected_feature = None;
 
         if let Some(asm_doc) = env.assembly {
+            self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
             let asm_name = asm_doc.name.clone();
             let comp_count = asm_doc.components.len();
             self.workspaces.assembly.load_assembly(asm_doc);
@@ -5521,6 +5916,7 @@ impl HainbuchCadApp {
             let had_unsaved = self.ctrl.dirty || self.ctrl.has_modified_transaction();
             self.ctrl
                 .replace_document_live_sync(env.doc, cur_file, cur_proj);
+            self.sync_pmi_from_part_to_drawing();
             self.cleanup_project_temp_dir();
             self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
             self.last_published_mesh_rev = self.ctrl.mesh_revision;
@@ -5566,6 +5962,12 @@ impl eframe::App for HainbuchCadApp {
             } else {
                 autosave::clear_autosave();
             }
+        }
+
+        // Handle files dragged & dropped onto the window (and macOS Finder open events forwarded as dropped files)
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped_files.is_empty() {
+            self.handle_dropped_files(&dropped_files);
         }
 
         // Poll live MCP-to-GUI synchronization bridge
@@ -5790,6 +6192,7 @@ impl eframe::App for HainbuchCadApp {
         self.handle_shortcuts(ctx);
 
         // 1. Top Hainbuch CAD Menu Bar + CommandManager Ribbon
+        let was_in_sketch2d = self.center_mode == CenterMode::Sketch2D;
         let rib_act = draw_command_ribbon(
             ctx,
             &mut self.ctrl,
@@ -5810,8 +6213,20 @@ impl eframe::App for HainbuchCadApp {
             self.tool,
             &mut self.selection,
             &mut self.section,
+            self.workspaces.sketch.can_undo(),
+            self.workspaces.sketch.can_redo(),
         );
         self.handle_ribbon_action(ctx, rib_act);
+        if was_in_sketch2d
+            && self.center_mode != CenterMode::Sketch2D
+            && self.active_sketch_id.is_some()
+        {
+            let target_mode = self.center_mode;
+            let target_tab = self.ribbon_tab;
+            self.finish_active_sketch();
+            self.center_mode = target_mode;
+            self.ribbon_tab = target_tab;
+        }
         if self.center_mode != CenterMode::Viewport3D {
             self.awaiting_sketch_plane = false;
             self.editing_sketch_plane_for = None;
@@ -5899,6 +6314,9 @@ impl eframe::App for HainbuchCadApp {
                 }
                 DimXpertAction::Toast(msg) => self.status_toast = msg,
             }
+            if self.dimxpert.take_pmi_changed() {
+                self.sync_pmi_from_part_to_drawing();
+            }
             self.last_pending_active = self.pending_cmd.is_some();
         } else {
             // Classic split left FeatureManager + right PropertyManager
@@ -5926,6 +6344,7 @@ impl eframe::App for HainbuchCadApp {
         }
 
         // Right-Edge Hainbuch CAD Collapsible Task Pane (permanent 28px rail + docked drawer)
+        self.task_pane.has_saved_file = self.ctrl.current_file.is_some();
         match draw_task_pane(ctx, &mut self.panels, &mut self.task_pane) {
             TaskPaneAction::None => {}
             TaskPaneAction::InsertLibraryItem(item_id) => {
@@ -5936,14 +6355,14 @@ impl eframe::App for HainbuchCadApp {
                     Ok(part_doc) => {
                         let label = spec.display_name();
                         self.clear_analysis_overlays_keep_temp_dir();
-                        self.cleanup_project_temp_dir();
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
-                        self.tree_state.selected_feature = None;
                         self.selection.clear();
                         self.selected_plane = None;
                         self.appearance_override_rgb = None;
                         self.ctrl.replace_document(part_doc, None, None, true);
+                        self.reset_workspaces_for_standalone_part();
+                        self.cleanup_project_temp_dir();
                         self.camera
                             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                         self.status_toast =
@@ -5997,36 +6416,35 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             TaskPaneAction::PdmInitRepo => {
-                let dir = self
-                    .ctrl
-                    .current_file
-                    .as_deref()
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| self.task_pane.current_dir.clone());
-                match init_pdm_repo(&dir) {
-                    Ok(msg) => {
-                        self.status_toast = msg;
-                        let target = self
-                            .ctrl
-                            .current_file
-                            .clone()
-                            .unwrap_or_else(|| dir.clone());
-                        self.task_pane.pdm_status = inspect_pdm_for_file(&target, 25);
+                if let Some(ref cur_file) = self.ctrl.current_file {
+                    let dir = cur_file
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| self.task_pane.current_dir.clone());
+                    match init_pdm_repo(&dir) {
+                        Ok(msg) => {
+                            self.status_toast = msg;
+                            self.task_pane.pdm_status = inspect_pdm_for_optional_file(
+                                self.ctrl.current_file.as_deref(),
+                                25,
+                            );
+                        }
+                        Err(e) => {
+                            self.task_pane.pdm_status.last_error = Some(e.clone());
+                            self.status_toast = format!("Git-PDM Fehler: {e}");
+                        }
                     }
-                    Err(e) => {
-                        self.task_pane.pdm_status.last_error = Some(e.clone());
-                        self.status_toast = format!("Git-PDM Fehler: {e}");
-                    }
+                } else {
+                    self.task_pane.pdm_status = inspect_pdm_for_optional_file(None, 25);
+                    self.status_toast = "Bitte Bauteil zuerst speichern".into();
                 }
             }
             TaskPaneAction::PdmRefresh => {
-                let target = self
-                    .ctrl
-                    .current_file
-                    .clone()
-                    .unwrap_or_else(|| self.task_pane.current_dir.clone());
-                self.task_pane.pdm_status = inspect_pdm_for_file(&target, 25);
+                self.task_pane.pdm_status =
+                    inspect_pdm_for_optional_file(self.ctrl.current_file.as_deref(), 25);
+                if self.ctrl.current_file.is_none() {
+                    self.status_toast = "Bitte Bauteil zuerst speichern".into();
+                }
             }
             TaskPaneAction::PdmSaveRevision { message, tag } => {
                 self.ctrl.commit_transaction();
@@ -6179,6 +6597,10 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Drawing => {
                 let mut trigger_async_hlr = false;
+                let mut pmi_mutated = false;
+                let pre_pmi_snap = self.ctrl.doc.clone();
+                self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+                self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui
@@ -6200,7 +6622,7 @@ impl eframe::App for HainbuchCadApp {
                             }
                         }
                     });
-                    crate::workspaces::drawing::ui_drawing(
+                    pmi_mutated = crate::workspaces::drawing::ui_drawing(
                         &mut self.workspaces.drawing,
                         ui,
                         &self.ctrl.doc,
@@ -6212,10 +6634,23 @@ impl eframe::App for HainbuchCadApp {
                         &mut self.status_toast,
                     );
                 });
+                if pmi_mutated {
+                    self.ctrl.doc.pmi_datums =
+                        self.workspaces.drawing.drawing_cfg.datum_tags.clone();
+                    self.ctrl.doc.pmi_gdt =
+                        self.workspaces.drawing.drawing_cfg.gdt_callouts.clone();
+                    self.ctrl
+                        .push_undo_snapshot_labeled(pre_pmi_snap, "2D-Zeichnung PMI/GD&T");
+                    self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+                }
                 if trigger_async_hlr {
                     if let Some(ref solid) = self.ctrl.solid {
                         let mut cfg = self.workspaces.drawing.drawing_cfg.clone();
-                        cfg.title = self.ctrl.doc.name.clone();
+                        if cfg.title.trim().is_empty() {
+                            cfg.title = self.ctrl.doc.name.clone();
+                        }
+                        cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+                        cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
                         if let Err(e) = self.worker.submit_drawing_generation(
                             self.ctrl.doc.clone(),
                             self.ctrl.mesh_revision,
@@ -7313,5 +7748,225 @@ mod tests {
         assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Right));
         assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Top));
         assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Front));
+    }
+
+    #[test]
+    fn sketch2d_local_undo_redo_never_destroys_sketch_and_commits_one_atomic_step_or_cancels_cleanly(
+    ) {
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("SketchUndoE2E"));
+        let ctx = egui::Context::default();
+        assert_eq!(app.ctrl.undo_labels.len(), 0);
+
+        // 1. Open new sketch on Top plane -> draw 2 entities -> Ctrl+Z pops per-action sketch stack
+        app.create_new_sketch_on_plane(BasePlane::Top);
+        let sk_id = app.active_sketch_id.expect("active sketch");
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk_id).unwrap().kind
+        {
+            app.workspaces.sketch.set_tool(SketchTool::Line);
+            assert!(!app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 0.0, 0.0, 1.5, false));
+            assert!(app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 40.0, 0.0, 1.5, false));
+            app.workspaces
+                .sketch
+                .set_tool(SketchTool::CircleCenterRadius);
+            assert!(!app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 20.0, 20.0, 1.5, false));
+            assert!(app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 30.0, 20.0, 1.5, false));
+            assert_eq!(sketch.entities.len(), 5); // 2 line points + 1 line + 1 circle center point + 1 circle
+        }
+
+        // Undo Circle inside Sketch2D -> stays in Sketch2D, line remains!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        assert_eq!(app.active_sketch_id, Some(sk_id));
+        if let FeatureKind::Sketch { sketch, .. } = &app.ctrl.doc.feature(sk_id).unwrap().kind {
+            assert_eq!(sketch.entities.len(), 3);
+        }
+
+        // Undo Line -> sketch is empty, STILL in Sketch2D!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        assert_eq!(app.active_sketch_id, Some(sk_id));
+
+        // Extra Undo on empty sketch_undo_stack -> clean NO-OP (does NOT delete active_sketch_id!)
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        assert_eq!(app.active_sketch_id, Some(sk_id));
+        assert!(app.ctrl.doc.feature(sk_id).is_some());
+
+        // Redo Line & Redo Circle
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        if let FeatureKind::Sketch { sketch, .. } = &app.ctrl.doc.feature(sk_id).unwrap().kind {
+            assert_eq!(sketch.entities.len(), 5);
+        }
+
+        // Finish sketch -> commits EXACTLY 1 atomic step onto main FeatureManager undo stack!
+        app.handle_ribbon_action(&ctx, RibbonAction::FinishActiveSketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert_eq!(app.ctrl.undo_labels.len(), 1);
+
+        // 2. Create a 2nd new sketch, draw geometry, then click Abbrechen -> 0 undo pollution & discarded!
+        app.create_new_sketch_on_plane(BasePlane::Front);
+        let sk2_id = app.active_sketch_id.expect("second sketch");
+        if let FeatureKind::Sketch { sketch, .. } =
+            &mut app.ctrl.doc.feature_mut(sk2_id).unwrap().kind
+        {
+            app.workspaces.sketch.set_tool(SketchTool::Point);
+            assert!(app
+                .workspaces
+                .sketch
+                .handle_click(sketch, 10.0, 10.0, 1.5, false));
+        }
+        app.handle_ribbon_action(&ctx, RibbonAction::CancelActiveSketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert!(app.ctrl.doc.feature(sk2_id).is_none());
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            1,
+            "cancelling new sketch must produce 0 extra undo steps"
+        );
+    }
+
+    #[test]
+    fn pmi_single_source_of_truth_cross_doc_reset_hcdrw_drop_and_multi_delete_work() {
+        use hainbuch_core::drawing::{DatumTag, DrawingDocument, GdtCallout, GdtSymbol};
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        let ctx = egui::Context::default();
+
+        // 1. Single source of truth for 3D MBD / GD&T across PartDocument, DimXpert, Drawing & 3D PMI
+        app.ctrl.push_undo_labeled("PMI Bezug A + Ebenheit");
+        app.ctrl.doc.pmi_datums.push(DatumTag {
+            letter: "A".into(),
+            x_mm: 90.0,
+            y_mm: 60.0,
+        });
+        app.ctrl.doc.pmi_gdt.push(GdtCallout {
+            symbol: GdtSymbol::Flatness,
+            tolerance_mm: 0.02,
+            datum: "A".into(),
+            note: "F#1 Planflaeche".into(),
+        });
+        app.sync_pmi_from_part_to_drawing();
+        assert_eq!(app.workspaces.drawing.drawing_cfg.datum_tags.len(), 1);
+        assert_eq!(app.workspaces.drawing.drawing_cfg.gdt_callouts.len(), 1);
+        assert_eq!(app.dimxpert.datums.len(), 1);
+        assert_eq!(app.dimxpert.annotations.len(), 1);
+        let anchors = crate::viewport::build_3d_pmi_anchors_with_hints(
+            &app.ctrl.mesh,
+            &app.workspaces.drawing.drawing_cfg,
+            &app.dimxpert.datum_face_hints(),
+        );
+        assert_eq!(anchors.len(), 2);
+
+        // Undo restores PartDocument, DrawingDocument, and DimXpert in lockstep
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(app.ctrl.doc.pmi_datums.is_empty());
+        assert!(app.workspaces.drawing.drawing_cfg.datum_tags.is_empty());
+        assert!(app.dimxpert.datums.is_empty());
+
+        // 2. Multi-selected feature deletion deletes all selected independent features in 1 atomic Undo step
+        let rp1 = app.ctrl.doc.push_feature(
+            "MultiRef1",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 30.0),
+                definition: None,
+                visible: true,
+            },
+        );
+        let rp2 = app.ctrl.doc.push_feature(
+            "MultiRef2",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Front, 45.0),
+                definition: None,
+                visible: true,
+            },
+        );
+        app.tree_state.multi_selected = vec![rp1, rp2];
+        app.tree_state.selected_feature = Some(rp2);
+        let undo_before = app.ctrl.undo_labels.len();
+        app.delete_selected_tree_features();
+        assert!(app.ctrl.doc.feature(rp1).is_none());
+        assert!(app.ctrl.doc.feature(rp2).is_none());
+        assert!(app.tree_state.multi_selected.is_empty());
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before + 1);
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!(app.ctrl.doc.feature(rp1).is_some());
+        assert!(app.ctrl.doc.feature(rp2).is_some());
+
+        // 3. Cross-document reset wipes Project A's assembly, drawing, FEM face IDs, CAM fixtures & tree state
+        app.workspaces.assembly.load_assembly(
+            hainbuch_core::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly(),
+        );
+        assert!(!app.workspaces.assembly.assembly.components.is_empty());
+        app.workspaces.drawing.drawing_cfg.title = "Projekt_A_Zeichnung".into();
+        app.workspaces.fem.fem_cfg.fixed_face_ids = vec![1, 2];
+        app.workspaces.fem.fem_cfg.load_face_ids = vec![3];
+        app.workspaces
+            .cam
+            .cam_cfg
+            .fixtures
+            .push(hainbuch_core::cam::FixtureBox {
+                name: "Spannpratze".into(),
+                min_cad: [-10.0, 0.0, -10.0],
+                max_cad: [10.0, 15.0, 10.0],
+            });
+        app.tree_state.multi_selected = vec![rp1];
+
+        app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert!(
+            app.workspaces.assembly.assembly.components.is_empty(),
+            "NewEmptyPart must reset assembly so SaveProjectPackage never leaks Project A's assembly"
+        );
+        assert_eq!(app.workspaces.drawing.drawing_cfg.title, "Neues_Bauteil");
+        assert!(app.workspaces.fem.fem_cfg.fixed_face_ids.is_empty());
+        assert!(app.workspaces.fem.fem_cfg.load_face_ids.is_empty());
+        assert!(app.workspaces.cam.cam_cfg.fixtures.is_empty());
+        assert!(app.tree_state.multi_selected.is_empty());
+
+        // 4. Drag-and-drop (`handle_dropped_files`) opens `.hcdrw` and syncs PMI
+        let tmp = std::env::temp_dir().join(format!("hainbuch_drop_hcdrw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let hcdrw_path = tmp.join("zeichnung.hcdrw");
+        let drw_file = DrawingDocument {
+            title: "Gedroppte_Zeichnung".into(),
+            datum_tags: vec![DatumTag {
+                letter: "B".into(),
+                x_mm: 55.0,
+                y_mm: 40.0,
+            }],
+            ..DrawingDocument::default()
+        };
+        drw_file.save_to_file(&hcdrw_path).expect("save .hcdrw");
+
+        let dropped = egui::DroppedFile {
+            path: Some(hcdrw_path),
+            ..Default::default()
+        };
+        assert!(app.handle_dropped_files(&[dropped]));
+        assert_eq!(app.center_mode, CenterMode::Drawing);
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.title,
+            "Gedroppte_Zeichnung"
+        );
+        assert_eq!(app.ctrl.doc.pmi_datums.len(), 1);
+        assert_eq!(app.dimxpert.datums.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

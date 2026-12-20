@@ -904,13 +904,42 @@ impl AssemblyBuildOutput {
         asm: &AssemblyDocument,
         urdf_path: &Path,
     ) -> Result<UrdfExportReport, String> {
-        if self.components.is_empty() || self.component_parts.is_empty() {
+        if std::fs::symlink_metadata(urdf_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Cannot export URDF: target path '{}' is a symlink",
+                urdf_path.display()
+            ));
+        }
+
+        // Always export URDF links & joints from unexploded solved poses
+        let unexploded_out_storage;
+        let unexploded_asm_storage;
+        let (eff_out, eff_asm) = if asm.exploded_factor.abs() > 1e-4 {
+            let mut clean_asm = asm.clone();
+            clean_asm.exploded_factor = 0.0;
+            unexploded_out_storage = clean_asm.solve_and_build(0.35);
+            unexploded_asm_storage = clean_asm;
+            (&unexploded_out_storage, &unexploded_asm_storage)
+        } else {
+            (self, asm)
+        };
+
+        if eff_out.components.is_empty() || eff_out.component_parts.is_empty() {
             return Err("Cannot export URDF: assembly has no built components".into());
         }
         let parent_dir = urdf_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        if parent_dir != Path::new("/tmp")
+            && parent_dir != Path::new("/var")
+            && std::fs::symlink_metadata(parent_dir).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!(
+                "Cannot export URDF: parent directory '{}' is a symlink",
+                parent_dir.display()
+            ));
+        }
         std::fs::create_dir_all(parent_dir)
             .map_err(|e| format!("Failed to create URDF output dir: {e}"))?;
 
@@ -920,18 +949,24 @@ impl AssemblyBuildOutput {
             .unwrap_or("hainbuch_robot");
         let meshes_rel = format!("{}_meshes", sanitize_urdf_ident(stem, "robot"));
         let meshes_dir = parent_dir.join(&meshes_rel);
+        if std::fs::symlink_metadata(&meshes_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Cannot export URDF: meshes directory '{}' is a symlink",
+                meshes_dir.display()
+            ));
+        }
         std::fs::create_dir_all(&meshes_dir)
             .map_err(|e| format!("Failed to create URDF meshes dir: {e}"))?;
 
-        let robot_name = sanitize_urdf_ident(&asm.name, "hainbuch_robot");
-        let n_links = self.components.len().min(self.component_parts.len());
+        let robot_name = sanitize_urdf_ident(&eff_asm.name, "hainbuch_robot");
+        let n_links = eff_out.components.len().min(eff_out.component_parts.len());
 
         // Assign unique sanitized link names and solved world poses per component ID
         let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut comp_id_to_link: HashMap<ComponentId, String> = HashMap::new();
         let mut comp_pose_map: HashMap<ComponentId, ([f64; 3], Quat)> = HashMap::new();
         let mut link_names: Vec<String> = Vec::with_capacity(n_links);
-        for comp in self.components.iter().take(n_links) {
+        for comp in eff_out.components.iter().take(n_links) {
             let base = sanitize_urdf_ident(&comp.name, &format!("link_{}", comp.id));
             let mut candidate = base.clone();
             let mut suffix = 2usize;
@@ -950,15 +985,19 @@ impl AssemblyBuildOutput {
             link_names.push(candidate);
         }
 
+        // Flatten flexible sub-assemblies so their internal kinematic joints and remapped top-level
+        // mates map directly onto `eff_out.components` IDs!
+        let flattened = flatten_assembly_for_solve(eff_asm);
+
         // Build a valid connected kinematic tree FIRST so every link frame origin sits at its
         // true 3D joint pivot in meters and off-origin revolute/prismatic joints rotate/translate
         // around their solved world anchor rather than orbiting (0, 0, 0).
-        let root_id = asm
+        let root_id = flattened
             .components
             .iter()
-            .find(|c| !c.suppressed && c.fixed && comp_id_to_link.contains_key(&c.id))
+            .find(|c| c.fixed && comp_id_to_link.contains_key(&c.id))
             .map(|c| c.id)
-            .unwrap_or(self.components[0].id);
+            .unwrap_or(eff_out.components[0].id);
         let mut connected: std::collections::HashSet<ComponentId> =
             std::collections::HashSet::new();
         connected.insert(root_id);
@@ -981,7 +1020,7 @@ impl AssemblyBuildOutput {
         let mut progress = true;
         while progress {
             progress = false;
-            for mate in &asm.mates {
+            for (_, mate) in &flattened.mates {
                 if mate.suppressed {
                     continue;
                 }
@@ -1005,33 +1044,17 @@ impl AssemblyBuildOutput {
                 progress = true;
                 joint_count += 1;
 
-                let default_axis = match &mate.kind {
-                    MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
-                    MateKind::Coincident { axis, .. }
-                    | MateKind::Concentric { axis }
-                    | MateKind::Distance { axis, .. }
-                    | MateKind::Revolute { axis, .. }
-                    | MateKind::Slider { axis, .. }
-                    | MateKind::Parallel { axis }
-                    | MateKind::Perpendicular { axis }
-                    | MateKind::Angle { axis, .. }
-                    | MateKind::LimitDistance { axis, .. }
-                    | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
-                };
+                let default_axis = mate_default_axis(&mate.kind);
+                let anc_a = mate
+                    .anchor_a
+                    .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis));
+                let anc_b = mate
+                    .anchor_b
+                    .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis));
                 let (parent_anc, child_anc) = if child_is_b {
-                    (
-                        mate.anchor_a
-                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
-                        mate.anchor_b
-                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
-                    )
+                    (anc_a, anc_b)
                 } else {
-                    (
-                        mate.anchor_b
-                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
-                        mate.anchor_a
-                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
-                    )
+                    (anc_b, anc_a)
                 };
                 let (_, parent_q) = comp_pose_map
                     .get(&parent_id)
@@ -1061,11 +1084,35 @@ impl AssemblyBuildOutput {
                         Some((-std::f64::consts::PI, std::f64::consts::PI)),
                     ),
                     MateKind::Slider { .. } => ("prismatic", Some(world_axis), Some((-0.25, 0.25))),
-                    MateKind::LimitDistance { min_mm, max_mm, .. } => (
-                        "prismatic",
-                        Some(world_axis),
-                        Some((min_mm * 1e-3, max_mm * 1e-3)),
-                    ),
+                    MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                        let (lo_mm, hi_mm) = if min_mm <= max_mm {
+                            (*min_mm, *max_mm)
+                        } else {
+                            (*max_mm, *min_mm)
+                        };
+                        let (pa_t, pa_q) = comp_pose_map
+                            .get(&mate.comp_a)
+                            .copied()
+                            .unwrap_or(([0.0; 3], Quat::IDENTITY));
+                        let (pb_t, pb_q) = comp_pose_map
+                            .get(&mate.comp_b)
+                            .copied()
+                            .unwrap_or(([0.0; 3], Quat::IDENTITY));
+                        let wa_p = v3_add(pa_t, pa_q.rot_vec(anc_a.origin_mm));
+                        let wb_p = v3_add(pb_t, pb_q.rot_vec(anc_b.origin_mm));
+                        let wa_n = v3_norm(pa_q.rot_vec(anc_a.axis));
+                        let rel_0 = v3_dot(v3_sub(wb_p, wa_p), wa_n);
+                        let urdf_ax = if child_is_b {
+                            wa_n
+                        } else {
+                            [-wa_n[0], -wa_n[1], -wa_n[2]]
+                        };
+                        (
+                            "prismatic",
+                            Some(urdf_ax),
+                            Some(((lo_mm - rel_0) * 1e-3, (hi_mm - rel_0) * 1e-3)),
+                        )
+                    }
                     _ => ("fixed", None, None),
                 };
                 planned_joints.push(PlannedUrdfJoint {
@@ -1083,8 +1130,8 @@ impl AssemblyBuildOutput {
         // Pass 2: attach any remaining unmated/pattern links via fixed joints to root_link
         let root_link = comp_id_to_link[&root_id].clone();
         let root_orig_m = link_origin_m.get(&root_id).copied().unwrap_or([0.0; 3]);
-        for i in 0..n_links {
-            let cid = self.components[i].id;
+        for (i, link_name_i) in link_names.iter().enumerate().take(n_links) {
+            let cid = eff_out.components[i].id;
             if connected.insert(cid) {
                 joint_count += 1;
                 let (child_t_mm, _) = comp_pose_map
@@ -1097,7 +1144,7 @@ impl AssemblyBuildOutput {
                     child_t_mm[2] * 1e-3,
                 ];
                 link_origin_m.insert(cid, child_orig_m);
-                let child_link = link_names[i].clone();
+                let child_link = link_name_i.clone();
                 planned_joints.push(PlannedUrdfJoint {
                     name: format!("fixed_{child_link}_{joint_count}"),
                     jtype: "fixed",
@@ -1127,8 +1174,8 @@ impl AssemblyBuildOutput {
         let clean_u = |v: f64| if v.abs() < 5e-7 { 0.0 } else { v };
         let clean_v3 = |a: [f64; 3]| [clean_u(a[0]), clean_u(a[1]), clean_u(a[2])];
 
-        for (i, comp) in self.components.iter().take(n_links).enumerate() {
-            let part = &self.component_parts[i];
+        for (i, comp) in eff_out.components.iter().take(n_links).enumerate() {
+            let part = &eff_out.component_parts[i];
             let link_name = &link_names[i];
             let stl_filename = format!("{link_name}.stl");
             let stl_abs = meshes_dir.join(&stl_filename);
@@ -1305,7 +1352,11 @@ impl AssemblyDocument {
             mate_value_overrides,
             exploded_factor: Some(self.exploded_factor),
         };
-        if let Some(existing) = self.configurations.iter_mut().find(|c| c.name == name) {
+        if let Some(existing) = self
+            .configurations
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(&name))
+        {
             *existing = cfg;
         } else {
             self.configurations.push(cfg);
@@ -1615,7 +1666,7 @@ impl AssemblyDocument {
         anchor_b: Option<MateAnchor>,
     ) -> MateId {
         let id = self.next_mate_id;
-        self.next_mate_id += 1;
+        self.next_mate_id = self.next_mate_id.saturating_add(1);
         self.mates.push(AssemblyMate {
             id,
             name: name.into(),
@@ -1627,6 +1678,60 @@ impl AssemblyDocument {
             suppressed: false,
         });
         id
+    }
+
+    /// Infers and adds a 3D face-picked mate while verifying both picked component IDs exist as
+    /// real editable components in `self.components` (rejecting synthetic pattern/flattened IDs).
+    pub fn add_mate_from_picked_faces(
+        &mut self,
+        comp_a: &ComponentRenderData,
+        face_a_id: u32,
+        comp_b: &ComponentRenderData,
+        face_b_id: u32,
+    ) -> Result<MateId, String> {
+        if !self.components.iter().any(|c| c.id == comp_a.id) {
+            return Err(format!(
+                "Komponente '{}' (ID {}) existiert nicht direkt in Baugruppe '{}' (z. B. Muster-/Unterbaugruppen-Instanz)",
+                comp_a.name, comp_a.id, self.name
+            ));
+        }
+        if !self.components.iter().any(|c| c.id == comp_b.id) {
+            return Err(format!(
+                "Komponente '{}' (ID {}) existiert nicht direkt in Baugruppe '{}' (z. B. Muster-/Unterbaugruppen-Instanz)",
+                comp_b.name, comp_b.id, self.name
+            ));
+        }
+        let (kind, anc_a, anc_b, label) =
+            infer_mate_from_picked_faces(comp_a, face_a_id, comp_b, face_b_id)?;
+        Ok(self.add_geometric_mate(label, comp_a.id, comp_b.id, kind, Some(anc_a), Some(anc_b)))
+    }
+
+    /// Flips the alignment direction (`anchor_b.axis = -anchor_b.axis`) of a `Coincident`,
+    /// `Parallel`, `Concentric`, `Revolute`, or `Slider` mate (`Ausrichtung umkehren`).
+    pub fn flip_mate_alignment(&mut self, mate_id: u32) -> bool {
+        let Some(mate) = self.mates.iter_mut().find(|m| m.id == mate_id) else {
+            return false;
+        };
+        let default_ax = match &mate.kind {
+            MateKind::Coincident { axis, .. }
+            | MateKind::Parallel { axis }
+            | MateKind::Concentric { axis }
+            | MateKind::Revolute { axis, .. }
+            | MateKind::Slider { axis, .. } => axis.unit_vec(),
+            _ => return false,
+        };
+        match &mut mate.anchor_b {
+            Some(anc) => {
+                anc.axis = [-anc.axis[0], -anc.axis[1], -anc.axis[2]];
+            }
+            None => {
+                mate.anchor_b = Some(MateAnchor::new(
+                    [0.0; 3],
+                    [-default_ax[0], -default_ax[1], -default_ax[2]],
+                ));
+            }
+        }
+        true
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
@@ -1651,45 +1756,6 @@ impl AssemblyDocument {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.into());
         }
-        for link in &self.in_context_links {
-            if !link.scale.is_finite() || !link.offset_mm.is_finite() {
-                return Err(CoreError::InvalidDocument(format!(
-                    "In-Context Referenz '{}': scale und offset_mm müssen endlich sein.",
-                    link.name
-                )));
-            }
-            if link.target_param.trim().is_empty() {
-                return Err(CoreError::InvalidDocument(format!(
-                    "In-Context Referenz '{}': target_param darf nicht leer sein.",
-                    link.name
-                )));
-            }
-        }
-        for feat in &self.assembly_features {
-            match feat {
-                AssemblyFeature::CutHole {
-                    name,
-                    origin,
-                    axis_dir,
-                    diameter_mm,
-                    depth_mm,
-                    ..
-                } => {
-                    if !origin.iter().all(|v| v.is_finite())
-                        || !axis_dir.iter().all(|v| v.is_finite())
-                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
-                        || !diameter_mm.is_finite()
-                        || *diameter_mm <= 0.1
-                        || !depth_mm.is_finite()
-                        || *depth_mm <= 0.1
-                    {
-                        return Err(CoreError::InvalidDocument(format!(
-                            "Baugruppen-Feature '{name}': ungültige Bohrungsparameter oder Null-Achse."
-                        )));
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1706,10 +1772,10 @@ impl AssemblyDocument {
         }
         let mut comp_ids: HashSet<ComponentId> = HashSet::with_capacity(self.components.len());
         for c in &self.components {
-            if c.id == 0 {
+            if c.id == 0 || c.id == u32::MAX {
                 return Err(CoreError::InvalidDocument(format!(
-                    "Komponente '{}' besitzt ungültige ID 0.",
-                    c.name
+                    "Komponente '{}' besitzt ungültige ID {}.",
+                    c.name, c.id
                 )));
             }
             if !comp_ids.insert(c.id) {
@@ -1750,13 +1816,28 @@ impl AssemblyDocument {
                     c.name, c.id
                 )));
             }
-            if let ComponentSource::SubAssembly(sub) = &c.source {
-                sub.validate()?;
+            match &c.source {
+                ComponentSource::SubAssembly(sub) => sub.validate()?,
+                ComponentSource::EmbeddedPart(part) => {
+                    if part.features.iter().any(|f| f.id == u32::MAX) {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Eingebettetes Bauteil '{}' besitzt ungültige Feature-ID u32::MAX.",
+                            c.name
+                        )));
+                    }
+                }
+                ComponentSource::StepFile { .. } => {}
             }
         }
 
         let mut mate_ids: HashSet<MateId> = HashSet::with_capacity(self.mates.len());
         for m in &self.mates {
+            if m.id == u32::MAX {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Verknüpfung '{}' besitzt ungültige ID u32::MAX.",
+                    m.name
+                )));
+            }
             if !mate_ids.insert(m.id) {
                 return Err(CoreError::InvalidDocument(format!(
                     "Doppelte Verknüpfungs-ID {} in Baugruppe '{}'.",
@@ -1800,7 +1881,7 @@ impl AssemblyDocument {
                     angle_deg.is_finite()
                 }
                 MateKind::LimitDistance { min_mm, max_mm, .. } => {
-                    min_mm.is_finite() && max_mm.is_finite()
+                    min_mm.is_finite() && max_mm.is_finite() && *min_mm <= *max_mm
                 }
                 MateKind::GearRatio { ratio, .. } => ratio.is_finite() && ratio.abs() > 1e-9,
             };
@@ -1816,6 +1897,12 @@ impl AssemblyDocument {
         let mut pattern_ids: HashSet<u32> = HashSet::with_capacity(self.patterns.len());
         for pat in &self.patterns {
             let pid = pat.id();
+            if pid == u32::MAX {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Muster '{}' besitzt ungültige ID u32::MAX.",
+                    pat.name()
+                )));
+            }
             if !pattern_ids.insert(pid) {
                 return Err(CoreError::InvalidDocument(format!(
                     "Doppelte Muster-ID {} in Baugruppe '{}'.",
@@ -1905,7 +1992,27 @@ impl AssemblyDocument {
                 }
             }
         }
+        let mut link_ids: HashSet<u32> = HashSet::with_capacity(self.in_context_links.len());
         for link in &self.in_context_links {
+            if link.id == u32::MAX {
+                return Err(CoreError::InvalidDocument(format!(
+                    "In-Context Referenz '{}' besitzt ungültige ID u32::MAX.",
+                    link.name
+                )));
+            }
+            if !link_ids.insert(link.id) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Doppelte In-Context-Referenz-ID {} in Baugruppe '{}'.",
+                    link.id, self.name
+                )));
+            }
+            if !comp_ids.contains(&link.source_comp_id) || !comp_ids.contains(&link.target_comp_id)
+            {
+                return Err(CoreError::InvalidDocument(format!(
+                    "In-Context Referenz '{}' referenziert unbekannte Komponenten-ID ({}, {}).",
+                    link.name, link.source_comp_id, link.target_comp_id
+                )));
+            }
             if !link.scale.is_finite() || !link.offset_mm.is_finite() {
                 return Err(CoreError::InvalidDocument(format!(
                     "In-Context Referenz '{}': scale und offset_mm müssen endlich sein.",
@@ -1947,6 +2054,48 @@ impl AssemblyDocument {
         Ok(())
     }
 
+    /// Repairs `next_*_id` monotonic counters on this assembly and recursively repairs feature ID
+    /// counters inside all `EmbeddedPart` and `SubAssembly` components without overflowing `u32`.
+    pub fn repair_ids(&mut self) -> Result<(), CoreError> {
+        for c in &mut self.components {
+            match &mut c.source {
+                ComponentSource::EmbeddedPart(part) => part.repair_ids()?,
+                ComponentSource::SubAssembly(sub) => sub.repair_ids()?,
+                ComponentSource::StepFile { .. } => {}
+            }
+        }
+        let max_cid = self.components.iter().map(|c| c.id).max().unwrap_or(0);
+        if self.next_comp_id <= max_cid {
+            self.next_comp_id = max_cid.checked_add(1).ok_or_else(|| {
+                CoreError::InvalidDocument("Komponenten-ID Überlauf (u32::MAX)".into())
+            })?;
+        }
+        let max_mid = self.mates.iter().map(|m| m.id).max().unwrap_or(0);
+        if self.next_mate_id <= max_mid {
+            self.next_mate_id = max_mid.checked_add(1).ok_or_else(|| {
+                CoreError::InvalidDocument("Verknüpfungs-ID Überlauf (u32::MAX)".into())
+            })?;
+        }
+        let max_pid = self.patterns.iter().map(|p| p.id()).max().unwrap_or(0);
+        if self.next_pattern_id <= max_pid {
+            self.next_pattern_id = max_pid.checked_add(1).ok_or_else(|| {
+                CoreError::InvalidDocument("Muster-ID Überlauf (u32::MAX)".into())
+            })?;
+        }
+        let max_lid = self
+            .in_context_links
+            .iter()
+            .map(|l| l.id)
+            .max()
+            .unwrap_or(0);
+        if self.next_link_id <= max_lid {
+            self.next_link_id = max_lid.checked_add(1).ok_or_else(|| {
+                CoreError::InvalidDocument("In-Context-ID Überlauf (u32::MAX)".into())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
         let mut doc: Self = serde_json::from_str(s)?;
         if doc.schema_version > ASSEMBLY_SCHEMA_VERSION {
@@ -1956,22 +2105,7 @@ impl AssemblyDocument {
             });
         }
         doc.validate()?;
-        let max_cid = doc.components.iter().map(|c| c.id).max().unwrap_or(0);
-        if doc.next_comp_id <= max_cid {
-            doc.next_comp_id = max_cid + 1;
-        }
-        let max_mid = doc.mates.iter().map(|m| m.id).max().unwrap_or(0);
-        if doc.next_mate_id <= max_mid {
-            doc.next_mate_id = max_mid + 1;
-        }
-        let max_pid = doc.patterns.iter().map(|p| p.id()).max().unwrap_or(0);
-        if doc.next_pattern_id <= max_pid {
-            doc.next_pattern_id = max_pid + 1;
-        }
-        let max_lid = doc.in_context_links.iter().map(|l| l.id).max().unwrap_or(0);
-        if doc.next_link_id <= max_lid {
-            doc.next_link_id = max_lid + 1;
-        }
+        doc.repair_ids()?;
         Ok(doc)
     }
 
@@ -2368,11 +2502,16 @@ impl AssemblyDocument {
                             buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
                         }
                         MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                            let (lo, hi) = if min_mm <= max_mm {
+                                (*min_mm, *max_mm)
+                            } else {
+                                (*max_mm, *min_mm)
+                            };
                             let rel = v3_dot(dp, wa_n);
-                            if rel < *min_mm {
-                                buf.lin(rel - *min_mm);
-                            } else if rel > *max_mm {
-                                buf.lin(rel - *max_mm);
+                            if rel < lo {
+                                buf.lin(rel - lo);
+                            } else if rel > hi {
+                                buf.lin(rel - hi);
                             } else {
                                 buf.lin(0.0);
                             }
@@ -2444,11 +2583,15 @@ impl AssemblyDocument {
                 dx[c] = -eps;
                 let pm = apply_tangent_step(poses, &dx);
                 dx[c] = 0.0;
-                let (rp, _, _, _) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
-                let (rm, _, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
+                let (rp, rp_raw, is_ang_p, _) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
+                let (rm, rm_raw, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
                 let inv_2eps = 0.5 / eps;
                 for row in 0..m_rows.min(rp.len()).min(rm.len()) {
-                    jac[row * n_vars + c] = (rp[row] - rm[row]) * inv_2eps;
+                    jac[row * n_vars + c] = if is_ang_p[row] {
+                        wrap_rad(rp_raw[row] - rm_raw[row]) * L_CHAR_MM * inv_2eps
+                    } else {
+                        (rp[row] - rm[row]) * inv_2eps
+                    };
                 }
             }
             jac
@@ -2640,11 +2783,11 @@ impl AssemblyDocument {
             } else if !mate_active_rows.is_empty() {
                 let mut candidate_rows = basis_rows.clone();
                 candidate_rows.extend_from_slice(&mate_active_rows);
+                let prev_rank = basis_rank;
                 let new_rank = matrix_rank_subset(&jac_final, n_vars, &candidate_rows, 1e-6);
-                let expected = basis_rank + mate_active_rows.len();
                 basis_rows = candidate_rows;
                 basis_rank = new_rank;
-                if new_rank < expected {
+                if new_rank == prev_rank {
                     any_redundant = true;
                     diagnostics.push(format!(
                         "Überbestimmt / Redundant: Verknüpfung '{}' fügt keine neuen unabhängigen Zwangsbedingungen hinzu",
@@ -2694,7 +2837,7 @@ impl AssemblyDocument {
 
         let solve_status = if any_conflicting {
             AssemblySolveStatus::Inconsistent
-        } else if any_redundant || active_row_indices.len() > jac_rank {
+        } else if any_redundant {
             AssemblySolveStatus::OverConstrained
         } else if total_remaining_dof == 0 {
             AssemblySolveStatus::FullyConstrained
@@ -2823,7 +2966,8 @@ impl AssemblyDocument {
         struct BuiltComp {
             id: ComponentId,
             root_comp_id: ComponentId,
-            is_pattern_instance: bool,
+            group_tags: Vec<ComponentId>,
+            last_pattern_depth: Option<usize>,
             name: String,
             bom_name: String,
             part_number: String,
@@ -2854,6 +2998,7 @@ impl AssemblyDocument {
             let (local_solid_opt, local_mp_opt, local_mesh_opt, mat_kind, sub_override, cache_key) =
                 match comp.source {
                     ComponentSource::EmbeddedPart(part) => {
+                        let eff_mat = comp.material.unwrap_or(part.material);
                         let key_opt = embedded_part_cache_key(part);
                         if let Some(ref key) = key_opt {
                             if let Some((solid, mp, mesh, diags)) =
@@ -2862,7 +3007,7 @@ impl AssemblyDocument {
                                 for d in diags {
                                     diagnostics.push(format!("{}: {}", comp.display_name, d));
                                 }
-                                (Some(solid), Some(mp), mesh, part.material, None, key_opt)
+                                (Some(solid), Some(mp), mesh, eff_mat, None, key_opt)
                             } else {
                                 record_cache_miss();
                                 let out = part.rebuild(linear_deflection);
@@ -2884,7 +3029,7 @@ impl AssemblyDocument {
                                     out.solid,
                                     Some(out.mass_props),
                                     Some(out.mesh),
-                                    part.material,
+                                    eff_mat,
                                     None,
                                     key_opt,
                                 )
@@ -2898,7 +3043,7 @@ impl AssemblyDocument {
                                 out.solid,
                                 Some(out.mass_props),
                                 Some(out.mesh),
-                                part.material,
+                                eff_mat,
                                 None,
                                 None,
                             )
@@ -3068,7 +3213,8 @@ impl AssemblyDocument {
             built.push(BuiltComp {
                 id: comp.id,
                 root_comp_id: comp.root_comp_id,
-                is_pattern_instance: false,
+                group_tags: comp.group_tags.clone(),
+                last_pattern_depth: None,
                 name: comp.display_name.clone(),
                 bom_name: comp.bom_name.clone(),
                 part_number: comp.part_number.clone(),
@@ -3102,38 +3248,43 @@ impl AssemblyDocument {
             .unwrap_or(0)
             .saturating_add(1);
 
-        let all_patterns: Vec<AssemblyPattern> = self
-            .patterns
-            .iter()
-            .cloned()
-            .chain(
-                flattened.propagated_patterns.into_iter().map(
-                    |(pat, anchor_info)| match anchor_info {
-                        Some((anc_id, init_pose)) => {
-                            let solved_pose = Pose3D {
-                                t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
-                                q: rot
-                                    .get(&anc_id)
-                                    .map(|r| Quat::from_euler_xyz_deg(*r))
-                                    .unwrap_or(init_pose.q),
-                            };
-                            let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
-                            let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
-                            transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
-                        }
-                        None => pat,
-                    },
-                ),
-            )
+        let mut staged_patterns: Vec<(usize, AssemblyPattern)> = flattened
+            .propagated_patterns
+            .into_iter()
+            .map(|(pat, anchor_info, p_depth)| {
+                let resolved_pat = match anchor_info {
+                    Some((anc_id, init_pose)) => {
+                        let solved_pose = Pose3D {
+                            t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
+                            q: rot
+                                .get(&anc_id)
+                                .map(|r| Quat::from_euler_xyz_deg(*r))
+                                .unwrap_or(init_pose.q),
+                        };
+                        let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
+                        let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
+                        transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
+                    }
+                    None => pat,
+                };
+                (p_depth, resolved_pat)
+            })
             .collect();
+        staged_patterns.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for pat in &active_asm.patterns {
+            staged_patterns.push((0, pat.clone()));
+        }
 
-        for pat in &all_patterns {
+        for (stage_depth, pat) in &staged_patterns {
             let src_id = pat.source_component_id();
             let src_indices: Vec<usize> = built
                 .iter()
                 .enumerate()
                 .filter(|(_, b)| {
-                    !b.is_pattern_instance && (b.id == src_id || b.root_comp_id == src_id)
+                    b.last_pattern_depth.is_none_or(|d| d > *stage_depth)
+                        && (b.id == src_id
+                            || b.group_tags.contains(&src_id)
+                            || (*stage_depth == 0 && b.root_comp_id == src_id))
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -3217,7 +3368,8 @@ impl AssemblyDocument {
                                 appended.push(BuiltComp {
                                     id,
                                     root_comp_id: src.root_comp_id,
-                                    is_pattern_instance: true,
+                                    group_tags: src.group_tags.clone(),
+                                    last_pattern_depth: Some(*stage_depth),
                                     name: format!("{} [{} #{}]", src.name, name, inst_num),
                                     bom_name: src.bom_name.clone(),
                                     part_number: src.part_number.clone(),
@@ -3321,7 +3473,8 @@ impl AssemblyDocument {
                             appended.push(BuiltComp {
                                 id,
                                 root_comp_id: src.root_comp_id,
-                                is_pattern_instance: true,
+                                group_tags: src.group_tags.clone(),
+                                last_pattern_depth: Some(*stage_depth),
                                 name: format!("{} [{} #{}]", src.name, name, i + 1),
                                 bom_name: src.bom_name.clone(),
                                 part_number: src.part_number.clone(),
@@ -3395,7 +3548,8 @@ impl AssemblyDocument {
                         appended.push(BuiltComp {
                             id,
                             root_comp_id: src.root_comp_id,
-                            is_pattern_instance: true,
+                            group_tags: src.group_tags.clone(),
+                            last_pattern_depth: Some(*stage_depth),
                             name: format!("{} [{}]", src.name, name),
                             bom_name: src.bom_name.clone(),
                             part_number: src.part_number.clone(),
@@ -3691,11 +3845,10 @@ impl AssemblyDocument {
                     if !bom_map.contains_key(&key) {
                         bom_order.push(key.clone());
                     }
-                    let entry =
-                        bom_map
-                            .entry(key)
-                            .or_insert((0, item.unit_mass_grams, item.volume_cm3));
+                    let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
                     entry.0 += item.quantity;
+                    entry.1 += item.total_mass_grams;
+                    entry.2 += item.volume_cm3 * (item.quantity as f64);
                 }
             } else {
                 let key = (
@@ -3706,26 +3859,27 @@ impl AssemblyDocument {
                 if !bom_map.contains_key(&key) {
                     bom_order.push(key.clone());
                 }
-                let entry = bom_map
-                    .entry(key)
-                    .or_insert((0, b.mass_grams, b.volume_mm3 / 1000.0));
+                let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
                 entry.0 += 1;
+                entry.1 += b.mass_grams;
+                entry.2 += b.volume_mm3 / 1000.0;
             }
         }
         let bom: Vec<BomItem> = bom_order
             .into_iter()
             .enumerate()
             .map(|(i, key)| {
-                let (qty, unit_m, vol_cm3) = bom_map[&key];
+                let (qty, sum_mass, sum_vol) = bom_map[&key];
+                let qf = (qty.max(1)) as f64;
                 BomItem {
                     item_no: i + 1,
                     part_number: key.0,
                     name: key.1,
                     material: key.2,
                     quantity: qty,
-                    unit_mass_grams: unit_m,
-                    total_mass_grams: unit_m * (qty as f64),
-                    volume_cm3: vol_cm3,
+                    unit_mass_grams: sum_mass / qf,
+                    total_mass_grams: sum_mass,
+                    volume_cm3: sum_vol / qf,
                 }
             })
             .collect();
@@ -3786,6 +3940,30 @@ impl AssemblyDocument {
         linear_deflection: f64,
         dir: &Path,
     ) -> LwSolveInnerResult {
+        if !self.assembly_features.is_empty() {
+            let out = self.solve_and_build(linear_deflection);
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            for c in &out.components {
+                for p in &c.mesh.positions {
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(p[k] as f64);
+                        bmax[k] = bmax[k].max(p[k] as f64);
+                    }
+                }
+            }
+            if !bmin[0].is_finite() {
+                bmin = [0.0; 3];
+                bmax = [0.0; 3];
+            }
+            return LwSolveInnerResult {
+                output: out,
+                disk_hits: 0,
+                disk_misses: 0,
+                bbox_min: bmin,
+                bbox_max: bmax,
+            };
+        }
         let t0 = Instant::now();
         let mut diagnostics = Vec::new();
         let mut working_asm_owned: Option<AssemblyDocument> = None;
@@ -3816,7 +3994,8 @@ impl AssemblyDocument {
         struct LwBuiltComp {
             id: ComponentId,
             root_comp_id: ComponentId,
-            is_pattern_instance: bool,
+            group_tags: Vec<ComponentId>,
+            last_pattern_depth: Option<usize>,
             name: String,
             bom_name: String,
             part_number: String,
@@ -3867,8 +4046,9 @@ impl AssemblyDocument {
                     let sha = embedded_part_geometry_sha256(part);
                     let fp_str = format!("emb_sha256:{sha}");
                     let geom_key = u64_from_sha256_hex(&sha);
-                    let density_g_cm3 = part.material.density_g_cm3();
-                    let mat_name = part.material.name().to_string();
+                    let eff_mat = comp.material.unwrap_or(part.material);
+                    let density_g_cm3 = eff_mat.density_g_cm3();
+                    let mat_name = eff_mat.name().to_string();
 
                     let (local_mesh, mp) = if let Some(hit) =
                         crate::disk_cache::load_cached_mesh_entry(dir, &fp_str, linear_deflection)
@@ -3911,7 +4091,8 @@ impl AssemblyDocument {
                     built.push(LwBuiltComp {
                         id: comp.id,
                         root_comp_id: comp.root_comp_id,
-                        is_pattern_instance: false,
+                        group_tags: comp.group_tags.clone(),
+                        last_pattern_depth: None,
                         name: comp.display_name.clone(),
                         bom_name: comp.bom_name.clone(),
                         part_number: comp.part_number.clone(),
@@ -3982,7 +4163,8 @@ impl AssemblyDocument {
                     built.push(LwBuiltComp {
                         id: comp.id,
                         root_comp_id: comp.root_comp_id,
-                        is_pattern_instance: false,
+                        group_tags: comp.group_tags.clone(),
+                        last_pattern_depth: None,
                         name: comp.display_name.clone(),
                         bom_name: comp.bom_name.clone(),
                         part_number: comp.part_number.clone(),
@@ -4067,7 +4249,8 @@ impl AssemblyDocument {
                     built.push(LwBuiltComp {
                         id: comp.id,
                         root_comp_id: comp.root_comp_id,
-                        is_pattern_instance: false,
+                        group_tags: comp.group_tags.clone(),
+                        last_pattern_depth: None,
                         name: comp.display_name.clone(),
                         bom_name: comp.bom_name.clone(),
                         part_number: comp.part_number.clone(),
@@ -4099,38 +4282,43 @@ impl AssemblyDocument {
             .unwrap_or(0)
             .saturating_add(1);
 
-        let all_patterns: Vec<AssemblyPattern> = active_asm
-            .patterns
-            .iter()
-            .cloned()
-            .chain(
-                flattened.propagated_patterns.into_iter().map(
-                    |(pat, anchor_info)| match anchor_info {
-                        Some((anc_id, init_pose)) => {
-                            let solved_pose = Pose3D {
-                                t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
-                                q: rot
-                                    .get(&anc_id)
-                                    .map(|r| Quat::from_euler_xyz_deg(*r))
-                                    .unwrap_or(init_pose.q),
-                            };
-                            let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
-                            let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
-                            transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
-                        }
-                        None => pat,
-                    },
-                ),
-            )
+        let mut staged_patterns: Vec<(usize, AssemblyPattern)> = flattened
+            .propagated_patterns
+            .into_iter()
+            .map(|(pat, anchor_info, p_depth)| {
+                let resolved_pat = match anchor_info {
+                    Some((anc_id, init_pose)) => {
+                        let solved_pose = Pose3D {
+                            t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
+                            q: rot
+                                .get(&anc_id)
+                                .map(|r| Quat::from_euler_xyz_deg(*r))
+                                .unwrap_or(init_pose.q),
+                        };
+                        let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
+                        let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
+                        transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
+                    }
+                    None => pat,
+                };
+                (p_depth, resolved_pat)
+            })
             .collect();
+        staged_patterns.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for pat in &active_asm.patterns {
+            staged_patterns.push((0, pat.clone()));
+        }
 
-        for pat in &all_patterns {
+        for (stage_depth, pat) in &staged_patterns {
             let src_id = pat.source_component_id();
             let src_indices: Vec<usize> = built
                 .iter()
                 .enumerate()
                 .filter(|(_, b)| {
-                    !b.is_pattern_instance && (b.id == src_id || b.root_comp_id == src_id)
+                    b.last_pattern_depth.is_none_or(|d| d > *stage_depth)
+                        && (b.id == src_id
+                            || b.group_tags.contains(&src_id)
+                            || (*stage_depth == 0 && b.root_comp_id == src_id))
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -4207,7 +4395,8 @@ impl AssemblyDocument {
                                 appended.push(LwBuiltComp {
                                     id,
                                     root_comp_id: src.root_comp_id,
-                                    is_pattern_instance: true,
+                                    group_tags: src.group_tags.clone(),
+                                    last_pattern_depth: Some(*stage_depth),
                                     name: format!("{} [{} #{}]", src.name, name, inst_num),
                                     bom_name: src.bom_name.clone(),
                                     part_number: src.part_number.clone(),
@@ -4296,7 +4485,8 @@ impl AssemblyDocument {
                             appended.push(LwBuiltComp {
                                 id,
                                 root_comp_id: src.root_comp_id,
-                                is_pattern_instance: true,
+                                group_tags: src.group_tags.clone(),
+                                last_pattern_depth: Some(*stage_depth),
                                 name: format!("{} [{} #{}]", src.name, name, i + 1),
                                 bom_name: src.bom_name.clone(),
                                 part_number: src.part_number.clone(),
@@ -4351,7 +4541,8 @@ impl AssemblyDocument {
                         appended.push(LwBuiltComp {
                             id,
                             root_comp_id: src.root_comp_id,
-                            is_pattern_instance: true,
+                            group_tags: src.group_tags.clone(),
+                            last_pattern_depth: Some(*stage_depth),
                             name: format!("{} [{}]", src.name, name),
                             bom_name: src.bom_name.clone(),
                             part_number: src.part_number.clone(),
@@ -4402,11 +4593,10 @@ impl AssemblyDocument {
                     if !bom_map.contains_key(&key) {
                         bom_order.push(key.clone());
                     }
-                    let entry =
-                        bom_map
-                            .entry(key)
-                            .or_insert((0, item.unit_mass_grams, item.volume_cm3));
+                    let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
                     entry.0 += item.quantity;
+                    entry.1 += item.total_mass_grams;
+                    entry.2 += item.volume_cm3 * (item.quantity as f64);
                 }
             } else {
                 let key = (
@@ -4417,10 +4607,10 @@ impl AssemblyDocument {
                 if !bom_map.contains_key(&key) {
                     bom_order.push(key.clone());
                 }
-                let entry = bom_map
-                    .entry(key)
-                    .or_insert((0, b.mass_grams, b.volume_mm3 / 1000.0));
+                let entry = bom_map.entry(key).or_insert((0, 0.0, 0.0));
                 entry.0 += 1;
+                entry.1 += b.mass_grams;
+                entry.2 += b.volume_mm3 / 1000.0;
             }
 
             render_components.push(ComponentRenderData {
@@ -4457,16 +4647,17 @@ impl AssemblyDocument {
             .into_iter()
             .enumerate()
             .map(|(i, key)| {
-                let (qty, unit_m, vol_cm3) = bom_map[&key];
+                let (qty, sum_mass, sum_vol) = bom_map[&key];
+                let qf = (qty.max(1)) as f64;
                 BomItem {
                     item_no: i + 1,
                     part_number: key.0,
                     name: key.1,
                     material: key.2,
                     quantity: qty,
-                    unit_mass_grams: unit_m,
-                    total_mass_grams: unit_m * (qty as f64),
-                    volume_cm3: vol_cm3,
+                    unit_mass_grams: sum_mass / qf,
+                    total_mass_grams: sum_mass,
+                    volume_cm3: sum_vol / qf,
                 }
             })
             .collect();
@@ -4868,6 +5059,9 @@ pub fn infer_mate_from_picked_faces(
     comp_b: &ComponentRenderData,
     face_b_id: u32,
 ) -> Result<(MateKind, MateAnchor, MateAnchor, String), String> {
+    if comp_a.id == 0 || comp_b.id == 0 {
+        return Err("Ungueltige Komponenten-ID 0 bei 3D-Flaechenauswahl".into());
+    }
     if comp_a.id == comp_b.id {
         return Err(
             "Bitte zwei unterschiedliche Komponenten fuer eine Verknuepfung waehlen".into(),
@@ -4902,8 +5096,45 @@ pub fn infer_mate_from_picked_faces(
             MateAnchor::new(loc_pt, loc_ax)
         };
 
-    let anchor_a = to_local_anchor(comp_a, fa.centroid, fa.normal);
-    let anchor_b = to_local_anchor(comp_b, fb.centroid, fb.normal);
+    // For cylindrical faces, use `axis_origin` (which lies ON the true cylinder centerline,
+    // even for partial cylindrical arcs where `centroid` is radially offset from the axis!),
+    // falling back to `centroid` only for synthetic unit-test fixtures that left `axis_origin = [0,0,0]`
+    // far outside `radius`.
+    let face_ref_point = |f: &hainbuch_kernel::FaceInfo| -> [f32; 3] {
+        if f.is_cylindrical && f.axis_origin.iter().all(|v| v.is_finite()) {
+            let ao = [
+                f.axis_origin[0] as f64,
+                f.axis_origin[1] as f64,
+                f.axis_origin[2] as f64,
+            ];
+            let ao_nonzero = ao.iter().any(|v| v.abs() > 1e-6);
+            let c = [
+                f.centroid[0] as f64,
+                f.centroid[1] as f64,
+                f.centroid[2] as f64,
+            ];
+            let dir = v3_norm([f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64]);
+            let cr = v3_cross(v3_sub(c, ao), dir);
+            let dist_to_ax = v3_dot(cr, cr).sqrt();
+            let r_lim = f.radius_mm.abs() + 1.0;
+            if ao_nonzero || dist_to_ax <= r_lim {
+                return f.axis_origin;
+            }
+        }
+        f.centroid
+    };
+
+    let pt_a = face_ref_point(fa);
+    let pt_b = face_ref_point(fb);
+    let anchor_a = to_local_anchor(comp_a, pt_a, fa.normal);
+    // Planar-to-planar Coincident mates place the two outward normals face-to-face (`wb_n == -fb_outward`),
+    // preventing solid-into-solid 180-deg inversion! Use `AssemblyDocument::flip_mate_alignment` to toggle.
+    let dir_b = if fa.is_planar && fb.is_planar {
+        [-fb.normal[0], -fb.normal[1], -fb.normal[2]]
+    } else {
+        fb.normal
+    };
+    let anchor_b = to_local_anchor(comp_b, pt_b, dir_b);
 
     let dominant_axis = |n: [f32; 3]| -> MateAxis {
         let (ax, ay, az) = (n[0].abs(), n[1].abs(), n[2].abs());
@@ -4986,16 +5217,38 @@ fn extract_in_context_source_value(
         InContextSource::FeatureDimension { feature_name } => match &comp.source {
             ComponentSource::EmbeddedPart(part) => {
                 let lower = feature_name.to_ascii_lowercase();
-                let feat = part
-                    .features
+                let active_len = part
+                    .rollback_count
+                    .map(|n| n.min(part.features.len()))
+                    .unwrap_or(part.features.len());
+                let mut feat = part.features[..active_len]
                     .iter()
                     .find(|f| !f.suppressed && f.name.to_ascii_lowercase() == lower)
+                    .cloned()
                     .ok_or_else(|| {
                         format!(
                             "Feature '{feature_name}' in Quellkomponente '{}' nicht gefunden",
                             comp.name
                         )
                     })?;
+                if !part.parameter_bindings.is_empty() {
+                    let (resolved_params, _) = crate::params::resolve_parameters(&part.parameters);
+                    for b in &part.parameter_bindings {
+                        if b.feature_id == feat.id {
+                            if let Ok(val) =
+                                crate::params::eval_expression(&b.expr, &resolved_params)
+                            {
+                                if val.is_finite() {
+                                    crate::document::apply_feature_field(
+                                        &mut feat.kind,
+                                        &b.field,
+                                        val,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 match &feat.kind {
                     crate::FeatureKind::ExtrudeBoss { depth_mm, .. }
                     | crate::FeatureKind::ExtrudeCut { depth_mm, .. } => Ok(*depth_mm),
@@ -5032,21 +5285,32 @@ fn extract_in_context_source_value(
                             mp
                         } else {
                             let out = part.rebuild(linear_deflection);
-                            if let Some(ref solid) = out.solid {
-                                let diags: Vec<String> =
-                                    out.diagnostics.iter().map(|d| d.message.clone()).collect();
-                                insert_cached_part(
-                                    key,
-                                    solid,
-                                    out.mass_props,
-                                    Some((deflection_bits, out.mesh.clone())),
-                                    diags,
-                                );
-                            }
+                            let Some(ref solid) = out.solid else {
+                                return Err(format!(
+                                    "Quellkomponente '{}' erzeugte keinen gültigen Volumenkörper",
+                                    comp.name
+                                ));
+                            };
+                            let diags: Vec<String> =
+                                out.diagnostics.iter().map(|d| d.message.clone()).collect();
+                            insert_cached_part(
+                                key,
+                                solid,
+                                out.mass_props,
+                                Some((deflection_bits, out.mesh.clone())),
+                                diags,
+                            );
                             out.mass_props
                         }
                     } else {
-                        part.rebuild(linear_deflection).mass_props
+                        let out = part.rebuild(linear_deflection);
+                        if out.solid.is_none() {
+                            return Err(format!(
+                                "Quellkomponente '{}' erzeugte keinen gültigen Volumenkörper",
+                                comp.name
+                            ));
+                        }
+                        out.mass_props
                     }
                 }
                 ComponentSource::StepFile { path } => {
@@ -5515,11 +5779,16 @@ fn solve_kinematic_poses_lm(
                     buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
                 }
                 MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                    let (lo, hi) = if min_mm <= max_mm {
+                        (*min_mm, *max_mm)
+                    } else {
+                        (*max_mm, *min_mm)
+                    };
                     let rel = v3_dot(dp, wa_n);
-                    if rel < *min_mm {
-                        buf.lin(rel - *min_mm);
-                    } else if rel > *max_mm {
-                        buf.lin(rel - *max_mm);
+                    if rel < lo {
+                        buf.lin(rel - lo);
+                    } else if rel > hi {
+                        buf.lin(rel - hi);
                     } else {
                         buf.lin(0.0);
                     }
@@ -5584,11 +5853,15 @@ fn solve_kinematic_poses_lm(
             dx[c] = -eps;
             let pm = apply_tangent_step(&free_poses, &dx);
             dx[c] = 0.0;
-            let (rp, _, _) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
-            let (rm, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
+            let (rp, rp_raw, is_ang_p) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
+            let (rm, rm_raw, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
             let inv_2eps = 0.5 / eps;
             for row in 0..m.min(rp.len()).min(rm.len()) {
-                jac[row * n_vars + c] = (rp[row] - rm[row]) * inv_2eps;
+                jac[row * n_vars + c] = if is_ang_p[row] {
+                    wrap_rad(rp_raw[row] - rm_raw[row]) * L_CHAR_MM * inv_2eps
+                } else {
+                    (rp[row] - rm[row]) * inv_2eps
+                };
             }
         }
 
@@ -5702,7 +5975,8 @@ pub fn run_motion_study(
     base_doc.exploded_factor = 0.0;
     let base_out = base_doc.solve_and_build(0.4);
 
-    // Match component by numeric ID, exact name, part number, or case-insensitive name
+    // Match component by numeric ID, exact name, part number, case-insensitive name,
+    // or inner flexible sub-assembly child name (`"SubName / ChildName"`).
     let target_idx = base_out
         .components
         .iter()
@@ -5719,6 +5993,15 @@ pub fn run_motion_study(
                 .iter()
                 .enumerate()
                 .find(|(_, c)| c.name.to_lowercase() == needle)
+        })
+        .or_else(|| {
+            let needle = component_id.to_lowercase();
+            base_out.components.iter().enumerate().find(|(_, c)| {
+                c.name
+                    .rsplit(" / ")
+                    .next()
+                    .is_some_and(|tail| tail.to_lowercase() == needle)
+            })
         })
         .map(|(idx, _)| idx);
 
@@ -5774,13 +6057,19 @@ pub fn run_motion_study(
         driver_local_axis: [f64; 3],
         total_ratio: f64,
     }
+    // Flatten flexible sub-assemblies so internal sub-assembly mates & remapped top-level mates
+    // drive gear followers and kinematic followers across flexible sub-assembly boundaries!
+    let flattened_motion = flatten_assembly_for_solve(&base_doc);
+    let flat_motion_mates: Vec<&AssemblyMate> =
+        flattened_motion.mates.iter().map(|(_, m)| m).collect();
+
     let comp_id_to_idx: HashMap<ComponentId, usize> = base_out
         .components
         .iter()
         .enumerate()
         .map(|(i, c)| (c.id, i))
         .collect();
-    let comp_fixed_map: HashMap<ComponentId, bool> = base_doc
+    let comp_fixed_map: HashMap<ComponentId, bool> = flattened_motion
         .components
         .iter()
         .map(|c| (c.id, c.fixed))
@@ -5793,7 +6082,7 @@ pub fn run_motion_study(
         let mut q_bfs: VecDeque<GearBfsNode> = VecDeque::new();
         q_bfs.push_back((target_comp_id, [0.0; 3], None, 1.0));
         while let Some((cur_id, root_local_ax, prev_in_ax_opt, cur_ratio)) = q_bfs.pop_front() {
-            for mate in &base_doc.mates {
+            for &mate in &flat_motion_mates {
                 if mate.suppressed {
                     continue;
                 }
@@ -5884,7 +6173,7 @@ pub fn run_motion_study(
         let mut kin_visited: HashSet<ComponentId> = moving_comp_ids.clone();
         let mut q_kin: VecDeque<ComponentId> = moving_comp_ids.iter().copied().collect();
         while let Some(cur_id) = q_kin.pop_front() {
-            for mate in &base_doc.mates {
+            for &mate in &flat_motion_mates {
                 if mate.suppressed || matches!(mate.kind, MateKind::GearRatio { .. }) {
                     continue;
                 }
@@ -5914,9 +6203,9 @@ pub fn run_motion_study(
     let kinematic_follower_set: HashSet<ComponentId> =
         kinematic_follower_ids.iter().copied().collect();
     let active_comp_set: HashSet<ComponentId> = base_out.components.iter().map(|c| c.id).collect();
-    let kinematic_mates: Vec<&AssemblyMate> = base_doc
-        .mates
+    let kinematic_mates: Vec<&AssemblyMate> = flat_motion_mates
         .iter()
+        .copied()
         .filter(|m| {
             !m.suppressed
                 && !matches!(m.kind, MateKind::GearRatio { .. })
@@ -6278,6 +6567,7 @@ pub fn run_motion_study(
 struct SolvedCompSpec<'a> {
     id: ComponentId,
     root_comp_id: ComponentId,
+    group_tags: Vec<ComponentId>,
     display_name: String,
     bom_name: String,
     part_number: String,
@@ -6289,11 +6579,13 @@ struct SolvedCompSpec<'a> {
     material: Option<MaterialKind>,
 }
 
+type PropagatedPatternSpec = (AssemblyPattern, Option<(ComponentId, Pose3D)>, usize);
+
 struct FlattenedAssembly<'a> {
     components: Vec<SolvedCompSpec<'a>>,
     mates: Vec<(usize, AssemblyMate)>,
     flex_children: HashMap<ComponentId, Vec<ComponentId>>,
-    propagated_patterns: Vec<(AssemblyPattern, Option<(ComponentId, Pose3D)>)>,
+    propagated_patterns: Vec<PropagatedPatternSpec>,
 }
 
 fn mate_default_axis(kind: &MateKind) -> [f64; 3] {
@@ -6414,7 +6706,7 @@ fn reflect_point(p: [f64; 3], plane_origin: [f64; 3], unit_normal: [f64; 3]) -> 
 struct FlattenCtx<'a> {
     components: Vec<SolvedCompSpec<'a>>,
     mates: Vec<(usize, AssemblyMate)>,
-    propagated_patterns: Vec<(AssemblyPattern, Option<(ComponentId, Pose3D)>)>,
+    propagated_patterns: Vec<PropagatedPatternSpec>,
     next_comp_id: ComponentId,
     next_mate_id: MateId,
     next_mate_idx: usize,
@@ -6427,6 +6719,7 @@ fn flatten_flexible_sub<'a>(
     parent_fixed: bool,
     name_prefix: &str,
     root_comp_id: ComponentId,
+    ancestor_tags: &[ComponentId],
     depth: usize,
     ctx: &mut FlattenCtx<'a>,
     collected_children: &mut Vec<ComponentId>,
@@ -6445,8 +6738,9 @@ fn flatten_flexible_sub<'a>(
         .or_else(|| sub.components.iter().find(|c| !c.suppressed))
         .map(|c| c.id)?;
 
-    // Maps original inner component ID -> (flattened ID, local pose inside `sub`, was_inner_fixed)
-    let mut local_map: HashMap<ComponentId, (ComponentId, Pose3D, bool)> = HashMap::new();
+    // Maps original inner component ID -> (flattened ID or group tag, local pose inside `sub`, was_inner_fixed, pattern_tag_id)
+    let mut local_map: HashMap<ComponentId, (ComponentId, Pose3D, bool, ComponentId)> =
+        HashMap::new();
 
     for inner in &sub.components {
         if inner.suppressed {
@@ -6465,12 +6759,17 @@ fn flatten_flexible_sub<'a>(
 
         if inner.flexible {
             if let ComponentSource::SubAssembly(nested_sub) = &inner.source {
+                let nested_tag = ctx.next_comp_id;
+                ctx.next_comp_id = ctx.next_comp_id.saturating_add(1);
+                let mut child_tags = ancestor_tags.to_vec();
+                child_tags.push(nested_tag);
                 if let Some((nested_anc_id, nested_anc_local)) = flatten_flexible_sub(
                     nested_sub,
                     world_pose,
                     eff_fixed,
                     &child_prefix,
                     root_comp_id,
+                    &child_tags,
                     depth + 1,
                     ctx,
                     collected_children,
@@ -6479,7 +6778,10 @@ fn flatten_flexible_sub<'a>(
                         t: v3_add(inner_local.t, inner_local.q.rot_vec(nested_anc_local.t)),
                         q: inner_local.q.mul(nested_anc_local.q).normalized(),
                     };
-                    local_map.insert(inner.id, (nested_anc_id, combined_local, inner.fixed));
+                    local_map.insert(
+                        inner.id,
+                        (nested_anc_id, combined_local, inner.fixed, nested_tag),
+                    );
                 }
                 continue;
             }
@@ -6490,6 +6792,7 @@ fn flatten_flexible_sub<'a>(
         ctx.components.push(SolvedCompSpec {
             id: flat_id,
             root_comp_id,
+            group_tags: ancestor_tags.to_vec(),
             display_name: child_prefix,
             bom_name: inner.name.clone(),
             part_number: inner.part_number.clone(),
@@ -6501,44 +6804,101 @@ fn flatten_flexible_sub<'a>(
             material: inner.material,
         });
         collected_children.push(flat_id);
-        local_map.insert(inner.id, (flat_id, inner_local, inner.fixed));
+        local_map.insert(inner.id, (flat_id, inner_local, inner.fixed, flat_id));
     }
 
-    let (anchor_flat_id, anchor_local_pose, _) = *local_map.get(&anchor_orig_id)?;
+    let (anchor_flat_id, anchor_local_pose, _, _) = *local_map.get(&anchor_orig_id)?;
     let anchor_world_pose = Pose3D {
         t: v3_add(parent_pose.t, parent_pose.q.rot_vec(anchor_local_pose.t)),
         q: parent_pose.q.mul(anchor_local_pose.q).normalized(),
     };
 
     // When the flexible sub-assembly is NOT fixed in the parent, keep any multiple internal
-    // grounded (`inner.fixed`) parts locked rigidly to the sub-assembly anchor so they move as
-    // a single sub-assembly ground frame.
+    // grounded (`inner.fixed`) parts locked rigidly to the sub-assembly anchor WITH their true
+    // relative 3D orientation `q_rel0 = anchor_local_pose.q^-1 * local_pose.q`!
     if !parent_fixed {
-        for (&orig_id, &(flat_id, local_pose, was_fixed)) in &local_map {
+        for (&orig_id, &(flat_id, local_pose, was_fixed, _)) in &local_map {
             if was_fixed && orig_id != anchor_orig_id {
                 let rel_offset = anchor_local_pose
                     .q
                     .conjugate()
                     .rot_vec(v3_sub(local_pose.t, anchor_local_pose.t));
-                let mate_id = ctx.next_mate_id;
-                ctx.next_mate_id = ctx.next_mate_id.saturating_add(1);
-                let mate_idx = ctx.next_mate_idx;
-                ctx.next_mate_idx += 1;
-                ctx.mates.push((
-                    mate_idx,
-                    AssemblyMate {
-                        id: mate_id,
-                        name: format!("{name_prefix} / Grundrahmen-Verbindung"),
-                        comp_a: anchor_flat_id,
-                        comp_b: flat_id,
-                        kind: MateKind::Rigid {
-                            offset_mm: rel_offset,
+                let q_rel0 = anchor_local_pose
+                    .q
+                    .conjugate()
+                    .mul(local_pose.q)
+                    .normalized();
+                let rv0 = q_rel0.to_rotvec();
+                let rv0_norm = v3_dot(rv0, rv0).sqrt();
+                if rv0_norm < 1e-8 {
+                    let mate_id = ctx.next_mate_id;
+                    ctx.next_mate_id = ctx.next_mate_id.saturating_add(1);
+                    let mate_idx = ctx.next_mate_idx;
+                    ctx.next_mate_idx += 1;
+                    ctx.mates.push((
+                        mate_idx,
+                        AssemblyMate {
+                            id: mate_id,
+                            name: format!("{name_prefix} / Grundrahmen-Verbindung"),
+                            comp_a: anchor_flat_id,
+                            comp_b: flat_id,
+                            kind: MateKind::Rigid {
+                                offset_mm: rel_offset,
+                            },
+                            anchor_a: None,
+                            anchor_b: None,
+                            suppressed: false,
                         },
-                        anchor_a: None,
-                        anchor_b: None,
-                        suppressed: false,
-                    },
-                ));
+                    ));
+                } else {
+                    // Exact 6-DOF rigid lock preserving non-identity relative rotation `q_rel0`
+                    // (and mapping to `<joint type="fixed">` in URDF!):
+                    // Concentric (4 DOF: 2 transverse + 2 tilt) + Distance (1 axial DOF) + Angle (1 twist DOF).
+                    let ax_b = [0.0, 1.0, 0.0];
+                    let ax_a = v3_norm(q_rel0.rot_vec(ax_b));
+                    let anc_a = MateAnchor::new(rel_offset, ax_a);
+                    let anc_b = MateAnchor::new([0.0, 0.0, 0.0], ax_b);
+                    let theta_0_deg =
+                        twist_between_frames(Quat::IDENTITY, ax_a, q_rel0, ax_b).to_degrees();
+                    for (suffix, kind) in [
+                        (
+                            "Grundrahmen-Achse",
+                            MateKind::Concentric { axis: MateAxis::Y },
+                        ),
+                        (
+                            "Grundrahmen-Abstand",
+                            MateKind::Distance {
+                                axis: MateAxis::Y,
+                                distance_mm: 0.0,
+                            },
+                        ),
+                        (
+                            "Grundrahmen-Winkel",
+                            MateKind::Angle {
+                                axis: MateAxis::Y,
+                                angle_deg: theta_0_deg,
+                            },
+                        ),
+                    ] {
+                        let mate_id = ctx.next_mate_id;
+                        ctx.next_mate_id = ctx.next_mate_id.saturating_add(1);
+                        let mate_idx = ctx.next_mate_idx;
+                        ctx.next_mate_idx += 1;
+                        ctx.mates.push((
+                            mate_idx,
+                            AssemblyMate {
+                                id: mate_id,
+                                name: format!("{name_prefix} / {suffix}"),
+                                comp_a: anchor_flat_id,
+                                comp_b: flat_id,
+                                kind,
+                                anchor_a: Some(anc_a),
+                                anchor_b: Some(anc_b),
+                                suppressed: false,
+                            },
+                        ));
+                    }
+                }
             }
         }
     }
@@ -6548,7 +6908,7 @@ fn flatten_flexible_sub<'a>(
         if m.suppressed {
             continue;
         }
-        let (Some(&(flat_a, _, _)), Some(&(flat_b, _, _))) =
+        let (Some(&(flat_a, _, _, _)), Some(&(flat_b, _, _, _))) =
             (local_map.get(&m.comp_a), local_map.get(&m.comp_b))
         else {
             continue;
@@ -6565,13 +6925,17 @@ fn flatten_flexible_sub<'a>(
         ctx.mates.push((mate_idx, remapped));
     }
 
-    // Propagate internal patterns of the flexible sub-assembly
+    // Propagate internal patterns of the flexible sub-assembly (tagged with `depth + 1` so child
+    // patterns execute BEFORE parent patterns, multiplying patterned instances cleanly!)
     for pat in &sub.patterns {
-        if let Some(&(flat_src, _, _)) = local_map.get(&pat.source_component_id()) {
-            let remapped = remap_pattern_source(pat, flat_src);
+        if let Some(&(_, _, _, pat_tag_src)) = local_map.get(&pat.source_component_id()) {
+            let remapped = remap_pattern_source(pat, pat_tag_src);
             let world_pat = transform_pattern_world(&remapped, parent_pose);
-            ctx.propagated_patterns
-                .push((world_pat, Some((anchor_flat_id, anchor_world_pose))));
+            ctx.propagated_patterns.push((
+                world_pat,
+                Some((anchor_flat_id, anchor_world_pose)),
+                depth + 1,
+            ));
         }
     }
 
@@ -6622,6 +6986,7 @@ fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
                     c.fixed,
                     &c.name,
                     c.id,
+                    &[c.id],
                     0,
                     &mut ctx,
                     &mut children,
@@ -6635,6 +7000,7 @@ fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
         ctx.components.push(SolvedCompSpec {
             id: c.id,
             root_comp_id: c.id,
+            group_tags: vec![c.id],
             display_name: c.name.clone(),
             bom_name: c.name.clone(),
             part_number: c.part_number.clone(),
@@ -6937,19 +7303,30 @@ fn twist_between_frames(qa: Quat, local_ax_a: [f64; 3], qb: Quat, local_ax_b: [f
     sin_a.atan2(cos_a)
 }
 
-/// Exact Swing-Twist decomposition returning the signed spin angle (radians in `[-pi, pi]`)
-/// around the shaft's true local axis `local_axis` regardless of 3D orientation/tilt.
+/// Exact Swing-Twist decomposition returning the signed spin angle (radians in `(-pi, pi]`)
+/// around the shaft's true local axis `local_axis` with smooth `atan2` transition across 180°
+/// (no hard `1e-18` branch jump!).
 fn shaft_spin_angle(q: Quat, local_axis: [f64; 3]) -> f64 {
     let qn = q.normalized();
     let ax = v3_norm(local_axis);
     let v = [qn.x, qn.y, qn.z];
     let proj = v3_dot(v, ax);
-    if qn.w * qn.w + proj * proj > 1e-18 {
+    let r1 = (qn.w * qn.w + proj * proj).sqrt();
+    if r1 >= 1e-4 {
         wrap_rad(2.0 * proj.atan2(qn.w))
     } else {
-        // Exact 180-degree shaft inversion (w_swing == 0): extract spin in the plane perpendicular to `ax`
+        // Smooth C^1 blend into the consistent antipodal chart `(-v · u_ref, -v · v_ref)`
+        // within 0.011° of an exact 180° shaft inversion so finite-difference Jacobians
+        // never suffer a discontinuous jump at `r1 == 0`.
         let (u_ref, v_ref) = ortho_basis(ax);
-        wrap_rad(2.0 * (-v3_dot(v, v_ref)).atan2(v3_dot(v, u_ref)))
+        let c_inv = -v3_dot(v, v_ref);
+        let s_inv = -v3_dot(v, u_ref);
+        let u = (r1 / 1e-4).clamp(0.0, 1.0);
+        let w_inv = (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u);
+        let w_pri = 1.0 - w_inv;
+        let c = w_pri * qn.w + w_inv * c_inv;
+        let s = w_pri * proj + w_inv * s_inv;
+        wrap_rad(2.0 * s.atan2(c))
     }
 }
 
@@ -7226,36 +7603,90 @@ impl AssemblyDocument {
     /// so duplicate standard parts (e.g. 48× DIN 912 bolts) build & tessellate **once**!
     pub fn build_lightweight(&self, deflection_mm: f64) -> LightweightAssemblySummary {
         let t0 = Instant::now();
-        let mut instances = Vec::new();
-        let mut unique_keys = std::collections::HashSet::new();
-        let mut total_mass = 0.0;
-
-        for comp in &self.components {
-            if comp.suppressed {
-                continue;
+        if !self.assembly_features.is_empty() {
+            let out = self.solve_and_build(deflection_mm);
+            let mut instances = Vec::with_capacity(out.components.len());
+            let mut unique_keys = std::collections::HashSet::new();
+            for (idx, c) in out.components.iter().enumerate() {
+                let key_str = format!("geom:{:016x}", c.geometry_key);
+                unique_keys.insert(key_str.clone());
+                let (bmin, bmax) = if idx < out.component_parts.len() {
+                    let mp = out.component_parts[idx].solid.mass_properties();
+                    (mp.bbox_min, mp.bbox_max)
+                } else {
+                    ([0.0; 3], [0.0; 3])
+                };
+                instances.push(LightweightInstanceDesc {
+                    component_id: c.id,
+                    name: c.name.clone(),
+                    content_key: key_str,
+                    translation_mm: c.translation_mm,
+                    rotation_deg: c.rotation_deg,
+                    bbox_min: bmin,
+                    bbox_max: bmax,
+                    mass_grams: c.mass_grams,
+                });
             }
-            match &comp.source {
+            return LightweightAssemblySummary {
+                assembly_name: self.name.clone(),
+                instances,
+                unique_mesh_keys: unique_keys.len(),
+                total_mass_grams: out.total_mass_grams,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+
+        let mut diagnostics = Vec::new();
+        let mut working_asm_owned: Option<AssemblyDocument> = None;
+        if !self.in_context_links.is_empty() {
+            let mut cloned = self.clone();
+            let _ = resolve_in_context_links(&mut cloned, deflection_mm, &mut diagnostics);
+            working_asm_owned = Some(cloned);
+        }
+        let active_asm: &AssemblyDocument = working_asm_owned.as_ref().unwrap_or(self);
+        let flattened = flatten_assembly_for_solve(active_asm);
+        let SolvedKinematics { pos, rot, .. } =
+            self.solve_flattened_kinematics(&flattened, &mut diagnostics);
+
+        #[derive(Clone)]
+        struct LwInstSeed {
+            id: ComponentId,
+            root_comp_id: ComponentId,
+            group_tags: Vec<ComponentId>,
+            last_pattern_depth: Option<usize>,
+            desc: LightweightInstanceDesc,
+        }
+
+        let mut seeds: Vec<LwInstSeed> = Vec::new();
+        for comp in &flattened.components {
+            let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
+            let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
+            match comp.source {
                 ComponentSource::EmbeddedPart(doc) => {
+                    let eff_mat = comp.material.unwrap_or(doc.material);
                     if let Some(art) = crate::cache::rebuild_cached(doc, deflection_mm) {
-                        let mass_g =
-                            art.mass_props.volume_mm3 * 1e-3 * doc.material.density_g_cm3();
-                        total_mass += mass_g;
-                        unique_keys.insert(art.content_key.clone());
+                        let mass_g = art.mass_props.volume_mm3 * 1e-3 * eff_mat.density_g_cm3();
                         let (w_min, w_max) = transform_aabb(
                             art.mass_props.bbox_min,
                             art.mass_props.bbox_max,
-                            comp.translation_mm,
-                            comp.rotation_deg,
+                            solved_t,
+                            solved_r,
                         );
-                        instances.push(LightweightInstanceDesc {
-                            component_id: comp.id,
-                            name: comp.name.clone(),
-                            content_key: art.content_key,
-                            translation_mm: comp.translation_mm,
-                            rotation_deg: comp.rotation_deg,
-                            bbox_min: w_min,
-                            bbox_max: w_max,
-                            mass_grams: mass_g,
+                        seeds.push(LwInstSeed {
+                            id: comp.id,
+                            root_comp_id: comp.root_comp_id,
+                            group_tags: comp.group_tags.clone(),
+                            last_pattern_depth: None,
+                            desc: LightweightInstanceDesc {
+                                component_id: comp.id,
+                                name: comp.display_name.clone(),
+                                content_key: art.content_key,
+                                translation_mm: solved_t,
+                                rotation_deg: solved_r,
+                                bbox_min: w_min,
+                                bbox_max: w_max,
+                                mass_grams: mass_g,
+                            },
                         });
                     }
                 }
@@ -7269,57 +7700,299 @@ impl AssemblyDocument {
                     if let Ok(s) = crate::import_cad_file(path) {
                         let mp = s.mass_properties();
                         let mass_g = mp.volume_mm3 * 1e-3 * mat.density_g_cm3();
-                        total_mass += mass_g;
-                        unique_keys.insert(key_str.clone());
-                        let (w_min, w_max) = transform_aabb(
-                            mp.bbox_min,
-                            mp.bbox_max,
-                            comp.translation_mm,
-                            comp.rotation_deg,
-                        );
-                        instances.push(LightweightInstanceDesc {
-                            component_id: comp.id,
-                            name: comp.name.clone(),
-                            content_key: key_str,
-                            translation_mm: comp.translation_mm,
-                            rotation_deg: comp.rotation_deg,
-                            bbox_min: w_min,
-                            bbox_max: w_max,
-                            mass_grams: mass_g,
+                        let (w_min, w_max) =
+                            transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
+                        seeds.push(LwInstSeed {
+                            id: comp.id,
+                            root_comp_id: comp.root_comp_id,
+                            group_tags: comp.group_tags.clone(),
+                            last_pattern_depth: None,
+                            desc: LightweightInstanceDesc {
+                                component_id: comp.id,
+                                name: comp.display_name.clone(),
+                                content_key: key_str,
+                                translation_mm: solved_t,
+                                rotation_deg: solved_r,
+                                bbox_min: w_min,
+                                bbox_max: w_max,
+                                mass_grams: mass_g,
+                            },
                         });
                     }
                 }
                 ComponentSource::SubAssembly(sub) => {
                     let sub_lw = sub.build_lightweight(deflection_mm);
-                    let q_parent = Quat::from_euler_xyz_deg(comp.rotation_deg);
+                    let q_parent = Quat::from_euler_xyz_deg(solved_r);
                     for inst in sub_lw.instances {
-                        total_mass += inst.mass_grams;
-                        unique_keys.insert(inst.content_key.clone());
-                        let child_t =
-                            v3_add(comp.translation_mm, q_parent.rot_vec(inst.translation_mm));
+                        let child_t = v3_add(solved_t, q_parent.rot_vec(inst.translation_mm));
                         let child_rot = q_parent
                             .mul(Quat::from_euler_xyz_deg(inst.rotation_deg))
                             .normalized()
                             .to_euler_xyz_deg();
-                        let (w_min, w_max) = transform_aabb(
-                            inst.bbox_min,
-                            inst.bbox_max,
-                            comp.translation_mm,
-                            comp.rotation_deg,
-                        );
-                        instances.push(LightweightInstanceDesc {
-                            component_id: comp.id,
-                            name: format!("{} > {}", comp.name, inst.name),
-                            content_key: inst.content_key,
-                            translation_mm: child_t,
-                            rotation_deg: child_rot,
-                            bbox_min: w_min,
-                            bbox_max: w_max,
-                            mass_grams: inst.mass_grams,
+                        let (w_min, w_max) =
+                            transform_aabb(inst.bbox_min, inst.bbox_max, solved_t, solved_r);
+                        seeds.push(LwInstSeed {
+                            id: comp.id,
+                            root_comp_id: comp.root_comp_id,
+                            group_tags: comp.group_tags.clone(),
+                            last_pattern_depth: None,
+                            desc: LightweightInstanceDesc {
+                                component_id: comp.id,
+                                name: format!("{} > {}", comp.display_name, inst.name),
+                                content_key: inst.content_key,
+                                translation_mm: child_t,
+                                rotation_deg: child_rot,
+                                bbox_min: w_min,
+                                bbox_max: w_max,
+                                mass_grams: inst.mass_grams,
+                            },
                         });
                     }
                 }
             }
+        }
+
+        let mut next_pattern_comp_id: ComponentId = seeds
+            .iter()
+            .map(|s| s.id)
+            .chain(active_asm.components.iter().map(|c| c.id))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut staged_patterns: Vec<(usize, AssemblyPattern)> = flattened
+            .propagated_patterns
+            .into_iter()
+            .map(|(pat, anchor_info, p_depth)| {
+                let resolved_pat = match anchor_info {
+                    Some((anc_id, init_pose)) => {
+                        let solved_pose = Pose3D {
+                            t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
+                            q: rot
+                                .get(&anc_id)
+                                .map(|r| Quat::from_euler_xyz_deg(*r))
+                                .unwrap_or(init_pose.q),
+                        };
+                        let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
+                        let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
+                        transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
+                    }
+                    None => pat,
+                };
+                (p_depth, resolved_pat)
+            })
+            .collect();
+        staged_patterns.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for pat in &active_asm.patterns {
+            staged_patterns.push((0, pat.clone()));
+        }
+
+        for (stage_depth, pat) in &staged_patterns {
+            let src_id = pat.source_component_id();
+            let src_indices: Vec<usize> = seeds
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.last_pattern_depth.is_none_or(|d| d > *stage_depth)
+                        && (s.id == src_id
+                            || s.group_tags.contains(&src_id)
+                            || (*stage_depth == 0 && s.root_comp_id == src_id))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if src_indices.is_empty() {
+                continue;
+            }
+            match pat {
+                AssemblyPattern::Linear {
+                    name,
+                    dir_1,
+                    step_1_mm,
+                    count_1,
+                    dir_2,
+                    step_2_mm,
+                    count_2,
+                    ..
+                } => {
+                    if !step_1_mm.is_finite()
+                        || !step_2_mm.is_finite()
+                        || !dir_1.iter().all(|v| v.is_finite())
+                        || !dir_2.iter().all(|v| v.is_finite())
+                        || v3_dot(*dir_1, *dir_1) <= 1e-12
+                        || (*count_2 > 1 && v3_dot(*dir_2, *dir_2) <= 1e-12)
+                    {
+                        continue;
+                    }
+                    let c1 = (*count_1).clamp(1, 128);
+                    let c2 = (*count_2).clamp(1, 128);
+                    if c1.saturating_mul(c2) > 128 {
+                        continue;
+                    }
+                    let d1 = v3_norm(*dir_1);
+                    let d2 = if c2 > 1 { v3_norm(*dir_2) } else { [0.0; 3] };
+                    let mut inst_num = 1usize;
+                    let mut appended = Vec::new();
+                    for i2 in 0..c2 {
+                        for i1 in 0..c1 {
+                            if i1 == 0 && i2 == 0 {
+                                continue;
+                            }
+                            inst_num += 1;
+                            let s1 = (i1 as f64) * (*step_1_mm);
+                            let s2 = (i2 as f64) * (*step_2_mm);
+                            let offset = [
+                                d1[0] * s1 + d2[0] * s2,
+                                d1[1] * s1 + d2[1] * s2,
+                                d1[2] * s1 + d2[2] * s2,
+                            ];
+                            for &si in &src_indices {
+                                let src = &seeds[si];
+                                let id = next_pattern_comp_id;
+                                next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                                appended.push(LwInstSeed {
+                                    id,
+                                    root_comp_id: src.root_comp_id,
+                                    group_tags: src.group_tags.clone(),
+                                    last_pattern_depth: Some(*stage_depth),
+                                    desc: LightweightInstanceDesc {
+                                        component_id: id,
+                                        name: format!("{} [{} #{}]", src.desc.name, name, inst_num),
+                                        content_key: src.desc.content_key.clone(),
+                                        translation_mm: v3_add(src.desc.translation_mm, offset),
+                                        rotation_deg: src.desc.rotation_deg,
+                                        bbox_min: v3_add(src.desc.bbox_min, offset),
+                                        bbox_max: v3_add(src.desc.bbox_max, offset),
+                                        mass_grams: src.desc.mass_grams,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    seeds.extend(appended);
+                }
+                AssemblyPattern::Circular {
+                    name,
+                    axis_origin,
+                    axis_dir,
+                    count,
+                    total_angle_deg,
+                    ..
+                } => {
+                    if !axis_origin.iter().all(|v| v.is_finite())
+                        || !axis_dir.iter().all(|v| v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
+                        || !total_angle_deg.is_finite()
+                        || total_angle_deg.abs() > 360.0
+                    {
+                        continue;
+                    }
+                    let cnt = (*count).clamp(1, 128);
+                    if cnt <= 1 {
+                        continue;
+                    }
+                    let ax = v3_norm(*axis_dir);
+                    let denom = if (total_angle_deg.abs() - 360.0).abs() > 1e-4 {
+                        (cnt - 1) as f64
+                    } else {
+                        cnt as f64
+                    };
+                    let step_rad = total_angle_deg.to_radians() / denom;
+                    let mut appended = Vec::new();
+                    for i in 1..cnt {
+                        let theta = step_rad * (i as f64);
+                        let q_rot =
+                            Quat::from_rotvec([ax[0] * theta, ax[1] * theta, ax[2] * theta]);
+                        let delta_t = v3_sub(*axis_origin, q_rot.rot_vec(*axis_origin));
+                        let delta_euler = q_rot.to_euler_xyz_deg();
+                        for &si in &src_indices {
+                            let src = &seeds[si];
+                            let id = next_pattern_comp_id;
+                            next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                            let (w_min, w_max) = transform_aabb(
+                                src.desc.bbox_min,
+                                src.desc.bbox_max,
+                                delta_t,
+                                delta_euler,
+                            );
+                            let inst_rot = q_rot
+                                .mul(Quat::from_euler_xyz_deg(src.desc.rotation_deg))
+                                .normalized()
+                                .to_euler_xyz_deg();
+                            appended.push(LwInstSeed {
+                                id,
+                                root_comp_id: src.root_comp_id,
+                                group_tags: src.group_tags.clone(),
+                                last_pattern_depth: Some(*stage_depth),
+                                desc: LightweightInstanceDesc {
+                                    component_id: id,
+                                    name: format!("{} [{} #{}]", src.desc.name, name, i + 1),
+                                    content_key: src.desc.content_key.clone(),
+                                    translation_mm: v3_add(
+                                        delta_t,
+                                        q_rot.rot_vec(src.desc.translation_mm),
+                                    ),
+                                    rotation_deg: inst_rot,
+                                    bbox_min: w_min,
+                                    bbox_max: w_max,
+                                    mass_grams: src.desc.mass_grams,
+                                },
+                            });
+                        }
+                    }
+                    seeds.extend(appended);
+                }
+                AssemblyPattern::Mirror {
+                    name,
+                    plane_origin,
+                    plane_normal,
+                    ..
+                } => {
+                    if !plane_origin.iter().all(|v| v.is_finite())
+                        || !plane_normal.iter().all(|v| v.is_finite())
+                        || v3_dot(*plane_normal, *plane_normal) <= 1e-12
+                    {
+                        continue;
+                    }
+                    let n = v3_norm(*plane_normal);
+                    let mut appended = Vec::new();
+                    for &si in &src_indices {
+                        let src = &seeds[si];
+                        let id = next_pattern_comp_id;
+                        next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                        let (w_min, w_max) =
+                            reflect_aabb(src.desc.bbox_min, src.desc.bbox_max, *plane_origin, n);
+                        appended.push(LwInstSeed {
+                            id,
+                            root_comp_id: src.root_comp_id,
+                            group_tags: src.group_tags.clone(),
+                            last_pattern_depth: Some(*stage_depth),
+                            desc: LightweightInstanceDesc {
+                                component_id: id,
+                                name: format!("{} [{}]", src.desc.name, name),
+                                content_key: format!("mirror:{}", src.desc.content_key),
+                                translation_mm: reflect_point(
+                                    src.desc.translation_mm,
+                                    *plane_origin,
+                                    n,
+                                ),
+                                rotation_deg: src.desc.rotation_deg,
+                                bbox_min: w_min,
+                                bbox_max: w_max,
+                                mass_grams: src.desc.mass_grams,
+                            },
+                        });
+                    }
+                    seeds.extend(appended);
+                }
+            }
+        }
+
+        let mut instances = Vec::with_capacity(seeds.len());
+        let mut unique_keys = std::collections::HashSet::new();
+        let mut total_mass = 0.0;
+        for s in seeds {
+            total_mass += s.desc.mass_grams;
+            unique_keys.insert(s.desc.content_key.clone());
+            instances.push(s.desc);
         }
         LightweightAssemblySummary {
             assembly_name: self.name.clone(),

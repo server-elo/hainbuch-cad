@@ -114,7 +114,11 @@ pub fn ui_drawing(
     mass_props: &MassProperties,
     mass_grams: f64,
     status_toast: &mut String,
-) {
+) -> bool {
+    let mut pmi_mutated = false;
+    if state.drawing_cfg.title.trim().is_empty() {
+        state.drawing_cfg.title = doc.name.clone();
+    }
     let mut need_regen = state.drawing_out.is_none()
         || (state.auto_update_3d && state.last_mesh_revision != mesh_revision);
 
@@ -165,7 +169,7 @@ pub fn ui_drawing(
             }
             need_regen = true;
         }
-        // Multi-Sheet controls (+ Blatt & sheet count indicator)
+        // Multi-Sheet controls (Blatt 1..N switcher, + Blatt, - Blatt & sheet count indicator)
         ui.label(
             RichText::new(format!(
                 "Blatt {}/{}",
@@ -176,6 +180,28 @@ pub fn ui_drawing(
             .strong()
             .color(CAD_BLUE),
         );
+        if state.drawing_cfg.sheets.len() > 1 {
+            let active_no = state.drawing_cfg.active_sheet_number();
+            let mut sheet_nos: Vec<u32> = state
+                .drawing_cfg
+                .sheets
+                .iter()
+                .map(|s| s.sheet_number.max(1))
+                .collect();
+            sheet_nos.sort_unstable();
+            sheet_nos.dedup();
+            for sno in sheet_nos {
+                if ui
+                    .selectable_label(active_no == sno, format!("Blatt {sno}"))
+                    .on_hover_text(format!("Auf Zeichnungsblatt {sno} umschalten"))
+                    .clicked()
+                    && switch_active_drawing_sheet(&mut state.drawing_cfg, sno)
+                {
+                    need_regen = true;
+                    *status_toast = format!("Aktives Zeichnungsblatt: Blatt {sno}");
+                }
+            }
+        }
         if ui
             .small_button("+ Blatt")
             .on_hover_text("Weiteres Zeichnungsblatt zur Zeichnungsmappe hinzufuegen")
@@ -190,7 +216,14 @@ pub fn ui_drawing(
                     scale: 1.0,
                 });
             }
-            let next_no = state.drawing_cfg.sheets.len() as u32 + 1;
+            let next_no = state
+                .drawing_cfg
+                .sheets
+                .iter()
+                .map(|s| s.sheet_number)
+                .max()
+                .unwrap_or(0)
+                + 1;
             state.drawing_cfg.sheets.push(DrawingSheetSpec {
                 sheet_number: next_no,
                 title: format!("Blatt {next_no} (Details)"),
@@ -210,7 +243,26 @@ pub fn ui_drawing(
                 .on_hover_text("Letztes Zusatzblatt entfernen")
                 .clicked()
         {
-            state.drawing_cfg.sheets.pop();
+            if let Some(max_no) = state
+                .drawing_cfg
+                .sheets
+                .iter()
+                .map(|s| s.sheet_number)
+                .max()
+            {
+                if let Some(pos) = state
+                    .drawing_cfg
+                    .sheets
+                    .iter()
+                    .position(|s| s.sheet_number == max_no)
+                {
+                    state.drawing_cfg.sheets.remove(pos);
+                }
+            }
+            if let Some(first) = state.drawing_cfg.sheets.first() {
+                state.drawing_cfg.sheet_size = first.size;
+                state.drawing_cfg.orientation = first.orientation;
+            }
             need_regen = true;
         }
         need_regen |= ui
@@ -229,19 +281,32 @@ pub fn ui_drawing(
             .checkbox(&mut state.drawing_cfg.exploded, "Explosionsansicht")
             .changed();
         ui.checkbox(&mut state.auto_update_3d, "Auto-Update 3D");
+        ui.label("Titel:");
+        need_regen |= ui
+            .add(egui::TextEdit::singleline(&mut state.drawing_cfg.title).desired_width(96.0))
+            .changed();
         ui.label("Zeichn.-Nr.:");
-        ui.add(egui::TextEdit::singleline(&mut state.drawing_cfg.part_number).desired_width(82.0));
+        need_regen |= ui
+            .add(egui::TextEdit::singleline(&mut state.drawing_cfg.part_number).desired_width(82.0))
+            .changed();
         ui.label("Rauheit:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.drawing_cfg.surface_finish).desired_width(52.0),
-        );
+        need_regen |= ui
+            .add(
+                egui::TextEdit::singleline(&mut state.drawing_cfg.surface_finish)
+                    .desired_width(52.0),
+            )
+            .changed();
         ui.label("Tol.:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.drawing_cfg.general_tolerance)
-                .desired_width(82.0),
-        );
+        need_regen |= ui
+            .add(
+                egui::TextEdit::singleline(&mut state.drawing_cfg.general_tolerance)
+                    .desired_width(82.0),
+            )
+            .changed();
         ui.label("Rev:");
-        ui.add(egui::TextEdit::singleline(&mut state.drawing_cfg.revision).desired_width(30.0));
+        need_regen |= ui
+            .add(egui::TextEdit::singleline(&mut state.drawing_cfg.revision).desired_width(30.0))
+            .changed();
 
         if ui.button("Ableiten (HLR)").clicked() {
             need_regen = true;
@@ -320,6 +385,13 @@ pub fn ui_drawing(
             && ui.small_button("Letztes Mass entf.").clicked()
         {
             state.drawing_cfg.manual_dimensions.pop();
+            need_regen = true;
+        }
+        if !state.drawing_cfg.datum_tags.is_empty()
+            && ui.small_button("Letzten Bezug entf.").clicked()
+        {
+            state.drawing_cfg.datum_tags.pop();
+            pmi_mutated = true;
             need_regen = true;
         }
         if !state.drawing_cfg.view_offsets_mm.is_empty()
@@ -432,12 +504,14 @@ pub fn ui_drawing(
                 datum: state.new_gdt_datum.clone(),
                 note: state.new_gdt_note.clone(),
             });
+            pmi_mutated = true;
             need_regen = true;
         }
         if !state.drawing_cfg.gdt_callouts.is_empty()
             && ui.small_button("Letztes GD&T entf.").clicked()
         {
             state.drawing_cfg.gdt_callouts.pop();
+            pmi_mutated = true;
             need_regen = true;
         }
         ui.label(
@@ -651,7 +725,9 @@ pub fn ui_drawing(
 
     if need_regen {
         if let Some(s) = solid {
-            state.drawing_cfg.title = doc.name.clone();
+            if state.drawing_cfg.title.trim().is_empty() {
+                state.drawing_cfg.title = doc.name.clone();
+            }
             state.drawing_out = Some(generate_drawing(
                 doc,
                 s,
@@ -795,11 +871,14 @@ pub fn ui_drawing(
                             None => {}
                         }
                     }
-                    if resp.drag_stopped_by(egui::PointerButton::Primary)
-                        && state.drag_target.take().is_some()
-                    {
-                        state.dragging_view = None;
-                        sheet_changed = true;
+                    if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let Some(prev_tgt) = state.drag_target.take() {
+                            if matches!(prev_tgt, SheetDragTarget::Datum(_)) {
+                                pmi_mutated = true;
+                            }
+                            state.dragging_view = None;
+                            sheet_changed = true;
+                        }
                     }
                 }
                 DrawingSheetTool::PlaceDimension => {
@@ -820,10 +899,6 @@ pub fn ui_drawing(
                             let m =
                                 snap_sheet_to_hlr_or_centerline(raw_m, drw, 5.0).unwrap_or(raw_m);
                             if let Some(p1) = state.dim_first_pt_mm.take() {
-                                let sheet_dist = (m[0] - p1[0]).hypot(m[1] - p1[1]);
-                                let view_scale =
-                                    drw.views.first().map(|v| v.scale).unwrap_or(1.0).max(0.05);
-                                let model_mm = sheet_dist / view_scale;
                                 let next_id = state
                                     .drawing_cfg
                                     .manual_dimensions
@@ -832,6 +907,27 @@ pub fn ui_drawing(
                                     .max()
                                     .unwrap_or(0)
                                     + 1;
+                                let (value_text, toast_val) =
+                                    if state.dim_kind == ManualDimensionKind::Angle {
+                                        let ang_deg = compute_manual_angle_deg(p1, m, drw);
+                                        let vt = format!("{ang_deg:.1}°");
+                                        (vt.clone(), vt)
+                                    } else {
+                                        let sheet_dist = (m[0] - p1[0]).hypot(m[1] - p1[1]);
+                                        let view_scale = resolve_dimension_view_scale(
+                                            p1,
+                                            m,
+                                            &state.drawing_cfg,
+                                            drw,
+                                        );
+                                        let model_mm = sheet_dist / view_scale;
+                                        (format!("{model_mm:.1}"), format!("{model_mm:.1} mm"))
+                                    };
+                                let fit_for_dim = if state.dim_kind == ManualDimensionKind::Angle {
+                                    String::new()
+                                } else {
+                                    state.dim_fit.clone()
+                                };
                                 state.drawing_cfg.manual_dimensions.push(ManualDimension {
                                     id: next_id,
                                     kind: state.dim_kind,
@@ -841,15 +937,15 @@ pub fn ui_drawing(
                                     y2_mm: m[1],
                                     text_x_mm: 0.5 * (p1[0] + m[0]),
                                     text_y_mm: 0.5 * (p1[1] + m[1]) - 3.5,
-                                    value_text: format!("{model_mm:.1}"),
-                                    tolerance_fit: state.dim_fit.clone(),
+                                    value_text,
+                                    tolerance_fit: fit_for_dim,
                                     tnp_face_key: None,
                                     associative: None,
                                     orphaned: false,
                                 });
                                 sheet_changed = true;
                                 *status_toast = format!(
-                                    "Verifiziertes Mass #{next_id} ({model_mm:.1} mm) platziert"
+                                    "Verifiziertes Mass #{next_id} ({toast_val}) platziert"
                                 );
                             } else {
                                 state.dim_first_pt_mm = Some(m);
@@ -868,6 +964,7 @@ pub fn ui_drawing(
                                     x_mm: m[0],
                                     y_mm: m[1],
                                 });
+                                pmi_mutated = true;
                                 sheet_changed = true;
                             }
                         }
@@ -1004,12 +1101,36 @@ pub fn ui_drawing(
                 }
 
                 let lbl_pos = mm_to_px(v.center_mm[0], v.center_mm[1] + 28.0);
+                let clean_v_lbl = v.label.replace(['\u{2013}', '\u{2014}'], "-");
                 painter.text(
                     lbl_pos,
                     egui::Align2::CENTER_CENTER,
-                    &v.label,
+                    &clean_v_lbl,
                     FontId::proportional(10.0),
                     Color32::from_rgb(60, 68, 80),
+                );
+            }
+
+            // Render magnified Detail Views (`EINZELHEIT A`) on the interactive canvas
+            for dv in resolve_sheet_detail_circles(&state.drawing_cfg, drw) {
+                let det_c = mm_to_px(dv.det_cx, dv.det_cy);
+                let det_r_px = (dv.det_r / sw * rect.width() as f64) as f32;
+                let src_c = mm_to_px(dv.src_cx, dv.src_cy);
+                let src_r_px = (dv.src_r / sw * rect.width() as f64) as f32;
+                painter.circle_stroke(src_c, src_r_px, Stroke::new(1.0_f32, CAD_BLUE));
+                painter.circle_stroke(det_c, det_r_px, Stroke::new(1.2_f32, CAD_NAVY));
+                for seg in &dv.visible_segs {
+                    painter.line_segment(
+                        [mm_to_px(seg[0], seg[1]), mm_to_px(seg[2], seg[3])],
+                        Stroke::new(1.35_f32, Color32::from_rgb(20, 24, 32)),
+                    );
+                }
+                painter.text(
+                    mm_to_px(dv.det_cx, dv.det_cy - dv.det_r - 4.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    format!("EINZELHEIT {} (M {:.1}:1)", dv.label, dv.eff_scale),
+                    FontId::proportional(9.5),
+                    CAD_BLUE,
                 );
             }
 
@@ -1377,7 +1498,9 @@ pub fn ui_drawing(
 
     if sheet_changed {
         if let Some(s) = solid {
-            state.drawing_cfg.title = doc.name.clone();
+            if state.drawing_cfg.title.trim().is_empty() {
+                state.drawing_cfg.title = doc.name.clone();
+            }
             state.drawing_out = Some(generate_drawing(
                 doc,
                 s,
@@ -1387,6 +1510,316 @@ pub fn ui_drawing(
                 &state.drawing_cfg,
             ));
         }
+    }
+    pmi_mutated
+}
+
+#[derive(Debug, Clone)]
+struct SheetDetailCircle {
+    label: String,
+    src_cx: f64,
+    src_cy: f64,
+    src_r: f64,
+    det_cx: f64,
+    det_cy: f64,
+    det_r: f64,
+    eff_scale: f64,
+    visible_segs: Vec<[f64; 4]>,
+}
+
+fn resolve_sheet_detail_circles(
+    cfg: &DrawingDocument,
+    drw: &DrawingOutput,
+) -> Vec<SheetDetailCircle> {
+    let bx = 18.0_f64;
+    let by = 8.0_f64;
+    let sw = drw.sheet_width_mm;
+    let sh = drw.sheet_height_mm;
+    let mut out = Vec::new();
+    for (idx, spec) in cfg.detail_views.iter().enumerate() {
+        let Some(src_view) = drw
+            .views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(spec.source_view.trim()))
+            .or_else(|| drw.views.first())
+        else {
+            continue;
+        };
+        let label = if spec.label.trim().is_empty() {
+            ((b'A' + (idx as u8 % 26)) as char).to_string()
+        } else {
+            spec.label.trim().to_string()
+        };
+        let cu = spec.center_u_mm;
+        let cv = spec.center_v_mm;
+        let r_model = spec.radius_mm.abs().max(1.0);
+        let zoom = spec.zoom_scale.abs().max(1.0);
+
+        let vcx = 0.5 * (src_view.hlr.min_x + src_view.hlr.max_x);
+        let vcy = 0.5 * (src_view.hlr.min_y + src_view.hlr.max_y);
+        let src_cx = src_view.center_mm[0] + (cu - vcx) * src_view.scale;
+        let src_cy = src_view.center_mm[1] - (cv - vcy) * src_view.scale;
+        let src_r = (r_model * src_view.scale).max(2.5);
+
+        let base_scale = if src_view.scale.is_finite() && src_view.scale > 0.0 {
+            src_view.scale
+        } else {
+            drw.scale.abs().max(1e-3)
+        };
+        let eff_scale = base_scale * zoom;
+        let max_det_r = (sw.min(sh) * 0.16).max(16.0);
+        let det_r = (r_model * eff_scale).clamp(11.0, max_det_r);
+        let r_clip = (det_r / eff_scale.max(1e-6)).max(0.5);
+
+        let base_x = (sw - 12.0 - det_r - 4.0).max(bx + det_r + 6.0);
+        let base_y = (by + 18.0 + det_r + (idx as f64) * (2.0 * det_r + 14.0))
+            .min(sh - 46.0 - det_r)
+            .max(by + det_r + 10.0);
+        let key = format!("detail_{}", label.to_ascii_lowercase());
+        let off = cfg.view_offsets_mm.get(&key).copied().unwrap_or([0.0, 0.0]);
+        let det_cx =
+            (base_x + off[0]).clamp(bx + det_r + 2.0, (sw - 10.0 - det_r).max(bx + det_r + 2.0));
+        let det_cy =
+            (base_y + off[1]).clamp(by + det_r + 8.0, (sh - 40.0 - det_r).max(by + det_r + 8.0));
+
+        let mut visible_segs = Vec::new();
+        for s in &src_view.hlr.visible {
+            let mx = 0.5 * (s[0] as f64 + s[2] as f64);
+            let my = 0.5 * (s[1] as f64 + s[3] as f64);
+            if (mx - cu).hypot(my - cv) <= r_clip {
+                visible_segs.push([
+                    det_cx + (s[0] as f64 - cu) * eff_scale,
+                    det_cy - (s[1] as f64 - cv) * eff_scale,
+                    det_cx + (s[2] as f64 - cu) * eff_scale,
+                    det_cy - (s[3] as f64 - cv) * eff_scale,
+                ]);
+            }
+        }
+        out.push(SheetDetailCircle {
+            label,
+            src_cx,
+            src_cy,
+            src_r,
+            det_cx,
+            det_cy,
+            det_r,
+            eff_scale,
+            visible_segs,
+        });
+    }
+    out
+}
+
+/// Switches the active drawing sheet to `target_sheet_number` by moving that `DrawingSheetSpec`
+/// to index 0 (which drives `active_sheet_number()`, `active_sheet_dims()`, and ISO title blocks)
+/// and synchronizing top-level `sheet_size` and `orientation`.
+pub fn switch_active_drawing_sheet(cfg: &mut DrawingDocument, target_sheet_number: u32) -> bool {
+    let Some(pos) = cfg
+        .sheets
+        .iter()
+        .position(|s| s.sheet_number == target_sheet_number)
+    else {
+        return false;
+    };
+    if pos == 0 {
+        cfg.sheet_size = cfg.sheets[0].size;
+        cfg.orientation = cfg.sheets[0].orientation;
+        return false;
+    }
+    let chosen = cfg.sheets.remove(pos);
+    cfg.sheet_size = chosen.size;
+    cfg.orientation = chosen.orientation;
+    cfg.sheets.insert(0, chosen);
+    true
+}
+
+/// Resolves the effective drawing view scale (`DetailView` `base_scale * zoom_scale`, `AuxiliaryView`
+/// `aux_scale`, or standard view `v.scale`) containing the picked sheet points `p1_mm` and `p2_mm`.
+pub fn resolve_dimension_view_scale(
+    p1_mm: [f64; 2],
+    p2_mm: [f64; 2],
+    cfg: &DrawingDocument,
+    drw: &DrawingOutput,
+) -> f64 {
+    let mid = [0.5 * (p1_mm[0] + p2_mm[0]), 0.5 * (p1_mm[1] + p2_mm[1])];
+    // 1. Check magnified DetailViews first (`eff_scale = base_scale * zoom_scale`)
+    for dv in resolve_sheet_detail_circles(cfg, drw) {
+        let d1 = (p1_mm[0] - dv.det_cx).hypot(p1_mm[1] - dv.det_cy);
+        let d2 = (p2_mm[0] - dv.det_cx).hypot(p2_mm[1] - dv.det_cy);
+        let dm = (mid[0] - dv.det_cx).hypot(mid[1] - dv.det_cy);
+        if (d1 <= dv.det_r + 6.0 && d2 <= dv.det_r + 6.0) || dm <= dv.det_r + 2.5 {
+            return dv.eff_scale.max(0.05);
+        }
+    }
+
+    // 2. Check all projected views in `drw.views` (AuxiliaryView, OffsetSection, ISO, Section, Front/Left/Top)
+    let view_bbox = |v: &hainbuch_core::drawing::DrawingViewSheet| -> [f64; 4] {
+        let hw = ((v.hlr.max_x - v.hlr.min_x).abs() * v.scale * 0.5).max(8.0) + 6.0;
+        let hh = ((v.hlr.max_y - v.hlr.min_y).abs() * v.scale * 0.5).max(8.0) + 6.0;
+        [
+            v.center_mm[0] - hw,
+            v.center_mm[1] - hh,
+            v.center_mm[0] + hw,
+            v.center_mm[1] + hh,
+        ]
+    };
+    let in_rect = |pt: [f64; 2], r: [f64; 4]| -> bool {
+        pt[0] >= r[0] && pt[0] <= r[2] && pt[1] >= r[1] && pt[1] <= r[3]
+    };
+    let rect_dist = |pt: [f64; 2], r: [f64; 4]| -> f64 {
+        let dx = if pt[0] < r[0] {
+            r[0] - pt[0]
+        } else if pt[0] > r[2] {
+            pt[0] - r[2]
+        } else {
+            0.0
+        };
+        let dy = if pt[1] < r[1] {
+            r[1] - pt[1]
+        } else if pt[1] > r[3] {
+            pt[1] - r[3]
+        } else {
+            0.0
+        };
+        dx.hypot(dy)
+    };
+
+    // Prefer views whose bounding box encloses both picked endpoints (smallest area / closest center tie-break)
+    let mut best_enclosing: Option<(f64, f64)> = None;
+    for v in &drw.views {
+        let r = view_bbox(v);
+        if in_rect(p1_mm, r) && in_rect(p2_mm, r) {
+            let center_d = (mid[0] - v.center_mm[0]).hypot(mid[1] - v.center_mm[1]);
+            if best_enclosing.map(|b| center_d < b.0).unwrap_or(true) {
+                best_enclosing = Some((center_d, v.scale));
+            }
+        }
+    }
+    if let Some((_, sc)) = best_enclosing {
+        return sc.max(0.05);
+    }
+
+    // Fallback: closest view bbox / center to dimension midpoint
+    drw.views
+        .iter()
+        .min_by(|a, b| {
+            let ra = view_bbox(a);
+            let rb = view_bbox(b);
+            let da = rect_dist(mid, ra) * 10.0
+                + (mid[0] - a.center_mm[0]).hypot(mid[1] - a.center_mm[1]) * 0.1;
+            let db = rect_dist(mid, rb) * 10.0
+                + (mid[0] - b.center_mm[0]).hypot(mid[1] - b.center_mm[1]) * 0.1;
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|v| v.scale.max(0.05))
+        .unwrap_or_else(|| drw.scale.max(0.05))
+}
+
+fn dist_pt_seg2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+}
+
+/// Computes the actual angle in degrees (`0.0..180.0`) for `ManualDimensionKind::Angle`,
+/// either between 2 picked HLR segments (if `p1_mm` and `p2_mm` lie on two distinct non-parallel
+/// projected segments) or from the inclination angle of the picked segment `[p1_mm, p2_mm]`.
+pub fn compute_manual_angle_deg(p1_mm: [f64; 2], p2_mm: [f64; 2], drw: &DrawingOutput) -> f64 {
+    // Collect sheet-space visible HLR segments
+    let mut sheet_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for v in &drw.views {
+        let cx = 0.5 * (v.hlr.min_x + v.hlr.max_x);
+        let cy = 0.5 * (v.hlr.min_y + v.hlr.max_y);
+        for s in &v.hlr.visible {
+            let a = [
+                v.center_mm[0] + (s[0] as f64 - cx) * v.scale,
+                v.center_mm[1] - (s[1] as f64 - cy) * v.scale,
+            ];
+            let b = [
+                v.center_mm[0] + (s[2] as f64 - cx) * v.scale,
+                v.center_mm[1] - (s[3] as f64 - cy) * v.scale,
+            ];
+            if (b[0] - a[0]).hypot(b[1] - a[1]) > 0.5 {
+                sheet_segs.push((a, b));
+            }
+        }
+    }
+
+    type SheetSegment = ([f64; 2], [f64; 2]);
+    let nearest_seg = |pt: [f64; 2]| -> Option<(usize, SheetSegment)> {
+        let mut best: Option<(f64, usize, SheetSegment)> = None;
+        for (i, &(a, b)) in sheet_segs.iter().enumerate() {
+            // Prefer segments where `pt` is interior rather than merely touching a shared corner
+            let endpoint_d = (pt[0] - a[0])
+                .hypot(pt[1] - a[1])
+                .min((pt[0] - b[0]).hypot(pt[1] - b[1]));
+            let d = dist_pt_seg2d(pt, a, b) + if endpoint_d < 0.25 { 0.35 } else { 0.0 };
+            if d <= 3.5 && best.map(|x| d < x.0).unwrap_or(true) {
+                best = Some((d, i, (a, b)));
+            }
+        }
+        best.map(|(_, idx, seg)| (idx, seg))
+    };
+
+    let mid = [0.5 * (p1_mm[0] + p2_mm[0]), 0.5 * (p1_mm[1] + p2_mm[1])];
+    if let (Some((i1, s1)), Some((i2, s2))) = (nearest_seg(p1_mm), nearest_seg(p2_mm)) {
+        let chord_on_s1 = dist_pt_seg2d(mid, s1.0, s1.1) < 0.6;
+        let chord_on_s2 = dist_pt_seg2d(mid, s2.0, s2.1) < 0.6;
+        if i1 != i2 && !chord_on_s1 && !chord_on_s2 {
+            let v1 = [s1.1[0] - s1.0[0], -(s1.1[1] - s1.0[1])];
+            let v2 = [s2.1[0] - s2.0[0], -(s2.1[1] - s2.0[1])];
+            let l1 = v1[0].hypot(v1[1]);
+            let l2 = v2[0].hypot(v2[1]);
+            if l1 > 1e-6 && l2 > 1e-6 {
+                let u1 = [v1[0] / l1, v1[1] / l1];
+                let u2 = [v2[0] / l2, v2[1] / l2];
+                let cross = (u1[0] * u2[1] - u1[1] * u2[0]).abs();
+                if cross > 0.015 {
+                    // Check if the two lines intersect at a vertex so we can return the true interior angle (0..180 deg)
+                    let det = (s1.1[0] - s1.0[0]) * (s2.1[1] - s2.0[1])
+                        - (s1.1[1] - s1.0[1]) * (s2.1[0] - s2.0[0]);
+                    if det.abs() > 1e-6 {
+                        let t = ((s2.0[0] - s1.0[0]) * (s2.1[1] - s2.0[1])
+                            - (s2.0[1] - s1.0[1]) * (s2.1[0] - s2.0[0]))
+                            / det;
+                        let ix = s1.0[0] + t * (s1.1[0] - s1.0[0]);
+                        let iy = s1.0[1] + t * (s1.1[1] - s1.0[1]);
+                        let r1 = [p1_mm[0] - ix, -(p1_mm[1] - iy)];
+                        let r2 = [p2_mm[0] - ix, -(p2_mm[1] - iy)];
+                        let rl1 = r1[0].hypot(r1[1]);
+                        let rl2 = r2[0].hypot(r2[1]);
+                        if rl1 > 0.5 && rl2 > 0.5 {
+                            let dot =
+                                ((r1[0] * r2[0] + r1[1] * r2[1]) / (rl1 * rl2)).clamp(-1.0, 1.0);
+                            return dot.acos().to_degrees();
+                        }
+                    }
+                    let dot = (u1[0] * u2[0] + u1[1] * u2[1]).abs().clamp(0.0, 1.0);
+                    return dot.acos().to_degrees();
+                }
+            }
+        }
+    }
+
+    // Single-segment / 2-point inclination angle relative to horizontal (+X right, +Y up) in [0, 180) deg
+    let dx = p2_mm[0] - p1_mm[0];
+    let dy_up = -(p2_mm[1] - p1_mm[1]);
+    if dx.hypot(dy_up) < 1e-9 {
+        return 0.0;
+    }
+    let mut deg = dy_up.atan2(dx).to_degrees();
+    if deg < 0.0 {
+        deg += 180.0;
+    }
+    if (deg - 180.0).abs() < 1e-6 {
+        0.0
+    } else {
+        deg
     }
 }
 
@@ -1574,5 +2007,93 @@ mod tests {
                     .expect("snap to centerline");
             assert!((snapped[0] - cl0.cx_mm).hypot(snapped[1] - cl0.cy_mm) < 1e-6);
         }
+    }
+
+    #[test]
+    fn detail_view_dimension_scale_manual_angle_deg_and_multi_sheet_switcher_work() {
+        use hainbuch_core::drawing::{
+            DetailViewSpec, DrawingSheetSpec, SheetOrientation, SheetSize,
+        };
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("sample flange solid");
+
+        let mut cfg = DrawingDocument::default();
+        cfg.detail_views.push(DetailViewSpec {
+            label: "A".into(),
+            source_view: "front".into(),
+            center_u_mm: 0.0,
+            center_v_mm: 0.0,
+            radius_mm: 15.0,
+            zoom_scale: 3.0,
+        });
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        let base_scale = drw.views[0].scale;
+
+        // 1. DetailView dimension scale = base_scale * zoom_scale (3.0x)
+        let det_circles = resolve_sheet_detail_circles(&cfg, &drw);
+        assert_eq!(det_circles.len(), 1);
+        let dc = &det_circles[0];
+        let eff_scale = resolve_dimension_view_scale(
+            [dc.det_cx - 2.0, dc.det_cy],
+            [dc.det_cx + 2.0, dc.det_cy],
+            &cfg,
+            &drw,
+        );
+        assert!(
+            (eff_scale - base_scale * 3.0).abs() < 1e-6,
+            "DetailView scale should be base_scale * 3.0, got {eff_scale} vs {}",
+            base_scale * 3.0
+        );
+
+        // Standard front view scale = v.scale
+        let front_c = drw.views[0].center_mm;
+        let std_scale = resolve_dimension_view_scale(
+            [front_c[0] - 5.0, front_c[1]],
+            [front_c[0] + 5.0, front_c[1]],
+            &cfg,
+            &drw,
+        );
+        assert!((std_scale - base_scale).abs() < 1e-6);
+
+        // 2. Angle dimension computes degrees (`45.0`) instead of linear mm
+        let ang_45 = compute_manual_angle_deg([10.0, 50.0], [30.0, 30.0], &drw);
+        assert!(
+            (ang_45 - 45.0).abs() < 1e-4,
+            "45-deg diagonal on sheet must yield 45.0 deg, got {ang_45}"
+        );
+
+        // 3. Multi-sheet switcher moves chosen sheet to active index 0 while preserving all sheets
+        cfg.sheets = vec![
+            DrawingSheetSpec {
+                sheet_number: 1,
+                title: "Blatt 1".into(),
+                size: SheetSize::A4Landscape,
+                orientation: SheetOrientation::Landscape,
+                scale: 1.0,
+            },
+            DrawingSheetSpec {
+                sheet_number: 2,
+                title: "Blatt 2".into(),
+                size: SheetSize::A3Landscape,
+                orientation: SheetOrientation::Landscape,
+                scale: 1.0,
+            },
+        ];
+        assert_eq!(cfg.active_sheet_number(), 1);
+        assert!(switch_active_drawing_sheet(&mut cfg, 2));
+        assert_eq!(cfg.active_sheet_number(), 2);
+        assert_eq!(cfg.sheets.len(), 2);
+        assert_eq!(cfg.sheet_size, SheetSize::A3Landscape);
+        assert!(switch_active_drawing_sheet(&mut cfg, 1));
+        assert_eq!(cfg.active_sheet_number(), 1);
     }
 }

@@ -119,6 +119,7 @@ pub struct TaskPaneState {
     pub pdm_loaded: bool,
     pub pdm_commit_msg: String,
     pub pdm_tag_name: String,
+    pub has_saved_file: bool,
 }
 
 impl Default for TaskPaneState {
@@ -138,13 +139,15 @@ impl Default for TaskPaneState {
             pdm_loaded: false,
             pdm_commit_msg: "Revisionsstand".to_string(),
             pdm_tag_name: String::new(),
+            has_saved_file: false,
         }
     }
 }
 
 /// Supported CAD file extensions shown in the Task Pane File Explorer.
-pub const CAD_FILE_EXTENSIONS: [&str; 10] = [
-    "hcpart", "hcad", "hcproj", "step", "stp", "iges", "igs", "brep", "brp", "stl",
+pub const CAD_FILE_EXTENSIONS: [&str; 12] = [
+    "hcpart", "hcad", "hcproj", "hcasm", "hcdrw", "step", "stp", "iges", "igs", "brep", "brp",
+    "stl",
 ];
 
 /// Returns `true` when `ext` (case-insensitive, without leading dot) is a supported CAD file type.
@@ -864,6 +867,27 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
 
 fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
+    if !state.has_saved_file {
+        ui.add_space(4.0);
+        ui.colored_label(
+            CAD_MUTED,
+            RichText::new(t(
+                "Bitte Bauteil zuerst speichern",
+                "Please save the part first",
+            ))
+            .strong(),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(t(
+                "Speichere das aktive Bauteil als .hcad / .hcpart Datei (Ctrl+S), um dateibezogene Git-PDM Revisionen und 3D-Diffs zu nutzen.",
+                "Save the active part as a .hcad / .hcpart file (Ctrl+S) to manage file-scoped Git-PDM revisions and 3D diffs.",
+            ))
+            .small()
+            .color(CAD_MUTED),
+        );
+        return action;
+    }
     if !state.pdm_loaded {
         state.pdm_loaded = true;
         action = TaskPaneAction::PdmRefresh;

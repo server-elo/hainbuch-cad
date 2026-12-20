@@ -52,16 +52,6 @@ pub fn snap_value_mm(raw_mm: f64, shift: bool, alt: bool) -> (f64, f64) {
     (clean, step)
 }
 
-fn format_snap_step(step_mm: f64) -> &'static str {
-    if (step_mm - 0.1).abs() < 1e-6 {
-        "0.1 mm"
-    } else if (step_mm - 5.0).abs() < 1e-6 {
-        "5 mm"
-    } else {
-        "1 mm"
-    }
-}
-
 /// Converts a 2D viewport pixel drag vector into exact 3D millimeter displacement along `axis_dir`
 /// at `handle_world_pos`, invariant to camera projection (Perspective or Orthographic) and zoom.
 pub fn screen_drag_to_axis_delta_mm(
@@ -213,10 +203,11 @@ fn draw_direct3d_ruler(
     ));
 
     // Compact live readout pill with active snap step
+    let unit = crate::ui::i18n::active_unit_system();
     let readout = format!(
-        "{:.1} mm [Raster {}]",
-        current_value_mm,
-        format_snap_step(step_mm)
+        "{} [Raster {}]",
+        unit.format_length(current_value_mm),
+        unit.format_length(step_mm)
     );
     let galley = painter.layout_no_wrap(readout, FontId::proportional(10.8), Color32::WHITE);
     let pad = Vec2::new(7.0, 3.0);
@@ -763,7 +754,7 @@ pub fn draw_triad_gizmo(
             let badge = format!(
                 "{} [Raster {}]",
                 axis_kind.short_label(),
-                format_snap_step(step)
+                crate::ui::i18n::active_unit_system().format_length(step)
             );
             painter.text(
                 tip_px + perp * 14.0,

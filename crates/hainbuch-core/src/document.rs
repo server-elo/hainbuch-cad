@@ -651,6 +651,12 @@ pub struct PartDocument {
     /// History-backed OCCT `BRepTools_History` Topological Naming edge references keyed by feature ID.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    /// Persistent 3D MBD / PMI datum tags saved natively in `.hcad` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_datums: Vec<crate::drawing::DatumTag>,
+    /// Persistent 3D MBD / PMI GD&T feature control frames saved natively in `.hcad` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_gdt: Vec<crate::drawing::GdtCallout>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -674,6 +680,8 @@ impl PartDocument {
             saved_views: Vec::new(),
             tnp_face_refs: HashMap::new(),
             tnp_edge_refs: HashMap::new(),
+            pmi_datums: Vec::new(),
+            pmi_gdt: Vec::new(),
             next_id: 1,
         }
     }
@@ -723,13 +731,28 @@ impl PartDocument {
                 }
             }
             FeatureKind::Shell {
-                remove_face_ids, ..
+                remove_face_ids,
+                face_thickness_overrides,
+                ..
             } => {
+                let mut rem_keys = Vec::with_capacity(remove_face_ids.len());
                 for fid in remove_face_ids {
                     if let Some(k) = registry.face_id_to_key.get(fid) {
-                        face_keys.push(k.clone());
+                        rem_keys.push(k.clone());
                     }
                 }
+                if !face_thickness_overrides.is_empty() && rem_keys.len() == remove_face_ids.len() {
+                    let mut ov_keys = Vec::with_capacity(face_thickness_overrides.len());
+                    for &(ov_fid, _) in face_thickness_overrides {
+                        if let Some(k) = registry.face_id_to_key.get(&ov_fid) {
+                            ov_keys.push(k.clone());
+                        }
+                    }
+                    if ov_keys.len() == face_thickness_overrides.len() {
+                        rem_keys.extend(ov_keys);
+                    }
+                }
+                face_keys.extend(rem_keys);
             }
             FeatureKind::DeleteFace { face_ids, .. } => {
                 for fid in face_ids {
@@ -819,11 +842,17 @@ impl PartDocument {
     }
 
     pub fn dependency_graph(&self) -> DependencyGraph {
-        DependencyGraph::build(&self.features)
+        DependencyGraph::build_with_tnp(&self.features, &self.tnp_face_refs, &self.tnp_edge_refs)
     }
 
     pub fn move_feature_checked(&mut self, id: FeatureId, target_idx: usize) -> Result<(), String> {
-        DependencyGraph::can_move(&self.features, id, target_idx)?;
+        DependencyGraph::can_move_with_tnp(
+            &self.features,
+            id,
+            target_idx,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        )?;
         let from_idx = self
             .features
             .iter()
@@ -839,7 +868,12 @@ impl PartDocument {
         let Some(del_idx) = self.features.iter().position(|f| f.id == id) else {
             return Err(format!("Feature #{id} nicht gefunden"));
         };
-        if let Err(deps) = DependencyGraph::can_delete(&self.features, id) {
+        if let Err(deps) = DependencyGraph::can_delete_with_tnp(
+            &self.features,
+            id,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        ) {
             let names: Vec<String> = deps
                 .iter()
                 .map(|(did, name)| format!("'{}' (#{})", name, did))
@@ -860,6 +894,19 @@ impl PartDocument {
             self.rollback_count = Some(next_rc);
         }
         self.parameter_bindings.retain(|b| b.feature_id != id);
+        self.tnp_face_refs.remove(&id);
+        for keys in self.tnp_face_refs.values_mut() {
+            keys.retain(|k| k.feature_id != id);
+        }
+        self.tnp_face_refs.retain(|_, v| !v.is_empty());
+        self.tnp_edge_refs.remove(&id);
+        for keys in self.tnp_edge_refs.values_mut() {
+            keys.retain(|k| k.face_a.feature_id != id && k.face_b.feature_id != id);
+        }
+        self.tnp_edge_refs.retain(|_, v| !v.is_empty());
+        for cfg in &mut self.configurations {
+            cfg.suppressed_features.retain(|&fid| fid != id);
+        }
         Ok(())
     }
 
@@ -874,7 +921,12 @@ impl PartDocument {
             return Err(format!("Feature #{id} nicht gefunden"));
         }
         if suppressed {
-            let cascade = DependencyGraph::suppression_cascade(&self.features, id);
+            let cascade = DependencyGraph::suppression_cascade_with_tnp(
+                &self.features,
+                id,
+                &self.tnp_face_refs,
+                &self.tnp_edge_refs,
+            );
             for f in &mut self.features {
                 if f.id == id || cascade.contains(&f.id) {
                     f.suppressed = true;
@@ -892,8 +944,18 @@ impl PartDocument {
 
             // 1. Verify direct sketch / plane / axis / topological parents are not suppressed.
             let dag = self.dependency_graph();
-            let is_topo_ref = DependencyGraph::has_topological_body_ref(&target_kind);
-            for &pid in dag.parents_of(id) {
+            let is_topo_ref = DependencyGraph::has_topological_ref_for(
+                id,
+                &target_kind,
+                &self.tnp_face_refs,
+                &self.tnp_edge_refs,
+            );
+            let check_parents: Vec<FeatureId> = if is_topo_ref {
+                dag.ancestors_of(id).into_iter().collect()
+            } else {
+                dag.parents_of(id).to_vec()
+            };
+            for pid in check_parents {
                 if let Some(p) = self.feature(pid) {
                     let is_direct_ref = match &target_kind {
                         FeatureKind::Sketch {
@@ -972,13 +1034,38 @@ impl PartDocument {
         comment: impl Into<String>,
     ) {
         let name = name.into();
+        let expr = expr.into();
+        let unit = unit.into();
+        let comment = comment.into();
         if let Some(p) = self.parameters.iter_mut().find(|p| p.name == name) {
-            p.expr = expr.into();
-            p.unit = unit.into();
-            p.comment = comment.into();
+            p.expr = expr.clone();
+            p.unit = unit.clone();
+            p.comment = comment.clone();
+            if self.config_baseline_captured && self.active_configuration.is_none() {
+                if let Some(bp) = self
+                    .config_baseline_parameters
+                    .iter_mut()
+                    .find(|bp| bp.name == name)
+                {
+                    bp.expr = expr;
+                    bp.unit = unit;
+                    bp.comment = comment;
+                } else {
+                    self.config_baseline_parameters
+                        .push(GlobalParameter::with_comment(name, expr, unit, comment));
+                }
+            }
         } else {
-            self.parameters
-                .push(GlobalParameter::with_comment(name, expr, unit, comment));
+            let gp = GlobalParameter::with_comment(name.clone(), expr, unit, comment);
+            if self.config_baseline_captured
+                && !self
+                    .config_baseline_parameters
+                    .iter()
+                    .any(|bp| bp.name == name)
+            {
+                self.config_baseline_parameters.push(gp.clone());
+            }
+            self.parameters.push(gp);
         }
     }
 
@@ -1475,7 +1562,15 @@ impl PartDocument {
         if old_index == target {
             return false;
         }
-        if DependencyGraph::can_move(&self.features, id, target).is_err() {
+        if DependencyGraph::can_move_with_tnp(
+            &self.features,
+            id,
+            target,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        )
+        .is_err()
+        {
             return false;
         }
         let node = self.features.remove(old_index);
@@ -1555,7 +1650,12 @@ impl PartDocument {
             .map(|f| f.id)
             .collect();
         for sid in suppressed_ids {
-            let cascade = DependencyGraph::suppression_cascade(&self.features, sid);
+            let cascade = DependencyGraph::suppression_cascade_with_tnp(
+                &self.features,
+                sid,
+                &self.tnp_face_refs,
+                &self.tnp_edge_refs,
+            );
             for cid in cascade {
                 if let Some(f) = self.feature_mut(cid) {
                     f.suppressed = true;
@@ -1664,14 +1764,15 @@ impl PartDocument {
         }
     }
 
-    fn repair_ids(&mut self) -> Result<(), CoreError> {
+    pub fn repair_ids(&mut self) -> Result<(), CoreError> {
         let mut seen = HashSet::new();
         let mut max_id = 0u32;
         for f in &self.features {
-            if f.id == 0 {
-                return Err(CoreError::InvalidDocument(
-                    "Ungültige Feature-ID #0 (reserviert für globale Parameter)".to_string(),
-                ));
+            if f.id == 0 || f.id == u32::MAX {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Ungültige Feature-ID #{} (0 und u32::MAX sind reserviert)",
+                    f.id
+                )));
             }
             if !seen.insert(f.id) {
                 return Err(CoreError::InvalidDocument(format!(
@@ -1682,7 +1783,9 @@ impl PartDocument {
             max_id = max_id.max(f.id);
         }
         if self.next_id <= max_id {
-            self.next_id = max_id + 1;
+            self.next_id = max_id.checked_add(1).ok_or_else(|| {
+                CoreError::InvalidDocument("Feature-ID Überlauf (u32::MAX)".to_string())
+            })?;
         }
         if let Some(rc) = self.rollback_count {
             self.rollback_count = Some(rc.min(self.features.len()));
@@ -1902,7 +2005,11 @@ impl PartDocument {
         linear_deflection: f64,
     ) -> RebuildOutput {
         let t0 = Instant::now();
-        let dag = DependencyGraph::build(&self.features);
+        let dag = DependencyGraph::build_with_tnp(
+            &self.features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
         let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
         let mut pre_diagnostics = Vec::new();
         for (pname, perr) in param_errors {
@@ -2253,6 +2360,56 @@ fn apply_sketch_dimension_field(sketch: &mut Sketch2D, field: &str, val: f64) ->
     if let Some(rest) = field.strip_prefix("constraint:") {
         if let Ok(cid) = rest.parse::<hainbuch_sketch::ConstraintId>() {
             return sketch.set_constraint_value(cid, val);
+        }
+        return false;
+    }
+    if field == "polygon_circumradius" {
+        if !val.is_finite() || val <= 1e-4 {
+            return false;
+        }
+        let mut updated = false;
+        for ent in &mut sketch.entities {
+            if let hainbuch_sketch::SketchEntity::Point { x, y, .. } = ent {
+                let r = x.hypot(*y);
+                if r > 1e-9 {
+                    let s = val / r;
+                    *x *= s;
+                    *y *= s;
+                    updated = true;
+                }
+            }
+        }
+        return updated;
+    }
+    if let Some(rest) = field.strip_prefix("point_x:") {
+        if !val.is_finite() {
+            return false;
+        }
+        if let Ok(pid) = rest.parse::<hainbuch_sketch::EntityId>() {
+            for ent in &mut sketch.entities {
+                if let hainbuch_sketch::SketchEntity::Point { id, x, .. } = ent {
+                    if *id == pid {
+                        *x = val;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = field.strip_prefix("point_y:") {
+        if !val.is_finite() {
+            return false;
+        }
+        if let Ok(pid) = rest.parse::<hainbuch_sketch::EntityId>() {
+            for ent in &mut sketch.entities {
+                if let hainbuch_sketch::SketchEntity::Point { id, y, .. } = ent {
+                    if *id == pid {
+                        *y = val;
+                        return true;
+                    }
+                }
+            }
         }
         return false;
     }

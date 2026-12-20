@@ -238,8 +238,21 @@ pub fn draw_command_ribbon(
     tool: ViewportTool,
     selection: &mut SelectionEngine,
     section: &mut SectionViewManager,
+    sketch_can_undo: bool,
+    sketch_can_redo: bool,
 ) -> RibbonAction {
     let mut action = RibbonAction::None;
+    let in_sketch_mode = *center_mode == CenterMode::Sketch2D;
+    let can_undo_now = if in_sketch_mode {
+        sketch_can_undo
+    } else {
+        ctrl.undo.can_undo() || ctrl.has_modified_transaction()
+    };
+    let can_redo_now = if in_sketch_mode {
+        sketch_can_redo
+    } else {
+        ctrl.undo.can_redo()
+    };
     let selected_sketch_id = active_sketch_id.or_else(|| {
         selected_feature.filter(|fid| {
             ctrl.doc
@@ -409,7 +422,7 @@ pub fn draw_command_ribbon(
                 ui.menu_button(tr(lang, "Bearbeiten", "Edit"), |ui| {
                     if ui
                         .add_enabled(
-                            ctrl.undo.can_undo() || ctrl.has_modified_transaction(),
+                            can_undo_now,
                             egui::Button::new("Rueckgaengig   Ctrl+Z"),
                         )
                         .clicked()
@@ -419,7 +432,7 @@ pub fn draw_command_ribbon(
                     }
                     if ui
                         .add_enabled(
-                            ctrl.undo.can_redo(),
+                            can_redo_now,
                             egui::Button::new("Wiederholen   Ctrl+Y"),
                         )
                         .clicked()
@@ -812,7 +825,7 @@ pub fn draw_command_ribbon(
                         "Wiederholen",
                         false,
                         false,
-                        ctrl.undo.can_redo(),
+                        can_redo_now,
                     )
                     .on_hover_text("Wiederholen (Ctrl+Y)")
                     .clicked()
@@ -825,7 +838,7 @@ pub fn draw_command_ribbon(
                         "Rueckgaengig",
                         false,
                         false,
-                        ctrl.undo.can_undo() || ctrl.has_modified_transaction(),
+                        can_undo_now,
                     )
                     .on_hover_text("Rueckgaengig (Ctrl+Z)")
                     .clicked()

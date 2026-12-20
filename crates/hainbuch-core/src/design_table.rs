@@ -144,9 +144,31 @@ pub fn export_configurations_csv(doc: &PartDocument) -> String {
         .map(|f| (f.id, f.name.clone()))
         .collect();
 
-    let mut header = Vec::with_capacity(2 + doc.parameters.len() + suppress_cols.len());
+    // Resolve authoritative baseline parameter list & baseline material so exporting CSV while
+    // a configuration with overrides is active never leaks active overrides into other rows!
+    let mut baseline_params: Vec<GlobalParameter> = if doc.config_baseline_captured {
+        let mut list = doc.config_baseline_parameters.clone();
+        for p in &doc.parameters {
+            if !list.iter().any(|bp| bp.name == p.name) {
+                list.push(p.clone());
+            }
+        }
+        list
+    } else {
+        doc.parameters.clone()
+    };
+    for cfg in &doc.configurations {
+        for (pname, pexpr) in &cfg.parameter_overrides {
+            if !baseline_params.iter().any(|bp| bp.name == *pname) {
+                baseline_params.push(GlobalParameter::new(pname, pexpr));
+            }
+        }
+    }
+    let baseline_material = doc.config_baseline_material.unwrap_or(doc.material);
+
+    let mut header = Vec::with_capacity(2 + baseline_params.len() + suppress_cols.len());
     header.push("ConfigName".to_string());
-    for p in &doc.parameters {
+    for p in &baseline_params {
         header.push(csv_escape(&p.name));
     }
     header.push("$MATERIAL".to_string());
@@ -162,8 +184,14 @@ pub fn export_configurations_csv(doc: &PartDocument) -> String {
         row.push(csv_escape(
             doc.active_configuration.as_deref().unwrap_or("Standard"),
         ));
-        for p in &doc.parameters {
-            row.push(csv_escape(&p.expr));
+        for p in &baseline_params {
+            let expr = doc
+                .parameters
+                .iter()
+                .find(|dp| dp.name == p.name)
+                .map(|dp| dp.expr.as_str())
+                .unwrap_or(p.expr.as_str());
+            row.push(csv_escape(expr));
         }
         row.push(csv_escape(material_csv_token(doc.material)));
         for (fid, _) in &suppress_cols {
@@ -175,7 +203,7 @@ pub fn export_configurations_csv(doc: &PartDocument) -> String {
         for cfg in &doc.configurations {
             let mut row = Vec::with_capacity(header.len());
             row.push(csv_escape(&cfg.name));
-            for p in &doc.parameters {
+            for p in &baseline_params {
                 let expr = cfg
                     .parameter_overrides
                     .get(&p.name)
@@ -183,7 +211,7 @@ pub fn export_configurations_csv(doc: &PartDocument) -> String {
                     .unwrap_or(p.expr.as_str());
                 row.push(csv_escape(expr));
             }
-            let mat = cfg.material_override.unwrap_or(doc.material);
+            let mat = cfg.material_override.unwrap_or(baseline_material);
             row.push(csv_escape(material_csv_token(mat)));
             for (fid, _) in &suppress_cols {
                 let is_sup = cfg.suppressed_features.contains(fid);

@@ -1,4 +1,4 @@
-use crate::threads::{recognize_threads_from_mesh, DetectedThread};
+use crate::threads::{recognize_threads_from_mesh, DetectedThread, ThreadDetectionSource};
 use crate::{collect_resolved_explicit_threads_and_knurls, MaterialKind, PartDocument};
 use hainbuch_kernel::{MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
@@ -854,9 +854,13 @@ fn raycast_top_surface(
     let pos = &mesh.positions;
     let idxs = &mesh.indices;
     for tri in idxs.as_chunks::<3>().0 {
-        let a = pos[tri[0] as usize];
-        let b = pos[tri[1] as usize];
-        let c = pos[tri[2] as usize];
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if ia >= pos.len() || ib >= pos.len() || ic >= pos.len() {
+            continue;
+        }
+        let a = pos[ia];
+        let b = pos[ib];
+        let c = pos[ic];
         // Quick 2D XZ bounding rejection
         let min_x = a[0].min(b[0]).min(c[0]) as f64;
         let max_x = a[0].max(b[0]).max(c[0]) as f64;
@@ -992,9 +996,13 @@ fn ball_mill_safe_tip_y(
     let r2 = r_ball * r_ball;
     let pos = &mesh.positions;
     for tri in mesh.indices.as_chunks::<3>().0 {
-        let pa = pos[tri[0] as usize];
-        let pb = pos[tri[1] as usize];
-        let pc = pos[tri[2] as usize];
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if ia >= pos.len() || ib >= pos.len() || ic >= pos.len() {
+            continue;
+        }
+        let pa = pos[ia];
+        let pb = pos[ib];
+        let pc = pos[ic];
         let a = [pa[0] as f64, pa[1] as f64, pa[2] as f64];
         let b = [pb[0] as f64, pb[1] as f64, pb[2] as f64];
         let c = [pc[0] as f64, pc[1] as f64, pc[2] as f64];
@@ -1137,9 +1145,13 @@ fn check_ball_mill_gouges(
             let cz = seg.from_cad[2] as f64 + t * (seg.to_cad[2] - seg.from_cad[2]) as f64;
             let ball_c = [cx, tip_y + r_ball, cz];
             for tri in mesh.indices.as_chunks::<3>().0 {
-                let pa = pos[tri[0] as usize];
-                let pb = pos[tri[1] as usize];
-                let pc = pos[tri[2] as usize];
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if ia >= pos.len() || ib >= pos.len() || ic >= pos.len() {
+                    continue;
+                }
+                let pa = pos[ia];
+                let pb = pos[ib];
+                let pc = pos[ic];
                 let a = [pa[0] as f64, pa[1] as f64, pa[2] as f64];
                 let b = [pb[0] as f64, pb[1] as f64, pb[2] as f64];
                 let c = [pc[0] as f64, pc[1] as f64, pc[2] as f64];
@@ -1401,6 +1413,50 @@ struct TapOp {
     feed_mm_min: f64,
 }
 
+/// Computes the distance along a 3+2 tilted tool axis `axis_cad` (pointing from surface toward spindle)
+/// required to move `origin_cad` completely clear of the stock envelope `[stock_min, stock_max]`
+/// (either above `safe_y` vertically or outside `[stock_min .. stock_max]` horizontally by `radial_margin_mm`).
+fn tilted_axis_stock_clearance_mm(
+    origin_cad: [f64; 3],
+    axis_cad: [f64; 3],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    safe_y: f64,
+    min_clear_mm: f64,
+    radial_margin_mm: f64,
+) -> f64 {
+    let mut candidates = Vec::with_capacity(3);
+    if axis_cad[1] > 0.15 {
+        let ty = ((safe_y - origin_cad[1]) / axis_cad[1]).max(0.0);
+        if ty.is_finite() {
+            candidates.push(ty);
+        }
+    }
+    let mut t_xz_exit = f64::INFINITY;
+    for k in [0usize, 2usize] {
+        if axis_cad[k].abs() > 0.15 {
+            let bound = if axis_cad[k] > 0.0 {
+                stock_max[k] + radial_margin_mm
+            } else {
+                stock_min[k] - radial_margin_mm
+            };
+            let tk = ((bound - origin_cad[k]) / axis_cad[k]).max(0.0);
+            if tk.is_finite() {
+                t_xz_exit = t_xz_exit.min(tk);
+            }
+        }
+    }
+    if t_xz_exit.is_finite() {
+        candidates.push(t_xz_exit);
+    }
+    let best = candidates.into_iter().fold(f64::INFINITY, f64::min);
+    if best.is_finite() {
+        best.max(min_clear_mm).min(200.0)
+    } else {
+        min_clear_mm.max(25.0)
+    }
+}
+
 fn tapping_vc_for_material(mat: MaterialKind) -> f64 {
     match mat {
         MaterialKind::Aluminum6061 => 18.0,
@@ -1624,14 +1680,15 @@ pub fn generate_cam_program(
         let x1 = stock_max[0] + over;
         em.move_to([x0, safe_y, z], true, t1.feed_mm_min, 1);
         em.move_to([x0, z_y, z], false, t1.feed_mm_min * 0.6, 1);
-        while z <= stock_max[2] + 0.1 {
+        loop {
             let x_end = if dir > 0.0 { x1 } else { x0 };
             em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
-            z += step;
-            if z <= stock_max[2] + 0.1 {
-                em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
-            }
             dir = -dir;
+            if z >= stock_max[2] - 1e-6 {
+                break;
+            }
+            z = (z + step).min(stock_max[2]);
+            em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
         }
         em.retract(safe_y, t1.feed_mm_min, 1);
     }
@@ -1768,47 +1825,62 @@ pub fn generate_cam_program(
         let _ = writeln!(em.gcode, "S{} M03", t2.rpm);
         let pitch = (config.stepdown_mm * 0.5).clamp(1.5, 3.5);
         let segs_per_rev = 24usize;
+        let radial_step = (t2.diameter_mm * config.stepover_ratio.clamp(0.2, 0.7)).max(1.0);
+        let max_center_clear_r = (0.35 * t2.diameter_mm).max(0.5);
         for (i, h) in helical_bores.iter().enumerate() {
-            let r_helix = (h.diameter_mm * 0.5 - t2.diameter_mm * 0.5).max(0.5);
+            let r_outer = (h.diameter_mm * 0.5 - t2.diameter_mm * 0.5).max(0.5);
+            let mut pass_radii = Vec::new();
+            if h.diameter_mm > 2.0 * t2.diameter_mm * 0.85 && r_outer > max_center_clear_r + 1e-6 {
+                let mut r_cur = max_center_clear_r;
+                while r_cur < r_outer - 1e-6 && pass_radii.len() < 256 {
+                    pass_radii.push(r_cur);
+                    r_cur += radial_step;
+                }
+            }
+            pass_radii.push(r_outer);
+
             let y_top = h.top_y + 1.0;
             let y_bot = h.top_y - h.depth_mm;
-            let revs = ((y_top - y_bot) / pitch).ceil().max(1.0);
-            let total_steps = (revs as usize) * segs_per_rev;
+            let revs = ((y_top - y_bot) / pitch).ceil().clamp(1.0, 170.0);
+            let total_steps = ((revs as usize) * segs_per_rev).clamp(segs_per_rev, 4096);
             let _ = writeln!(
                 em.gcode,
-                "(HELIX-BOHRUNG {} D{:.1} R_HELIX={:.2} TIEFE={:.1})",
+                "(HELIX-BOHRUNG {} D{:.1} R_HELIX={:.2} BAHNEN={} TIEFE={:.1})",
                 i + 1,
                 h.diameter_mm,
-                r_helix,
+                r_outer,
+                pass_radii.len(),
                 h.depth_mm
             );
-            // Rapid above bore start point on helix perimeter
-            em.move_to([h.cx + r_helix, safe_y, h.cz], true, t2.feed_mm_min, 2);
-            em.move_to(
-                [h.cx + r_helix, y_top, h.cz],
-                false,
-                t2.feed_mm_min * 0.5,
-                2,
-            );
-            // Helical descent
-            for s in 1..=total_steps {
-                let frac = (s as f64) / (total_steps as f64);
-                let ang = 2.0 * std::f64::consts::PI * revs * frac;
-                let px = h.cx + r_helix * ang.cos();
-                let pz = h.cz + r_helix * ang.sin();
-                let py = y_top - (y_top - y_bot) * frac;
-                em.move_to([px, py, pz], false, t2.feed_mm_min * 0.75, 2);
+            for r_helix in pass_radii {
+                // Rapid above bore start point on concentric helix perimeter
+                em.move_to([h.cx + r_helix, safe_y, h.cz], true, t2.feed_mm_min, 2);
+                em.move_to(
+                    [h.cx + r_helix, y_top, h.cz],
+                    false,
+                    t2.feed_mm_min * 0.5,
+                    2,
+                );
+                // Helical descent
+                for s in 1..=total_steps {
+                    let frac = (s as f64) / (total_steps as f64);
+                    let ang = 2.0 * std::f64::consts::PI * revs * frac;
+                    let px = h.cx + r_helix * ang.cos();
+                    let pz = h.cz + r_helix * ang.sin();
+                    let py = y_top - (y_top - y_bot) * frac;
+                    em.move_to([px, py, pz], false, t2.feed_mm_min * 0.75, 2);
+                }
+                // Full flat bottom finishing circle
+                for s in 1..=segs_per_rev {
+                    let ang = 2.0 * std::f64::consts::PI * (s as f64) / (segs_per_rev as f64);
+                    let px = h.cx + r_helix * ang.cos();
+                    let pz = h.cz + r_helix * ang.sin();
+                    em.move_to([px, y_bot, pz], false, t2.feed_mm_min * 0.8, 2);
+                }
+                // Lead-out to already-cleared bore center before rapid retract
+                em.move_to([h.cx, y_bot, h.cz], false, t2.feed_mm_min * 0.8, 2);
+                em.retract(safe_y, t2.feed_mm_min, 2);
             }
-            // Full flat bottom finishing circle
-            for s in 1..=segs_per_rev {
-                let ang = 2.0 * std::f64::consts::PI * (s as f64) / (segs_per_rev as f64);
-                let px = h.cx + r_helix * ang.cos();
-                let pz = h.cz + r_helix * ang.sin();
-                em.move_to([px, y_bot, pz], false, t2.feed_mm_min * 0.8, 2);
-            }
-            // Lead-out to bore center before rapid retract
-            em.move_to([h.cx, y_bot, h.cz], false, t2.feed_mm_min * 0.8, 2);
-            em.retract(safe_y, t2.feed_mm_min, 2);
         }
     }
 
@@ -1817,7 +1889,15 @@ pub fn generate_cam_program(
     let vc_tap = tapping_vc_for_material(part_doc.material);
     let tap_ops: Vec<TapOp> = detected_threads
         .iter()
-        .filter(|th| th.is_internal && th.pitch_mm > 0.1 && th.nominal_dia_mm > 1.0)
+        .filter(|th| {
+            th.is_internal
+                && th.pitch_mm > 0.1
+                && th.nominal_dia_mm > 1.0
+                && matches!(
+                    th.source,
+                    ThreadDetectionSource::ExplicitFeature | ThreadDetectionSource::Modeled3DHelix
+                )
+        })
         .map(|th| {
             let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2))
                 .sqrt()
@@ -1945,7 +2025,55 @@ pub fn generate_cam_program(
                         mc_z: tap.mc_z,
                         euler: tap.euler,
                     });
-                    em.retract(safe_y, tap.feed_mm_min, 3);
+                    let p_entry_f = [
+                        tap.cad_origin[0] + tap.cad_dir[0] * (0.5 * tap.depth_mm),
+                        tap.cad_origin[1] + tap.cad_dir[1] * (0.5 * tap.depth_mm),
+                        tap.cad_origin[2] + tap.cad_dir[2] * (0.5 * tap.depth_mm),
+                    ];
+                    let tap_radial_margin = 0.5 * est_dia + allow + 5.0;
+                    let local_clear_z = tilted_axis_stock_clearance_mm(
+                        p_entry_f,
+                        tap.cad_dir,
+                        stock_min,
+                        stock_max,
+                        safe_y,
+                        25.0,
+                        tap_radial_margin,
+                    );
+                    let p_clear_f = [
+                        p_entry_f[0] + tap.cad_dir[0] * local_clear_z,
+                        p_entry_f[1] + tap.cad_dir[1] * local_clear_z,
+                        p_entry_f[2] + tap.cad_dir[2] * local_clear_z,
+                    ];
+                    let p_r_f = [
+                        p_entry_f[0] + tap.cad_dir[0] * 2.0,
+                        p_entry_f[1] + tap.cad_dir[1] * 2.0,
+                        p_entry_f[2] + tap.cad_dir[2] * 2.0,
+                    ];
+                    let p_bottom_f = [
+                        tap.cad_origin[0] - tap.cad_dir[0] * (0.5 * tap.depth_mm),
+                        tap.cad_origin[1] - tap.cad_dir[1] * (0.5 * tap.depth_mm),
+                        tap.cad_origin[2] - tap.cad_dir[2] * (0.5 * tap.depth_mm),
+                    ];
+                    let top_safe_y = safe_y.max(p_clear_f[1]);
+                    let bottom_up_only =
+                        tap.cad_dir[1] < -0.15 && tap.cad_dir[0].hypot(tap.cad_dir[2]) <= 0.15;
+                    let p_approach_top = if bottom_up_only {
+                        [stock_min[0] - tap_radial_margin, top_safe_y, p_clear_f[2]]
+                    } else {
+                        [p_clear_f[0], top_safe_y, p_clear_f[2]]
+                    };
+
+                    em.retract(top_safe_y, tap.feed_mm_min, 3);
+                    em.move_to(p_approach_top, true, tap.feed_mm_min, 3);
+                    if bottom_up_only {
+                        em.move_to(
+                            [stock_min[0] - tap_radial_margin, p_clear_f[1], p_clear_f[2]],
+                            true,
+                            tap.feed_mm_min,
+                            3,
+                        );
+                    }
                     let _ = writeln!(
                         em.gcode,
                         "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.3} J{:.3} K{:.3} (GEWINDE {} #{})",
@@ -1959,6 +2087,13 @@ pub fn generate_cam_program(
                         tap_idx_global
                     );
                     let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
+                    em.move_tilted(
+                        p_clear_f,
+                        [0.0, 0.0, local_clear_z],
+                        true,
+                        tap.feed_mm_min,
+                        3,
+                    );
                     let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
                     let _ = writeln!(
                         em.gcode,
@@ -1970,42 +2105,44 @@ pub fn generate_cam_program(
                         if tap.left_hand { " LH" } else { "" }
                     );
                     let _ = writeln!(em.gcode, "G80");
-                    // Safe clearance retract along tilted tool axis BEFORE cancelling G69 / homing rotaries
-                    let _ = writeln!(em.gcode, "G00 Z{:.3}", safe_y.max(25.0));
-                    let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", tap_idx_global);
-                    em.retract(safe_y, tap.feed_mm_min, 3);
-                    let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
-
-                    let p_entry_f = [
-                        tap.cad_origin[0] + tap.cad_dir[0] * (0.5 * tap.depth_mm),
-                        tap.cad_origin[1] + tap.cad_dir[1] * (0.5 * tap.depth_mm),
-                        tap.cad_origin[2] + tap.cad_dir[2] * (0.5 * tap.depth_mm),
+                    let p_clear = [
+                        p_clear_f[0] as f32,
+                        p_clear_f[1] as f32,
+                        p_clear_f[2] as f32,
                     ];
-                    let r_clear = config.stock_allowance_mm.max(0.0) + 2.0;
-                    let p_r_f = [
-                        p_entry_f[0] + tap.cad_dir[0] * r_clear,
-                        p_entry_f[1] + tap.cad_dir[1] * r_clear,
-                        p_entry_f[2] + tap.cad_dir[2] * r_clear,
-                    ];
-                    let p_safe_f = [p_r_f[0], safe_y.max(p_r_f[1]), p_r_f[2]];
-                    let p_safe = [p_safe_f[0] as f32, p_safe_f[1] as f32, p_safe_f[2] as f32];
                     let p_r = [p_r_f[0] as f32, p_r_f[1] as f32, p_r_f[2] as f32];
                     let p_bottom = [
-                        (tap.cad_origin[0] - tap.cad_dir[0] * (0.5 * tap.depth_mm)) as f32,
-                        (tap.cad_origin[1] - tap.cad_dir[1] * (0.5 * tap.depth_mm)) as f32,
-                        (tap.cad_origin[2] - tap.cad_dir[2] * (0.5 * tap.depth_mm)) as f32,
+                        p_bottom_f[0] as f32,
+                        p_bottom_f[1] as f32,
+                        p_bottom_f[2] as f32,
                     ];
-                    let cur_pt = [
-                        em.cur_cad[0] as f32,
-                        em.cur_cad[1] as f32,
-                        em.cur_cad[2] as f32,
-                    ];
-                    em.push_seg(cur_pt, p_safe, true, 3);
-                    em.push_seg(p_safe, p_r, false, 3);
+                    // G84 rapids from local_clear_z to R2.0 along cleared bore mouth, taps to -depth, feeds back to R2.0
+                    em.push_seg(p_clear, p_r, false, 3);
                     em.push_seg(p_r, p_bottom, false, 3);
                     em.push_seg(p_bottom, p_r, false, 3);
-                    em.push_seg(p_r, p_safe, true, 3);
-                    em.cur_cad = p_safe_f;
+                    em.cur_cad = p_r_f;
+                    // Safe clearance retract along tilted tool axis BEFORE cancelling G69 / homing rotaries
+                    let _ = writeln!(em.gcode, "G00 Z{:.3}", local_clear_z);
+                    em.push_seg(p_r, p_clear, false, 3);
+                    em.cur_cad = p_clear_f;
+                    let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", tap_idx_global);
+                    if bottom_up_only {
+                        em.move_to(
+                            [stock_min[0] - tap_radial_margin, p_clear_f[1], p_clear_f[2]],
+                            true,
+                            tap.feed_mm_min,
+                            3,
+                        );
+                    }
+                    // Force real global retract to safe_y after G69 (em.cur_cad holds true world p_clear_f!)
+                    let global_retract_pt = [em.cur_cad[0], top_safe_y, em.cur_cad[2]];
+                    if (em.cur_cad[1] - top_safe_y).abs() > 1e-4 {
+                        em.retract(top_safe_y, tap.feed_mm_min, 3);
+                    } else {
+                        let _ = writeln!(em.gcode, "G00 Z{:.3}", top_safe_y);
+                        em.cur_cad = global_retract_pt;
+                    }
+                    let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
                 } else {
                     let cx = tap.cad_origin[0];
                     let cz = tap.cad_origin[2];
@@ -2185,8 +2322,54 @@ pub fn generate_cam_program(
             };
             tilted_ops.push(op_meta);
 
-            // Safe retract in global machine coordinates BEFORE activating tilted working plane G68.2
-            em.retract(safe_y, t5.feed_mm_min, 5);
+            let span = (f.area_mm2.sqrt() * 0.35).clamp(4.0, 25.0);
+            let half_u = 0.5 * span;
+            let step_v = 0.25 * span;
+            let eval_plane = |lu: f64, lv: f64, ln: f64| -> [f64; 3] {
+                [
+                    cx + u[0] * lu + v[0] * lv + nx * ln,
+                    cy + u[1] * lu + v[1] * lv + ny * ln,
+                    cz + u[2] * lu + v[2] * lv + nz * ln,
+                ]
+            };
+            let p1 = eval_plane(-half_u, -step_v, 0.0);
+            let p2 = eval_plane(half_u, -step_v, 0.0);
+            let p3 = eval_plane(half_u, step_v, 0.0);
+            let p4 = eval_plane(-half_u, step_v, 0.0);
+            let op5_margin = 0.5 * t5.diameter_mm + allow + 5.0;
+            let ln_clear_entry = tilted_axis_stock_clearance_mm(
+                p1,
+                [nx, ny, nz],
+                stock_min,
+                stock_max,
+                safe_y,
+                25.0,
+                op5_margin,
+            );
+            let ln_clear_exit = tilted_axis_stock_clearance_mm(
+                p4,
+                [nx, ny, nz],
+                stock_min,
+                stock_max,
+                safe_y,
+                25.0,
+                op5_margin,
+            );
+            let ln_clear = ln_clear_entry.max(ln_clear_exit);
+            let entry_clear = eval_plane(-half_u, -step_v, ln_clear);
+            let approach = eval_plane(-half_u, -step_v, 8.0);
+            let depart = eval_plane(-half_u, step_v, 8.0);
+            let exit_clear = eval_plane(-half_u, step_v, ln_clear);
+            let top_safe_y = safe_y.max(entry_clear[1]).max(exit_clear[1]);
+
+            // Safe retract and position above tilted entry in global machine coordinates BEFORE G68.2
+            em.retract(top_safe_y, t5.feed_mm_min, 5);
+            em.move_to(
+                [entry_clear[0], top_safe_y, entry_clear[2]],
+                true,
+                t5.feed_mm_min,
+                5,
+            );
             let _ = writeln!(
                 em.gcode,
                 "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.3} J{:.3} K{:.3} (FLAECHE #{})",
@@ -2200,28 +2383,12 @@ pub fn generate_cam_program(
             );
             let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
 
-            let span = (f.area_mm2.sqrt() * 0.35).clamp(4.0, 25.0);
-            let half_u = 0.5 * span;
-            let step_v = 0.25 * span;
-            let eval_plane = |lu: f64, lv: f64, ln: f64| -> [f64; 3] {
-                [
-                    cx + u[0] * lu + v[0] * lv + nx * ln,
-                    cy + u[1] * lu + v[1] * lv + ny * ln,
-                    cz + u[2] * lu + v[2] * lv + nz * ln,
-                ]
-            };
             // While G68.2 / CYCLE800 / PLANE SPATIAL is active, emit strictly LOCAL tilted-plane (lu, lv, ln)
             // coordinates to G-code (origin at face centroid, local Z = face normal), while storing exact
-            // world CAD positions in `em.segments` for 3D visualization & envelope validation.
-            let approach = eval_plane(-half_u, -step_v, 8.0);
-            let p1 = eval_plane(-half_u, -step_v, 0.0);
-            let p2 = eval_plane(half_u, -step_v, 0.0);
-            let p3 = eval_plane(half_u, step_v, 0.0);
-            let p4 = eval_plane(-half_u, step_v, 0.0);
-            let depart = eval_plane(-half_u, step_v, 8.0);
+            // true 3D tool-tip CAD positions in `em.segments` for 3D visualization & envelope validation.
             em.move_tilted(
-                [approach[0], safe_y.max(approach[1]), approach[2]],
-                [-half_u, -step_v, 25.0],
+                entry_clear,
+                [-half_u, -step_v, ln_clear],
                 true,
                 t5.feed_mm_min,
                 5,
@@ -2232,9 +2399,20 @@ pub fn generate_cam_program(
             em.move_tilted(p3, [half_u, step_v, 0.0], false, t5.feed_mm_min * 0.75, 5);
             em.move_tilted(p4, [-half_u, step_v, 0.0], false, t5.feed_mm_min * 0.75, 5);
             em.move_tilted(depart, [-half_u, step_v, 8.0], true, t5.feed_mm_min, 5);
-            // Cancel tilted plane FIRST, then retract to global safe_y and reset rotary axes!
+            // Retract clear of stock envelope along tilted tool axis BEFORE G69 / PLANE RESET TURN FMAX!
+            em.move_tilted(
+                exit_clear,
+                [-half_u, step_v, ln_clear],
+                true,
+                t5.feed_mm_min,
+                5,
+            );
             let _ = writeln!(em.gcode, "G69 (ENDE ANSTELLUNG {})", idx + 1);
-            em.retract(safe_y, t5.feed_mm_min, 5);
+            if (em.cur_cad[1] - top_safe_y).abs() > 1e-4 {
+                em.retract(top_safe_y, t5.feed_mm_min, 5);
+            } else {
+                let _ = writeln!(em.gcode, "G00 Z{:.3}", top_safe_y);
+            }
             let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
         }
     }
@@ -3060,13 +3238,51 @@ mod tests {
         let solid = blk.cut(&bore).expect("block with horizontal M8 core bore");
         let mesh = solid.tessellate(0.2, 0.25);
         let mp = solid.mass_properties();
-        let doc = PartDocument::empty("M8HorizontalCamBlock");
-
-        // 1) ISO / Fanuc: G68.2 + G84 with exact synchronized feed F = S * 1.25
+        let unannotated_doc = PartDocument::empty("M8HorizontalCamBlock");
         let cfg_iso = CamConfig {
             post_processor: PostProcessor::IsoFanuc,
             ..CamConfig::default()
         };
+        // Unannotated IsoCoreDrillMatch bore MUST still be recognized advisories, but MUST NOT auto-tap!
+        let cam_unannotated = generate_cam_program(&unannotated_doc, &mesh, &mp, &cfg_iso);
+        assert!(
+            cam_unannotated.detected_threads.iter().any(|t| {
+                t.designation == "M8"
+                    && t.is_internal
+                    && t.source == ThreadDetectionSource::IsoCoreDrillMatch
+            }),
+            "CAM must still advisory-recognize M8 core drill bore, got: {:?}",
+            cam_unannotated.detected_threads
+        );
+        assert!(
+            !cam_unannotated.gcode.contains("OP3C: GEWINDEBOHREN")
+                && !cam_unannotated.gcode.contains("G84 "),
+            "OP3C must NEVER auto-tap heuristic IsoCoreDrillMatch bores without explicit Thread/HoleWizard/3D-helix!"
+        );
+
+        // Now explicitly declare the horizontal M8 thread feature on the bore
+        let mut doc = PartDocument::empty("M8HorizontalCamBlock");
+        doc.push_feature(
+            "ExplicitHorizM8",
+            FeatureKind::Thread {
+                face_id: 0,
+                face_signature: None,
+                plane: crate::PlaneRef::new(crate::BasePlane::Front, 15.0),
+                x_mm: 0.0,
+                y_mm: 15.0,
+                designation: "M8".into(),
+                nominal_dia_mm: 8.0,
+                pitch_mm: 1.25,
+                length_mm: 30.0,
+                through_all: true,
+                is_internal: true,
+                left_hand: false,
+                modeled_3d: false,
+                add_chamfer_lead: false,
+            },
+        );
+
+        // 1) ISO / Fanuc: G68.2 + G84 with exact synchronized feed F = S * 1.25
         let cam_iso = generate_cam_program(&doc, &mesh, &mp, &cfg_iso);
         assert!(
             cam_iso

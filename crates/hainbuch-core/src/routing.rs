@@ -224,7 +224,46 @@ fn compute_pipe_centerline_segments_and_schedule(
         None => default_r,
     };
 
-    let pts = &spec.waypoints_mm;
+    let raw_pts = &spec.waypoints_mm;
+    for w in 1..raw_pts.len() {
+        if v_len(v_sub(raw_pts[w], raw_pts[w - 1])) < 1.0 {
+            return Err(format!(
+                "PipeRouting Segment bei Wegpunkt {} ist kuerzer als 1 mm",
+                w + 1
+            ));
+        }
+    }
+
+    // Collapse redundant strictly-collinear intermediate waypoints (turn <= 1e-3 deg) so they do
+    // not artificially split straight runs, shrink incoming/outgoing setback legs, or desync `prev_tangent_end`.
+    let mut clean_pts: Vec<[f64; 3]> = Vec::with_capacity(raw_pts.len());
+    clean_pts.push(raw_pts[0]);
+    for &p in &raw_pts[1..(raw_pts.len() - 1)] {
+        let prev = *clean_pts.last().unwrap();
+        // Look ahead to next distinct waypoint; check collinearity once next is added below
+        clean_pts.push(p);
+        let _ = prev;
+    }
+    clean_pts.push(*raw_pts.last().unwrap());
+    let mut collapsed_pts: Vec<[f64; 3]> = Vec::with_capacity(clean_pts.len());
+    collapsed_pts.push(clean_pts[0]);
+    for i in 1..(clean_pts.len() - 1) {
+        let p_prev = *collapsed_pts.last().unwrap();
+        let p_cur = clean_pts[i];
+        let p_next = clean_pts[i + 1];
+        if let (Some(u_in), Some(u_out)) =
+            (v_norm(v_sub(p_cur, p_prev)), v_norm(v_sub(p_next, p_cur)))
+        {
+            let turn_deg = v_dot(u_in, u_out).clamp(-1.0, 1.0).acos().to_degrees();
+            if turn_deg <= 1e-3 {
+                continue;
+            }
+        }
+        collapsed_pts.push(p_cur);
+    }
+    collapsed_pts.push(*clean_pts.last().unwrap());
+
+    let pts = &collapsed_pts;
     let n = pts.len();
     let mut spine: Vec<[f64; 3]> = Vec::new();
     spine.push(pts[0]);
@@ -233,6 +272,7 @@ fn compute_pipe_centerline_segments_and_schedule(
     let mut bends = Vec::new();
     let mut min_eff_r: Option<f64> = None;
     let mut prev_tangent_end = pts[0];
+    let mut pending_feed_mm = 0.0_f64;
     let mut line_cursor = pts[0];
     let mut prev_bend_normal: Option<[f64; 3]> = None;
     let mut total_cut_length_mm = 0.0_f64;
@@ -257,17 +297,6 @@ fn compute_pipe_centerline_segments_and_schedule(
         let theta_rad = cos_theta.acos();
         let theta_deg = theta_rad.to_degrees();
 
-        if theta_deg < 1.0 {
-            spine.push(p_cur);
-            if theta_deg > 1e-3 && v_len(v_sub(p_cur, line_cursor)) > 1e-4 {
-                wire_segs.push(PipeCenterlineSeg::Line {
-                    start: line_cursor,
-                    end: p_cur,
-                });
-                line_cursor = p_cur;
-            }
-            continue;
-        }
         if theta_deg > 175.0 {
             return Err(format!(
                 "PipeRouting Biegung bei Wegpunkt {} ist zu scharf ({:.1} deg)",
@@ -276,10 +305,35 @@ fn compute_pipe_centerline_segments_and_schedule(
             ));
         }
 
+        let tan_half = (0.5 * theta_rad).tan();
         let max_setback = 0.45 * len_in.min(len_out);
-        let raw_setback = bend_r * (0.5 * theta_rad).tan();
+        let raw_setback = bend_r * tan_half;
         let setback = raw_setback.min(max_setback);
-        let eff_r = setback / (0.5 * theta_rad).tan().max(1e-9);
+        let eff_r = if tan_half > 1e-12 {
+            setback / tan_half
+        } else {
+            bend_r
+        };
+        let sagitta = eff_r * (1.0 - (0.5 * theta_rad).cos());
+
+        // For ultra-shallow sub-1° waypoints whose circular arc sagitta is below OCCT 3-point arc
+        // resolution (or whose discretized step is too short for a bend die), emit an exact straight
+        // segment while advancing `prev_tangent_end` and accumulating true arc/polyline feed length!
+        if theta_deg < 1.0 && (sagitta < 2e-5 || eff_r <= min_safe_r) {
+            spine.push(p_cur);
+            let seg_len = v_len(v_sub(p_cur, prev_tangent_end));
+            if v_len(v_sub(p_cur, line_cursor)) > 1e-4 {
+                wire_segs.push(PipeCenterlineSeg::Line {
+                    start: line_cursor,
+                    end: p_cur,
+                });
+                line_cursor = p_cur;
+            }
+            pending_feed_mm += seg_len;
+            prev_tangent_end = p_cur;
+            continue;
+        }
+
         if eff_r <= min_safe_r {
             return Err(format!(
                 "PipeRouting Segment bei Wegpunkt {} zu kurz fuer Rohrbiegung: effektiver Biegeradius {:.2} mm <= {:.2} mm (Selbstueberschneidung)",
@@ -292,7 +346,8 @@ fn compute_pipe_centerline_segments_and_schedule(
 
         let t_in = v_sub(p_cur, v_scale(u_in, setback));
         let t_out = v_add(p_cur, v_scale(u_out, setback));
-        let feed_y = v_len(v_sub(t_in, prev_tangent_end));
+        let feed_y = pending_feed_mm + v_len(v_sub(t_in, prev_tangent_end));
+        pending_feed_mm = 0.0;
         let arc_len = eff_r * theta_rad;
 
         // Bend plane normal & YBC rotation angle B relative to previous bend
@@ -368,7 +423,7 @@ fn compute_pipe_centerline_segments_and_schedule(
     }
 
     let last_pt = pts[n - 1];
-    let final_tail = v_len(v_sub(last_pt, prev_tangent_end));
+    let final_tail = pending_feed_mm + v_len(v_sub(last_pt, prev_tangent_end));
     total_cut_length_mm += final_tail;
     if v_len(v_sub(last_pt, line_cursor)) > 1e-4 {
         wire_segs.push(PipeCenterlineSeg::Line {
@@ -458,6 +513,52 @@ mod tests {
             "Exact Geom_Line + Arc3Pt volume {:.2} must match Pappus analytical {:.2} within 1%",
             actual_vol,
             expected_vol
+        );
+    }
+
+    #[test]
+    fn collinear_and_sub_1deg_waypoints_preserve_prev_tangent_end_and_arc_length() {
+        // 1. Collinear waypoint 15 mm before a 90° bend must collapse cleanly and match the 3-point route
+        let base_spec = PipeRouteSpec {
+            schedule: PipeScheduleKind::Dn20,
+            waypoints_mm: vec![[0.0, 0.0, 0.0], [150.0, 0.0, 0.0], [150.0, 150.0, 0.0]],
+            custom_bend_radius_mm: None,
+        };
+        let collinear_spec = PipeRouteSpec {
+            schedule: PipeScheduleKind::Dn20,
+            waypoints_mm: vec![
+                [0.0, 0.0, 0.0],
+                [135.0, 0.0, 0.0],
+                [150.0, 0.0, 0.0],
+                [150.0, 150.0, 0.0],
+            ],
+            custom_bend_radius_mm: None,
+        };
+        let (_, rep_base) = compute_pipe_centerline_and_schedule(&base_spec, 7850.0).unwrap();
+        let (_, rep_col) = compute_pipe_centerline_and_schedule(&collinear_spec, 7850.0)
+            .expect("collinear intermediate waypoint must not break setback or prev_tangent_end");
+        assert!((rep_base.total_cut_length_mm - rep_col.total_cut_length_mm).abs() < 1e-4);
+
+        // 2. Discretized 90° quarter-circle of 0.9° sub-1° turns (100 steps on R=100 mm -> 101 waypoints <= 128;
+        //    true arc length = 0.5*pi*100 ~ 157.08 mm vs start-to-end chord = 141.42 mm)
+        let steps = 100usize;
+        let r = 100.0_f64;
+        let arc_pts: Vec<[f64; 3]> = (0..=steps)
+            .map(|k| {
+                let a = std::f64::consts::FRAC_PI_2 * (k as f64) / (steps as f64);
+                [r * a.cos(), r * a.sin(), 0.0]
+            })
+            .collect();
+        let sub_deg_spec = PipeRouteSpec {
+            schedule: PipeScheduleKind::Dn15,
+            waypoints_mm: arc_pts,
+            custom_bend_radius_mm: None,
+        };
+        let (_, rep_arc) = compute_pipe_centerline_and_schedule(&sub_deg_spec, 7850.0).unwrap();
+        assert!(
+            (rep_arc.total_cut_length_mm - std::f64::consts::FRAC_PI_2 * r).abs() < 0.3,
+            "Sub-1° discretized quarter-circle cut length must be ~157.08 mm (not 141.42 mm chord), got {:.2}",
+            rep_arc.total_cut_length_mm
         );
     }
 }

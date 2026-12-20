@@ -2433,3 +2433,288 @@ fn tnp_bindings_distinguish_embedded_part_cache_keys_and_urdf_off_origin_joint_a
         vis_xyz
     );
 }
+
+#[test]
+fn face_pick_flush_planar_concentric_coincident_non_redundant_flex_patterns_and_toolbox_bindings() {
+    let make_block = |name: &str, w: f64, d: f64, h: f64| -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, w, d, false);
+        let sid = doc.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Boss",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: h,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    };
+
+    // 1. Planar-to-planar face pick mates top face (+Y) of Base to top face (+Y) of Cap FACE-TO-FACE
+    //    (Cap flips 180° so its picked face sits flush at Y=20 with ZERO solid interference!)
+    let mut asm = AssemblyDocument::empty("FlushFacePick");
+    let id_base = asm.add_part_component(
+        "Base",
+        "B-1",
+        make_block("Base", 40.0, 40.0, 20.0),
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.6, 0.6, 0.6],
+    );
+    let id_cap = asm.add_part_component(
+        "Cap",
+        "C-1",
+        make_block("Cap", 40.0, 40.0, 10.0),
+        [0.0, 45.0, 0.0],
+        [0.0, 0.0, 0.0],
+        false,
+        [0.8, 0.3, 0.3],
+    );
+    // Material override on EmbeddedPart must update mass
+    asm.components
+        .iter_mut()
+        .find(|c| c.id == id_cap)
+        .unwrap()
+        .material = Some(MaterialKind::Aluminum6061);
+
+    let out0 = asm.solve_and_build(0.35);
+    let ca = out0.components.iter().find(|c| c.id == id_base).unwrap();
+    let cb = out0.components.iter().find(|c| c.id == id_cap).unwrap();
+    let top_a = ca
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.99)
+        .expect("Base +Y face");
+    let top_b = cb
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.99)
+        .expect("Cap +Y face");
+
+    let mid = asm
+        .add_mate_from_picked_faces(ca, top_a.id, cb, top_b.id)
+        .expect("add flush planar mate");
+    let out_flush = asm.solve_and_build(0.35);
+    assert!(
+        out_flush.collisions.iter().all(|c| !c.report.interferes),
+        "Flush planar face-pick mate must sit face-to-face without solid interference"
+    );
+    let cap_comp = out_flush
+        .components
+        .iter()
+        .find(|c| c.id == id_cap)
+        .unwrap();
+    let expected_al_mass =
+        (40.0 * 40.0 * 10.0 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+    assert!(
+        (cap_comp.mass_grams - expected_al_mass).abs() < 0.1,
+        "EmbeddedPart material override must use Aluminum6061 density"
+    );
+    assert!(asm.flip_mate_alignment(mid));
+
+    // 2. Concentric + Coincident share 2 rotational alignment rows (4 + 3 = 7 rows, rank 5)
+    //    and MUST solve as UnderConstrained(1) (Satisfied), NOT OverConstrained / Redundant!
+    let mut cc_asm = AssemblyDocument::empty("ConcentricCoincident");
+    let ca_id = cc_asm.add_part_component(
+        "FlangeA",
+        "FA",
+        PartDocument::sample_hainbuch_flange(),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.6; 3],
+    );
+    let cb_id = cc_asm.add_part_component(
+        "FlangeB",
+        "FB",
+        PartDocument::sample_hainbuch_flange(),
+        [20.0, 40.0, -10.0],
+        [10.0, 0.0, 5.0],
+        false,
+        [0.7; 3],
+    );
+    cc_asm.add_mate(
+        "Conc",
+        ca_id,
+        cb_id,
+        MateKind::Concentric { axis: MateAxis::Y },
+    );
+    cc_asm.add_mate(
+        "Coinc",
+        ca_id,
+        cb_id,
+        MateKind::Coincident {
+            axis: MateAxis::Y,
+            offset_mm: 50.0,
+        },
+    );
+    let cc_out = cc_asm.solve_and_build(0.4);
+    assert_eq!(cc_out.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert_eq!(cc_out.total_remaining_dof, 1);
+    assert!(cc_out
+        .mate_diagnostics
+        .iter()
+        .all(|d| d.status == MateStatus::Satisfied));
+
+    // 3. Patterned flexible sub-assembly multiplies child circular pattern (2 × 6 = 12 bolts)
+    //    AND rejects synthetic pattern component IDs in `add_mate_from_picked_faces`!
+    let mut sub = AssemblyDocument::empty("SubFlange6Bolts");
+    sub.add_part_component(
+        "Hub",
+        "HUB-1",
+        make_block("Hub", 50.0, 50.0, 10.0),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.5; 3],
+    );
+    // Secondary fixed component inside sub with 90-deg rotation must keep its 90-deg relative pose!
+    sub.add_part_component(
+        "RotatedBracket",
+        "BRK-1",
+        make_block("Bracket", 30.0, 10.0, 8.0),
+        [0.0, 10.0, 0.0],
+        [0.0, 90.0, 0.0],
+        true,
+        [0.55; 3],
+    );
+    let bolt_seed = sub.add_part_component(
+        "Bolt",
+        "BLT-1",
+        make_block("Bolt", 4.0, 4.0, 12.0),
+        [18.0, 10.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.3; 3],
+    );
+    sub.add_circular_pattern("Circle6", bolt_seed, [0.0; 3], [0.0, 1.0, 0.0], 6, 360.0);
+
+    let mut parent = AssemblyDocument::empty("Parent2xSub");
+    let base_p = parent.add_part_component(
+        "Table",
+        "TBL-1",
+        make_block("Table", 200.0, 100.0, 10.0),
+        [0.0, -10.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.4; 3],
+    );
+    let flex_sub_id = parent.add_flexible_subassembly_component(
+        "FlexStation",
+        "ST-1",
+        sub,
+        [0.0, 0.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.6; 3],
+    );
+    parent.add_mate(
+        "MountStation",
+        base_p,
+        flex_sub_id,
+        MateKind::Rigid {
+            offset_mm: [0.0, 10.0, 0.0],
+        },
+    );
+    parent.add_linear_pattern(
+        "TwoStations",
+        flex_sub_id,
+        [1.0, 0.0, 0.0],
+        90.0,
+        2,
+        [0.0; 3],
+        0.0,
+        1,
+    );
+    let p_out = parent.solve_and_build(0.4);
+    let bolt_qty = p_out
+        .bom
+        .iter()
+        .find(|b| b.part_number == "BLT-1")
+        .map(|b| b.quantity)
+        .unwrap_or(0);
+    assert_eq!(
+        bolt_qty, 12,
+        "2x linear pattern of 6x circular sub-pattern must produce 12 bolts"
+    );
+    let brk = p_out
+        .components
+        .iter()
+        .find(|c| c.part_number == "BRK-1")
+        .expect("RotatedBracket");
+    let q_brk = Quat::from_euler_xyz_deg(brk.rotation_deg);
+    let rot_x = q_brk.rot_vec([1.0, 0.0, 0.0]);
+    assert!(
+        rot_x[2].abs() > 0.99,
+        "Secondary fixed sub-assembly part must preserve 90-deg Y rotation, got {:?}",
+        rot_x
+    );
+    // Pattern instance ID is not in `parent.components`, so `add_mate_from_picked_faces` must reject it
+    let table_rc = p_out.components.iter().find(|c| c.id == base_p).unwrap();
+    assert!(parent
+        .add_mate_from_picked_faces(table_rc, 1, brk, 1)
+        .is_err());
+
+    // 4. LimitDistance validation rejects min_mm > max_mm
+    let mut inv_lim = AssemblyDocument::empty("BadLimit");
+    let la = inv_lim.add_part_component(
+        "A",
+        "A",
+        make_block("A", 10.0, 10.0, 10.0),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.5; 3],
+    );
+    let lb = inv_lim.add_part_component(
+        "B",
+        "B",
+        make_block("B", 10.0, 10.0, 10.0),
+        [0.0, 20.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.5; 3],
+    );
+    inv_lim.add_mate(
+        "Inverted",
+        la,
+        lb,
+        MateKind::LimitDistance {
+            axis: MateAxis::Y,
+            min_mm: 50.0,
+            max_mm: 10.0,
+        },
+    );
+    assert!(inv_lim.validate().is_err());
+
+    // 5. Toolbox generated PartDocument binds global parameters (`L`, `d`) live on rebuild
+    let mut screw_doc = crate::toolbox::generate_toolbox_part_document(
+        &crate::toolbox::ToolboxSpec::Din912SocketScrew {
+            metric_size: 8,
+            length_mm: 25.0,
+        },
+    )
+    .expect("DIN 912 M8x25");
+    let v25 = screw_doc.rebuild(0.3).mass_props.volume_mm3;
+    screw_doc.set_parameter("L", "50", "mm", "Verlängerter Schaft");
+    let v50 = screw_doc.rebuild(0.3).mass_props.volume_mm3;
+    let expected_delta = std::f64::consts::PI * 4.0_f64.powi(2) * 25.0;
+    assert!(
+        ((v50 - v25) - expected_delta).abs() < 5.0,
+        "Updating global parameter L=50 on toolbox screw must grow volume by ~{expected_delta:.1}, got {:.1}",
+        v50 - v25
+    );
+}

@@ -278,13 +278,35 @@ pub fn hem_flat_addition_with_gap_mm(
     gap_mm: f64,
     k_factor: f64,
 ) -> f64 {
-    let r_in = 0.5 * thickness_mm + 0.5 * gap_mm.max(0.0);
-    let ba_180 = PI * (r_in + k_factor * thickness_mm);
-    hem_leg_mm.max(thickness_mm) + ba_180 - thickness_mm
+    let t = if thickness_mm.is_finite() {
+        thickness_mm.max(0.0)
+    } else {
+        0.0
+    };
+    let g = if gap_mm.is_finite() {
+        gap_mm.max(0.0)
+    } else {
+        0.0
+    };
+    let k = if k_factor.is_finite() {
+        k_factor.clamp(MIN_K_FACTOR, MAX_K_FACTOR)
+    } else {
+        default_k_factor()
+    };
+    let r_in = 0.5 * g;
+    let r_out = r_in + t;
+    let ba_180 = PI * (r_in + k * t);
+    let leg = if hem_leg_mm.is_finite() {
+        hem_leg_mm.max(r_out)
+    } else {
+        r_out
+    };
+    (leg - r_out + ba_180).max(0.0)
 }
 
-/// Computes exact DIN 6935 flat-pattern length addition for a Z-step Jog (Abkröpfung) of height `offset_mm`:
-/// deducts two full bend deductions (`2 * BD = 4 * OSSB - 2 * BA`) across the opposite equal bends.
+/// Computes exact DIN 6935 flat-pattern length addition for a Z-step Jog (Abkröpfung) of height `offset_mm`
+/// relative to its horizontal step run `offset_mm / tan(theta)`, accounting for the sheet-thickness OML shift
+/// `2 * t * tan(theta / 2)` between opposite top/bottom bend apices and two full bend deductions `2 * BD`.
 pub fn jog_flat_addition_mm(
     thickness_mm: f64,
     offset_mm: f64,
@@ -292,11 +314,27 @@ pub fn jog_flat_addition_mm(
     inner_radius_mm: f64,
     k_factor: f64,
 ) -> f64 {
-    let th = angle_deg.clamp(15.0, 89.0).to_radians();
-    let bd = bend_deduction_mm(angle_deg, inner_radius_mm, thickness_mm, k_factor);
-    let slant = offset_mm.abs() / th.sin();
-    let horiz = offset_mm.abs() / th.tan();
-    (slant - 2.0 * bd - horiz).max(0.0)
+    if !thickness_mm.is_finite()
+        || !offset_mm.is_finite()
+        || !angle_deg.is_finite()
+        || !inner_radius_mm.is_finite()
+        || !k_factor.is_finite()
+    {
+        return 0.0;
+    }
+    let t = thickness_mm.max(0.0);
+    let h = offset_mm.abs();
+    if h <= 1e-9 {
+        return 0.0;
+    }
+    let clamped_deg = angle_deg.clamp(15.0, 89.0);
+    let th = clamped_deg.to_radians();
+    let r_in = inner_radius_mm.max(0.0);
+    let k = k_factor.clamp(MIN_K_FACTOR, MAX_K_FACTOR);
+    let bd = bend_deduction_mm(clamped_deg, r_in, t, k);
+    let slant_oml = h / th.sin() + 2.0 * t * (0.5 * th).tan();
+    let horiz = h / th.tan();
+    (slant_oml - 2.0 * bd - horiz).max(0.0)
 }
 
 /// Converts an imported or native 3D B-Rep solid (e.g. from STEP/IGES) into a parametric
@@ -312,12 +350,139 @@ pub fn convert_solid_to_sheet_metal(
         return Err("Solid enthält keine gültigen Flächen für Blech-Konvertierung".into());
     }
 
-    // 1. Find the largest pair of parallel opposing planar faces -> defines sheet normal & thickness `t`
-    let mut best_pair: Option<(f64, f64, [f64; 3])> = None; // (combined_area, thickness, normal)
+    // Helper: pick a guaranteed on-material origin on `face_id` (centroid of its largest mesh triangle,
+    // avoiding holes where `fa.centroid` might sit in open air) and verify continuous interior solid
+    // along `-n_a` over `(0, dist)` (no intermediate exit face across a U-channel air cavity!).
+    let sample_point_on_face = |face_id: u32, fallback: [f32; 3]| -> [f64; 3] {
+        if mesh.positions.len() == mesh.vert_face_ids.len() {
+            let mut best_area2 = 0.0_f64;
+            let mut best_pt = None;
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if ia >= mesh.positions.len()
+                    || ib >= mesh.positions.len()
+                    || ic >= mesh.positions.len()
+                {
+                    continue;
+                }
+                if mesh.vert_face_ids[ia] == face_id
+                    && mesh.vert_face_ids[ib] == face_id
+                    && mesh.vert_face_ids[ic] == face_id
+                {
+                    let a = mesh.positions[ia];
+                    let b = mesh.positions[ib];
+                    let c = mesh.positions[ic];
+                    let e1 = [
+                        (b[0] - a[0]) as f64,
+                        (b[1] - a[1]) as f64,
+                        (b[2] - a[2]) as f64,
+                    ];
+                    let e2 = [
+                        (c[0] - a[0]) as f64,
+                        (c[1] - a[1]) as f64,
+                        (c[2] - a[2]) as f64,
+                    ];
+                    let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                    let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let area2 = cx * cx + cy * cy + cz * cz;
+                    if area2 > best_area2 {
+                        best_area2 = area2;
+                        best_pt = Some([
+                            (a[0] as f64 + b[0] as f64 + c[0] as f64) / 3.0,
+                            (a[1] as f64 + b[1] as f64 + c[1] as f64) / 3.0,
+                            (a[2] as f64 + b[2] as f64 + c[2] as f64) / 3.0,
+                        ]);
+                    }
+                }
+            }
+            if let Some(pt) = best_pt {
+                return pt;
+            }
+        }
+        [fallback[0] as f64, fallback[1] as f64, fallback[2] as f64]
+    };
+
+    let has_continuous_solid_wall = |origin: [f64; 3], inward_dir: [f64; 3], dist: f64| -> bool {
+        let eps_t = (0.08 * dist).clamp(0.02, 0.2);
+        let mut hit_opposite = false;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if ia >= mesh.positions.len()
+                || ib >= mesh.positions.len()
+                || ic >= mesh.positions.len()
+            {
+                continue;
+            }
+            let a = [
+                mesh.positions[ia][0] as f64,
+                mesh.positions[ia][1] as f64,
+                mesh.positions[ia][2] as f64,
+            ];
+            let b = [
+                mesh.positions[ib][0] as f64,
+                mesh.positions[ib][1] as f64,
+                mesh.positions[ib][2] as f64,
+            ];
+            let c = [
+                mesh.positions[ic][0] as f64,
+                mesh.positions[ic][1] as f64,
+                mesh.positions[ic][2] as f64,
+            ];
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let h = [
+                inward_dir[1] * e2[2] - inward_dir[2] * e2[1],
+                inward_dir[2] * e2[0] - inward_dir[0] * e2[2],
+                inward_dir[0] * e2[1] - inward_dir[1] * e2[0],
+            ];
+            let det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+            if det.abs() < 1e-10 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let s = [origin[0] - a[0], origin[1] - a[1], origin[2] - a[2]];
+            let u = inv_det * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+            if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+                continue;
+            }
+            let q = [
+                s[1] * e1[2] - s[2] * e1[1],
+                s[2] * e1[0] - s[0] * e1[2],
+                s[0] * e1[1] - s[1] * e1[0],
+            ];
+            let v = inv_det * (inward_dir[0] * q[0] + inward_dir[1] * q[1] + inward_dir[2] * q[2]);
+            if v < -1e-6 || u + v > 1.0 + 1e-6 {
+                continue;
+            }
+            let t = inv_det * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+            if t > eps_t && t < dist - eps_t {
+                // Intermediate boundary exit/re-entry -> hollow air gap (e.g. U-channel interior)!
+                return false;
+            }
+            if (t - dist).abs() <= eps_t * 1.5 {
+                hit_opposite = true;
+            }
+        }
+        hit_opposite
+    };
+
+    // 1. Find the largest pair of parallel opposing planar faces bounding continuous solid material
+    let mut best_pair: Option<(f64, f64, [f64; 3])> = None; // (min_area, thickness, normal)
     for (i, fa) in mesh.faces.iter().enumerate() {
         if !fa.is_planar {
             continue;
         }
+        let na_raw = [
+            fa.normal[0] as f64,
+            fa.normal[1] as f64,
+            fa.normal[2] as f64,
+        ];
+        let na_len = (na_raw[0] * na_raw[0] + na_raw[1] * na_raw[1] + na_raw[2] * na_raw[2]).sqrt();
+        if na_len < 1e-9 {
+            continue;
+        }
+        let na = [na_raw[0] / na_len, na_raw[1] / na_len, na_raw[2] / na_len];
         for fb in mesh.faces.iter().skip(i + 1) {
             if !fb.is_planar {
                 continue;
@@ -331,22 +496,28 @@ pub fn convert_solid_to_sheet_metal(
                     (fb.centroid[1] - fa.centroid[1]) as f64,
                     (fb.centroid[2] - fa.centroid[2]) as f64,
                 ];
-                let dist = (dv[0] * fa.normal[0] as f64
-                    + dv[1] * fa.normal[1] as f64
-                    + dv[2] * fa.normal[2] as f64)
-                    .abs();
+                // Outward normal `na` points AWAY from the interior wall; therefore `fb` must lie
+                // along `-na` (`signed_proj < 0`), rejecting inner U-channel walls facing across air!
+                let signed_proj = dv[0] * na[0] + dv[1] * na[1] + dv[2] * na[2];
+                if signed_proj >= -1e-4 {
+                    continue;
+                }
+                let dist = -signed_proj;
                 if (0.3..=25.0).contains(&dist) {
+                    let inward = [-na[0], -na[1], -na[2]];
+                    let p_a = sample_point_on_face(fa.id, fa.centroid);
+                    let p_b = sample_point_on_face(fb.id, fb.centroid);
+                    let wall_ok = has_continuous_solid_wall(p_a, inward, dist)
+                        || has_continuous_solid_wall(p_b, na, dist);
+                    if !wall_ok {
+                        continue;
+                    }
                     let area_score = fa.area_mm2.min(fb.area_mm2);
-                    if best_pair.is_none_or(|(best_a, _, _)| area_score > best_a) {
-                        best_pair = Some((
-                            area_score,
-                            dist,
-                            [
-                                fa.normal[0] as f64,
-                                fa.normal[1] as f64,
-                                fa.normal[2] as f64,
-                            ],
-                        ));
+                    if best_pair.is_none_or(|(best_a, best_t, _)| {
+                        area_score > best_a + 1e-3
+                            || ((area_score - best_a).abs() <= 1e-3 && dist < best_t)
+                    }) {
+                        best_pair = Some((area_score, dist, na));
                     }
                 }
             }
@@ -1164,27 +1335,6 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
     let mut solid = BrepSolid::make_box([base_dx, t, base_dz], [x_min_base, 0.0, z_min_base])
         .map_err(|e| format!("Grundplatte konnte nicht erzeugt werden: {e}"))?;
 
-    // Cut all base-plate laser holes BEFORE fusing flanges so folded/acute downward flanges
-    // can never be accidentally drilled by base-plate hole cylinders!
-    if !part.holes.is_empty() {
-        let mut hole_solids = Vec::with_capacity(part.holes.len());
-        let cut_height = t + 1.0;
-        for (idx, hole) in part.holes.iter().enumerate() {
-            let cyl = BrepSolid::make_cylinder(
-                0.5 * hole.diameter_mm,
-                cut_height,
-                [hole.x_mm, -0.5, hole.z_mm],
-                [0.0, 1.0, 0.0],
-            )
-            .map_err(|e| format!("Bohrungszylinder #{} fehlgeschlagen: {e}", idx + 1))?;
-            hole_solids.push(cyl);
-        }
-        let hole_refs: Vec<&BrepSolid> = hole_solids.iter().collect();
-        solid = solid
-            .cut_many(&hole_refs)
-            .map_err(|e| format!("Boolean-Ausschnitt der Bohrungen fehlgeschlagen: {e}"))?;
-    }
-
     // Build and fuse each edge flange non-destructively.
     for rf in [map.pos_x, map.neg_x, map.pos_z, map.neg_z]
         .into_iter()
@@ -1353,6 +1503,29 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
         })?;
     }
 
+    // Cut all base-plate laser holes AFTER fusing flange, hem, and jog base-overlap stubs
+    // (using tight Y overcut `[-0.05*t, 1.05*t]` strictly inside `g_eff >= 0.15*t` so folded
+    // hem return legs and acute flanges are never touched while overlap stubs never plug holes!).
+    if !part.holes.is_empty() {
+        let mut hole_solids = Vec::with_capacity(part.holes.len());
+        let over_y = (0.05 * t).clamp(0.01, 0.25);
+        let cut_height = t + 2.0 * over_y;
+        for (idx, hole) in part.holes.iter().enumerate() {
+            let cyl = BrepSolid::make_cylinder(
+                0.5 * hole.diameter_mm,
+                cut_height,
+                [hole.x_mm, -over_y, hole.z_mm],
+                [0.0, 1.0, 0.0],
+            )
+            .map_err(|e| format!("Bohrungszylinder #{} fehlgeschlagen: {e}", idx + 1))?;
+            hole_solids.push(cyl);
+        }
+        let hole_refs: Vec<&BrepSolid> = hole_solids.iter().collect();
+        solid = solid
+            .cut_many(&hole_refs)
+            .map_err(|e| format!("Boolean-Ausschnitt der Bohrungen fehlgeschlagen: {e}"))?;
+    }
+
     // Merge coplanar faces cleanly where possible while keeping solid integrity.
     if let Ok(unified) = solid.unify_same_domain() {
         let u_audit = unified.validate_geometry_report();
@@ -1420,27 +1593,40 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             )
         } else if let Some(j) = jog_for(e) {
             let th = j.angle_deg.clamp(20.0, 89.0).to_radians();
-            let slant = j.offset_mm / th.sin();
-            let bd = bend_deduction_mm(
+            let horiz = j.offset_mm.abs() / th.tan();
+            let jog_excess = jog_flat_addition_mm(
+                p_sm.thickness_mm,
+                j.offset_mm,
                 j.angle_deg,
                 p_sm.bend_radius_mm,
-                p_sm.thickness_mm,
                 p_sm.k_factor,
             );
-            (slant + j.run_mm - 2.0 * bd).max(0.0)
+            (horiz + jog_excess + j.run_mm).max(0.0)
         } else {
             0.0
         }
     };
 
-    // Base flat core bounds (between bend tangent lines), extended cleanly for Hem/Jog edges.
-    let bx_pos = hx - map.pos_x.map_or(0.0, |f| f.ossb_mm) + extra_add_for(FlangeEdge::PosX);
-    let bx_neg = -hx + map.neg_x.map_or(0.0, |f| f.ossb_mm) - extra_add_for(FlangeEdge::NegX);
-    let by_pos = hy - map.pos_z.map_or(0.0, |f| f.ossb_mm) + extra_add_for(FlangeEdge::PosZ);
-    let by_neg = -hy + map.neg_z.map_or(0.0, |f| f.ossb_mm) - extra_add_for(FlangeEdge::NegZ);
+    // Unextended base core bounds (between flange bend tangent lines) vs Hem/Jog outer extensions.
+    // Keeping `core_*` distinct from `bx_*`/`by_*` prevents adjacent EdgeFlanges from stretching
+    // across a neighboring edge's Hem/Jog flat extension!
+    let core_x_pos = hx - map.pos_x.map_or(0.0, |f| f.ossb_mm);
+    let core_x_neg = -hx + map.neg_x.map_or(0.0, |f| f.ossb_mm);
+    let core_y_pos = hy - map.pos_z.map_or(0.0, |f| f.ossb_mm);
+    let core_y_neg = -hy + map.neg_z.map_or(0.0, |f| f.ossb_mm);
 
-    let core_w = bx_pos - bx_neg;
-    let core_h = by_pos - by_neg;
+    let ext_px = extra_add_for(FlangeEdge::PosX);
+    let ext_nx = extra_add_for(FlangeEdge::NegX);
+    let ext_pz = extra_add_for(FlangeEdge::PosZ);
+    let ext_nz = extra_add_for(FlangeEdge::NegZ);
+
+    let bx_pos = core_x_pos + ext_px;
+    let bx_neg = core_x_neg - ext_nx;
+    let by_pos = core_y_pos + ext_pz;
+    let by_neg = core_y_neg - ext_nz;
+
+    let core_w = core_x_pos - core_x_neg;
+    let core_h = core_y_pos - core_y_neg;
 
     // Exact unfolded flange tip positions: base_mold_line + flange_flat_add_mm()
     // == bend_tangent + BA + (L - OSSB) == base_mold_line + (L - BD).
@@ -1450,10 +1636,14 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
     let y_tip_nz = map.neg_z.map_or(by_neg, |f| -hy - f.flange_flat_add_mm());
 
     // Bend center line positions (exact midpoint of the bend allowance zone = OML - BD/2).
-    let x_bend_px = map.pos_x.map(|f| bx_pos + 0.5 * f.ba_mm);
-    let x_bend_nx = map.neg_x.map(|f| bx_neg - 0.5 * f.ba_mm);
-    let y_bend_pz = map.pos_z.map(|f| by_pos + 0.5 * f.ba_mm);
-    let y_bend_nz = map.neg_z.map(|f| by_neg - 0.5 * f.ba_mm);
+    let x_bend_px = map.pos_x.map(|f| core_x_pos + 0.5 * f.ba_mm);
+    let x_bend_nx = map.neg_x.map(|f| core_x_neg - 0.5 * f.ba_mm);
+    let y_bend_pz = map.pos_z.map(|f| core_y_pos + 0.5 * f.ba_mm);
+    let y_bend_nz = map
+        .pos_z
+        .map(|_| 0.0)
+        .and(None)
+        .or_else(|| map.neg_z.map(|f| core_y_neg - 0.5 * f.ba_mm));
 
     // Safe single-flange side bend-relief dimensions.
     let side_relief = |f: ResolvedFlange, perp_core_span: f64| -> (f64, f64) {
@@ -1487,173 +1677,277 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         }
     };
 
-    let mut contour: Vec<[f64; 2]> = Vec::with_capacity(32);
+    let mut contour: Vec<[f64; 2]> = Vec::with_capacity(40);
 
     // 1. Corner SE (+X, -Y): transition from NegZ side -> PosX side
     match (map.pos_x, map.neg_z) {
-        (None, None) => push_pt(&mut contour, [bx_pos, by_neg]),
+        (None, None) => {
+            if ext_px > 0.0 && ext_nz > 0.0 {
+                push_pt(&mut contour, [core_x_pos, by_neg]);
+                push_pt(&mut contour, [core_x_pos, core_y_neg]);
+                push_pt(&mut contour, [bx_pos, core_y_neg]);
+            } else {
+                push_pt(&mut contour, [bx_pos, by_neg]);
+            }
+        }
         (Some(fx), None) => {
+            if ext_nz > 0.0 {
+                push_pt(&mut contour, [core_x_pos, by_neg]);
+                push_pt(&mut contour, [core_x_pos, core_y_neg]);
+            }
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
                 let xb = x_bend_px
                     .ok_or_else(|| "Interner Fehler: PosX-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [xb - 0.5 * rw, by_neg]);
-                push_pt(&mut contour, [xb - 0.5 * rw, by_neg + rd]);
-                push_pt(&mut contour, [xb + 0.5 * rw, by_neg + rd]);
-                push_pt(&mut contour, [xb + 0.5 * rw, by_neg]);
+                let x0 = (xb - 0.5 * rw).max(if ext_nz > 0.0 {
+                    core_x_pos
+                } else {
+                    -f64::INFINITY
+                });
+                push_pt(&mut contour, [x0, core_y_neg]);
+                push_pt(&mut contour, [x0, core_y_neg + rd]);
+                push_pt(&mut contour, [xb + 0.5 * rw, core_y_neg + rd]);
+                push_pt(&mut contour, [xb + 0.5 * rw, core_y_neg]);
             }
-            push_pt(&mut contour, [x_tip_px, by_neg]);
+            push_pt(&mut contour, [x_tip_px, core_y_neg]);
         }
         (None, Some(fz)) => {
-            push_pt(&mut contour, [bx_pos, y_tip_nz]);
+            push_pt(&mut contour, [core_x_pos, y_tip_nz]);
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
                 let yb = y_bend_nz
                     .ok_or_else(|| "Interner Fehler: NegZ-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [bx_pos, yb - 0.5 * rw]);
-                push_pt(&mut contour, [bx_pos - rd, yb - 0.5 * rw]);
-                push_pt(&mut contour, [bx_pos - rd, yb + 0.5 * rw]);
-                push_pt(&mut contour, [bx_pos, yb + 0.5 * rw]);
+                let y1 = (yb + 0.5 * rw).min(if ext_px > 0.0 {
+                    core_y_neg
+                } else {
+                    f64::INFINITY
+                });
+                push_pt(&mut contour, [core_x_pos, yb - 0.5 * rw]);
+                push_pt(&mut contour, [core_x_pos - rd, yb - 0.5 * rw]);
+                push_pt(&mut contour, [core_x_pos - rd, y1]);
+                push_pt(&mut contour, [core_x_pos, y1]);
+            }
+            if ext_px > 0.0 {
+                push_pt(&mut contour, [core_x_pos, core_y_neg]);
+                push_pt(&mut contour, [bx_pos, core_y_neg]);
             }
         }
         (Some(fx), Some(fz)) => {
-            push_pt(&mut contour, [bx_pos, y_tip_nz]);
+            push_pt(&mut contour, [core_x_pos, y_tip_nz]);
             if let Some((rx, ry, rw_x, rw_z)) = corner_relief(fx, fz) {
-                push_pt(&mut contour, [bx_pos, by_neg - rw_z]);
-                push_pt(&mut contour, [bx_pos - rx, by_neg - rw_z]);
-                push_pt(&mut contour, [bx_pos - rx, by_neg + ry]);
-                push_pt(&mut contour, [bx_pos + rw_x, by_neg + ry]);
-                push_pt(&mut contour, [bx_pos + rw_x, by_neg]);
+                push_pt(&mut contour, [core_x_pos, core_y_neg - rw_z]);
+                push_pt(&mut contour, [core_x_pos - rx, core_y_neg - rw_z]);
+                push_pt(&mut contour, [core_x_pos - rx, core_y_neg + ry]);
+                push_pt(&mut contour, [core_x_pos + rw_x, core_y_neg + ry]);
+                push_pt(&mut contour, [core_x_pos + rw_x, core_y_neg]);
             } else {
-                push_pt(&mut contour, [bx_pos, by_neg]);
+                push_pt(&mut contour, [core_x_pos, core_y_neg]);
             }
-            push_pt(&mut contour, [x_tip_px, by_neg]);
+            push_pt(&mut contour, [x_tip_px, core_y_neg]);
         }
     }
 
     // 2. Corner NE (+X, +Y): transition from PosX side -> PosZ side
     match (map.pos_x, map.pos_z) {
-        (None, None) => push_pt(&mut contour, [bx_pos, by_pos]),
+        (None, None) => {
+            if ext_px > 0.0 && ext_pz > 0.0 {
+                push_pt(&mut contour, [bx_pos, core_y_pos]);
+                push_pt(&mut contour, [core_x_pos, core_y_pos]);
+                push_pt(&mut contour, [core_x_pos, by_pos]);
+            } else {
+                push_pt(&mut contour, [bx_pos, by_pos]);
+            }
+        }
         (Some(fx), None) => {
-            push_pt(&mut contour, [x_tip_px, by_pos]);
+            push_pt(&mut contour, [x_tip_px, core_y_pos]);
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
                 let xb = x_bend_px
                     .ok_or_else(|| "Interner Fehler: PosX-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [xb + 0.5 * rw, by_pos]);
-                push_pt(&mut contour, [xb + 0.5 * rw, by_pos - rd]);
-                push_pt(&mut contour, [xb - 0.5 * rw, by_pos - rd]);
-                push_pt(&mut contour, [xb - 0.5 * rw, by_pos]);
+                let x0 = (xb - 0.5 * rw).max(if ext_pz > 0.0 {
+                    core_x_pos
+                } else {
+                    -f64::INFINITY
+                });
+                push_pt(&mut contour, [xb + 0.5 * rw, core_y_pos]);
+                push_pt(&mut contour, [xb + 0.5 * rw, core_y_pos - rd]);
+                push_pt(&mut contour, [x0, core_y_pos - rd]);
+                push_pt(&mut contour, [x0, core_y_pos]);
+            }
+            if ext_pz > 0.0 {
+                push_pt(&mut contour, [core_x_pos, core_y_pos]);
+                push_pt(&mut contour, [core_x_pos, by_pos]);
             }
         }
         (None, Some(fz)) => {
+            if ext_px > 0.0 {
+                push_pt(&mut contour, [bx_pos, core_y_pos]);
+                push_pt(&mut contour, [core_x_pos, core_y_pos]);
+            }
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
                 let yb = y_bend_pz
                     .ok_or_else(|| "Interner Fehler: PosZ-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [bx_pos, yb - 0.5 * rw]);
-                push_pt(&mut contour, [bx_pos - rd, yb - 0.5 * rw]);
-                push_pt(&mut contour, [bx_pos - rd, yb + 0.5 * rw]);
-                push_pt(&mut contour, [bx_pos, yb + 0.5 * rw]);
+                let y0 = (yb - 0.5 * rw).max(if ext_px > 0.0 {
+                    core_y_pos
+                } else {
+                    -f64::INFINITY
+                });
+                push_pt(&mut contour, [core_x_pos, y0]);
+                push_pt(&mut contour, [core_x_pos - rd, y0]);
+                push_pt(&mut contour, [core_x_pos - rd, yb + 0.5 * rw]);
+                push_pt(&mut contour, [core_x_pos, yb + 0.5 * rw]);
             }
-            push_pt(&mut contour, [bx_pos, y_tip_pz]);
+            push_pt(&mut contour, [core_x_pos, y_tip_pz]);
         }
         (Some(fx), Some(fz)) => {
-            push_pt(&mut contour, [x_tip_px, by_pos]);
+            push_pt(&mut contour, [x_tip_px, core_y_pos]);
             if let Some((rx, ry, rw_x, rw_z)) = corner_relief(fx, fz) {
-                push_pt(&mut contour, [bx_pos + rw_x, by_pos]);
-                push_pt(&mut contour, [bx_pos + rw_x, by_pos - ry]);
-                push_pt(&mut contour, [bx_pos - rx, by_pos - ry]);
-                push_pt(&mut contour, [bx_pos - rx, by_pos + rw_z]);
-                push_pt(&mut contour, [bx_pos, by_pos + rw_z]);
+                push_pt(&mut contour, [core_x_pos + rw_x, core_y_pos]);
+                push_pt(&mut contour, [core_x_pos + rw_x, core_y_pos - ry]);
+                push_pt(&mut contour, [core_x_pos - rx, core_y_pos - ry]);
+                push_pt(&mut contour, [core_x_pos - rx, core_y_pos + rw_z]);
+                push_pt(&mut contour, [core_x_pos, core_y_pos + rw_z]);
             } else {
-                push_pt(&mut contour, [bx_pos, by_pos]);
+                push_pt(&mut contour, [core_x_pos, core_y_pos]);
             }
-            push_pt(&mut contour, [bx_pos, y_tip_pz]);
+            push_pt(&mut contour, [core_x_pos, y_tip_pz]);
         }
     }
 
     // 3. Corner NW (-X, +Y): transition from PosZ side -> NegX side
     match (map.neg_x, map.pos_z) {
-        (None, None) => push_pt(&mut contour, [bx_neg, by_pos]),
+        (None, None) => {
+            if ext_nx > 0.0 && ext_pz > 0.0 {
+                push_pt(&mut contour, [core_x_neg, by_pos]);
+                push_pt(&mut contour, [core_x_neg, core_y_pos]);
+                push_pt(&mut contour, [bx_neg, core_y_pos]);
+            } else {
+                push_pt(&mut contour, [bx_neg, by_pos]);
+            }
+        }
         (Some(fx), None) => {
+            if ext_pz > 0.0 {
+                push_pt(&mut contour, [core_x_neg, by_pos]);
+                push_pt(&mut contour, [core_x_neg, core_y_pos]);
+            }
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
                 let xb = x_bend_nx
                     .ok_or_else(|| "Interner Fehler: NegX-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [xb + 0.5 * rw, by_pos]);
-                push_pt(&mut contour, [xb + 0.5 * rw, by_pos - rd]);
-                push_pt(&mut contour, [xb - 0.5 * rw, by_pos - rd]);
-                push_pt(&mut contour, [xb - 0.5 * rw, by_pos]);
+                let x1 = (xb + 0.5 * rw).min(if ext_pz > 0.0 {
+                    core_x_neg
+                } else {
+                    f64::INFINITY
+                });
+                push_pt(&mut contour, [x1, core_y_pos]);
+                push_pt(&mut contour, [x1, core_y_pos - rd]);
+                push_pt(&mut contour, [xb - 0.5 * rw, core_y_pos - rd]);
+                push_pt(&mut contour, [xb - 0.5 * rw, core_y_pos]);
             }
-            push_pt(&mut contour, [x_tip_nx, by_pos]);
+            push_pt(&mut contour, [x_tip_nx, core_y_pos]);
         }
         (None, Some(fz)) => {
-            push_pt(&mut contour, [bx_neg, y_tip_pz]);
+            push_pt(&mut contour, [core_x_neg, y_tip_pz]);
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
                 let yb = y_bend_pz
                     .ok_or_else(|| "Interner Fehler: PosZ-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [bx_neg, yb + 0.5 * rw]);
-                push_pt(&mut contour, [bx_neg + rd, yb + 0.5 * rw]);
-                push_pt(&mut contour, [bx_neg + rd, yb - 0.5 * rw]);
-                push_pt(&mut contour, [bx_neg, yb - 0.5 * rw]);
+                let y0 = (yb - 0.5 * rw).max(if ext_nx > 0.0 {
+                    core_y_pos
+                } else {
+                    -f64::INFINITY
+                });
+                push_pt(&mut contour, [core_x_neg, yb + 0.5 * rw]);
+                push_pt(&mut contour, [core_x_neg + rd, yb + 0.5 * rw]);
+                push_pt(&mut contour, [core_x_neg + rd, y0]);
+                push_pt(&mut contour, [core_x_neg, y0]);
+            }
+            if ext_nx > 0.0 {
+                push_pt(&mut contour, [core_x_neg, core_y_pos]);
+                push_pt(&mut contour, [bx_neg, core_y_pos]);
             }
         }
         (Some(fx), Some(fz)) => {
-            push_pt(&mut contour, [bx_neg, y_tip_pz]);
+            push_pt(&mut contour, [core_x_neg, y_tip_pz]);
             if let Some((rx, ry, rw_x, rw_z)) = corner_relief(fx, fz) {
-                push_pt(&mut contour, [bx_neg, by_pos + rw_z]);
-                push_pt(&mut contour, [bx_neg + rx, by_pos + rw_z]);
-                push_pt(&mut contour, [bx_neg + rx, by_pos - ry]);
-                push_pt(&mut contour, [bx_neg - rw_x, by_pos - ry]);
-                push_pt(&mut contour, [bx_neg - rw_x, by_pos]);
+                push_pt(&mut contour, [core_x_neg, core_y_pos + rw_z]);
+                push_pt(&mut contour, [core_x_neg + rx, core_y_pos + rw_z]);
+                push_pt(&mut contour, [core_x_neg + rx, core_y_pos - ry]);
+                push_pt(&mut contour, [core_x_neg - rw_x, core_y_pos - ry]);
+                push_pt(&mut contour, [core_x_neg - rw_x, core_y_pos]);
             } else {
-                push_pt(&mut contour, [bx_neg, by_pos]);
+                push_pt(&mut contour, [core_x_neg, core_y_pos]);
             }
-            push_pt(&mut contour, [x_tip_nx, by_pos]);
+            push_pt(&mut contour, [x_tip_nx, core_y_pos]);
         }
     }
 
     // 4. Corner SW (-X, -Y): transition from NegX side -> NegZ side
     match (map.neg_x, map.neg_z) {
-        (None, None) => push_pt(&mut contour, [bx_neg, by_neg]),
+        (None, None) => {
+            if ext_nx > 0.0 && ext_nz > 0.0 {
+                push_pt(&mut contour, [bx_neg, core_y_neg]);
+                push_pt(&mut contour, [core_x_neg, core_y_neg]);
+                push_pt(&mut contour, [core_x_neg, by_neg]);
+            } else {
+                push_pt(&mut contour, [bx_neg, by_neg]);
+            }
+        }
         (Some(fx), None) => {
-            push_pt(&mut contour, [x_tip_nx, by_neg]);
+            push_pt(&mut contour, [x_tip_nx, core_y_neg]);
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
                 let xb = x_bend_nx
                     .ok_or_else(|| "Interner Fehler: NegX-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [xb - 0.5 * rw, by_neg]);
-                push_pt(&mut contour, [xb - 0.5 * rw, by_neg + rd]);
-                push_pt(&mut contour, [xb + 0.5 * rw, by_neg + rd]);
-                push_pt(&mut contour, [xb + 0.5 * rw, by_neg]);
+                let x1 = (xb + 0.5 * rw).min(if ext_nz > 0.0 {
+                    core_x_neg
+                } else {
+                    f64::INFINITY
+                });
+                push_pt(&mut contour, [xb - 0.5 * rw, core_y_neg]);
+                push_pt(&mut contour, [xb - 0.5 * rw, core_y_neg + rd]);
+                push_pt(&mut contour, [x1, core_y_neg + rd]);
+                push_pt(&mut contour, [x1, core_y_neg]);
+            }
+            if ext_nz > 0.0 {
+                push_pt(&mut contour, [core_x_neg, core_y_neg]);
+                push_pt(&mut contour, [core_x_neg, by_neg]);
             }
         }
         (None, Some(fz)) => {
+            if ext_nx > 0.0 {
+                push_pt(&mut contour, [bx_neg, core_y_neg]);
+                push_pt(&mut contour, [core_x_neg, core_y_neg]);
+            }
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
                 let yb = y_bend_nz
                     .ok_or_else(|| "Interner Fehler: NegZ-Biegelinie fehlt".to_string())?;
-                push_pt(&mut contour, [bx_neg, yb + 0.5 * rw]);
-                push_pt(&mut contour, [bx_neg + rd, yb + 0.5 * rw]);
-                push_pt(&mut contour, [bx_neg + rd, yb - 0.5 * rw]);
-                push_pt(&mut contour, [bx_neg, yb - 0.5 * rw]);
+                let y1 = (yb + 0.5 * rw).min(if ext_nx > 0.0 {
+                    core_y_neg
+                } else {
+                    f64::INFINITY
+                });
+                push_pt(&mut contour, [core_x_neg, y1]);
+                push_pt(&mut contour, [core_x_neg + rd, y1]);
+                push_pt(&mut contour, [core_x_neg + rd, yb - 0.5 * rw]);
+                push_pt(&mut contour, [core_x_neg, yb - 0.5 * rw]);
             }
-            push_pt(&mut contour, [bx_neg, y_tip_nz]);
+            push_pt(&mut contour, [core_x_neg, y_tip_nz]);
         }
         (Some(fx), Some(fz)) => {
-            push_pt(&mut contour, [x_tip_nx, by_neg]);
+            push_pt(&mut contour, [x_tip_nx, core_y_neg]);
             if let Some((rx, ry, rw_x, rw_z)) = corner_relief(fx, fz) {
-                push_pt(&mut contour, [bx_neg - rw_x, by_neg]);
-                push_pt(&mut contour, [bx_neg - rw_x, by_neg + ry]);
-                push_pt(&mut contour, [bx_neg + rx, by_neg + ry]);
-                push_pt(&mut contour, [bx_neg + rx, by_neg - rw_z]);
-                push_pt(&mut contour, [bx_neg, by_neg - rw_z]);
+                push_pt(&mut contour, [core_x_neg - rw_x, core_y_neg]);
+                push_pt(&mut contour, [core_x_neg - rw_x, core_y_neg + ry]);
+                push_pt(&mut contour, [core_x_neg + rx, core_y_neg + ry]);
+                push_pt(&mut contour, [core_x_neg + rx, core_y_neg - rw_z]);
+                push_pt(&mut contour, [core_x_neg, core_y_neg - rw_z]);
             } else {
-                push_pt(&mut contour, [bx_neg, by_neg]);
+                push_pt(&mut contour, [core_x_neg, core_y_neg]);
             }
-            push_pt(&mut contour, [bx_neg, y_tip_nz]);
+            push_pt(&mut contour, [core_x_neg, y_tip_nz]);
         }
     }
 
@@ -1666,7 +1960,7 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         }
     }
 
-    // Build press-brake bend lines cleanly clipped to side relief roots so they stay on material.
+    // Build press-brake bend lines cleanly clipped to core span & side relief roots.
     let mut bend_lines = Vec::with_capacity(part.flanges.len());
     let make_label = |rf: &ResolvedFlange| -> String {
         format!(
@@ -1690,8 +1984,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             (0.0, 0.0)
         };
         bend_lines.push(BendLine2D {
-            start: [xb, by_neg + rd_bot],
-            end: [xb, by_pos - rd_top],
+            start: [xb, core_y_neg + rd_bot],
+            end: [xb, core_y_pos - rd_top],
             angle_deg: fx.angle_deg,
             inner_radius_mm: fx.inner_radius_mm,
             direction: fx.direction,
@@ -1713,8 +2007,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             (0.0, 0.0)
         };
         bend_lines.push(BendLine2D {
-            start: [xb, by_neg + rd_bot],
-            end: [xb, by_pos - rd_top],
+            start: [xb, core_y_neg + rd_bot],
+            end: [xb, core_y_pos - rd_top],
             angle_deg: fx.angle_deg,
             inner_radius_mm: fx.inner_radius_mm,
             direction: fx.direction,
@@ -1736,8 +2030,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             (0.0, 0.0)
         };
         bend_lines.push(BendLine2D {
-            start: [bx_neg + rd_left, yb],
-            end: [bx_pos - rd_right, yb],
+            start: [core_x_neg + rd_left, yb],
+            end: [core_x_pos - rd_right, yb],
             angle_deg: fz.angle_deg,
             inner_radius_mm: fz.inner_radius_mm,
             direction: fz.direction,
@@ -1759,8 +2053,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             (0.0, 0.0)
         };
         bend_lines.push(BendLine2D {
-            start: [bx_neg + rd_left, yb],
-            end: [bx_pos - rd_right, yb],
+            start: [core_x_neg + rd_left, yb],
+            end: [core_x_pos - rd_right, yb],
             angle_deg: fz.angle_deg,
             inner_radius_mm: fz.inner_radius_mm,
             direction: fz.direction,

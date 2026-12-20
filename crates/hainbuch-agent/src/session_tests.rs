@@ -1108,3 +1108,499 @@ fn convert_sheet_metal_commits_feature_and_edit_suppress_cascades_and_pipe_routi
         pr_edit.payload
     );
 }
+
+#[test]
+fn workspace_sandbox_rejects_step_ap242_pmi_sidecar_and_urdf_meshes_symlink_escapes() {
+    let base = PrivateTempDir::new("companion_sandbox").expect("temp dir");
+    let ws = base.path().join("workspace");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let outside_pmi = outside.join("victim.pmi.json");
+    std::fs::write(&outside_pmi, "{\"untouched\":true}").unwrap();
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+
+    #[cfg(unix)]
+    {
+        // 1a. STEP AP242 sidecar <stem>.pmi.json is a symlink escaping workspace_root -> MUST fail before writing STEP or PMI
+        std::os::unix::fs::symlink(&outside_pmi, ws.join("escaped_ap.pmi.json")).unwrap();
+        let bad_ap = sess.call_tool(
+            "cad_export",
+            &json!({
+                "format": "step_ap242",
+                "output_path": "escaped_ap.step"
+            }),
+        );
+        assert!(
+            bad_ap.is_error,
+            "step_ap242 with escaping .pmi.json symlink must be rejected: {}",
+            bad_ap.payload
+        );
+        assert!(
+            !ws.join("escaped_ap.step").exists(),
+            "STEP file must not be written when companion .pmi.json fails sandbox check"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_pmi).unwrap(),
+            "{\"untouched\":true}"
+        );
+
+        // 1b. STEP AP242 sidecar <stem>.pmi.json is a dangling symlink pointing outside workspace_root
+        std::os::unix::fs::symlink(
+            outside.join("dangling_new.pmi.json"),
+            ws.join("dangling_ap.pmi.json"),
+        )
+        .unwrap();
+        let bad_dangling_ap = sess.call_tool(
+            "cad_export",
+            &json!({
+                "format": "step_ap242",
+                "output_path": "dangling_ap.step"
+            }),
+        );
+        assert!(
+            bad_dangling_ap.is_error,
+            "step_ap242 with dangling .pmi.json symlink must be rejected"
+        );
+        assert!(!outside.join("dangling_new.pmi.json").exists());
+
+        // 2a. URDF companion <stem>_meshes is a symlink escaping workspace_root -> MUST fail before export_urdf
+        let outside_meshes = outside.join("ext_meshes");
+        std::fs::create_dir_all(&outside_meshes).unwrap();
+        std::os::unix::fs::symlink(&outside_meshes, ws.join("evil_bot_meshes")).unwrap();
+        let bad_urdf_dir = sess.call_tool(
+            "cad_assembly_run",
+            &json!({
+                "mode": "sample_chuck",
+                "export_urdf_path": "evil_bot.urdf"
+            }),
+        );
+        assert!(
+            bad_urdf_dir.is_error,
+            "URDF export with escaping <stem>_meshes symlink must be rejected: {}",
+            bad_urdf_dir.payload
+        );
+        assert!(!ws.join("evil_bot.urdf").exists());
+        assert_eq!(std::fs::read_dir(&outside_meshes).unwrap().count(), 0);
+
+        // 2b. URDF companion <stem>_meshes is an existing directory containing an escaping symlink -> MUST fail
+        let sneaky_meshes = ws.join("sneaky_bot_meshes");
+        std::fs::create_dir_all(&sneaky_meshes).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("leaked_link.stl"),
+            sneaky_meshes.join("chuck_body.stl"),
+        )
+        .unwrap();
+        let bad_urdf_inner = sess.call_tool(
+            "cad_assembly_run",
+            &json!({
+                "mode": "sample_chuck",
+                "export_urdf_path": "sneaky_bot.urdf"
+            }),
+        );
+        assert!(
+            bad_urdf_inner.is_error,
+            "URDF export with escaping symlink inside existing <stem>_meshes must be rejected: {}",
+            bad_urdf_inner.payload
+        );
+        assert!(!outside.join("leaked_link.stl").exists());
+    }
+
+    // 3. Valid in-workspace STEP AP242 and URDF exports still succeed cleanly
+    let ok_ap = sess.call_tool(
+        "cad_export",
+        &json!({
+            "format": "step_ap242",
+            "output_path": "clean/flange_ok.step"
+        }),
+    );
+    assert!(
+        !ok_ap.is_error,
+        "clean step_ap242 failed: {}",
+        ok_ap.payload
+    );
+    assert!(ws.join("clean/flange_ok.step").is_file());
+    assert!(ws.join("clean/flange_ok.pmi.json").is_file());
+
+    let ok_urdf = sess.call_tool(
+        "cad_assembly_run",
+        &json!({
+            "mode": "sample_chuck",
+            "export_urdf_path": "clean/chuck_ok.urdf"
+        }),
+    );
+    assert!(!ok_urdf.is_error, "clean URDF failed: {}", ok_urdf.payload);
+    assert!(ws.join("clean/chuck_ok.urdf").is_file());
+    assert!(ws.join("clean/chuck_ok_meshes").is_dir());
+}
+
+#[test]
+fn parameter_parity_aliases_chamfer_mirror_weldment_sheet_tree_and_nonlinear_fem_iters() {
+    // 1. Verify cad_add_feature inputSchema exposes all feature types and parameter aliases
+    let tools = crate::mcp::tool_definitions();
+    let add_feat = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "cad_add_feature")
+        .expect("cad_add_feature");
+    let props = add_feat["inputSchema"]["properties"].as_object().unwrap();
+    let type_enum: Vec<&str> = props["type"]["enum"]
+        .as_array()
+        .expect("cad_add_feature type enum")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected_type in [
+        "asymmetric_chamfer",
+        "mirror_body",
+        "mirror",
+        "surface_trim",
+        "surface_extend",
+        "boundary_patch_g2",
+        "guide_loft",
+        "curve_driven_pattern",
+        "weldment_frame",
+        "pipe_routing",
+        "sheet_base_flange",
+        "sheet_edge_flange",
+        "sheet_unfold",
+        "multi_sketch_loft",
+        "boolean_combine",
+        "import_step",
+        "linear_pattern",
+        "circular_body_pattern",
+        "sketch_3d",
+    ] {
+        assert!(
+            type_enum.contains(&expected_type),
+            "cad_add_feature type enum missing '{expected_type}'"
+        );
+    }
+    for expected_prop in [
+        "dist1_mm",
+        "dist2_mm",
+        "d1_mm",
+        "d2_mm",
+        "plane",
+        "mirror_plane",
+        "fuse",
+        "lines",
+        "splines",
+        "helices",
+        "profile",
+        "members",
+        "segments",
+        "count_x",
+        "spacing_x_mm",
+        "count_z",
+        "spacing_z_mm",
+        "axis_plane",
+        "axis_ref",
+        "total_angle_deg",
+        "op",
+        "secondary_sketch_id",
+        "path",
+        "sketch_ids",
+        "base_width_mm",
+        "base_depth_mm",
+        "edge",
+        "unfolded",
+    ] {
+        assert!(
+            props.contains_key(expected_prop),
+            "cad_add_feature properties missing '{expected_prop}'"
+        );
+    }
+
+    // 2. Test asymmetric_chamfer with d1_mm/d2_mm + mirror with mirror_plane
+    let mut sess = AgentSession::new_empty("AliasPart");
+    let sk = sess.call_tool(
+        "cad_add_sketch",
+        &json!({
+            "plane": "top",
+            "entities": [{ "type": "rectangle", "cx": 15.0, "cy": 0.0, "width": 30.0, "height": 20.0 }]
+        }),
+    );
+    assert!(!sk.is_error);
+    let sk_id = sk.payload["feature_id"].as_u64().unwrap();
+    let ext = sess.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 16.0 }),
+    );
+    assert!(!ext.is_error);
+    let vol_half = ext.payload["mass_properties"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+
+    let topo = sess.call_tool("cad_inspect_topology", &json!({ "kind": "edges" }));
+    let eid = topo.payload["edges"][0]["id"].as_u64().unwrap();
+    let ach = sess.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "asymmetric_chamfer",
+            "edge_ids": [eid],
+            "d1_mm": 1.5,
+            "d2_mm": 2.5
+        }),
+    );
+    assert!(
+        !ach.is_error,
+        "asymmetric_chamfer d1_mm/d2_mm failed: {}",
+        ach.payload
+    );
+    let ach_id = ach.payload["feature_id"].as_u64().unwrap();
+    let ach_edit = sess.call_tool(
+        "cad_edit_feature",
+        &json!({
+            "feature_id": ach_id,
+            "action": "set_fields",
+            "fields": { "d1_mm": 1.0, "d2_mm": 2.0 }
+        }),
+    );
+    assert!(
+        !ach_edit.is_error,
+        "edit d1_mm/d2_mm failed: {}",
+        ach_edit.payload
+    );
+
+    let mir = sess.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "mirror",
+            "mirror_plane": "right",
+            "fuse": true
+        }),
+    );
+    assert!(
+        !mir.is_error,
+        "mirror + mirror_plane failed: {}",
+        mir.payload
+    );
+    let vol_mirrored = mir.payload["mass_properties"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        vol_mirrored > vol_half * 1.8,
+        "expected mirrored fused volume ~2x ({vol_half} -> {vol_mirrored})"
+    );
+
+    // 3. Test weldment_frame with segments + tree-native sheet_base_flange / sheet_edge_flange / sheet_unfold
+    let mut w_sess = AgentSession::new_empty("WeldmentSegments");
+    let wf = w_sess.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "weldment_frame",
+            "profile": "SHS40x40x3",
+            "segments": [
+                [[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+                { "start": [200.0, 0.0, 0.0], "end": [200.0, 0.0, 150.0] }
+            ]
+        }),
+    );
+    assert!(
+        !wf.is_error,
+        "weldment_frame segments failed: {}",
+        wf.payload
+    );
+
+    let mut sm_tree = AgentSession::new_empty("TreeSheet");
+    let sbf = sm_tree.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "sheet_base_flange",
+            "base_width_mm": 80.0,
+            "base_depth_mm": 50.0,
+            "thickness_mm": 2.0
+        }),
+    );
+    assert!(!sbf.is_error, "sheet_base_flange failed: {}", sbf.payload);
+    let sef = sm_tree.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "sheet_edge_flange",
+            "edge": "pos_x",
+            "length_mm": 25.0,
+            "angle_deg": 90.0,
+            "direction": "up"
+        }),
+    );
+    assert!(!sef.is_error, "sheet_edge_flange failed: {}", sef.payload);
+    let sunf = sm_tree.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "sheet_unfold",
+            "unfolded": true
+        }),
+    );
+    assert!(!sunf.is_error, "sheet_unfold failed: {}", sunf.payload);
+
+    // 4. Test cad_iso286_fit nominal_dia_mm alias
+    let fit = sm_tree.call_tool(
+        "cad_iso286_fit",
+        &json!({
+            "nominal_dia_mm": 25.0,
+            "hole_zone": "H7",
+            "shaft_zone": "g6"
+        }),
+    );
+    assert!(
+        !fit.is_error,
+        "cad_iso286_fit nominal_dia_mm failed: {}",
+        fit.payload
+    );
+
+    // 5. Test cad_run_fem validation & wiring of load_steps and max_newton_iters
+    let bad_iters = sess.call_tool(
+        "cad_run_fem",
+        &json!({
+            "analysis_type": "elastoplastic",
+            "grid_resolution": 4,
+            "force_n": [0.0, -5000.0, 0.0],
+            "max_newton_iters": 1
+        }),
+    );
+    assert!(
+        bad_iters.is_error,
+        "max_newton_iters < 2 must fail validation: {}",
+        bad_iters.payload
+    );
+    let bad_steps = sess.call_tool(
+        "cad_run_fem",
+        &json!({
+            "analysis_type": "nlgeom",
+            "grid_resolution": 4,
+            "force_n": [0.0, -5000.0, 0.0],
+            "load_steps": 0
+        }),
+    );
+    assert!(
+        bad_steps.is_error,
+        "load_steps=0 must fail validation: {}",
+        bad_steps.payload
+    );
+    let ok_nl = sess.call_tool(
+        "cad_run_fem",
+        &json!({
+            "analysis_type": "nlgeom",
+            "grid_resolution": 4,
+            "fixed_side": "bottom",
+            "load_side": "top",
+            "force_n": [0.0, -2000.0, 0.0],
+            "load_steps": 3,
+            "max_newton_iters": 15
+        }),
+    );
+    assert!(
+        !ok_nl.is_error,
+        "nlgeom with load_steps + max_newton_iters failed: {}",
+        ok_nl.payload
+    );
+    assert_eq!(ok_nl.payload["num_load_steps"], 3);
+    assert_eq!(ok_nl.payload["max_newton_iters"], 15);
+    assert_eq!(ok_nl.payload["within_newton_budget"], true);
+}
+
+#[test]
+fn transactional_undo_integrity_on_failed_sheet_metal_export_and_missing_design_table_config() {
+    let base = PrivateTempDir::new("undo_integrity").expect("temp dir");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(ws.join("existing_dir_as_dxf")).unwrap();
+
+    let mut sess = AgentSession::new_empty("BasePlate").with_workspace_root(Some(ws.clone()));
+    assert!(!sess.history.can_undo());
+    assert!(!sess.history.can_redo());
+
+    // 1. cad_design_table("activate") on nonexistent config MUST NOT push onto undo history or clear redo
+    let sk = sess.call_tool(
+        "cad_add_sketch",
+        &json!({
+            "plane": "top",
+            "entities": [{ "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 80.0, "height": 50.0 }]
+        }),
+    );
+    assert!(!sk.is_error);
+    let sk_id = sk.payload["feature_id"].as_u64().unwrap();
+    let boss = sess.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 2.0 }),
+    );
+    assert!(!boss.is_error);
+
+    // Add a second feature and undo it so BOTH can_undo() == true AND can_redo() == true!
+    let pt = sess.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "ref_point", "position": [1.0, 2.0, 3.0] }),
+    );
+    assert!(!pt.is_error);
+    let _ = sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
+    assert!(sess.history.can_undo());
+    assert!(
+        sess.history.can_redo(),
+        "redo stack should hold undone ref_point"
+    );
+    let feat_count_baseline = sess.doc.features.len();
+
+    let bad_cfg = sess.call_tool(
+        "cad_design_table",
+        &json!({ "action": "activate", "config_name": "DoesNotExist" }),
+    );
+    assert!(bad_cfg.is_error);
+    assert!(
+        sess.history.can_redo(),
+        "failed cad_design_table(activate) must not push undo or wipe redo stack"
+    );
+    assert_eq!(sess.doc.features.len(), feat_count_baseline);
+
+    // 2. cad_sheet_metal failing during DXF write (target is a directory) MUST NOT mutate doc or push undo / wipe redo
+    let bad_sm_write = sess.call_tool(
+        "cad_sheet_metal",
+        &json!({
+            "name": "ShouldRollback",
+            "export_dxf_path": "existing_dir_as_dxf"
+        }),
+    );
+    assert!(
+        bad_sm_write.is_error,
+        "writing DXF to an existing directory must return error"
+    );
+    assert_eq!(
+        sess.doc.features.len(),
+        feat_count_baseline,
+        "failed cad_sheet_metal DXF write must roll back self.doc"
+    );
+    assert!(
+        sess.history.can_redo(),
+        "failed cad_sheet_metal DXF write must not push undo or wipe redo stack"
+    );
+
+    // 3. cad_convert_sheet_metal failing sandbox or DXF write MUST NOT suppress features or push undo / wipe redo
+    let bad_conv_sandbox = sess.call_tool(
+        "cad_convert_sheet_metal",
+        &json!({
+            "export_dxf_path": "../outside.dxf"
+        }),
+    );
+    assert!(bad_conv_sandbox.is_error);
+    assert!(sess.doc.features.iter().all(|f| !f.suppressed));
+    assert!(sess.history.can_redo());
+
+    let bad_conv_write = sess.call_tool(
+        "cad_convert_sheet_metal",
+        &json!({
+            "dxf_out_path": "existing_dir_as_dxf"
+        }),
+    );
+    assert!(bad_conv_write.is_error);
+    assert_eq!(sess.doc.features.len(), feat_count_baseline);
+    assert!(
+        sess.doc.features.iter().all(|f| !f.suppressed),
+        "failed cad_convert_sheet_metal DXF write must not leave prior features suppressed"
+    );
+    assert!(
+        sess.history.can_redo(),
+        "failed cad_convert_sheet_metal DXF write must not push undo or wipe redo stack"
+    );
+}

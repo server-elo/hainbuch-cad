@@ -18,7 +18,7 @@ use crate::ui::theme::{
 use crate::ui::{LeftManagerTab, PanelVisibility};
 use crate::viewport::{SectionViewManager, SelectionEngine};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
-use hainbuch_core::drawing::GdtSymbol;
+use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
 use hainbuch_core::threads::ThreadDetectionSource;
 use hainbuch_core::PartConfiguration;
 
@@ -70,6 +70,7 @@ pub struct DimXpertState {
     pub new_datum_label: String,
     pub annotations: Vec<DimXpertEntry>,
     pub datums: Vec<DimXpertDatum>,
+    pub pmi_changed: bool,
 }
 
 impl Default for DimXpertState {
@@ -81,6 +82,7 @@ impl Default for DimXpertState {
             new_datum_label: "A".to_string(),
             annotations: Vec::new(),
             datums: Vec::new(),
+            pmi_changed: false,
         }
     }
 }
@@ -170,6 +172,137 @@ impl DimXpertState {
             .iter()
             .filter(|a| a.face_id == Some(face_id))
             .collect()
+    }
+
+    /// Consumes and resets the `pmi_changed` flag so `HainbuchCadApp` can synchronize 2D Drawing & 3D PMI.
+    pub fn take_pmi_changed(&mut self) -> bool {
+        std::mem::take(&mut self.pmi_changed)
+    }
+
+    /// Returns `(datum_letter, face_id)` hints for 3D MBD viewport overlay projection.
+    pub fn datum_face_hints(&self) -> Vec<(String, u32)> {
+        self.datums
+            .iter()
+            .filter_map(|d| d.face_id.map(|fid| (d.label.clone(), fid)))
+            .collect()
+    }
+
+    /// Synchronizes UI entries from the authoritative `PartDocument` (`pmi_datums`, `pmi_gdt`),
+    /// preserving any known `face_id` bindings.
+    pub fn sync_from_part_doc(&mut self, doc: &hainbuch_core::PartDocument) {
+        let prev_datum_faces: Vec<(String, Option<u32>)> = self
+            .datums
+            .iter()
+            .map(|d| (d.label.clone(), d.face_id))
+            .collect();
+        let mut next_datums = Vec::with_capacity(doc.pmi_datums.len());
+        for dt in &doc.pmi_datums {
+            let lbl = dt.letter.trim().to_ascii_uppercase();
+            if lbl.is_empty() {
+                continue;
+            }
+            if next_datums
+                .iter()
+                .any(|existing: &DimXpertDatum| existing.label == lbl)
+            {
+                continue;
+            }
+            let face_id = prev_datum_faces
+                .iter()
+                .find(|(pl, _)| pl.eq_ignore_ascii_case(&lbl))
+                .and_then(|(_, fid)| *fid);
+            next_datums.push(DimXpertDatum {
+                label: lbl,
+                face_id,
+            });
+        }
+        self.datums = next_datums;
+
+        let mut next_ann = Vec::with_capacity(doc.pmi_gdt.len());
+        for (idx, g) in doc.pmi_gdt.iter().enumerate() {
+            let datum = if matches!(g.symbol, GdtSymbol::Flatness) {
+                String::new()
+            } else {
+                g.datum.trim().to_ascii_uppercase()
+            };
+            let tol = g.tolerance_mm.clamp(0.001, 50.0);
+            let face_id = crate::viewport::pmi_overlay::parse_face_id_from_pmi_note(&g.note)
+                .or_else(|| self.annotations.get(idx).and_then(|a| a.face_id));
+            next_ann.push(DimXpertEntry {
+                id: (idx + 1) as u32,
+                symbol: g.symbol,
+                tolerance_mm: tol,
+                datum_ref: datum.clone(),
+                face_id,
+                label: Self::format_callout(g.symbol, tol, &datum),
+            });
+        }
+        self.annotations = next_ann;
+    }
+
+    /// Writes the current Datum tags and GD&T annotations back into the authoritative `PartDocument`
+    /// (`pmi_datums`, `pmi_gdt`), preserving existing 2D sheet coordinates and notes where present.
+    pub fn write_to_part_doc(&self, doc: &mut hainbuch_core::PartDocument) {
+        let prev_datums = std::mem::take(&mut doc.pmi_datums);
+        doc.pmi_datums = self
+            .datums
+            .iter()
+            .enumerate()
+            .map(|(idx, d)| {
+                if let Some(existing) = prev_datums
+                    .iter()
+                    .find(|dt| dt.letter.trim().eq_ignore_ascii_case(&d.label))
+                {
+                    DatumTag {
+                        letter: d.label.clone(),
+                        x_mm: existing.x_mm,
+                        y_mm: existing.y_mm,
+                    }
+                } else {
+                    DatumTag {
+                        letter: d.label.clone(),
+                        x_mm: 55.0 + (idx as f64) * 28.0,
+                        y_mm: 48.0,
+                    }
+                }
+            })
+            .collect();
+
+        let prev_gdt = std::mem::take(&mut doc.pmi_gdt);
+        doc.pmi_gdt = self
+            .annotations
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| {
+                let face_prefix = a.face_id.map(|fid| format!("F#{fid}"));
+                let preserved_note = prev_gdt
+                    .get(idx)
+                    .filter(|pg| pg.symbol == a.symbol)
+                    .map(|pg| pg.note.trim().to_string())
+                    .unwrap_or_default();
+                let note = match (face_prefix, preserved_note.is_empty()) {
+                    (Some(fp), true) => fp,
+                    (Some(fp), false) => {
+                        if crate::viewport::pmi_overlay::parse_face_id_from_pmi_note(
+                            &preserved_note,
+                        )
+                        .is_some()
+                        {
+                            preserved_note
+                        } else {
+                            format!("{fp} {preserved_note}")
+                        }
+                    }
+                    (None, _) => preserved_note,
+                };
+                GdtCallout {
+                    symbol: a.symbol,
+                    tolerance_mm: a.tolerance_mm,
+                    datum: a.datum_ref.clone(),
+                    note,
+                }
+            })
+            .collect();
     }
 }
 
@@ -804,10 +937,11 @@ pub fn draw_configuration_manager_contents(
 /// Tab 4: Dedicated Hainbuch CAD DimXpert / ISO Toleranz-Manager.
 pub fn draw_dimxpert_manager_contents(
     ui: &mut egui::Ui,
-    ctrl: &DocumentController,
+    ctrl: &mut DocumentController,
     selection: &SelectionEngine,
     state: &mut DimXpertState,
 ) -> DimXpertAction {
+    state.sync_from_part_doc(&ctrl.doc);
     let mut action = DimXpertAction::None;
     let selected_face = {
         let pf = selection.primary_face();
@@ -951,7 +1085,11 @@ pub fn draw_dimxpert_manager_contents(
                             .on_hover_text(format!("Bezug {preset} auf gewaehlte Flaeche setzen"))
                             .clicked()
                         {
+                            ctrl.push_undo_labeled(format!("PMI Bezug [{preset}]"));
                             state.add_datum(preset, selected_face);
+                            state.write_to_part_doc(&mut ctrl.doc);
+                            ctrl.dirty = true;
+                            state.pmi_changed = true;
                             action = DimXpertAction::Toast(match selected_face {
                                 Some(fid) => format!("Bezug [{preset}] an Flaeche #{fid} gesetzt"),
                                 None => format!("Bezug [{preset}] erstellt"),
@@ -965,8 +1103,15 @@ pub fn draw_dimxpert_manager_contents(
                     );
                     if ui.small_button("+ Bezug").clicked() {
                         let lbl = state.new_datum_label.trim().to_ascii_uppercase();
-                        if state.add_datum(lbl.clone(), selected_face) {
-                            action = DimXpertAction::Toast(format!("Bezug [{lbl}] hinzugefuegt"));
+                        if !lbl.is_empty() {
+                            ctrl.push_undo_labeled(format!("PMI Bezug [{lbl}]"));
+                            if state.add_datum(lbl.clone(), selected_face) {
+                                state.write_to_part_doc(&mut ctrl.doc);
+                                ctrl.dirty = true;
+                                state.pmi_changed = true;
+                                action =
+                                    DimXpertAction::Toast(format!("Bezug [{lbl}] hinzugefuegt"));
+                            }
                         }
                     }
                 });
@@ -1006,7 +1151,12 @@ pub fn draw_dimxpert_manager_contents(
                     });
                 }
                 if let Some(lbl) = remove_datum_lbl {
-                    state.remove_datum(&lbl);
+                    ctrl.push_undo_labeled(format!("PMI Bezug [{lbl}] entfernen"));
+                    if state.remove_datum(&lbl) {
+                        state.write_to_part_doc(&mut ctrl.doc);
+                        ctrl.dirty = true;
+                        state.pmi_changed = true;
+                    }
                 }
             });
 
@@ -1083,12 +1233,16 @@ pub fn draw_dimxpert_manager_contents(
                             )
                             .clicked()
                         {
+                            ctrl.push_undo_labeled(format!("PMI Toleranz {preview}"));
                             let id = state.add_annotation(
                                 state.new_symbol,
                                 state.new_tol_mm,
                                 state.new_datum_ref.clone(),
                                 selected_face,
                             );
+                            state.write_to_part_doc(&mut ctrl.doc);
+                            ctrl.dirty = true;
+                            state.pmi_changed = true;
                             action = DimXpertAction::Toast(format!(
                                 "Toleranz #{id} {preview} hinzugefuegt"
                             ));
@@ -1105,7 +1259,11 @@ pub fn draw_dimxpert_manager_contents(
                     );
                 } else {
                     let mut remove_id: Option<u32> = None;
+                    let mut edited_entry: Option<(u32, f64, String)> = None;
                     for entry in &state.annotations {
+                        let mut edit_tol = entry.tolerance_mm;
+                        let mut edit_datum = entry.datum_ref.clone();
+                        let mut row_changed = false;
                         Frame::NONE
                             .fill(SW_SURFACE_WHITE)
                             .stroke(Stroke::new(1.0_f32, SW_BORDER))
@@ -1130,9 +1288,10 @@ pub fn draw_dimxpert_manager_contents(
                                                 .color(CAD_NAVY),
                                         )
                                         .on_hover_text(format!(
-                                            "{} | Toleranz {:.3} mm{}",
+                                            "{} | Toleranz {}{}",
                                             entry.symbol.label_de(),
-                                            entry.tolerance_mm,
+                                            crate::ui::i18n::active_unit_system()
+                                                .format_length(entry.tolerance_mm),
                                             if entry.datum_ref.is_empty() {
                                                 String::new()
                                             } else {
@@ -1154,14 +1313,61 @@ pub fn draw_dimxpert_manager_contents(
                                             {
                                                 remove_id = Some(entry.id);
                                             }
+                                            if !matches!(entry.symbol, GdtSymbol::Flatness)
+                                                && ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut edit_datum)
+                                                            .desired_width(28.0)
+                                                            .hint_text("A"),
+                                                    )
+                                                    .changed()
+                                            {
+                                                row_changed = true;
+                                            }
+                                            if crate::ui::i18n::drag_length_mm_precision(
+                                                ui,
+                                                &mut edit_tol,
+                                                "",
+                                                0.005,
+                                                0.001..=5.0,
+                                                3,
+                                            )
+                                            .changed()
+                                            {
+                                                row_changed = true;
+                                            }
                                         },
                                     );
                                 });
                             });
+                        if row_changed {
+                            edited_entry = Some((entry.id, edit_tol, edit_datum));
+                        }
                         ui.add_space(2.0);
                     }
+                    if let Some((eid, new_tol, new_datum)) = edited_entry {
+                        ctrl.push_undo_labeled("PMI Toleranz bearbeiten");
+                        if let Some(e) = state.annotations.iter_mut().find(|a| a.id == eid) {
+                            e.tolerance_mm = new_tol.clamp(0.001, 50.0);
+                            e.datum_ref = if matches!(e.symbol, GdtSymbol::Flatness) {
+                                String::new()
+                            } else {
+                                new_datum.trim().to_ascii_uppercase()
+                            };
+                            e.label =
+                                DimXpertState::format_callout(e.symbol, e.tolerance_mm, &e.datum_ref);
+                        }
+                        state.write_to_part_doc(&mut ctrl.doc);
+                        ctrl.dirty = true;
+                        state.pmi_changed = true;
+                    }
                     if let Some(id) = remove_id {
-                        state.remove_annotation(id);
+                        ctrl.push_undo_labeled("PMI Toleranz entfernen");
+                        if state.remove_annotation(id) {
+                            state.write_to_part_doc(&mut ctrl.doc);
+                            ctrl.dirty = true;
+                            state.pmi_changed = true;
+                        }
                     }
                 }
             });

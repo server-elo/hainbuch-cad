@@ -638,7 +638,10 @@ fn hex_area(across_flats_s: f64) -> f64 {
     0.5 * 3.0_f64.sqrt() * across_flats_s * across_flats_s
 }
 
-fn add_closed_polyline_to_sketch(sk: &mut Sketch2D, pts: &[[f64; 2]]) {
+fn add_closed_polyline_to_sketch(
+    sk: &mut Sketch2D,
+    pts: &[[f64; 2]],
+) -> Vec<hainbuch_sketch::EntityId> {
     let ids: Vec<_> = pts
         .iter()
         .map(|p| sk.add_point(p[0], p[1], false))
@@ -646,6 +649,7 @@ fn add_closed_polyline_to_sketch(sk: &mut Sketch2D, pts: &[[f64; 2]]) {
     for i in 0..ids.len() {
         sk.add_line(ids[i], ids[(i + 1) % ids.len()], false);
     }
+    ids
 }
 
 fn format_dim(val: f64) -> String {
@@ -1004,7 +1008,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
 
             // 1. Cylindrical head [0, +k]
             let mut sk_head = Sketch2D::new();
-            sk_head.add_circle(0.0, 0.0, dims.dk * 0.5, false);
+            let c_head = sk_head.add_circle(0.0, 0.0, dims.dk * 0.5, false);
             let sk_head_id = doc.push_feature(
                 format!("Skizze Zylinderkopf Ø{}", format_dim(dims.dk)),
                 FeatureKind::Sketch {
@@ -1013,7 +1017,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_head,
                 },
             );
-            doc.push_feature(
+            let boss_head_id = doc.push_feature(
                 format!("Zylinderkopf k={}", format_dim(dims.k)),
                 FeatureKind::ExtrudeBoss {
                     sketch_id: sk_head_id,
@@ -1022,10 +1026,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: false,
                 },
             );
+            doc.bind_parameter(sk_head_id, format!("circle_radius:{c_head}"), "dk * 0.5");
+            doc.bind_parameter(boss_head_id, "depth_mm", "k");
 
             // 2. Shank [-L, +overlap] fused cleanly into head
             let mut sk_shank = Sketch2D::new();
-            sk_shank.add_circle(0.0, 0.0, dims.d * 0.5, false);
+            let c_shank = sk_shank.add_circle(0.0, 0.0, dims.d * 0.5, false);
             let sk_shank_id = doc.push_feature(
                 format!("Skizze Schaft M{metric_size}"),
                 FeatureKind::Sketch {
@@ -1034,7 +1040,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_shank,
                 },
             );
-            doc.push_feature(
+            let boss_shank_id = doc.push_feature(
                 format!("Schaft L={}", format_dim(*length_mm)),
                 FeatureKind::ExtrudeBoss {
                     sketch_id: sk_shank_id,
@@ -1043,6 +1049,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: true,
                 },
             );
+            doc.bind_parameter(sk_shank_id, format!("circle_radius:{c_shank}"), "d * 0.5");
+            doc.bind_parameter(sk_shank_id, "offset_mm", "min(k * 0.25, 0.5)");
+            doc.bind_parameter(boss_shank_id, "depth_mm", "L + min(k * 0.25, 0.5)");
 
             // 3. Internal hex socket cut [k - t, k + 0.2]
             let mut sk_hex = Sketch2D::new();
@@ -1055,7 +1064,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_hex,
                 },
             );
-            doc.push_feature(
+            let cut_hex_id = doc.push_feature(
                 format!(
                     "Innensechskant SW{} x {}",
                     format_dim(dims.s),
@@ -1069,6 +1078,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: true,
                 },
             );
+            doc.bind_parameter(sk_hex_id, "polygon_circumradius", "s / sqrt(3)");
+            doc.bind_parameter(sk_hex_id, "offset_mm", "k + 0.2");
+            doc.bind_parameter(cut_hex_id, "depth_mm", "t + 0.2");
         }
         ToolboxSpec::Din933HexBolt {
             metric_size,
@@ -1098,7 +1110,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_head,
                 },
             );
-            doc.push_feature(
+            let boss_head_id = doc.push_feature(
                 format!("Sechskantkopf k={}", format_dim(dims.k)),
                 FeatureKind::ExtrudeBoss {
                     sketch_id: sk_head_id,
@@ -1107,10 +1119,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: false,
                 },
             );
+            doc.bind_parameter(sk_head_id, "polygon_circumradius", "s / sqrt(3)");
+            doc.bind_parameter(boss_head_id, "depth_mm", "k");
 
             // 2. Shank [-L, +overlap]
             let mut sk_shank = Sketch2D::new();
-            sk_shank.add_circle(0.0, 0.0, dims.d * 0.5, false);
+            let c_shank = sk_shank.add_circle(0.0, 0.0, dims.d * 0.5, false);
             let sk_shank_id = doc.push_feature(
                 format!("Skizze Schaft M{metric_size}"),
                 FeatureKind::Sketch {
@@ -1119,7 +1133,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_shank,
                 },
             );
-            doc.push_feature(
+            let boss_shank_id = doc.push_feature(
                 format!("Schaft L={}", format_dim(*length_mm)),
                 FeatureKind::ExtrudeBoss {
                     sketch_id: sk_shank_id,
@@ -1128,6 +1142,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: true,
                 },
             );
+            doc.bind_parameter(sk_shank_id, format!("circle_radius:{c_shank}"), "d * 0.5");
+            doc.bind_parameter(sk_shank_id, "offset_mm", "min(k * 0.25, 0.5)");
+            doc.bind_parameter(boss_shank_id, "depth_mm", "L + min(k * 0.25, 0.5)");
         }
         ToolboxSpec::Din934HexNut { metric_size } => {
             let dims = lookup_din934(*metric_size).expect("validated DIN 934");
@@ -1152,7 +1169,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_hex,
                 },
             );
-            doc.push_feature(
+            let boss_hex_id = doc.push_feature(
                 format!("Mutternkörper m={}", format_dim(dims.m)),
                 FeatureKind::ExtrudeBoss {
                     sketch_id: sk_hex_id,
@@ -1161,10 +1178,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: false,
                 },
             );
+            doc.bind_parameter(sk_hex_id, "polygon_circumradius", "s / sqrt(3)");
+            doc.bind_parameter(boss_hex_id, "depth_mm", "m");
 
             // 2. Through core bore
             let mut sk_bore = Sketch2D::new();
-            sk_bore.add_circle(0.0, 0.0, dims.core_dia * 0.5, false);
+            let c_bore = sk_bore.add_circle(0.0, 0.0, dims.core_dia * 0.5, false);
             let sk_bore_id = doc.push_feature(
                 format!("Skizze Kernbohrung Ø{}", format_dim(dims.core_dia)),
                 FeatureKind::Sketch {
@@ -1173,7 +1192,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_bore,
                 },
             );
-            doc.push_feature(
+            let cut_bore_id = doc.push_feature(
                 format!("Kernbohrung M{metric_size}"),
                 FeatureKind::ExtrudeCut {
                     sketch_id: sk_bore_id,
@@ -1183,6 +1202,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: false,
                 },
             );
+            doc.bind_parameter(
+                sk_bore_id,
+                format!("circle_radius:{c_bore}"),
+                "d_kern * 0.5",
+            );
+            doc.bind_parameter(cut_bore_id, "depth_mm", "m + 2.0");
         }
         ToolboxSpec::Din125Washer { metric_size } => {
             let dims = lookup_din125(*metric_size).expect("validated DIN 125");
@@ -1203,7 +1228,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
 
             // 1. Outer disc [0, +h]
             let mut sk_outer = Sketch2D::new();
-            sk_outer.add_circle(0.0, 0.0, dims.d2 * 0.5, false);
+            let c_outer = sk_outer.add_circle(0.0, 0.0, dims.d2 * 0.5, false);
             let sk_outer_id = doc.push_feature(
                 format!("Skizze Außendurchmesser Ø{}", format_dim(dims.d2)),
                 FeatureKind::Sketch {
@@ -1212,7 +1237,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_outer,
                 },
             );
-            doc.push_feature(
+            let boss_outer_id = doc.push_feature(
                 format!("Scheibe h={}", format_dim(dims.h)),
                 FeatureKind::ExtrudeBoss {
                     sketch_id: sk_outer_id,
@@ -1221,10 +1246,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: false,
                 },
             );
+            doc.bind_parameter(sk_outer_id, format!("circle_radius:{c_outer}"), "d2 * 0.5");
+            doc.bind_parameter(boss_outer_id, "depth_mm", "h");
 
             // 2. Inner bore through-cut
             let mut sk_inner = Sketch2D::new();
-            sk_inner.add_circle(0.0, 0.0, dims.d1 * 0.5, false);
+            let c_inner = sk_inner.add_circle(0.0, 0.0, dims.d1 * 0.5, false);
             let sk_inner_id = doc.push_feature(
                 format!("Skizze Bohrung Ø{}", format_dim(dims.d1)),
                 FeatureKind::Sketch {
@@ -1233,7 +1260,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_inner,
                 },
             );
-            doc.push_feature(
+            let cut_inner_id = doc.push_feature(
                 format!("Durchgangsbohrung Ø{}", format_dim(dims.d1)),
                 FeatureKind::ExtrudeCut {
                     sketch_id: sk_inner_id,
@@ -1243,6 +1270,8 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     reverse: false,
                 },
             );
+            doc.bind_parameter(sk_inner_id, format!("circle_radius:{c_inner}"), "d1 * 0.5");
+            doc.bind_parameter(cut_inner_id, "depth_mm", "h + 2.0");
         }
         ToolboxSpec::Din7DowelPin {
             diameter_mm,
@@ -1258,7 +1287,12 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                 "Stiftdurchmesser (DIN 7)",
             );
             doc.set_parameter("L", format!("{length_mm}"), "mm", "Stiftlänge (DIN 7)");
-            doc.set_parameter("c", format!("{c:.3}"), "mm", "Endfase 45° (DIN 7)");
+            doc.set_parameter(
+                "c",
+                "min(min(max(0.15, min(2.5, 0.12 * d)), 0.25 * L), 0.30 * d)",
+                "mm",
+                "Endfase 45° (DIN 7)",
+            );
 
             let profile = [
                 [0.0, 0.0],
@@ -1269,7 +1303,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                 [0.0, *length_mm],
             ];
             let mut sk_pin = Sketch2D::new();
-            add_closed_polyline_to_sketch(&mut sk_pin, &profile);
+            let pids = add_closed_polyline_to_sketch(&mut sk_pin, &profile);
             let sk_pin_id = doc.push_feature(
                 format!(
                     "Skizze Stiftkontur Ø{}x{}",
@@ -1282,6 +1316,14 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_pin,
                 },
             );
+            doc.bind_parameter(sk_pin_id, format!("point_x:{}", pids[1]), "d * 0.5 - c");
+            doc.bind_parameter(sk_pin_id, format!("point_x:{}", pids[2]), "d * 0.5");
+            doc.bind_parameter(sk_pin_id, format!("point_y:{}", pids[2]), "c");
+            doc.bind_parameter(sk_pin_id, format!("point_x:{}", pids[3]), "d * 0.5");
+            doc.bind_parameter(sk_pin_id, format!("point_y:{}", pids[3]), "L - c");
+            doc.bind_parameter(sk_pin_id, format!("point_x:{}", pids[4]), "d * 0.5 - c");
+            doc.bind_parameter(sk_pin_id, format!("point_y:{}", pids[4]), "L");
+            doc.bind_parameter(sk_pin_id, format!("point_y:{}", pids[5]), "L");
             doc.push_feature(
                 "Zylinderstift mit Endfasen (360°)",
                 FeatureKind::RevolveBoss {
@@ -1324,7 +1366,7 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                 [r_in, b],
             ];
             let mut sk_brg = Sketch2D::new();
-            add_closed_polyline_to_sketch(&mut sk_brg, &profile);
+            let pids = add_closed_polyline_to_sketch(&mut sk_brg, &profile);
             let sk_brg_id = doc.push_feature(
                 format!(
                     "Skizze Lagerquerschnitt {} ({}x{}x{})",
@@ -1339,6 +1381,40 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
                     sketch: sk_brg,
                 },
             );
+            let r_in_expr = "d * 0.5";
+            let r_out_expr = "D * 0.5";
+            let r_1_expr = "d * 0.5 + 0.14 * (D - d)";
+            let r_2_expr = "D * 0.5 - 0.14 * (D - d)";
+            let rec_expr = "min(max(0.5, min(2.5, 0.18 * B)), 0.35 * B)";
+            let b_minus_rec_expr = "B - min(max(0.5, min(2.5, 0.18 * B)), 0.35 * B)";
+            for (idx, x_expr) in [
+                (0, r_in_expr),
+                (1, r_1_expr),
+                (2, r_1_expr),
+                (3, r_2_expr),
+                (4, r_2_expr),
+                (5, r_out_expr),
+                (6, r_out_expr),
+                (7, r_2_expr),
+                (8, r_2_expr),
+                (9, r_1_expr),
+                (10, r_1_expr),
+                (11, r_in_expr),
+            ] {
+                doc.bind_parameter(sk_brg_id, format!("point_x:{}", pids[idx]), x_expr);
+            }
+            for (idx, y_expr) in [
+                (2, rec_expr),
+                (3, rec_expr),
+                (6, "B"),
+                (7, "B"),
+                (8, b_minus_rec_expr),
+                (9, b_minus_rec_expr),
+                (10, "B"),
+                (11, "B"),
+            ] {
+                doc.bind_parameter(sk_brg_id, format!("point_y:{}", pids[idx]), y_expr);
+            }
             doc.push_feature(
                 format!("Rillenkugellager DIN 625 {}", dims.code),
                 FeatureKind::RevolveBoss {

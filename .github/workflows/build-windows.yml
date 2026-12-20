@@ -66,6 +66,7 @@ jobs:
           # Bundle Gmsh binary next to HainbuchCAD.exe for conformal Tet4/Tet10 FEM meshing
           $gmshCand = @(
             (Join-Path $occtBin "gmsh.exe"),
+            (Join-Path $envRoot "bin\gmsh.exe"),
             (Join-Path $envRoot "Scripts\gmsh.exe"),
             (Join-Path $envRoot "gmsh.exe")
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -76,46 +77,7 @@ jobs:
             Write-Warning "gmsh.exe not found in conda environment -- built-in Hex8 fallback will be used"
           }
 
-          # Recursively collect all DLLs from conda occt-env\Library\bin referenced by executables
-          python -c @"
-          import os, shutil, subprocess
-          occt_bin = r'$occtBin'
-          out_dir = r'$outDir'
-          vswhere = r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-          vs = subprocess.check_output([vswhere, '-latest', '-property', 'installationPath'], text=True).strip()
-          dumpbin = None
-          for root, _, files in os.walk(os.path.join(vs, 'VC', 'Tools', 'MSVC')):
-              if 'dumpbin.exe' in files and 'Hostx64\\x64' in root:
-                  dumpbin = os.path.join(root, 'dumpbin.exe')
-                  break
-          print('dumpbin:', dumpbin)
-          avail = {f.lower(): os.path.join(occt_bin, f) for f in os.listdir(occt_bin) if f.lower().endswith('.dll')}
-          queue = [
-              os.path.join(out_dir, 'HainbuchCAD.exe'),
-              os.path.join(out_dir, 'hainbuch-mcp.exe'),
-              os.path.join(out_dir, 'hainbuch-cli.exe'),
-              os.path.join(out_dir, 'hainbuch-web.exe'),
-          ]
-          gmsh_dst = os.path.join(out_dir, 'gmsh.exe')
-          if os.path.isfile(gmsh_dst):
-              queue.append(gmsh_dst)
-          seen = set()
-          while queue:
-              cur = queue.pop(0)
-              out = subprocess.check_output([dumpbin, '/dependents', cur], text=True, errors='ignore')
-              for line in out.splitlines():
-                  tok = line.strip()
-                  if tok.lower().endswith('.dll'):
-                      k = tok.lower()
-                      if k in avail and k not in seen:
-                          seen.add(k)
-                          dst = os.path.join(out_dir, os.path.basename(avail[k]))
-                          shutil.copy2(avail[k], dst)
-                          queue.append(dst)
-          print(f'Copied {len(seen)} OCCT/Gmsh/runtime DLLs')
-          "@
-
-          # Copy official Visual Studio Redistributable CRT DLLs strictly from VC\Redist\MSVC
+          # Copy official Visual Studio Redistributable CRT DLLs strictly from VC\Redist\MSVC first
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = (& $vswhere -latest -property installationPath).Trim()
           $crtDir = Get-ChildItem -Path (Join-Path $vs "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue |
@@ -129,6 +91,149 @@ jobs:
           }
           Write-Host "Copying VC++ Redist CRT DLLs from $($crtDir.FullName)"
           Copy-Item -Path (Join-Path $crtDir.FullName "*.dll") -Destination $outDir -Force
+
+          # Recursively collect all DLLs from BOTH occt-env\Library\bin and occt-env\bin referenced by executables
+          # and strictly verify no non-Windows-OS DLL dependency of the 4 staged .exe binaries is missing from $outDir.
+          python -c @"
+          import os, shutil, subprocess
+
+          env_root = r'$envRoot'
+          out_dir = r'$outDir'
+          search_dirs = [
+              os.path.join(env_root, 'Library', 'bin'),
+              os.path.join(env_root, 'bin'),
+          ]
+
+          vswhere = r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          vs = subprocess.check_output([vswhere, '-latest', '-property', 'installationPath'], text=True).strip()
+          dumpbin = None
+          for root, _, files in os.walk(os.path.join(vs, 'VC', 'Tools', 'MSVC')):
+              if 'dumpbin.exe' in files and 'Hostx64\\x64' in root:
+                  dumpbin = os.path.join(root, 'dumpbin.exe')
+                  break
+          if not dumpbin:
+              raise SystemExit('ERROR: dumpbin.exe not found under Visual Studio VC\\Tools\\MSVC')
+          print('dumpbin:', dumpbin)
+
+          WIN_OS_DLLS = {
+              'KERNEL32', 'KERNELBASE', 'NTDLL', 'USER32', 'GDI32', 'GDIPLUS',
+              'SHELL32', 'SHLWAPI', 'SHCORE', 'ADVAPI32', 'SECHOST', 'RPCRT4',
+              'OLE32', 'OLEAUT32', 'COMBASE', 'COMDLG32', 'COMCTL32', 'IMM32',
+              'UXTHEME', 'DWMAPI', 'WS2_32', 'MSWSOCK', 'DNSAPI', 'WINHTTP',
+              'WININET', 'CRYPT32', 'NCRYPT', 'SECUR32', 'BCRYPT', 'BCRYPTPRIMITIVES',
+              'USERENV', 'AUTHZ', 'NETAPI32', 'D3D9', 'D3D11', 'D3D12',
+              'D3DCOMPILER_47', 'DXGI', 'OPENGL32', 'GLU32', 'WINMM', 'AVRT',
+              'MMDEVAPI', 'PROPSYS', 'SETUPAPI', 'CFGMGR32', 'POWRPROF', 'VERSION',
+              'DBGHELP', 'PSAPI', 'IPHLPAPI', 'PDH', 'WTSAPI32', 'USP10',
+              'DWRITE', 'D2D1', 'WINDOWSCODECS', 'WINTRUST', 'NORMALIZ',
+              'UIAUTOMATIONCORE', 'SYNCHAPI',
+          }
+          WIN_OS_PREFIXES = (
+              'API-MS-WIN-',
+              'EXT-MS-WIN-',
+              'VCRUNTIME',
+              'MSVCP',
+              'UCRTBASE',
+              'CONCRT',
+              'VCCORLIB',
+          )
+
+          def is_windows_os_dll(dll_name: str) -> bool:
+              stem = dll_name.upper()
+              if stem.endswith('.DLL'):
+                  stem = stem[:-4]
+              return stem in WIN_OS_DLLS or any(stem.startswith(p) for p in WIN_OS_PREFIXES)
+
+          def list_eager_dll_deps(pe_path: str) -> list[str]:
+              out = subprocess.check_output([dumpbin, '/dependents', pe_path], text=True, errors='ignore')
+              deps = []
+              in_delay = False
+              for line in out.splitlines():
+                  low = line.strip().lower()
+                  if 'delay load dependencies' in low:
+                      in_delay = True
+                      continue
+                  if 'summary' in low and in_delay:
+                      break
+                  if in_delay:
+                      continue
+                  tok = line.strip()
+                  if tok.lower().endswith('.dll') and ' ' not in tok:
+                      deps.append(tok)
+              return deps
+
+          avail = {}
+          for d in search_dirs:
+              if os.path.isdir(d):
+                  for f in os.listdir(d):
+                      fl = f.lower()
+                      if fl.endswith('.dll') and fl not in avail:
+                          avail[fl] = os.path.join(d, f)
+
+          core_exes = [
+              os.path.join(out_dir, 'HainbuchCAD.exe'),
+              os.path.join(out_dir, 'hainbuch-mcp.exe'),
+              os.path.join(out_dir, 'hainbuch-cli.exe'),
+              os.path.join(out_dir, 'hainbuch-web.exe'),
+          ]
+          for exe in core_exes:
+              if not os.path.isfile(exe):
+                  raise SystemExit(f'ERROR: Expected staged binary missing: {exe}')
+
+          queue = list(core_exes)
+          gmsh_dst = os.path.join(out_dir, 'gmsh.exe')
+          if os.path.isfile(gmsh_dst):
+              queue.append(gmsh_dst)
+
+          seen = set()
+          copied_count = 0
+          while queue:
+              cur = queue.pop(0)
+              for tok in list_eager_dll_deps(cur):
+                  k = tok.lower()
+                  if k in avail and k not in seen:
+                      seen.add(k)
+                      dst = os.path.join(out_dir, os.path.basename(avail[k]))
+                      if not os.path.isfile(dst):
+                          shutil.copy2(avail[k], dst)
+                          copied_count += 1
+                      queue.append(dst)
+          print(f'Copied {copied_count} OCCT/TBB/Gmsh/runtime DLLs from {search_dirs}')
+
+          # Strictly verify all 4 staged .exe binaries and their transitive bundled DLLs in out_dir
+          staged_dlls = {
+              f.lower(): os.path.join(out_dir, f)
+              for f in os.listdir(out_dir)
+              if f.lower().endswith('.dll')
+          }
+          verify_queue = list(core_exes)
+          verified = set()
+          missing_deps = []
+          while verify_queue:
+              cur = verify_queue.pop(0)
+              cur_key = os.path.abspath(cur).lower()
+              if cur_key in verified:
+                  continue
+              verified.add(cur_key)
+              cur_base = os.path.basename(cur)
+              for dep in list_eager_dll_deps(cur):
+                  dep_low = dep.lower()
+                  if dep_low in staged_dlls:
+                      verify_queue.append(staged_dlls[dep_low])
+                  elif not is_windows_os_dll(dep):
+                      missing_deps.append((cur_base, dep))
+
+          if missing_deps:
+              print(f'ERROR: Missing non-Windows-OS DLL dependencies in {out_dir}:')
+              for parent, dep in missing_deps:
+                  print(f'  ::warning::{parent} -> {dep} (NOT FOUND in {out_dir})')
+              raise SystemExit(1)
+
+          print(
+              f'Verified {len(verified)} Windows executables/DLLs via dumpbin /dependents: '
+              '0 missing non-Windows-OS DLL dependencies'
+          )
+          "@
 
           Compress-Archive -Path "$outDir\*" -DestinationPath "dist\Hainbuch-CAD-Portable-Win64.zip" -Force
 
@@ -154,7 +259,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "11.0.2"
+              $ver = "11.1.0"
             }
           }
 
@@ -278,7 +383,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.2")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.1.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -630,10 +735,11 @@ jobs:
               "libresolv.so",
               "libgcc_s.so",
               "libstdc++.so",
-              "libGL",
-              "libEGL",
-              "libGLX",
-              "libOpenGL",
+              "libGL.so",
+              "libGLX.so",
+              "libGLdispatch.so",
+              "libOpenGL.so",
+              "libEGL.so",
               "libvulkan",
               "libX11",
               "libXext",
@@ -642,7 +748,6 @@ jobs:
               "libXrandr",
               "libXfixes",
               "libXrender",
-              "libXft",
               "libXinerama",
               "libxcb",
               "libwayland",
@@ -813,6 +918,22 @@ jobs:
           MimeType=application/x-hainbuch-cad;
           EOF
 
+          cat > "$STAGE/hainbuch-cad.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+            <mime-type type="application/x-hainbuch-cad">
+              <comment>Hainbuch CAD Document</comment>
+              <comment xml:lang="de">Hainbuch CAD Dokument</comment>
+              <sub-class-of type="application/json"/>
+              <glob pattern="*.hcad"/>
+              <glob pattern="*.hcpart"/>
+              <glob pattern="*.hcasm"/>
+              <glob pattern="*.hcdrw"/>
+              <glob pattern="*.hcproj"/>
+            </mime-type>
+          </mime-info>
+          EOF
+
           cat > "$STAGE/install-desktop.sh" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -821,9 +942,13 @@ jobs:
           XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
           APPS_DIR="$XDG_DATA_DIR/applications"
           ICON_DIR="$XDG_DATA_DIR/icons/hicolor/512x512/apps"
+          MIME_DIR="$XDG_DATA_DIR/mime/packages"
 
-          mkdir -p "$APPS_DIR" "$ICON_DIR"
+          mkdir -p "$APPS_DIR" "$ICON_DIR" "$MIME_DIR"
           cp -f "$INSTALL_DIR/HainbuchCAD.png" "$ICON_DIR/hainbuch-cad.png"
+          if [[ -f "$INSTALL_DIR/hainbuch-cad.xml" ]]; then
+            cp -f "$INSTALL_DIR/hainbuch-cad.xml" "$MIME_DIR/hainbuch-cad.xml"
+          fi
 
           cat > "$APPS_DIR/hainbuch-cad.desktop" <<DESKTOP
           [Desktop Entry]
@@ -839,6 +964,9 @@ jobs:
           DESKTOP
 
           chmod +x "$APPS_DIR/hainbuch-cad.desktop"
+          if command -v update-mime-database >/dev/null 2>&1; then
+            update-mime-database "$XDG_DATA_DIR/mime" >/dev/null 2>&1 || true
+          fi
           if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
           fi
@@ -847,6 +975,7 @@ jobs:
           fi
 
           echo "Installed desktop entry: $APPS_DIR/hainbuch-cad.desktop"
+          echo "Installed MIME package:  $MIME_DIR/hainbuch-cad.xml"
           echo "Installed 512x512 icon:  $ICON_DIR/hainbuch-cad.png"
           EOF
           chmod +x "$STAGE/install-desktop.sh"
@@ -886,7 +1015,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.2")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.1.0")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
@@ -895,12 +1024,14 @@ jobs:
             "$DEB_ROOT/opt/hainbuch-cad" \
             "$DEB_ROOT/usr/bin" \
             "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/mime/packages" \
             "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
           cp -a "$STAGE/." "$DEB_ROOT/opt/hainbuch-cad/"
           for tool in hainbuch-cad hainbuch-mcp hainbuch-cli hainbuch-web; do
             ln -sf "/opt/hainbuch-cad/$tool" "$DEB_ROOT/usr/bin/$tool"
           done
           cp "$STAGE/HainbuchCAD.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/hainbuch-cad.png"
+          cp "$STAGE/hainbuch-cad.xml" "$DEB_ROOT/usr/share/mime/packages/hainbuch-cad.xml"
           cat > "$DEB_ROOT/usr/share/applications/hainbuch-cad.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
@@ -918,7 +1049,7 @@ jobs:
           Section: science
           Priority: optional
           Architecture: amd64
-          Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libwayland-client0, libgl1 | libvulkan1
+          Depends: libc6 (>= 2.35), libstdc++6, libx11-6, libgl1, libglu1-mesa, libxft2, libfontconfig1, libfreetype6
           Maintainer: Hainbuch CAD Contributors <noreply@github.com>
           Description: Cross-Platform Parametric 3D Mechanical CAD (Rust + OpenCASCADE)
            Native parametric 3D mechanical CAD with B-Rep kernel, 2D/3D sketching,
@@ -926,6 +1057,17 @@ jobs:
            Multiphysics FEM (Static/Thermal/Elastoplastic/NLGEOM/N-Body Contact),
            STEP AP242 Semantic PMI, Offline Web CAD, and 33-tool AI-Agent MCP Server.
           EOF
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          update-mime-database /usr/share/mime || true
+          update-desktop-database /usr/share/applications || true
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+          fi
+          exit 0
+          EOF
+          chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
           dpkg-deb --build --root-owner-group "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
           ls -lh dist/Hainbuch-CAD-Linux-x86_64.deb
 

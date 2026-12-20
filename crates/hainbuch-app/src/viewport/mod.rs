@@ -24,7 +24,7 @@ pub use picking::{
     pick_sketch_plane_target, plane_target_of, project_world_to_viewport, PlaneTarget,
     SketchPlaneHover,
 };
-pub use pmi_overlay::{build_3d_pmi_anchors, draw_3d_pmi_overlay};
+pub use pmi_overlay::{build_3d_pmi_anchors_with_hints, draw_3d_pmi_overlay};
 pub use renderer::{
     build_cosmetic_thread_rings, build_culled_lod_assembly_batches, CadGpuResources,
     CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats, PlaneRenderItem,

@@ -96,6 +96,19 @@ pub fn apply_rollback_limit(doc: &mut PartDocument, limit: usize) -> bool {
     }
 }
 
+/// Applies a rollback bar change with an atomic Undo snapshot, marks `ctrl.dirty = true`, and rebuilds.
+pub fn apply_rollback_with_undo(ctrl: &mut DocumentController, limit: usize) -> bool {
+    let pre_snapshot = ctrl.doc.clone();
+    if apply_rollback_limit(&mut ctrl.doc, limit) {
+        ctrl.push_undo_snapshot_labeled(pre_snapshot, "Rollback-Leiste verschieben");
+        ctrl.dirty = true;
+        ctrl.rebuild();
+        true
+    } else {
+        false
+    }
+}
+
 /// Moves a feature with DAG validation, pushing an Undo snapshot ONLY when the move succeeds.
 pub fn try_move_feature_with_undo(
     ctrl: &mut DocumentController,
@@ -389,25 +402,22 @@ pub fn draw_feature_manager_contents(
             .add_enabled(current_limit > 0, egui::Button::new("<").small())
             .on_hover_text("Ein Feature zurueckrollen")
             .clicked()
-            && apply_rollback_limit(&mut ctrl.doc, current_limit - 1)
         {
-            ctrl.rebuild_no_autosave();
+            let _ = apply_rollback_with_undo(ctrl, current_limit - 1);
         }
         if ui
             .add_enabled(current_limit < total, egui::Button::new(">").small())
             .on_hover_text("Ein Feature vorrollen")
             .clicked()
-            && apply_rollback_limit(&mut ctrl.doc, current_limit + 1)
         {
-            ctrl.rebuild_no_autosave();
+            let _ = apply_rollback_with_undo(ctrl, current_limit + 1);
         }
         if ui
             .add_enabled(current_limit < total, egui::Button::new("Ende").small())
             .on_hover_text("Rollback-Leiste ans Ende setzen")
             .clicked()
-            && apply_rollback_limit(&mut ctrl.doc, total)
         {
-            ctrl.rebuild_no_autosave();
+            let _ = apply_rollback_with_undo(ctrl, total);
         }
         ui.label(
             RichText::new(format!("{current_limit}/{total}"))
@@ -1014,8 +1024,7 @@ pub fn draw_feature_manager_contents(
 
     // Apply deferred tree mutations atomically
     if let Some(lim) = new_rollback_limit {
-        if apply_rollback_limit(&mut ctrl.doc, lim) {
-            ctrl.rebuild_no_autosave();
+        if apply_rollback_with_undo(ctrl, lim) {
             let shown = ctrl.doc.rollback_count.unwrap_or(total);
             action =
                 FeatureTreeAction::Toast(format!("Rollback-Leiste auf {shown}/{total} gesetzt"));
@@ -1527,5 +1536,23 @@ mod tests {
             err.is_err(),
             "DAG must block moving ExtrudeBoss before its sketch"
         );
+    }
+
+    #[test]
+    fn rollback_bar_drag_pushes_undo_and_marks_controller_dirty() {
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        ctrl.dirty = false;
+        assert!(!ctrl.undo.can_undo());
+
+        assert!(apply_rollback_with_undo(&mut ctrl, 2));
+        assert_eq!(ctrl.doc.rollback_count, Some(2));
+        assert!(ctrl.dirty, "dragging rollback bar must mark document dirty");
+        assert!(
+            ctrl.undo.can_undo(),
+            "dragging rollback bar must push an Undo snapshot"
+        );
+
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.rollback_count, None);
     }
 }

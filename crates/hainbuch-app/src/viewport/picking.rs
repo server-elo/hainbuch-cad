@@ -120,7 +120,9 @@ pub fn pick_sketch_plane_target(
         match (mesh_hit, plane_hit) {
             (None, Some(_)) => true,
             (Some(mh), Some(ph)) => {
-                let mesh_t = (mh.hit_point - camera.eye()).length();
+                let aspect = viewport_w / viewport_h.max(1.0);
+                let (ray_o, ray_d) = camera.screen_ray(u, v, aspect);
+                let mesh_t = (mh.hit_point - ray_o).dot(ray_d);
                 ph.on_border && ph.t <= mesh_t + 0.25
             }
             _ => false,
@@ -798,5 +800,43 @@ mod tests {
             SelectionFilter::All,
         )
         .is_none());
+    }
+
+    #[test]
+    fn orthographic_plane_border_in_front_of_solid_picks_plane_accurately() {
+        use crate::viewport::ProjectionMode;
+        use hainbuch_kernel::BrepSolid;
+
+        // Solid box located BEHIND Front plane (Z in [-40, -10]) spanning X=[-80,80], Y=[-80,80]
+        let bx = BrepSolid::make_box([160.0, 160.0, 30.0], [-80.0, -80.0, -40.0]).expect("box");
+        let mesh = std::sync::Arc::new(bx.tessellate(0.25, 0.25));
+        let bvh = MeshBvh::build(&mesh, 1);
+
+        let doc = hainbuch_core::PartDocument::empty("OrthoPlanePick");
+        let out = doc.rebuild(0.25);
+        let eff = effective_viewport_planes(&out.resolved_planes, true, true, None);
+
+        // Orthographic Front camera looking along -Z with plane_half_size = 50 (so border at X=50 is in front of solid Z=-10)
+        let mut cam = OrbitCamera::default();
+        cam.set_standard_view(StandardView::Front);
+        cam.projection = ProjectionMode::Orthographic;
+        cam.distance = 220.0;
+
+        let vp = cam.view_proj(800.0 / 600.0);
+        let border_px = project_world_to_viewport(vp, Vec3::new(50.0, 0.0, 0.0), 800.0, 600.0)
+            .expect("project Front plane right border");
+        let u = border_px.x / 800.0;
+        let v = border_px.y / 600.0;
+
+        let (hover, cnt) =
+            pick_sketch_plane_target(&mesh, &bvh, &eff, 50.0, &cam, u, v, 800.0, 600.0, 0, false);
+        assert!(cnt >= 1);
+        assert_eq!(
+            hover,
+            Some(SketchPlaneHover::Plane(PlaneTarget::Standard(
+                hainbuch_core::BasePlane::Front
+            ))),
+            "orthographic ray hitting Front plane border at Z=0 in front of solid at Z=-10 must pick Front plane"
+        );
     }
 }

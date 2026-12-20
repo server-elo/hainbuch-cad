@@ -560,7 +560,17 @@ pub fn recognize_brep_features(
                 } else {
                     face.area_mm2.sqrt()
                 };
-                if (0.05..=20.0).contains(&width_mm) {
+                let max_bevel_nb_area = bevel_neighbors
+                    .iter()
+                    .map(|(area, _)| *area)
+                    .fold(0.0_f64, f64::max);
+                // Primary walls of hexagonal/octagonal prisms (e.g. 60° hex heads, nuts, Allen sockets)
+                // meet adjacent primary walls of equal area (`face.area_mm2 ~ max_bevel_nb_area`),
+                // whereas true edge/corner bevel chamfers are strictly smaller than the parent faces
+                // they truncate.
+                let is_primary_prism_wall =
+                    max_bevel_nb_area > 0.0 && face.area_mm2 >= 0.72 * max_bevel_nb_area;
+                if (0.05..=20.0).contains(&width_mm) && !is_primary_prism_wall {
                     // Use the real bevel angle measured against the primary (largest-area) neighbor
                     // face rather than averaging complementary angles (which always collapses to 45 deg!).
                     let real_angle = bevel_neighbors
@@ -1140,6 +1150,38 @@ mod tests {
             "fillet recognition must be translation-invariant (orig={}, shifted={})",
             rep_orig.fillets.len(),
             rep_shifted.fillets.len()
+        );
+
+        // Regular 60° hexagonal prism (e.g. M10 hex head / nut s = 16 mm) must NOT have its
+        // 6 equal-area primary vertical walls misclassified as bevel chamfers!
+        let mut hex_doc = PartDocument::empty("HexPrismNoFakeChamfers");
+        let mut sk_hex = Sketch2D::new();
+        let r_circ = 16.0 / 3.0_f64.sqrt();
+        sk_hex.add_polygon(0.0, 0.0, r_circ, 6, false);
+        let hid = hex_doc.push_feature(
+            "HexSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_hex,
+            },
+        );
+        hex_doc.push_feature(
+            "HexBody",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: hid,
+                depth_mm: 8.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let hout = hex_doc.rebuild(0.25);
+        let hsolid = hout.solid.as_ref().expect("hex prism solid");
+        let hrep = recognize_brep_features(hsolid, &hout.mesh, &[]);
+        assert!(
+            hrep.chamfers.is_empty(),
+            "60° hex prism primary side walls must not be tagged as chamfers: {:?}",
+            hrep.chamfers
         );
     }
 }

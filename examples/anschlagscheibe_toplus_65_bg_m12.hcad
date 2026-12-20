@@ -1,0 +1,255 @@
+{
+  "schema_version": 2,
+  "name": "Anschlagscheibe_TOPlus_65_BG_M12",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze_Anschlagscheibe_D88",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 44.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Scheibenkoerper_D88x7",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 1,
+          "depth_mm": 7.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Skizze_Plananschlagbund_D36",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 7.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 18.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Plananschlagbund_E54_D36x1",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 3,
+          "depth_mm": 1.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Anschlaggewinde_BG_M12",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 8.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 0.0,
+          "diameter_mm": 10.2,
+          "depth_mm": 10.0,
+          "through_all": true,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M12",
+          "countersink_dia_mm": 13.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Skizze_Spuelbohrungen_3xD12_LK56",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 7.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 28.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 6.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -14.0,
+                  "y": 24.2487,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 6.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -14.0,
+                  "y": -24.2487,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 6.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 7,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Kuehlmittel_Spuelbohrungen_3xD12",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 6,
+          "depth_mm": 8.0,
+          "through_all": true,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [],
+  "parameter_bindings": [],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "next_id": 8,
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 95.0,
+      "y_mm": 150.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Parallelism",
+      "tolerance_mm": 0.005,
+      "datum": "A",
+      "note": "Plananschlagbund E=54 mm parallel zur Auflageflaeche"
+    },
+    {
+      "symbol": "Perpendicularity",
+      "tolerance_mm": 0.01,
+      "datum": "A",
+      "note": "Anschlaggewinde BG=M12 rechtwinklig zur Plananlage"
+    }
+  ]
+}

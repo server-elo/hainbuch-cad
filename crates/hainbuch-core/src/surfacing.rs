@@ -73,18 +73,49 @@ pub fn loft_surface_sheet(
         });
     }
     let outer = BrepSolid::loft_circles(plane, heights, outer_radii, ruled)?;
-    let inner_radii: Vec<f64> = outer_radii
+    let base_inner: Vec<f64> = outer_radii
         .iter()
         .map(|&r| (r - wall_thickness_mm).max(0.2))
         .collect();
-    let h_min = heights.first().copied().unwrap_or(0.0);
-    let h_max = heights.last().copied().unwrap_or(10.0);
+    let mut inner_radii = base_inner.clone();
     let mut inner_heights = heights.to_vec();
-    if let Some(first) = inner_heights.first_mut() {
-        *first = h_min - 1.0;
-    }
-    if let Some(last) = inner_heights.last_mut() {
-        *last = h_max + 1.0;
+    let n = heights.len().min(base_inner.len());
+    if n >= 2 {
+        let dir = if heights[n - 1] >= heights[0] {
+            1.0
+        } else {
+            -1.0
+        };
+        let dh0 = heights[1] - heights[0];
+        let slope0 = if dh0.abs() > 1e-9 {
+            (base_inner[1] - base_inner[0]) / dh0
+        } else {
+            0.0
+        };
+        // Limit extension distance if steep outward taper would drive extrapolated radius <= 0.2
+        let mut ext0 = 1.0_f64;
+        if slope0 * (-dir) < -1e-9 {
+            let max_ext = ((base_inner[0] - 0.25) / (slope0 * dir).abs()).max(0.05);
+            ext0 = ext0.min(max_ext);
+        }
+        let new_h0 = heights[0] - dir * ext0;
+        inner_heights[0] = new_h0;
+        inner_radii[0] = (base_inner[0] + slope0 * (new_h0 - heights[0])).max(0.2);
+
+        let dh1 = heights[n - 1] - heights[n - 2];
+        let slope1 = if dh1.abs() > 1e-9 {
+            (base_inner[n - 1] - base_inner[n - 2]) / dh1
+        } else {
+            0.0
+        };
+        let mut ext1 = 1.0_f64;
+        if slope1 * dir < -1e-9 {
+            let max_ext = ((base_inner[n - 1] - 0.25) / (slope1 * dir).abs()).max(0.05);
+            ext1 = ext1.min(max_ext);
+        }
+        let new_hn = heights[n - 1] + dir * ext1;
+        inner_heights[n - 1] = new_hn;
+        inner_radii[n - 1] = (base_inner[n - 1] + slope1 * (new_hn - heights[n - 1])).max(0.2);
     }
     let inner = BrepSolid::loft_circles(plane, &inner_heights, &inner_radii, ruled)?;
     outer.cut(&inner)
@@ -137,5 +168,22 @@ mod tests {
         .expect("loft sheet");
         assert!(shroud.validate_geometry_report().is_valid);
         assert!(shroud.mass_properties().volume_mm3 > 1000.0);
+
+        // 4. Tapered cone ruled loft_surface_sheet must extrapolate inner_radii linearly so
+        //    volume matches exact analytical hollow frustum within 0.5% (no end-clamping barrel kink!)
+        let cone = loft_surface_sheet(PlaneFrame::top(), &[0.0, 20.0], &[30.0, 15.0], 2.0, true)
+            .expect("tapered cone sheet");
+        let v_outer =
+            (std::f64::consts::PI * 20.0 / 3.0) * (30.0 * 30.0 + 30.0 * 15.0 + 15.0 * 15.0);
+        let v_inner =
+            (std::f64::consts::PI * 20.0 / 3.0) * (28.0 * 28.0 + 28.0 * 13.0 + 13.0 * 13.0);
+        let expected_vol = v_outer - v_inner;
+        let actual_vol = cone.mass_properties().volume_mm3;
+        assert!(
+            ((actual_vol - expected_vol) / expected_vol).abs() < 0.005,
+            "Cone loft_surface_sheet volume {:.1} must match exact extrapolated frustum {:.1} within 0.5%",
+            actual_vol,
+            expected_vol
+        );
     }
 }

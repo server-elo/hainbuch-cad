@@ -1854,4 +1854,216 @@ mod tests {
         );
         assert!(tens_res.transmitted_normal_force_n < 1e-3);
     }
+
+    #[test]
+    fn concentric_cylindrical_clearance_fit_has_zero_ghost_press_fit_and_multibody_respects_g0_and_nan(
+    ) {
+        // Build two concentric annular rings (inner shaft r=6..10.00 mm, outer sleeve r=10.05..14 mm)
+        // with staggered angular node positions AND interior radial layers (nr=2) so interior nodes
+        // lie within contact_tolerance_mm = 3.0 mm of the mating surface!
+        let make_annulus_tet4 =
+            |r_in: f64, r_out: f64, z_len: f64, n_theta: usize, nr: usize, phase_rad: f64| {
+                let nz = 2usize;
+                let mut nodes = Vec::new();
+                let idx = |ir: usize, it: usize, iz: usize| {
+                    (ir * n_theta + (it % n_theta)) * (nz + 1) + iz
+                };
+                for ir in 0..=nr {
+                    let r = r_in + (r_out - r_in) * (ir as f64) / (nr as f64);
+                    for it in 0..n_theta {
+                        let th =
+                            phase_rad + 2.0 * std::f64::consts::PI * (it as f64) / (n_theta as f64);
+                        for iz in 0..=nz {
+                            let z = z_len * (iz as f64) / (nz as f64);
+                            nodes.push([r * th.cos(), r * th.sin(), z]);
+                        }
+                    }
+                }
+                let mut tets = Vec::new();
+                for ir in 0..nr {
+                    for it in 0..n_theta {
+                        for iz in 0..nz {
+                            let n000 = idx(ir, it, iz);
+                            let n100 = idx(ir + 1, it, iz);
+                            let n110 = idx(ir + 1, it + 1, iz);
+                            let n010 = idx(ir, it + 1, iz);
+                            let n001 = idx(ir, it, iz + 1);
+                            let n101 = idx(ir + 1, it, iz + 1);
+                            let n111 = idx(ir + 1, it + 1, iz + 1);
+                            let n011 = idx(ir, it + 1, iz + 1);
+                            tets.push([n000, n100, n110, n111]);
+                            tets.push([n000, n110, n010, n111]);
+                            tets.push([n000, n010, n011, n111]);
+                            tets.push([n000, n011, n001, n111]);
+                            tets.push([n000, n001, n101, n111]);
+                            tets.push([n000, n101, n100, n111]);
+                        }
+                    }
+                }
+                (nodes, tets)
+            };
+
+        let (shaft_nodes, shaft_tets) = make_annulus_tet4(6.0, 10.00, 12.0, 16, 2, 0.0);
+        // Staggered phase by half a facet (pi / 16) + radial clearance +0.05 mm!
+        let (bore_nodes, bore_tets) =
+            make_annulus_tet4(10.05, 14.0, 12.0, 16, 2, std::f64::consts::PI / 16.0);
+        let fixed_bore: Vec<usize> = bore_nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[2] < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let fixed_shaft_z0: Vec<(usize, usize, usize)> = shaft_nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[2] < 1e-6)
+            .flat_map(|(i, _)| {
+                [
+                    (1usize, i, 0usize),
+                    (1usize, i, 1usize),
+                    (1usize, i, 2usize),
+                ]
+            })
+            .collect();
+
+        let clear_res = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![
+                ContactBodyMesh {
+                    name: "OuterSleeve".into(),
+                    nodes_mm: bore_nodes,
+                    tets: bore_tets,
+                    youngs_modulus_mpa: 210_000.0,
+                    poissons_ratio: 0.3,
+                    yield_strength_mpa: 650.0,
+                },
+                ContactBodyMesh {
+                    name: "InnerShaft".into(),
+                    nodes_mm: shaft_nodes,
+                    tets: shaft_tets,
+                    youngs_modulus_mpa: 210_000.0,
+                    poissons_ratio: 0.3,
+                    yield_strength_mpa: 650.0,
+                },
+            ],
+            contact_mode: ContactMode::FrictionlessCompressionOnly,
+            contact_tolerance_mm: 3.0,
+            fixed_body_index: 0,
+            fixed_nodes: fixed_bore,
+            fixed_dofs: fixed_shaft_z0,
+            loaded_body_index: 1,
+            nodal_forces_n: vec![],
+            bolt_pretension_n: 0.0,
+        })
+        .expect("concentric clearance fit solve");
+        assert_eq!(
+            clear_res.total_active_pairs, 0,
+            "Concentric +0.05 mm clearance fit must have 0 ghost press-fit active pairs, got {}",
+            clear_res.total_active_pairs
+        );
+        assert!(
+            clear_res.total_transmitted_normal_force_n < 1e-3,
+            "Ghost press-fit force must be 0, got {:.2} N",
+            clear_res.total_transmitted_normal_force_n
+        );
+
+        // 2-body solve_multibody_contact_fem: reject NaN friction_mu & respect initial g0 > 0
+        let (na, ta) = make_box_tet4_mesh(10.0, 10.0, 10.0, 1, 1, 1);
+        let (mut nb, tb) = make_box_tet4_mesh(10.0, 10.0, 10.0, 1, 1, 1);
+        for p in &mut nb {
+            p[1] += 10.25; // +0.25 mm initial separation gap!
+        }
+        let fix_a: Vec<usize> = na
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1] < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let top_b: Vec<usize> = nb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1] > 20.0)
+            .map(|(i, _)| i)
+            .collect();
+        let nan_err = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: ContactBodyMesh {
+                name: "A".into(),
+                nodes_mm: na.clone(),
+                tets: ta.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            body_b: ContactBodyMesh {
+                name: "B".into(),
+                nodes_mm: nb.clone(),
+                tets: tb.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            contact_mode: ContactMode::FrictionalCompressionOnly {
+                friction_mu: f64::NAN,
+            },
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.5,
+            contact_area_mm2: 100.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: vec![],
+        });
+        assert!(nan_err.is_err(), "NaN friction_mu must be rejected");
+
+        // Downward force small enough that u_y < 0.25 mm gap -> stays separated (0 active pairs)!
+        let rollers_b: Vec<(usize, usize)> = nb
+            .iter()
+            .enumerate()
+            .flat_map(|(i, _)| [(i, 0usize), (i, 2usize)])
+            .collect();
+        let g0_res = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: ContactBodyMesh {
+                name: "A".into(),
+                nodes_mm: na.clone(),
+                tets: ta.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            body_b: ContactBodyMesh {
+                name: "B".into(),
+                nodes_mm: nb,
+                tets: tb,
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            contact_mode: ContactMode::FrictionlessCompressionOnly,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.5,
+            contact_area_mm2: 100.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: rollers_b,
+            nodal_forces_b_n: top_b.iter().map(|&i| (i, [0.0, 10.0, 0.0])).collect(),
+        })
+        .expect("separated multibody solve");
+        assert_eq!(g0_res.active_contact_pairs, 0);
+
+        // NaN tangent_modulus_mpa in solve_elastoplastic_fem MUST be rejected!
+        let ep_nan = solve_elastoplastic_fem(&ElastoplasticInput {
+            nodes_mm: na,
+            tets: ta,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.3,
+            yield_strength_mpa: 300.0,
+            tangent_modulus_mpa: f64::NAN,
+            fixed_nodes: fix_a,
+            fixed_dofs: vec![],
+            nodal_forces_n: vec![(4, [0.0, 1000.0, 0.0])],
+            num_load_steps: 2,
+        });
+        assert!(ep_nan.is_err(), "NaN tangent_modulus_mpa must be rejected");
+    }
 }

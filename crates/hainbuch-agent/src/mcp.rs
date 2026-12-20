@@ -92,6 +92,7 @@ impl McpServer {
                 match (doc_ok, asm_ok) {
                     (Ok(()), Ok(())) => {
                         self.session.doc = env.doc;
+                        self.session.history = hainbuch_core::UndoHistory::default();
                         self.session.clear_auxiliary_session_caches();
                         if let Some(asm) = env.assembly {
                             self.session.last_assembly = Some(asm);
@@ -111,15 +112,30 @@ impl McpServer {
                     }
                 }
             }
-        } else if let Ok(seq) = live_sync::publish_to(
-            &path,
-            LiveSyncSource::Mcp,
-            "mcp_preload",
-            true,
-            &self.session.doc,
-            0,
-        ) {
-            self.last_live_seq = seq;
+        } else {
+            let publish_res = if let Some(ref asm) = self.session.last_assembly {
+                live_sync::publish_assembly_to(
+                    &path,
+                    LiveSyncSource::Mcp,
+                    "mcp_preload",
+                    true,
+                    &self.session.doc,
+                    asm,
+                    0,
+                )
+            } else {
+                live_sync::publish_to(
+                    &path,
+                    LiveSyncSource::Mcp,
+                    "mcp_preload",
+                    true,
+                    &self.session.doc,
+                    0,
+                )
+            };
+            if let Ok(seq) = publish_res {
+                self.last_live_seq = seq;
+            }
         }
         self.live_sync_path = Some(path);
         self
@@ -135,40 +151,44 @@ impl McpServer {
         // Only pull edits originating from the desktop GUI so concurrent MCP processes do not fight each other
         let from_gui = env.source == LiveSyncSource::Gui;
         if from_gui && env.seq > self.last_live_seq {
-            if let Some(mut asm) = env.assembly {
-                if let Err(e) = self
-                    .session
-                    .canonicalize_assembly_paths_in_place(&mut asm, None)
-                {
+            if let Err(e) = self
+                .session
+                .canonicalize_part_paths_in_place(&mut env.doc, None)
+            {
+                eprintln!(
+                    "[hainbuch-mcp] Ignored live GUI part sync due to workspace sandbox violation: {e}"
+                );
+                self.last_live_seq = env.seq;
+                return;
+            }
+            if let Some(ref mut asm) = env.assembly {
+                if let Err(e) = self.session.canonicalize_assembly_paths_in_place(asm, None) {
                     eprintln!(
                         "[hainbuch-mcp] Ignored live GUI assembly sync due to workspace sandbox violation: {e}"
                     );
                     self.last_live_seq = env.seq;
                     return;
                 }
-                self.session.last_assembly = Some(asm);
-                self.session.clear_assembly_build_cache();
-            } else {
-                if let Err(e) = self
-                    .session
-                    .canonicalize_part_paths_in_place(&mut env.doc, None)
-                {
-                    eprintln!(
-                        "[hainbuch-mcp] Ignored live GUI part sync due to workspace sandbox violation: {e}"
-                    );
-                    self.last_live_seq = env.seq;
-                    return;
-                }
-                self.session.doc = env.doc;
-                self.session.clear_auxiliary_session_caches();
-                self.session.cache = RebuildCache::default();
-                self.session.rebuild();
             }
+            self.session.doc = env.doc;
+            self.session.history = hainbuch_core::UndoHistory::default();
+            self.session.clear_auxiliary_session_caches();
+            if let Some(asm) = env.assembly {
+                self.session.last_assembly = Some(asm);
+            }
+            self.session.cache = RebuildCache::default();
+            self.session.rebuild();
             self.last_live_seq = env.seq;
         }
     }
 
-    fn publish_live_sync_after_tool(&mut self, tool_name: &str, arguments: &Value, is_error: bool) {
+    fn publish_live_sync_after_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &Value,
+        is_error: bool,
+        had_assembly_before: bool,
+    ) {
         let Some(ref path) = self.live_sync_path else {
             return;
         };
@@ -182,28 +202,57 @@ impl McpServer {
         {
             return;
         }
-        let opened_hcasm = tool_name == "cad_open"
-            && arguments
+        let open_path_lower = if tool_name == "cad_open" {
+            arguments
                 .get("path")
                 .and_then(|v| v.as_str())
-                .map(|p| p.to_ascii_lowercase().ends_with(".hcasm"))
-                .unwrap_or(false);
+                .map(|p| p.to_ascii_lowercase())
+        } else {
+            None
+        };
+        let opened_with_assembly = tool_name == "cad_open" && self.session.last_assembly.is_some();
         let toolbox_assembly_add = tool_name == "cad_toolbox"
             && arguments
                 .get("action")
                 .and_then(|v| v.as_str())
-                .map(|a| a.eq_ignore_ascii_case("add_to_assembly"))
-                .unwrap_or(false);
-        if tool_name == "cad_assembly_run" || opened_hcasm || toolbox_assembly_add {
+                .is_some_and(|a| a.eq_ignore_ascii_case("add_to_assembly"));
+        let motion_study_mutated = tool_name == "cad_motion_study" && {
+            let explicit_mode = arguments
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase());
+            match explicit_mode.as_deref() {
+                Some("active" | "inspect") => false,
+                Some(_) => true,
+                None => arguments.get("components").is_some() || !had_assembly_before,
+            }
+        };
+        if tool_name == "cad_assembly_run"
+            || opened_with_assembly
+            || toolbox_assembly_add
+            || motion_study_mutated
+        {
             if let Some(ref asm) = self.session.last_assembly {
-                let event_label = if opened_hcasm {
-                    "cad_open:hcasm".to_string()
+                let event_label = if opened_with_assembly {
+                    if open_path_lower
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with(".hcasm"))
+                    {
+                        "cad_open:hcasm".to_string()
+                    } else if open_path_lower
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with(".hcproj"))
+                    {
+                        "cad_open:hcproj".to_string()
+                    } else {
+                        "cad_open:assembly".to_string()
+                    }
                 } else if toolbox_assembly_add {
                     "cad_toolbox:add_to_assembly".to_string()
                 } else if let Some(mode) = arguments.get("mode").and_then(|v| v.as_str()) {
-                    format!("cad_assembly_run:{mode}")
+                    format!("{tool_name}:{mode}")
                 } else {
-                    "cad_assembly_run".to_string()
+                    tool_name.to_string()
                 };
                 match live_sync::publish_assembly_to(
                     path,
@@ -404,19 +453,29 @@ impl McpServer {
                     }
                 };
                 let skip_live_pull = matches!(tool_name, "cad_new_part" | "cad_open")
-                    || (tool_name == "cad_assembly_run"
+                    || (matches!(tool_name, "cad_assembly_run" | "cad_motion_study")
                         && matches!(
                             arguments.get("mode").and_then(|v| v.as_str()),
-                            Some("open" | "sample_chuck" | "sample" | "chuck")
+                            Some("open" | "sample_chuck" | "sample" | "chuck" | "custom")
                         ))
                     || (tool_name == "cad_assembly_run"
                         && arguments.get("mode").is_none()
-                        && arguments.get("path").is_some());
+                        && (arguments.get("path").is_some()
+                            || arguments.get("components").is_some()))
+                    || (tool_name == "cad_motion_study"
+                        && arguments.get("mode").is_none()
+                        && arguments.get("components").is_some());
                 if !skip_live_pull {
                     self.pull_live_sync_if_newer();
                 }
+                let had_assembly_before = self.session.last_assembly.is_some();
                 let res = self.session.call_tool(tool_name, &arguments);
-                self.publish_live_sync_after_tool(tool_name, &arguments, res.is_error);
+                self.publish_live_sync_after_tool(
+                    tool_name,
+                    &arguments,
+                    res.is_error,
+                    had_assembly_before,
+                );
                 let mut content = vec![json!({
                     "type": "text",
                     "text": serde_json::to_string_pretty(&res.payload).unwrap_or_else(|_| "{}".into()),
@@ -511,32 +570,160 @@ impl McpServer {
 fn add_feature_schema_properties() -> Value {
     let mut props = serde_json::Map::new();
     let core_props = json!({
-        "type": { "type": "string" },
+        "type": {
+            "type": "string",
+            "enum": [
+                "extrude_boss",
+                "extrude_cut",
+                "revolve_boss",
+                "revolve_cut",
+                "sweep_profile",
+                "hole_wizard",
+                "circular_hole_pattern",
+                "fillet",
+                "chamfer",
+                "asymmetric_chamfer",
+                "shell",
+                "loft_conic",
+                "multi_sketch_loft",
+                "mirror_body",
+                "mirror",
+                "sweep_pipe",
+                "sketch_3d",
+                "draft",
+                "linear_pattern",
+                "circular_body_pattern",
+                "rib",
+                "ref_axis",
+                "ref_point",
+                "boolean_combine",
+                "import_step",
+                "thread",
+                "knurl",
+                "groove",
+                "text_engrave",
+                "thicken_surface",
+                "fill_patch",
+                "surface_knit",
+                "knit_surface",
+                "ruled_surface",
+                "surface_trim",
+                "surface_extend",
+                "boundary_patch_g2",
+                "g2_patch",
+                "guide_loft",
+                "curve_driven_pattern",
+                "weldment_frame",
+                "weldment",
+                "pipe_routing",
+                "pipe_route",
+                "sheet_base_flange",
+                "sheet_edge_flange",
+                "sheet_unfold",
+                "library_item"
+            ],
+            "description": "3D CAD feature kind to append to the active part"
+        },
         "name": { "type": "string" },
         "sketch_id": { "type": "integer" },
-        "face_id": { "type": "integer", "description": "Target face ID for thread, knurl, groove, or library_item" },
+        "sketch_ids": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "description": "Ordered 2D sketch feature IDs (>= 2) for type='multi_sketch_loft'" },
+        "face_id": { "type": "integer", "description": "Target 1-based B-Rep face ID for thread, knurl, groove, text_engrave, thicken_surface, surface_extend, or library_item" },
         "item_id": { "type": "string", "description": "DIN/ISO Design Library template ID for type='library_item' (din6885_keyway, din3771_oring_groove, din76_thread_undercut, iso4762_m8_cbore, iso4762_m10_cbore, bolt_circle_6x_m8, din82_knurl_rge08)" },
+        "path": { "type": "string", "description": "Sandbox-validated CAD file path (.step/.stp/.iges/.brep/.stl) for type='import_step'" },
         "depth_mm": { "type": "number" },
         "angle_deg": { "type": "number" },
         "radius_mm": { "type": "number" },
         "radius_end_mm": { "type": "number", "description": "Optional end radius for variable-radius fillet (radius_mm -> radius_end_mm)" },
-        "distance_mm": { "type": "number" },
-        "dist1_mm": { "type": "number" },
-        "dist2_mm": { "type": "number" },
+        "distance_mm": { "type": "number", "description": "Chamfer distance in mm for type='chamfer' or extension length in mm for type='surface_extend'" },
+        "dist1_mm": { "type": "number", "description": "First chamfer distance in mm for type='asymmetric_chamfer' (alias: d1_mm)" },
+        "dist2_mm": { "type": "number", "description": "Second chamfer distance in mm for type='asymmetric_chamfer' (alias: d2_mm)" },
+        "d1_mm": { "type": "number", "description": "Alias for dist1_mm in type='asymmetric_chamfer'" },
+        "d2_mm": { "type": "number", "description": "Alias for dist2_mm in type='asymmetric_chamfer'" },
         "thickness_mm": { "type": "number" },
         "face_thickness_overrides": { "type": "array", "items": { "type": "object", "properties": { "face_id": { "type": "integer" }, "thickness_mm": { "type": "number" } }, "required": ["face_id", "thickness_mm"] }, "description": "Optional per-face wall thickness overrides for Multi-Thickness Shell" },
         "diameter_mm": { "type": "number" },
+        "x_mm": { "type": "number", "description": "Local X center coordinate in mm for hole_wizard or thread" },
+        "y_mm": { "type": "number", "description": "Local Y center coordinate in mm for hole_wizard or thread" },
+        "counterbore_dia_mm": { "type": "number", "description": "Optional counterbore diameter in mm for hole_wizard" },
+        "counterbore_depth_mm": { "type": "number", "description": "Optional counterbore depth in mm for hole_wizard" },
+        "bolt_circle_dia_mm": { "type": "number", "description": "Pitch circle diameter (Lochkreis) in mm for type='circular_hole_pattern'" },
+        "hole_dia_mm": { "type": "number", "description": "Hole diameter in mm for type='circular_hole_pattern'" },
+        "start_angle_deg": { "type": "number", "default": 0.0, "description": "Start angle in degrees for type='circular_hole_pattern'" },
+        "bottom_dia_mm": { "type": "number", "description": "Bottom diameter in mm for type='loft_conic'" },
+        "mid_dia_mm": { "type": "number", "description": "Middle diameter in mm for type='loft_conic'" },
+        "top_dia_mm": { "type": "number", "description": "Top diameter in mm for type='loft_conic'" },
+        "ruled": { "type": "boolean", "default": false, "description": "Use straight ruled transitions for type='loft_conic' or 'multi_sketch_loft'" },
         "edge_ids": { "type": "array", "items": { "type": "integer" } },
         "remove_face_ids": { "type": "array", "items": { "type": "integer" } },
         "spine_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
         "spine_sketch_3d_id": { "type": "integer", "description": "Optional Sketch3D feature ID for smooth C2 B-Spline 3D sweep_pipe or sweep_profile" },
         "outer_dia_mm": { "type": "number", "description": "Outer pipe/wire diameter in mm for sweep_pipe" },
         "wall_mm": { "type": "number", "description": "Optional hollow wall thickness in mm for sweep_pipe" },
-        "lines": { "type": "array", "items": { "type": "object" }, "description": "3D line segments { start: [x,y,z], end: [x,y,z], construction? } for type='sketch_3d'" },
-        "splines": { "type": "array", "items": { "type": "object" }, "description": "3D splines { points: [[x,y,z], ...], closed?, construction? } for type='sketch_3d'" },
-        "helices": { "type": "array", "items": { "type": "object" }, "description": "3D helices { origin?, axis?, radius_mm, pitch_mm, turns, right_hand? } for type='sketch_3d'" },
+        "lines": {
+            "type": "array",
+            "description": "3D line segments { start: [x,y,z], end: [x,y,z], construction? } for type='sketch_3d'",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "construction": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        "splines": {
+            "type": "array",
+            "description": "3D splines { points: [[x,y,z], ...], closed?, construction? } for type='sketch_3d'",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                    "closed": { "type": "boolean", "default": false },
+                    "construction": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        "helices": {
+            "type": "array",
+            "description": "3D helices { origin?, axis?, radius_mm, pitch_mm, turns, right_hand? } for type='sketch_3d'",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "radius_mm": { "type": "number" },
+                    "pitch_mm": { "type": "number" },
+                    "turns": { "type": "number" },
+                    "right_hand": { "type": "boolean", "default": true }
+                }
+            }
+        },
         "cut": { "type": "boolean" },
-        "plane": { "type": "string" },
+        "plane": { "description": "Reference plane ('front'|'back'|'top'|'bottom'|'right'|'left') or { base, offset_mm?, angle_deg? }" },
+        "mirror_plane": { "description": "Mirror symmetry plane ('front'|'back'|'top'|'bottom'|'right'|'left') for type='mirror_body'|'mirror' (alias: plane)" },
+        "fuse": { "type": "boolean", "default": true, "description": "Fuse mirrored half with original body for type='mirror_body'|'mirror'" },
+        "neutral_plane": { "type": "string", "enum": ["front", "back", "top", "bottom", "right", "left"], "description": "Neutral reference plane for type='draft'" },
+        "count_x": { "type": "integer", "default": 2, "description": "First-direction (+X) instance count for type='linear_pattern'" },
+        "spacing_x_mm": { "type": "number", "default": 30.0, "description": "First-direction (+X) spacing in mm for type='linear_pattern'" },
+        "count_z": { "type": "integer", "default": 1, "description": "Second-direction (+Z) instance count for type='linear_pattern' (aliases: count_y, count_2)" },
+        "spacing_z_mm": { "type": "number", "default": 30.0, "description": "Second-direction (+Z) spacing in mm for type='linear_pattern' (aliases: spacing_y_mm, spacing_2_mm)" },
+        "count_y": { "type": "integer", "description": "Alias for second-direction count_z in type='linear_pattern'" },
+        "spacing_y_mm": { "type": "number", "description": "Alias for second-direction spacing_z_mm in type='linear_pattern'" },
+        "count_2": { "type": "integer", "description": "Alias for second-direction count_z in type='linear_pattern'" },
+        "spacing_2_mm": { "type": "number", "description": "Alias for second-direction spacing_z_mm in type='linear_pattern'" },
+        "axis_plane": { "type": "string", "enum": ["front", "back", "top", "bottom", "right", "left"], "description": "Plane whose normal defines the rotation axis for type='circular_body_pattern'" },
+        "axis_ref": { "type": "integer", "description": "Optional RefAxis feature ID for type='circular_body_pattern'" },
+        "total_angle_deg": { "type": "number", "default": 360.0, "description": "Total angular span in degrees for type='circular_body_pattern'" },
+        "x1_mm": { "type": "number", "description": "Rib start X coordinate in mm for type='rib'" },
+        "y1_mm": { "type": "number", "description": "Rib start Y coordinate in mm for type='rib'" },
+        "x2_mm": { "type": "number", "description": "Rib end X coordinate in mm for type='rib'" },
+        "y2_mm": { "type": "number", "description": "Rib end Y coordinate in mm for type='rib'" },
+        "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "3D axis origin [x,y,z] in mm for type='ref_axis'" },
+        "direction": { "description": "3D axis direction [dx,dy,dz] for type='ref_axis', or bend direction ('up'|'down') for type='sheet_edge_flange'" },
+        "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "3D point coordinates [x,y,z] in mm for type='ref_point'" },
+        "op": { "type": "string", "enum": ["fuse", "cut", "common"], "default": "fuse", "description": "Boolean operation for type='boolean_combine' (alias: operation)" },
+        "operation": { "type": "string", "enum": ["fuse", "cut", "common"], "description": "Alias for op in type='boolean_combine'" },
+        "secondary_sketch_id": { "type": "integer", "description": "Secondary 2D sketch feature ID extruded and combined in type='boolean_combine'" },
         "symmetric": { "type": "boolean" },
         "reverse": { "type": "boolean" },
         "through_all": { "type": "boolean" },
@@ -547,7 +734,7 @@ fn add_feature_schema_properties() -> Value {
         "designation": { "type": "string", "description": "ISO/DIN thread designation (e.g. 'M8', 'M10x1.25', 'G1/4')" },
         "nominal_dia_mm": { "type": "number" },
         "pitch_mm": { "type": "number" },
-        "length_mm": { "type": "number" },
+        "length_mm": { "type": "number", "description": "Length in mm for thread, knurl, or sheet_edge_flange" },
         "offset_mm": { "type": "number" },
         "width_mm": { "type": "number" },
         "pattern": { "type": "string", "enum": ["RAA", "RGE", "RBL", "RBR"], "description": "DIN 82 knurling pattern" },
@@ -560,7 +747,7 @@ fn add_feature_schema_properties() -> Value {
         "countersink_angle_deg": { "type": "number", "default": 90.0 },
         "modeled_thread_3d": { "type": "boolean", "default": false },
         "text": { "type": "string", "description": "Engraving/embossing text string for type='text_engrave' (A-Z, 0-9, -, _, ., /, +, :, Ø)" },
-        "height_mm": { "type": "number", "description": "Text glyph height in mm for type='text_engrave'" },
+        "height_mm": { "type": "number", "description": "Height in mm for text_engrave, loft_conic, or rib" },
         "spacing_mm": { "type": "number", "description": "Character spacing in mm for type='text_engrave'" },
         "emboss": { "type": "boolean", "default": false, "description": "true = raised 3D emboss, false = cut 3D engrave" },
         "plane_feature_id": { "type": "integer", "description": "Optional RefPlane feature ID for type='text_engrave'" },
@@ -582,11 +769,34 @@ fn add_feature_schema_properties() -> Value {
         "count": { "type": "integer", "description": "Instance count (e.g. for circular_hole_pattern, circular_body_pattern, or curve_driven_pattern)" },
         "align_tangent": { "type": "boolean", "default": true, "description": "Align pattern instances to 3D curve tangent for type='curve_driven_pattern'" },
         "profile": { "type": "string", "description": "DIN/EN steel profile code for type='weldment_frame' (IPE80, IPE100, IPE120, HEA100, SHS40x40x3, SHS60x60x4, RHS80x40x3, L50x50x5, RoundTube48x3)" },
-        "members": { "type": "array", "items": { "type": "object" }, "description": "Structural frame members [{ start_mm: [x,y,z], end_mm: [x,y,z], roll_deg? }] for type='weldment_frame'" },
+        "members": {
+            "type": "array",
+            "description": "Structural frame members [{ start_mm: [x,y,z], end_mm: [x,y,z], roll_deg? }] for type='weldment_frame' (alias: segments)",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "end_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "roll_deg": { "type": "number", "default": 0.0 }
+                }
+            }
+        },
+        "segments": {
+            "type": "array",
+            "description": "Alias for members in type='weldment_frame': accepts [{ start_mm|start: [x,y,z], end_mm|end: [x,y,z], roll_deg? }] or [[x1,y1,z1], [x2,y2,z2]]",
+            "items": {}
+        },
         "miter_corners": { "type": "boolean", "default": true, "description": "Trim intersecting members with bisector miter joints for type='weldment_frame'" },
         "schedule": { "type": "string", "description": "DIN 2605 / EN 10255 pipe schedule (DN15..DN100) for type='pipe_routing'" },
         "waypoints_mm": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "3D pipe route centerline waypoints [[x,y,z], ...] in mm for type='pipe_routing'" },
-        "bend_radius_mm": { "type": "number", "description": "Optional custom centerline bend radius in mm for type='pipe_routing'" }
+        "bend_radius_mm": { "type": "number", "description": "Custom bend radius in mm for type='pipe_routing', 'sheet_base_flange', or 'sheet_edge_flange'" },
+        "base_width_mm": { "type": "number", "default": 100.0, "description": "Base sheet width in mm for type='sheet_base_flange'" },
+        "base_depth_mm": { "type": "number", "default": 60.0, "description": "Base sheet depth in mm for type='sheet_base_flange'" },
+        "k_factor": { "type": "number", "default": 0.44, "description": "Neutral-axis K-factor (0.05..0.95) for type='sheet_base_flange'" },
+        "relief_width_mm": { "type": "number", "description": "Bend relief width in mm for type='sheet_base_flange' or 'sheet_edge_flange'" },
+        "relief_depth_mm": { "type": "number", "description": "Bend relief depth in mm for type='sheet_base_flange' or 'sheet_edge_flange'" },
+        "edge": { "type": "string", "enum": ["pos_x", "neg_x", "pos_z", "neg_z"], "description": "Target base edge for type='sheet_edge_flange'" },
+        "unfolded": { "type": "boolean", "default": true, "description": "Unfold/refold toggle state for type='sheet_unfold'" }
     });
     if let Value::Object(m) = core_props {
         props.extend(m);
@@ -614,12 +824,12 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_open",
-            "description": "Open an existing Hainbuch CAD file (.hcad JSON or .hcproj portable ZIP package) and rebuild its OpenCASCADE B-Rep solid.",
+            "description": "Open an existing Hainbuch CAD file (.hcad JSON, .hcproj portable ZIP package, .hcasm assembly, or .step/.stp/.iges/.igs/.brep/.stl CAD geometry) and rebuild its OpenCASCADE B-Rep solid.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute or relative file path (.hcad or .hcproj)" }
+                    "path": { "type": "string", "description": "Absolute or relative file path (.hcad, .hcproj, .hcasm, .step, .iges, .brep, or .stl)" }
                 }
             }
         }),
@@ -735,7 +945,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], surface_knit [BRepBuilderAPI_Sewing watertight stitch], ruled_surface [developable ruled solid/shell between two 3D loops], surface_trim [trim solid/surface against 3D plane], surface_extend [extend selected face outward], boundary_patch_g2 [G2/G1 curvature-guided boundary patch solid], guide_loft [3D guide-rail loft with twist_deg], curve_driven_pattern [replicate body along 3D curve], weldment_frame [DIN/EN steel frame with mitered corners & cut list], pipe_routing [DIN 2605 3D pipe route with tangent-arc bends & YBC schedule], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer [dist1_mm/dist2_mm or d1_mm/d2_mm], shell, loft_conic, multi_sketch_loft, mirror_body / mirror [mirror_plane or plane], sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern [count_x/spacing_x_mm + 2nd direction count_z/spacing_z_mm], circular_body_pattern [axis_plane, axis_ref, count, total_angle_deg], rib, ref_axis, ref_point, boolean_combine, import_step [path], thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], surface_knit [BRepBuilderAPI_Sewing watertight stitch], ruled_surface [developable ruled solid/shell between two 3D loops], surface_trim [trim solid/surface against 3D plane], surface_extend [extend selected face outward], boundary_patch_g2 [G2/G1 curvature-guided boundary patch solid], guide_loft [3D guide-rail loft with twist_deg], curve_driven_pattern [replicate body along 3D curve], weldment_frame [DIN/EN steel frame with profile, members/segments & mitered corners], pipe_routing [DIN 2605 3D pipe route with tangent-arc bends & YBC schedule], sheet_base_flange, sheet_edge_flange, sheet_unfold, library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -1181,7 +1391,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "action": { "type": "string", "enum": ["export_csv", "import_csv", "activate", "list"] },
                     "csv": { "type": "string", "description": "CSV content for action='import_csv'" },
-                    "config_name": { "type": "string", "description": "Configuration name for action='activate'" }
+                    "config_name": { "type": "string", "description": "Configuration name for action='activate' (alias: name)" },
+                    "name": { "type": "string", "description": "Alias for config_name when action='activate'" }
                 }
             }
         }),
@@ -1340,8 +1551,10 @@ pub fn tool_definitions() -> Value {
                             }
                         }
                     },
-                    "dxf_out_path": { "type": "string", "description": "Optional sandbox-checked output path for Laser-DXF flat pattern" },
-                    "svg_out_path": { "type": "string", "description": "Optional sandbox-checked output path for SVG flat pattern" },
+                    "dxf_out_path": { "type": "string", "description": "Optional sandbox-checked output path for Laser-DXF flat pattern (alias: export_dxf_path)" },
+                    "export_dxf_path": { "type": "string", "description": "Alias for dxf_out_path: sandbox-checked output path for Laser-DXF flat pattern" },
+                    "svg_out_path": { "type": "string", "description": "Optional sandbox-checked output path for SVG flat pattern (alias: export_svg_path)" },
+                    "export_svg_path": { "type": "string", "description": "Alias for svg_out_path: sandbox-checked output path for SVG flat pattern" },
                     "dry_run": { "type": "boolean", "default": false },
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
@@ -1374,9 +1587,9 @@ pub fn tool_definitions() -> Value {
             "description": "ISO 286-1 / ISO 286-2 Limits & Fits calculator: evaluates upper/lower limit deviations in um/mm for any hole (H7, G6, JS7, P7...) or shaft (g6, h6, k6, p6...) zone, or classifies a mating hole/shaft fit pair (Spielpassung / Uebergangspassung / Presspassung).",
             "inputSchema": {
                 "type": "object",
-                "required": ["nominal_mm"],
                 "properties": {
-                    "nominal_mm": { "type": "number", "description": "Nominal diameter in mm (0 < d <= 500)" },
+                    "nominal_mm": { "type": "number", "description": "Nominal diameter in mm (0 < d <= 500; alias: nominal_dia_mm)" },
+                    "nominal_dia_mm": { "type": "number", "description": "Alias for nominal_mm: nominal diameter in mm (0 < d <= 500)" },
                     "zone": { "type": "string", "description": "Single ISO 286 tolerance zone (e.g. 'H7', 'g6')" },
                     "hole_zone": { "type": "string", "description": "Hole tolerance zone (e.g. 'H7')" },
                     "shaft_zone": { "type": "string", "description": "Shaft tolerance zone (e.g. 'g6', 'k6', 'p6')" }
@@ -1396,12 +1609,15 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_convert_sheet_metal",
-            "description": "Converts the active 3D B-Rep solid (including imported STEP/IGES plates) into a parametric DIN 6935 SheetMetalPart in the active document by auto-detecting uniform wall thickness, base footprint, and through-holes, with optional 2D Laser-DXF export.",
+            "description": "Converts the active 3D B-Rep solid (including imported STEP/IGES plates) into a parametric DIN 6935 SheetMetalPart in the active document by auto-detecting uniform wall thickness, base footprint, and through-holes, with optional 2D Laser-DXF / SVG export.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "dxf_out_path": { "type": "string", "description": "Optional path to write the unfolded 2D Laser-DXF flat pattern" },
+                    "dxf_out_path": { "type": "string", "description": "Optional sandbox-checked path to write the unfolded 2D Laser-DXF flat pattern (alias: export_dxf_path)" },
+                    "export_dxf_path": { "type": "string", "description": "Alias for dxf_out_path: sandbox-checked output path for unfolded 2D Laser-DXF" },
+                    "svg_out_path": { "type": "string", "description": "Optional sandbox-checked path to write the unfolded 2D SVG flat pattern (alias: export_svg_path)" },
+                    "export_svg_path": { "type": "string", "description": "Alias for svg_out_path: sandbox-checked output path for unfolded 2D SVG" },
                     "dry_run": { "type": "boolean", "default": false },
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
@@ -3954,5 +4170,142 @@ DN140_Big,140,24,Aluminum6061
         assert!(tmp_dir.join("v5_drawing_a2.svg").exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mcp_live_sync_pulls_both_doc_and_assembly_resets_undo_history_and_publishes_hcproj_assembly()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_mcp_livesync_hcproj_{}_{}",
+            std::process::id(),
+            live_sync::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sync_path = dir.join("live_sync.json");
+
+        let mut srv = McpServer::default().with_live_sync(sync_path.clone(), false);
+
+        // 1. Perform an MCP edit so undo history has a pre-sync snapshot ("AgentPart")
+        let (r_np, _) = call_json(
+            &mut srv,
+            1,
+            "cad_new_part",
+            json!({ "name": "PreSyncMcpPart", "template": "empty" }),
+        );
+        assert_eq!(r_np["result"]["isError"], false);
+        assert!(srv.session.history.can_undo());
+
+        // 2. Simulate GUI publishing an envelope containing BOTH a new PartDocument AND an AssemblyDocument
+        let gui_doc = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        let gui_asm = hainbuch_core::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
+        let cur_seq = live_sync::read_from(&sync_path).unwrap().seq;
+        let gui_seq = live_sync::publish_assembly_to(
+            &sync_path,
+            live_sync::LiveSyncSource::Gui,
+            "gui_hcproj_edit",
+            true,
+            &gui_doc,
+            &gui_asm,
+            cur_seq,
+        )
+        .unwrap();
+
+        // 3. Read state -> MCP must pull BOTH doc AND assembly, and reset stale pre-sync undo history
+        let (r_st, st_payload) = call_json(&mut srv, 2, "cad_get_state", json!({}));
+        assert_eq!(r_st["result"]["isError"], false);
+        assert_eq!(srv.session.doc.name, gui_doc.name);
+        assert_eq!(
+            st_payload["part_name"].as_str(),
+            Some(gui_doc.name.as_str())
+        );
+        assert!(
+            srv.session.last_assembly.is_some(),
+            "GUI live-sync must populate last_assembly alongside doc"
+        );
+        assert_eq!(
+            srv.session.last_assembly.as_ref().unwrap().components.len(),
+            gui_asm.components.len()
+        );
+        assert!(
+            !srv.session.history.can_undo(),
+            "pulling GUI live-sync must reset stale pre-sync undo history"
+        );
+
+        // Calling cad_undo_redo immediately after GUI sync must NOT clobber GUI edits with stale PreSyncMcpPart
+        let (r_undo, _) = call_json(&mut srv, 3, "cad_undo_redo", json!({ "action": "undo" }));
+        assert_eq!(r_undo["result"]["isError"], true);
+        assert_eq!(srv.session.doc.name, gui_doc.name);
+
+        // 4. Save .hcproj containing both part and assembly, switch to empty part, then cad_open(.hcproj)
+        let hcproj_path = dir.join("combined.hcproj");
+        let (r_save, _) = call_json(
+            &mut srv,
+            4,
+            "cad_save",
+            json!({ "path": hcproj_path.to_string_lossy() }),
+        );
+        assert_eq!(r_save["result"]["isError"], false);
+
+        let _ = call_json(
+            &mut srv,
+            5,
+            "cad_new_part",
+            json!({ "name": "TempEmpty", "template": "empty" }),
+        );
+        assert!(live_sync::read_from(&sync_path).unwrap().assembly.is_none());
+
+        let (r_open, _) = call_json(
+            &mut srv,
+            6,
+            "cad_open",
+            json!({ "path": hcproj_path.to_string_lossy() }),
+        );
+        assert_eq!(r_open["result"]["isError"], false);
+        let after_open_env = live_sync::read_from(&sync_path).unwrap();
+        assert!(after_open_env.seq > gui_seq);
+        assert_eq!(after_open_env.event, "cad_open:hcproj");
+        assert!(
+            after_open_env.assembly.is_some(),
+            "cad_open(.hcproj) with embedded assembly must publish assembly envelope to live_sync"
+        );
+
+        // 5. Read-only cad_motion_study(mode="active") must NOT bump live_sync seq, while mode="custom" DOES publish
+        let seq_before_ro_motion = after_open_env.seq;
+        let (r_ro_mot, _) = call_json(
+            &mut srv,
+            7,
+            "cad_motion_study",
+            json!({ "mode": "active", "steps": 2 }),
+        );
+        assert_eq!(r_ro_mot["result"]["isError"], false);
+        assert_eq!(
+            live_sync::read_from(&sync_path).unwrap().seq,
+            seq_before_ro_motion,
+            "read-only cad_motion_study(active) must not rewrite live_sync"
+        );
+
+        let (r_mut_mot, _) = call_json(
+            &mut srv,
+            8,
+            "cad_motion_study",
+            json!({
+                "mode": "custom",
+                "name": "MotionSyncedAsm",
+                "components": [
+                    { "name": "Base", "source": "box", "size_mm": [20.0, 20.0, 20.0], "fixed": true },
+                    { "name": "Slider", "source": "box", "size_mm": [10.0, 10.0, 10.0], "translation_mm": [30.0, 0.0, 0.0], "fixed": false }
+                ],
+                "steps": 2
+            }),
+        );
+        assert_eq!(r_mut_mot["result"]["isError"], false);
+        let after_mot_env = live_sync::read_from(&sync_path).unwrap();
+        assert!(after_mot_env.seq > seq_before_ro_motion);
+        assert_eq!(
+            after_mot_env.assembly.as_ref().map(|a| a.name.as_str()),
+            Some("MotionSyncedAsm")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

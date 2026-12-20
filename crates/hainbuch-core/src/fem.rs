@@ -353,10 +353,13 @@ fn select_nodes_on_brep_faces(
     if face_ids.is_empty()
         || mesh.indices.is_empty()
         || mesh.vert_face_ids.len() != mesh.positions.len()
+        || !tol_mm.is_finite()
+        || tol_mm < 0.0
     {
         return selected;
     }
     let tol2 = tol_mm * tol_mm;
+    let n_pos = mesh.positions.len();
     type FaceTriBounds = ([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3]);
     let mut tris: Vec<FaceTriBounds> = Vec::new();
     let mut g_min = [f64::INFINITY; 3];
@@ -365,6 +368,9 @@ fn select_nodes_on_brep_faces(
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
+        if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos {
+            continue;
+        }
         let fid = mesh.vert_face_ids[i0];
         if !face_ids.contains(&fid) {
             continue;
@@ -813,8 +819,45 @@ fn compute_tet4_exterior_load_weights_with_border(
     (load_weight, total_weight)
 }
 
+/// Scales B-Rep face-matching tolerance down proportionally on thin-walled or micro parts
+/// (`<= 0.2 * min_span`) so opposite faces of a thin sheet never bleed into each other.
+fn compute_scaled_face_tol(raw_tol: f64, amin: [f64; 3], amax: [f64; 3]) -> f64 {
+    let sx = (amax[0] - amin[0]).abs();
+    let sy = (amax[1] - amin[1]).abs();
+    let sz = (amax[2] - amin[2]).abs();
+    let min_span = sx.min(sy).min(sz);
+    if min_span.is_finite() && min_span > 1e-6 {
+        raw_tol.min(min_span * 0.2).max(1e-5)
+    } else {
+        raw_tol.max(1e-5)
+    }
+}
+
+fn recompute_anchored_bounds(
+    node_coords: &[[f64; 3]],
+    anchored_node: &[bool],
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let mut amin = [f64::INFINITY; 3];
+    let mut amax = [f64::NEG_INFINITY; 3];
+    for (nid, &p) in node_coords.iter().enumerate() {
+        if anchored_node.get(nid).copied().unwrap_or(false) {
+            for k in 0..3 {
+                amin[k] = amin[k].min(p[k]);
+                amax[k] = amax[k].max(p[k]);
+            }
+        }
+    }
+    let btol = [
+        ((amax[0] - amin[0]) * 0.02).max(1e-4),
+        ((amax[1] - amin[1]) * 0.02).max(1e-4),
+        ((amax[2] - amin[2]) * 0.02).max(1e-4),
+    ];
+    (amin, amax, btol)
+}
+
 /// Maps nodal Von-Mises stresses and displacements onto CAD `RenderMesh` vertices using a
-/// spatial hash with an exact global nearest-node fallback (never blindly falls back to node 0).
+/// spatial hash with an exact global nearest-node fallback (never blindly falls back to node 0,
+/// and uses clamped `i64` grid coordinates so extreme coordinates never overflow `i32`).
 fn map_nodes_to_render_mesh(
     node_coords: &[[f64; 3]],
     node_vm: &[f64],
@@ -822,14 +865,26 @@ fn map_nodes_to_render_mesh(
     mesh: &RenderMesh,
     cell_size: f64,
 ) -> (Vec<f32>, Vec<[f32; 3]>, usize) {
-    let cell = cell_size.max(1e-3);
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    if node_coords.is_empty() {
+        let nv = mesh.positions.len();
+        return (vec![0.0; nv], vec![[0.0; 3]; nv], nv);
+    }
+    let cell = if cell_size.is_finite() && cell_size > 1e-3 {
+        cell_size
+    } else {
+        1e-3
+    };
+    let to_grid = |coord: f64| -> i64 {
+        let q = (coord / cell).floor();
+        if !q.is_finite() {
+            0
+        } else {
+            q.clamp(-1.0e12, 1.0e12) as i64
+        }
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
     for (nid, &nc) in node_coords.iter().enumerate() {
-        let key = (
-            (nc[0] / cell).floor() as i32,
-            (nc[1] / cell).floor() as i32,
-            (nc[2] / cell).floor() as i32,
-        );
+        let key = (to_grid(nc[0]), to_grid(nc[1]), to_grid(nc[2]));
         grid.entry(key).or_default().push(nid);
     }
 
@@ -837,14 +892,14 @@ fn map_nodes_to_render_mesh(
     let mut vertex_displacements = Vec::with_capacity(mesh.positions.len());
     let mut fallback_vertex_count = 0usize;
     for &[vx, vy, vz] in &mesh.positions {
-        let gx = (vx as f64 / cell).floor() as i32;
-        let gy = (vy as f64 / cell).floor() as i32;
-        let gz = (vz as f64 / cell).floor() as i32;
+        let gx = to_grid(vx as f64);
+        let gy = to_grid(vy as f64);
+        let gz = to_grid(vz as f64);
         let mut best_nid = None;
         let mut best_d2 = f64::INFINITY;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
+        for dx in -1i64..=1 {
+            for dy in -1i64..=1 {
+                for dz in -1i64..=1 {
                     if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
                         for &nid in bucket {
                             let nc = node_coords[nid];
@@ -878,12 +933,18 @@ fn map_nodes_to_render_mesh(
                 exact_best
             }
         };
-        vertex_von_mises_mpa.push(node_vm[chosen] as f32);
-        vertex_displacements.push([
-            u[3 * chosen] as f32,
-            u[3 * chosen + 1] as f32,
-            u[3 * chosen + 2] as f32,
-        ]);
+        let vm = node_vm.get(chosen).copied().unwrap_or(0.0);
+        let disp = if 3 * chosen + 2 < u.len() {
+            [
+                u[3 * chosen] as f32,
+                u[3 * chosen + 1] as f32,
+                u[3 * chosen + 2] as f32,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        vertex_von_mises_mpa.push(vm as f32);
+        vertex_displacements.push(disp);
     }
     (
         vertex_von_mises_mpa,
@@ -930,6 +991,7 @@ fn fail_fem(
 }
 
 /// Discovers a `gmsh` executable on the host system or bundled next to the application binary.
+/// Cached via `OnceLock` so `gmsh --version` is probed at most ONCE per process instead of per frame!
 pub fn find_gmsh_binary() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("GMSH_BIN") {
         let pb = PathBuf::from(p);
@@ -937,34 +999,39 @@ pub fn find_gmsh_binary() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ["gmsh.exe", "gmsh"] {
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    return Some(cand);
+    static GMSH_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    GMSH_PATH
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    for name in ["gmsh.exe", "gmsh"] {
+                        let cand = dir.join(name);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
                 }
             }
-        }
-    }
-    for path in [
-        "/opt/homebrew/bin/gmsh",
-        "/usr/local/bin/gmsh",
-        "/usr/bin/gmsh",
-    ] {
-        let pb = PathBuf::from(path);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    for name in ["gmsh", "gmsh.exe"] {
-        let mut cmd = Command::new(name);
-        cmd.arg("--version");
-        if run_command_with_timeout(cmd, Duration::from_secs(10)).is_ok() {
-            return Some(PathBuf::from(name));
-        }
-    }
-    None
+            for path in [
+                "/opt/homebrew/bin/gmsh",
+                "/usr/local/bin/gmsh",
+                "/usr/bin/gmsh",
+            ] {
+                let pb = PathBuf::from(path);
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+            for name in ["gmsh", "gmsh.exe"] {
+                let mut cmd = Command::new(name);
+                cmd.arg("--version");
+                if run_command_with_timeout(cmd, Duration::from_secs(10)).is_ok() {
+                    return Some(PathBuf::from(name));
+                }
+            }
+            None
+        })
+        .clone()
 }
 
 /// Returns the configured Gmsh subprocess timeout (`HAINBUCH_GMSH_TIMEOUT_SECS`, default 120s).
@@ -1683,13 +1750,13 @@ fn run_conformal_tet4_gmsh(
             amax[k] = amax[k].max(p[k]);
         }
     }
-    let btol = [
+    let mut btol = [
         ((amax[0] - amin[0]) * 0.02).max(1e-4),
         ((amax[1] - amin[1]) * 0.02).max(1e-4),
         ((amax[2] - amin[2]) * 0.02).max(1e-4),
     ];
 
-    let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+    let mut face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     let fixed_mask = if !config.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.fixed_face_ids, face_tol)
     } else {
@@ -1795,6 +1862,14 @@ fn run_conformal_tet4_gmsh(
             "Abbruch: Kein zusammenhängendes Tet4-Netz mit Lagerkontakt.",
             warnings,
         ));
+    }
+
+    if tets.len() < orig_tet_count {
+        let (nmin, nmax, nbtol) = recompute_anchored_bounds(&node_coords, &anchored_node);
+        amin = nmin;
+        amax = nmax;
+        btol = nbtol;
+        face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     }
 
     // Consistent area-weighted nodal load distribution over ONLY exterior Tet4 boundary triangles (count == 1)
@@ -2053,11 +2128,12 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
-    let min_safety_factor = if max_vm > 1e-6 {
-        (sy_mpa / max_vm).min(99.0)
-    } else {
-        0.0
-    };
+    let min_safety_factor =
+        if max_vm.is_finite() && max_vm > 0.0 && sy_mpa.is_finite() && sy_mpa > 0.0 {
+            (sy_mpa / max_vm).min(999.0)
+        } else {
+            0.0
+        };
 
     Ok(FemResult {
         status: FemStatus::Valid,
@@ -2343,12 +2419,12 @@ fn run_conformal_tet10_gmsh(
             amax[k] = amax[k].max(p[k]);
         }
     }
-    let btol = [
+    let mut btol = [
         ((amax[0] - amin[0]) * 0.02).max(1e-4),
         ((amax[1] - amin[1]) * 0.02).max(1e-4),
         ((amax[2] - amin[2]) * 0.02).max(1e-4),
     ];
-    let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+    let mut face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
 
     let fixed_mask = if !config.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.fixed_face_ids, face_tol)
@@ -2462,6 +2538,14 @@ fn run_conformal_tet10_gmsh(
             "Abbruch: Kein zusammenhaengendes Tet10-Netz mit Lagerkontakt.",
             warnings,
         ));
+    }
+
+    if tets.len() < orig_tet_count {
+        let (nmin, nmax, nbtol) = recompute_anchored_bounds(&node_coords, &anchored_node);
+        amin = nmin;
+        amax = nmax;
+        btol = nbtol;
+        face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     }
 
     // Consistent quadratic Tri6 surface load on ONLY exterior Tet10 boundary faces (count == 1):
@@ -2796,11 +2880,12 @@ fn run_conformal_tet10_gmsh(
         ));
     }
 
-    let min_safety_factor = if max_vm > 1e-6 {
-        (sy_mpa / max_vm).min(99.0)
-    } else {
-        0.0
-    };
+    let min_safety_factor =
+        if max_vm.is_finite() && max_vm > 0.0 && sy_mpa.is_finite() && sy_mpa > 0.0 {
+            (sy_mpa / max_vm).min(999.0)
+        } else {
+            0.0
+        };
 
     Ok(FemResult {
         status: FemStatus::Valid,
@@ -3137,9 +3222,17 @@ pub fn run_fem_analysis(
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
+    amin = [f64::INFINITY; 3];
+    amax = [f64::NEG_INFINITY; 3];
+    for p in &node_coords {
+        for k in 0..3 {
+            amin[k] = amin[k].min(p[k]);
+            amax[k] = amax[k].max(p[k]);
+        }
+    }
 
     // 4. Identify fixed (Dirichlet) nodes and area-weighted loaded (Neumann) face nodes
-    let face_tol = (hx.max(hy).max(hz) * 0.65).max(0.5);
+    let mut face_tol = compute_scaled_face_tol((hx.max(hy).max(hz) * 0.65).max(0.5), amin, amax);
     let fixed_mask = if !config.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.fixed_face_ids, face_tol)
     } else {
@@ -3257,6 +3350,13 @@ pub fn run_fem_analysis(
             "Abbruch: Kein zusammenhängendes Voxel-Netz mit Lagerkontakt.",
             warnings,
         );
+    }
+
+    if elems.len() < orig_elem_count {
+        let (nmin, nmax, _) = recompute_anchored_bounds(&node_coords, &anchored_node);
+        amin = nmin;
+        amax = nmax;
+        face_tol = compute_scaled_face_tol((hx.max(hy).max(hz) * 0.65).max(0.5), amin, amax);
     }
 
     // Consistent physical area-weighted nodal load distribution over ONLY exterior active voxel faces
@@ -3579,11 +3679,12 @@ pub fn run_fem_analysis(
         ));
     }
 
-    let min_safety_factor = if max_vm > 1e-6 {
-        (sy_mpa / max_vm).min(99.0)
-    } else {
-        0.0
-    };
+    let min_safety_factor =
+        if max_vm.is_finite() && max_vm > 0.0 && sy_mpa.is_finite() && sy_mpa > 0.0 {
+            (sy_mpa / max_vm).min(999.0)
+        } else {
+            0.0
+        };
 
     // Compute global static support reactions R_fixed = sum(Ke * ue) at fixed DOFs
     let mut reaction_force_n = [0.0_f64; 3];
@@ -4086,7 +4187,7 @@ fn assemble_modal_tet10(
         ((amax[1] - amin[1]) * 0.02).max(1e-4),
         ((amax[2] - amin[2]) * 0.02).max(1e-4),
     ];
-    let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+    let face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
     } else {
@@ -4354,7 +4455,7 @@ fn assemble_modal_tet4(
         ((amax[1] - amin[1]) * 0.02).max(1e-4),
         ((amax[2] - amin[2]) * 0.02).max(1e-4),
     ];
-    let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+    let face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
     } else {
@@ -4579,7 +4680,7 @@ fn assemble_modal_hex8(
         }
     }
     let btol = [hx * 0.55, hy * 0.55, hz * 0.55];
-    let face_tol = (hx.max(hy).max(hz) * 0.65).max(0.5);
+    let mut face_tol = compute_scaled_face_tol((hx.max(hy).max(hz) * 0.65).max(0.5), amin, amax);
 
     // Seed BFS from elements touching the fixed boundary
     let mut visited = vec![false; nx * ny * nz];
@@ -4701,6 +4802,15 @@ fn assemble_modal_hex8(
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
+    amin = [f64::INFINITY; 3];
+    amax = [f64::NEG_INFINITY; 3];
+    for p in &node_coords {
+        for k in 0..3 {
+            amin[k] = amin[k].min(p[k]);
+            amax[k] = amax[k].max(p[k]);
+        }
+    }
+    face_tol = compute_scaled_face_tol((hx.max(hy).max(hz) * 0.65).max(0.5), amin, amax);
     let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
     } else {
@@ -5391,14 +5501,6 @@ fn select_multiphysics_bc_nodes(
     side: BoundarySide,
     clmax: f64,
 ) -> Vec<usize> {
-    if !face_ids.is_empty() {
-        let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
-        return select_nodes_on_brep_faces(nodes, mesh, face_ids, face_tol)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, hit)| hit.then_some(i))
-            .collect();
-    }
     let mut amin = [f64::INFINITY; 3];
     let mut amax = [f64::NEG_INFINITY; 3];
     for p in nodes {
@@ -5406,6 +5508,14 @@ fn select_multiphysics_bc_nodes(
             amin[k] = amin[k].min(p[k]);
             amax[k] = amax[k].max(p[k]);
         }
+    }
+    if !face_ids.is_empty() {
+        let face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
+        return select_nodes_on_brep_faces(nodes, mesh, face_ids, face_tol)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.then_some(i))
+            .collect();
     }
     // Tight surface tolerance (0.1% of span, capped at 0.05 mm) so interior nodes are never grabbed
     let btol = [

@@ -12,9 +12,11 @@ use crate::assembly::{AssemblyDocument, ComponentSource};
 use crate::drawing::{sha256_hex, DrawingDocument, DrawingRevisionEntry};
 use crate::{CoreError, FeatureKind, PartDocument};
 use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_PACKAGE_VERSION: u32 = 1;
@@ -157,7 +159,25 @@ impl ProjectPackage {
         all_entries.push(("manifest.json".to_string(), manifest_bytes));
         all_entries.extend(entries);
 
-        let zip_bytes = write_zip_store(&all_entries)?;
+        let mut total_uncompressed: usize = 0;
+        for (ename, edata) in &all_entries {
+            if edata.len() > MAX_ENTRY_BYTES {
+                return Err(CoreError::InvalidDocument(format!(
+                    ".hcproj Eintrag '{ename}' ueberschreitet maximale Groesse ({} > {MAX_ENTRY_BYTES} Bytes)",
+                    edata.len()
+                )));
+            }
+            total_uncompressed = total_uncompressed
+                .checked_add(edata.len())
+                .filter(|&tot| tot <= MAX_TOTAL_UNCOMPRESSED_BYTES)
+                .ok_or_else(|| {
+                    CoreError::InvalidDocument(format!(
+                        ".hcproj Gesamtdatenmenge ueberschreitet Limit ({MAX_TOTAL_UNCOMPRESSED_BYTES} Bytes)"
+                    ))
+                })?;
+        }
+
+        let zip_bytes = write_zip_deflate(&all_entries)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -547,7 +567,118 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Writes a standard PKWARE ZIP archive compressing compressible entries via DEFLATE (method 8)
+/// and storing incompressible/tiny entries via STORE (method 0), while enforcing `MAX_ENTRY_BYTES`
+/// and `MAX_TOTAL_UNCOMPRESSED_BYTES`.
+fn write_zip_deflate(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, CoreError> {
+    let count = u16::try_from(entries.len()).map_err(|_| {
+        CoreError::InvalidDocument("Zu viele Eintraege fuer Standard-ZIP (max 65535)".into())
+    })?;
+    let mut total_uncompressed: usize = 0;
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        if data.len() > MAX_ENTRY_BYTES {
+            return Err(CoreError::InvalidDocument(format!(
+                ".hcproj Eintrag '{name}' ueberschreitet maximale Groesse ({} > {MAX_ENTRY_BYTES} Bytes)",
+                data.len()
+            )));
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(data.len())
+            .filter(|&tot| tot <= MAX_TOTAL_UNCOMPRESSED_BYTES)
+            .ok_or_else(|| {
+                CoreError::InvalidDocument(format!(
+                    ".hcproj Gesamtdatenmenge ueberschreitet Limit ({MAX_TOTAL_UNCOMPRESSED_BYTES} Bytes)"
+                ))
+            })?;
+
+        let name_b = name.as_bytes();
+        let name_len = u16::try_from(name_b.len())
+            .map_err(|_| CoreError::InvalidDocument(format!("ZIP-Dateiname zu lang: '{name}'")))?;
+        let uncomp_size = u32::try_from(data.len()).map_err(|_| {
+            CoreError::InvalidDocument(format!("ZIP-Eintrag '{name}' ueberschreitet 4 GiB"))
+        })?;
+        let local_offset = u32::try_from(out.len())
+            .map_err(|_| CoreError::InvalidDocument("ZIP-Archiv ueberschreitet 4 GiB".into()))?;
+        let crc = crc32_ieee(data);
+
+        let deflated_opt = if data.len() >= 128 {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            if enc.write_all(data).is_ok() {
+                enc.finish().ok().filter(|comp| comp.len() < data.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (method, payload): (u16, &[u8]) = match &deflated_opt {
+            Some(comp) => (8u16, comp.as_slice()),
+            None => (0u16, data.as_slice()),
+        };
+        let comp_size = u32::try_from(payload.len()).map_err(|_| {
+            CoreError::InvalidDocument(format!("ZIP-Eintrag '{name}' ueberschreitet 4 GiB"))
+        })?;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0 supports DEFLATE)
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(payload);
+
+        // Central directory header (PK\x01\x02)
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x5421u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&comp_size.to_le_bytes());
+        central.extend_from_slice(&uncomp_size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_b);
+    }
+
+    let cd_offset = u32::try_from(out.len()).map_err(|_| {
+        CoreError::InvalidDocument("ZIP Central-Directory Offset ueberschreitet 4 GiB".into())
+    })?;
+    let cd_size = u32::try_from(central.len()).map_err(|_| {
+        CoreError::InvalidDocument("ZIP Central-Directory Groesse ueberschreitet 4 GiB".into())
+    })?;
+    out.extend_from_slice(&central);
+
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
 /// Writes a valid standard PKWARE ZIP (STORE, version 2.0) archive readable by OS tools & ZIP libraries.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, CoreError> {
     let count = u16::try_from(entries.len()).map_err(|_| {
         CoreError::InvalidDocument("Zu viele Eintraege fuer Standard-ZIP (max 65535)".into())

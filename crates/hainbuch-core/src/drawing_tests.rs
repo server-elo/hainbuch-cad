@@ -1043,22 +1043,24 @@ fn v500_detail_view_renders_callout_and_magnified_clipped_edges_in_svg_pdf_dxf()
         !resolved[0].visible_segs.is_empty(),
         "detail view must clip and magnify visible edges from source view"
     );
-    assert_eq!(resolved[0].title_text, "EINZELHEIT A (M 3:1)");
+    // Source view `front` on A4 Landscape has base_scale = 1:2 (0.5), so zoom_scale = 3.0
+    // yields true effective sheet scale eff_scale = 0.5 * 3.0 = 1.5 (M 1.5:1).
+    assert_eq!(resolved[0].title_text, "EINZELHEIT A (M 1.5:1)");
 
     // SVG parity
-    assert!(drw.svg.contains("EINZELHEIT A (M 3:1)"));
+    assert!(drw.svg.contains("EINZELHEIT A (M 1.5:1)"));
     assert!(drw.svg.contains("stroke-dasharray=\"2.4,1.2\""));
 
     // PDF parity (parentheses are escaped in PDF literal strings)
     let pdf_bytes = export_drawing_pdf(&drw);
     let pdf_str = String::from_utf8_lossy(&pdf_bytes);
-    assert!(pdf_str.contains("EINZELHEIT A \\(M 3:1\\)"));
+    assert!(pdf_str.contains("EINZELHEIT A \\(M 1.5:1\\)"));
     assert!(pdf_str.contains("[4 2] 0 d"));
 
     // DXF parity
     let dxf = export_drawing_dxf(&drw);
     assert!(dxf.contains("0\nCIRCLE\n8\nDETAIL\n"));
-    assert!(dxf.contains("EINZELHEIT A (M 3:1)"));
+    assert!(dxf.contains("EINZELHEIT A (M 1.5:1)"));
 }
 
 #[test]
@@ -1583,4 +1585,170 @@ fn left_view_projection_sign_and_dxf_declared_layers_match_entities() {
     assert!(tables_sec.contains("0\nTABLE\n2\nLAYER\n70\n17\n"));
     assert!(tables_sec.contains("0\nLAYER\n2\nCENTERLINES\n"));
     assert!(tables_sec.contains("0\nLAYER\n2\nWELDS\n"));
+}
+
+#[test]
+fn broken_view_unbroken_dims_x_offset_section_outer_fillet_no_pcd_pmi_persist_and_symlink_guard() {
+    use crate::{BasePlane, FeatureKind, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    // 1. 3D MBD PMI native persistence on PartDocument + DrawingDocument::for_part seeding
+    let mut pmi_doc = PartDocument::empty("MbdPersistedPart");
+    pmi_doc.pmi_datums.push(DatumTag {
+        letter: "A".into(),
+        x_mm: 40.0,
+        y_mm: 60.0,
+    });
+    pmi_doc.pmi_gdt.push(GdtCallout {
+        symbol: GdtSymbol::Flatness,
+        tolerance_mm: 0.02,
+        datum: "A".into(),
+        note: "Stirnflaeche".into(),
+    });
+    let json = serde_json::to_string_pretty(&pmi_doc).expect("serialize PartDocument PMI");
+    let reloaded = PartDocument::from_json_str(&json).expect("deserialize PartDocument PMI");
+    assert_eq!(reloaded.pmi_datums.len(), 1);
+    assert_eq!(reloaded.pmi_gdt.len(), 1);
+    let seeded_cfg = DrawingDocument::for_part(&reloaded);
+    assert_eq!(seeded_cfg.datum_tags.len(), 1);
+    assert_eq!(seeded_cfg.gdt_callouts.len(), 1);
+
+    // 2. Broken view must display true un-foreshortened (240.0) (REF) width across SVG, PDF, DXF
+    let mut shaft_doc = PartDocument::empty("BrokenTrueDimShaft");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 240.0, 24.0, false);
+    let sid = shaft_doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Front, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    shaft_doc.push_feature(
+        "Ext",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: 24.0,
+            symmetric: true,
+            reverse: false,
+        },
+    );
+    let sout = shaft_doc.rebuild(0.3);
+    let ssolid = sout.solid.as_ref().unwrap();
+    let mut bcfg = DrawingDocument::default();
+    bcfg.broken_views.push(BrokenViewSpec {
+        view_name: "front".into(),
+        axis: "X".into(),
+        break_start_mm: -40.0,
+        break_end_mm: 40.0,
+        visual_gap_mm: 8.0,
+    });
+    let bdrw = generate_drawing(
+        &shaft_doc,
+        ssolid,
+        &sout.mesh,
+        &sout.mass_props,
+        sout.mass_grams,
+        &bcfg,
+    );
+    assert!(
+        bdrw.svg.contains("(240.0) (REF)"),
+        "Broken view SVG must preserve true 240.0 mm dimension, got: {}",
+        bdrw.svg
+    );
+    let bpdf = String::from_utf8_lossy(&export_drawing_pdf(&bdrw)).into_owned();
+    assert!(bpdf.contains("\\(240.0\\) \\(REF\\)"));
+    let bdxf = export_drawing_dxf(&bdrw);
+    assert!(bdxf.contains("(240.0) (REF)"));
+
+    // 3. OffsetSectionSpec axis "X" on positive-Z block (Z in [10..50]) maps u = -z properly
+    let zblk = BrepSolid::make_box([40.0, 30.0, 40.0], [-20.0, 0.0, 10.0]).unwrap();
+    let zmp = zblk.mass_properties();
+    let zmesh = zblk.tessellate(0.3, 0.3);
+    let mut xsec_cfg = DrawingDocument::default();
+    xsec_cfg.offset_sections.push(OffsetSectionSpec {
+        label: "X".into(),
+        step_offsets_mm: vec![-5.0, 5.0],
+        axis: "X".into(),
+    });
+    let xdrw = generate_drawing(&pmi_doc, &zblk, &zmesh, &zmp, 100.0, &xsec_cfg);
+    let xview = xdrw
+        .views
+        .iter()
+        .find(|v| v.name == "offset_section_x")
+        .expect("X-axis offset section on Z=[10..50] block must retain segments via u=-z");
+    assert!(!xview.hlr.visible.is_empty());
+
+    // 4. Rectangular block with 4 outer R5 vertical corner fillets must produce 0 fake bolt circles
+    let mut fblk = PartDocument::empty("FilletedCornerBlock");
+    let mut sk_f = Sketch2D::new();
+    sk_f.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+    let sk_f_id = fblk.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_f,
+        },
+    );
+    fblk.push_feature(
+        "Ext",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_f_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let pre_f = fblk.rebuild(0.3).mesh;
+    let vert_edges: Vec<u32> = pre_f
+        .edges
+        .iter()
+        .filter(|e| (e.midpoint[1] - 10.0).abs() < 0.5 && (e.length_mm - 20.0).abs() < 0.5)
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(vert_edges.len(), 4);
+    fblk.push_feature(
+        "CornerFillets",
+        FeatureKind::Fillet {
+            edge_ids: vert_edges,
+            edge_signatures: Vec::new(),
+            radius_mm: 5.0,
+            radius_end_mm: None,
+        },
+    );
+    let fout = fblk.rebuild(0.25);
+    let fsolid = fout.solid.as_ref().unwrap();
+    let fdrw = generate_drawing(
+        &fblk,
+        fsolid,
+        &fout.mesh,
+        &fout.mass_props,
+        fout.mass_grams,
+        &DrawingDocument::default(),
+    );
+    assert!(
+        fdrw.pitch_circles.is_empty(),
+        "4 outer corner fillets must never form a fake bolt circle: {:?}",
+        fdrw.pitch_circles
+    );
+
+    // 5. Symlink on <stem>.pmi.json sidecar must be rejected by export_step_ap242_with_pmi
+    #[cfg(unix)]
+    {
+        let dir =
+            std::env::temp_dir().join(format!("hainbuch_pmi_sym_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, "SAFE").unwrap();
+        let step_out = dir.join("part.step");
+        let sidecar_sym = dir.join("part.pmi.json");
+        std::os::unix::fs::symlink(&victim, &sidecar_sym).unwrap();
+        let res = export_step_ap242_with_pmi(fsolid, &fdrw, &step_out);
+        assert!(res.is_err(), "symlinked .pmi.json sidecar must be rejected");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "SAFE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,0 +1,1381 @@
+{
+  "schema_version": 2,
+  "name": "Futterkoerper_TOPlus_mini_65_AP140_10000747",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze_Aussenmantel_AW_D165",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 82.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Grundkoerper_AW_D165x91",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 1,
+          "depth_mm": 91.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Skizze_Frontanschlag_Sitz_D129f7",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 91.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 64.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Frontanschlag_Zentriersitz_D129f7x20",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 3,
+          "depth_mm": 20.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Skizze_Spindelaufnahme_AP140_H6",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 70.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Spindelaufnahme_AP140_D140H6x5",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 5,
+          "depth_mm": 5.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Skizze_Stangendurchlass_BQ_D66",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 111.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 33.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Stangendurchlass_BQ_D66",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 7,
+          "depth_mm": 115.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Skizze_Zugmechanik_Kammer_D92",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 62.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 46.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "Zugmechanik_Kammer_D92x34",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 9,
+          "depth_mm": 34.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "Skizze_TOPlus_Sechskant_Basis_SW99_8",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 111.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 57.5965,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 28.798250000000007,
+                  "y": 49.88003216907042,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -28.79824999999999,
+                  "y": 49.880032169070425,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -57.5965,
+                  "y": 7.0535369367090525e-15,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -28.798250000000024,
+                  "y": -49.8800321690704,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 28.798250000000007,
+                  "y": -49.88003216907042,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 7,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 8,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 6,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "TOPlus_Sechskant_Tasche_H49",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 11,
+          "depth_mm": 49.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 13,
+      "name": "Skizze_Pyramidenkeil_Paar1_90_270",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -52.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": -44.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -49.88,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -52.0,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 5,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 6,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 7,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 8,
+                  "start": 4,
+                  "end": 1,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 44.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 52.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 52.0,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 49.88,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 12,
+                  "end": 9,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 14,
+      "name": "TOPlus_Pyramidenkegel_Flanken_1_4",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 13,
+          "depth_mm": 72.0,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "Meridianebene_TOPlus_30deg",
+      "suppressed": false,
+      "kind": {
+        "RefPlane": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "definition": {
+            "ThroughThreePoints": {
+              "p1": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "p2": [
+                0.8660254,
+                0.0,
+                0.5
+              ],
+              "p3": [
+                0.0,
+                1.0,
+                0.0
+              ]
+            }
+          },
+          "visible": false
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "Meridianebene_TOPlus_150deg",
+      "suppressed": false,
+      "kind": {
+        "RefPlane": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "definition": {
+            "ThroughThreePoints": {
+              "p1": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "p2": [
+                -0.8660254,
+                0.0,
+                0.5
+              ],
+              "p3": [
+                0.0,
+                1.0,
+                0.0
+              ]
+            }
+          },
+          "visible": false
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "Skizze_Pyramidenkeil_Paar2_30_210",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "plane_feature_id": 15,
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -52.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": -44.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -49.88,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -52.0,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 5,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 6,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 7,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 8,
+                  "start": 4,
+                  "end": 1,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 44.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 52.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 52.0,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 49.88,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 12,
+                  "end": 9,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 18,
+      "name": "TOPlus_Pyramidenkegel_Flanken_2_5",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 17,
+          "depth_mm": 72.0,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "Skizze_Pyramidenkeil_Paar3_150_330",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "plane_feature_id": 16,
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -52.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": -44.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -49.88,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -52.0,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 5,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 6,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 7,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 8,
+                  "start": 4,
+                  "end": 1,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 44.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 52.0,
+                  "y": 62.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 52.0,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 49.88,
+                  "y": 111.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 12,
+                  "end": 9,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 20,
+      "name": "TOPlus_Pyramidenkegel_Flanken_3_6",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 19,
+          "depth_mm": 72.0,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 21,
+      "name": "Frontanschlag_LK112_M8_Pos1",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 111.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 56.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M8",
+          "countersink_dia_mm": 9.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 22,
+      "name": "Frontanschlag_LK112_M8_Pos2",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 111.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -48.4974,
+          "y_mm": -28.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M8",
+          "countersink_dia_mm": 9.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 23,
+      "name": "Frontanschlag_LK112_M8_Pos3",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 111.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 48.4974,
+          "y_mm": -28.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M8",
+          "countersink_dia_mm": 9.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 24,
+      "name": "AP140_Spindellochkreis_LK104_8_6xM10_Kern",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 104.8,
+          "hole_dia_mm": 8.5,
+          "count": 6,
+          "start_angle_deg": 0.0,
+          "depth_mm": 22.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 25,
+      "name": "Uebergangsradius_Frontsitz_D129f7_R1_5",
+      "suppressed": false,
+      "kind": {
+        "Fillet": {
+          "edge_ids": [
+            33
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                -64.5,
+                91.0,
+                -7.898972e-15
+              ],
+              "length_mm": 405.2654523130833,
+              "is_circular": true,
+              "radius_mm": 64.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246469e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -64.5,
+                91.0,
+                -64.5
+              ],
+              "bbox_max": [
+                64.5,
+                91.0,
+                64.5
+              ],
+              "adjacent_normals": [
+                [
+                  0.0,
+                  -1.0,
+                  -0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ]
+              ],
+              "adjacent_surface_types": [
+                "Cylinder",
+                "Plane"
+              ]
+            }
+          ],
+          "radius_mm": 1.5
+        }
+      }
+    },
+    {
+      "id": 26,
+      "name": "Skizze_Laserfeld_Vorne",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 81.8,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Rectangle": {
+                  "id": 1,
+                  "cx": 0.0,
+                  "cy": 50.0,
+                  "width": 42.0,
+                  "height": 12.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 2,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 27,
+      "name": "Laserfeld_Planflaeche_Vorne",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 26,
+          "depth_mm": 3.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 28,
+      "name": "Skizze_Wuchtfeld_Hinten_Symmetrie",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Back",
+            "offset_mm": 81.8,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Rectangle": {
+                  "id": 1,
+                  "cx": 0.0,
+                  "cy": 50.0,
+                  "width": 42.0,
+                  "height": 12.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 2,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 29,
+      "name": "Wuchtfeld_Planflaeche_Symmetrie",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 28,
+          "depth_mm": 3.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 30,
+      "name": "Zugrohr_Adaptergewinde_M94x2_3D",
+      "suppressed": false,
+      "kind": {
+        "Thread": {
+          "face_id": 31,
+          "face_signature": {
+            "centroid": [
+              -3.5527137e-15,
+              45.0,
+              4.3926215e-16
+            ],
+            "normal": [
+              -0.0,
+              1.0,
+              0.0
+            ],
+            "is_planar": false,
+            "is_cylindrical": true,
+            "radius_mm": 46.0,
+            "surface_type": "Cylinder",
+            "bbox_min": [
+              -46.0,
+              28.0,
+              -46.0
+            ],
+            "bbox_max": [
+              46.0,
+              62.0,
+              46.0
+            ],
+            "area_mm2": 9826.901820428871,
+            "is_internal": true,
+            "adjacency_hash": 6348464463690541104
+          },
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 0.0,
+          "designation": "M94x2",
+          "nominal_dia_mm": 94.0,
+          "pitch_mm": 2.0,
+          "length_mm": 22.0,
+          "through_all": false,
+          "is_internal": true,
+          "left_hand": false,
+          "modeled_3d": true,
+          "add_chamfer_lead": false
+        }
+      }
+    },
+    {
+      "id": 31,
+      "name": "Lasergravur_TOP65_10000747",
+      "suppressed": false,
+      "kind": {
+        "TextEngrave": {
+          "text": "TOP-65",
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "plane_feature_id": null,
+          "face_id": 29,
+          "face_signature": {
+            "centroid": [
+              -6.938894e-18,
+              50.0,
+              81.8
+            ],
+            "normal": [
+              0.0,
+              0.0,
+              1.0
+            ],
+            "is_planar": true,
+            "is_cylindrical": false,
+            "radius_mm": 0.0,
+            "surface_type": "Plane",
+            "bbox_min": [
+              -10.724272,
+              44.0,
+              81.8
+            ],
+            "bbox_max": [
+              10.724272,
+              56.0,
+              81.8
+            ],
+            "area_mm2": 257.38251688877415,
+            "is_internal": false,
+            "adjacency_hash": 3061920702363862688
+          },
+          "height_mm": 3.6,
+          "depth_mm": 0.9,
+          "spacing_mm": 0.7,
+          "emboss": false
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [],
+  "parameter_bindings": [],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "next_id": 32,
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 85.0,
+      "y_mm": 145.0
+    },
+    {
+      "letter": "B",
+      "x_mm": 135.0,
+      "y_mm": 195.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Runout",
+      "tolerance_mm": 0.01,
+      "datum": "A-B",
+      "note": "TOPlus 6-Kant-Pyramidenaufnahme (Rundlauf <= 0,010 mm)"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.008,
+      "datum": "A-B",
+      "note": "Frontanschlag-Zentriersitz Ø129 f7"
+    },
+    {
+      "symbol": "Perpendicularity",
+      "tolerance_mm": 0.005,
+      "datum": "A",
+      "note": "Spindel-Anlageflaeche AP140 Ø140 H6"
+    },
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.005,
+      "datum": "",
+      "note": "Anlageflaeche Frontanschlag Y=111 mm"
+    }
+  ]
+}

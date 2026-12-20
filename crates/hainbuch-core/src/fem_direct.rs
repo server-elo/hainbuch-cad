@@ -59,13 +59,46 @@ impl SparseSymCsc {
         }
     }
 
+    /// Validates CSC pointer/index/value slice bounds so malformed public structs never panic.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        if self.col_ptr.len() < self.n + 1 {
+            return Err("Ungültiges SparseSymCsc: col_ptr zu kurz".into());
+        }
+        let max_len = self.row_idx.len().min(self.values.len());
+        for j in 0..self.n {
+            let start = self.col_ptr[j];
+            let end = self.col_ptr[j + 1];
+            if start > end || end > max_len {
+                return Err("Ungültiges SparseSymCsc: col_ptr außerhalb der Slice-Grenzen".into());
+            }
+            for idx in start..end {
+                if self.row_idx[idx] >= self.n {
+                    return Err("Ungültiges SparseSymCsc: row_idx >= n".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Computes symmetric matrix-vector product `y = A * x`.
     pub fn matvec(&self, x: &[f64]) -> Vec<f64> {
         let mut y = vec![0.0; self.n];
+        if x.len() < self.n || self.col_ptr.len() < self.n + 1 {
+            return y;
+        }
+        let max_len = self.row_idx.len().min(self.values.len());
         for j in 0..self.n {
+            let start = self.col_ptr[j];
+            let end = self.col_ptr[j + 1];
+            if start > end || end > max_len {
+                continue;
+            }
             let xj = x[j];
-            for idx in self.col_ptr[j]..self.col_ptr[j + 1] {
+            for idx in start..end {
                 let i = self.row_idx[idx];
+                if i >= self.n {
+                    continue;
+                }
                 let v = self.values[idx];
                 y[i] += v * xj;
                 if i != j {
@@ -79,6 +112,9 @@ impl SparseSymCsc {
     /// Computes Reverse Cuthill-McKee (RCM) bandwidth-reducing permutation `perm` (`old = perm[new]`).
     pub fn rcm_permutation(&self) -> Vec<usize> {
         let n = self.n;
+        if self.validate_structure().is_err() {
+            return (0..n).collect();
+        }
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for j in 0..n {
             for &i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
@@ -126,8 +162,16 @@ impl SparseSymCsc {
     /// Returns permuted upper-triangular CSC matrix `P * A * P^T` where `old = perm[new]`.
     pub fn permute(&self, perm: &[usize]) -> Self {
         let n = self.n;
+        if perm.len() != n || self.validate_structure().is_err() {
+            return self.clone();
+        }
         let mut inv = vec![0usize; n];
+        let mut seen = vec![false; n];
         for (new_i, &old_i) in perm.iter().enumerate() {
+            if old_i >= n || seen[old_i] {
+                return self.clone();
+            }
+            seen[old_i] = true;
             inv[old_i] = new_i;
         }
         let mut triplets = Vec::with_capacity(self.values.len());
@@ -167,6 +211,7 @@ impl SparseLdltFactor {
         if n == 0 {
             return Err("Leere Steifigkeitsmatrix (0 DOFs) für Sparse LDL^T".into());
         }
+        a.validate_structure()?;
         let perm = a.rcm_permutation();
         let mut inv_perm = vec![0usize; n];
         for (new_i, &old_i) in perm.iter().enumerate() {
@@ -284,8 +329,14 @@ impl SparseLdltFactor {
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
         let n = self.n;
         let mut z = vec![0.0_f64; n];
+        if b.len() < n || self.perm.len() < n || self.d.len() < n || self.l_col_ptr.len() < n + 1 {
+            return z;
+        }
         for new_i in 0..n {
-            z[new_i] = b[self.perm[new_i]];
+            let old_i = self.perm[new_i];
+            if old_i < b.len() {
+                z[new_i] = b[old_i];
+            }
         }
         // Forward solve: L * y = P * b
         for j in 0..n {
@@ -423,11 +474,16 @@ pub fn solve_modal_shift_invert_ldlt(
     num_modes: usize,
 ) -> Result<Vec<(f64, Vec<f64>)>, String> {
     let n = k.n;
-    if n == 0 || mass_diag.len() != n {
-        return Err("Ungültige Dimension für Shift-and-Invert Modalanalyse".into());
+    if n == 0 || mass_diag.len() != n || mass_diag.iter().any(|&mv| !mv.is_finite() || mv < 0.0) {
+        return Err("Ungültige Dimension oder Masse für Shift-and-Invert Modalanalyse".into());
     }
-    let m = num_modes.clamp(1, n.min(12));
-    let sub_dim = (m + 6).min(n);
+    let active_dofs: Vec<usize> = (0..n).filter(|&i| mass_diag[i] > 1e-24).collect();
+    let n_active = active_dofs.len();
+    if n_active == 0 {
+        return Err("Keine freien Freiheitsgrade mit positiver Masse fuer Modalanalyse".into());
+    }
+    let m = num_modes.clamp(1, n_active.min(12));
+    let sub_dim = (m + 6).min(n_active);
 
     // Single exact Sparse LDL^T factorization of K (shift sigma = 0 for constrained structures)
     let factor = SparseLdltFactor::factorize(k)?;
@@ -437,52 +493,94 @@ pub fn solve_modal_shift_invert_ldlt(
         );
     }
 
-    // Deterministic well-spread initial subspace basis V (n x sub_dim)
+    // Deterministic well-spread initial subspace basis V (n x sub_dim), strictly zero on zero-mass Dirichlet DOFs!
     let mut basis: Vec<Vec<f64>> = (0..sub_dim)
         .map(|j| {
-            (0..n)
-                .map(|i| ((i as f64 + 1.0) * (j as f64 + 1.37) * 0.73).sin())
-                .collect()
+            let mut v = vec![0.0_f64; n];
+            for (rank, &i) in active_dofs.iter().enumerate() {
+                v[i] = ((rank as f64 + 1.0) * (j as f64 + 1.37) * 0.73).sin();
+            }
+            v
         })
         .collect();
 
-    let m_orthonormalize = |vecs: &mut [Vec<f64>]| {
-        for j in 0..vecs.len() {
-            for prev in 0..j {
-                let mut dot = 0.0;
-                for i in 0..n {
-                    dot += vecs[j][i] * mass_diag[i] * vecs[prev][i];
-                }
-                for i in 0..n {
-                    vecs[j][i] -= dot * vecs[prev][i];
+    let m_orthonormalize_prune = |vecs: &mut Vec<Vec<f64>>| {
+        let mut kept: Vec<Vec<f64>> = Vec::with_capacity(vecs.len());
+        let mut rescue_seed = 0usize;
+        for mut v in vecs.drain(..) {
+            for (i, val) in v.iter_mut().enumerate() {
+                if mass_diag[i] <= 1e-24 {
+                    *val = 0.0;
                 }
             }
-            let mut norm2 = 0.0;
-            for i in 0..n {
-                norm2 += vecs[j][i] * mass_diag[i] * vecs[j][i];
-            }
-            let norm = norm2.sqrt().max(1e-30);
-            for val in vecs[j].iter_mut().take(n) {
-                *val /= norm;
+            for attempt in 0..2 {
+                // Two-pass Modified Gram-Schmidt in M-inner-product
+                for _pass in 0..2 {
+                    for prev in &kept {
+                        let mut dot = 0.0;
+                        for &i in &active_dofs {
+                            dot += v[i] * mass_diag[i] * prev[i];
+                        }
+                        for &i in &active_dofs {
+                            v[i] -= dot * prev[i];
+                        }
+                    }
+                }
+                let mut norm2 = 0.0;
+                for &i in &active_dofs {
+                    norm2 += v[i] * mass_diag[i] * v[i];
+                }
+                if norm2.is_finite() && norm2 > 1e-24 {
+                    let inv_norm = 1.0 / norm2.sqrt();
+                    for &i in &active_dofs {
+                        v[i] *= inv_norm;
+                    }
+                    kept.push(v);
+                    break;
+                }
+                if attempt == 0 && kept.len() < n_active {
+                    v.fill(0.0);
+                    let idx = active_dofs[rescue_seed % n_active];
+                    rescue_seed += 1;
+                    v[idx] = 1.0;
+                } else {
+                    break;
+                }
             }
         }
+        *vecs = kept;
     };
-    m_orthonormalize(&mut basis);
+    m_orthonormalize_prune(&mut basis);
+    if basis.is_empty() {
+        return Err("Modal-Unterraumbasis kollabiert (keine freien Massenmoden)".into());
+    }
 
     // Subspace inverse iteration: Z = K^{-1} (M * V)
     for _iter in 0..18 {
         for v in &mut basis {
-            let rhs: Vec<f64> = (0..n).map(|i| mass_diag[i] * v[i]).collect();
+            let rhs: Vec<f64> = (0..n)
+                .map(|i| {
+                    if mass_diag[i] > 1e-24 {
+                        mass_diag[i] * v[i]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
             *v = factor.solve(&rhs);
         }
-        m_orthonormalize(&mut basis);
+        m_orthonormalize_prune(&mut basis);
+        if basis.is_empty() {
+            return Err("Modal-Unterraum nach Inversiteration leer".into());
+        }
     }
 
-    // Rayleigh-Ritz projection: Kr = V^T K V (small sub_dim x sub_dim symmetric matrix)
-    let mut kr = vec![vec![0.0_f64; sub_dim]; sub_dim];
+    let eff_dim = basis.len();
+    // Rayleigh-Ritz projection: Kr = V^T K V (small eff_dim x eff_dim symmetric matrix)
+    let mut kr = vec![vec![0.0_f64; eff_dim]; eff_dim];
     let kv: Vec<Vec<f64>> = basis.iter().map(|v| k.matvec(v)).collect();
-    for a in 0..sub_dim {
-        for b in a..sub_dim {
+    for a in 0..eff_dim {
+        for b in a..eff_dim {
             let mut s = 0.0;
             for i in 0..n {
                 s += basis[a][i] * kv[b][i];
@@ -492,15 +590,15 @@ pub fn solve_modal_shift_invert_ldlt(
         }
     }
 
-    // Cyclic Jacobi diagonalization on the tiny (sub_dim x sub_dim) projected stiffness matrix
-    let mut q = vec![vec![0.0_f64; sub_dim]; sub_dim];
-    for (i, row) in q.iter_mut().enumerate().take(sub_dim) {
+    // Cyclic Jacobi diagonalization on the tiny (eff_dim x eff_dim) projected stiffness matrix
+    let mut q = vec![vec![0.0_f64; eff_dim]; eff_dim];
+    for (i, row) in q.iter_mut().enumerate().take(eff_dim) {
         row[i] = 1.0;
     }
     for _sweep in 0..40 {
         let mut max_off = 0.0_f64;
-        for p in 0..sub_dim {
-            for r in (p + 1)..sub_dim {
+        for p in 0..eff_dim {
+            for r in (p + 1)..eff_dim {
                 let apq = kr[p][r];
                 max_off = max_off.max(apq.abs());
                 if apq.abs() < 1e-15 {
@@ -520,7 +618,7 @@ pub fn solve_modal_shift_invert_ldlt(
                 kr[r][r] = arr + t * apq;
                 kr[p][r] = 0.0;
                 kr[r][p] = 0.0;
-                for j in 0..sub_dim {
+                for j in 0..eff_dim {
                     if j != p && j != r {
                         let a_jp = kr[j][p];
                         let a_jr = kr[j][r];
@@ -541,21 +639,34 @@ pub fn solve_modal_shift_invert_ldlt(
         }
     }
 
-    let mut modes: Vec<(f64, Vec<f64>)> = Vec::with_capacity(sub_dim);
-    for col in 0..sub_dim {
-        let omega2 = kr[col][col].max(0.0);
+    let mut modes: Vec<(f64, Vec<f64>)> = Vec::with_capacity(eff_dim);
+    for col in 0..eff_dim {
+        let omega2 = kr[col][col];
+        if !omega2.is_finite() || omega2 <= 1e-12 {
+            continue;
+        }
         let freq_hz = omega2.sqrt() / (2.0 * std::f64::consts::PI);
         let mut shape = vec![0.0_f64; n];
-        for a in 0..sub_dim {
+        for a in 0..eff_dim {
             let qa = q[a][col];
             for i in 0..n {
                 shape[i] += qa * basis[a][i];
             }
         }
+        let mut m_norm2 = 0.0;
+        for &i in &active_dofs {
+            m_norm2 += shape[i] * mass_diag[i] * shape[i];
+        }
+        if !m_norm2.is_finite() || m_norm2 <= 1e-24 {
+            continue;
+        }
         modes.push((freq_hz, shape));
     }
     modes.sort_by(|a, b| a.0.total_cmp(&b.0));
     modes.truncate(m);
+    if modes.is_empty() {
+        return Err("Keine physikalischen Eigenmoden (> 0 Hz) gefunden".into());
+    }
     Ok(modes)
 }
 
@@ -674,15 +785,78 @@ pub fn assemble_cylindrical_support_triplets(
     }
 }
 
+/// Solves `J * alpha = m_vec` for a symmetric positive semi-definite 3x3 inertia matrix `J`
+/// via 3x3 cyclic Jacobi eigendecomposition with pseudoinverse thresholding for rank-2 collinear clouds.
+fn solve_3x3_sym_pseudoinv(mut j_mat: [[f64; 3]; 3], m_vec: [f64; 3]) -> [f64; 3] {
+    let trace = j_mat[0][0] + j_mat[1][1] + j_mat[2][2];
+    if !trace.is_finite() || trace <= 1e-18 {
+        return [0.0; 3];
+    }
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _sweep in 0..16 {
+        for (p, r) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let apq = j_mat[p][r];
+            if apq.abs() <= 1e-15 * trace {
+                continue;
+            }
+            let tau = (j_mat[r][r] - j_mat[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let app = j_mat[p][p];
+            let arr = j_mat[r][r];
+            j_mat[p][p] = app - t * apq;
+            j_mat[r][r] = arr + t * apq;
+            j_mat[p][r] = 0.0;
+            j_mat[r][p] = 0.0;
+            let k = 3 - p - r;
+            let akp = j_mat[k][p];
+            let akr = j_mat[k][r];
+            j_mat[k][p] = c * akp - s * akr;
+            j_mat[p][k] = j_mat[k][p];
+            j_mat[k][r] = s * akp + c * akr;
+            j_mat[r][k] = j_mat[k][r];
+            for row in &mut v {
+                let vp = row[p];
+                let vr = row[r];
+                row[p] = c * vp - s * vr;
+                row[r] = s * vp + c * vr;
+            }
+        }
+    }
+    let tol = 1e-12 * trace;
+    let mut out = [0.0; 3];
+    for col in 0..3 {
+        let eig = j_mat[col][col];
+        if eig > tol {
+            let proj = (v[0][col] * m_vec[0] + v[1][col] * m_vec[1] + v[2][col] * m_vec[2]) / eig;
+            out[0] += proj * v[0][col];
+            out[1] += proj * v[1][col];
+            out[2] += proj * v[2][col];
+        }
+    }
+    out
+}
+
 /// Distributes a `RemoteTorqueLoad` into statically equivalent nodal forces (`sum F_i = F`,
-/// `sum (r_i x F_i) · a = T_nmm`) using exact radius-weighted tangential RBE3 distribution!
+/// `sum (p_i - axis_origin) x F_i = T_nmm * a`) using an exact centroid-recentered 3D RBE3
+/// inertia distribution that also transfers the overturning moment `(axis_origin - centroid) x F`!
 pub fn assemble_remote_torque_nodal_forces(
     load: &RemoteTorqueLoad,
     nodes: &[[f64; 3]],
     load_node_indices: &[usize],
     rhs: &mut [f64],
 ) {
-    if load_node_indices.is_empty() {
+    if load_node_indices.is_empty()
+        || !load.torque_nm.is_finite()
+        || !load.axis_origin.iter().all(|v| v.is_finite())
+        || !load.axis_dir.iter().all(|v| v.is_finite())
+        || !load.force_n.iter().all(|v| v.is_finite())
+    {
         return;
     }
     let ax_len =
@@ -695,54 +869,80 @@ pub fn assemble_remote_torque_nodal_forces(
         load.axis_dir[1] / ax_len,
         load.axis_dir[2] / ax_len,
     ];
-    let n_cnt = load_node_indices.len() as f64;
+
+    let valid_nodes: Vec<usize> = load_node_indices
+        .iter()
+        .copied()
+        .filter(|&ni| ni < nodes.len() && 3 * ni + 2 < rhs.len())
+        .collect();
+    if valid_nodes.is_empty() {
+        return;
+    }
+    let n_cnt = valid_nodes.len() as f64;
+    let mut centroid = [0.0_f64; 3];
+    for &ni in &valid_nodes {
+        centroid[0] += nodes[ni][0];
+        centroid[1] += nodes[ni][1];
+        centroid[2] += nodes[ni][2];
+    }
+    centroid[0] /= n_cnt;
+    centroid[1] /= n_cnt;
+    centroid[2] /= n_cnt;
+
+    for &ni in &valid_nodes {
+        rhs[3 * ni] += load.force_n[0] / n_cnt;
+        rhs[3 * ni + 1] += load.force_n[1] / n_cnt;
+        rhs[3 * ni + 2] += load.force_n[2] / n_cnt;
+    }
+
+    // Total moment about node-set centroid: M_c = T * a + (axis_origin - centroid) x F
     let torque_nmm = load.torque_nm * 1000.0;
+    let arm = [
+        load.axis_origin[0] - centroid[0],
+        load.axis_origin[1] - centroid[1],
+        load.axis_origin[2] - centroid[2],
+    ];
+    let overturn = [
+        arm[1] * load.force_n[2] - arm[2] * load.force_n[1],
+        arm[2] * load.force_n[0] - arm[0] * load.force_n[2],
+        arm[0] * load.force_n[1] - arm[1] * load.force_n[0],
+    ];
+    let m_total = [
+        torque_nmm * a[0] + overturn[0],
+        torque_nmm * a[1] + overturn[1],
+        torque_nmm * a[2] + overturn[2],
+    ];
+    if m_total[0].powi(2) + m_total[1].powi(2) + m_total[2].powi(2) <= 1e-24 {
+        return;
+    }
 
-    // Sum of squared radial levers J_p = sum r_i^2 for exact torque equilibrium:
-    // F_t,i = (T / J_p) * r_i * t_hat_i  =>  sum r_i * |F_t,i| = T * (sum r_i^2) / J_p = T!
-    let mut sum_r2 = 0.0;
-    let mut node_geom: Vec<(usize, [f64; 3], f64)> = Vec::with_capacity(load_node_indices.len());
-    for &ni in load_node_indices {
-        if ni >= nodes.len() {
-            continue;
-        }
-        let p = nodes[ni];
-        let d = [
-            p[0] - load.axis_origin[0],
-            p[1] - load.axis_origin[1],
-            p[2] - load.axis_origin[2],
+    // Geometric inertia matrix J = sum_i (|q_i|^2 I - q_i q_i^T) with q_i = p_i - centroid (sum q_i == 0!)
+    let mut j_mat = [[0.0_f64; 3]; 3];
+    for &ni in &valid_nodes {
+        let q = [
+            nodes[ni][0] - centroid[0],
+            nodes[ni][1] - centroid[1],
+            nodes[ni][2] - centroid[2],
         ];
-        let proj = d[0] * a[0] + d[1] * a[1] + d[2] * a[2];
-        let rv = [d[0] - proj * a[0], d[1] - proj * a[1], d[2] - proj * a[2]];
-        let r = (rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]).sqrt();
-        if r > 1e-9 {
-            let t_hat = [
-                (a[1] * rv[2] - a[2] * rv[1]) / r,
-                (a[2] * rv[0] - a[0] * rv[2]) / r,
-                (a[0] * rv[1] - a[1] * rv[0]) / r,
-            ];
-            sum_r2 += r * r;
-            node_geom.push((ni, t_hat, r));
-        }
-    }
-
-    for &ni in load_node_indices {
-        if 3 * ni + 2 < rhs.len() {
-            rhs[3 * ni] += load.force_n[0] / n_cnt;
-            rhs[3 * ni + 1] += load.force_n[1] / n_cnt;
-            rhs[3 * ni + 2] += load.force_n[2] / n_cnt;
-        }
-    }
-    if sum_r2 > 1e-12 && torque_nmm.abs() > 0.0 {
-        let scale = torque_nmm / sum_r2;
-        for (ni, t_hat, r) in node_geom {
-            if 3 * ni + 2 < rhs.len() {
-                let mag = scale * r;
-                rhs[3 * ni] += mag * t_hat[0];
-                rhs[3 * ni + 1] += mag * t_hat[1];
-                rhs[3 * ni + 2] += mag * t_hat[2];
+        let q2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+        for r in 0..3 {
+            j_mat[r][r] += q2;
+            for c in 0..3 {
+                j_mat[r][c] -= q[r] * q[c];
             }
         }
+    }
+    let alpha = solve_3x3_sym_pseudoinv(j_mat, m_total);
+    for &ni in &valid_nodes {
+        let q = [
+            nodes[ni][0] - centroid[0],
+            nodes[ni][1] - centroid[1],
+            nodes[ni][2] - centroid[2],
+        ];
+        // F_m,i = alpha x q_i => sum F_m,i == 0 and sum q_i x F_m,i == J * alpha == M_c!
+        rhs[3 * ni] += alpha[1] * q[2] - alpha[2] * q[1];
+        rhs[3 * ni + 1] += alpha[2] * q[0] - alpha[0] * q[2];
+        rhs[3 * ni + 2] += alpha[0] * q[1] - alpha[1] * q[0];
     }
 }
 
@@ -880,17 +1080,27 @@ pub fn generate_fem_nachweis_report(
     solver_label: &str,
     quality: Option<&FemQualityReport>,
 ) -> (String, Vec<u8>) {
-    let sf = if max_von_mises_mpa > 1e-9 {
-        yield_mpa / max_von_mises_mpa
+    let invalid_inputs = !max_von_mises_mpa.is_finite()
+        || !max_displacement_mm.is_finite()
+        || !yield_mpa.is_finite()
+        || yield_mpa <= 0.0
+        || max_von_mises_mpa <= 0.0
+        || max_displacement_mm < 0.0;
+    let (sf, verdict) = if invalid_inputs {
+        (
+            0.0,
+            "NICHT BESTANDEN / UNGUELTIG (ungueltige oder fehlgeschlagene FEM-Ergebnisse)",
+        )
     } else {
-        999.0
-    };
-    let verdict = if sf >= 1.5 {
-        "BESTANDEN (S >= 1,5 nach FKM / Rp0,2)"
-    } else if sf >= 1.0 {
-        "GRENZWERTIG (1,0 <= S < 1,5 - Nachrechnung empfohlen)"
-    } else {
-        "NICHT BESTANDEN (S < 1,0 - Plastifizierung)"
+        let sf_val = (yield_mpa / max_von_mises_mpa).min(999.0);
+        let v = if sf_val >= 1.5 {
+            "BESTANDEN (S >= 1,5 nach FKM / Rp0,2)"
+        } else if sf_val >= 1.0 {
+            "GRENZWERTIG (1,0 <= S < 1,5 - Nachrechnung empfohlen)"
+        } else {
+            "NICHT BESTANDEN (S < 1,0 - Plastifizierung)"
+        };
+        (sf_val, v)
     };
     let mut md = String::with_capacity(1024);
     let _ = writeln!(md, "# FEM-Festigkeitsnachweis: {part_name}");
@@ -1321,5 +1531,97 @@ mod tests {
         // Out-of-bounds tet node index must not panic
         let q_oob = compute_tet4_quality_and_zz_error(&nodes, &[[0, 1, 2, 99]], &[100.0]);
         assert_eq!(q_oob.degenerate_elements, 1);
+    }
+
+    #[test]
+    fn nachweis_rejects_nan_and_zero_vm_modal_filters_zero_mass_dofs_and_rbe3_overturning_moment() {
+        // 1. generate_fem_nachweis_report MUST reject NaN or 0.0 MPa failed runs!
+        for (vm, disp, yld) in [
+            (0.0, 0.0, 650.0),
+            (f64::NAN, 0.05, 650.0),
+            (120.0, f64::NAN, 650.0),
+            (120.0, 0.02, 0.0),
+        ] {
+            let (md, _pdf) =
+                generate_fem_nachweis_report("DefektTest", "42CrMo4", yld, vm, disp, "LDL^T", None);
+            assert!(
+                md.contains("NICHT BESTANDEN / UNGUELTIG") && md.contains("0.00"),
+                "Invalid Nachweis inputs ({vm}, {disp}, {yld}) must NEVER pass, got:\n{md}"
+            );
+        }
+
+        // 2. solve_modal_shift_invert_ldlt with zero-mass Dirichlet DOFs must emit ZERO 0.0 Hz ghost modes!
+        let k_dirichlet = SparseSymCsc::from_triplets(
+            6,
+            &[
+                (0, 0, 1.0),
+                (1, 1, 1.0),
+                (2, 2, 1.0),
+                (3, 3, 4000.0),
+                (3, 4, -500.0),
+                (4, 4, 9000.0),
+                (5, 5, 16000.0),
+            ],
+        );
+        let mass_dirichlet = [0.0, 0.0, 0.0, 1.0e-3, 1.0e-3, 1.0e-3];
+        let modes = solve_modal_shift_invert_ldlt(&k_dirichlet, &mass_dirichlet, 6)
+            .expect("modal with zero-mass Dirichlet DOFs");
+        assert_eq!(modes.len(), 3, "Only 3 physical positive-mass modes exist");
+        for (f_hz, shape) in &modes {
+            assert!(
+                *f_hz > 10.0,
+                "Ghost 0.0 Hz Dirichlet mode leaked: f={f_hz} Hz"
+            );
+            assert!(
+                shape[0].abs() < 1e-12 && shape[1].abs() < 1e-12 && shape[2].abs() < 1e-12,
+                "Dirichlet DOFs must stay fixed at 0 in mode shape"
+            );
+        }
+
+        // 3. Asymmetric cloud + offset remote origin: exact force & 3D moment equilibrium!
+        let asym_nodes = vec![
+            [10.0, 0.0, 0.0],
+            [14.0, 3.0, 0.0],
+            [12.0, -2.0, 0.0],
+            [-4.0, 8.0, 0.0],
+            [-3.0, -6.0, 0.0],
+        ];
+        let idxs = vec![0, 1, 2, 3, 4];
+        let origin = [0.0, 0.0, 150.0]; // 150 mm remote lever arm along +Z!
+        let rload = RemoteTorqueLoad {
+            face_id: 1,
+            axis_origin: origin,
+            axis_dir: [0.0, 0.0, 1.0],
+            torque_nm: 25.0, // 25,000 N*mm around Z
+            force_n: [100.0, -40.0, 50.0],
+        };
+        let mut rhs = vec![0.0; 15];
+        assemble_remote_torque_nodal_forces(&rload, &asym_nodes, &idxs, &mut rhs);
+        let mut sf = [0.0; 3];
+        let mut sm = [0.0; 3];
+        for i in 0..5 {
+            let f = [rhs[3 * i], rhs[3 * i + 1], rhs[3 * i + 2]];
+            let r = [
+                asym_nodes[i][0] - origin[0],
+                asym_nodes[i][1] - origin[1],
+                asym_nodes[i][2] - origin[2],
+            ];
+            for k in 0..3 {
+                sf[k] += f[k];
+            }
+            sm[0] += r[1] * f[2] - r[2] * f[1];
+            sm[1] += r[2] * f[0] - r[0] * f[2];
+            sm[2] += r[0] * f[1] - r[1] * f[0];
+        }
+        assert!(
+            (sf[0] - 100.0).abs() < 1e-8
+                && (sf[1] + 40.0).abs() < 1e-8
+                && (sf[2] - 50.0).abs() < 1e-8,
+            "Asymmetric torque must not induce spurious net force: sf={sf:?}"
+        );
+        assert!(
+            sm[0].abs() < 1e-6 && sm[1].abs() < 1e-6 && (sm[2] - 25_000.0).abs() < 1e-5,
+            "Moment about remote origin must equal pure applied torque [0, 0, 25000], got sm={sm:?}"
+        );
     }
 }

@@ -512,6 +512,33 @@ impl Iso128HatchStyle {
     }
 }
 
+#[inline]
+fn safe_clamp(val: f64, lo: f64, hi: f64) -> f64 {
+    let lo_f = if lo.is_finite() { lo } else { 0.0 };
+    let hi_f = if hi.is_finite() { hi } else { lo_f };
+    let mid = 0.5 * (lo_f + hi_f);
+    if !val.is_finite() {
+        return mid;
+    }
+    if lo_f <= hi_f {
+        val.clamp(lo_f, hi_f)
+    } else {
+        mid
+    }
+}
+
+fn ensure_not_symlink(p: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Sicherheitsfehler: Pfad '{}' ist ein Symlink",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Exports a STEP AP242 file with **native OCCT XCAF `XCAFDoc_DimTolTool` ISO 10303-242
 /// semantic PMI entities** (`GEOMETRIC_TOLERANCE`, `DATUM`) bound directly to B-Rep faces,
 /// plus structured ISO 16792 `.pmi.json` sidecar metadata.
@@ -520,6 +547,18 @@ pub fn export_step_ap242_with_pmi(
     drw: &DrawingOutput,
     path: &std::path::Path,
 ) -> Result<(), String> {
+    let pmi_json_path = path.with_extension("pmi.json");
+    ensure_not_symlink(path)?;
+    ensure_not_symlink(&pmi_json_path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && parent != std::path::Path::new("/tmp")
+            && parent != std::path::Path::new("/var")
+        {
+            ensure_not_symlink(parent)?;
+        }
+    }
+
     let mesh = solid.tessellate(0.4, 0.35);
     let planar_ids: Vec<u32> = mesh
         .faces
@@ -677,10 +716,11 @@ pub fn export_step_ap242_with_pmi(
     } else {
         step_txt.push_str(&pmi);
     }
+    ensure_not_symlink(path)?;
     std::fs::write(path, step_txt).map_err(|e| format!("STEP AP242 PMI-Schreibfehler: {e}"))?;
 
     // Write structured ISO 16792 JSON PMI sidecar alongside the AP242 STEP file
-    let pmi_json_path = path.with_extension("pmi.json");
+    ensure_not_symlink(&pmi_json_path)?;
     let sidecar = serde_json::json!({
         "schema": "AP242DIS",
         "pmi_standard": "ISO 16792",
@@ -701,9 +741,10 @@ pub fn export_step_ap242_with_pmi(
             "is_internal": t.is_internal,
         })).collect::<Vec<_>>(),
     });
-    if let Ok(json_str) = serde_json::to_string_pretty(&sidecar) {
-        let _ = std::fs::write(pmi_json_path, json_str);
-    }
+    let json_str = serde_json::to_string_pretty(&sidecar)
+        .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?;
+    ensure_not_symlink(&pmi_json_path)?;
+    std::fs::write(&pmi_json_path, json_str).map_err(|e| format!("PMI-JSON Schreibfehler: {e}"))?;
     Ok(())
 }
 
@@ -1453,6 +1494,8 @@ impl DrawingDocument {
                     .collect::<String>()
                     .to_uppercase()
             ),
+            datum_tags: doc.pmi_datums.clone(),
+            gdt_callouts: doc.pmi_gdt.clone(),
             ..Self::default()
         }
     }
@@ -1551,13 +1594,21 @@ pub struct DrawingOutput {
 fn apply_broken_view_to_hlr(hlr: &mut HlrView2D, spec: &BrokenViewSpec) -> bool {
     let lo = spec.break_start_mm.min(spec.break_end_mm);
     let hi = spec.break_start_mm.max(spec.break_end_mm);
-    let gap = spec.visual_gap_mm.clamp(1.0, 20.0);
+    let gap = safe_clamp(spec.visual_gap_mm, 1.0, 20.0);
     let removed = hi - lo;
     if removed <= gap + 0.5 {
         return false;
     }
     let shift = removed - gap;
     let vertical_break = spec.axis.trim().eq_ignore_ascii_case("Y");
+    let (orig_lo, orig_hi) = if vertical_break {
+        (hlr.min_y, hlr.max_y)
+    } else {
+        (hlr.min_x, hlr.max_x)
+    };
+    if !orig_lo.is_finite() || !orig_hi.is_finite() || lo <= orig_lo + 0.1 || hi >= orig_hi - 0.1 {
+        return false;
+    }
 
     let transform_segs = |segs: &[[f32; 4]]| -> Vec<[f32; 4]> {
         let mut out = Vec::with_capacity(segs.len());
@@ -1592,7 +1643,7 @@ fn apply_broken_view_to_hlr(hlr: &mut HlrView2D, spec: &BrokenViewSpec) -> bool 
                 continue;
             }
             let interp = |c_val: f64| -> [f64; 2] {
-                let t = ((c_val - c0) / dc).clamp(0.0, 1.0);
+                let t = safe_clamp((c_val - c0) / dc, 0.0, 1.0);
                 [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])]
             };
             let (a, b, ca, cb) = if c0 <= c1 {
@@ -1639,7 +1690,7 @@ fn apply_broken_view_to_hlr(hlr: &mut HlrView2D, spec: &BrokenViewSpec) -> bool 
         }
     }
     if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
-        let zig = (gap * 0.28).clamp(0.8, 3.0);
+        let zig = safe_clamp(gap * 0.28, 0.8, 3.0);
         let push_poly = |dst: &mut Vec<[f32; 4]>, pts: &[[f64; 2]]| {
             for w in pts.windows(2) {
                 dst.push([
@@ -1820,8 +1871,8 @@ pub fn generate_drawing_with_tnp(
             .copied()
             .unwrap_or([0.0, 0.0]);
         [
-            (base[0] + off[0]).clamp(30.0, sw - 30.0),
-            (base[1] + off[1]).clamp(24.0, sh - 44.0),
+            safe_clamp(base[0] + off[0], 30.0, sw - 30.0),
+            safe_clamp(base[1] + off[1], 24.0, sh - 44.0),
         ]
     };
     let c_front = shift_view("front", [sw * 0.27, sh * 0.30]);
@@ -1909,9 +1960,12 @@ pub fn generate_drawing_with_tnp(
             .max(1.0);
         let max_aux_box = (sw * 0.22).min(sh * 0.28).max(24.0);
         let aux_scale = scale.min(max_aux_box / aux_span);
-        let base_y = (sh * 0.48 + ((idx % 2) as f64) * 26.0 - ((idx / 2) as f64) * 22.0)
-            .clamp(30.0, sh - 46.0);
-        let base_x = (sw * 0.49 + ((idx / 2) as f64) * 24.0).clamp(36.0, sw - 36.0);
+        let base_y = safe_clamp(
+            sh * 0.48 + ((idx % 2) as f64) * 26.0 - ((idx / 2) as f64) * 22.0,
+            30.0,
+            sh - 46.0,
+        );
+        let base_x = safe_clamp(sw * 0.49 + ((idx / 2) as f64) * 24.0, 36.0, sw - 36.0);
         let c_aux = shift_view(&view_name, [base_x, base_y]);
         views.push(DrawingViewSheet {
             name: view_name,
@@ -1934,7 +1988,8 @@ pub fn generate_drawing_with_tnp(
         if valid_offsets.is_empty() {
             continue;
         }
-        let base_frame = match osec.axis.trim().to_ascii_uppercase().as_str() {
+        let axis_upper = osec.axis.trim().to_ascii_uppercase();
+        let base_frame = match axis_upper.as_str() {
             "X" => PlaneFrame::right(),
             "Y" => PlaneFrame::top(),
             _ => PlaneFrame::front(),
@@ -1945,13 +2000,10 @@ pub fn generate_drawing_with_tnp(
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         let n_steps = valid_offsets.len();
-        let u_lo = match osec.axis.trim().to_ascii_uppercase().as_str() {
-            "X" => mass_props.bbox_min[2],
-            _ => mass_props.bbox_min[0],
-        };
-        let u_hi = match osec.axis.trim().to_ascii_uppercase().as_str() {
-            "X" => mass_props.bbox_max[2],
-            _ => mass_props.bbox_max[0],
+        // Note: PlaneFrame::right() has u_axis = [0, 0, -1], so 3D z maps to u = -z.
+        let (u_lo, u_hi) = match axis_upper.as_str() {
+            "X" => (-mass_props.bbox_max[2], -mass_props.bbox_min[2]),
+            _ => (mass_props.bbox_min[0], mass_props.bbox_max[0]),
         };
         let u_span = (u_hi - u_lo).max(1e-3);
 
@@ -1994,8 +2046,8 @@ pub fn generate_drawing_with_tnp(
             let osec_span = (max_x - min_x).max(max_y - min_y).max(1.0);
             let max_box = (sw * 0.24).min(sh * 0.28).max(26.0);
             let osec_scale = scale.min(max_box / osec_span);
-            let base_x = (sw * 0.50 + (idx as f64) * 20.0).clamp(36.0, sw - 36.0);
-            let base_y = (sh * 0.72 - (idx as f64) * 18.0).clamp(30.0, sh - 46.0);
+            let base_x = safe_clamp(sw * 0.50 + (idx as f64) * 20.0, 36.0, sw - 36.0);
+            let base_y = safe_clamp(sh * 0.72 - (idx as f64) * 18.0, 30.0, sh - 46.0);
             views.push(DrawingViewSheet {
                 name: view_name.clone(),
                 label: format!("STUFENSCHNITT {lbl}-{lbl}"),
@@ -2007,6 +2059,7 @@ pub fn generate_drawing_with_tnp(
     }
 
     // Optional Broken Views (`BRUCHANSICHT`): geometrically compress long spans and add ISO zig-zag break lines
+    let mut applied_broken_views: Vec<BrokenViewSpec> = Vec::new();
     for bspec in &config.broken_views {
         if !bspec.break_start_mm.is_finite()
             || !bspec.break_end_mm.is_finite()
@@ -2018,9 +2071,11 @@ pub fn generate_drawing_with_tnp(
         for v in &mut views {
             if v.name.to_ascii_lowercase() == target_name
                 && apply_broken_view_to_hlr(&mut v.hlr, bspec)
-                && !v.label.contains("BRUCHANSICHT")
             {
-                v.label.push_str(" (BRUCHANSICHT)");
+                applied_broken_views.push(bspec.clone());
+                if !v.label.contains("BRUCHANSICHT") {
+                    v.label.push_str(" (BRUCHANSICHT)");
+                }
             }
         }
     }
@@ -2088,13 +2143,14 @@ pub fn generate_drawing_with_tnp(
     update_associative_dimensions(
         &mut cfg.manual_dimensions,
         &views,
+        &applied_broken_views,
         mesh,
         mass_props,
         tnp_registry,
     );
 
     let (centerlines, pitch_circles) = if cfg.show_centerlines {
-        extract_drawing_centerlines(&views, mesh)
+        extract_drawing_centerlines(&views, &applied_broken_views, mesh)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -2136,20 +2192,162 @@ pub fn generate_drawing_with_tnp(
     out
 }
 
+/// Remaps a 2D view-local coordinate `(u, v)` through any active `BrokenViewSpec`s on `view.name`.
+fn remap_uv_for_broken_view(
+    view_name: &str,
+    mut u: f64,
+    mut v: f64,
+    broken_views: &[BrokenViewSpec],
+) -> (f64, f64) {
+    for bspec in broken_views {
+        if !bspec.view_name.trim().eq_ignore_ascii_case(view_name)
+            || !bspec.break_start_mm.is_finite()
+            || !bspec.break_end_mm.is_finite()
+            || !bspec.visual_gap_mm.is_finite()
+        {
+            continue;
+        }
+        let lo = bspec.break_start_mm.min(bspec.break_end_mm);
+        let hi = bspec.break_start_mm.max(bspec.break_end_mm);
+        let gap = safe_clamp(bspec.visual_gap_mm, 1.0, 20.0);
+        let removed = hi - lo;
+        if removed <= gap + 0.5 {
+            continue;
+        }
+        let shift = removed - gap;
+        let remap_c = |c: f64| -> f64 {
+            if c <= lo {
+                c
+            } else if c >= hi {
+                c - shift
+            } else {
+                lo + ((c - lo) / removed) * gap
+            }
+        };
+        if bspec.axis.trim().eq_ignore_ascii_case("Y") {
+            v = remap_c(v);
+        } else {
+            u = remap_c(u);
+        }
+    }
+    (u, v)
+}
+
 /// Projects a 3D model point `[x, y, z]` into sheet `(sx, sy)` coordinates of a standard orthographic view.
+#[cfg(test)]
 fn project_model_pt_to_view_sheet(view: &DrawingViewSheet, p: [f64; 3]) -> Option<[f64; 2]> {
-    let (u, v) = match view.name.to_ascii_lowercase().as_str() {
+    project_model_pt_to_view_sheet_with_breaks(view, p, &[])
+}
+
+fn project_model_pt_to_view_sheet_with_breaks(
+    view: &DrawingViewSheet,
+    p: [f64; 3],
+    broken_views: &[BrokenViewSpec],
+) -> Option<[f64; 2]> {
+    let (raw_u, raw_v) = match view.name.to_ascii_lowercase().as_str() {
         "front" | "section" => (p[0], p[1]),
         "top" => (p[0], -p[2]),
         // Matches `occt_bridge.cpp`: `zdir = [-1, 0, 0]`, `up = [0, 1, 0]` => `xdir = up × zdir = [0, 0, +1]`.
         "left" => (p[2], p[1]),
         _ => return None,
     };
+    let (u, v) = remap_uv_for_broken_view(&view.name, raw_u, raw_v, broken_views);
     let hlr_cx = 0.5 * (view.hlr.min_x + view.hlr.max_x);
     let hlr_cy = 0.5 * (view.hlr.min_y + view.hlr.max_y);
     let sx = view.center_mm[0] + (u - hlr_cx) * view.scale;
     let sy = view.center_mm[1] - (v - hlr_cy) * view.scale;
     Some([sx, sy])
+}
+
+/// Returns reliable cylinder axis origin for a cylindrical B-Rep face (falling back to centroid only
+/// on synthetic fixtures where `axis_origin` was left unpopulated far outside `radius_mm`).
+fn reliable_cylinder_axis_origin(face: &hainbuch_kernel::FaceInfo) -> [f64; 3] {
+    let raw = [
+        face.axis_origin[0] as f64,
+        face.axis_origin[1] as f64,
+        face.axis_origin[2] as f64,
+    ];
+    let cen = [
+        face.centroid[0] as f64,
+        face.centroid[1] as f64,
+        face.centroid[2] as f64,
+    ];
+    let n = [
+        face.normal[0] as f64,
+        face.normal[1] as f64,
+        face.normal[2] as f64,
+    ];
+    let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if nl < 1e-9 || !raw.iter().all(|v| v.is_finite()) {
+        return cen;
+    }
+    let dir = [n[0] / nl, n[1] / nl, n[2] / nl];
+    let d = [cen[0] - raw[0], cen[1] - raw[1], cen[2] - raw[2]];
+    let proj = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2];
+    let rx = d[0] - proj * dir[0];
+    let ry = d[1] - proj * dir[1];
+    let rz = d[2] - proj * dir[2];
+    let dist = (rx * rx + ry * ry + rz * rz).sqrt();
+    if dist <= face.radius_mm.abs() + 0.5 {
+        raw
+    } else {
+        cen
+    }
+}
+
+/// Returns true un-foreshortened `(width_mm, height_mm)` model dimensions for a view (preserving
+/// true ISO 128 model dimensions even when `BrokenViewSpec` has visually foreshortened `v.hlr`).
+fn unbroken_view_ref_dims(drw: &DrawingOutput, v: &DrawingViewSheet) -> (f64, f64) {
+    let mut w = (v.hlr.max_x - v.hlr.min_x).max(0.0);
+    let mut h = (v.hlr.max_y - v.hlr.min_y).max(0.0);
+    let is_broken = v.label.contains("BRUCHANSICHT")
+        || drw
+            .config
+            .broken_views
+            .iter()
+            .any(|b| b.view_name.trim().eq_ignore_ascii_case(&v.name));
+    if !is_broken {
+        return (w, h);
+    }
+    if v.name == "front" {
+        let ref_x = drw
+            .dimensions
+            .iter()
+            .find(|d| d.view_name == "front" && d.label.contains("X"))
+            .map(|d| d.value_mm)
+            .filter(|&val| val.is_finite() && val > 0.0);
+        let ref_y = drw
+            .dimensions
+            .iter()
+            .find(|d| d.view_name == "front" && d.label.contains("Y"))
+            .map(|d| d.value_mm)
+            .filter(|&val| val.is_finite() && val > 0.0);
+        if let (Some(rx), Some(ry)) = (ref_x, ref_y) {
+            return (rx, ry);
+        }
+    }
+    for bspec in &drw.config.broken_views {
+        if !bspec.view_name.trim().eq_ignore_ascii_case(&v.name)
+            || !bspec.break_start_mm.is_finite()
+            || !bspec.break_end_mm.is_finite()
+            || !bspec.visual_gap_mm.is_finite()
+        {
+            continue;
+        }
+        let lo = bspec.break_start_mm.min(bspec.break_end_mm);
+        let hi = bspec.break_start_mm.max(bspec.break_end_mm);
+        let gap = safe_clamp(bspec.visual_gap_mm, 1.0, 20.0);
+        let removed = hi - lo;
+        if removed > gap + 0.5 {
+            let shift = removed - gap;
+            if bspec.axis.trim().eq_ignore_ascii_case("Y") {
+                h += shift;
+            } else {
+                w += shift;
+            }
+        }
+    }
+    (w, h)
 }
 
 fn resolve_assoc_face_id(
@@ -2174,6 +2372,7 @@ fn resolve_assoc_face_id(
 fn update_associative_dimensions(
     dims: &mut [ManualDimension],
     views: &[DrawingViewSheet],
+    broken_views: &[BrokenViewSpec],
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     tnp_registry: Option<&crate::tnp::TnpRegistry>,
@@ -2211,8 +2410,8 @@ fn update_associative_dimensions(
                     ),
                 };
                 if let (Some(s1), Some(s2)) = (
-                    project_model_pt_to_view_sheet(view, p1),
-                    project_model_pt_to_view_sheet(view, p2),
+                    project_model_pt_to_view_sheet_with_breaks(view, p1, broken_views),
+                    project_model_pt_to_view_sheet_with_breaks(view, p2, broken_views),
                 ) {
                     let off = 6.0;
                     if is_vert {
@@ -2257,12 +2456,10 @@ fn update_associative_dimensions(
                     .iter()
                     .find(|f| f.id == resolved_id && f.is_cylindrical && f.radius_mm > 0.05);
                 if let Some(face) = face_opt {
-                    let c3 = [
-                        face.centroid[0] as f64,
-                        face.centroid[1] as f64,
-                        face.centroid[2] as f64,
-                    ];
-                    if let Some(sc) = project_model_pt_to_view_sheet(view, c3) {
+                    let c3 = reliable_cylinder_axis_origin(face);
+                    if let Some(sc) =
+                        project_model_pt_to_view_sheet_with_breaks(view, c3, broken_views)
+                    {
                         let r_sh = face.radius_mm * view.scale;
                         dim.x1_mm = sc[0] - r_sh * 0.707;
                         dim.y1_mm = sc[1] - r_sh * 0.707;
@@ -2317,8 +2514,8 @@ fn update_associative_dimensions(
                         + (cb[2] - ca[2]) * na[2])
                         .abs();
                     if let (Some(s1), Some(s2)) = (
-                        project_model_pt_to_view_sheet(view, ca),
-                        project_model_pt_to_view_sheet(view, cb),
+                        project_model_pt_to_view_sheet_with_breaks(view, ca, broken_views),
+                        project_model_pt_to_view_sheet_with_breaks(view, cb, broken_views),
                     ) {
                         dim.x1_mm = s1[0];
                         dim.y1_mm = s1[1];
@@ -2340,25 +2537,28 @@ fn update_associative_dimensions(
 }
 
 /// Extracts ISO 128 centermarks for axis-aligned cylindrical features and automatically detects
-/// circular bolt-circle patterns (`Lochkreise`) of >= 3 co-radial equal-diameter holes.
+/// circular bolt-circle patterns (`Lochkreise`) of >= 3 co-radial equal-diameter internal holes.
 fn extract_drawing_centerlines(
     views: &[DrawingViewSheet],
+    broken_views: &[BrokenViewSpec],
     mesh: &RenderMesh,
 ) -> (Vec<CenterlineMark>, Vec<PitchCircleMark>) {
     let mut marks: Vec<CenterlineMark> = Vec::new();
     let mut pcds: Vec<PitchCircleMark> = Vec::new();
 
     for view in views {
-        let view_axis: [f64; 3] = match view.name.to_ascii_lowercase().as_str() {
-            "front" => [0.0, 0.0, 1.0],
-            "top" => [0.0, 1.0, 0.0],
-            "left" => [1.0, 0.0, 0.0],
-            _ => continue,
-        };
+        let (view_axis, u_idx, v_idx): ([f64; 3], usize, usize) =
+            match view.name.to_ascii_lowercase().as_str() {
+                "front" => ([0.0, 0.0, 1.0], 0, 1),
+                "top" => ([0.0, 1.0, 0.0], 0, 2),
+                "left" => ([1.0, 0.0, 0.0], 2, 1),
+                _ => continue,
+            };
 
-        let mut view_marks: Vec<(f64, f64, f64, f64)> = Vec::new();
+        // (sx, sy, r_sheet, dia_3d, is_internal_hole)
+        let mut view_marks: Vec<(f64, f64, f64, f64, bool)> = Vec::new();
         for f in &mesh.faces {
-            if !f.is_cylindrical || f.radius_mm < 0.4 {
+            if !f.is_cylindrical || !f.radius_mm.is_finite() || f.radius_mm < 0.4 {
                 continue;
             }
             let ax = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
@@ -2366,12 +2566,18 @@ fn extract_drawing_centerlines(
             if dot < 0.92 {
                 continue;
             }
-            let c3 = [
-                f.centroid[0] as f64,
-                f.centroid[1] as f64,
-                f.centroid[2] as f64,
-            ];
-            let Some([sx, sy]) = project_model_pt_to_view_sheet(view, c3) else {
+            // Skip partial external corner fillets (whose transverse bbox extent is < 1.75 * R,
+            // unlike full cylindrical shafts/bosses which span ~2.0 * R along both transverse axes).
+            if !f.is_internal {
+                let du = (f.bbox_max[u_idx] as f64 - f.bbox_min[u_idx] as f64).abs();
+                let dv = (f.bbox_max[v_idx] as f64 - f.bbox_min[v_idx] as f64).abs();
+                if (du > 1e-5 || dv > 1e-5) && du.min(dv) < 1.75 * f.radius_mm {
+                    continue;
+                }
+            }
+            let c3 = reliable_cylinder_axis_origin(f);
+            let Some([sx, sy]) = project_model_pt_to_view_sheet_with_breaks(view, c3, broken_views)
+            else {
                 continue;
             };
             let r_sheet = f.radius_mm * view.scale;
@@ -2381,18 +2587,37 @@ fn extract_drawing_centerlines(
             // Deduplicate coaxial cylindrical segments on the same view center
             if let Some(existing) = view_marks
                 .iter_mut()
-                .find(|m| (m.0 - sx).hypot(m.1 - sy) < 0.6)
+                .find(|m| (m.0 - sx).hypot(m.1 - sy) < 0.6 && m.4 == f.is_internal)
             {
                 if r_sheet > existing.2 {
                     existing.2 = r_sheet;
                     existing.3 = 2.0 * f.radius_mm;
                 }
-            } else {
-                view_marks.push((sx, sy, r_sheet, 2.0 * f.radius_mm));
+            } else if f.is_internal
+                || !view_marks
+                    .iter()
+                    .any(|m| (m.0 - sx).hypot(m.1 - sy) < 0.6 && !m.4)
+            {
+                view_marks.push((sx, sy, r_sheet, 2.0 * f.radius_mm, f.is_internal));
             }
         }
 
-        for &(sx, sy, r_sh, dia3d) in &view_marks {
+        // Emit deduplicated visual centermarks per coaxial axis on the sheet
+        let mut emitted_centers: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for &(sx, sy, r_sh, dia3d, _) in &view_marks {
+            if let Some(ex) = emitted_centers
+                .iter_mut()
+                .find(|m| (m.0 - sx).hypot(m.1 - sy) < 0.6)
+            {
+                if r_sh > ex.2 {
+                    ex.2 = r_sh;
+                    ex.3 = dia3d;
+                }
+            } else {
+                emitted_centers.push((sx, sy, r_sh, dia3d));
+            }
+        }
+        for &(sx, sy, r_sh, dia3d) in &emitted_centers {
             marks.push(CenterlineMark {
                 view_name: view.name.clone(),
                 cx_mm: sx,
@@ -2402,25 +2627,30 @@ fn extract_drawing_centerlines(
             });
         }
 
-        // Detect Bolt-Circle Pitch Circles (Lochkreise): >= 3 holes with equal diameter on a shared ring
-        if view_marks.len() >= 3 {
-            let mut used = vec![false; view_marks.len()];
-            for i in 0..view_marks.len() {
+        // Detect Bolt-Circle Pitch Circles (Lochkreise): >= 3 internal holes with equal diameter on a shared ring
+        let hole_marks: Vec<(f64, f64, f64, f64)> = view_marks
+            .into_iter()
+            .filter(|m| m.4)
+            .map(|(x, y, rs, d, _)| (x, y, rs, d))
+            .collect();
+        if hole_marks.len() >= 3 {
+            let mut used = vec![false; hole_marks.len()];
+            for i in 0..hole_marks.len() {
                 if used[i] {
                     continue;
                 }
-                let d_ref = view_marks[i].3;
-                let group: Vec<usize> = (i..view_marks.len())
-                    .filter(|&j| !used[j] && (view_marks[j].3 - d_ref).abs() < 0.25)
+                let d_ref = hole_marks[i].3;
+                let group: Vec<usize> = (i..hole_marks.len())
+                    .filter(|&j| !used[j] && (hole_marks[j].3 - d_ref).abs() < 0.25)
                     .collect();
                 if group.len() < 3 {
                     continue;
                 }
-                let cx = group.iter().map(|&k| view_marks[k].0).sum::<f64>() / (group.len() as f64);
-                let cy = group.iter().map(|&k| view_marks[k].1).sum::<f64>() / (group.len() as f64);
+                let cx = group.iter().map(|&k| hole_marks[k].0).sum::<f64>() / (group.len() as f64);
+                let cy = group.iter().map(|&k| hole_marks[k].1).sum::<f64>() / (group.len() as f64);
                 let radii: Vec<f64> = group
                     .iter()
-                    .map(|&k| (view_marks[k].0 - cx).hypot(view_marks[k].1 - cy))
+                    .map(|&k| (hole_marks[k].0 - cx).hypot(hole_marks[k].1 - cy))
                     .collect();
                 let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
                 if r_mean > 3.0
@@ -2857,21 +3087,37 @@ fn extract_hole_table(
             th.designation.trim().to_string()
         };
 
-        let mut matched = false;
-        for g in &mut groups {
-            let tol_r = g.radius_mm.max(th.nominal_dia_mm * 0.5) + 0.6;
-            if dot3(g.axis_dir, tdir).abs() > 0.94
-                && pt_axis_dist(th.axis_origin, g.axis_ref, g.axis_dir) < tol_r
-            {
-                g.thread_label = Some(th_lbl.clone());
-                if (g.t_max - g.t_min).abs() < 0.1 && th.length_mm > 0.1 {
-                    g.t_min = -0.5 * th.length_mm;
-                    g.t_max = 0.5 * th.length_mm;
+        let th_r_nom = 0.5 * th.nominal_dia_mm;
+        let th_r_core = lookup_thread_spec(&th.designation)
+            .map(|s| 0.5 * s.minor_dia_mm.min(s.core_drill_mm))
+            .unwrap_or_else(|| {
+                0.5 * (th.nominal_dia_mm - 1.3 * th.pitch_mm.max(0.2)).max(0.25 * th.nominal_dia_mm)
+            });
+        let coax_tol = safe_clamp(0.15 * th.nominal_dia_mm, 0.35, 1.5);
+        let r_mid = 0.5 * (th_r_core + th_r_nom);
+
+        let mut best_idx: Option<(usize, f64)> = None;
+        for (gi, g) in groups.iter().enumerate() {
+            let adist = pt_axis_dist(th.axis_origin, g.axis_ref, g.axis_dir);
+            let r_ok = g.radius_mm >= th_r_core - 0.45 && g.radius_mm <= th_r_nom + 0.45;
+            if dot3(g.axis_dir, tdir).abs() > 0.94 && adist <= coax_tol && r_ok {
+                let score = adist + (g.radius_mm - r_mid).abs();
+                if best_idx.is_none_or(|(_, bs)| score < bs) {
+                    best_idx = Some((gi, score));
                 }
-                matched = true;
-                break;
             }
         }
+        let matched = if let Some((gi, _)) = best_idx {
+            let g = &mut groups[gi];
+            g.thread_label = Some(th_lbl.clone());
+            if (g.t_max - g.t_min).abs() < 0.1 && th.length_mm > 0.1 {
+                g.t_min = -0.5 * th.length_mm;
+                g.t_max = 0.5 * th.length_mm;
+            }
+            true
+        } else {
+            false
+        };
         if !matched && th.nominal_dia_mm > 0.5 {
             let half_l = (th.length_mm * 0.5).max(0.5);
             groups.push(RawHole {
@@ -3008,13 +3254,40 @@ fn clip_segment_to_circle(
     Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
 }
 
-fn format_detail_scale(zoom_scale: f64) -> String {
-    let z = zoom_scale.abs().max(0.1);
-    if (z - z.round()).abs() < 1e-3 {
-        format!("M {:.0}:1", z.round())
-    } else {
-        format!("M {z:.1}:1")
+fn format_scale_ratio(scale_val: f64) -> String {
+    if !scale_val.is_finite() || scale_val <= 0.0 {
+        return "1:1".to_string();
     }
+    if scale_val >= 1.0 - 1e-6 {
+        if (scale_val - scale_val.round()).abs() < 1e-2 {
+            format!("{:.0}:1", scale_val.round())
+        } else {
+            format!("{scale_val:.1}:1")
+        }
+    } else {
+        let inv = 1.0 / scale_val;
+        if (inv - inv.round()).abs() < 1e-2 {
+            format!("1:{:.0}", inv.round())
+        } else {
+            format!("1:{inv:.1}")
+        }
+    }
+}
+
+fn view_scale_label(v: &DrawingViewSheet, drw: &DrawingOutput) -> String {
+    if v.scale.is_finite()
+        && drw.scale.is_finite()
+        && (v.scale - drw.scale).abs() <= 1e-6 * drw.scale.abs().max(1.0)
+        && !drw.scale_label.trim().is_empty()
+    {
+        drw.scale_label.clone()
+    } else {
+        format_scale_ratio(v.scale)
+    }
+}
+
+fn format_detail_scale(eff_scale: f64) -> String {
+    format!("M {}", format_scale_ratio(eff_scale))
 }
 
 struct ResolvedDetailView {
@@ -3060,9 +3333,15 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
         let (src_cx, src_cy) = map_view_pt(src_view, cu as f32, cv as f32);
         let src_r = (r_model * src_view.scale).max(2.5);
 
+        let base_scale = if src_view.scale.is_finite() && src_view.scale > 0.0 {
+            src_view.scale
+        } else {
+            drw.scale.abs().max(1e-3)
+        };
+        let eff_scale = base_scale * zoom;
         let max_det_r = (sw.min(sh) * 0.16).max(16.0);
-        let det_r = (r_model * src_view.scale * zoom).clamp(11.0, max_det_r);
-        let eff_scale = det_r / r_model;
+        let det_r = safe_clamp(r_model * eff_scale, 11.0, max_det_r);
+        let r_clip = (det_r / eff_scale.max(1e-6)).max(0.5);
 
         let base_x = (sw - 12.0 - det_r - 4.0).max(bx + det_r + 6.0);
         let base_y = (by + 18.0 + det_r + (idx as f64) * (2.0 * det_r + 14.0))
@@ -3075,8 +3354,8 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
             .get(&key)
             .copied()
             .unwrap_or([0.0, 0.0]);
-        let det_cx = (base_x + off[0]).clamp(bx + det_r + 2.0, sw - 10.0 - det_r);
-        let det_cy = (base_y + off[1]).clamp(by + det_r + 8.0, sh - 40.0 - det_r);
+        let det_cx = safe_clamp(base_x + off[0], bx + det_r + 2.0, sw - 10.0 - det_r);
+        let det_cy = safe_clamp(base_y + off[1], by + det_r + 8.0, sh - 40.0 - det_r);
 
         let mut visible_segs = Vec::new();
         for s in &src_view.hlr.visible {
@@ -3087,7 +3366,7 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
                 s[3] as f64,
                 cu,
                 cv,
-                r_model,
+                r_clip,
             ) {
                 visible_segs.push([
                     det_cx + (u0 - cu) * eff_scale,
@@ -3107,7 +3386,7 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
                     s[3] as f64,
                     cu,
                     cv,
-                    r_model,
+                    r_clip,
                 ) {
                     hidden_segs.push([
                         det_cx + (u0 - cu) * eff_scale,
@@ -3119,7 +3398,7 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
             }
         }
 
-        let title_text = format!("EINZELHEIT {} ({})", label, format_detail_scale(zoom));
+        let title_text = format!("EINZELHEIT {} ({})", label, format_detail_scale(eff_scale));
         out.push(ResolvedDetailView {
             label,
             title_text,
@@ -3292,10 +3571,10 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
 
         // Automatic ISO reference dimensions on front view (lighter slate-gray italic, explicitly "(REF)")
         if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
+            let (val_w, val_h) = unbroken_view_ref_dims(drw, v);
             let x0 = cx - w_mm * 0.5;
             let x1 = cx + w_mm * 0.5;
             let y_dim = cy + h_mm * 0.5 + 7.0;
-            let val_w = v.hlr.max_x - v.hlr.min_x;
             let _ = writeln!(
                 svg,
                 r##"<line x1="{x0:.2}" y1="{:.2}" x2="{x0:.2}" y2="{:.2}" stroke="#64748b" stroke-width="0.18"/>"##,
@@ -3323,7 +3602,6 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             let x_dim = x1 + 7.5;
             let y0 = cy - h_mm * 0.5;
             let y1 = cy + h_mm * 0.5;
-            let val_h = v.hlr.max_y - v.hlr.min_y;
             let _ = writeln!(
                 svg,
                 r##"<line x1="{:.2}" y1="{y0:.2}" x2="{:.2}" y2="{y0:.2}" stroke="#64748b" stroke-width="0.18"/>"##,
@@ -3350,11 +3628,12 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
 
         // View title label
         let lbl_y = cy - h_mm * 0.5 - 3.5;
+        let v_scale_lbl = view_scale_label(v, drw);
         let _ = writeln!(
             svg,
             r##"<text x="{cx:.2}" y="{lbl_y:.2}" font-size="3.0" font-weight="bold" fill="#374151" text-anchor="middle">{} ({})</text>"##,
             escape_xml(&v.label),
-            escape_xml(&drw.scale_label)
+            escape_xml(&v_scale_lbl)
         );
     }
 
@@ -3410,7 +3689,7 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
 
     // Automatic ISO 128 Centermarks & Bolt-Circle Pitch Circles (Mittellinien & Lochkreise)
     for cl in &drw.centerlines {
-        let arm = (cl.radius_sheet_mm + 2.2).clamp(3.0, 28.0);
+        let arm = safe_clamp(cl.radius_sheet_mm + 2.2, 3.0, 28.0);
         let _ = writeln!(
             svg,
             r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f766e" stroke-width="0.18" stroke-dasharray="4.0,1.2,0.8,1.2"/>"##,
@@ -3911,9 +4190,9 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             };
             let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
             let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
-            let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
-            let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
-            let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+            let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
+            let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
+            let ly = safe_clamp(hy + dist * ang.sin(), by + 10.0, by + bh - 10.0);
             let _ = writeln!(
                 svg,
                 r##"<line x1="{hx:.2}" y1="{hy:.2}" x2="{lx:.2}" y2="{ly:.2}" stroke="#155ec2" stroke-width="0.22"/><circle cx="{hx:.2}" cy="{hy:.2}" r="0.55" fill="#155ec2"/><text x="{:.2}" y="{:.2}" font-size="2.6" font-weight="bold" fill="#155ec2">{}</text>"##,
@@ -4422,10 +4701,10 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
 
         // Automatic ISO (REF) bounding dimensions on front view in lighter slate-gray italic (/F2)
         if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
+            let (val_w, val_h) = unbroken_view_ref_dims(drw, v);
             let x0 = cx - w_mm * 0.5;
             let x1 = cx + w_mm * 0.5;
             let y_dim = cy + h_mm * 0.5 + 7.0;
-            let val_w = v.hlr.max_x - v.hlr.min_x;
             let _ = writeln!(
                 content,
                 "0.40 0.45 0.55 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S",
@@ -4444,7 +4723,6 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
             let x_dim = x1 + 7.5;
             let y0 = cy - h_mm * 0.5;
             let y1 = cy + h_mm * 0.5;
-            let val_h = v.hlr.max_y - v.hlr.min_y;
             let _ = writeln!(
                 content,
                 "0.40 0.45 0.55 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S",
@@ -4462,13 +4740,14 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
         }
 
         let lbl_y = v.center_mm[1] - h_mm * 0.5 - 3.5;
+        let v_scale_lbl = view_scale_label(v, drw);
         let _ = writeln!(
             content,
             "BT /F1 8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({} ({})) Tj ET",
             x_pdf(v.center_mm[0] - 20.0),
             y_pdf(lbl_y),
             pdf_escape(&v.label),
-            pdf_escape(&drw.scale_label)
+            pdf_escape(&v_scale_lbl)
         );
     }
 
@@ -4554,7 +4833,7 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
     if !drw.centerlines.is_empty() || !drw.pitch_circles.is_empty() {
         let _ = writeln!(content, "0.06 0.46 0.43 RG 0.45 w [6 2 1.5 2] 0 d");
         for cl in &drw.centerlines {
-            let arm = (cl.radius_sheet_mm + 2.2).clamp(3.0, 28.0);
+            let arm = safe_clamp(cl.radius_sheet_mm + 2.2, 3.0, 28.0);
             let _ = writeln!(
                 content,
                 "{:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S",
@@ -4968,9 +5247,9 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
             };
             let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
             let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
-            let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
-            let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
-            let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+            let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
+            let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
+            let ly = safe_clamp(hy + dist * ang.sin(), by + 10.0, by + bh - 10.0);
             let _ = writeln!(
                 content,
                 "0.08 0.37 0.76 RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S",
@@ -5402,10 +5681,10 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
         // Automatic ISO (REF) bounding dimensions on front view (light gray ACI 8 + italic oblique 12 deg)
         if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
+            let (val_w, val_h) = unbroken_view_ref_dims(drw, v);
             let x0 = cx - w_mm * 0.5;
             let x1 = cx + w_mm * 0.5;
             let y_dim = cy + h_mm * 0.5 + 7.0;
-            let val_w = v.hlr.max_x - v.hlr.min_x;
             emit_line(
                 &mut dxf,
                 "DIMENSIONS_REF",
@@ -5438,7 +5717,6 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             let x_dim = x1 + 7.5;
             let y0 = cy - h_mm * 0.5;
             let y1 = cy + h_mm * 0.5;
-            let val_h = v.hlr.max_y - v.hlr.min_y;
             emit_line(&mut dxf, "DIMENSIONS_REF", 8, x1 + 1.0, y0, x_dim + 1.8, y0);
             emit_line(&mut dxf, "DIMENSIONS_REF", 8, x1 + 1.0, y1, x_dim + 1.8, y1);
             emit_line(&mut dxf, "DIMENSIONS_REF", 8, x_dim, y0, x_dim, y1);
@@ -5454,6 +5732,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         }
 
         let lbl_y = cy - h_mm * 0.5 - 3.5;
+        let v_scale_lbl = view_scale_label(v, drw);
         emit_text(
             &mut dxf,
             "BORDER",
@@ -5461,7 +5740,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             cx - 18.0,
             lbl_y,
             2.8,
-            &format!("{} ({})", v.label, drw.scale_label),
+            &format!("{} ({})", v.label, v_scale_lbl),
         );
     }
 
@@ -5509,7 +5788,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
     // Automatic ISO 128 Centermarks & Bolt-Circle Pitch Circles in DXF
     for cl in &drw.centerlines {
-        let arm = (cl.radius_sheet_mm + 2.2).clamp(3.0, 28.0);
+        let arm = safe_clamp(cl.radius_sheet_mm + 2.2, 3.0, 28.0);
         emit_line(
             &mut dxf,
             "CENTERLINES",
@@ -5804,9 +6083,9 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             };
             let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
             let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
-            let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
-            let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
-            let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+            let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
+            let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
+            let ly = safe_clamp(hy + dist * ang.sin(), by + 10.0, by + bh - 10.0);
             emit_line(&mut dxf, "HOLE_TABLE", 5, hx, hy, lx, ly);
             emit_text(&mut dxf, "HOLE_TABLE", 5, lx + 1.0, ly - 0.6, 2.4, &h.tag);
         }

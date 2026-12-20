@@ -640,12 +640,61 @@ pub fn verify_part_engineering(
                 diameter_mm,
                 depth_mm,
                 through_all,
+                thread_designation,
+                modeled_thread_3d,
                 ..
-            } if !*through_all && *diameter_mm > 0.0 && (*depth_mm / *diameter_mm) > 10.0 => {
+            } => {
+                if !*through_all && *diameter_mm > 0.0 && (*depth_mm / *diameter_mm) > 10.0 {
+                    thin_wall_issues.push(format!(
+                        "Deep blind hole '{}' L/D = {:.1} (> 10:1 drilling limit)",
+                        feat.name,
+                        depth_mm / diameter_mm
+                    ));
+                }
+                if *modeled_thread_3d {
+                    let pitch = thread_designation
+                        .as_deref()
+                        .and_then(crate::threads::lookup_thread_spec)
+                        .map(|s| s.pitch_mm)
+                        .unwrap_or_else(|| (*diameter_mm * 0.15).clamp(0.5, 4.0));
+                    let eff_len = if *through_all {
+                        out.detected_threads
+                            .iter()
+                            .find(|t| {
+                                matches!(
+                                    t.source,
+                                    crate::threads::ThreadDetectionSource::Modeled3DHelix
+                                        | crate::threads::ThreadDetectionSource::ExplicitFeature
+                                ) && t.length_mm > 0.0
+                            })
+                            .map(|t| t.length_mm)
+                            .unwrap_or_else(|| bbox_size[0].max(bbox_size[1]).max(bbox_size[2]))
+                    } else {
+                        *depth_mm
+                    };
+                    if pitch > 0.0 && eff_len > 80.0 * pitch {
+                        thin_wall_issues.push(format!(
+                            "3D helical HoleWizard thread '{}' exceeds 80 turns ({:.1} turns, L={:.1} mm, P={:.2} mm)",
+                            feat.name,
+                            eff_len / pitch,
+                            eff_len,
+                            pitch
+                        ));
+                    }
+                }
+            }
+            FeatureKind::Thread {
+                pitch_mm,
+                length_mm,
+                modeled_3d,
+                ..
+            } if *modeled_3d && *pitch_mm > 0.0 && *length_mm > 80.0 * (*pitch_mm) => {
                 thin_wall_issues.push(format!(
-                    "Deep blind hole '{}' L/D = {:.1} (> 10:1 drilling limit)",
+                    "3D helical Thread '{}' exceeds 80 turns ({:.1} turns, L={:.1} mm, P={:.2} mm)",
                     feat.name,
-                    depth_mm / diameter_mm
+                    length_mm / pitch_mm,
+                    length_mm,
+                    pitch_mm
                 ));
             }
             _ => {}
@@ -773,12 +822,38 @@ pub fn verify_part_engineering(
                     FitType::Transition => "transition",
                     FitType::Interference => "interference",
                 };
-                let ok = fit_req
+                let kind_ok = fit_req
                     .expected_fit_kind
                     .as_deref()
                     .map(|exp| exp.eq_ignore_ascii_case(actual_kind))
                     .unwrap_or(true);
-                if !ok {
+                let dia_tol_mm = (0.25_f64).max(
+                    (fit.hole
+                        .tolerance_um
+                        .abs()
+                        .max(fit.shaft.tolerance_um.abs()))
+                        * 1e-3
+                        * 2.5,
+                );
+                let mut found_cyl_dias: Vec<f64> = out
+                    .mesh
+                    .faces
+                    .iter()
+                    .filter(|f| {
+                        (f.is_cylindrical
+                            || f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder)
+                            && f.radius_mm.is_finite()
+                            && f.radius_mm > 0.0
+                    })
+                    .map(|f| 2.0 * f.radius_mm)
+                    .collect();
+                found_cyl_dias.sort_by(|a, b| a.total_cmp(b));
+                found_cyl_dias.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+                let has_matching_cyl = found_cyl_dias
+                    .iter()
+                    .any(|&d| (d - fit_req.nominal_dia_mm).abs() <= dia_tol_mm);
+                let ok = kind_ok && has_matching_cyl;
+                if !kind_ok {
                     hints.push(format!(
                         "ISO 286 fit Ø{:.1} {}/{} is '{}' (expected '{}')",
                         fit_req.nominal_dia_mm,
@@ -788,6 +863,36 @@ pub fn verify_part_engineering(
                         fit_req.expected_fit_kind.as_deref().unwrap_or("")
                     ));
                 }
+                if !has_matching_cyl {
+                    let existing_list = if found_cyl_dias.is_empty() {
+                        "none".to_string()
+                    } else {
+                        found_cyl_dias
+                            .iter()
+                            .map(|d| format!("Ø{d:.2}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    hints.push(format!(
+                        "ISO 286 fit nominal diameter Ø{:.2} mm does not match any cylindrical face on the solid (found: {})",
+                        fit_req.nominal_dia_mm, existing_list
+                    ));
+                }
+                let detail_msg = if has_matching_cyl {
+                    format!(
+                        "Nominal Ø{:.2} mm {} ({}) verified on cylindrical B-Rep face",
+                        fit_req.nominal_dia_mm,
+                        fit.fit_type.label_de(),
+                        actual_kind
+                    )
+                } else {
+                    format!(
+                        "Nominal Ø{:.2} mm {} ({}) NOT found on solid cylindrical faces",
+                        fit_req.nominal_dia_mm,
+                        fit.fit_type.label_de(),
+                        actual_kind
+                    )
+                };
                 checks.push(VerificationCheckResult {
                     category: "ISO 286".into(),
                     name: format!(
@@ -800,14 +905,14 @@ pub fn verify_part_engineering(
                         CheckStatus::Fail
                     },
                     actual: format!(
-                        "{actual_kind} (clearance [{:+.1}, {:+.1}] um)",
+                        "{actual_kind} (clearance [{:+.1}, {:+.1}] um, cyl_match={has_matching_cyl})",
                         fit.min_clearance_mm * 1000.0,
                         fit.max_clearance_mm * 1000.0
                     ),
                     expected: fit_req
                         .expected_fit_kind
                         .clone()
-                        .unwrap_or_else(|| "valid ISO 286-1:2010 fit".into()),
+                        .unwrap_or_else(|| "valid ISO 286-1:2010 fit on matching cylinder".into()),
                     margin: format!(
                         "hole [{:+.1}, {:+.1}] / shaft [{:+.1}, {:+.1}] um",
                         fit.hole.lower_um,
@@ -815,12 +920,7 @@ pub fn verify_part_engineering(
                         fit.shaft.lower_um,
                         fit.shaft.upper_um
                     ),
-                    detail: format!(
-                        "Nominal Ø{:.2} mm {} ({})",
-                        fit_req.nominal_dia_mm,
-                        fit.fit_type.label_de(),
-                        actual_kind
-                    ),
+                    detail: detail_msg,
                 });
             }
             Err(e) => {
@@ -1682,7 +1782,7 @@ mod tests {
             max_volume_mm3: Some(500_000.0),
             verify_step_roundtrip: true,
             iso286_fit: Some(Iso286FitRequirement {
-                nominal_dia_mm: 40.0,
+                nominal_dia_mm: 34.0,
                 hole_zone: "H7".into(),
                 shaft_zone: "g6".into(),
                 expected_fit_kind: Some("clearance".into()),
@@ -1699,6 +1799,19 @@ mod tests {
         assert_eq!(rep.failed_count, 0);
         assert!(rep.volume_mm3 > 10_000.0);
         assert_eq!(rep.model_fingerprint_sha256.len(), 64);
+
+        // Specifying a non-existent Ø40.0 mm fit on the Ø34/Ø64/Ø110 flange must FAIL verification
+        let mismatch_spec = EngineeringSpec {
+            iso286_fit: Some(Iso286FitRequirement {
+                nominal_dia_mm: 40.0,
+                hole_zone: "H7".into(),
+                shaft_zone: "g6".into(),
+                expected_fit_kind: Some("clearance".into()),
+            }),
+            ..EngineeringSpec::default()
+        };
+        let mismatch_rep = verify_part_engineering(&doc, &mismatch_spec, 0.3);
+        assert_eq!(mismatch_rep.verdict, CheckStatus::Fail);
     }
 
     #[test]

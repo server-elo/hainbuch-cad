@@ -1,8 +1,8 @@
 mod security;
 use security::{
     collect_assembly_external_paths, collect_part_external_paths, validate_assembly_dos_caps,
-    validate_assembly_external_paths, validate_part_dos_caps, validate_part_external_paths,
-    validate_sketch2d_dos_caps,
+    validate_assembly_external_paths, validate_drawing_dos_caps, validate_part_dos_caps,
+    validate_part_external_paths, validate_sketch2d_dos_caps,
 };
 
 use hainbuch_core::{
@@ -244,16 +244,49 @@ fn is_valid_host_token(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
-fn is_same_host_origin(origin: &str, host: &str) -> bool {
+fn is_xfp_https(xfp: Option<&str>) -> bool {
+    xfp.and_then(|s| s.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+fn is_same_host_origin(origin: &str, host: &str, require_https: bool) -> bool {
     let trimmed = origin.trim().trim_end_matches('/');
-    let rest = trimmed
+    let https_rest = trimmed
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("HTTPS://"))
-        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTPS://"));
+    if let Some(orig_host) = https_rest {
+        return orig_host.eq_ignore_ascii_case(host.trim());
+    }
+    if require_https {
+        return false;
+    }
+    let http_rest = trimmed
+        .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("HTTP://"));
-    match rest {
+    match http_rest {
         Some(orig_host) => orig_host.eq_ignore_ascii_case(host.trim()),
         None => false,
+    }
+}
+
+fn build_scrubbed_root_location(raw_path: &str) -> String {
+    let remaining: Vec<&str> = raw_path
+        .split_once('?')
+        .map(|(_, q)| {
+            q.split('&')
+                .filter(|pair| {
+                    !pair.is_empty()
+                        && !pair.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                        && pair.split_once('=').map(|(k, _)| k) != Some("token")
+                        && *pair != "token"
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if remaining.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/?{}", remaining.join("&"))
     }
 }
 
@@ -864,6 +897,7 @@ fn preset_manifold() -> PartDocument {
 fn handle_export(
     stream: &mut TcpStream,
     cors_origin: &str,
+    extra_headers: &str,
     state: &Mutex<ServerState>,
     kind: &str,
 ) {
@@ -945,8 +979,9 @@ fn handle_export(
     match res {
         Ok(()) => match std::fs::read(&tmp) {
             Ok(bytes) => {
-                let disp =
-                    format!("Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n");
+                let disp = format!(
+                    "Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n{extra_headers}"
+                );
                 send_response(stream, cors_origin, "200 OK", mime, &disp, &bytes);
             }
             Err(e) => {
@@ -1369,6 +1404,8 @@ fn handle_client_with_timeout_and_token(
     let mut req_x_filename: Option<String> = None;
     let mut req_cookie: Option<String> = None;
     let mut req_authorization: Option<String> = None;
+    let mut req_xfp: Option<String> = None;
+    let mut req_sec_fetch_site: Option<String> = None;
     let mut header_count: usize = 0;
     loop {
         let mut line = String::new();
@@ -1455,14 +1492,28 @@ fn handle_client_with_timeout_and_token(
             } else if k.eq_ignore_ascii_case("X-Filename") {
                 req_x_filename = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("Cookie") {
-                req_cookie = Some(v.trim().to_string());
+                let piece = v.trim();
+                if !piece.is_empty() {
+                    match &mut req_cookie {
+                        Some(existing) => {
+                            existing.push_str("; ");
+                            existing.push_str(piece);
+                        }
+                        None => req_cookie = Some(piece.to_string()),
+                    }
+                }
             } else if k.eq_ignore_ascii_case("Authorization") {
                 req_authorization = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("X-Forwarded-Proto") {
+                req_xfp = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("Sec-Fetch-Site") {
+                req_sec_fetch_site = Some(v.trim().to_string());
             }
         }
     }
 
     let mut set_auth_cookie_header = String::new();
+    let mut query_ok_on_get = false;
     let cors_origin = if let Some(expected_tok) = remote_token {
         if duplicate_host || !req_host.as_deref().is_some_and(is_valid_host_token) {
             json_error(
@@ -1474,31 +1525,12 @@ fn handle_client_with_timeout_and_token(
             );
             return;
         }
-        let query_tok = extract_query_token(&raw_path);
-        let cookie_tok = req_cookie.as_deref().and_then(extract_cookie_token);
-        let bearer_tok = req_authorization.as_deref().and_then(extract_bearer_token);
-        let exp_bytes = expected_tok.as_bytes();
-        let query_ok = query_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
-        let cookie_ok = cookie_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
-        let bearer_ok = bearer_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
-        if !(query_ok || cookie_ok || bearer_ok) {
-            json_error(
-                &mut stream,
-                "",
-                "401 Unauthorized",
-                "unauthorized",
-                "Gueltiger Zugangs-Token erforderlich (?token=...)",
-            );
-            return;
-        }
-        if query_ok {
-            set_auth_cookie_header =
-                format!("Set-Cookie: hb_auth={expected_tok}; Path=/; HttpOnly; SameSite=Lax\r\n");
-        }
+        let xfp_https = is_xfp_https(req_xfp.as_deref());
         let host_str = req_host.as_deref().unwrap_or("");
-        match req_origin.as_deref() {
+        let resolved_cors = match req_origin.as_deref() {
             Some(orig)
-                if is_allowed_local_origin(orig, port) || is_same_host_origin(orig, host_str) =>
+                if (!xfp_https && is_allowed_local_origin(orig, port))
+                    || is_same_host_origin(orig, host_str, xfp_https) =>
             {
                 orig.to_string()
             }
@@ -1516,7 +1548,55 @@ fn handle_client_with_timeout_and_token(
                 String::new()
             }
             None => String::new(),
+        };
+
+        if method != "OPTIONS" {
+            let query_tok = extract_query_token(&raw_path);
+            let cookie_tok = req_cookie.as_deref().and_then(extract_cookie_token);
+            let bearer_tok = req_authorization.as_deref().and_then(extract_bearer_token);
+            let exp_bytes = expected_tok.as_bytes();
+            let query_ok = query_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
+            let cookie_ok = cookie_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
+            let bearer_ok = bearer_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
+            if !(query_ok || cookie_ok || bearer_ok) {
+                json_error(
+                    &mut stream,
+                    "",
+                    "401 Unauthorized",
+                    "unauthorized",
+                    "Gueltiger Zugangs-Token erforderlich (?token=...)",
+                );
+                return;
+            }
+            if method == "POST" && req_origin.is_none() && !bearer_ok {
+                let sfs_ok = req_sec_fetch_site.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none")
+                });
+                let ct_ok = req_content_type.as_deref().is_some_and(|ct| {
+                    let lower = ct.trim().to_ascii_lowercase();
+                    lower.starts_with("application/json")
+                        || lower.starts_with("application/octet-stream")
+                });
+                if !(sfs_ok && ct_ok) {
+                    json_error(
+                        &mut stream,
+                        "",
+                        "403 Forbidden",
+                        "forbidden_csrf",
+                        "Fehlender Origin-Header bei zustandsaendernder POST-Anfrage abgelehnt",
+                    );
+                    return;
+                }
+            }
+            if query_ok && method == "GET" {
+                query_ok_on_get = true;
+                let secure_attr = if xfp_https { "; Secure" } else { "" };
+                set_auth_cookie_header = format!(
+                    "Set-Cookie: hb_auth={expected_tok}; Path=/; HttpOnly; SameSite=Lax{secure_attr}\r\n"
+                );
+            }
         }
+        resolved_cors
     } else {
         // DNS-rebinding protection: require a single valid loopback Host header
         if duplicate_host || !req_host.as_deref().is_some_and(is_allowed_local_host) {
@@ -1601,22 +1681,50 @@ fn handle_client_with_timeout_and_token(
     };
 
     let co = cors_origin.as_str();
+    let cookie_extra = set_auth_cookie_header.as_str();
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
+            if query_ok_on_get {
+                let loc = build_scrubbed_root_location(&raw_path);
+                let extra = format!("Location: {loc}\r\n{set_auth_cookie_header}");
+                send_response(
+                    &mut stream,
+                    co,
+                    "303 See Other",
+                    "text/plain; charset=utf-8",
+                    &extra,
+                    b"",
+                );
+            } else {
+                send_response(
+                    &mut stream,
+                    co,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    cookie_extra,
+                    INDEX_HTML.as_bytes(),
+                );
+            }
+        }
+        ("GET", "/favicon.ico") => {
             send_response(
                 &mut stream,
                 co,
                 "200 OK",
-                "text/html; charset=utf-8",
-                &set_auth_cookie_header,
-                INDEX_HTML.as_bytes(),
+                "image/x-icon",
+                cookie_extra,
+                FAVICON_ICO,
             );
         }
-        ("GET", "/favicon.ico") => {
-            send_response(&mut stream, co, "200 OK", "image/x-icon", "", FAVICON_ICO);
-        }
         ("GET", "/icon.png") => {
-            send_response(&mut stream, co, "200 OK", "image/png", "", APP_ICON_PNG);
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "image/png",
+                cookie_extra,
+                APP_ICON_PNG,
+            );
         }
         ("GET", "/vendor/three/three.module.js") => {
             send_response(
@@ -1624,7 +1732,7 @@ fn handle_client_with_timeout_and_token(
                 co,
                 "200 OK",
                 "application/javascript; charset=utf-8",
-                "",
+                cookie_extra,
                 THREE_MODULE_JS.as_bytes(),
             );
         }
@@ -1634,7 +1742,7 @@ fn handle_client_with_timeout_and_token(
                 co,
                 "200 OK",
                 "application/javascript; charset=utf-8",
-                "",
+                cookie_extra,
                 ORBIT_CONTROLS_JS.as_bytes(),
             );
         }
@@ -1644,7 +1752,7 @@ fn handle_client_with_timeout_and_token(
                 co,
                 "200 OK",
                 "application/javascript; charset=utf-8",
-                "",
+                cookie_extra,
                 ROOM_ENVIRONMENT_JS.as_bytes(),
             );
         }
@@ -1656,14 +1764,28 @@ fn handle_client_with_timeout_and_token(
                 "offline": true,
             });
             let json = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/json",
+                cookie_extra,
+                &json,
+            );
         }
         ("GET", "/api/state") => {
             let json = {
                 let guard = lock_state(&state);
                 serialize_state(&guard)
             };
-            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/json",
+                cookie_extra,
+                &json,
+            );
         }
         ("GET", "/api/mesh") => {
             let json = {
@@ -1684,7 +1806,14 @@ fn handle_client_with_timeout_and_token(
                 };
                 serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
             };
-            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/json",
+                cookie_extra,
+                &json,
+            );
         }
         ("POST", "/api/sketch/solve") => match serde_json::from_slice::<Sketch2D>(&body) {
             Ok(mut sk) => {
@@ -1960,12 +2089,12 @@ fn handle_client_with_timeout_and_token(
                 true,
             );
         }
-        ("GET", "/api/export/step") => handle_export(&mut stream, co, &state, "step"),
-        ("GET", "/api/export/stl") => handle_export(&mut stream, co, &state, "stl"),
-        ("GET", "/api/export/iges") => handle_export(&mut stream, co, &state, "iges"),
-        ("GET", "/api/export/brep") => handle_export(&mut stream, co, &state, "brep"),
-        ("GET", "/api/export/obj") => handle_export(&mut stream, co, &state, "obj"),
-        ("GET", "/api/export/gltf") => handle_export(&mut stream, co, &state, "gltf"),
+        ("GET", "/api/export/step") => handle_export(&mut stream, co, cookie_extra, &state, "step"),
+        ("GET", "/api/export/stl") => handle_export(&mut stream, co, cookie_extra, &state, "stl"),
+        ("GET", "/api/export/iges") => handle_export(&mut stream, co, cookie_extra, &state, "iges"),
+        ("GET", "/api/export/brep") => handle_export(&mut stream, co, cookie_extra, &state, "brep"),
+        ("GET", "/api/export/obj") => handle_export(&mut stream, co, cookie_extra, &state, "obj"),
+        ("GET", "/api/export/gltf") => handle_export(&mut stream, co, cookie_extra, &state, "gltf"),
         ("POST", "/api/import") => handle_import(
             &mut stream,
             co,
@@ -1977,7 +2106,14 @@ fn handle_client_with_timeout_and_token(
         // ===== Phase 4: Assembly (Baugruppen .hcasm) =====
         ("GET", "/api/assembly") => {
             let json = ensure_assembly_built(&state);
-            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/json",
+                cookie_extra,
+                &json,
+            );
         }
         ("POST", "/api/assembly") => match serde_json::from_slice::<AssemblyDocument>(&body) {
             Ok(asm) => {
@@ -2157,7 +2293,7 @@ fn handle_client_with_timeout_and_token(
                 Ok(()) => match std::fs::read(&tmp) {
                     Ok(bytes) => {
                         let disp = format!(
-                            "Content-Disposition: attachment; filename=\"{safe}.step\"\r\n"
+                            "Content-Disposition: attachment; filename=\"{safe}.step\"\r\n{cookie_extra}"
                         );
                         send_response(&mut stream, co, "200 OK", "application/step", &disp, &bytes);
                     }
@@ -2194,7 +2330,9 @@ fn handle_client_with_timeout_and_token(
                 (guard.assembly.name.clone(), bom_to_csv(bom))
             };
             let safe = sanitize_ascii_filename(&name, "hainbuch_assembly");
-            let disp = format!("Content-Disposition: attachment; filename=\"{safe}_BOM.csv\"\r\n");
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"{safe}_BOM.csv\"\r\n{cookie_extra}"
+            );
             send_response(
                 &mut stream,
                 co,
@@ -2213,7 +2351,9 @@ fn handle_client_with_timeout_and_token(
                 )
             };
             let safe = sanitize_ascii_filename(&name, "hainbuch_assembly");
-            let disp = format!("Content-Disposition: attachment; filename=\"{safe}.hcasm\"\r\n");
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"{safe}.hcasm\"\r\n{cookie_extra}"
+            );
             send_response(&mut stream, co, "200 OK", "application/json", &disp, &bytes);
         }
         // ===== Phase 5a: 2D Technical Drawings (.hcdrw / SVG / PDF / DXF) =====
@@ -2222,7 +2362,13 @@ fn handle_client_with_timeout_and_token(
                 None
             } else {
                 match serde_json::from_slice::<DrawingDocument>(&body) {
-                    Ok(c) => Some(c),
+                    Ok(c) => {
+                        if let Err(msg) = validate_drawing_dos_caps(&c) {
+                            json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                            return;
+                        }
+                        Some(c)
+                    }
                     Err(e) => {
                         json_error(
                             &mut stream,
@@ -2258,13 +2404,15 @@ fn handle_client_with_timeout_and_token(
                     }
                 },
             };
-            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.svg\"\r\n";
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.svg\"\r\n{cookie_extra}"
+            );
             send_response(
                 &mut stream,
                 co,
                 "200 OK",
                 "image/svg+xml; charset=utf-8",
-                disp,
+                &disp,
                 drw.svg.as_bytes(),
             );
         }
@@ -2284,8 +2432,10 @@ fn handle_client_with_timeout_and_token(
                 },
             };
             let pdf = export_drawing_pdf(&drw);
-            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.pdf\"\r\n";
-            send_response(&mut stream, co, "200 OK", "application/pdf", disp, &pdf);
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.pdf\"\r\n{cookie_extra}"
+            );
+            send_response(&mut stream, co, "200 OK", "application/pdf", &disp, &pdf);
         }
         ("GET", "/api/drawing/export/dxf") => {
             let drw_res = {
@@ -2303,13 +2453,15 @@ fn handle_client_with_timeout_and_token(
                 },
             };
             let dxf = export_drawing_dxf(&drw);
-            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.dxf\"\r\n";
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.dxf\"\r\n{cookie_extra}"
+            );
             send_response(
                 &mut stream,
                 co,
                 "200 OK",
                 "application/dxf",
-                disp,
+                &disp,
                 dxf.as_bytes(),
             );
         }
@@ -2329,8 +2481,10 @@ fn handle_client_with_timeout_and_token(
                 },
             };
             let bytes = serde_json::to_vec_pretty(&drw.config).unwrap_or_default();
-            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.hcdrw\"\r\n";
-            send_response(&mut stream, co, "200 OK", "application/json", disp, &bytes);
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.hcdrw\"\r\n{cookie_extra}"
+            );
+            send_response(&mut stream, co, "200 OK", "application/json", &disp, &bytes);
         }
         // ===== Phase 5b: 3D FEM Structural Simulation =====
         ("POST", "/api/fem/run") => {
@@ -2464,13 +2618,15 @@ fn handle_client_with_timeout_and_token(
                     res
                 }
             };
-            let disp = "Content-Disposition: attachment; filename=\"hainbuch_cnc.nc\"\r\n";
+            let disp = format!(
+                "Content-Disposition: attachment; filename=\"hainbuch_cnc.nc\"\r\n{cookie_extra}"
+            );
             send_response(
                 &mut stream,
                 co,
                 "200 OK",
                 "text/plain; charset=utf-8",
-                disp,
+                &disp,
                 cam.gcode.as_bytes(),
             );
         }
@@ -2480,7 +2636,7 @@ fn handle_client_with_timeout_and_token(
                 co,
                 "204 No Content",
                 "text/plain",
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Filename\r\n",
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Filename, Authorization\r\n",
                 b"",
             );
         }
@@ -3238,6 +3394,16 @@ mod tests {
         assert!(INDEX_HTML.contains("hb-clamp-mask"));
         assert!(INDEX_HTML.contains("/favicon.ico"));
         assert!(INDEX_HTML.contains("/icon.png"));
+        assert!(!INDEX_HTML.contains(".top-right { display: none; }"));
+        assert!(INDEX_HTML.contains("LONG_PRESS_MS = 450"));
+        assert!(INDEX_HTML.contains("Spline fertig"));
+        assert!(INDEX_HTML.contains("vpActivePointers"));
+        assert!(INDEX_HTML.contains("skActivePointers"));
+        assert!(INDEX_HTML.contains("pointercancel"));
+        assert!(INDEX_HTML.contains("function addCheckboxControl("));
+        assert!(INDEX_HTML.contains("if (ny < 0) { base = 'Bottom';"));
+        assert!(INDEX_HTML.contains("if (nz < 0) { base = 'Back';"));
+        assert!(INDEX_HTML.contains("if (nx < 0) { base = 'Left';"));
     }
 
     #[test]
@@ -3607,7 +3773,12 @@ mod tests {
         let state = shared_test_state();
         let secret = "hb_secret_token_9f8e7d6c5b4a3210";
 
-        let send_remote = |method: &str, path: &str, host: &str, extra: &str| -> TestHttpResponse {
+        let send_remote = |method: &str,
+                           path: &str,
+                           host: &str,
+                           extra: &str,
+                           body: &[u8]|
+         -> TestHttpResponse {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
             let port = listener.local_addr().expect("local_addr").port();
             let st = Arc::clone(&state);
@@ -3618,8 +3789,16 @@ mod tests {
                 handle_client(conn, st, port, guard, tok);
             });
             let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n");
-            client.write_all(req.as_bytes()).expect("write");
+            let head = if body.is_empty() {
+                format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")
+            } else {
+                let cl = body.len();
+                format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {cl}\r\n{extra}\r\n")
+            };
+            let mut req = Vec::with_capacity(head.len() + body.len());
+            req.extend_from_slice(head.as_bytes());
+            req.extend_from_slice(body);
+            client.write_all(&req).expect("write");
             client.flush().expect("flush");
             let mut raw = Vec::new();
             let mut buf = [0u8; 8192];
@@ -3648,38 +3827,196 @@ mod tests {
         };
 
         // 1. Unauthenticated request on remote tunnel host -> 401
-        let unauth = send_remote("GET", "/api/state", "demo-cad.trycloudflare.com", "");
+        let unauth = send_remote("GET", "/api/state", "demo-cad.trycloudflare.com", "", b"");
         assert_eq!(unauth.status_line, "HTTP/1.1 401 Unauthorized");
 
-        // 2. Query token on GET / -> 200 OK + HttpOnly session cookie
-        let login = send_remote(
+        // 2. Query token on GET / -> 303 See Other scrubbing ?token=... + HttpOnly session cookie
+        //    (and Secure flag when X-Forwarded-Proto: https is present!)
+        let login_https = send_remote(
             "GET",
             &format!("/?token={secret}"),
             "demo-cad.trycloudflare.com",
-            "",
+            "X-Forwarded-Proto: https\r\n",
+            b"",
         );
-        assert_eq!(login.status_line, "HTTP/1.1 200 OK");
-        assert!(login
+        assert_eq!(login_https.status_line, "HTTP/1.1 303 See Other");
+        assert_eq!(
+            login_https.headers.get("location").map(String::as_str),
+            Some("/")
+        );
+        assert!(login_https.headers.get("set-cookie").is_some_and(|c| {
+            c.contains(&format!("hb_auth={secret}"))
+                && c.contains("HttpOnly")
+                && c.contains("SameSite=Lax")
+                && c.contains("; Secure")
+        }));
+
+        // 2b. Query token on GET /index.html with extra query params preserves non-token params
+        let login_http = send_remote(
+            "GET",
+            &format!("/index.html?view=iso&token={secret}&tab=fem"),
+            "demo-cad.trycloudflare.com",
+            "",
+            b"",
+        );
+        assert_eq!(login_http.status_line, "HTTP/1.1 303 See Other");
+        assert_eq!(
+            login_http.headers.get("location").map(String::as_str),
+            Some("/?view=iso&tab=fem")
+        );
+        assert!(login_http
             .headers
             .get("set-cookie")
-            .is_some_and(|c| c.contains(&format!("hb_auth={secret}")) && c.contains("HttpOnly")));
+            .is_some_and(|c| !c.contains("Secure")));
 
-        // 3. Subsequent API fetch with session cookie -> 200 OK
-        let authed = send_remote(
+        // 2c. Direct 1-click download GET /api/export/step?token=... still serves 200 OK + Set-Cookie directly!
+        let direct_dl = send_remote(
+            "GET",
+            &format!("/api/export/step?token={secret}"),
+            "demo-cad.trycloudflare.com",
+            "X-Forwarded-Proto: https\r\n",
+            b"",
+        );
+        assert_eq!(direct_dl.status_line, "HTTP/1.1 200 OK");
+        assert!(direct_dl
+            .headers
+            .get("set-cookie")
+            .is_some_and(|c| c.contains(&format!("hb_auth={secret}")) && c.contains("; Secure")));
+        assert!(String::from_utf8_lossy(&direct_dl.body).contains("ISO-10303-21;"));
+
+        // 3. HTTP/2 split Cookie headers must be merged with "; " instead of overwriting req_cookie!
+        let multi_cookie = send_remote(
             "GET",
             "/api/health",
             "demo-cad.trycloudflare.com",
-            &format!("Cookie: hb_auth={secret}\r\n"),
+            &format!(
+                "Cookie: cf_clearance=xyz\r\nCookie: hb_auth={secret}\r\nCookie: theme=dark\r\n"
+            ),
+            b"",
         );
-        assert_eq!(authed.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(multi_cookie.status_line, "HTTP/1.1 200 OK");
 
         // 4. Cross-site CSRF POST from foreign Origin even with cookie -> 403 Forbidden
-        let csrf = send_remote(
+        let csrf_foreign = send_remote(
             "POST",
-            "/api/doc",
+            "/api/section",
             "demo-cad.trycloudflare.com",
-            &format!("Cookie: hb_auth={secret}\r\nOrigin: https://evil.example.com\r\nContent-Length: 2\r\n"),
+            &format!("Cookie: hb_auth={secret}\r\nOrigin: https://evil.example.com\r\nContent-Type: application/json\r\n"),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
         );
-        assert_eq!(csrf.status_line, "HTTP/1.1 403 Forbidden");
+        assert_eq!(csrf_foreign.status_line, "HTTP/1.1 403 Forbidden");
+
+        // 5. Scheme-downgrade Origin (http:// when X-Forwarded-Proto: https) -> 403 Forbidden
+        let downgrade = send_remote(
+            "POST",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            &format!(
+                "Cookie: hb_auth={secret}\r\nX-Forwarded-Proto: https\r\nOrigin: http://demo-cad.trycloudflare.com\r\nContent-Type: application/json\r\n"
+            ),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(downgrade.status_line, "HTTP/1.1 403 Forbidden");
+
+        // Same-scheme https:// Origin succeeds -> 200 OK
+        let same_https = send_remote(
+            "POST",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            &format!(
+                "Cookie: hb_auth={secret}\r\nX-Forwarded-Proto: https\r\nOrigin: https://demo-cad.trycloudflare.com\r\nContent-Type: application/json\r\n"
+            ),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(same_https.status_line, "HTTP/1.1 200 OK");
+
+        // 6. OPTIONS preflight works without Cookie for same-scheme+same-host, rejects downgrade
+        let preflight_ok = send_remote(
+            "OPTIONS",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            "X-Forwarded-Proto: https\r\nOrigin: https://demo-cad.trycloudflare.com\r\n",
+            b"",
+        );
+        assert_eq!(preflight_ok.status_line, "HTTP/1.1 204 No Content");
+        let preflight_bad = send_remote(
+            "OPTIONS",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            "X-Forwarded-Proto: https\r\nOrigin: http://demo-cad.trycloudflare.com\r\n",
+            b"",
+        );
+        assert_eq!(preflight_bad.status_line, "HTTP/1.1 403 Forbidden");
+
+        // 7. Missing-Origin POST CSRF guard:
+        //    - HTML <form> POST omitting Origin (or Sec-Fetch-Site: cross-site / form Content-Type) -> 403
+        let form_csrf_no_origin = send_remote(
+            "POST",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            &format!(
+                "Cookie: hb_auth={secret}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            ),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(form_csrf_no_origin.status_line, "HTTP/1.1 403 Forbidden");
+
+        let cross_site_sfs = send_remote(
+            "POST",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            &format!(
+                "Cookie: hb_auth={secret}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n"
+            ),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(cross_site_sfs.status_line, "HTTP/1.1 403 Forbidden");
+
+        //    - Missing Origin with Sec-Fetch-Site: same-origin + application/json -> 200 OK
+        let sfs_same_origin = send_remote(
+            "POST",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            &format!(
+                "Cookie: hb_auth={secret}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json; charset=utf-8\r\n"
+            ),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(sfs_same_origin.status_line, "HTTP/1.1 200 OK");
+
+        //    - Missing Origin with Authorization: Bearer <token> (CLI/API client) -> 200 OK
+        let bearer_no_origin = send_remote(
+            "POST",
+            "/api/section",
+            "demo-cad.trycloudflare.com",
+            &format!("Authorization: Bearer {secret}\r\nContent-Type: application/json\r\n"),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(bearer_no_origin.status_line, "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn http_post_drawing_generate_enforces_hlr_dos_caps_with_400() {
+        use hainbuch_core::drawing::AuxiliaryViewSpec;
+
+        let st = shared_test_state();
+        let mut oversized = DrawingDocument::default();
+        for i in 0..17 {
+            oversized.auxiliary_views.push(AuxiliaryViewSpec {
+                label: format!("Aux{i}"),
+                direction: [1.0, 0.5, 0.25],
+            });
+        }
+        let body = serde_json::to_vec(&oversized).expect("serialize oversized drawing");
+        let resp = send_http(
+            &st,
+            "POST",
+            "/api/drawing/generate",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &body,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("error json");
+        assert_eq!(v["code"], "limit_exceeded");
     }
 }

@@ -1514,10 +1514,12 @@ fn update_dimension_value_validates_finite_and_positive_constraints() {
         angle_deg: 30.0,
     });
 
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0] {
         assert!(!sk.update_dimension_value(dist_id, bad));
         assert!(!sk.update_dimension_value(rad_id, bad));
     }
+    assert!(!sk.update_dimension_value(rad_id, 0.0));
+    assert!(sk.update_dimension_value(dist_id, 0.0));
     assert!(sk.update_dimension_value(dist_id, 25.0));
     assert!(sk.update_dimension_value(rad_id, 12.5));
 
@@ -2680,4 +2682,258 @@ fn sketch3d_spline_rejects_coincident_points() {
         .is_err(),
         "closed 3D spline with only 2 distinct points must be rejected"
     );
+}
+
+#[test]
+fn trim_entity_and_trim_segment_at_garbage_collect_orphan_points() {
+    // 1. Trimming Circle, Ellipse, Spline, Arc, and standalone Line leaves zero orphan points.
+    let mut sk = Sketch2D::new();
+    let c = sk.add_circle(10.0, 10.0, 5.0, false);
+    let e = sk.add_ellipse(-10.0, 10.0, 8.0, 4.0, 0.2, false).unwrap();
+    let sp = sk
+        .add_spline(
+            &[[0.0, 0.0], [10.0, 5.0], [20.0, 0.0], [10.0, -5.0]],
+            true,
+            false,
+        )
+        .unwrap();
+    let arc = sk
+        .add_arc_3pt(0.0, 20.0, 5.0, 25.0, 10.0, 20.0, false)
+        .unwrap();
+    let lp0 = sk.add_point(30.0, 0.0, false);
+    let lp1 = sk.add_point(40.0, 0.0, false);
+    let line = sk.add_line(lp0, lp1, false);
+
+    for id in [c, e, sp, arc, line] {
+        assert!(sk.trim_entity(id));
+    }
+    assert!(
+        sk.entities.is_empty(),
+        "expected all orphan points removed after trimming curves, left: {:?}",
+        sk.entities
+    );
+
+    // 2. Shared corner point survives when trimming one leg; standalone point trim still works.
+    let p_a = sk.add_point(0.0, 0.0, false);
+    let p_shared = sk.add_point(10.0, 0.0, false);
+    let p_b = sk.add_point(10.0, 10.0, false);
+    let _l1 = sk.add_line(p_a, p_shared, false);
+    let l2 = sk.add_line(p_shared, p_b, false);
+    assert!(sk.trim_entity(l2));
+    assert!(sk.point_coords(p_shared).is_some());
+    assert!(sk.point_coords(p_b).is_none());
+
+    let p_standalone = sk.add_point(99.0, 99.0, false);
+    assert!(sk.trim_entity(p_standalone));
+    assert!(sk.point_coords(p_standalone).is_none());
+
+    // 3. trim_segment_at removes unused overhanging tail endpoint.
+    let mut sk_seg = Sketch2D::new();
+    let s0 = sk_seg.add_point(0.0, 0.0, false);
+    let s1 = sk_seg.add_point(40.0, 0.0, false);
+    let l_main = sk_seg.add_line(s0, s1, false);
+    let c0 = sk_seg.add_point(20.0, -10.0, false);
+    let c1 = sk_seg.add_point(20.0, 10.0, false);
+    let _l_cutter = sk_seg.add_line(c0, c1, false);
+    assert!(sk_seg.trim_segment_at(l_main, 35.0, 0.0));
+    assert!(
+        sk_seg.point_coords(s0).is_some(),
+        "kept start point s0 must survive"
+    );
+    assert!(
+        sk_seg.point_coords(s1).is_none(),
+        "trimmed tail endpoint s1 must be garbage-collected"
+    );
+}
+
+#[test]
+fn coincident_distance_singularity_and_zero_distance_solve_cleanly() {
+    // 1. Coincident start with Horizontal + Distance(25.0) must escape singularity to FullyDefined.
+    let mut sk_h = Sketch2D::new();
+    let p0 = sk_h.add_point(0.0, 0.0, true);
+    let p1 = sk_h.add_point(0.0, 0.0, false);
+    sk_h.add_constraint(SketchConstraint::Horizontal {
+        id: 0,
+        a: p0,
+        b: p1,
+    });
+    sk_h.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: p0,
+        b: p1,
+        value: 25.0,
+    });
+    let rep_h = sk_h.solve();
+    assert_eq!(rep_h.status, SolveStatus::FullyDefined);
+    let xy_h = sk_h.point_coords(p1).unwrap();
+    assert!((xy_h[0].hypot(xy_h[1]) - 25.0).abs() < 1e-6);
+    assert!(xy_h[1].abs() < 1e-6);
+
+    // 2. Coincident start with Vertical + Distance(18.0) must ALSO escape cleanly to FullyDefined.
+    let mut sk_v = Sketch2D::new();
+    let q0 = sk_v.add_point(0.0, 0.0, true);
+    let q1 = sk_v.add_point(0.0, 0.0, false);
+    sk_v.add_constraint(SketchConstraint::Vertical {
+        id: 0,
+        a: q0,
+        b: q1,
+    });
+    sk_v.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: q0,
+        b: q1,
+        value: 18.0,
+    });
+    let rep_v = sk_v.solve();
+    assert_eq!(rep_v.status, SolveStatus::FullyDefined);
+    let xy_v = sk_v.point_coords(q1).unwrap();
+    assert!((xy_v[0].hypot(xy_v[1]) - 18.0).abs() < 1e-6);
+    assert!(xy_v[0].abs() < 1e-6);
+
+    // 3. Distance == 0.0 converges to coincidence and reports FullyDefined (no zero-row OverDefined).
+    let mut sk_z = Sketch2D::new();
+    let z0 = sk_z.add_point(3.0, -4.0, true);
+    let z1 = sk_z.add_point(15.0, 9.0, false);
+    sk_z.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: z0,
+        b: z1,
+        value: 0.0,
+    });
+    let rep_z1 = sk_z.solve();
+    assert_eq!(rep_z1.status, SolveStatus::FullyDefined);
+    assert_eq!(rep_z1.redundant_equations, 0);
+    let xy_z = sk_z.point_coords(z1).unwrap();
+    assert!((xy_z[0] - 3.0).hypot(xy_z[1] + 4.0) < 1e-8);
+    // Re-solving when already coincident at Distance == 0.0 must stay FullyDefined!
+    let rep_z2 = sk_z.solve();
+    assert_eq!(rep_z2.status, SolveStatus::FullyDefined);
+    assert_eq!(rep_z2.redundant_equations, 0);
+}
+
+#[test]
+fn sketch3d_spline_stores_deduplicated_points_and_mirror_all_near_axis_arc_solves() {
+    // 1. Sketch3D::add_spline stores `distinct` points (removing consecutive and closing seam duplicates).
+    let mut sk3 = Sketch3D::new();
+    let idx = sk3
+        .add_spline(
+            &[
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1e-8],
+                [10.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            true,
+            false,
+        )
+        .expect("closed 3D spline with duplicates");
+    match &sk3.entities[idx] {
+        Sketch3DEntity::Spline3D { points, closed, .. } => {
+            assert!(*closed);
+            assert_eq!(
+                points.len(),
+                3,
+                "duplicate consecutive and closing seam points must be stripped: {points:?}"
+            );
+        }
+        other => panic!("expected Spline3D, got {other:?}"),
+    }
+
+    // 2. Sketch2D::mirror_all does not snap a fixed point at x = 3e-5 mm across the Y-axis,
+    //    preserving exact ArcEqualRadius within solver tolerance (1e-6).
+    let mut sk = Sketch2D::new();
+    let c = sk.add_point(10.000_03, 0.0, true);
+    let s = sk.add_point(20.000_03, 0.0, true);
+    let e = sk.add_point(0.000_03, 0.0, true);
+    sk.add_arc(c, s, e, true, false);
+    assert_eq!(sk.mirror_all(true), 1);
+    let rep = sk.solve();
+    assert_ne!(
+        rep.status,
+        SolveStatus::Inconsistent,
+        "mirrored near-axis arc must satisfy ArcEqualRadius, got {rep:?}"
+    );
+    assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+}
+
+#[test]
+fn ellipse_radius_validation_and_arc_slot_ellipse_spline_trim_extend() {
+    // 1. Ellipse Radius dimension requires > 1e-3 in both update_dimension_value and set_constraint_value.
+    let mut sk_val = Sketch2D::new();
+    let el = sk_val.add_ellipse(0.0, 0.0, 10.0, 6.0, 0.0, false).unwrap();
+    let r_cid = sk_val.add_constraint(SketchConstraint::Radius {
+        id: 0,
+        circle: el,
+        value: 10.0,
+    });
+    assert!(!sk_val.update_dimension_value(r_cid, 5e-4));
+    assert!(!sk_val.set_constraint_value(r_cid, 5e-4));
+    assert!(sk_val.update_dimension_value(r_cid, 12.0));
+    assert!(sk_val.set_constraint_value(r_cid, 14.0));
+
+    // 2. Extend & trim against Arc (semicircle centered at (0,0) R=10 from (0,-10) -> (10,0) -> (0,10))
+    {
+        let mut sk = Sketch2D::new();
+        sk.add_arc_3pt(0.0, -10.0, 10.0, 0.0, 0.0, 10.0, false)
+            .unwrap();
+        let p0 = sk.add_point(-5.0, 0.0, false);
+        let p1 = sk.add_point(4.0, 0.0, false);
+        let lid = sk.add_line(p0, p1, false);
+        assert!(sk.extend_line_to_nearest(lid, 4.0, 0.0));
+        assert!((sk.point_coords(p1).unwrap()[0] - 10.0).abs() < 1e-3);
+
+        let q0 = sk.add_point(0.0, 0.0, false);
+        let q1 = sk.add_point(20.0, 0.0, false);
+        let l_trim = sk.add_line(q0, q1, false);
+        assert!(sk.trim_segment_at(l_trim, 15.0, 0.0));
+        assert!(sk.point_coords(q1).is_none());
+    }
+
+    // 3. Extend & trim against Slot (vertical slot from (15,-5) to (15,5), width=6 => left flank at x=12)
+    {
+        let mut sk = Sketch2D::new();
+        sk.add_slot(15.0, -5.0, 15.0, 5.0, 6.0, false);
+        let p0 = sk.add_point(0.0, 0.0, false);
+        let p1 = sk.add_point(6.0, 0.0, false);
+        let lid = sk.add_line(p0, p1, false);
+        assert!(sk.extend_line_to_nearest(lid, 6.0, 0.0));
+        assert!((sk.point_coords(p1).unwrap()[0] - 12.0).abs() < 1e-3);
+    }
+
+    // 4. Extend & trim against Ellipse (centered at (20,0), rx=8, ry=5 => left vertex at x=12)
+    {
+        let mut sk = Sketch2D::new();
+        sk.add_ellipse(20.0, 0.0, 8.0, 5.0, 0.0, false).unwrap();
+        let p0 = sk.add_point(0.0, 0.0, false);
+        let p1 = sk.add_point(5.0, 0.0, false);
+        let lid = sk.add_line(p0, p1, false);
+        assert!(sk.extend_line_to_nearest(lid, 5.0, 0.0));
+        assert!((sk.point_coords(p1).unwrap()[0] - 12.0).abs() < 1e-3);
+
+        let q0 = sk.add_point(0.0, 0.0, false);
+        let q1 = sk.add_point(40.0, 0.0, false);
+        let l_trim = sk.add_line(q0, q1, false);
+        // Trim interior chord [12..28] inside ellipse
+        assert!(sk.trim_segment_at(l_trim, 20.0, 0.0));
+        let lines: Vec<_> = sk
+            .entities
+            .iter()
+            .filter(|e| matches!(e, SketchEntity::Line { .. }))
+            .collect();
+        assert_eq!(lines.len(), 3); // lid + 2 outer segments [0..12] and [28..40]
+    }
+
+    // 5. Extend & trim against open Spline passing vertically across y=0 at x=15
+    {
+        let mut sk = Sketch2D::new();
+        sk.add_spline(&[[15.0, -10.0], [15.0, 0.0], [15.0, 10.0]], false, false)
+            .unwrap();
+        let p0 = sk.add_point(0.0, 0.0, false);
+        let p1 = sk.add_point(8.0, 0.0, false);
+        let lid = sk.add_line(p0, p1, false);
+        assert!(sk.extend_line_to_nearest(lid, 8.0, 0.0));
+        assert!((sk.point_coords(p1).unwrap()[0] - 15.0).abs() < 1e-2);
+    }
 }

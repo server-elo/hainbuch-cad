@@ -259,6 +259,7 @@ pub fn ui_cam(
     ))
     .default_open(false)
     .show(ui, |ui| {
+        let mut fixture_mutated = false;
         ui.horizontal(|ui| {
             if ui.small_button("+ Spannbacke links hinzufuegen").clicked() {
                 let x_edge = mass_props.bbox_min[0] - state.cam_cfg.stock_allowance_mm - 2.0;
@@ -275,47 +276,69 @@ pub fn ui_cam(
                         mass_props.bbox_max[2] + 10.0,
                     ],
                 });
+                fixture_mutated = true;
             }
             if !state.cam_cfg.fixtures.is_empty() && ui.small_button("Alle entfernen").clicked() {
                 state.cam_cfg.fixtures.clear();
+                fixture_mutated = true;
             }
         });
         let mut del_fix = None;
         for (i, f) in state.cam_cfg.fixtures.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(110.0));
+                fixture_mutated |= ui
+                    .add(egui::TextEdit::singleline(&mut f.name).desired_width(110.0))
+                    .changed();
                 ui.label("Min:");
-                ui.add(
-                    egui::DragValue::new(&mut f.min_cad[0])
-                        .prefix("X")
-                        .speed(1.0),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut f.min_cad[1])
-                        .prefix("Y")
-                        .speed(1.0),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut f.min_cad[2])
-                        .prefix("Z")
-                        .speed(1.0),
-                );
+                fixture_mutated |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut f.min_cad[0],
+                    "X ",
+                    1.0,
+                    -10_000.0..=10_000.0,
+                )
+                .changed();
+                fixture_mutated |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut f.min_cad[1],
+                    "Y ",
+                    1.0,
+                    -10_000.0..=10_000.0,
+                )
+                .changed();
+                fixture_mutated |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut f.min_cad[2],
+                    "Z ",
+                    1.0,
+                    -10_000.0..=10_000.0,
+                )
+                .changed();
                 ui.label("Max:");
-                ui.add(
-                    egui::DragValue::new(&mut f.max_cad[0])
-                        .prefix("X")
-                        .speed(1.0),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut f.max_cad[1])
-                        .prefix("Y")
-                        .speed(1.0),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut f.max_cad[2])
-                        .prefix("Z")
-                        .speed(1.0),
-                );
+                fixture_mutated |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut f.max_cad[0],
+                    "X ",
+                    1.0,
+                    -10_000.0..=10_000.0,
+                )
+                .changed();
+                fixture_mutated |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut f.max_cad[1],
+                    "Y ",
+                    1.0,
+                    -10_000.0..=10_000.0,
+                )
+                .changed();
+                fixture_mutated |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut f.max_cad[2],
+                    "Z ",
+                    1.0,
+                    -10_000.0..=10_000.0,
+                )
+                .changed();
                 if ui.small_button("×").clicked() {
                     del_fix = Some(i);
                 }
@@ -323,21 +346,32 @@ pub fn ui_cam(
         }
         if let Some(i) = del_fix {
             state.cam_cfg.fixtures.remove(i);
+            fixture_mutated = true;
+        }
+        if fixture_mutated {
+            state.overlay_revision = state.overlay_revision.wrapping_add(1).max(1);
         }
     });
 
     ui.separator();
 
     if let Some(ref cam) = state.cam_out {
+        let unit = crate::ui::i18n::active_unit_system();
         ui.colored_label(CAD_AMBER, RichText::new(&cam.safety.disclaimer).strong());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Laufzeit: {:.1} min", cam.estimated_time_min)).strong());
             ui.separator();
-            ui.label(format!("Schnittweg: {:.0} mm", cam.total_cut_length_mm));
+            ui.label(format!(
+                "Schnittweg: {}",
+                unit.format_length(cam.total_cut_length_mm)
+            ));
             ui.separator();
             ui.label(format!("Bohrungen: {}", cam.detected_holes.len()));
             ui.separator();
-            ui.label(format!("Abtrag (2.5D): {:.1} cm³", cam.safety.removed_volume_cm3));
+            ui.label(format!(
+                "Abtrag (2.5D): {}",
+                unit.format_volume_mm3(cam.safety.removed_volume_cm3 * 1000.0)
+            ));
             ui.separator();
             if cam.safety.envelope_checks_passed {
                 ui.colored_label(

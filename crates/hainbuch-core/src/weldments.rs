@@ -265,11 +265,191 @@ fn vec_norm(a: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
-fn member_local_frame(origin: [f64; 3], axis_dir: [f64; 3], roll_deg: f64) -> PlaneFrame {
-    let up = if axis_dir[2].abs() < 0.9 {
+fn parallel_transport_vec(v: [f64; 3], from_dir: [f64; 3], to_dir: [f64; 3]) -> [f64; 3] {
+    let cos_t = vec_dot(from_dir, to_dir).clamp(-1.0, 1.0);
+    if cos_t > 1.0 - 1e-9 || cos_t < -1.0 + 1e-9 {
+        // Same or antiparallel axis: v is already orthogonal to to_dir
+        let proj = vec_sub(v, vec_scale(to_dir, vec_dot(v, to_dir)));
+        return vec_norm(proj).unwrap_or(v);
+    }
+    let cross_ab = vec_cross(from_dir, to_dir);
+    let sin_t = vec_len(cross_ab);
+    let Some(k) = vec_norm(cross_ab) else {
+        return v;
+    };
+    let kv = vec_cross(k, v);
+    let k_dot_v = vec_dot(k, v);
+    let v_rot = vec_add(
+        vec_add(vec_scale(v, cos_t), vec_scale(kv, sin_t)),
+        vec_scale(k, k_dot_v * (1.0 - cos_t)),
+    );
+    let proj = vec_sub(v_rot, vec_scale(to_dir, vec_dot(v_rot, to_dir)));
+    vec_norm(proj).unwrap_or(v_rot)
+}
+
+fn default_up_for_axis(axis_dir: [f64; 3]) -> [f64; 3] {
+    if axis_dir[2].abs() < 0.9 {
         [0.0, 0.0, 1.0]
     } else {
         [0.0, 1.0, 0.0]
+    }
+}
+
+/// Computes a consistent reference `up` (`v0`) vector for every member in `spec` using
+/// corner-plane detection + rotation-minimizing parallel transport across connected joints,
+/// so rectangular/I-beam profiles never twist 90° when turning horizontal corners (e.g. X -> Z).
+fn compute_consistent_member_ups(spec: &WeldmentFrameSpec) -> Vec<[f64; 3]> {
+    const JOINT_TOL_MM: f64 = 0.5;
+    let n = spec.members.len();
+    let axes: Vec<Option<[f64; 3]>> = spec
+        .members
+        .iter()
+        .map(|m| vec_norm(vec_sub(m.end_mm, m.start_mm)))
+        .collect();
+    let mut ups: Vec<Option<[f64; 3]>> = vec![None; n];
+
+    for seed in 0..n {
+        if ups[seed].is_some() {
+            continue;
+        }
+        let Some(seed_axis) = axes[seed] else {
+            ups[seed] = Some([0.0, 1.0, 0.0]);
+            continue;
+        };
+
+        // Check connected corners in this component to pick a natural, non-flipping plane normal
+        // (preferring +Y for horizontal XZ corners, +Z for XY corners, +X for YZ corners).
+        let mut comp_indices = vec![seed];
+        let mut seen = vec![false; n];
+        seen[seed] = true;
+        let mut head = 0usize;
+        while head < comp_indices.len() {
+            let cur = comp_indices[head];
+            head += 1;
+            let mc = &spec.members[cur];
+            for (j, mj) in spec.members.iter().enumerate() {
+                if seen[j] || axes[j].is_none() {
+                    continue;
+                }
+                let touches = vec_len(vec_sub(mc.start_mm, mj.start_mm)) <= JOINT_TOL_MM
+                    || vec_len(vec_sub(mc.start_mm, mj.end_mm)) <= JOINT_TOL_MM
+                    || vec_len(vec_sub(mc.end_mm, mj.start_mm)) <= JOINT_TOL_MM
+                    || vec_len(vec_sub(mc.end_mm, mj.end_mm)) <= JOINT_TOL_MM;
+                if touches {
+                    seen[j] = true;
+                    comp_indices.push(j);
+                }
+            }
+        }
+
+        let mut corner_normal_sum = [0.0_f64; 3];
+        let mut has_horizontal_xz_corner = false;
+        let mut has_xy_corner = false;
+        for &ia in &comp_indices {
+            let Some(aa) = axes[ia] else { continue };
+            let ma = &spec.members[ia];
+            for &ib in &comp_indices {
+                if ib <= ia {
+                    continue;
+                }
+                let Some(ab) = axes[ib] else { continue };
+                let mb = &spec.members[ib];
+                let touches = vec_len(vec_sub(ma.start_mm, mb.start_mm)) <= JOINT_TOL_MM
+                    || vec_len(vec_sub(ma.start_mm, mb.end_mm)) <= JOINT_TOL_MM
+                    || vec_len(vec_sub(ma.end_mm, mb.start_mm)) <= JOINT_TOL_MM
+                    || vec_len(vec_sub(ma.end_mm, mb.end_mm)) <= JOINT_TOL_MM;
+                if !touches {
+                    continue;
+                }
+                if let Some(mut cn) = vec_norm(vec_cross(aa, ab)) {
+                    if cn[1].abs() >= 0.85 {
+                        has_horizontal_xz_corner = true;
+                        if cn[1] < 0.0 {
+                            cn = vec_scale(cn, -1.0);
+                        }
+                    } else if cn[2].abs() >= 0.85 {
+                        has_xy_corner = true;
+                        if cn[2] < 0.0 {
+                            cn = vec_scale(cn, -1.0);
+                        }
+                    } else if cn[0] < 0.0 {
+                        cn = vec_scale(cn, -1.0);
+                    }
+                    corner_normal_sum = vec_add(corner_normal_sum, cn);
+                }
+            }
+        }
+
+        let raw_seed_up = if has_horizontal_xz_corner && seed_axis[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else if has_xy_corner && seed_axis[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else if let Some(cn) = vec_norm(corner_normal_sum) {
+            if vec_dot(cn, seed_axis).abs() < 0.9 {
+                cn
+            } else {
+                default_up_for_axis(seed_axis)
+            }
+        } else {
+            default_up_for_axis(seed_axis)
+        };
+
+        let seed_u0 = vec_norm(vec_cross(raw_seed_up, seed_axis)).unwrap_or([1.0, 0.0, 0.0]);
+        let seed_v0 = vec_norm(vec_cross(seed_axis, seed_u0)).unwrap_or([0.0, 1.0, 0.0]);
+        ups[seed] = Some(seed_v0);
+
+        // BFS parallel-transport v0 across joints in this connected component
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(seed);
+        while let Some(cur) = queue.pop_front() {
+            let cur_axis = axes[cur].unwrap();
+            let cur_v0 = ups[cur].unwrap();
+            let mc = &spec.members[cur];
+            for &j in &comp_indices {
+                if ups[j].is_some() {
+                    continue;
+                }
+                let Some(j_axis) = axes[j] else { continue };
+                let mj = &spec.members[j];
+                // Determine travel tangent entering joint along `cur` and leaving joint along `j`
+                let joint_dirs = if vec_len(vec_sub(mc.end_mm, mj.start_mm)) <= JOINT_TOL_MM {
+                    Some((cur_axis, j_axis))
+                } else if vec_len(vec_sub(mc.end_mm, mj.end_mm)) <= JOINT_TOL_MM {
+                    Some((cur_axis, vec_scale(j_axis, -1.0)))
+                } else if vec_len(vec_sub(mc.start_mm, mj.start_mm)) <= JOINT_TOL_MM {
+                    Some((vec_scale(cur_axis, -1.0), j_axis))
+                } else if vec_len(vec_sub(mc.start_mm, mj.end_mm)) <= JOINT_TOL_MM {
+                    Some((vec_scale(cur_axis, -1.0), vec_scale(j_axis, -1.0)))
+                } else {
+                    None
+                };
+                if let Some((t_in, t_out)) = joint_dirs {
+                    let transported = parallel_transport_vec(cur_v0, t_in, t_out);
+                    let u0_j = vec_norm(vec_cross(transported, j_axis)).unwrap_or([1.0, 0.0, 0.0]);
+                    let v0_j = vec_norm(vec_cross(j_axis, u0_j)).unwrap_or([0.0, 1.0, 0.0]);
+                    ups[j] = Some(v0_j);
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+
+    ups.into_iter()
+        .enumerate()
+        .map(|(i, u)| u.unwrap_or_else(|| axes[i].map_or([0.0, 1.0, 0.0], default_up_for_axis)))
+        .collect()
+}
+
+fn member_local_frame_with_up(
+    origin: [f64; 3],
+    axis_dir: [f64; 3],
+    ref_up: [f64; 3],
+    roll_deg: f64,
+) -> PlaneFrame {
+    let up = if vec_dot(ref_up, axis_dir).abs() < 0.98 {
+        ref_up
+    } else {
+        default_up_for_axis(axis_dir)
     };
     let u0 = vec_norm(vec_cross(up, axis_dir)).unwrap_or([1.0, 0.0, 0.0]);
     let v0 = vec_norm(vec_cross(axis_dir, u0)).unwrap_or([0.0, 1.0, 0.0]);
@@ -285,14 +465,14 @@ fn member_local_frame(origin: [f64; 3], axis_dir: [f64; 3], roll_deg: f64) -> Pl
     }
 }
 
-/// Finds all miter-bisector keep normals and saw cut angles (`deg`) at `endpoint` for member `idx`
-/// so 3-way 3D frame corners trim cleanly against every incident non-collinear neighbor.
+/// Finds all miter-bisector keep normals, saw cut angles (`deg`), and `cot(alpha / 2)` extension
+/// factors at `endpoint` for member `idx` so both acute and 3-way 3D frame corners trim cleanly.
 fn find_endpoint_miters(
     members: &[WeldmentMember],
     idx: usize,
     endpoint: [f64; 3],
     dir_into_self: [f64; 3],
-) -> Vec<([f64; 3], f64)> {
+) -> Vec<([f64; 3], f64, f64)> {
     const JOINT_TOL_MM: f64 = 0.5;
     let mut miters = Vec::new();
     for (j, other) in members.iter().enumerate() {
@@ -311,11 +491,12 @@ fn find_endpoint_miters(
         };
         let cos_ang = vec_dot(dir_into_self, d_other).clamp(-1.0, 1.0);
         let ang_deg = cos_ang.acos().to_degrees();
-        // Miter applies cleanly to non-collinear corners between 30 deg and 150 deg
-        if (30.0..=150.0).contains(&ang_deg) {
+        // Miter applies cleanly to non-collinear corners between 15 deg and 165 deg
+        if (15.0..=165.0).contains(&ang_deg) {
             if let Some(keep_normal) = vec_norm(vec_sub(dir_into_self, d_other)) {
                 let cut_deg = (90.0 - 0.5 * ang_deg).abs();
-                miters.push((keep_normal, cut_deg));
+                let cot_half_alpha = 1.0 / (0.5 * ang_deg.to_radians()).tan().max(0.08);
+                miters.push((keep_normal, cut_deg, cot_half_alpha));
             }
         }
     }
@@ -413,6 +594,7 @@ fn build_single_trimmed_member(
     spec: &WeldmentFrameSpec,
     idx: usize,
     pad: f64,
+    ref_up: [f64; 3],
 ) -> Result<(BrepSolid, [f64; 3], f64, f64), String> {
     let m = &spec.members[idx];
     if !m.start_mm.iter().all(|v| v.is_finite())
@@ -447,22 +629,37 @@ fn build_single_trimmed_member(
 
     let mut c1 = start_miters
         .iter()
-        .map(|(_, deg)| *deg)
+        .map(|(_, deg, _)| *deg)
         .fold(0.0_f64, f64::max);
     let mut c2 = end_miters
         .iter()
-        .map(|(_, deg)| *deg)
+        .map(|(_, deg, _)| *deg)
         .fold(0.0_f64, f64::max);
 
-    let ext_start = if !start_miters.is_empty() { pad } else { 0.0 };
-    let ext_end = if !end_miters.is_empty() { pad } else { 0.0 };
+    // Extend past joint by R * cot(alpha / 2) so acute corners (< 90 deg) reach the miter bisector plane
+    let ext_start = if start_miters.is_empty() {
+        0.0
+    } else {
+        start_miters
+            .iter()
+            .map(|(_, _, cot)| pad * (*cot))
+            .fold(pad, f64::max)
+    };
+    let ext_end = if end_miters.is_empty() {
+        0.0
+    } else {
+        end_miters
+            .iter()
+            .map(|(_, _, cot)| pad * (*cot))
+            .fold(pad, f64::max)
+    };
     let origin = vec_add(m.start_mm, vec_scale(axis, -ext_start));
     let total_len = len + ext_start + ext_end;
-    let frame = member_local_frame(origin, axis, m.roll_deg);
+    let frame = member_local_frame_with_up(origin, axis, ref_up, m.roll_deg);
 
     let mut solid = extrude_single_member(spec.profile, frame, total_len)?;
     let mut trim_failed = false;
-    for (keep_n, _) in &start_miters {
+    for (keep_n, _, _) in &start_miters {
         match solid.trim_by_plane(m.start_mm, *keep_n) {
             Ok(trimmed) => solid = trimmed,
             Err(_) => {
@@ -472,7 +669,7 @@ fn build_single_trimmed_member(
         }
     }
     if !trim_failed {
-        for (keep_n, _) in &end_miters {
+        for (keep_n, _, _) in &end_miters {
             match solid.trim_by_plane(m.end_mm, *keep_n) {
                 Ok(trimmed) => solid = trimmed,
                 Err(_) => {
@@ -484,7 +681,7 @@ fn build_single_trimmed_member(
     }
     if trim_failed {
         // Fall back to exact unpadded centerline segment rather than leaving untrimmed +pad overhang
-        let unpadded_frame = member_local_frame(m.start_mm, axis, m.roll_deg);
+        let unpadded_frame = member_local_frame_with_up(m.start_mm, axis, ref_up, m.roll_deg);
         solid = extrude_single_member(spec.profile, unpadded_frame, len)?;
         c1 = 0.0;
         c2 = 0.0;
@@ -525,9 +722,10 @@ pub fn build_weldment_frame_solid(spec: &WeldmentFrameSpec) -> Result<BrepSolid,
     }
 
     let pad = spec.profile.bounding_radius_mm();
+    let ref_ups = compute_consistent_member_ups(spec);
     let mut built_members: Vec<BrepSolid> = Vec::with_capacity(spec.members.len());
-    for idx in 0..spec.members.len() {
-        let (solid, _, _, _) = build_single_trimmed_member(spec, idx, pad)?;
+    for (idx, &ref_up) in ref_ups.iter().enumerate().take(spec.members.len()) {
+        let (solid, _, _, _) = build_single_trimmed_member(spec, idx, pad, ref_up)?;
         built_members.push(solid);
     }
 
@@ -553,6 +751,7 @@ pub fn compute_weldment_cut_list(
         7850.0
     };
     let pad = spec.profile.bounding_radius_mm();
+    let ref_ups = compute_consistent_member_ups(spec);
 
     // Key: (length_tenths_mm, min_cut_tenths_deg, max_cut_tenths_deg)
     // Entry: (sum_len_mm, a_min_deg, a_max_deg, sum_mass_kg, qty)
@@ -574,7 +773,7 @@ pub fn compute_weldment_cut_list(
 
         let (trimmed_len_mm, c1, c2, member_mass_kg) =
             if let Ok((trimmed_solid, m_axis, c1_deg, c2_deg)) =
-                build_single_trimmed_member(spec, idx, pad)
+                build_single_trimmed_member(spec, idx, pad, ref_ups[idx])
             {
                 let mp = trimmed_solid.mass_properties();
                 let exact_mass_kg = if mp.volume_mm3.is_finite() && mp.volume_mm3 > 0.0 {
@@ -588,7 +787,7 @@ pub fn compute_weldment_cut_list(
                 let c1_deg = if spec.miter_corners {
                     find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
                         .into_iter()
-                        .map(|(_, deg)| deg)
+                        .map(|(_, deg, _)| deg)
                         .fold(0.0_f64, f64::max)
                 } else {
                     0.0
@@ -596,7 +795,7 @@ pub fn compute_weldment_cut_list(
                 let c2_deg = if spec.miter_corners {
                     find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
                         .into_iter()
-                        .map(|(_, deg)| deg)
+                        .map(|(_, deg, _)| deg)
                         .fold(0.0_f64, f64::max)
                 } else {
                     0.0
@@ -647,5 +846,67 @@ pub fn compute_weldment_cut_list(
         total_member_count,
         total_length_mm,
         total_mass_kg,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acute_miter_extension_and_horizontal_xz_corner_preserve_profile_orientation() {
+        // 1. Horizontal XZ corner with rectangular RHS 80x40x3 must NOT twist 90° between X and Z
+        let xz_spec = WeldmentFrameSpec {
+            profile: WeldmentProfileKind::Rhs80x40x3,
+            members: vec![
+                WeldmentMember {
+                    start_mm: [0.0, 0.0, 0.0],
+                    end_mm: [300.0, 0.0, 0.0],
+                    roll_deg: 0.0,
+                },
+                WeldmentMember {
+                    start_mm: [300.0, 0.0, 0.0],
+                    end_mm: [300.0, 0.0, 300.0],
+                    roll_deg: 0.0,
+                },
+            ],
+            miter_corners: true,
+        };
+        let xz_solid = build_weldment_frame_solid(&xz_spec).expect("XZ RHS 80x40 frame");
+        assert!(xz_solid.validate_geometry_report().is_valid);
+        let xz_mp = xz_solid.mass_properties();
+        let y_height = xz_mp.bbox_max[1] - xz_mp.bbox_min[1];
+        assert!(
+            (y_height - 40.0).abs() < 1.0,
+            "RHS 80x40 across horizontal X->Z corner must keep consistent 40 mm vertical height (no 90° twist to 80 mm), got {y_height:.2} mm"
+        );
+
+        // 2. Acute 35° corner requires R * cot(17.5°) ~ 3.17 * R extension to reach miter bisector cleanly
+        let ang = 35.0_f64.to_radians();
+        let acute_spec = WeldmentFrameSpec {
+            profile: WeldmentProfileKind::Shs40x40x3,
+            members: vec![
+                WeldmentMember {
+                    start_mm: [0.0, 0.0, 0.0],
+                    end_mm: [300.0, 0.0, 0.0],
+                    roll_deg: 0.0,
+                },
+                WeldmentMember {
+                    start_mm: [0.0, 0.0, 0.0],
+                    end_mm: [300.0 * ang.cos(), 300.0 * ang.sin(), 0.0],
+                    roll_deg: 0.0,
+                },
+            ],
+            miter_corners: true,
+        };
+        let acute_solid = build_weldment_frame_solid(&acute_spec).expect("acute 35° miter");
+        assert!(acute_solid.validate_geometry_report().is_valid);
+        let acute_mp = acute_solid.mass_properties();
+        // Outer apex of 40 mm wide member at 35° extends by 20 * cot(17.5°) = 63.43 mm behind x = 0!
+        assert!(
+            acute_mp.bbox_min[0] < -55.0,
+            "Acute 35° miter apex must extend to ~ -63.4 mm via R*cot(alpha/2), got bbox_min.x = {:.2}",
+            acute_mp.bbox_min[0]
+        );
     }
 }

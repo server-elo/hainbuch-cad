@@ -7,7 +7,7 @@ pub mod worker;
 pub use live_sync_watcher::LiveSyncBridge;
 pub use pdm::{
     commit_pdm_revision, extract_pdm_revision_to_temp, init_pdm_repo, inspect_pdm_for_file,
-    PdmRepoStatus,
+    inspect_pdm_for_optional_file, PdmRepoStatus,
 };
 pub use transactions::DocumentController;
 pub use worker::{BackgroundResult, BackgroundWorker};

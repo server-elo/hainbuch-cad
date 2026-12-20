@@ -5,6 +5,7 @@
 
 use crate::{PrivateTempDir, ServerState};
 use hainbuch_core::assembly::{AssemblyDocument, AssemblyPattern, ComponentSource};
+use hainbuch_core::drawing::DrawingDocument;
 use hainbuch_core::{FeatureKind, PartDocument};
 use hainbuch_sketch::Sketch2D;
 use std::collections::HashSet;
@@ -20,6 +21,15 @@ pub(crate) const MAX_GLOBAL_ASSEMBLY_MATES: usize = 256;
 pub(crate) const MAX_GLOBAL_ASSEMBLY_FEATURES: usize = 1024;
 pub(crate) const MAX_GLOBAL_ASSEMBLY_SKETCH_ENTITIES: usize = 4096;
 pub(crate) const MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES: usize = 1024;
+
+/// Maximum permitted custom HLR/section/detail/broken views and sheets per `DrawingDocument`.
+pub(crate) const MAX_DRAWING_AUX_VIEWS: usize = 16;
+pub(crate) const MAX_DRAWING_OFFSET_SECTIONS: usize = 16;
+pub(crate) const MAX_DRAWING_DETAIL_VIEWS: usize = 16;
+pub(crate) const MAX_DRAWING_BROKEN_VIEWS: usize = 16;
+pub(crate) const MAX_DRAWING_SHEETS: usize = 16;
+pub(crate) const MAX_DRAWING_MANUAL_DIMENSIONS: usize = 512;
+pub(crate) const MAX_DRAWING_SECTION_STEPS: usize = 32;
 
 #[derive(Default)]
 struct GlobalResourceUsage {
@@ -350,6 +360,47 @@ pub(crate) fn validate_assembly_dos_caps(asm: &AssemblyDocument) -> Result<(), S
     walk(asm, 0, &mut usage)
 }
 
+pub(crate) fn validate_drawing_dos_caps(cfg: &DrawingDocument) -> Result<(), String> {
+    if cfg.auxiliary_views.len() > MAX_DRAWING_AUX_VIEWS {
+        return Err(format!(
+            "DrawingDocument exceeds maximum auxiliary_views limit ({MAX_DRAWING_AUX_VIEWS})"
+        ));
+    }
+    if cfg.offset_sections.len() > MAX_DRAWING_OFFSET_SECTIONS {
+        return Err(format!(
+            "DrawingDocument exceeds maximum offset_sections limit ({MAX_DRAWING_OFFSET_SECTIONS})"
+        ));
+    }
+    for sec in &cfg.offset_sections {
+        if sec.step_offsets_mm.len() > MAX_DRAWING_SECTION_STEPS {
+            return Err(format!(
+                "OffsetSectionSpec exceeds maximum step_offsets_mm limit ({MAX_DRAWING_SECTION_STEPS})"
+            ));
+        }
+    }
+    if cfg.detail_views.len() > MAX_DRAWING_DETAIL_VIEWS {
+        return Err(format!(
+            "DrawingDocument exceeds maximum detail_views limit ({MAX_DRAWING_DETAIL_VIEWS})"
+        ));
+    }
+    if cfg.broken_views.len() > MAX_DRAWING_BROKEN_VIEWS {
+        return Err(format!(
+            "DrawingDocument exceeds maximum broken_views limit ({MAX_DRAWING_BROKEN_VIEWS})"
+        ));
+    }
+    if cfg.sheets.len() > MAX_DRAWING_SHEETS {
+        return Err(format!(
+            "DrawingDocument exceeds maximum sheets limit ({MAX_DRAWING_SHEETS})"
+        ));
+    }
+    if cfg.manual_dimensions.len() > MAX_DRAWING_MANUAL_DIMENSIONS {
+        return Err(format!(
+            "DrawingDocument exceeds maximum manual_dimensions limit ({MAX_DRAWING_MANUAL_DIMENSIONS})"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_part_external_paths(
     doc: &PartDocument,
     st: &ServerState,
@@ -570,5 +621,91 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn drawing_dos_caps_reject_excessive_hlr_views_sheets_and_dimensions() {
+        use hainbuch_core::drawing::{
+            AuxiliaryViewSpec, BrokenViewSpec, DetailViewSpec, DrawingSheetSpec, ManualDimension,
+            ManualDimensionKind, OffsetSectionSpec, SheetOrientation, SheetSize,
+        };
+
+        assert!(validate_drawing_dos_caps(&DrawingDocument::default()).is_ok());
+
+        let mut over_aux = DrawingDocument::default();
+        for i in 0..=MAX_DRAWING_AUX_VIEWS {
+            over_aux.auxiliary_views.push(AuxiliaryViewSpec {
+                label: format!("Aux{i}"),
+                direction: [1.0, 1.0, 1.0],
+            });
+        }
+        assert!(validate_drawing_dos_caps(&over_aux).is_err());
+
+        let mut over_sec = DrawingDocument::default();
+        for i in 0..=MAX_DRAWING_OFFSET_SECTIONS {
+            over_sec.offset_sections.push(OffsetSectionSpec {
+                label: format!("Sec{i}"),
+                step_offsets_mm: vec![0.0, 10.0],
+                axis: "Z".into(),
+            });
+        }
+        assert!(validate_drawing_dos_caps(&over_sec).is_err());
+
+        let mut over_detail = DrawingDocument::default();
+        for i in 0..=MAX_DRAWING_DETAIL_VIEWS {
+            over_detail.detail_views.push(DetailViewSpec {
+                label: format!("D{i}"),
+                source_view: "front".into(),
+                center_u_mm: 0.0,
+                center_v_mm: 0.0,
+                radius_mm: 10.0,
+                zoom_scale: 2.0,
+            });
+        }
+        assert!(validate_drawing_dos_caps(&over_detail).is_err());
+
+        let mut over_broken = DrawingDocument::default();
+        for _ in 0..=MAX_DRAWING_BROKEN_VIEWS {
+            over_broken.broken_views.push(BrokenViewSpec {
+                view_name: "front".into(),
+                axis: "X".into(),
+                break_start_mm: 10.0,
+                break_end_mm: 50.0,
+                visual_gap_mm: 6.0,
+            });
+        }
+        assert!(validate_drawing_dos_caps(&over_broken).is_err());
+
+        let mut over_sheets = DrawingDocument::default();
+        for i in 0..=MAX_DRAWING_SHEETS {
+            over_sheets.sheets.push(DrawingSheetSpec {
+                sheet_number: (i + 1) as u32,
+                title: format!("Sheet{i}"),
+                size: SheetSize::A4Landscape,
+                orientation: SheetOrientation::Landscape,
+                scale: 1.0,
+            });
+        }
+        assert!(validate_drawing_dos_caps(&over_sheets).is_err());
+
+        let mut over_dims = DrawingDocument::default();
+        for i in 0..=MAX_DRAWING_MANUAL_DIMENSIONS {
+            over_dims.manual_dimensions.push(ManualDimension {
+                id: (i + 1) as u32,
+                kind: ManualDimensionKind::Linear,
+                x1_mm: 0.0,
+                y1_mm: 0.0,
+                x2_mm: 10.0,
+                y2_mm: 0.0,
+                text_x_mm: 5.0,
+                text_y_mm: 5.0,
+                value_text: "10".into(),
+                tolerance_fit: String::new(),
+                tnp_face_key: None,
+                associative: None,
+                orphaned: false,
+            });
+        }
+        assert!(validate_drawing_dos_caps(&over_dims).is_err());
     }
 }

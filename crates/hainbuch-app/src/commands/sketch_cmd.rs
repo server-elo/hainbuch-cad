@@ -133,6 +133,13 @@ pub struct SketchEditorState {
     pub fillet_r_mm: f64,
     pub chamfer_d_mm: f64,
     pub offset_mm: f64,
+
+    /// Local per-action Undo/Redo stacks while `CenterMode::Sketch2D` is active.
+    pub sketch_undo_stack: Vec<Sketch2D>,
+    pub sketch_redo_stack: Vec<Sketch2D>,
+    /// Pre-drag snapshot captured at drag start and pushed to `sketch_undo_stack` on first actual drag motion.
+    pub drag_pre_snapshot: Option<Sketch2D>,
+    pub drag_undo_committed: bool,
 }
 
 impl Default for SketchEditorState {
@@ -155,16 +162,86 @@ impl Default for SketchEditorState {
             fillet_r_mm: 4.0,
             chamfer_d_mm: 3.0,
             offset_mm: 2.0,
+            sketch_undo_stack: Vec::new(),
+            sketch_redo_stack: Vec::new(),
+            drag_pre_snapshot: None,
+            drag_undo_committed: false,
         }
     }
 }
 
 impl SketchEditorState {
+    /// Resets transient draft state and clears the local per-action Undo/Redo stacks when entering a sketch.
+    pub fn reset_for_sketch(&mut self, tool: SketchTool) {
+        self.tool = tool;
+        self.draft_pts.clear();
+        self.selected_entities.clear();
+        self.hover_entity = None;
+        self.dragging_entity = None;
+        self.drag_last_mm = None;
+        self.dim_prompt = None;
+        self.clear_history();
+    }
+
+    pub fn clear_history(&mut self) {
+        self.sketch_undo_stack.clear();
+        self.sketch_redo_stack.clear();
+        self.drag_pre_snapshot = None;
+        self.drag_undo_committed = false;
+    }
+
+    pub fn push_undo_snapshot(&mut self, before: Sketch2D) {
+        const MAX_SKETCH_UNDO: usize = 200;
+        if self.sketch_undo_stack.len() >= MAX_SKETCH_UNDO {
+            self.sketch_undo_stack.remove(0);
+        }
+        self.sketch_undo_stack.push(before);
+        self.sketch_redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.sketch_undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.sketch_redo_stack.is_empty()
+    }
+
+    /// Pops the most recent `Sketch2D` snapshot inside an open 2D sketch (clean no-op if stack is empty).
+    pub fn undo(&mut self, sk: &mut Sketch2D) -> bool {
+        let Some(prev) = self.sketch_undo_stack.pop() else {
+            return false;
+        };
+        self.sketch_redo_stack.push(sk.clone());
+        *sk = prev;
+        self.cancel_draft();
+        self.selected_entities
+            .retain(|id| sk.entities.iter().any(|e| e.id() == *id));
+        sk.solve();
+        true
+    }
+
+    /// Re-applies the most recently undone `Sketch2D` state inside an open 2D sketch.
+    pub fn redo(&mut self, sk: &mut Sketch2D) -> bool {
+        let Some(next) = self.sketch_redo_stack.pop() else {
+            return false;
+        };
+        self.sketch_undo_stack.push(sk.clone());
+        *sk = next;
+        self.cancel_draft();
+        self.selected_entities
+            .retain(|id| sk.entities.iter().any(|e| e.id() == *id));
+        sk.solve();
+        true
+    }
+
     pub fn set_tool(&mut self, tool: SketchTool) {
         self.tool = tool;
         self.draft_pts.clear();
         self.dragging_entity = None;
         self.drag_last_mm = None;
+        self.drag_pre_snapshot = None;
+        self.drag_undo_committed = false;
     }
 
     pub fn cancel_draft(&mut self) {
@@ -172,6 +249,8 @@ impl SketchEditorState {
         self.dragging_entity = None;
         self.drag_last_mm = None;
         self.dim_prompt = None;
+        self.drag_pre_snapshot = None;
+        self.drag_undo_committed = false;
     }
 
     /// Intelligent CAD Snap Engine: Origin > Existing Point/Center > Line Midpoint > H/V Inference > Grid.
@@ -320,15 +399,34 @@ impl SketchEditorState {
                     Some(c) => ((x - c[0]).hypot(y - c[1]) - *radius).abs(),
                     None => f64::INFINITY,
                 },
-                SketchEntity::Arc { center, start, .. } => {
-                    match (sk.point_coords(*center), sk.point_coords(*start)) {
-                        (Some(c), Some(a)) => {
-                            let r = (a[0] - c[0]).hypot(a[1] - c[1]);
-                            ((x - c[0]).hypot(y - c[1]) - r).abs()
+                SketchEntity::Arc {
+                    center,
+                    start,
+                    end,
+                    ccw,
+                    ..
+                } => match (
+                    sk.point_coords(*center),
+                    sk.point_coords(*start),
+                    sk.point_coords(*end),
+                ) {
+                    (Some(c), Some(a), Some(b)) => {
+                        let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                        if r < 1e-9 {
+                            f64::INFINITY
+                        } else {
+                            let start_ang = (a[1] - c[1]).atan2(a[0] - c[0]);
+                            let end_ang = (b[1] - c[1]).atan2(b[0] - c[0]);
+                            let click_ang = (y - c[1]).atan2(x - c[0]);
+                            if point_angle_in_arc_span(click_ang, start_ang, end_ang, *ccw) {
+                                ((x - c[0]).hypot(y - c[1]) - r).abs()
+                            } else {
+                                ((x - a[0]).hypot(y - a[1])).min((x - b[0]).hypot(y - b[1]))
+                            }
                         }
-                        _ => f64::INFINITY,
                     }
-                }
+                    _ => f64::INFINITY,
+                },
                 SketchEntity::Rectangle {
                     cx,
                     cy,
@@ -424,6 +522,28 @@ impl SketchEditorState {
         hit_tol_mm: f64,
         additive: bool,
     ) -> bool {
+        let before = (!matches!(
+            self.tool,
+            SketchTool::SelectDrag | SketchTool::SmartDimension
+        ))
+        .then(|| sk.clone());
+        let modified = self.handle_click_inner(sk, raw_x, raw_y, hit_tol_mm, additive);
+        if modified {
+            if let Some(snap) = before {
+                self.push_undo_snapshot(snap);
+            }
+        }
+        modified
+    }
+
+    fn handle_click_inner(
+        &mut self,
+        sk: &mut Sketch2D,
+        raw_x: f64,
+        raw_y: f64,
+        hit_tol_mm: f64,
+        additive: bool,
+    ) -> bool {
         let snap = self.find_snap(sk, raw_x, raw_y, hit_tol_mm);
 
         match self.tool {
@@ -450,7 +570,20 @@ impl SketchEditorState {
                         return false;
                     }
                     let start_id = p0_id.unwrap_or_else(|| {
-                        sk.add_point(p0_xy[0], p0_xy[1], p0_xy[0].hypot(p0_xy[1]) < 1e-4)
+                        let on_origin = p0_xy[0].hypot(p0_xy[1]) < 1e-4;
+                        if on_origin {
+                            sk.entities
+                                .iter()
+                                .find_map(|e| match *e {
+                                    SketchEntity::Point { id, x, y, .. } if x.hypot(y) < 1e-4 => {
+                                        Some(id)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| sk.add_point(0.0, 0.0, true))
+                        } else {
+                            sk.add_point(p0_xy[0], p0_xy[1], false)
+                        }
                     });
                     let end_id = snap.point_id.unwrap_or_else(|| {
                         sk.add_point(snap.x, snap.y, snap.kind == SnapKind::Origin)
@@ -480,10 +613,9 @@ impl SketchEditorState {
                     }
                     true
                 } else {
-                    let start_id = snap.point_id.or_else(|| {
-                        Some(sk.add_point(snap.x, snap.y, snap.kind == SnapKind::Origin))
-                    });
-                    self.draft_pts = vec![([snap.x, snap.y], start_id)];
+                    // Store 1st-click coordinate/snap in draft state ONLY; allocate endpoints on 2nd click
+                    // so Esc, right-click, or tool switch never leaks an orphan Point (+2 DOFs)!
+                    self.draft_pts = vec![([snap.x, snap.y], snap.point_id)];
                     false
                 }
             }
@@ -631,7 +763,7 @@ impl SketchEditorState {
                     let d_snap = (snap.x - first[0]).hypot(snap.y - first[1]);
                     let d_raw = (raw_x - first[0]).hypot(raw_y - first[1]);
                     if d_snap <= hit_tol_mm || d_raw <= hit_tol_mm {
-                        return self.commit_spline(sk, true);
+                        return self.commit_spline_inner(sk, true);
                     }
                 }
                 if let Some(&(prev, _)) = self.draft_pts.last() {
@@ -701,6 +833,7 @@ impl SketchEditorState {
             SketchTool::SmartDimension => {
                 if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.25) {
                     if let Some(ent) = sk.entities.iter().find(|e| e.id() == eid).cloned() {
+                        let sfx = crate::ui::i18n::active_unit_system().length_suffix();
                         match ent {
                             SketchEntity::Line { start, end, .. } => {
                                 if let (Some(a), Some(b)) =
@@ -708,7 +841,7 @@ impl SketchEditorState {
                                 {
                                     let len = (b[0] - a[0]).hypot(b[1] - a[1]);
                                     self.dim_prompt = Some(SmartDimPrompt {
-                                        title: format!("Laenge Linie #{eid} (mm)"),
+                                        title: format!("Laenge Linie #{eid} ({sfx})"),
                                         entity_a: start,
                                         entity_b: Some(end),
                                         is_radius: false,
@@ -718,7 +851,7 @@ impl SketchEditorState {
                             }
                             SketchEntity::Circle { radius, .. } => {
                                 self.dim_prompt = Some(SmartDimPrompt {
-                                    title: format!("Durchmesser Kreis #{eid} (mm)"),
+                                    title: format!("Durchmesser Kreis #{eid} ({sfx})"),
                                     entity_a: eid,
                                     entity_b: None,
                                     is_radius: true,
@@ -733,7 +866,9 @@ impl SketchEditorState {
                                         {
                                             let dist = (b[0] - a[0]).hypot(b[1] - a[1]);
                                             self.dim_prompt = Some(SmartDimPrompt {
-                                                title: format!("Abstand P#{prev_pt} - P#{id} (mm)"),
+                                                title: format!(
+                                                    "Abstand P#{prev_pt} - P#{id} ({sfx})"
+                                                ),
                                                 entity_a: prev_pt,
                                                 entity_b: Some(id),
                                                 is_radius: false,
@@ -776,6 +911,16 @@ impl SketchEditorState {
     /// Commits pending `SketchTool::Spline` control points as either a closed (`>= 3` pts)
     /// or open (`>= 2` pts) interpolating B-Spline entity.
     pub fn commit_spline(&mut self, sk: &mut Sketch2D, closed: bool) -> bool {
+        let before = sk.clone();
+        if self.commit_spline_inner(sk, closed) {
+            self.push_undo_snapshot(before);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn commit_spline_inner(&mut self, sk: &mut Sketch2D, closed: bool) -> bool {
         let min_pts = if closed { 3 } else { 2 };
         if self.draft_pts.len() < min_pts {
             self.draft_pts.clear();
@@ -801,6 +946,7 @@ impl SketchEditorState {
         if p.value_mm <= 0.05 {
             return false;
         }
+        let before = sk.clone();
         if p.is_radius {
             sk.add_constraint(SketchConstraint::Radius {
                 id: 0,
@@ -815,8 +961,30 @@ impl SketchEditorState {
                 value: p.value_mm,
             });
         }
+        self.push_undo_snapshot(before);
         sk.solve();
         true
+    }
+}
+
+/// Checks whether angle `ang` (in radians) lies inside the directed arc angular sweep from
+/// `start_ang` to `end_ang` (`ccw = true` for counter-clockwise, `ccw = false` for clockwise).
+pub fn point_angle_in_arc_span(ang: f64, start_ang: f64, end_ang: f64, ccw: bool) -> bool {
+    let tau = std::f64::consts::TAU;
+    if ccw {
+        let mut span = (end_ang - start_ang).rem_euclid(tau);
+        if span < 1e-9 {
+            span = tau;
+        }
+        let rel = (ang - start_ang).rem_euclid(tau);
+        rel <= span + 1e-6 || (tau - rel) <= 1e-6
+    } else {
+        let mut span = (start_ang - end_ang).rem_euclid(tau);
+        if span < 1e-9 {
+            span = tau;
+        }
+        let rel = (start_ang - ang).rem_euclid(tau);
+        rel <= span + 1e-6 || (tau - rel) <= 1e-6
     }
 }
 
@@ -1122,5 +1290,100 @@ mod tests {
             sk.entities.iter().find(|e| e.id() == open_id).unwrap(),
             SketchEntity::Spline { closed: false, .. }
         ));
+    }
+
+    #[test]
+    fn line_and_centerline_first_click_cancel_never_leaks_orphan_point_or_dofs() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState {
+            grid_snap_enabled: false,
+            ..Default::default()
+        };
+
+        // 1st click of Line -> draft_pts holds coordinate without mutating Sketch2D
+        ed.set_tool(SketchTool::Line);
+        assert!(!ed.handle_click(&mut sk, 15.0, 25.0, 1.5, false));
+        assert!(
+            sk.entities.is_empty(),
+            "1st click must NOT allocate an uncommitted SketchEntity::Point"
+        );
+        assert_eq!(sk.solve().degrees_of_freedom, 0);
+
+        // Esc / cancel_draft leaves 0 entities and 0 DOFs
+        ed.cancel_draft();
+        assert!(sk.entities.is_empty());
+        assert!(!ed.can_undo());
+
+        // Same for Centerline followed by tool switch
+        ed.set_tool(SketchTool::Centerline);
+        assert!(!ed.handle_click(&mut sk, -10.0, 5.0, 1.5, false));
+        assert!(sk.entities.is_empty());
+        ed.set_tool(SketchTool::Line);
+        assert!(sk.entities.is_empty());
+
+        // Completing a 2-click line allocates both points + line atomically and pushes 1 undo step
+        assert!(!ed.handle_click(&mut sk, 0.0, 0.0, 1.5, false));
+        assert!(sk.entities.is_empty());
+        assert!(ed.handle_click(&mut sk, 40.0, 0.0, 1.5, false));
+        assert_eq!(sk.entities.len(), 3);
+        assert!(ed.can_undo());
+    }
+
+    #[test]
+    fn arc_hit_testing_checks_ccw_angular_span_and_rejects_opposite_side_of_circle() {
+        let mut sk = Sketch2D::new();
+        // Upper 180-deg semicircle centered at (0,0) with R=20 from (20,0) through (0,20) to (-20,0)
+        let arc_id = sk
+            .add_arc_3pt(20.0, 0.0, 0.0, 20.0, -20.0, 0.0, false)
+            .expect("upper semicircle");
+        let ed = SketchEditorState::default();
+
+        // Point on upper arc at 90 deg -> hits arc!
+        assert_eq!(ed.hit_test_entity(&sk, 0.0, 20.2, 1.5), Some(arc_id));
+        // Point on upper-right arc at 45 deg -> hits arc!
+        let r45 = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert_eq!(ed.hit_test_entity(&sk, r45, r45, 1.5), Some(arc_id));
+        // Point on opposite bottom side of the 360-deg circle (0, -20) -> MUST NOT hit upper arc!
+        assert_eq!(
+            ed.hit_test_entity(&sk, 0.0, -20.0, 1.5),
+            None,
+            "click outside arc angular span [0, pi] must NOT hit the arc"
+        );
+    }
+
+    #[test]
+    fn sketch_editor_local_undo_redo_stack_restores_per_action_states() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState::default();
+        ed.reset_for_sketch(SketchTool::CircleCenterRadius);
+
+        assert!(!ed.handle_click(&mut sk, 0.0, 0.0, 1.5, false)); // center draft
+        assert!(ed.handle_click(&mut sk, 15.0, 0.0, 1.5, false));
+        let after_circle = sk.entities.len();
+        assert!(after_circle >= 1);
+
+        ed.set_tool(SketchTool::Point);
+        assert!(ed.handle_click(&mut sk, 30.0, 10.0, 1.5, false));
+        let after_pt = sk.entities.len();
+        assert_eq!(after_pt, after_circle + 1);
+
+        // Undo Point -> back to Circle only
+        assert!(ed.undo(&mut sk));
+        assert_eq!(sk.entities.len(), after_circle);
+        assert!(ed.can_redo());
+
+        // Undo Circle -> back to empty sketch
+        assert!(ed.undo(&mut sk));
+        assert!(sk.entities.is_empty());
+
+        // Extra Undo on empty stack -> clean no-op (returns false)
+        assert!(!ed.undo(&mut sk));
+        assert!(sk.entities.is_empty());
+
+        // Redo Circle + Redo Point
+        assert!(ed.redo(&mut sk));
+        assert_eq!(sk.entities.len(), after_circle);
+        assert!(ed.redo(&mut sk));
+        assert_eq!(sk.entities.len(), after_pt);
     }
 }

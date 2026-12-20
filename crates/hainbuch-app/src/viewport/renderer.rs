@@ -2156,14 +2156,7 @@ pub fn build_instanced_assembly_batches(
     let mut total_triangles_rendered = 0usize;
 
     for comp in &out.components {
-        edge_only_mesh
-            .edge_positions
-            .extend_from_slice(&comp.mesh.edge_positions);
-        for i in 0..comp.mesh.edge_positions.len() {
-            edge_only_mesh
-                .edge_segment_ids
-                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
-        }
+        append_component_world_edges(&mut edge_only_mesh, comp);
 
         let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
         let is_sel = selected_comp == Some(comp.id);
@@ -2246,6 +2239,45 @@ pub fn build_instanced_assembly_batches(
         unique_mesh_triangles,
     };
     (batches, edge_only_mesh, stats)
+}
+
+fn append_component_world_edges(
+    edge_only_mesh: &mut RenderMesh,
+    comp: &hainbuch_core::assembly::ComponentRenderData,
+) {
+    if !comp.mesh.edge_positions.is_empty() {
+        edge_only_mesh
+            .edge_positions
+            .extend_from_slice(&comp.mesh.edge_positions);
+        for i in 0..comp.mesh.edge_positions.len() {
+            edge_only_mesh
+                .edge_segment_ids
+                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
+        }
+    } else if let Some(ref lm) = comp.local_mesh {
+        if !lm.edge_positions.is_empty() {
+            let model = Mat4::from_translation(Vec3::new(
+                comp.translation_mm[0] as f32,
+                comp.translation_mm[1] as f32,
+                comp.translation_mm[2] as f32,
+            )) * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
+                * Mat4::from_rotation_y(comp.rotation_deg[1].to_radians() as f32)
+                * Mat4::from_rotation_x(comp.rotation_deg[0].to_radians() as f32);
+            edge_only_mesh
+                .edge_positions
+                .reserve(lm.edge_positions.len());
+            edge_only_mesh
+                .edge_segment_ids
+                .reserve(lm.edge_positions.len());
+            for (i, &lp) in lm.edge_positions.iter().enumerate() {
+                let wp = model.transform_point3(Vec3::from_array(lp));
+                edge_only_mesh.edge_positions.push(wp.to_array());
+                edge_only_mesh
+                    .edge_segment_ids
+                    .push(lm.edge_segment_ids.get(i).copied().unwrap_or(0));
+            }
+        }
+    }
 }
 
 /// Large-Assembly (1,000+ instances) GPU batcher with 6-plane Frustum Culling + distance-based
@@ -2375,14 +2407,7 @@ pub fn build_culled_lod_assembly_batches(
             continue;
         }
 
-        edge_only_mesh
-            .edge_positions
-            .extend_from_slice(&comp.mesh.edge_positions);
-        for i in 0..comp.mesh.edge_positions.len() {
-            edge_only_mesh
-                .edge_segment_ids
-                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
-        }
+        append_component_world_edges(&mut edge_only_mesh, comp);
 
         if let Some(ref local_mesh) = comp.local_mesh {
             let inst =

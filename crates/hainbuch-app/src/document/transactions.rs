@@ -203,6 +203,52 @@ impl DocumentController {
         }
     }
 
+    /// Deletes one or more features (in reverse FeatureManager order so selected children are deleted
+    /// before their selected parents) as ONE atomic Undo step.
+    pub fn delete_features_checked_with_undo(
+        &mut self,
+        feat_ids: &[FeatureId],
+    ) -> Result<(Vec<FeatureId>, Vec<String>), String> {
+        let mut ordered: Vec<(usize, FeatureId)> = feat_ids
+            .iter()
+            .filter_map(|&fid| {
+                self.doc
+                    .features
+                    .iter()
+                    .position(|f| f.id == fid)
+                    .map(|idx| (idx, fid))
+            })
+            .collect();
+        ordered.sort_by_key(|a| std::cmp::Reverse(a.0));
+        ordered.dedup_by_key(|(_, fid)| *fid);
+        if ordered.is_empty() {
+            return Err("Kein gueltiges Feature ausgewaehlt".into());
+        }
+
+        let pre_snapshot = self.doc.clone();
+        let mut deleted = Vec::with_capacity(ordered.len());
+        let mut errors = Vec::new();
+        for (_, fid) in ordered {
+            match self.doc.delete_feature_checked(fid) {
+                Ok(()) => deleted.push(fid),
+                Err(msg) => errors.push(msg),
+            }
+        }
+        if deleted.is_empty() {
+            return Err(errors
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "Loeschen fehlgeschlagen".into()));
+        }
+        let label = if deleted.len() == 1 {
+            format!("Feature #{} loeschen", deleted[0])
+        } else {
+            format!("{} Features loeschen", deleted.len())
+        };
+        self.push_undo_snapshot_labeled(pre_snapshot, label);
+        Ok((deleted, errors))
+    }
+
     /// Toggles feature suppression with DAG validation, pushing an Undo snapshot ONLY when it succeeds
     /// and actually modifies at least one feature's suppression state.
     pub fn set_feature_suppressed_checked_with_undo(

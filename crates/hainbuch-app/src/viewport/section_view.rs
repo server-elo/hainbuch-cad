@@ -2,7 +2,8 @@
 //! Uses `BrepSolid::section_half_space()` to build true watertight sectioned B-Rep solids with
 //! closed planar cap faces (preserving hollow bores!), multi-plane quarter sections, and saved presets.
 
-use hainbuch_kernel::{BrepSolid, RenderMesh};
+use hainbuch_kernel::{BrepSolid, EdgeInfo, FaceInfo, RenderMesh};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub struct SectionViewManager {
     pub sectioned_mesh: Option<Arc<RenderMesh>>,
     pub sectioned_revision: u64,
     pub cap_face_ids: Vec<u32>,
+    pub display_to_base_face: HashMap<u32, u32>,
+    pub display_to_base_edge: HashMap<u32, u32>,
     pub last_error: Option<String>,
 }
 
@@ -122,6 +125,8 @@ impl Default for SectionViewManager {
             sectioned_mesh: None,
             sectioned_revision: 100_000,
             cap_face_ids: Vec::new(),
+            display_to_base_face: HashMap::new(),
+            display_to_base_edge: HashMap::new(),
             last_error: None,
         }
     }
@@ -134,7 +139,165 @@ impl SectionViewManager {
         self.cached_attempted = false;
         self.sectioned_mesh = None;
         self.cap_face_ids.clear();
+        self.display_to_base_face.clear();
+        self.display_to_base_edge.clear();
         self.last_error = None;
+    }
+
+    /// Returns `true` when an active boolean section cut mesh is currently displayed.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.sectioned_mesh.is_some()
+    }
+
+    /// Returns `true` if `display_fid` is a virtual section-cut cap face on the active sectioned mesh.
+    pub fn is_cap_face(&self, display_fid: u32) -> bool {
+        self.is_active() && self.cap_face_ids.contains(&display_fid)
+    }
+
+    /// Maps a picked `display_mesh` `face_id` back to the canonical `base_mesh` (`ctrl.mesh`) `face_id`,
+    /// returning `None` for virtual section-cap faces (`cap_face_ids.contains(&display_fid)`).
+    pub fn map_picked_face(
+        &self,
+        display_mesh: &RenderMesh,
+        base_mesh: &RenderMesh,
+        display_fid: u32,
+        hit_point: Option<[f32; 3]>,
+    ) -> Option<u32> {
+        if display_fid == 0 {
+            return None;
+        }
+        if !self.is_active() {
+            return Some(display_fid);
+        }
+        if self.cap_face_ids.contains(&display_fid) {
+            return None;
+        }
+        map_section_face_to_base(
+            display_mesh,
+            base_mesh,
+            &self.cap_face_ids,
+            display_fid,
+            hit_point,
+        )
+        .or_else(|| self.display_to_base_face.get(&display_fid).copied())
+    }
+
+    /// Maps a picked `display_mesh` `edge_id` back to the canonical `base_mesh` (`ctrl.mesh`) `edge_id`,
+    /// returning `None` for virtual cut-cap boundary edges.
+    pub fn map_picked_edge(
+        &self,
+        display_mesh: &RenderMesh,
+        base_mesh: &RenderMesh,
+        display_eid: u32,
+        hit_point: Option<[f32; 3]>,
+    ) -> Option<u32> {
+        if display_eid == 0 {
+            return None;
+        }
+        if !self.is_active() {
+            return Some(display_eid);
+        }
+        map_section_edge_to_base(
+            display_mesh,
+            base_mesh,
+            &self.cap_face_ids,
+            &self.display_to_base_face,
+            display_eid,
+            hit_point,
+        )
+        .or_else(|| self.display_to_base_edge.get(&display_eid).copied())
+    }
+
+    /// Maps a marquee list of `display_mesh` face IDs back to deduplicated canonical `base_mesh` face IDs.
+    pub fn map_marquee_faces(
+        &self,
+        display_mesh: &RenderMesh,
+        base_mesh: &RenderMesh,
+        display_fids: &[u32],
+    ) -> Vec<u32> {
+        if !self.is_active() {
+            return display_fids.to_vec();
+        }
+        let mut out = Vec::with_capacity(display_fids.len());
+        for &dfid in display_fids {
+            if let Some(bfid) = self.map_picked_face(display_mesh, base_mesh, dfid, None) {
+                if !out.contains(&bfid) {
+                    out.push(bfid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Maps a marquee list of `display_mesh` edge IDs back to deduplicated canonical `base_mesh` edge IDs.
+    pub fn map_marquee_edges(
+        &self,
+        display_mesh: &RenderMesh,
+        base_mesh: &RenderMesh,
+        display_eids: &[u32],
+    ) -> Vec<u32> {
+        if !self.is_active() {
+            return display_eids.to_vec();
+        }
+        let mut out = Vec::with_capacity(display_eids.len());
+        for &deid in display_eids {
+            if let Some(beid) = self.map_picked_edge(display_mesh, base_mesh, deid, None) {
+                if !out.contains(&beid) {
+                    out.push(beid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Maps canonical `base_mesh` face IDs onto the active `display_mesh` face IDs for 3D shader highlighting.
+    pub fn base_faces_to_display(&self, base_fids: &[u32]) -> Vec<u32> {
+        if !self.is_active() || base_fids.is_empty() {
+            return base_fids.to_vec();
+        }
+        let mut out = Vec::new();
+        for (&dfid, &bfid) in &self.display_to_base_face {
+            if base_fids.contains(&bfid) && !out.contains(&dfid) {
+                out.push(dfid);
+            }
+        }
+        out
+    }
+
+    /// Maps a single canonical `base_mesh` hover face ID onto a `display_mesh` face ID for 3D shader highlighting.
+    pub fn base_face_to_display(&self, base_fid: Option<u32>) -> Option<u32> {
+        let bfid = base_fid?;
+        if !self.is_active() {
+            return Some(bfid);
+        }
+        self.display_to_base_face
+            .iter()
+            .find_map(|(&dfid, &mapped)| (mapped == bfid).then_some(dfid))
+    }
+
+    /// Maps canonical `base_mesh` edge IDs onto the active `display_mesh` edge IDs for 3D shader highlighting.
+    pub fn base_edges_to_display(&self, base_eids: &[u32]) -> Vec<u32> {
+        if !self.is_active() || base_eids.is_empty() {
+            return base_eids.to_vec();
+        }
+        let mut out = Vec::new();
+        for (&deid, &beid) in &self.display_to_base_edge {
+            if base_eids.contains(&beid) && !out.contains(&deid) {
+                out.push(deid);
+            }
+        }
+        out
+    }
+
+    /// Maps a single canonical `base_mesh` hover edge ID onto a `display_mesh` edge ID for 3D shader highlighting.
+    pub fn base_edge_to_display(&self, base_eid: Option<u32>) -> Option<u32> {
+        let beid = base_eid?;
+        if !self.is_active() {
+            return Some(beid);
+        }
+        self.display_to_base_edge
+            .iter()
+            .find_map(|(&deid, &mapped)| (mapped == beid).then_some(deid))
     }
 
     fn param_key(&self) -> (bool, i32, u8, bool, bool, i32, u8, bool) {
@@ -201,6 +364,8 @@ impl SectionViewManager {
         self.cached_key = key;
         self.sectioned_mesh = None;
         self.cap_face_ids.clear();
+        self.display_to_base_face.clear();
+        self.display_to_base_edge.clear();
         self.last_error = None;
         self.cached_attempted = true;
         #[cfg(test)]
@@ -236,6 +401,8 @@ impl SectionViewManager {
                     self.last_error = Some(e.message);
                     self.sectioned_mesh = None;
                     self.cap_face_ids.clear();
+                    self.display_to_base_face.clear();
+                    self.display_to_base_edge.clear();
                     return (base_mesh.clone(), base_revision, Vec::new());
                 }
             }
@@ -268,12 +435,364 @@ impl SectionViewManager {
             }
         }
 
+        let mut face_map = HashMap::new();
+        for df in &sec_mesh.faces {
+            if caps.contains(&df.id) {
+                continue;
+            }
+            if let Some(bfid) = map_section_face_to_base(&sec_mesh, base_mesh, &caps, df.id, None) {
+                face_map.insert(df.id, bfid);
+            }
+        }
+        let mut edge_map = HashMap::new();
+        for de in &sec_mesh.edges {
+            if let Some(beid) =
+                map_section_edge_to_base(&sec_mesh, base_mesh, &caps, &face_map, de.id, None)
+            {
+                edge_map.insert(de.id, beid);
+            }
+        }
+
         let arc = Arc::new(sec_mesh);
         self.sectioned_mesh = Some(arc.clone());
         self.sectioned_revision = self.sectioned_revision.wrapping_add(1);
         self.cap_face_ids = caps.clone();
+        self.display_to_base_face = face_map;
+        self.display_to_base_edge = edge_map;
         (arc, self.sectioned_revision, caps)
     }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f64 {
+    (a[0] as f64) * (b[0] as f64) + (a[1] as f64) * (b[1] as f64) + (a[2] as f64) * (b[2] as f64)
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = (a[0] - b[0]) as f64;
+    let dy = (a[1] - b[1]) as f64;
+    let dz = (a[2] - b[2]) as f64;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn cross_len3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let cx = a[1] * b[2] - a[2] * b[1];
+    let cy = a[2] * b[0] - a[0] * b[2];
+    let cz = a[0] * b[1] - a[1] * b[0];
+    (cx * cx + cy * cy + cz * cz).sqrt()
+}
+
+fn point_bbox_excess(pt: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> f64 {
+    let mut ex = 0.0_f64;
+    for k in 0..3 {
+        let p = pt[k] as f64;
+        let lo = bmin[k] as f64;
+        let hi = bmax[k] as f64;
+        if p < lo {
+            ex = ex.max(lo - p);
+        } else if p > hi {
+            ex = ex.max(p - hi);
+        }
+    }
+    ex
+}
+
+fn sub_bbox_excess(
+    sub_min: [f32; 3],
+    sub_max: [f32; 3],
+    parent_min: [f32; 3],
+    parent_max: [f32; 3],
+) -> f64 {
+    point_bbox_excess(sub_min, parent_min, parent_max)
+        .max(point_bbox_excess(sub_max, parent_min, parent_max))
+}
+
+fn dist_pt_seg3(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f64 {
+    let ab = [
+        (b[0] - a[0]) as f64,
+        (b[1] - a[1]) as f64,
+        (b[2] - a[2]) as f64,
+    ];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if len2 < 1e-12 {
+        return dist3(p, a);
+    }
+    let ap = [
+        (p[0] - a[0]) as f64,
+        (p[1] - a[1]) as f64,
+        (p[2] - a[2]) as f64,
+    ];
+    let t = ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2).clamp(0.0, 1.0);
+    let proj = [
+        a[0] as f64 + t * ab[0],
+        a[1] as f64 + t * ab[1],
+        a[2] as f64 + t * ab[2],
+    ];
+    let dx = p[0] as f64 - proj[0];
+    let dy = p[1] as f64 - proj[1];
+    let dz = p[2] as f64 - proj[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Deterministically maps a picked `display_mesh` face ID on a boolean section-cut mesh
+/// back to its original `base_mesh` face ID, returning `None` for virtual cut-cap faces.
+pub fn map_section_face_to_base(
+    sec_mesh: &RenderMesh,
+    base_mesh: &RenderMesh,
+    cap_face_ids: &[u32],
+    display_fid: u32,
+    hit_point: Option<[f32; 3]>,
+) -> Option<u32> {
+    if display_fid == 0 || cap_face_ids.contains(&display_fid) {
+        return None;
+    }
+    let df: &FaceInfo = sec_mesh.faces.iter().find(|f| f.id == display_fid)?;
+    let query_pt = hit_point.unwrap_or(df.centroid);
+
+    let mut best_id: Option<u32> = None;
+    let mut best_score = f64::MAX;
+
+    for bf in &base_mesh.faces {
+        if bf.surface_type != df.surface_type
+            || bf.is_planar != df.is_planar
+            || bf.is_cylindrical != df.is_cylindrical
+        {
+            continue;
+        }
+        let bbox_ex = sub_bbox_excess(df.bbox_min, df.bbox_max, bf.bbox_min, bf.bbox_max)
+            .max(point_bbox_excess(query_pt, bf.bbox_min, bf.bbox_max));
+        if bbox_ex > 0.9 {
+            continue;
+        }
+
+        let score = if df.is_planar {
+            let ndot = dot3(df.normal, bf.normal);
+            if ndot < 0.96 {
+                continue;
+            }
+            let diff_q = [
+                query_pt[0] - bf.centroid[0],
+                query_pt[1] - bf.centroid[1],
+                query_pt[2] - bf.centroid[2],
+            ];
+            let diff_c = [
+                df.centroid[0] - bf.centroid[0],
+                df.centroid[1] - bf.centroid[1],
+                df.centroid[2] - bf.centroid[2],
+            ];
+            let plane_d_q = dot3(diff_q, bf.normal).abs();
+            let plane_d_c = dot3(diff_c, bf.normal).abs();
+            if plane_d_q > 0.35 || plane_d_c > 0.35 {
+                continue;
+            }
+            plane_d_q * 50.0
+                + plane_d_c * 30.0
+                + (1.0 - ndot.min(1.0)) * 100.0
+                + bbox_ex * 10.0
+                + dist3(query_pt, bf.centroid) * 0.05
+                + dist3(df.centroid, bf.centroid) * 0.05
+        } else if df.is_cylindrical {
+            if bf.is_internal != df.is_internal {
+                continue;
+            }
+            let rad_tol = 0.35_f64.max(bf.radius_mm.abs() * 0.025);
+            let rad_err = (bf.radius_mm - df.radius_mm).abs();
+            if rad_err > rad_tol {
+                continue;
+            }
+            let ax_dot = dot3(df.normal, bf.normal).abs();
+            if ax_dot < 0.96 {
+                continue;
+            }
+            let ax_norm = (bf.normal[0] as f64)
+                .hypot(bf.normal[1] as f64)
+                .hypot(bf.normal[2] as f64);
+            let ax_unit = if ax_norm > 1e-6 {
+                [
+                    bf.normal[0] as f64 / ax_norm,
+                    bf.normal[1] as f64 / ax_norm,
+                    bf.normal[2] as f64 / ax_norm,
+                ]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let d_origin = [
+                (df.axis_origin[0] - bf.axis_origin[0]) as f64,
+                (df.axis_origin[1] - bf.axis_origin[1]) as f64,
+                (df.axis_origin[2] - bf.axis_origin[2]) as f64,
+            ];
+            let coaxial_err = cross_len3(d_origin, ax_unit);
+            if coaxial_err > 0.5 {
+                continue;
+            }
+            let dq = [
+                (query_pt[0] - bf.axis_origin[0]) as f64,
+                (query_pt[1] - bf.axis_origin[1]) as f64,
+                (query_pt[2] - bf.axis_origin[2]) as f64,
+            ];
+            let q_rad_err = (cross_len3(dq, ax_unit) - bf.radius_mm).abs();
+            if q_rad_err > 0.6 {
+                continue;
+            }
+            coaxial_err * 30.0
+                + rad_err * 25.0
+                + q_rad_err * 20.0
+                + (1.0 - ax_dot.min(1.0)) * 100.0
+                + bbox_ex * 10.0
+                + dist3(query_pt, bf.centroid) * 0.05
+        } else {
+            let rad_err = (bf.radius_mm - df.radius_mm).abs();
+            if df.radius_mm > 1e-3 && rad_err > 0.5_f64.max(bf.radius_mm * 0.04) {
+                continue;
+            }
+            bbox_ex * 20.0
+                + rad_err * 5.0
+                + dist3(query_pt, bf.centroid) * 0.4
+                + dist3(df.centroid, bf.centroid) * 0.4
+        };
+
+        if score < best_score {
+            best_score = score;
+            best_id = Some(bf.id);
+        }
+    }
+
+    best_id
+}
+
+/// Deterministically maps a picked `display_mesh` edge ID on a boolean section-cut mesh
+/// back to its original `base_mesh` edge ID, returning `None` for virtual cut-cap boundary edges.
+pub fn map_section_edge_to_base(
+    sec_mesh: &RenderMesh,
+    base_mesh: &RenderMesh,
+    cap_face_ids: &[u32],
+    face_map: &HashMap<u32, u32>,
+    display_eid: u32,
+    hit_point: Option<[f32; 3]>,
+) -> Option<u32> {
+    if display_eid == 0 {
+        return None;
+    }
+    let de: &EdgeInfo = sec_mesh.edges.iter().find(|e| e.id == display_eid)?;
+
+    // Edges whose adjacent faces are all virtual cap faces (e.g. intersection of two cut planes) are always virtual.
+    if !de.face_ids.is_empty() && de.face_ids.iter().all(|fid| cap_face_ids.contains(fid)) {
+        return None;
+    }
+    let touches_cap = de.face_ids.iter().any(|fid| cap_face_ids.contains(fid));
+
+    // Collect sample points along the picked display edge polyline.
+    let mut sample_pts: Vec<[f32; 3]> = Vec::with_capacity(6);
+    if let Some(hp) = hit_point {
+        sample_pts.push(hp);
+    }
+    sample_pts.push(de.midpoint);
+    let sec_seg_count = sec_mesh.edge_positions.len() / 2;
+    let mut first_pt: Option<[f32; 3]> = None;
+    let mut last_pt: Option<[f32; 3]> = None;
+    for s in 0..sec_seg_count {
+        if sec_mesh.edge_segment_ids.get(2 * s).copied() == Some(display_eid) {
+            if let (Some(&pa), Some(&pb)) = (
+                sec_mesh.edge_positions.get(2 * s),
+                sec_mesh.edge_positions.get(2 * s + 1),
+            ) {
+                if first_pt.is_none() {
+                    first_pt = Some(pa);
+                }
+                last_pt = Some(pb);
+            }
+        }
+    }
+    if let Some(fp) = first_pt {
+        sample_pts.push(fp);
+    }
+    if let Some(lp) = last_pt {
+        sample_pts.push(lp);
+    }
+
+    let mapped_adj_faces: Vec<u32> = de
+        .face_ids
+        .iter()
+        .filter_map(|fid| face_map.get(fid).copied())
+        .collect();
+
+    let base_seg_count = base_mesh.edge_positions.len() / 2;
+    let mut best_id: Option<u32> = None;
+    let mut best_score = f64::MAX;
+    let poly_tol = if touches_cap { 0.12 } else { 0.45 };
+
+    for be in &base_mesh.edges {
+        if be.curve_type != de.curve_type && be.is_circular != de.is_circular {
+            continue;
+        }
+        if de.is_circular {
+            let r_tol = 0.35_f64.max(be.radius_mm.abs() * 0.025);
+            if (be.radius_mm - de.radius_mm).abs() > r_tol {
+                continue;
+            }
+        }
+        let bbox_ex = sub_bbox_excess(de.bbox_min, de.bbox_max, be.bbox_min, be.bbox_max);
+        if bbox_ex > 0.9 {
+            continue;
+        }
+        if !de.is_circular {
+            let tn_d = dot3(de.tangent, de.tangent).sqrt();
+            let tn_b = dot3(be.tangent, be.tangent).sqrt();
+            if tn_d > 1e-4 && tn_b > 1e-4 {
+                let tdot = (dot3(de.tangent, be.tangent) / (tn_d * tn_b)).abs();
+                if tdot < 0.96 {
+                    continue;
+                }
+            }
+        }
+
+        let mut max_poly_d = 0.0_f64;
+        let mut has_base_segs = false;
+        for &sp in &sample_pts {
+            let mut min_d = f64::MAX;
+            for s in 0..base_seg_count {
+                if base_mesh.edge_segment_ids.get(2 * s).copied() == Some(be.id) {
+                    if let (Some(&pa), Some(&pb)) = (
+                        base_mesh.edge_positions.get(2 * s),
+                        base_mesh.edge_positions.get(2 * s + 1),
+                    ) {
+                        has_base_segs = true;
+                        min_d = min_d.min(dist_pt_seg3(sp, pa, pb));
+                    }
+                }
+            }
+            if !has_base_segs {
+                min_d = dist3(sp, be.midpoint);
+            }
+            max_poly_d = max_poly_d.max(min_d);
+            if max_poly_d > poly_tol {
+                break;
+            }
+        }
+        if max_poly_d > poly_tol {
+            continue;
+        }
+
+        let shared_faces = mapped_adj_faces
+            .iter()
+            .filter(|bfid| be.face_ids.contains(bfid))
+            .count();
+        if touches_cap && shared_faces < 2 && base_mesh.faces.len() >= 2 {
+            continue;
+        }
+
+        let mut score = max_poly_d * 40.0
+            + bbox_ex * 10.0
+            + dist3(de.midpoint, be.midpoint) * 0.1
+            + (de.radius_mm - be.radius_mm).abs() * 2.0;
+        score -= (shared_faces as f64) * 3.0;
+
+        if score < best_score {
+            best_score = score;
+            best_id = Some(be.id);
+        }
+    }
+
+    best_id
 }
 
 #[cfg(test)]
@@ -352,5 +871,95 @@ mod tests {
         mgr.clear();
         assert!(!mgr.cached_attempted);
         assert!(!mgr.enabled);
+    }
+
+    #[test]
+    fn section_view_rejects_cap_faces_and_maps_real_faces_and_edges_to_base_mesh() {
+        let doc = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+        let solid = out.solid.as_ref().expect("sample flange solid");
+        let base_mesh = Arc::new(out.mesh.clone());
+
+        let mut mgr = SectionViewManager {
+            enabled: true,
+            plane1: SectionPlaneCfg {
+                enabled: true,
+                axis: SectionAxis::XRight,
+                offset_mm: 0.0,
+                flip: false,
+            },
+            ..SectionViewManager::default()
+        };
+        let (sec_mesh, _rev, cap_faces) = mgr.resolve_display_mesh(Some(solid), &base_mesh, 1);
+        assert!(mgr.is_active());
+        assert!(
+            !cap_faces.is_empty(),
+            "sectioning flange through X=0 must create virtual cut-cap faces"
+        );
+
+        // 1. Virtual section-cap faces MUST be rejected (return None)
+        for &cap_fid in &cap_faces {
+            assert!(mgr.is_cap_face(cap_fid));
+            assert_eq!(
+                mgr.map_picked_face(&sec_mesh, &base_mesh, cap_fid, None),
+                None,
+                "virtual section-cap face #{cap_fid} must never be pickable"
+            );
+        }
+
+        // 2. Real non-cap planar & cylindrical faces on sectioned mesh map back to valid base_mesh faces
+        let mut mapped_planar = 0usize;
+        let mut mapped_cyl = 0usize;
+        for df in &sec_mesh.faces {
+            if cap_faces.contains(&df.id) {
+                continue;
+            }
+            if let Some(bfid) = mgr.map_picked_face(&sec_mesh, &base_mesh, df.id, Some(df.centroid))
+            {
+                let bf = base_mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == bfid)
+                    .expect("mapped base face exists");
+                assert_eq!(bf.surface_type, df.surface_type);
+                if df.is_planar {
+                    mapped_planar += 1;
+                }
+                if df.is_cylindrical {
+                    assert!((bf.radius_mm - df.radius_mm).abs() < 0.5);
+                    mapped_cyl += 1;
+                }
+            }
+        }
+        assert!(
+            mapped_planar >= 2,
+            "must map sectioned planar faces back to base mesh"
+        );
+        assert!(
+            mapped_cyl >= 2,
+            "must map sectioned cylindrical faces back to base mesh"
+        );
+
+        // 3. Marquee mapping strips all virtual cap faces and deduplicates base face IDs
+        let all_display_fids: Vec<u32> = sec_mesh.faces.iter().map(|f| f.id).collect();
+        let marquee_mapped = mgr.map_marquee_faces(&sec_mesh, &base_mesh, &all_display_fids);
+        assert!(!marquee_mapped.is_empty());
+        for &bfid in &marquee_mapped {
+            assert!(base_mesh.faces.iter().any(|f| f.id == bfid));
+        }
+
+        // 4. Real surviving edges map back to valid base_mesh edges, while virtual cut edges on X=0 are excluded
+        let mut mapped_edges = 0usize;
+        for de in &sec_mesh.edges {
+            if let Some(beid) = mgr.map_picked_edge(&sec_mesh, &base_mesh, de.id, Some(de.midpoint))
+            {
+                assert!(base_mesh.edges.iter().any(|e| e.id == beid));
+                mapped_edges += 1;
+            }
+        }
+        assert!(
+            mapped_edges >= 2,
+            "must map surviving real edges back to base mesh"
+        );
     }
 }

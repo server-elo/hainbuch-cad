@@ -53,6 +53,112 @@ pub struct CadDiffReport {
     pub summary_de: String,
 }
 
+/// Computes a deterministic spatial distribution check between two rebuilt meshes so symmetric
+/// geometric edits that preserve volume, surface area, bounding box, and center of mass
+/// (e.g. rotating/mirroring holes inside a square block) are never misclassified as identical.
+fn meshes_spatially_equivalent(
+    a: &hainbuch_kernel::RenderMesh,
+    b: &hainbuch_kernel::RenderMesh,
+) -> bool {
+    if a.faces.len() != b.faces.len() {
+        return false;
+    }
+    // 1. Every B-Rep face in `a` must match a distinct B-Rep face in `b` by surface kind,
+    //    internal flag, area, radius, centroid, and normal.
+    let mut used_b = vec![false; b.faces.len()];
+    for fa in &a.faces {
+        let found = b.faces.iter().enumerate().position(|(idx, fb)| {
+            if used_b[idx] || fa.surface_type != fb.surface_type || fa.is_internal != fb.is_internal
+            {
+                return false;
+            }
+            let area_tol = (fa.area_mm2.abs() * 1e-2).max(0.05);
+            if (fa.area_mm2 - fb.area_mm2).abs() > area_tol {
+                return false;
+            }
+            if (fa.is_cylindrical || fb.is_cylindrical)
+                && (fa.radius_mm - fb.radius_mm).abs() > 0.05
+            {
+                return false;
+            }
+            let dc = ((fa.centroid[0] - fb.centroid[0]).powi(2)
+                + (fa.centroid[1] - fb.centroid[1]).powi(2)
+                + (fa.centroid[2] - fb.centroid[2]).powi(2))
+            .sqrt();
+            if dc > 0.1 {
+                return false;
+            }
+            if fa.is_planar {
+                let dn = ((fa.normal[0] - fb.normal[0]).powi(2)
+                    + (fa.normal[1] - fb.normal[1]).powi(2)
+                    + (fa.normal[2] - fb.normal[2]).powi(2))
+                .sqrt();
+                if dn > 0.05 {
+                    return false;
+                }
+            }
+            true
+        });
+        match found {
+            Some(idx) => used_b[idx] = true,
+            None => return false,
+        }
+    }
+
+    // 2. Compare sampled area-weighted surface moments (2nd & 3rd order) across mesh triangles
+    //    to catch freeform / B-spline / STEP face deformations with identical face counts.
+    let surface_moments = |m: &hainbuch_kernel::RenderMesh| -> [f64; 9] {
+        let mut acc = [0.0_f64; 9];
+        let n_pos = m.positions.len();
+        let tri_count = m.indices.len() / 3;
+        let stride = (tri_count / 4096).max(1);
+        let mut t = 0usize;
+        while t < tri_count {
+            let i0 = m.indices[t * 3] as usize;
+            let i1 = m.indices[t * 3 + 1] as usize;
+            let i2 = m.indices[t * 3 + 2] as usize;
+            if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+                let p0 = m.positions[i0];
+                let p1 = m.positions[i1];
+                let p2 = m.positions[i2];
+                let ux = (p1[0] - p0[0]) as f64;
+                let uy = (p1[1] - p0[1]) as f64;
+                let uz = (p1[2] - p0[2]) as f64;
+                let vx = (p2[0] - p0[0]) as f64;
+                let vy = (p2[1] - p0[1]) as f64;
+                let vz = (p2[2] - p0[2]) as f64;
+                let nx = uy * vz - uz * vy;
+                let ny = uz * vx - ux * vz;
+                let nz = ux * vy - uy * vx;
+                let area = 0.5 * (nx * nx + ny * ny + nz * nz).sqrt() * (stride as f64);
+                let cx = ((p0[0] as f64) + (p1[0] as f64) + (p2[0] as f64)) / 3.0;
+                let cy = ((p0[1] as f64) + (p1[1] as f64) + (p2[1] as f64)) / 3.0;
+                let cz = ((p0[2] as f64) + (p1[2] as f64) + (p2[2] as f64)) / 3.0;
+                acc[0] += area * cx * cx;
+                acc[1] += area * cy * cy;
+                acc[2] += area * cz * cz;
+                acc[3] += area * cx * cy;
+                acc[4] += area * cx * cz;
+                acc[5] += area * cy * cz;
+                acc[6] += area * cx * cx * cy;
+                acc[7] += area * cy * cy * cz;
+                acc[8] += area * cz * cz * cx;
+            }
+            t += stride;
+        }
+        acc
+    };
+    let ma = surface_moments(a);
+    let mb = surface_moments(b);
+    for k in 0..9 {
+        let scale = ma[k].abs().max(mb[k].abs()).max(1.0);
+        if (ma[k] - mb[k]).abs() > scale * 2e-2 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Computes a full deterministic parametric + 3D B-Rep diff between `base` and `target`.
 pub fn diff_part_documents(
     base: &PartDocument,
@@ -62,6 +168,45 @@ pub fn diff_part_documents(
     let mut feature_changes = Vec::new();
     let base_map: HashMap<FeatureId, &_> = base.features.iter().map(|f| (f.id, f)).collect();
     let target_map: HashMap<FeatureId, &_> = target.features.iter().map(|f| (f.id, f)).collect();
+    let base_shared_order: Vec<FeatureId> = base
+        .features
+        .iter()
+        .filter(|f| target_map.contains_key(&f.id))
+        .map(|f| f.id)
+        .collect();
+    let target_shared_order: Vec<FeatureId> = target
+        .features
+        .iter()
+        .filter(|f| base_map.contains_key(&f.id))
+        .map(|f| f.id)
+        .collect();
+    let base_shared_pos: HashMap<FeatureId, usize> = base_shared_order
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let target_shared_pos: HashMap<FeatureId, usize> = target_shared_order
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let base_active_limit = base
+        .rollback_count
+        .unwrap_or(base.features.len())
+        .min(base.features.len());
+    let target_active_limit = target
+        .rollback_count
+        .unwrap_or(target.features.len())
+        .min(target.features.len());
+    let base_rolled_back: std::collections::HashSet<FeatureId> = base.features[base_active_limit..]
+        .iter()
+        .map(|f| f.id)
+        .collect();
+    let target_rolled_back: std::collections::HashSet<FeatureId> = target.features
+        [target_active_limit..]
+        .iter()
+        .map(|f| f.id)
+        .collect();
 
     for f in &base.features {
         match target_map.get(&f.id) {
@@ -85,7 +230,10 @@ pub fn diff_part_documents(
                 }
                 let j_a = serde_json::to_string(&f.kind).unwrap_or_default();
                 let j_b = serde_json::to_string(&tf.kind).unwrap_or_default();
-                if j_a != j_b || f.name != tf.name {
+                let reordered = base_shared_pos.get(&f.id) != target_shared_pos.get(&f.id);
+                let rollback_state_changed =
+                    base_rolled_back.contains(&f.id) != target_rolled_back.contains(&f.id);
+                if j_a != j_b || f.name != tf.name || reordered || rollback_state_changed {
                     feature_changes.push(FeatureDiffEntry {
                         feature_id: f.id,
                         name: tf.name.clone(),
@@ -107,7 +255,7 @@ pub fn diff_part_documents(
         }
     }
 
-    // Compare global parameters / equations deterministically via BTreeMap
+    // Compare global parameters, parameter_bindings, and rollback_count deterministically via BTreeMap
     let mut parameter_changes = Vec::new();
     let p_base: BTreeMap<&str, &str> = base
         .parameters
@@ -142,6 +290,59 @@ pub fn diff_part_documents(
                 after: Some(v.to_string()),
             });
         }
+    }
+
+    let b_base: BTreeMap<String, &str> = base
+        .parameter_bindings
+        .iter()
+        .map(|b| {
+            (
+                format!("binding:{}:{}", b.feature_id, b.field),
+                b.expr.as_str(),
+            )
+        })
+        .collect();
+    let b_target: BTreeMap<String, &str> = target
+        .parameter_bindings
+        .iter()
+        .map(|b| {
+            (
+                format!("binding:{}:{}", b.feature_id, b.field),
+                b.expr.as_str(),
+            )
+        })
+        .collect();
+    for (k, &v) in &b_base {
+        match b_target.get(k) {
+            None => parameter_changes.push(ParameterDiffEntry {
+                name: k.clone(),
+                before: Some(v.to_string()),
+                after: None,
+            }),
+            Some(&tv) if tv != v => parameter_changes.push(ParameterDiffEntry {
+                name: k.clone(),
+                before: Some(v.to_string()),
+                after: Some(tv.to_string()),
+            }),
+            _ => {}
+        }
+    }
+    for (k, &v) in &b_target {
+        if !b_base.contains_key(k) {
+            parameter_changes.push(ParameterDiffEntry {
+                name: k.clone(),
+                before: None,
+                after: Some(v.to_string()),
+            });
+        }
+    }
+
+    if base.rollback_count != target.rollback_count {
+        parameter_changes.push(ParameterDiffEntry {
+            name: "$rollback_count".to_string(),
+            before: base.rollback_count.map(|c| c.to_string()),
+            after: target.rollback_count.map(|c| c.to_string()),
+        });
     }
 
     let out_a = base.rebuild(deflection_mm);
@@ -201,7 +402,8 @@ pub fn diff_part_documents(
         && edge_delta == 0
         && bbox_delta.iter().all(|d| d.abs() < 1e-3)
         && cog_same
-        && bounds_same;
+        && bounds_same
+        && meshes_spatially_equivalent(&out_a.mesh, &out_b.mesh);
 
     let summary_de = format!(
         "3D-Diff '{}' -> '{}': {} Feature-Aenderung(en), {} Parameter-Aenderung(en), Volumen {:+.2} mm^3 ({:+.2}%), Masse {:+.2} g, Flaechen {:+}, Kanten {:+}",
@@ -265,5 +467,90 @@ mod tests {
             .feature_changes
             .iter()
             .any(|c| c.change == FeatureDiffKind::Modified));
+    }
+
+    #[test]
+    fn cad_diff_detects_rollback_binding_feature_order_and_symmetric_hole_relocation() {
+        use crate::{BasePlane, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let base = PartDocument::sample_hainbuch_flange();
+
+        // 1. Rollback bar movement
+        let mut rolled = base.clone();
+        rolled.rollback_count = Some(2);
+        let r_rep = diff_part_documents(&base, &rolled, 0.4);
+        assert!(!r_rep.identical_geometry);
+        assert!(r_rep
+            .parameter_changes
+            .iter()
+            .any(|p| p.name == "$rollback_count"));
+
+        // 2. Parameter binding expression change
+        let mut rebound = base.clone();
+        rebound.parameter_bindings[0].expr = "Flansch_D * 0.6".into();
+        let b_rep = diff_part_documents(&base, &rebound, 0.4);
+        assert!(!b_rep.identical_geometry);
+        assert!(b_rep.parameter_bindings_changed_or_params_check_helper());
+
+        // 3. Symmetric hole relocation with IDENTICAL volume, area, face/edge count, CoG, and AABB
+        let make_sym_plate = |diag_sign: f64| -> PartDocument {
+            let mut doc = PartDocument::empty("SymPlate");
+            let mut sk = Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+            let sid = doc.push_feature(
+                "Sk",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            doc.push_feature(
+                "Plate",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: sid,
+                    depth_mm: 10.0,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            for s in [-1.0_f64, 1.0_f64] {
+                doc.push_feature(
+                    "Hole",
+                    FeatureKind::HoleWizard {
+                        plane: PlaneRef::new(BasePlane::Top, 10.0),
+                        x_mm: 10.0 * s,
+                        y_mm: 10.0 * s * diag_sign,
+                        diameter_mm: 6.0,
+                        depth_mm: 10.0,
+                        through_all: true,
+                        counterbore_dia_mm: 0.0,
+                        counterbore_depth_mm: 0.0,
+                        thread_designation: None,
+                        countersink_dia_mm: 0.0,
+                        countersink_angle_deg: 90.0,
+                        modeled_thread_3d: false,
+                    },
+                );
+            }
+            doc
+        };
+        let plate_a = make_sym_plate(1.0);
+        let plate_b = make_sym_plate(-1.0);
+        let sym_rep = diff_part_documents(&plate_a, &plate_b, 0.3);
+        assert!(sym_rep.delta_volume_mm3.abs() < 1e-3);
+        assert!(
+            !sym_rep.identical_geometry,
+            "Relocating symmetric holes (+10,+10)/(-10,-10) -> (+10,-10)/(-10,+10) must NOT report identical_geometry!"
+        );
+    }
+
+    impl CadDiffReport {
+        fn parameter_bindings_changed_or_params_check_helper(&self) -> bool {
+            self.parameter_changes
+                .iter()
+                .any(|p| p.name.starts_with("binding:"))
+        }
     }
 }

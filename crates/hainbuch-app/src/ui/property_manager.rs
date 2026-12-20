@@ -7,7 +7,7 @@
 
 use crate::commands::{HolePickStage, PendingFeatureCmd, Sketch3DCreateMode};
 use crate::document::DocumentController;
-use crate::ui::i18n::{active_unit_system, drag_length_mm, t};
+use crate::ui::i18n::{active_unit_system, drag_length_mm, drag_length_mm_prefixed, t};
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
@@ -524,6 +524,7 @@ pub fn draw_property_manager_contents(
             .doc
             .features
             .iter()
+            .take_while(|f| f.id != fid)
             .filter(|f| {
                 matches!(
                     f.kind,
@@ -841,6 +842,7 @@ pub fn draw_property_manager_contents(
                             )
                             .is_ok()
                     {
+                        rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
                         mutated = true;
                     }
                 });
@@ -895,10 +897,9 @@ pub fn draw_property_manager_contents(
                     }
                 }
                 if refs_changed {
-                    // Clear stale TNP keys whenever user changes face/edge references in PropertyManager
-                    // so the rebuild never snaps back to the old TNP target!
-                    ctrl.doc.tnp_face_refs.remove(&fid);
-                    ctrl.doc.tnp_edge_refs.remove(&fid);
+                    // Map picked 3D viewport IDs onto the pre-`fid` upstream solid and re-bind TNP keys
+                    // so edited features retain full OCCT `BRepTools_History` TNP resilience!
+                    rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
                 }
 
                 // Dependency inspection panel (DAG parents & children)
@@ -2325,15 +2326,30 @@ fn draw_feature_kind_editor(
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(lbl).strong());
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut pt[0]).prefix("X ").speed(0.5))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut pt[1]).prefix("Y ").speed(0.5))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut pt[2]).prefix("Z ").speed(0.5))
-                                .changed();
+                            changed |= drag_length_mm_prefixed(
+                                ui,
+                                &mut pt[0],
+                                "X ",
+                                0.5,
+                                -10_000.0..=10_000.0,
+                            )
+                            .changed();
+                            changed |= drag_length_mm_prefixed(
+                                ui,
+                                &mut pt[1],
+                                "Y ",
+                                0.5,
+                                -10_000.0..=10_000.0,
+                            )
+                            .changed();
+                            changed |= drag_length_mm_prefixed(
+                                ui,
+                                &mut pt[2],
+                                "Z ",
+                                0.5,
+                                -10_000.0..=10_000.0,
+                            )
+                            .changed();
                         });
                     }
                     if PlaneFrame::from_three_points(*p1, *p2, *p3).is_none() {
@@ -2347,17 +2363,20 @@ fn draw_feature_kind_editor(
             }
         }
         FeatureKind::RefAxis { origin, direction } => {
-            ui.label("Ursprung (mm):");
+            ui.label(format!(
+                "Ursprung ({}):",
+                active_unit_system().length_suffix()
+            ));
             ui.horizontal(|ui| {
-                changed |= ui
-                    .add(egui::DragValue::new(&mut origin[0]).prefix("X ").speed(0.5))
-                    .changed();
-                changed |= ui
-                    .add(egui::DragValue::new(&mut origin[1]).prefix("Y ").speed(0.5))
-                    .changed();
-                changed |= ui
-                    .add(egui::DragValue::new(&mut origin[2]).prefix("Z ").speed(0.5))
-                    .changed();
+                changed |=
+                    drag_length_mm_prefixed(ui, &mut origin[0], "X ", 0.5, -10_000.0..=10_000.0)
+                        .changed();
+                changed |=
+                    drag_length_mm_prefixed(ui, &mut origin[1], "Y ", 0.5, -10_000.0..=10_000.0)
+                        .changed();
+                changed |=
+                    drag_length_mm_prefixed(ui, &mut origin[2], "Z ", 0.5, -10_000.0..=10_000.0)
+                        .changed();
             });
             ui.label("Richtung:");
             ui.horizontal(|ui| {
@@ -2385,29 +2404,20 @@ fn draw_feature_kind_editor(
             });
         }
         FeatureKind::RefPoint { position } => {
-            ui.label("Position (mm):");
+            ui.label(format!(
+                "Position ({}):",
+                active_unit_system().length_suffix()
+            ));
             ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut position[0])
-                            .prefix("X ")
-                            .speed(0.5),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut position[1])
-                            .prefix("Y ")
-                            .speed(0.5),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut position[2])
-                            .prefix("Z ")
-                            .speed(0.5),
-                    )
-                    .changed();
+                changed |=
+                    drag_length_mm_prefixed(ui, &mut position[0], "X ", 0.5, -10_000.0..=10_000.0)
+                        .changed();
+                changed |=
+                    drag_length_mm_prefixed(ui, &mut position[1], "Y ", 0.5, -10_000.0..=10_000.0)
+                        .changed();
+                changed |=
+                    drag_length_mm_prefixed(ui, &mut position[2], "Z ", 0.5, -10_000.0..=10_000.0)
+                        .changed();
             });
         }
         FeatureKind::SketchOnFace {
@@ -3622,10 +3632,12 @@ fn draw_feature_kind_editor(
             ui.label(RichText::new("Schnittebene (Behalten: (p-O).n >= 0):").small());
             ui.horizontal(|ui| {
                 ui.label("O:");
-                for v in plane_origin_mm.iter_mut() {
-                    changed |= ui
-                        .add(egui::DragValue::new(v).speed(0.5).fixed_decimals(1))
-                        .changed();
+                for (lbl, v) in ["X ", "Y ", "Z "]
+                    .into_iter()
+                    .zip(plane_origin_mm.iter_mut())
+                {
+                    changed |=
+                        drag_length_mm_prefixed(ui, v, lbl, 0.5, -10_000.0..=10_000.0).changed();
                 }
             });
             ui.horizontal(|ui| {
@@ -3651,7 +3663,11 @@ fn draw_feature_kind_editor(
                 ui.label(format!("Ziel-Flaeche: F{}", *face_id));
                 if !selected_faces.is_empty() && ui.small_button("Auswahl uebernehmen").clicked() {
                     *face_id = selected_faces[0];
-                    *face_signature = None;
+                    *face_signature = mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == *face_id)
+                        .map(FaceSignature::from);
                     changed = true;
                 }
             });
@@ -3846,11 +3862,14 @@ fn draw_feature_kind_editor(
                 )
                 .changed();
             let cut_list = compute_weldment_cut_list(spec, 7850.0);
+            let unit = active_unit_system();
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "Zuschnittliste ({} Profile | {:.0} mm | {:.2} kg):",
-                    cut_list.total_member_count, cut_list.total_length_mm, cut_list.total_mass_kg
+                    "Zuschnittliste ({} Profile | {} | {}):",
+                    cut_list.total_member_count,
+                    unit.format_length(cut_list.total_length_mm),
+                    unit.format_mass_grams(cut_list.total_mass_kg * 1000.0)
                 ))
                 .strong()
                 .small(),
@@ -3858,13 +3877,13 @@ fn draw_feature_kind_editor(
             for item in &cut_list.items {
                 ui.label(
                     RichText::new(format!(
-                        "Pos. {}: {}x {:.1} mm ({:.0}/{:.0} deg) = {:.2} kg",
+                        "Pos. {}: {}x {} ({:.0}/{:.0} deg) = {}",
                         item.item_no,
                         item.quantity,
-                        item.length_mm,
+                        unit.format_length(item.length_mm),
                         item.start_cut_deg,
                         item.end_cut_deg,
-                        item.total_mass_kg
+                        unit.format_mass_grams(item.total_mass_kg * 1000.0)
                     ))
                     .small()
                     .color(CAD_MUTED),
@@ -3915,15 +3934,15 @@ fn draw_feature_kind_editor(
             for (idx, pt) in boundary_3d.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("P{}:", idx + 1));
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
-                        .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut pt[0], "X ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut pt[1], "Y ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut pt[2], "Z ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
                     if can_rm && ui.small_button("-").clicked() {
                         rm_pt = Some(idx);
                     }
@@ -4238,9 +4257,12 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
             }
             Sketch3DEntity::Spline3D { points, closed, .. } => {
                 ui.label(
-                    RichText::new("3D-B-Spline Stuetzpunkte (mm):")
-                        .strong()
-                        .small(),
+                    RichText::new(format!(
+                        "3D-B-Spline Stuetzpunkte ({}):",
+                        active_unit_system().length_suffix()
+                    ))
+                    .strong()
+                    .small(),
                 );
                 if points.len() >= 3 {
                     changed |= ui.checkbox(closed, "Geschlossene 3D-Kurve").changed();
@@ -4253,15 +4275,30 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
                 for (p_idx, pt) in points.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(format!("P{}:", p_idx + 1));
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
-                            .changed();
+                        changed |= drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[0],
+                            "X ",
+                            1.0,
+                            -10_000.0..=10_000.0,
+                        )
+                        .changed();
+                        changed |= drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[1],
+                            "Y ",
+                            1.0,
+                            -10_000.0..=10_000.0,
+                        )
+                        .changed();
+                        changed |= drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[2],
+                            "Z ",
+                            1.0,
+                            -10_000.0..=10_000.0,
+                        )
+                        .changed();
                         if can_remove && ui.small_button("-").clicked() {
                             remove_idx = Some(p_idx);
                         }
@@ -4285,27 +4322,27 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
                 );
                 ui.horizontal(|ui| {
                     ui.label("Start:");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut start[0]).prefix("X").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut start[1]).prefix("Y").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut start[2]).prefix("Z").speed(1.0))
-                        .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut start[0], "X ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut start[1], "Y ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut start[2], "Z ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
                 });
                 ui.horizontal(|ui| {
                     ui.label("Ende:");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut end[0]).prefix("X").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut end[1]).prefix("Y").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut end[2]).prefix("Z").speed(1.0))
-                        .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut end[0], "X ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut end[1], "Y ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
+                    changed |=
+                        drag_length_mm_prefixed(ui, &mut end[2], "Z ", 1.0, -10_000.0..=10_000.0)
+                            .changed();
                 });
             }
         }
@@ -4360,4 +4397,432 @@ fn draw_edge_selection_box(
         }
     });
     changed
+}
+
+/// Rebuilds a temporary rolled-back upstream `PartDocument` (`rollback_count = Some(idx_of_fid)`)
+/// to map 3D viewport face/edge IDs (from `current_mesh`) onto exact pre-`fid` topological IDs
+/// and `FaceSignature`/`EdgeSignature`s, then calls `auto_bind_tnp_for_feature(fid, &pre_out.tnp_registry)`
+/// so edited features retain full OCCT `BRepTools_History` TNP resilience!
+pub fn rebind_feature_topo_refs_pre_fid(
+    doc: &mut hainbuch_core::PartDocument,
+    fid: FeatureId,
+    current_mesh: &RenderMesh,
+) -> bool {
+    let Some(idx_of_fid) = doc.features.iter().position(|f| f.id == fid) else {
+        return false;
+    };
+    let mut pre_doc = doc.clone();
+    pre_doc.rollback_count = Some(idx_of_fid);
+    let pre_out = pre_doc.rebuild(0.18);
+
+    let dist3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
+        let dx = (a[0] - b[0]) as f64;
+        let dy = (a[1] - b[1]) as f64;
+        let dz = (a[2] - b[2]) as f64;
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let dot3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
+        (a[0] as f64) * (b[0] as f64)
+            + (a[1] as f64) * (b[1] as f64)
+            + (a[2] as f64) * (b[2] as f64)
+    };
+
+    let map_face = |cur_fid: u32| -> (u32, Option<FaceSignature>) {
+        if cur_fid == 0 {
+            return (0, None);
+        }
+        let mut resolved = crate::viewport::section_view::map_section_face_to_base(
+            current_mesh,
+            &pre_out.mesh,
+            &[],
+            cur_fid,
+            None,
+        );
+        if resolved.is_none() {
+            if let Some(cf) = current_mesh.faces.iter().find(|f| f.id == cur_fid) {
+                let mut best: Option<(f64, u32)> = None;
+                for pf in &pre_out.mesh.faces {
+                    if pf.surface_type != cf.surface_type
+                        || pf.is_planar != cf.is_planar
+                        || pf.is_cylindrical != cf.is_cylindrical
+                    {
+                        continue;
+                    }
+                    if cf.is_cylindrical && pf.is_internal != cf.is_internal {
+                        continue;
+                    }
+                    let ndot = dot3(pf.normal, cf.normal);
+                    if cf.is_planar && ndot < 0.90 {
+                        continue;
+                    }
+                    if cf.is_cylindrical && ndot.abs() < 0.90 {
+                        continue;
+                    }
+                    let score =
+                        dist3(pf.centroid, cf.centroid) + 0.5 * (pf.radius_mm - cf.radius_mm).abs();
+                    if best.map(|b| score < b.0).unwrap_or(true) {
+                        best = Some((score, pf.id));
+                    }
+                }
+                resolved = best.map(|(_, id)| id);
+            }
+        }
+        let target_id = resolved.unwrap_or(cur_fid);
+        let sig = pre_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.id == target_id)
+            .map(FaceSignature::from);
+        (target_id, sig)
+    };
+
+    let empty_fmap = std::collections::HashMap::new();
+    let map_edge = |cur_eid: u32| -> (u32, Option<hainbuch_core::EdgeSignature>) {
+        if cur_eid == 0 {
+            return (0, None);
+        }
+        let mut resolved = crate::viewport::section_view::map_section_edge_to_base(
+            current_mesh,
+            &pre_out.mesh,
+            &[],
+            &empty_fmap,
+            cur_eid,
+            None,
+        );
+        if resolved.is_none() {
+            if let Some(ce) = current_mesh.edges.iter().find(|e| e.id == cur_eid) {
+                let mut best: Option<(f64, u32)> = None;
+                for pe in &pre_out.mesh.edges {
+                    if pe.curve_type != ce.curve_type && pe.is_circular != ce.is_circular {
+                        continue;
+                    }
+                    let score = dist3(pe.midpoint, ce.midpoint)
+                        + 0.2 * (pe.length_mm - ce.length_mm).abs()
+                        + 0.5 * (pe.radius_mm - ce.radius_mm).abs();
+                    if best.map(|b| score < b.0).unwrap_or(true) {
+                        best = Some((score, pe.id));
+                    }
+                }
+                resolved = best.map(|(_, id)| id);
+            }
+        }
+        let target_id = resolved.unwrap_or(cur_eid);
+        let sig = pre_out
+            .mesh
+            .edges
+            .iter()
+            .find(|e| e.id == target_id)
+            .map(hainbuch_core::EdgeSignature::from);
+        (target_id, sig)
+    };
+
+    if let Some(node) = doc.feature_mut(fid) {
+        match &mut node.kind {
+            FeatureKind::Fillet {
+                edge_ids,
+                edge_signatures,
+                ..
+            }
+            | FeatureKind::Chamfer {
+                edge_ids,
+                edge_signatures,
+                ..
+            }
+            | FeatureKind::AsymmetricChamfer {
+                edge_ids,
+                edge_signatures,
+                ..
+            } => {
+                let mut new_ids = Vec::with_capacity(edge_ids.len());
+                let mut new_sigs = Vec::with_capacity(edge_ids.len());
+                for &eid in edge_ids.iter() {
+                    let (peid, psig) = map_edge(eid);
+                    if peid > 0 && !new_ids.contains(&peid) {
+                        new_ids.push(peid);
+                        if let Some(s) = psig {
+                            new_sigs.push(s);
+                        }
+                    }
+                }
+                *edge_ids = new_ids;
+                *edge_signatures = if new_sigs.len() == edge_ids.len() {
+                    new_sigs
+                } else {
+                    Vec::new()
+                };
+            }
+            FeatureKind::Shell {
+                remove_face_ids,
+                face_signatures,
+                face_thickness_overrides,
+                ..
+            } => {
+                let mut new_ids = Vec::with_capacity(remove_face_ids.len());
+                let mut new_sigs = Vec::with_capacity(remove_face_ids.len());
+                for &rfid in remove_face_ids.iter() {
+                    let (pfid, psig) = map_face(rfid);
+                    if pfid > 0 && !new_ids.contains(&pfid) {
+                        new_ids.push(pfid);
+                        if let Some(s) = psig {
+                            new_sigs.push(s);
+                        }
+                    }
+                }
+                *remove_face_ids = new_ids;
+                *face_signatures = if new_sigs.len() == remove_face_ids.len() {
+                    new_sigs
+                } else {
+                    Vec::new()
+                };
+                for (ov_fid, _) in face_thickness_overrides.iter_mut() {
+                    let (pfid, _) = map_face(*ov_fid);
+                    if pfid > 0 {
+                        *ov_fid = pfid;
+                    }
+                }
+            }
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            } => {
+                let mut new_ids = Vec::with_capacity(face_ids.len());
+                let mut new_sigs = Vec::with_capacity(face_ids.len());
+                for &dfid in face_ids.iter() {
+                    let (pfid, psig) = map_face(dfid);
+                    if pfid > 0 && !new_ids.contains(&pfid) {
+                        new_ids.push(pfid);
+                        if let Some(s) = psig {
+                            new_sigs.push(s);
+                        }
+                    }
+                }
+                *face_ids = new_ids;
+                *face_signatures = if new_sigs.len() == face_ids.len() {
+                    new_sigs
+                } else {
+                    Vec::new()
+                };
+            }
+            FeatureKind::SketchOnFace {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                let (pfid, psig) = map_face(*face_id);
+                *face_id = pfid;
+                if let Some(sig) = psig {
+                    *face_signature = sig;
+                }
+            }
+            FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                let (pfid, psig) = map_face(*face_id);
+                *face_id = pfid;
+                *face_signature = psig;
+            }
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Knurl {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Groove {
+                face_id,
+                face_signature,
+                ..
+            } if *face_id > 0 => {
+                let (pfid, psig) = map_face(*face_id);
+                *face_id = pfid;
+                *face_signature = psig;
+            }
+            FeatureKind::TextEngrave {
+                face_id: Some(fid_ref),
+                face_signature,
+                ..
+            } if *fid_ref > 0 => {
+                let (pfid, psig) = map_face(*fid_ref);
+                *fid_ref = pfid;
+                *face_signature = psig;
+            }
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id: Some(fid_ref),
+                ..
+            } if *fid_ref > 0 => {
+                let (pfid, _) = map_face(*fid_ref);
+                *fid_ref = pfid;
+            }
+            FeatureKind::RefPlane {
+                definition: Some(def),
+                ..
+            } => match def {
+                RefPlaneDef::ParallelToFace {
+                    face_id,
+                    face_signature,
+                    ..
+                }
+                | RefPlaneDef::TangentToCylinder {
+                    face_id,
+                    face_signature,
+                    ..
+                } => {
+                    let (pfid, psig) = map_face(*face_id);
+                    *face_id = pfid;
+                    if let Some(sig) = psig {
+                        *face_signature = sig;
+                    }
+                }
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id,
+                    face1_signature,
+                    face2_id,
+                    face2_signature,
+                } => {
+                    let (pf1, ps1) = map_face(*face1_id);
+                    let (pf2, ps2) = map_face(*face2_id);
+                    *face1_id = pf1;
+                    if let Some(sig1) = ps1 {
+                        *face1_signature = sig1;
+                    }
+                    *face2_id = pf2;
+                    if let Some(sig2) = ps2 {
+                        *face2_signature = sig2;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    doc.tnp_face_refs.remove(&fid);
+    doc.tnp_edge_refs.remove(&fid);
+    doc.auto_bind_tnp_for_feature(fid, &pre_out.tnp_registry);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{PendingFeatureCmd, PendingFeatureType};
+    use hainbuch_core::PartDocument;
+
+    #[test]
+    fn rebind_feature_topo_refs_pre_fid_maps_to_upstream_solid_and_binds_tnp() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let out_before = doc.rebuild(0.25);
+        // Add a Fillet feature and a downstream HoleWizard after it so downstream face/edge IDs shift
+        let first_edge = out_before
+            .mesh
+            .edges
+            .iter()
+            .find(|e| e.is_circular && e.radius_mm > 20.0)
+            .expect("circular flange edge")
+            .id;
+        let fillet_fid = doc.push_feature(
+            "TestFillet",
+            FeatureKind::Fillet {
+                radius_mm: 1.0,
+                radius_end_mm: None,
+                edge_ids: vec![first_edge],
+                edge_signatures: Vec::new(),
+            },
+        );
+        doc.push_feature(
+            "DownstreamRefPlane",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 35.0),
+                definition: None,
+                visible: true,
+            },
+        );
+        let current_out = doc.rebuild(0.25);
+
+        // Pick a circular edge from the final downstream mesh and assign it to fillet_fid
+        let picked_downstream_eid = current_out
+            .mesh
+            .edges
+            .iter()
+            .find(|e| e.is_circular && e.radius_mm > 20.0)
+            .expect("downstream circular edge")
+            .id;
+        if let FeatureKind::Fillet {
+            edge_ids,
+            edge_signatures,
+            ..
+        } = &mut doc.feature_mut(fillet_fid).unwrap().kind
+        {
+            *edge_ids = vec![picked_downstream_eid];
+            edge_signatures.clear();
+        }
+
+        assert!(rebind_feature_topo_refs_pre_fid(
+            &mut doc,
+            fillet_fid,
+            &current_out.mesh
+        ));
+        if let FeatureKind::Fillet {
+            edge_ids,
+            edge_signatures,
+            ..
+        } = &doc.feature(fillet_fid).unwrap().kind
+        {
+            assert_eq!(edge_ids.len(), 1);
+            assert_eq!(
+                edge_signatures.len(),
+                1,
+                "pre-fid edge signature must be populated"
+            );
+        } else {
+            panic!("expected Fillet");
+        }
+        assert!(
+            doc.tnp_edge_refs.contains_key(&fillet_fid),
+            "auto_bind_tnp_for_feature must bind TNP edge reference on pre-fid registry"
+        );
+    }
+
+    #[test]
+    fn surface_extend_pending_command_syncs_3d_face_selection_live() {
+        assert!(PendingFeatureType::SurfaceExtend.wants_faces());
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+        let target_fid = out.mesh.faces[0].id;
+
+        let mut cmd = PendingFeatureCmd::start(PendingFeatureType::SurfaceExtend, None, &[], &[]);
+        cmd.sync_viewport_selection(&[], &[target_fid], &out.mesh);
+        match &cmd.kind {
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                assert_eq!(*face_id, target_fid);
+                assert!(face_signature.is_some());
+            }
+            other => panic!("expected SurfaceExtend, got {other:?}"),
+        }
+    }
 }

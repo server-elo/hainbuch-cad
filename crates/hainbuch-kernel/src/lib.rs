@@ -7467,4 +7467,289 @@ mod tests {
             KernelErrorCode::OperationFailed
         );
     }
+
+    #[test]
+    fn knit_sew_annular_ring_around_inner_cylinder_never_inverts_ring_into_cavity() {
+        // Outer annular ring: R_out = 30, R_in = 15, H = 4 => V_ring = pi * (900 - 225) * 4
+        // Its planar face UV-bbox midpoint is (0, 0), which is TopAbs_OUT (inside the central hole).
+        let outer_disk =
+            BrepSolid::make_cylinder(30.0, 4.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("disk");
+        let bore_cut =
+            BrepSolid::make_cylinder(15.0, 10.0, [0.0, -3.0, 0.0], [0.0, 1.0, 0.0]).expect("bore");
+        let ring = outer_disk.cut(&bore_cut).expect("annular ring");
+
+        // Disjoint inner cylinder sitting inside the ring's hole with LARGER volume than the ring:
+        // R = 10, H = 40 (y = -18..22) => V_cyl = pi * 100 * 40 > V_ring, and (0, y, 0) is inside it!
+        let inner_cyl = BrepSolid::make_cylinder(10.0, 40.0, [0.0, -18.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("inner cylinder");
+
+        let v_ring = ring.mass_properties().volume_mm3;
+        let v_cyl = inner_cyl.mass_properties().volume_mm3;
+        assert!(v_cyl > v_ring);
+
+        let compound = inner_cyl.combine_compound(&ring).expect("compound");
+        let sewed = compound
+            .knit_sew(1e-3)
+            .expect("knit_sew disjoint ring + inner cylinder");
+        assert!(sewed.validate_geometry_report().is_valid);
+        let mp = sewed.mass_properties();
+        assert_eq!(
+            mp.num_solids, 2,
+            "disjoint annular ring and inner cylinder must stay 2 positive outer solids"
+        );
+        let expected_vol = v_ring + v_cyl;
+        assert!(
+            ((mp.volume_mm3 - expected_vol) / expected_vol).abs() < 1e-3,
+            "expected V_ring + V_cyl = {expected_vol:.1}, got {:.1}",
+            mp.volume_mm3
+        );
+    }
+
+    #[test]
+    fn pattern_and_non_fused_mirror_preserve_complete_1_to_1_tnp_face_history() {
+        // 1. Disjoint linear pattern (3 x 2 = 6 instances of a 6-face box = 36 faces)
+        let seed = BrepSolid::make_box([8.0, 8.0, 8.0], [10.0, 0.0, 10.0]).expect("seed box");
+        let lin = seed
+            .linear_pattern(3, 20.0, 2, 20.0)
+            .expect("linear pattern 3x2");
+        let lin_mp = lin.mass_properties();
+        assert_eq!(lin_mp.num_faces, 36);
+        let lin_hist = lin.operation_history();
+        assert_eq!(lin_hist.entries.len(), 36);
+        let mut seen_lin = std::collections::HashSet::new();
+        let mut from_a = 0usize;
+        let mut from_b = 0usize;
+        for e in &lin_hist.entries {
+            assert!((1..=36).contains(&e.out_face_id));
+            assert!(seen_lin.insert(e.out_face_id));
+            match e.role {
+                FaceHistoryRole::FromInputA => {
+                    assert!((1..=6).contains(&e.source_id));
+                    from_a += 1;
+                }
+                FaceHistoryRole::FromInputB => {
+                    assert!((1..=30).contains(&e.source_id));
+                    from_b += 1;
+                }
+                other => panic!("unexpected linear pattern history role: {other:?}"),
+            }
+        }
+        assert_eq!((from_a, from_b), (6, 30));
+
+        // 2. Disjoint circular pattern (4 instances of a 6-face box = 24 faces)
+        let circ = seed
+            .circular_pattern([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 4, 360.0)
+            .expect("circular pattern x4");
+        assert_eq!(circ.mass_properties().num_faces, 24);
+        let circ_hist = circ.operation_history();
+        assert_eq!(circ_hist.entries.len(), 24);
+        let mut seen_circ = std::collections::HashSet::new();
+        let circ_b = circ_hist
+            .entries
+            .iter()
+            .filter(|e| {
+                seen_circ.insert(e.out_face_id);
+                e.role == FaceHistoryRole::FromInputB
+            })
+            .count();
+        assert_eq!(seen_circ.len(), 24);
+        assert_eq!(circ_b, 18);
+
+        // 3. Non-fused mirror on asymmetric chamfered solid: 1-to-1 duplicate-free reflected provenance
+        let asym = BrepSolid::make_box([12.0, 16.0, 20.0], [15.0, 2.0, -5.0])
+            .expect("asym box")
+            .chamfer(&[1], 3.0)
+            .expect("chamfer edge 1");
+        let in_mesh = asym.tessellate(0.2, 0.25);
+        let mirrored = asym
+            .mirror(PlaneFrame::right(), false)
+            .expect("non-fused mirror across YZ plane (x -> -x)");
+        assert!(mirrored.validate_geometry_report().is_valid);
+        let out_mesh = mirrored.tessellate(0.2, 0.25);
+        assert_eq!(in_mesh.faces.len(), out_mesh.faces.len());
+
+        let m_hist = mirrored.operation_history();
+        assert_eq!(m_hist.entries.len(), out_mesh.faces.len());
+        let mut seen_out = std::collections::HashSet::new();
+        for entry in &m_hist.entries {
+            assert_eq!(entry.role, FaceHistoryRole::FromInputA);
+            assert!(
+                seen_out.insert(entry.out_face_id),
+                "duplicate out_face_id {} in mirror history",
+                entry.out_face_id
+            );
+            let src_f = &in_mesh.faces[(entry.source_id - 1) as usize];
+            let dst_f = &out_mesh.faces[(entry.out_face_id - 1) as usize];
+            let exp_c = [-src_f.centroid[0], src_f.centroid[1], src_f.centroid[2]];
+            let dist = ((dst_f.centroid[0] - exp_c[0]).powi(2)
+                + (dst_f.centroid[1] - exp_c[1]).powi(2)
+                + (dst_f.centroid[2] - exp_c[2]).powi(2))
+            .sqrt();
+            assert!(
+                dist < 1e-2,
+                "mirror face {} mapped from {} has centroid {:?}, expected {:?}",
+                entry.out_face_id,
+                entry.source_id,
+                dst_f.centroid,
+                exp_c
+            );
+        }
+    }
+
+    #[test]
+    fn move_face_on_mitered_cylinder_and_multiwire_thicken_preserve_geometry_and_history() {
+        // 1. 45-degree mitered cylinder: R = 10 along +Y, trimmed by plane (y <= 30 + x) -> mean height = 30
+        let raw_cyl =
+            BrepSolid::make_cylinder(10.0, 45.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let mitered = raw_cyl
+            .trim_by_plane([0.0, 30.0, 0.0], [inv_s2, -inv_s2, 0.0])
+            .expect("45-deg mitered cylinder");
+        let mesh_m = mitered.tessellate(0.2, 0.25);
+        let cyl_fid = mesh_m
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("mitered cylinder face")
+            .id;
+
+        for (delta_r, expected_r) in [(2.0_f64, 12.0_f64), (-2.0_f64, 8.0_f64)] {
+            let edited = mitered
+                .move_face(cyl_fid, delta_r)
+                .expect("move_face on 45-deg mitered cylinder");
+            assert!(edited.validate_geometry_report().is_valid);
+            let expected_vol = std::f64::consts::PI * expected_r * expected_r * 30.0;
+            let actual_vol = edited.mass_properties().volume_mm3;
+            assert!(
+                ((actual_vol - expected_vol) / expected_vol).abs() < 0.015,
+                "mitered move_face({delta_r:+}): expected vol {expected_vol:.1}, got {actual_vol:.1}"
+            );
+            let emesh = edited.tessellate(0.2, 0.25);
+            let has_miter_plane = emesh.faces.iter().any(|f| {
+                f.is_planar
+                    && (f.normal[0].abs() - inv_s2 as f32).abs() < 0.05
+                    && (f.normal[1].abs() - inv_s2 as f32).abs() < 0.05
+            });
+            assert!(
+                has_miter_plane,
+                "45-deg miter plane must be preserved after move_face({delta_r:+})"
+            );
+        }
+
+        // 2. Multi-wire planar thicken_face records inner hole side faces in TNP face_history
+        let plate = BrepSolid::make_box([40.0, 6.0, 40.0], [-20.0, 0.0, -20.0])
+            .expect("plate")
+            .cut(
+                &BrepSolid::make_cylinder(6.0, 20.0, [0.0, -5.0, 0.0], [0.0, 1.0, 0.0])
+                    .expect("hole"),
+            )
+            .expect("perforated plate");
+        let top_fid = plate
+            .tessellate(0.2, 0.25)
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99)
+            .expect("perforated top face")
+            .id;
+        let thickened = plate
+            .thicken_face(top_fid, 5.0, false)
+            .expect("thicken perforated planar face");
+        assert!(thickened.validate_geometry_report().is_valid);
+        assert_eq!(thickened.mass_properties().num_faces, 7);
+        assert_eq!(
+            thickened.operation_history().entries.len(),
+            7,
+            "all 7 faces (caps + 4 outer sides + 1 inner hole wall) must have history"
+        );
+
+        // 3. G1 boundary patch on a reflected (mirrored) cylindrical support face with off-surface
+        //    free loop vertices must thicken outward (never inverted by raw_support orientation or free vertices).
+        let base_cyl = BrepSolid::make_cylinder(20.0, 40.0, [30.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("base cyl");
+        let mir_cyl = base_cyl
+            .mirror(PlaneFrame::right(), false)
+            .expect("mirrored cyl at x=-30");
+        let mir_cyl_fid = mir_cyl
+            .tessellate(0.25, 0.3)
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("mirrored cylinder face")
+            .id;
+        // Two vertices on the -X outer side of mirrored cylinder (x = -50, y = 12..28, z = 0)
+        // plus three free vertices out at x = -62 (and opposite-Z spread)
+        let g1_patch = mir_cyl
+            .make_g1_boundary_patch_on_face(
+                mir_cyl_fid,
+                &[
+                    [-50.0, 12.0, 0.0],
+                    [-50.0, 28.0, 0.0],
+                    [-62.0, 26.0, 6.0],
+                    [-62.0, 20.0, 0.0],
+                    [-62.0, 14.0, -6.0],
+                ],
+                &[],
+                2.0,
+            )
+            .expect("G1 boundary patch on mirrored cylindrical support face");
+        assert!(g1_patch.validate_geometry_report().is_valid);
+        assert!(g1_patch.mass_properties().volume_mm3 > 10.0);
+    }
+
+    #[test]
+    fn helical_thread_80_turn_cap_and_signed_ellipse_bspline_extrudes() {
+        // 1. Helical thread models beyond 30 turns (up to 80 * pitch_mm)
+        let shaft = BrepSolid::make_cylinder(5.0, 90.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("90mm shaft");
+        let v0 = shaft.mass_properties().volume_mm3;
+        let th30 = shaft
+            .apply_helical_thread(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                10.0,
+                1.0,
+                30.0,
+                false,
+                false,
+            )
+            .expect("30-turn M10x1 thread");
+        let th70 = shaft
+            .apply_helical_thread(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                10.0,
+                1.0,
+                70.0,
+                false,
+                false,
+            )
+            .expect("70-turn M10x1 thread");
+        let removed_30 = v0 - th30.mass_properties().volume_mm3;
+        let removed_70 = v0 - th70.mass_properties().volume_mm3;
+        assert!(
+            removed_70 > removed_30 * 2.0,
+            "70-turn thread must remove >2x material of 30-turn thread (removed_30={removed_30:.1}, removed_70={removed_70:.1})"
+        );
+
+        // 2. Signed negative extrusion height on Ellipse and BSpline extrudes along -normal
+        let top = PlaneFrame::top();
+        let neg_el =
+            BrepSolid::extrude_ellipse_on_frame(&top, 0.0, 0.0, 16.0, 10.0, 0.0, -15.0, false)
+                .expect("negative-height ellipse extrude");
+        assert!(neg_el.validate_geometry_report().is_valid);
+        let mp_el = neg_el.mass_properties();
+        let exp_el = std::f64::consts::PI * 16.0 * 10.0 * 15.0;
+        assert!(((mp_el.volume_mm3 - exp_el) / exp_el).abs() < 1e-3);
+        assert!((mp_el.bbox_min[1] + 15.0).abs() < 1e-2);
+        assert!((mp_el.bbox_max[1] - 0.0).abs() < 1e-2);
+
+        let bsp_pts = [[12.0, 0.0], [0.0, 10.0], [-12.0, 0.0], [0.0, -10.0]];
+        let neg_bsp = BrepSolid::extrude_bspline_on_frame(&top, &bsp_pts, -12.0, false)
+            .expect("negative-height bspline extrude");
+        assert!(neg_bsp.validate_geometry_report().is_valid);
+        let mp_bsp = neg_bsp.mass_properties();
+        assert!(mp_bsp.volume_mm3 > 2_000.0);
+        assert!((mp_bsp.bbox_min[1] + 12.0).abs() < 1e-2);
+        assert!((mp_bsp.bbox_max[1] - 0.0).abs() < 1e-2);
+    }
 }

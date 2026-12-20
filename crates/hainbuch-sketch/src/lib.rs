@@ -1162,7 +1162,7 @@ impl Sketch2D {
     /// Preserves axisymmetric entities without creating overlapping duplicates, and correctly reflects
     /// half-circle / off-axis arcs by reflecting endpoints and swapping sweep orientation.
     pub fn mirror_all(&mut self, mirror_across_y_axis: bool) -> usize {
-        const AXIS_TOL: f64 = 1e-4;
+        const AXIS_TOL: f64 = 1e-7;
         let snapshot = self.entities.clone();
         let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
             .iter()
@@ -1524,9 +1524,70 @@ impl Sketch2D {
             }
         }
 
+        let mut candidate_orphan_pts: Vec<EntityId> = Vec::new();
+        for ent in &self.entities {
+            if !removed_ids.contains(&ent.id()) {
+                continue;
+            }
+            match ent {
+                SketchEntity::Line { start, end, .. } => {
+                    candidate_orphan_pts.push(*start);
+                    candidate_orphan_pts.push(*end);
+                }
+                SketchEntity::Circle { center, .. } | SketchEntity::Ellipse { center, .. } => {
+                    candidate_orphan_pts.push(*center);
+                }
+                SketchEntity::Arc {
+                    center, start, end, ..
+                } => {
+                    candidate_orphan_pts.push(*center);
+                    candidate_orphan_pts.push(*start);
+                    candidate_orphan_pts.push(*end);
+                }
+                SketchEntity::Spline { control_points, .. } => {
+                    candidate_orphan_pts.extend(control_points.iter().copied());
+                }
+                SketchEntity::Point { .. }
+                | SketchEntity::Rectangle { .. }
+                | SketchEntity::Slot { .. } => {}
+            }
+        }
+
         self.entities.retain(|e| !removed_ids.contains(&e.id()));
         self.constraints
             .retain(|c| !removed_ids.iter().any(|&rid| constraint_refs(c, rid)));
+
+        if !candidate_orphan_pts.is_empty() {
+            let orphan_pts: HashSet<EntityId> = candidate_orphan_pts
+                .into_iter()
+                .filter(|&pid| {
+                    if removed_ids.contains(&pid) {
+                        return false;
+                    }
+                    let used_by_entity = self.entities.iter().any(|e| match e {
+                        SketchEntity::Line { start, end, .. } => *start == pid || *end == pid,
+                        SketchEntity::Circle { center, .. }
+                        | SketchEntity::Ellipse { center, .. } => *center == pid,
+                        SketchEntity::Arc {
+                            center, start, end, ..
+                        } => *center == pid || *start == pid || *end == pid,
+                        SketchEntity::Spline { control_points, .. } => {
+                            control_points.contains(&pid)
+                        }
+                        SketchEntity::Point { .. }
+                        | SketchEntity::Rectangle { .. }
+                        | SketchEntity::Slot { .. } => false,
+                    });
+                    if used_by_entity {
+                        return false;
+                    }
+                    !self.constraints.iter().any(|c| constraint_refs(c, pid))
+                })
+                .collect();
+            if !orphan_pts.is_empty() {
+                self.entities.retain(|e| !orphan_pts.contains(&e.id()));
+            }
+        }
         true
     }
 
@@ -1690,20 +1751,35 @@ impl Sketch2D {
     }
 
     /// Updates a dimensional constraint's target value (Distance, HorizontalDistance, VerticalDistance, Radius, Angle).
-    /// Rejects non-finite values (`NaN`, `±Inf`), non-positive values for `Distance` / `Radius`,
-    /// and out-of-range coordinates or angles.
+    /// Rejects non-finite values (`NaN`, `±Inf`), negative values for `Distance`, non-positive values
+    /// for `Radius` (`> 1e-3` on `Ellipse`, `> 1e-4` on `Circle`), and out-of-range coordinates or angles.
     pub fn update_dimension_value(&mut self, cid: ConstraintId, new_value: f64) -> bool {
         if !new_value.is_finite() {
             return false;
         }
+        let entities = &self.entities;
         for c in &mut self.constraints {
             if c.id() != cid {
                 continue;
             }
             match c {
-                SketchConstraint::Distance { value, .. }
-                | SketchConstraint::Radius { value, .. } => {
-                    if !is_valid_pos_dim(new_value) {
+                SketchConstraint::Distance { value, .. } => {
+                    if !(0.0..=MAX_SKETCH_DIM_MM).contains(&new_value) {
+                        return false;
+                    }
+                    *value = new_value;
+                    return true;
+                }
+                SketchConstraint::Radius { circle, value, .. } => {
+                    let is_ellipse = entities
+                        .iter()
+                        .any(|e| matches!(e, SketchEntity::Ellipse { id, .. } if *id == *circle));
+                    let valid = if is_ellipse {
+                        is_valid_ellipse_radius(new_value)
+                    } else {
+                        is_valid_pos_dim(new_value)
+                    };
+                    if !valid {
                         return false;
                     }
                     *value = new_value;
@@ -1731,15 +1807,16 @@ impl Sketch2D {
     }
 
     /// Validated dimensional constraint update for parametric global-parameter bindings.
-    /// Rejects non-finite, negative (for Distance/Radius), or out-of-range values.
+    /// Rejects non-finite, negative (for Distance), non-positive (for Radius), or out-of-range values.
     pub fn set_constraint_value(&mut self, cid: ConstraintId, value: f64) -> bool {
+        let entities = &self.entities;
         for c in &mut self.constraints {
             if c.id() != cid {
                 continue;
             }
             match c {
                 SketchConstraint::Distance { value: v, .. } => {
-                    if !value.is_finite() || value < 0.0 || value > MAX_SKETCH_DIM_MM {
+                    if !value.is_finite() || !(0.0..=MAX_SKETCH_DIM_MM).contains(&value) {
                         return false;
                     }
                     *v = value;
@@ -1753,8 +1830,18 @@ impl Sketch2D {
                     *v = value;
                     return true;
                 }
-                SketchConstraint::Radius { value: v, .. } => {
-                    if !is_valid_pos_dim(value) {
+                SketchConstraint::Radius {
+                    circle, value: v, ..
+                } => {
+                    let is_ellipse = entities
+                        .iter()
+                        .any(|e| matches!(e, SketchEntity::Ellipse { id, .. } if *id == *circle));
+                    let valid = if is_ellipse {
+                        is_valid_ellipse_radius(value)
+                    } else {
+                        is_valid_pos_dim(value)
+                    };
+                    if !valid {
                         return false;
                     }
                     *v = value;
@@ -1997,10 +2084,228 @@ impl Sketch2D {
         let mx = a[0] + t * dx;
         let my = a[1] + t * dy;
         let mid_pt = self.add_point(mx, my, false);
-        self.trim_entity(line_id);
         let l1 = self.add_line(start, mid_pt, construction);
         let l2 = self.add_line(mid_pt, end, construction);
+        self.trim_entity(line_id);
         Some((mid_pt, l1, l2))
+    }
+
+    /// Collects all intersection parameter values `t in [0.0, 1.0]` along segment `seg_a -> seg_b`
+    /// against every other curve/primitive entity in the sketch (`Line`, `Circle`, `Rectangle`,
+    /// `Arc`, `Slot`, `Ellipse`, and `Spline`).
+    fn collect_segment_intersections(
+        &self,
+        seg_a: [f64; 2],
+        seg_b: [f64; 2],
+        skip_id: EntityId,
+        u_tol: f64,
+    ) -> Vec<f64> {
+        let mut ts = Vec::new();
+        let seg_dx = seg_b[0] - seg_a[0];
+        let seg_dy = seg_b[1] - seg_a[1];
+        let eval_seg = |t: f64| -> [f64; 2] { [seg_a[0] + t * seg_dx, seg_a[1] + t * seg_dy] };
+        let u_range = (-u_tol)..=(1.0 + u_tol);
+
+        for ent in &self.entities {
+            if ent.id() == skip_id {
+                continue;
+            }
+            match ent {
+                SketchEntity::Line {
+                    start: s2, end: e2, ..
+                } => {
+                    if let (Some(c), Some(d)) = (self.point_coords(*s2), self.point_coords(*e2)) {
+                        if let Some((t, u)) = seg_seg_intersection(seg_a, seg_b, c, d) {
+                            if (0.0..=1.0).contains(&t) && u_range.contains(&u) {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Circle { center, radius, .. } => {
+                    if is_valid_pos_dim(*radius) {
+                        if let Some(c) = self.point_coords(*center) {
+                            ts.extend(seg_circle_intersections(seg_a, seg_b, c, *radius));
+                        }
+                    }
+                }
+                SketchEntity::Arc {
+                    center,
+                    start,
+                    end,
+                    ccw,
+                    ..
+                } => {
+                    if let (Some(c), Some(s), Some(e)) = (
+                        self.point_coords(*center),
+                        self.point_coords(*start),
+                        self.point_coords(*end),
+                    ) {
+                        let rs = (s[0] - c[0]).hypot(s[1] - c[1]);
+                        let re = (e[0] - c[0]).hypot(e[1] - c[1]);
+                        let r = 0.5 * (rs + re);
+                        if is_valid_pos_dim(r) {
+                            let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
+                            let sweep = arc_sweep_angle(c, s, e, *ccw);
+                            for t in seg_circle_intersections(seg_a, seg_b, c, r) {
+                                let p = eval_seg(t);
+                                let ap = (p[1] - c[1]).atan2(p[0] - c[0]);
+                                let on_arc = if *ccw {
+                                    let delta = (ap - a0).rem_euclid(std::f64::consts::TAU);
+                                    delta <= sweep + 1e-4 || (std::f64::consts::TAU - delta) <= 1e-4
+                                } else {
+                                    let delta = (a0 - ap).rem_euclid(std::f64::consts::TAU);
+                                    delta <= (-sweep) + 1e-4
+                                        || (std::f64::consts::TAU - delta) <= 1e-4
+                                };
+                                if on_arc {
+                                    ts.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Rectangle {
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    ..
+                } => {
+                    if is_valid_rectangle(*cx, *cy, *width, *height) {
+                        let hw = width * 0.5;
+                        let hh = height * 0.5;
+                        let corners = [
+                            [cx - hw, cy - hh],
+                            [cx + hw, cy - hh],
+                            [cx + hw, cy + hh],
+                            [cx - hw, cy + hh],
+                        ];
+                        for k in 0..4 {
+                            if let Some((t, u)) =
+                                seg_seg_intersection(seg_a, seg_b, corners[k], corners[(k + 1) % 4])
+                            {
+                                if (0.0..=1.0).contains(&t) && u_range.contains(&u) {
+                                    ts.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Slot {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    ..
+                } => {
+                    if is_valid_slot(*x1, *y1, *x2, *y2, *width) {
+                        let r = width * 0.5;
+                        let sdx = x2 - x1;
+                        let sdy = y2 - y1;
+                        let slen = sdx.hypot(sdy);
+                        if slen < 1e-4 {
+                            ts.extend(seg_circle_intersections(seg_a, seg_b, [*x1, *y1], r));
+                        } else {
+                            let ux = sdx / slen;
+                            let uy = sdy / slen;
+                            let nx = -uy;
+                            let ny = ux;
+                            let a1 = [x1 + nx * r, y1 + ny * r];
+                            let a2 = [x2 + nx * r, y2 + ny * r];
+                            let b2 = [x2 - nx * r, y2 - ny * r];
+                            let b1 = [x1 - nx * r, y1 - ny * r];
+                            for (c, d) in [(a1, a2), (b2, b1)] {
+                                if let Some((t, u)) = seg_seg_intersection(seg_a, seg_b, c, d) {
+                                    if (0.0..=1.0).contains(&t) && u_range.contains(&u) {
+                                        ts.push(t);
+                                    }
+                                }
+                            }
+                            for t in seg_circle_intersections(seg_a, seg_b, [*x2, *y2], r) {
+                                let p = eval_seg(t);
+                                if (p[0] - x2) * ux + (p[1] - y2) * uy >= -1e-4 * r {
+                                    ts.push(t);
+                                }
+                            }
+                            for t in seg_circle_intersections(seg_a, seg_b, [*x1, *y1], r) {
+                                let p = eval_seg(t);
+                                if (p[0] - x1) * ux + (p[1] - y1) * uy <= 1e-4 * r {
+                                    ts.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if is_valid_ellipse_radius(*rx)
+                        && is_valid_ellipse_radius(*ry)
+                        && rotation_rad.is_finite()
+                    {
+                        if let Some([cx, cy]) = self.point_coords(*center) {
+                            let (sin_r, cos_r) = rotation_rad.sin_cos();
+                            let to_unit = |p: [f64; 2]| -> [f64; 2] {
+                                let vx = p[0] - cx;
+                                let vy = p[1] - cy;
+                                [
+                                    (vx * cos_r + vy * sin_r) / *rx,
+                                    (-vx * sin_r + vy * cos_r) / *ry,
+                                ]
+                            };
+                            let ua = to_unit(seg_a);
+                            let ub = to_unit(seg_b);
+                            ts.extend(seg_circle_intersections(ua, ub, [0.0, 0.0], 1.0));
+                        }
+                    }
+                }
+                SketchEntity::Spline {
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let min_pts = if *closed { 3 } else { 2 };
+                    if control_points.len() >= min_pts {
+                        let mut pts = Vec::with_capacity(control_points.len());
+                        let mut valid = true;
+                        for &pid in control_points {
+                            if let Some(xy) = self.point_coords(pid) {
+                                if is_valid_xy(xy) {
+                                    pts.push(xy);
+                                    continue;
+                                }
+                            }
+                            valid = false;
+                            break;
+                        }
+                        if valid {
+                            let poly = evaluate_spline_2d(&pts, *closed, 32);
+                            if poly.len() >= 2 {
+                                let seg_count = if *closed { poly.len() } else { poly.len() - 1 };
+                                for k in 0..seg_count {
+                                    let p0 = poly[k];
+                                    let p1 = poly[(k + 1) % poly.len()];
+                                    if let Some((t, u)) = seg_seg_intersection(seg_a, seg_b, p0, p1)
+                                    {
+                                        if (0.0..=1.0).contains(&t) && u_range.contains(&u) {
+                                            ts.push(t);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Point { .. } => {}
+            }
+        }
+        ts
     }
 
     /// Power-trims a line at `(click_x, click_y)`: trims ONLY the sub-segment between the two
@@ -2031,57 +2336,9 @@ impl Sketch2D {
         }
         let t_click = (((click_x - a[0]) * dx + (click_y - a[1]) * dy) / len2).clamp(0.0, 1.0);
         let mut ts: Vec<f64> = vec![0.0, 1.0];
-        for ent in &self.entities {
-            if ent.id() == line_id {
-                continue;
-            }
-            match ent {
-                SketchEntity::Line {
-                    start: s2, end: e2, ..
-                } => {
-                    if let (Some(c), Some(d)) = (self.point_coords(*s2), self.point_coords(*e2)) {
-                        if let Some((t, u)) = seg_seg_intersection(a, b, c, d) {
-                            if t > 0.005 && t < 0.995 && (-0.005..=1.005).contains(&u) {
-                                ts.push(t);
-                            }
-                        }
-                    }
-                }
-                SketchEntity::Circle { center, radius, .. } => {
-                    if let Some(c) = self.point_coords(*center) {
-                        for t in seg_circle_intersections(a, b, c, *radius) {
-                            if t > 0.005 && t < 0.995 {
-                                ts.push(t);
-                            }
-                        }
-                    }
-                }
-                SketchEntity::Rectangle {
-                    cx,
-                    cy,
-                    width,
-                    height,
-                    ..
-                } => {
-                    let hw = width * 0.5;
-                    let hh = height * 0.5;
-                    let corners = [
-                        [cx - hw, cy - hh],
-                        [cx + hw, cy - hh],
-                        [cx + hw, cy + hh],
-                        [cx - hw, cy + hh],
-                    ];
-                    for k in 0..4 {
-                        if let Some((t, u)) =
-                            seg_seg_intersection(a, b, corners[k], corners[(k + 1) % 4])
-                        {
-                            if t > 0.005 && t < 0.995 && (-0.005..=1.005).contains(&u) {
-                                ts.push(t);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        for t in self.collect_segment_intersections(a, b, line_id, 0.005) {
+            if t > 0.005 && t < 0.995 {
+                ts.push(t);
             }
         }
         ts.sort_by(|x, y| x.total_cmp(y));
@@ -2102,7 +2359,6 @@ impl Sketch2D {
         let t_lo = ts[cut_idx];
         let t_hi = ts[cut_idx + 1];
 
-        self.trim_entity(line_id);
         if t_lo > 0.005 {
             let p_lo = self.add_point(a[0] + t_lo * dx, a[1] + t_lo * dy, false);
             self.add_line(start, p_lo, construction);
@@ -2111,11 +2367,12 @@ impl Sketch2D {
             let p_hi = self.add_point(a[0] + t_hi * dx, a[1] + t_hi * dy, false);
             self.add_line(p_hi, end, construction);
         }
+        self.trim_entity(line_id);
         true
     }
 
     /// Extends the endpoint of `line_id` nearest to `(near_x, near_y)` until it meets the closest
-    /// intersecting line, circle, or rectangle edge in the sketch.
+    /// intersecting line, circle, arc, rectangle, slot, ellipse, or spline in the sketch.
     pub fn extend_line_to_nearest(&mut self, line_id: EntityId, near_x: f64, near_y: f64) -> bool {
         let Some((start, end)) = self.line_endpoints(line_id) else {
             return false;
@@ -2141,72 +2398,16 @@ impl Sketch2D {
             (start, a, [v[0] / l, v[1] / l])
         };
 
-        let far = [origin[0] + dir[0] * 10_000.0, origin[1] + dir[1] * 10_000.0];
+        const RAY_LEN: f64 = 10_000.0;
+        let far = [origin[0] + dir[0] * RAY_LEN, origin[1] + dir[1] * RAY_LEN];
         let mut best_dist = f64::INFINITY;
         let mut best_xy: Option<[f64; 2]> = None;
 
-        for ent in &self.entities {
-            if ent.id() == line_id {
-                continue;
-            }
-            match ent {
-                SketchEntity::Line {
-                    start: s2, end: e2, ..
-                } => {
-                    if let (Some(c), Some(d)) = (self.point_coords(*s2), self.point_coords(*e2)) {
-                        if let Some((t, u)) = seg_seg_intersection(origin, far, c, d) {
-                            let dist = t * 10_000.0;
-                            if dist > 1e-3 && (-1e-4..=1.0 + 1e-4).contains(&u) && dist < best_dist
-                            {
-                                best_dist = dist;
-                                best_xy =
-                                    Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
-                            }
-                        }
-                    }
-                }
-                SketchEntity::Circle { center, radius, .. } => {
-                    if let Some(c) = self.point_coords(*center) {
-                        for t in seg_circle_intersections(origin, far, c, *radius) {
-                            let dist = t * 10_000.0;
-                            if dist > 1e-3 && dist < best_dist {
-                                best_dist = dist;
-                                best_xy =
-                                    Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
-                            }
-                        }
-                    }
-                }
-                SketchEntity::Rectangle {
-                    cx,
-                    cy,
-                    width,
-                    height,
-                    ..
-                } => {
-                    let hw = width * 0.5;
-                    let hh = height * 0.5;
-                    let corners = [
-                        [cx - hw, cy - hh],
-                        [cx + hw, cy - hh],
-                        [cx + hw, cy + hh],
-                        [cx - hw, cy + hh],
-                    ];
-                    for k in 0..4 {
-                        if let Some((t, u)) =
-                            seg_seg_intersection(origin, far, corners[k], corners[(k + 1) % 4])
-                        {
-                            let dist = t * 10_000.0;
-                            if dist > 1e-3 && (-1e-4..=1.0 + 1e-4).contains(&u) && dist < best_dist
-                            {
-                                best_dist = dist;
-                                best_xy =
-                                    Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        for t in self.collect_segment_intersections(origin, far, line_id, 1e-4) {
+            let dist = t * RAY_LEN;
+            if dist > 1e-3 && dist < best_dist {
+                best_dist = dist;
+                best_xy = Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
             }
         }
 
@@ -4037,6 +4238,72 @@ impl Sketch2D {
             let mut comp_non_finite = initial_max_res.is_none();
 
             if mc > 0 && !comp_non_finite {
+                // Deterministic coincident-point singularity escape for Distance(value > 0):
+                // if two Distance-constrained points start at identical coordinates (dx=dy=0),
+                // the Euclidean distance Jacobian row vanishes. Separate non-fixed point(s) by a
+                // tiny deterministic oblique vector before running LM while preserving x_comp_init.
+                if initial_max_res.is_some_and(|m| m > tol) {
+                    let mut nudged_any = false;
+                    let mut pair_k = 0usize;
+                    for &c_idx in c_indices {
+                        if let CC::Distance { a, b, value } = sys.compiled[c_idx].kind {
+                            if value > 1e-9 {
+                                let pa = match a {
+                                    PSlot::Fixed(v) => v,
+                                    PSlot::Var(i) => [x_vec[i], x_vec[i + 1]],
+                                };
+                                let pb = match b {
+                                    PSlot::Fixed(v) => v,
+                                    PSlot::Var(i) => [x_vec[i], x_vec[i + 1]],
+                                };
+                                if (pb[0] - pa[0]).hypot(pb[1] - pa[1]) < 1e-9 {
+                                    let theta = 0.643_501_108_793_284_4
+                                        + (pair_k as f64) * 2.399_963_229_728_653;
+                                    let (uy, ux) = theta.sin_cos();
+                                    let eps = (value * 0.05).clamp(1e-3, 1.0);
+                                    match (a, b) {
+                                        (PSlot::Fixed(_), PSlot::Var(bi)) => {
+                                            x_vec[bi] += ux * eps;
+                                            x_vec[bi + 1] += uy * eps;
+                                            nudged_any = true;
+                                            pair_k += 1;
+                                        }
+                                        (PSlot::Var(ai), PSlot::Fixed(_)) => {
+                                            x_vec[ai] -= ux * eps;
+                                            x_vec[ai + 1] -= uy * eps;
+                                            nudged_any = true;
+                                            pair_k += 1;
+                                        }
+                                        (PSlot::Var(ai), PSlot::Var(bi)) if ai != bi => {
+                                            x_vec[ai] -= 0.5 * ux * eps;
+                                            x_vec[ai + 1] -= 0.5 * uy * eps;
+                                            x_vec[bi] += 0.5 * ux * eps;
+                                            x_vec[bi + 1] += 0.5 * uy * eps;
+                                            nudged_any = true;
+                                            pair_k += 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if nudged_any {
+                        let (r_nudged, _) = sys.residuals_subset(&x_vec, c_indices);
+                        if max_abs_residual(&r_nudged).is_some() {
+                            for (k, &g) in vars.iter().enumerate() {
+                                x_best_comp[k] = x_vec[g];
+                            }
+                            cost_cur = r_nudged.iter().map(|v| v * v).sum();
+                            r_comp = r_nudged;
+                        } else {
+                            for (k, &g) in vars.iter().enumerate() {
+                                x_vec[g] = x_comp_init[k];
+                            }
+                        }
+                    }
+                }
+
                 for iter in 0..100 {
                     let Some(cur_max) = max_abs_residual(&r_comp) else {
                         comp_non_finite = true;
@@ -4157,48 +4424,82 @@ impl Sketch2D {
                     }
                 }
 
-                // Saddle-point escape for TangentLineCircle when circle center starts exactly
-                // on the tangent line (signed_dist == 0 => zero spatial gradient).
+                // Saddle-point escape for TangentLineCircle (circle center on tangent line)
+                // and Distance(value > 0) (points landed coincident during intermediate steps).
                 if !comp_non_finite && max_abs_residual(&r_comp).is_some_and(|m| m > tol) {
                     let mut nudge_deltas: Vec<(usize, f64)> = Vec::new();
+                    let mut dist_pair_k = 0usize;
                     for &c_idx in c_indices {
-                        if let CC::TangentLineCircle { p0, p1, c, .. } = sys.compiled[c_idx].kind {
-                            let eval_p = |slot: PSlot| -> [f64; 2] {
-                                match slot {
-                                    PSlot::Fixed(v) => v,
-                                    PSlot::Var(i) => [x_vec[i], x_vec[i + 1]],
-                                }
-                            };
-                            let a = eval_p(p0);
-                            let b = eval_p(p1);
-                            let cp = eval_p(c);
-                            let dx = b[0] - a[0];
-                            let dy = b[1] - a[1];
-                            let len = (dx * dx + dy * dy).sqrt();
-                            if len > 1e-9 {
-                                let sd = ((cp[0] - a[0]) * dy - (cp[1] - a[1]) * dx) / len;
-                                if sd.abs() < 1e-4 {
-                                    let nx = -dy / len;
-                                    let ny = dx / len;
-                                    let eps = 1e-2;
-                                    match c {
-                                        PSlot::Var(ci) => {
-                                            nudge_deltas.push((ci, nx * eps));
-                                            nudge_deltas.push((ci + 1, ny * eps));
-                                        }
-                                        PSlot::Fixed(_) => {
-                                            if let PSlot::Var(pi) = p0 {
-                                                nudge_deltas.push((pi, nx * eps));
-                                                nudge_deltas.push((pi + 1, ny * eps));
+                        let eval_p = |slot: PSlot| -> [f64; 2] {
+                            match slot {
+                                PSlot::Fixed(v) => v,
+                                PSlot::Var(i) => [x_vec[i], x_vec[i + 1]],
+                            }
+                        };
+                        match sys.compiled[c_idx].kind {
+                            CC::TangentLineCircle { p0, p1, c, .. } => {
+                                let a = eval_p(p0);
+                                let b = eval_p(p1);
+                                let cp = eval_p(c);
+                                let dx = b[0] - a[0];
+                                let dy = b[1] - a[1];
+                                let len = (dx * dx + dy * dy).sqrt();
+                                if len > 1e-9 {
+                                    let sd = ((cp[0] - a[0]) * dy - (cp[1] - a[1]) * dx) / len;
+                                    if sd.abs() < 1e-4 {
+                                        let nx = -dy / len;
+                                        let ny = dx / len;
+                                        let eps = 1e-2;
+                                        match c {
+                                            PSlot::Var(ci) => {
+                                                nudge_deltas.push((ci, nx * eps));
+                                                nudge_deltas.push((ci + 1, ny * eps));
                                             }
-                                            if let PSlot::Var(pi) = p1 {
-                                                nudge_deltas.push((pi, nx * eps));
-                                                nudge_deltas.push((pi + 1, ny * eps));
+                                            PSlot::Fixed(_) => {
+                                                if let PSlot::Var(pi) = p0 {
+                                                    nudge_deltas.push((pi, nx * eps));
+                                                    nudge_deltas.push((pi + 1, ny * eps));
+                                                }
+                                                if let PSlot::Var(pi) = p1 {
+                                                    nudge_deltas.push((pi, nx * eps));
+                                                    nudge_deltas.push((pi + 1, ny * eps));
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+                            CC::Distance { a, b, value } if value > 1e-9 => {
+                                let pa = eval_p(a);
+                                let pb = eval_p(b);
+                                if (pb[0] - pa[0]).hypot(pb[1] - pa[1]) < 1e-6 {
+                                    let theta = 0.643_501_108_793_284_4
+                                        + (dist_pair_k as f64) * 2.399_963_229_728_653;
+                                    let (uy, ux) = theta.sin_cos();
+                                    let eps = (value * 0.05).clamp(1e-3, 1.0);
+                                    match (a, b) {
+                                        (PSlot::Fixed(_), PSlot::Var(bi)) => {
+                                            nudge_deltas.push((bi, ux * eps));
+                                            nudge_deltas.push((bi + 1, uy * eps));
+                                            dist_pair_k += 1;
+                                        }
+                                        (PSlot::Var(ai), PSlot::Fixed(_)) => {
+                                            nudge_deltas.push((ai, -ux * eps));
+                                            nudge_deltas.push((ai + 1, -uy * eps));
+                                            dist_pair_k += 1;
+                                        }
+                                        (PSlot::Var(ai), PSlot::Var(bi)) if ai != bi => {
+                                            nudge_deltas.push((ai, -0.5 * ux * eps));
+                                            nudge_deltas.push((ai + 1, -0.5 * uy * eps));
+                                            nudge_deltas.push((bi, 0.5 * ux * eps));
+                                            nudge_deltas.push((bi + 1, 0.5 * uy * eps));
+                                            dist_pair_k += 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     if !nudge_deltas.is_empty() {
@@ -4215,7 +4516,7 @@ impl Sketch2D {
                             let mut x_try_best: Vec<f64> = vars.iter().map(|&g| x_vec[g]).collect();
                             let (mut r_sub, _) = sys.residuals_subset(&x_vec, c_indices);
                             let mut sub_lambda = 1e-6_f64;
-                            for _ in 0..40 {
+                            for _ in 0..80 {
                                 if max_abs_residual(&r_sub).is_none_or(|m| m < 1e-9) {
                                     break;
                                 }
@@ -6651,8 +6952,13 @@ fn eval_cc<T: Real>(
             let pb = pt(b);
             let dx = pb[0] - pa[0];
             let dy = pb[1] - pa[1];
-            let d = (dx * dx + dy * dy + T::cst(1e-18)).sqrt();
-            out.push(d - T::cst(value));
+            if value <= 1e-9 {
+                out.push(dx);
+                out.push(dy);
+            } else {
+                let d = (dx * dx + dy * dy + T::cst(1e-18)).sqrt();
+                out.push(d - T::cst(value));
+            }
         }
         CC::HorizontalDistance {
             ref a,

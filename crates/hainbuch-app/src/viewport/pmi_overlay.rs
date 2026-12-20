@@ -43,9 +43,34 @@ fn prefers_cylindrical_face(sym: GdtSymbol) -> bool {
     )
 }
 
+/// Extracts an optional `F#<face_id>` tag from a GD&T callout note (e.g. `"F#12"` or `"[F#12] Stirn"`).
+pub fn parse_face_id_from_pmi_note(note: &str) -> Option<u32> {
+    let idx = note.find("F#")?;
+    let digits: String = note[idx + 2..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok().filter(|&id| id > 0)
+    }
+}
+
 /// Maps all active Datum tags and GD&T callouts onto deterministic 3D B-Rep faces of `mesh`
 /// using the exact same planar/cylindrical face assignment rule as native STEP AP242 PMI export.
+#[cfg(test)]
 pub fn build_3d_pmi_anchors(mesh: &RenderMesh, drw_cfg: &DrawingDocument) -> Vec<Pmi3DCallout> {
+    build_3d_pmi_anchors_with_hints(mesh, drw_cfg, &[])
+}
+
+/// Maps all active Datum tags and GD&T callouts onto 3D B-Rep faces of `mesh`, honoring explicit
+/// face bindings from `datum_face_hints` (`(letter, face_id)`) and `F#<id>` tags in `GdtCallout.note`.
+pub fn build_3d_pmi_anchors_with_hints(
+    mesh: &RenderMesh,
+    drw_cfg: &DrawingDocument,
+    datum_face_hints: &[(String, u32)],
+) -> Vec<Pmi3DCallout> {
     if mesh.faces.is_empty() {
         return Vec::new();
     }
@@ -88,7 +113,12 @@ pub fn build_3d_pmi_anchors(mesh: &RenderMesh, drw_cfg: &DrawingDocument) -> Vec
         if letter.is_empty() || !seen_datums.insert(letter.clone()) {
             continue;
         }
-        let fi = planar.get(idx % planar.len().max(1)).copied().unwrap_or(0);
+        let hinted_fi = datum_face_hints
+            .iter()
+            .find(|(lbl, _)| lbl.eq_ignore_ascii_case(&letter))
+            .and_then(|(_, fid)| mesh.faces.iter().position(|f| f.id == *fid));
+        let fi = hinted_fi
+            .unwrap_or_else(|| planar.get(idx % planar.len().max(1)).copied().unwrap_or(0));
         let f = &mesh.faces[fi];
         let c = Vec3::from(f.centroid);
         let n = Vec3::from(f.normal).normalize_or_zero();
@@ -107,7 +137,11 @@ pub fn build_3d_pmi_anchors(mesh: &RenderMesh, drw_cfg: &DrawingDocument) -> Vec
         if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
             continue;
         }
-        let fi = if prefers_cylindrical_face(g.symbol) && !cyl.is_empty() {
+        let note_fi = parse_face_id_from_pmi_note(&g.note)
+            .and_then(|fid| mesh.faces.iter().position(|f| f.id == fid));
+        let fi = if let Some(explicit_fi) = note_fi {
+            explicit_fi
+        } else if prefers_cylindrical_face(g.symbol) && !cyl.is_empty() {
             cyl[idx % cyl.len()]
         } else if !planar.is_empty() {
             planar[idx % planar.len()]
@@ -202,13 +236,17 @@ pub fn draw_3d_pmi_overlay(
             } => {
                 painter.circle_filled(p_anchor, 3.0_f32, CAD_BLUE);
                 painter.line_segment([p_anchor, p_tip], Stroke::new(1.2_f32, CAD_BLUE));
+                let unit = crate::ui::i18n::active_unit_system();
+                let tol_txt = match unit {
+                    crate::ui::i18n::UnitSystem::Mm => format!("{tolerance_mm:.3}"),
+                    crate::ui::i18n::UnitSystem::Inch => {
+                        format!("{:.4} in", unit.display_from_mm(*tolerance_mm))
+                    }
+                };
                 let txt = if datum.is_empty() {
-                    format!(" {symbol_code} | {tolerance_mm:.3} [F{}] ", c.face_id)
+                    format!(" {symbol_code} | {tol_txt} [F{}] ", c.face_id)
                 } else {
-                    format!(
-                        " {symbol_code} | {tolerance_mm:.3} | {datum} [F{}] ",
-                        c.face_id
-                    )
+                    format!(" {symbol_code} | {tol_txt} | {datum} [F{}] ", c.face_id)
                 };
                 let galley = painter.layout_no_wrap(txt, FontId::proportional(10.5), CAD_NAVY);
                 let box_sz = galley.size() + Vec2::new(8.0, 5.0);

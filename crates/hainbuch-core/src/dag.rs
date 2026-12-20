@@ -14,9 +14,18 @@ pub struct DependencyGraph {
 
 impl DependencyGraph {
     pub fn build(features: &[FeatureNode]) -> Self {
+        Self::build_with_tnp(features, &HashMap::new(), &HashMap::new())
+    }
+
+    pub fn build_with_tnp(
+        features: &[FeatureNode],
+        tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+        tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    ) -> Self {
         let mut parents: HashMap<FeatureId, Vec<FeatureId>> = HashMap::new();
         let mut children: HashMap<FeatureId, Vec<FeatureId>> = HashMap::new();
         let existing_ids: HashSet<FeatureId> = features.iter().map(|f| f.id).collect();
+        let mut seen_upstream: HashSet<FeatureId> = HashSet::new();
 
         let mut last_active_solid_id: Option<FeatureId> = None;
         let mut pending_suppressed_solids: Vec<FeatureId> = Vec::new();
@@ -205,6 +214,30 @@ impl DependencyGraph {
                 }
             }
 
+            // Connect explicit OCCT BRepTools_History TNP face/edge provenance parents
+            if let Some(fkeys) = tnp_face_refs.get(&node.id) {
+                for k in fkeys {
+                    if k.feature_id != node.id
+                        && existing_ids.contains(&k.feature_id)
+                        && seen_upstream.contains(&k.feature_id)
+                    {
+                        p.push(k.feature_id);
+                    }
+                }
+            }
+            if let Some(ekeys) = tnp_edge_refs.get(&node.id) {
+                for k in ekeys {
+                    for efid in [k.face_a.feature_id, k.face_b.feature_id] {
+                        if efid != node.id
+                            && existing_ids.contains(&efid)
+                            && seen_upstream.contains(&efid)
+                        {
+                            p.push(efid);
+                        }
+                    }
+                }
+            }
+
             p.sort_unstable();
             p.dedup();
             for &parent_id in &p {
@@ -212,6 +245,7 @@ impl DependencyGraph {
             }
             parents.insert(node.id, p);
             children.entry(node.id).or_default();
+            seen_upstream.insert(node.id);
 
             let has_prior_solid =
                 last_active_solid_id.is_some() || !pending_suppressed_solids.is_empty();
@@ -243,6 +277,19 @@ impl DependencyGraph {
             for &ch in self.children_of(cur) {
                 if out.insert(ch) {
                     stack.push(ch);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn ancestors_of(&self, id: FeatureId) -> HashSet<FeatureId> {
+        let mut out = HashSet::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            for &pa in self.parents_of(cur) {
+                if out.insert(pa) {
+                    stack.push(pa);
                 }
             }
         }
@@ -349,8 +396,13 @@ impl DependencyGraph {
             FeatureKind::Shell {
                 remove_face_ids,
                 face_signatures,
+                face_thickness_overrides,
                 ..
-            } => !remove_face_ids.is_empty() || !face_signatures.is_empty(),
+            } => {
+                !remove_face_ids.is_empty()
+                    || !face_signatures.is_empty()
+                    || !face_thickness_overrides.is_empty()
+            }
             FeatureKind::DeleteFace {
                 face_ids,
                 face_signatures,
@@ -403,14 +455,35 @@ impl DependencyGraph {
         }
     }
 
+    pub(crate) fn has_topological_ref_for(
+        id: FeatureId,
+        kind: &FeatureKind,
+        tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+        tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    ) -> bool {
+        Self::has_topological_body_ref(kind)
+            || tnp_face_refs.get(&id).is_some_and(|v| !v.is_empty())
+            || tnp_edge_refs.get(&id).is_some_and(|v| !v.is_empty())
+    }
+
     /// Authoritative move check enforcing:
     /// 1. Explicit sketch / reference-axis parent-before-child ordering
-    /// 2. Topological face/edge parent-before-child ordering (`SketchOnFace`, signatured Fillet/Chamfer/Shell)
+    /// 2. Topological face/edge parent-before-child ordering (including TNP provenance & transitive upstream solids)
     /// 3. Body-history prerequisite: every body-modifying feature must still have an active solid producer before it
     pub fn can_move(
         features: &[FeatureNode],
         id: FeatureId,
         target_idx: usize,
+    ) -> Result<(), String> {
+        Self::can_move_with_tnp(features, id, target_idx, &HashMap::new(), &HashMap::new())
+    }
+
+    pub fn can_move_with_tnp(
+        features: &[FeatureNode],
+        id: FeatureId,
+        target_idx: usize,
+        tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+        tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
     ) -> Result<(), String> {
         let Some(from_idx) = features.iter().position(|f| f.id == id) else {
             return Err(format!("Feature #{id} nicht gefunden"));
@@ -418,7 +491,7 @@ impl DependencyGraph {
         if target_idx >= features.len() {
             return Err("Zielposition außerhalb des Feature-Baums".to_string());
         }
-        let orig_dag = Self::build(features);
+        let orig_dag = Self::build_with_tnp(features, tnp_face_refs, tnp_edge_refs);
         let mut order: Vec<&FeatureNode> = features.iter().collect();
         let moved = order.remove(from_idx);
         order.insert(target_idx, moved);
@@ -487,9 +560,9 @@ impl DependencyGraph {
                 }
             }
 
-            // 2. Topological face/edge parent ordering (SketchOnFace, signatured Fillet/Chamfer/Shell)
-            if Self::has_topological_body_ref(&f.kind) {
-                for &parent_id in orig_dag.parents_of(f.id) {
+            // 2. Topological face/edge parent ordering (TNP provenance + transitive upstream body ancestors)
+            if Self::has_topological_ref_for(f.id, &f.kind, tnp_face_refs, tnp_edge_refs) {
+                for parent_id in orig_dag.ancestors_of(f.id) {
                     if let Some(&p_pos) = pos_map.get(&parent_id) {
                         if p_pos > i {
                             return Err(format!(
@@ -532,8 +605,17 @@ impl DependencyGraph {
         features: &[FeatureNode],
         id: FeatureId,
     ) -> Result<(), Vec<(FeatureId, String)>> {
+        Self::can_delete_with_tnp(features, id, &HashMap::new(), &HashMap::new())
+    }
+
+    pub fn can_delete_with_tnp(
+        features: &[FeatureNode],
+        id: FeatureId,
+        tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+        tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    ) -> Result<(), Vec<(FeatureId, String)>> {
         let mut dependents: Vec<(FeatureId, String)> = Vec::new();
-        let dag = Self::build(features);
+        let dag = Self::build_with_tnp(features, tnp_face_refs, tnp_edge_refs);
 
         let remaining_without_id: Vec<&FeatureNode> =
             features.iter().filter(|f| f.id != id).collect();
@@ -597,7 +679,8 @@ impl DependencyGraph {
                 _ => false,
             };
             let topo_ref =
-                Self::has_topological_body_ref(&f.kind) && dag.parents_of(f.id).contains(&id);
+                Self::has_topological_ref_for(f.id, &f.kind, tnp_face_refs, tnp_edge_refs)
+                    && dag.ancestors_of(f.id).contains(&id);
             if explicit_ref || topo_ref || orphaned_body_mods.contains(&f.id) {
                 dependents.push((f.id, f.name.clone()));
             }
@@ -617,7 +700,16 @@ impl DependencyGraph {
     /// removing nodes) so intermediate solid suppressions never re-parent downstream topological
     /// features onto an earlier unrelated body.
     pub fn suppression_cascade(features: &[FeatureNode], id: FeatureId) -> Vec<FeatureId> {
-        let orig_dag = Self::build(features);
+        Self::suppression_cascade_with_tnp(features, id, &HashMap::new(), &HashMap::new())
+    }
+
+    pub fn suppression_cascade_with_tnp(
+        features: &[FeatureNode],
+        id: FeatureId,
+        tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+        tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    ) -> Vec<FeatureId> {
+        let orig_dag = Self::build_with_tnp(features, tnp_face_refs, tnp_edge_refs);
         let mut to_suppress = HashSet::new();
         let mut ordered = Vec::new();
         to_suppress.insert(id);
@@ -678,11 +770,12 @@ impl DependencyGraph {
                     _ => false,
                 };
 
-                let topo_ref = Self::has_topological_body_ref(&f.kind)
-                    && orig_dag
-                        .parents_of(f.id)
-                        .iter()
-                        .any(|pid| to_suppress.contains(pid));
+                let topo_ref =
+                    Self::has_topological_ref_for(f.id, &f.kind, tnp_face_refs, tnp_edge_refs)
+                        && orig_dag
+                            .ancestors_of(f.id)
+                            .iter()
+                            .any(|pid| to_suppress.contains(pid));
 
                 let orphaned_body_mod = Self::requires_base_body(&f.kind) && !has_active_solid;
 

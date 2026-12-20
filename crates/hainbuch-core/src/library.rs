@@ -94,10 +94,26 @@ fn align_plane_into_face(plane: PlaneRef, selected_face: Option<&FaceSignature>)
     }
     let out_n = [fnrm[0] / flen, fnrm[1] / flen, fnrm[2] / flen];
     let in_n = [-out_n[0], -out_n[1], -out_n[2]];
+    let c = [
+        sig.centroid[0] as f64,
+        sig.centroid[1] as f64,
+        sig.centroid[2] as f64,
+    ];
     let pf = plane.to_frame();
     let dot_in = pf.normal[0] * in_n[0] + pf.normal[1] * in_n[1] + pf.normal[2] * in_n[2];
     if dot_in > 0.95 {
-        return plane;
+        let bn0 = plane.base.frame().normal;
+        let denom = bn0[0] * pf.normal[0] + bn0[1] * pf.normal[1] + bn0[2] * pf.normal[2];
+        if denom.abs() > 1e-6 {
+            let proj = (c[0] * pf.normal[0] + c[1] * pf.normal[1] + c[2] * pf.normal[2]) / denom;
+            if proj.is_finite() {
+                return PlaneRef {
+                    base: plane.base,
+                    offset_mm: proj,
+                    angle_deg: plane.angle_deg,
+                };
+            }
+        }
     }
     // Select the standard BasePlane whose normal best aligns with the inward direction `in_n`
     let mut best_base = plane.base;
@@ -111,11 +127,6 @@ fn align_plane_into_face(plane: PlaneRef, selected_face: Option<&FaceSignature>)
         }
     }
     let bn = best_base.frame().normal;
-    let c = [
-        sig.centroid[0] as f64,
-        sig.centroid[1] as f64,
-        sig.centroid[2] as f64,
-    ];
     let offset_mm = c[0] * bn[0] + c[1] * bn[1] + c[2] * bn[2];
     PlaneRef::new(best_base, offset_mm)
 }

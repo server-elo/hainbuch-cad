@@ -32,6 +32,7 @@ pub enum NewMateChoice {
     Coincident,
     Concentric,
     Distance,
+    LimitDistance,
     Angle,
     Parallel,
     Perpendicular,
@@ -45,6 +46,7 @@ impl NewMateChoice {
             NewMateChoice::Coincident => "Deckungsgleich (Coincident)",
             NewMateChoice::Concentric => "Konzentrisch (Concentric)",
             NewMateChoice::Distance => "Abstand (Distance)",
+            NewMateChoice::LimitDistance => "Grenzabstand (LimitDistance)",
             NewMateChoice::Angle => "Winkel (Angle)",
             NewMateChoice::Parallel => "Parallel",
             NewMateChoice::Perpendicular => "Senkrecht",
@@ -98,6 +100,7 @@ pub struct AssemblyWorkspaceState {
     pub mate_choice: NewMateChoice,
     pub mate_axis: MateAxis,
     pub mate_value: f64,
+    pub mate_limit_max_mm: f64,
 
     // Kinematic Motion Study Sweep inputs & latest report
     pub motion_kind: MotionKind,
@@ -154,6 +157,7 @@ impl Default for AssemblyWorkspaceState {
             mate_choice: NewMateChoice::Concentric,
             mate_axis: MateAxis::Y,
             mate_value: 20.0,
+            mate_limit_max_mm: 40.0,
             motion_kind: MotionKind::TranslateMm,
             motion_axis: MateAxis::Y,
             motion_start: 0.0,
@@ -183,9 +187,19 @@ impl AssemblyWorkspaceState {
         let b = asm.components.get(1).map(|c| c.id).unwrap_or(a);
         self.assembly = asm;
         self.assembly_out = None;
-        self.selected_comp = Some(b);
+        self.selected_comp = if self.assembly.components.is_empty() {
+            None
+        } else {
+            Some(b)
+        };
         self.mate_comp_a = a;
         self.mate_comp_b = b;
+        self.picked_face_a = None;
+        self.link_src_comp = a;
+        self.link_tgt_comp = b;
+        self.motion_report = None;
+        self.contact_result = None;
+        self.nbody_contact_result = None;
         self.fit_camera_on_next_solve = true;
     }
 
@@ -451,11 +465,7 @@ pub fn ui_assembly(
     });
 
     if need_solve {
-        let out = if state.lightweight_ldr_mode {
-            state.assembly.solve_and_build_lightweight(0.35, None)
-        } else {
-            state.assembly.solve_and_build(0.35)
-        };
+        let out = solve_assembly_with_mode(state);
         if state.fit_camera_on_next_solve {
             if let Some((bmin, bmax)) = assembly_world_bbox(&out) {
                 state.preview_camera.fit_bbox(bmin, bmax);
@@ -614,7 +624,7 @@ pub fn ui_assembly(
                                         Some(anchor_a),
                                         Some(anchor_b),
                                     );
-                                    state.assembly_out = Some(state.assembly.solve_and_build(0.35));
+                                    state.assembly_out = Some(solve_assembly_with_mode(state));
                                     state.rebuild_gpu_mesh();
                                     user_mutated = true;
                                     *status_toast = format!(
@@ -636,7 +646,10 @@ pub fn ui_assembly(
                     }
                 } else {
                     let geom_info = if pick.is_cylindrical {
-                        format!("Zylinder D={:.1} mm", 2.0 * pick.radius_mm)
+                        format!(
+                            "Zylinder D={}",
+                            active_unit_system().format_length(2.0 * pick.radius_mm)
+                        )
                     } else {
                         "Ebene".to_string()
                     };
@@ -666,7 +679,8 @@ pub fn ui_assembly(
     // Interactive Component Position / Fix Editor + Mate Creator
     let mut comp_changed = false;
     let mut remove_comp_id: Option<u32> = None;
-    let mut remove_mate_idx: Option<usize> = None;
+    let mut remove_mate_id: Option<u32> = None;
+    let mut flip_mate_id: Option<u32> = None;
     let mut remove_pattern_id: Option<u32> = None;
 
     ui.columns(2, |cols| {
@@ -705,14 +719,23 @@ pub fn ui_assembly(
                 {
                     comp_changed = true;
                 }
-                if ui.small_button("×").on_hover_text("Komponente entfernen").clicked() {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Komponente entfernen")
+                    .clicked()
+                {
                     remove_comp_id = Some(c.id);
                 }
             });
         }
 
         if let Some(sel_id) = state.selected_comp {
-            if let Some(comp) = state.assembly.components.iter_mut().find(|c| c.id == sel_id) {
+            if let Some(comp) = state
+                .assembly
+                .components
+                .iter_mut()
+                .find(|c| c.id == sel_id)
+            {
                 cols[0].separator();
                 cols[0].strong(format!("Position / Drehung: #{} {}", comp.id, comp.name));
                 cols[0].horizontal(|ui| {
@@ -744,9 +767,27 @@ pub fn ui_assembly(
                 });
                 cols[0].horizontal(|ui| {
                     ui.label("Rot (°):");
-                    comp_changed |= ui.add(egui::DragValue::new(&mut comp.rotation_deg[0]).prefix("Rx ").speed(2.0)).changed();
-                    comp_changed |= ui.add(egui::DragValue::new(&mut comp.rotation_deg[1]).prefix("Ry ").speed(2.0)).changed();
-                    comp_changed |= ui.add(egui::DragValue::new(&mut comp.rotation_deg[2]).prefix("Rz ").speed(2.0)).changed();
+                    comp_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut comp.rotation_deg[0])
+                                .prefix("Rx ")
+                                .speed(2.0),
+                        )
+                        .changed();
+                    comp_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut comp.rotation_deg[1])
+                                .prefix("Ry ")
+                                .speed(2.0),
+                        )
+                        .changed();
+                    comp_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut comp.rotation_deg[2])
+                                .prefix("Rz ")
+                                .speed(2.0),
+                        )
+                        .changed();
                 });
             }
         }
@@ -761,7 +802,10 @@ pub fn ui_assembly(
             .or_else(|| state.assembly.components.first().map(|c| c.id));
         cols[0].horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(pat_source_id.is_some(), egui::Button::new("+ Linear-Muster"))
+                .add_enabled(
+                    pat_source_id.is_some(),
+                    egui::Button::new("+ Linear-Muster"),
+                )
                 .on_hover_text("Lineares 3x-Komponentenmuster entlang +X (60 mm) erzeugen")
                 .clicked()
             {
@@ -823,6 +867,7 @@ pub fn ui_assembly(
             );
         } else {
             for pat in &state.assembly.patterns {
+                let unit = active_unit_system();
                 let desc = match pat {
                     AssemblyPattern::Linear {
                         id,
@@ -830,7 +875,10 @@ pub fn ui_assembly(
                         count_1,
                         step_1_mm,
                         ..
-                    } => format!("#{id} {name} ({count_1}x, {step_1_mm:.0} mm)"),
+                    } => format!(
+                        "#{id} {name} ({count_1}x, {})",
+                        unit.format_length(*step_1_mm)
+                    ),
                     AssemblyPattern::Circular {
                         id,
                         name,
@@ -887,6 +935,7 @@ pub fn ui_assembly(
                         NewMateChoice::Coincident,
                         NewMateChoice::Concentric,
                         NewMateChoice::Distance,
+                        NewMateChoice::LimitDistance,
                         NewMateChoice::Angle,
                         NewMateChoice::Parallel,
                         NewMateChoice::Perpendicular,
@@ -902,28 +951,86 @@ pub fn ui_assembly(
             for ax in [MateAxis::X, MateAxis::Y, MateAxis::Z] {
                 ui.selectable_value(&mut state.mate_axis, ax, format!("{ax:?}"));
             }
-            if matches!(state.mate_choice, NewMateChoice::Distance | NewMateChoice::Angle) {
-                ui.add(
-                    egui::DragValue::new(&mut state.mate_value)
-                        .prefix("Wert ")
-                        .speed(1.0),
-                );
+            match state.mate_choice {
+                NewMateChoice::Distance => {
+                    crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut state.mate_value,
+                        "Wert ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    );
+                }
+                NewMateChoice::LimitDistance => {
+                    crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut state.mate_value,
+                        "Min ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    );
+                    crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut state.mate_limit_max_mm,
+                        "Max ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    );
+                }
+                NewMateChoice::Angle => {
+                    ui.add(
+                        egui::DragValue::new(&mut state.mate_value)
+                            .prefix("Winkel ")
+                            .suffix("°")
+                            .speed(1.0),
+                    );
+                }
+                _ => {}
             }
             if ui.button("+ Mate hinzufuegen").clicked() && state.mate_comp_a != state.mate_comp_b {
                 let kind = match state.mate_choice {
-                    NewMateChoice::Coincident => MateKind::Coincident { axis: state.mate_axis, offset_mm: 0.0 },
-                    NewMateChoice::Concentric => MateKind::Concentric { axis: state.mate_axis },
-                    NewMateChoice::Distance => MateKind::Distance { axis: state.mate_axis, distance_mm: state.mate_value },
-                    NewMateChoice::Angle => MateKind::Angle { axis: state.mate_axis, angle_deg: state.mate_value },
-                    NewMateChoice::Parallel => MateKind::Parallel { axis: state.mate_axis },
-                    NewMateChoice::Perpendicular => MateKind::Perpendicular { axis: state.mate_axis },
-                    NewMateChoice::Revolute => MateKind::Revolute { axis: state.mate_axis, axial_offset_mm: 0.0 },
-                    NewMateChoice::Slider => MateKind::Slider { axis: state.mate_axis, angle_deg: 0.0 },
+                    NewMateChoice::Coincident => MateKind::Coincident {
+                        axis: state.mate_axis,
+                        offset_mm: 0.0,
+                    },
+                    NewMateChoice::Concentric => MateKind::Concentric {
+                        axis: state.mate_axis,
+                    },
+                    NewMateChoice::Distance => MateKind::Distance {
+                        axis: state.mate_axis,
+                        distance_mm: state.mate_value,
+                    },
+                    NewMateChoice::LimitDistance => MateKind::LimitDistance {
+                        axis: state.mate_axis,
+                        min_mm: state.mate_value.min(state.mate_limit_max_mm),
+                        max_mm: state.mate_value.max(state.mate_limit_max_mm),
+                    },
+                    NewMateChoice::Angle => MateKind::Angle {
+                        axis: state.mate_axis,
+                        angle_deg: state.mate_value,
+                    },
+                    NewMateChoice::Parallel => MateKind::Parallel {
+                        axis: state.mate_axis,
+                    },
+                    NewMateChoice::Perpendicular => MateKind::Perpendicular {
+                        axis: state.mate_axis,
+                    },
+                    NewMateChoice::Revolute => MateKind::Revolute {
+                        axis: state.mate_axis,
+                        axial_offset_mm: 0.0,
+                    },
+                    NewMateChoice::Slider => MateKind::Slider {
+                        axis: state.mate_axis,
+                        angle_deg: 0.0,
+                    },
                 };
                 let next_mid = state.assembly.mates.iter().map(|m| m.id).max().unwrap_or(0) + 1;
                 state.assembly.mates.push(AssemblyMate {
                     id: next_mid,
-                    name: format!("{:?} #{}-#{}", state.mate_choice, state.mate_comp_a, state.mate_comp_b),
+                    name: format!(
+                        "{:?} #{}-#{}",
+                        state.mate_choice, state.mate_comp_a, state.mate_comp_b
+                    ),
                     comp_a: state.mate_comp_a,
                     comp_b: state.mate_comp_b,
                     kind,
@@ -938,27 +1045,66 @@ pub fn ui_assembly(
         cols[1].add_space(6.0);
         if let Some(ref out) = state.assembly_out {
             cols[1].strong("Aktive Verknuepfungen & Diagnose");
-            egui::Grid::new("asm_mates_v3").striped(true).show(&mut cols[1], |ui| {
-                ui.strong("Mate");
-                ui.strong("Status");
-                ui.strong("Fehler");
-                ui.strong("");
-                ui.end_row();
-                for (i, md) in out.mate_diagnostics.iter().enumerate() {
-                    ui.label(&md.name);
-                    let (ms, mc) = match md.status {
-                        MateStatus::Satisfied => ("OK", CAD_GREEN),
-                        MateStatus::Redundant => ("Redundant", CAD_AMBER),
-                        MateStatus::Conflicting => ("Konflikt!", HAINBUCH_RED),
-                    };
-                    ui.colored_label(mc, ms);
-                    ui.label(format!("{:.3}mm/{:.1}°", md.residual_mm, md.angular_residual_deg));
-                    if ui.small_button("×").clicked() {
-                        remove_mate_idx = Some(i);
-                    }
+            let unit = active_unit_system();
+            egui::Grid::new("asm_mates_v3")
+                .striped(true)
+                .show(&mut cols[1], |ui| {
+                    ui.strong("Mate");
+                    ui.strong("Status");
+                    ui.strong("Fehler");
+                    ui.strong("");
+                    ui.strong("");
                     ui.end_row();
-                }
-            });
+                    for md in &out.mate_diagnostics {
+                        ui.label(&md.name);
+                        let (ms, mc) = match md.status {
+                            MateStatus::Satisfied => ("OK", CAD_GREEN),
+                            MateStatus::Redundant => ("Redundant", CAD_AMBER),
+                            MateStatus::Conflicting => ("Konflikt!", HAINBUCH_RED),
+                        };
+                        ui.colored_label(mc, ms);
+                        ui.label(format!(
+                            "{:.3} {}/{:.1}°",
+                            unit.display_from_mm(md.residual_mm),
+                            unit.length_suffix(),
+                            md.angular_residual_deg
+                        ));
+                        let can_flip = state
+                            .assembly
+                            .mates
+                            .iter()
+                            .find(|m| m.id == md.mate_id)
+                            .is_some_and(|m| {
+                                matches!(
+                                    m.kind,
+                                    MateKind::Coincident { .. }
+                                        | MateKind::Parallel { .. }
+                                        | MateKind::Concentric { .. }
+                                        | MateKind::Revolute { .. }
+                                        | MateKind::Slider { .. }
+                                )
+                            });
+                        if can_flip {
+                            if ui
+                                .small_button("Umkehren")
+                                .on_hover_text("Mate-Ausrichtung umkehren (Flip Alignment)")
+                                .clicked()
+                            {
+                                flip_mate_id = Some(md.mate_id);
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Mate entfernen")
+                            .clicked()
+                        {
+                            remove_mate_id = Some(md.mate_id);
+                        }
+                        ui.end_row();
+                    }
+                });
 
             // Detailed Mate Failure / Redundancy Diagnostics (cause + suggestion)
             let problem_diags: Vec<_> = out
@@ -978,7 +1124,11 @@ pub fn ui_assembly(
                                 .color(HAINBUCH_RED),
                         );
                         for d in problem_diags {
-                            let col = if d.severity == "error" { HAINBUCH_RED } else { CAD_AMBER };
+                            let col = if d.severity == "error" {
+                                HAINBUCH_RED
+                            } else {
+                                CAD_AMBER
+                            };
                             let cause = d.cause_de.replace('\u{2194}', "<->");
                             ui.colored_label(col, RichText::new(format!("- {cause}")).small());
                             if !d.suggestion_de.is_empty() {
@@ -996,14 +1146,54 @@ pub fn ui_assembly(
             cols[1].add_space(6.0);
             cols[1].strong("Kinematik-Bewegungsstudie (Kollisions- & Abstandssweep)");
             cols[1].horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut state.motion_kind, MotionKind::TranslateMm, "Linear (mm)");
-                ui.selectable_value(&mut state.motion_kind, MotionKind::RotateDeg, "Rotation (°)");
+                let len_sfx = active_unit_system().length_suffix();
+                ui.selectable_value(
+                    &mut state.motion_kind,
+                    MotionKind::TranslateMm,
+                    format!("Linear ({len_sfx})"),
+                );
+                ui.selectable_value(
+                    &mut state.motion_kind,
+                    MotionKind::RotateDeg,
+                    "Rotation (°)",
+                );
                 for ax in [MateAxis::X, MateAxis::Y, MateAxis::Z] {
                     ui.selectable_value(&mut state.motion_axis, ax, format!("{ax:?}"));
                 }
-                ui.add(egui::DragValue::new(&mut state.motion_start).prefix("Start ").speed(1.0));
-                ui.add(egui::DragValue::new(&mut state.motion_end).prefix("Ende ").speed(1.0));
-                ui.add(egui::DragValue::new(&mut state.motion_steps).prefix("Schritte ").range(2..=24));
+                if state.motion_kind == MotionKind::TranslateMm {
+                    crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut state.motion_start,
+                        "Start ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    );
+                    crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut state.motion_end,
+                        "Ende ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    );
+                } else {
+                    ui.add(
+                        egui::DragValue::new(&mut state.motion_start)
+                            .prefix("Start ")
+                            .suffix("°")
+                            .speed(1.0),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.motion_end)
+                            .prefix("Ende ")
+                            .suffix("°")
+                            .speed(1.0),
+                    );
+                }
+                ui.add(
+                    egui::DragValue::new(&mut state.motion_steps)
+                        .prefix("Schritte ")
+                        .range(2..=24),
+                );
                 let target_comp = state
                     .selected_comp
                     .and_then(|cid| state.assembly.components.iter().find(|c| c.id == cid))
@@ -1034,6 +1224,7 @@ pub fn ui_assembly(
                             state.motion_end,
                             state.motion_steps,
                         );
+                        let u = active_unit_system();
                         *status_toast = if rep.any_collision {
                             format!(
                                 "Bewegungsstudie '{}': Kollision ab {:.1} ({} Schritte, {:.0} ms)",
@@ -1044,9 +1235,9 @@ pub fn ui_assembly(
                             )
                         } else {
                             format!(
-                                "Bewegungsstudie '{}': Kollisionsfrei! Min. Abstand {:.2} mm ({:.0} ms)",
+                                "Bewegungsstudie '{}': Kollisionsfrei! Min. Abstand {} ({:.0} ms)",
                                 rep.component_name,
-                                rep.overall_min_clearance_mm.unwrap_or(0.0),
+                                u.format_length(rep.overall_min_clearance_mm.unwrap_or(0.0)),
                                 rep.elapsed_ms
                             )
                         };
@@ -1055,29 +1246,33 @@ pub fn ui_assembly(
                 }
             });
             if let Some(ref mrep) = state.motion_report {
-                let unit = match mrep.kind {
-                    MotionKind::TranslateMm => "mm",
-                    MotionKind::RotateDeg => "°",
+                let u = active_unit_system();
+                let val_txt = match mrep.kind {
+                    MotionKind::TranslateMm => {
+                        u.format_length(mrep.first_collision_value.unwrap_or(0.0))
+                    }
+                    MotionKind::RotateDeg => {
+                        format!("{:.2}°", mrep.first_collision_value.unwrap_or(0.0))
+                    }
                 };
                 if mrep.any_collision {
                     cols[1].colored_label(
                         HAINBUCH_RED,
                         format!(
-                            "Sweep '{}' ({} Frames): KOLLISION ab {:.2} {unit} | Min. Abstand {:.2} mm",
+                            "Sweep '{}' ({} Frames): KOLLISION ab {val_txt} | Min. Abstand {}",
                             mrep.component_name,
                             mrep.frames.len(),
-                            mrep.first_collision_value.unwrap_or(0.0),
-                            mrep.overall_min_clearance_mm.unwrap_or(0.0)
+                            u.format_length(mrep.overall_min_clearance_mm.unwrap_or(0.0))
                         ),
                     );
                 } else {
                     cols[1].colored_label(
                         CAD_GREEN,
                         format!(
-                            "Sweep '{}' ({} Frames): Kollisionsfrei! Min. Abstand {:.2} mm ({:.0} ms)",
+                            "Sweep '{}' ({} Frames): Kollisionsfrei! Min. Abstand {} ({:.0} ms)",
                             mrep.component_name,
                             mrep.frames.len(),
-                            mrep.overall_min_clearance_mm.unwrap_or(0.0),
+                            u.format_length(mrep.overall_min_clearance_mm.unwrap_or(0.0)),
                             mrep.elapsed_ms
                         ),
                     );
@@ -1086,146 +1281,24 @@ pub fn ui_assembly(
 
             cols[1].add_space(6.0);
             cols[1].strong("Stueckliste (BOM)");
-            egui::Grid::new("asm_bom_v3").striped(true).show(&mut cols[1], |ui| {
-                ui.strong("Pos");
-                ui.strong("Art.-Nr.");
-                ui.strong("Benennung");
-                ui.strong("Menge");
-                ui.strong("Masse");
-                ui.end_row();
-                for row in &out.bom {
-                    ui.label(format!("{}", row.item_no));
-                    ui.label(&row.part_number);
-                    ui.label(&row.name);
-                    ui.label(format!("{}x", row.quantity));
-                    ui.label(format!("{:.1} g", row.total_mass_grams));
+            egui::Grid::new("asm_bom_v3")
+                .striped(true)
+                .show(&mut cols[1], |ui| {
+                    ui.strong("Pos");
+                    ui.strong("Art.-Nr.");
+                    ui.strong("Benennung");
+                    ui.strong("Menge");
+                    ui.strong("Masse");
                     ui.end_row();
-                }
-            });
-
-            // Detailed Mate Failure / Redundancy Diagnostics (cause + suggestion)
-            let problem_diags: Vec<_> = out
-                .mate_diagnostics
-                .iter()
-                .filter(|d| d.status != MateStatus::Satisfied)
-                .collect();
-            if !problem_diags.is_empty() {
-                cols[1].add_space(4.0);
-                egui::Frame::group(cols[1].style())
-                    .fill(Color32::from_rgb(254, 248, 242))
-                    .show(&mut cols[1], |ui| {
-                        ui.label(
-                            RichText::new("Mate-Diagnose (Ursache & Loesungsvorschlag):")
-                                .strong()
-                                .small()
-                                .color(HAINBUCH_RED),
-                        );
-                        for d in problem_diags {
-                            let col = if d.severity == "error" { HAINBUCH_RED } else { CAD_AMBER };
-                            let cause = d.cause_de.replace('\u{2194}', "<->");
-                            ui.colored_label(col, RichText::new(format!("- {cause}")).small());
-                            if !d.suggestion_de.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("  Tipp: {}", d.suggestion_de))
-                                        .small()
-                                        .color(CAD_MUTED),
-                                );
-                            }
-                        }
-                    });
-            }
-
-            // Kinematic Motion Study (Sweep) Panel
-            cols[1].add_space(6.0);
-            cols[1].strong("Kinematik-Bewegungsstudie (Kollisions- & Abstandssweep)");
-            cols[1].horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut state.motion_kind, MotionKind::TranslateMm, "Linear (mm)");
-                ui.selectable_value(&mut state.motion_kind, MotionKind::RotateDeg, "Rotation (°)");
-                for ax in [MateAxis::X, MateAxis::Y, MateAxis::Z] {
-                    ui.selectable_value(&mut state.motion_axis, ax, format!("{ax:?}"));
-                }
-                ui.add(egui::DragValue::new(&mut state.motion_start).prefix("Start ").speed(1.0));
-                ui.add(egui::DragValue::new(&mut state.motion_end).prefix("Ende ").speed(1.0));
-                ui.add(egui::DragValue::new(&mut state.motion_steps).prefix("Schritte ").range(2..=24));
-                let target_comp = state
-                    .selected_comp
-                    .and_then(|cid| state.assembly.components.iter().find(|c| c.id == cid))
-                    .or_else(|| state.assembly.components.iter().find(|c| !c.fixed))
-                    .or_else(|| state.assembly.components.first());
-                if ui
-                    .add_enabled(
-                        target_comp.is_some(),
-                        egui::Button::new(
-                            RichText::new("Bewegungsstudie (Sweep)")
-                                .strong()
-                                .color(CAD_BLUE),
-                        ),
-                    )
-                    .clicked()
-                {
-                    if let Some(tc) = target_comp {
-                        let comp_id_str = tc.id.to_string();
-                        let origin = tc.translation_mm;
-                        let axis_dir = state.motion_axis.unit_vec();
-                        let rep = run_motion_study(
-                            &state.assembly,
-                            &comp_id_str,
-                            origin,
-                            axis_dir,
-                            state.motion_kind,
-                            state.motion_start,
-                            state.motion_end,
-                            state.motion_steps,
-                        );
-                        *status_toast = if rep.any_collision {
-                            format!(
-                                "Bewegungsstudie '{}': Kollision ab {:.1} ({} Schritte, {:.0} ms)",
-                                rep.component_name,
-                                rep.first_collision_value.unwrap_or(0.0),
-                                rep.frames.len(),
-                                rep.elapsed_ms
-                            )
-                        } else {
-                            format!(
-                                "Bewegungsstudie '{}': Kollisionsfrei! Min. Abstand {:.2} mm ({:.0} ms)",
-                                rep.component_name,
-                                rep.overall_min_clearance_mm.unwrap_or(0.0),
-                                rep.elapsed_ms
-                            )
-                        };
-                        state.motion_report = Some(rep);
+                    for row in &out.bom {
+                        ui.label(format!("{}", row.item_no));
+                        ui.label(&row.part_number);
+                        ui.label(&row.name);
+                        ui.label(format!("{}x", row.quantity));
+                        ui.label(unit.format_mass_grams(row.total_mass_grams));
+                        ui.end_row();
                     }
-                }
-            });
-            if let Some(ref mrep) = state.motion_report {
-                let unit = match mrep.kind {
-                    MotionKind::TranslateMm => "mm",
-                    MotionKind::RotateDeg => "°",
-                };
-                if mrep.any_collision {
-                    cols[1].colored_label(
-                        HAINBUCH_RED,
-                        format!(
-                            "Sweep '{}' ({} Frames): KOLLISION ab {:.2} {unit} | Min. Abstand {:.2} mm",
-                            mrep.component_name,
-                            mrep.frames.len(),
-                            mrep.first_collision_value.unwrap_or(0.0),
-                            mrep.overall_min_clearance_mm.unwrap_or(0.0)
-                        ),
-                    );
-                } else {
-                    cols[1].colored_label(
-                        CAD_GREEN,
-                        format!(
-                            "Sweep '{}' ({} Frames): Kollisionsfrei! Min. Abstand {:.2} mm ({:.0} ms)",
-                            mrep.component_name,
-                            mrep.frames.len(),
-                            mrep.overall_min_clearance_mm.unwrap_or(0.0),
-                            mrep.elapsed_ms
-                        ),
-                    );
-                }
-            }
+                });
 
             // Per-component DOF table
             cols[0].add_space(8.0);
@@ -1233,11 +1306,22 @@ pub fn ui_assembly(
             for c in &out.components {
                 let st = match out.dof_status.get(&c.id) {
                     Some(ComponentDofStatus::Fixed) => "Fixiert (0 DOF)".to_string(),
-                    Some(ComponentDofStatus::FullyConstrained) => "Voll bestimmt (0 DOF)".to_string(),
-                    Some(ComponentDofStatus::UnderConstrained(d)) => format!("Unterbestimmt ({d} DOF)"),
+                    Some(ComponentDofStatus::FullyConstrained) => {
+                        "Voll bestimmt (0 DOF)".to_string()
+                    }
+                    Some(ComponentDofStatus::UnderConstrained(d)) => {
+                        format!("Unterbestimmt ({d} DOF)")
+                    }
                     None => "-".to_string(),
                 };
-                cols[0].label(RichText::new(format!("- {} - {:.1} g - {st}", c.name, c.mass_grams)).small());
+                cols[0].label(
+                    RichText::new(format!(
+                        "- {} - {} - {st}",
+                        c.name,
+                        unit.format_mass_grams(c.mass_grams)
+                    ))
+                    .small(),
+                );
             }
         }
     });
@@ -1252,18 +1336,39 @@ pub fn ui_assembly(
             .assembly
             .patterns
             .retain(|p| p.source_component_id() != cid);
+        state
+            .assembly
+            .in_context_links
+            .retain(|l| l.source_comp_id != cid && l.target_comp_id != cid);
         if state.selected_comp == Some(cid) {
             state.selected_comp = None;
         }
+        if state
+            .picked_face_a
+            .as_ref()
+            .is_some_and(|pick| pick.comp_id == cid)
+        {
+            state.picked_face_a = None;
+        }
+        state.motion_report = None;
+        state.contact_result = None;
+        state.nbody_contact_result = None;
         comp_changed = true;
     }
     if let Some(pid) = remove_pattern_id {
         state.assembly.patterns.retain(|p| p.id() != pid);
         comp_changed = true;
     }
-    if let Some(mi) = remove_mate_idx {
-        if mi < state.assembly.mates.len() {
-            state.assembly.mates.remove(mi);
+    if let Some(target_mate_id) = flip_mate_id {
+        if state.assembly.flip_mate_alignment(target_mate_id) {
+            comp_changed = true;
+            *status_toast = format!("Mate #{target_mate_id}: Ausrichtung umgekehrt");
+        }
+    }
+    if let Some(target_mate_id) = remove_mate_id {
+        let before = state.assembly.mates.len();
+        state.assembly.mates.retain(|m| m.id != target_mate_id);
+        if state.assembly.mates.len() != before {
             comp_changed = true;
         }
     }
@@ -1362,14 +1467,15 @@ pub fn ui_assembly(
             let mut rm_link: Option<usize> = None;
             for (li, l) in state.assembly.in_context_links.iter().enumerate() {
                 ui.horizontal(|ui| {
+                    let u = active_unit_system();
                     ui.label(
                         RichText::new(format!(
-                            "#{}: Comp#{} ({:?}) * {:.2} + {:.2} mm -> Comp#{}.{}",
+                            "#{}: Comp#{} ({:?}) * {:.2} + {} -> Comp#{}.{}",
                             l.id,
                             l.source_comp_id,
                             l.source,
                             l.scale,
-                            l.offset_mm,
+                            u.format_length(l.offset_mm),
                             l.target_comp_id,
                             l.target_param
                         ))
@@ -1422,18 +1528,19 @@ pub fn ui_assembly(
                             "Coulomb-Reibung (mu=0.25)",
                         );
                     });
-                ui.add(
-                    egui::DragValue::new(&mut state.contact_force_y_n)
-                        .prefix("Fy ")
-                        .suffix(" N")
-                        .speed(250.0),
+                crate::ui::i18n::drag_force_n_prefixed(
+                    ui,
+                    &mut state.contact_force_y_n,
+                    "Fy ",
+                    250.0,
+                    -5_000_000.0..=5_000_000.0,
                 );
-                ui.add(
-                    egui::DragValue::new(&mut state.contact_pretension_n)
-                        .prefix("Vorspannung ")
-                        .suffix(" N")
-                        .speed(250.0)
-                        .range(0.0..=500_000.0),
+                crate::ui::i18n::drag_force_n_prefixed(
+                    ui,
+                    &mut state.contact_pretension_n,
+                    "Vorspannung ",
+                    250.0,
+                    0.0..=500_000.0,
                 );
                 if ui.button("Kontakt-FEM berechnen").clicked() {
                     if let Some(ref out) = state.assembly_out {
@@ -1472,13 +1579,14 @@ pub fn ui_assembly(
                                     2.0,
                                     state.contact_pretension_n,
                                 );
+                                let u = active_unit_system();
                                 *status_toast = match &res {
                                     Ok(cr) => format!(
-                                        "Kontakt-FEM fertig: {}/{} Paare aktiv | Fn={:.0} N | p={:.1} MPa",
+                                        "Kontakt-FEM fertig: {}/{} Paare aktiv | Fn={} | p={}",
                                         cr.active_contact_pairs,
                                         cr.total_candidate_pairs,
-                                        cr.transmitted_normal_force_n,
-                                        cr.mean_contact_pressure_mpa
+                                        u.format_force_n(cr.transmitted_normal_force_n),
+                                        u.format_stress_mpa(cr.mean_contact_pressure_mpa)
                                     ),
                                     Err(e) => format!("Kontakt-FEM Fehler: {e}"),
                                 };
@@ -1598,13 +1706,136 @@ pub fn ui_assembly(
         },
     );
     if comp_changed {
-        state.assembly_out = Some(state.assembly.solve_and_build(0.35));
+        state.assembly_out = Some(solve_assembly_with_mode(state));
         state.rebuild_gpu_mesh();
         user_mutated = true;
     }
     if user_mutated {
         state.revision = state.revision.saturating_add(1);
     }
+}
+
+fn component_pose_mat4(translation_mm: [f64; 3], rotation_deg: [f64; 3]) -> Mat4 {
+    Mat4::from_translation(Vec3::new(
+        translation_mm[0] as f32,
+        translation_mm[1] as f32,
+        translation_mm[2] as f32,
+    )) * Mat4::from_rotation_z(rotation_deg[2].to_radians() as f32)
+        * Mat4::from_rotation_y(rotation_deg[1].to_radians() as f32)
+        * Mat4::from_rotation_x(rotation_deg[0].to_radians() as f32)
+}
+
+fn transform_local_mesh_to_world(
+    lm: &RenderMesh,
+    translation_mm: [f64; 3],
+    rotation_deg: [f64; 3],
+) -> RenderMesh {
+    let model = component_pose_mat4(translation_mm, rotation_deg);
+    let rot_only = Mat4::from_rotation_z(rotation_deg[2].to_radians() as f32)
+        * Mat4::from_rotation_y(rotation_deg[1].to_radians() as f32)
+        * Mat4::from_rotation_x(rotation_deg[0].to_radians() as f32);
+    let positions: Vec<[f32; 3]> = lm
+        .positions
+        .iter()
+        .map(|&p| model.transform_point3(Vec3::from_array(p)).to_array())
+        .collect();
+    let normals: Vec<[f32; 3]> = lm
+        .normals
+        .iter()
+        .map(|&n| {
+            rot_only
+                .transform_vector3(Vec3::from_array(n))
+                .normalize_or_zero()
+                .to_array()
+        })
+        .collect();
+    let edge_positions: Vec<[f32; 3]> = lm
+        .edge_positions
+        .iter()
+        .map(|&p| model.transform_point3(Vec3::from_array(p)).to_array())
+        .collect();
+    let faces = lm
+        .faces
+        .iter()
+        .map(|f| {
+            let mut wf = f.clone();
+            wf.centroid = model
+                .transform_point3(Vec3::from_array(f.centroid))
+                .to_array();
+            wf.axis_origin = model
+                .transform_point3(Vec3::from_array(f.axis_origin))
+                .to_array();
+            wf.normal = rot_only
+                .transform_vector3(Vec3::from_array(f.normal))
+                .normalize_or_zero()
+                .to_array();
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for cx in [f.bbox_min[0], f.bbox_max[0]] {
+                for cy in [f.bbox_min[1], f.bbox_max[1]] {
+                    for cz in [f.bbox_min[2], f.bbox_max[2]] {
+                        let wp = model.transform_point3(Vec3::new(cx, cy, cz));
+                        bmin = bmin.min(wp);
+                        bmax = bmax.max(wp);
+                    }
+                }
+            }
+            wf.bbox_min = bmin.to_array();
+            wf.bbox_max = bmax.to_array();
+            wf
+        })
+        .collect();
+    let edges = lm
+        .edges
+        .iter()
+        .map(|e| {
+            let mut we = e.clone();
+            we.midpoint = model
+                .transform_point3(Vec3::from_array(e.midpoint))
+                .to_array();
+            we.tangent = rot_only
+                .transform_vector3(Vec3::from_array(e.tangent))
+                .normalize_or_zero()
+                .to_array();
+            we
+        })
+        .collect();
+    RenderMesh {
+        positions,
+        normals,
+        vert_face_ids: lm.vert_face_ids.clone(),
+        indices: lm.indices.clone(),
+        edge_positions,
+        edge_segment_ids: lm.edge_segment_ids.clone(),
+        faces,
+        edges,
+    }
+}
+
+/// Ensures every component in `out` has a populated world-space `comp.mesh` (transforming from
+/// `comp.local_mesh` whenever `comp.mesh` is empty in Lightweight LDR mode) so 3D picking,
+/// 3D mate inference (`infer_mate_from_picked_faces`), and wireframe display work identically.
+pub fn ensure_component_world_meshes(out: &mut AssemblyBuildOutput) {
+    for comp in &mut out.components {
+        if comp.mesh.positions.is_empty() {
+            if let Some(ref lm) = comp.local_mesh {
+                if !lm.positions.is_empty() {
+                    comp.mesh =
+                        transform_local_mesh_to_world(lm, comp.translation_mm, comp.rotation_deg);
+                }
+            }
+        }
+    }
+}
+
+fn solve_assembly_with_mode(state: &AssemblyWorkspaceState) -> AssemblyBuildOutput {
+    let mut out = if state.lightweight_ldr_mode {
+        state.assembly.solve_and_build_lightweight(0.35, None)
+    } else {
+        state.assembly.solve_and_build(0.35)
+    };
+    ensure_component_world_meshes(&mut out);
+    out
 }
 
 fn component_color32(rgb: [f32; 3]) -> Color32 {
@@ -1695,50 +1926,117 @@ pub fn pick_assembly_face_ray(
     let mut best: Option<AssemblyFacePick> = None;
 
     for comp in &out.components {
-        let pos = &comp.mesh.positions;
-        if pos.is_empty() || comp.mesh.indices.len() < 3 {
-            continue;
-        }
-        for tri in comp.mesh.indices.as_chunks::<3>().0 {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
+        if !comp.mesh.positions.is_empty() && comp.mesh.indices.len() >= 3 {
+            let pos = &comp.mesh.positions;
+            for tri in comp.mesh.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
+                    continue;
+                }
+                let v0 = Vec3::from_array(pos[i0]);
+                let v1 = Vec3::from_array(pos[i1]);
+                let v2 = Vec3::from_array(pos[i2]);
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let h = dir.cross(e2);
+                let a = e1.dot(h);
+                if a.abs() < 1e-7 {
+                    continue;
+                }
+                let f = 1.0 / a;
+                let s = ray_origin - v0;
+                let u = f * s.dot(h);
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let v = f * dir.dot(q);
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = f * e2.dot(q);
+                if t > 1e-4 && t < best_t {
+                    best_t = t;
+                    let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
+                    let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
+                    let hit_pt = ray_origin + dir * t;
+                    best = Some(AssemblyFacePick {
+                        comp_id: comp.id,
+                        comp_name: comp.name.clone(),
+                        face_id: fid,
+                        world_point: fmeta.map(|fm| fm.centroid).unwrap_or(hit_pt.to_array()),
+                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
+                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
+                    });
+                }
+            }
+        } else if let Some(ref lm) = comp.local_mesh {
+            // Lightweight LDR fallback when `comp.mesh` was left empty and only `local_mesh` is populated:
+            // transform the world ray into component-local space!
+            let pos = &lm.positions;
+            if pos.is_empty() || lm.indices.len() < 3 {
                 continue;
             }
-            let v0 = Vec3::from_array(pos[i0]);
-            let v1 = Vec3::from_array(pos[i1]);
-            let v2 = Vec3::from_array(pos[i2]);
-            let e1 = v1 - v0;
-            let e2 = v2 - v0;
-            let h = dir.cross(e2);
-            let a = e1.dot(h);
-            if a.abs() < 1e-7 {
+            let model = component_pose_mat4(comp.translation_mm, comp.rotation_deg);
+            let inv_model = model.inverse();
+            let local_origin = inv_model.transform_point3(ray_origin);
+            let local_dir = inv_model.transform_vector3(dir).normalize_or_zero();
+            if local_dir.length_squared() < 0.5 {
                 continue;
             }
-            let f = 1.0 / a;
-            let s = ray_origin - v0;
-            let u = f * s.dot(h);
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let q = s.cross(e1);
-            let v = f * dir.dot(q);
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = f * e2.dot(q);
-            if t > 1e-4 && t < best_t {
-                best_t = t;
-                let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
-                let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
-                let hit_pt = ray_origin + dir * t;
-                best = Some(AssemblyFacePick {
-                    comp_id: comp.id,
-                    comp_name: comp.name.clone(),
-                    face_id: fid,
-                    world_point: fmeta.map(|fm| fm.centroid).unwrap_or(hit_pt.to_array()),
-                    is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
-                    radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
-                });
+            for tri in lm.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
+                    continue;
+                }
+                let v0 = Vec3::from_array(pos[i0]);
+                let v1 = Vec3::from_array(pos[i1]);
+                let v2 = Vec3::from_array(pos[i2]);
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let h = local_dir.cross(e2);
+                let a = e1.dot(h);
+                if a.abs() < 1e-7 {
+                    continue;
+                }
+                let f = 1.0 / a;
+                let s = local_origin - v0;
+                let u = f * s.dot(h);
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let v = f * local_dir.dot(q);
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let local_t = f * e2.dot(q);
+                if local_t <= 1e-4 {
+                    continue;
+                }
+                let local_hit = local_origin + local_dir * local_t;
+                let world_hit = model.transform_point3(local_hit);
+                let world_t = (world_hit - ray_origin).dot(dir);
+                if world_t > 1e-4 && world_t < best_t {
+                    best_t = world_t;
+                    let fid = lm.vert_face_ids.get(i0).copied().unwrap_or(0);
+                    let fmeta = lm.faces.iter().find(|fm| fm.id == fid);
+                    let world_pt = fmeta
+                        .map(|fm| {
+                            model
+                                .transform_point3(Vec3::from_array(fm.centroid))
+                                .to_array()
+                        })
+                        .unwrap_or(world_hit.to_array());
+                    best = Some(AssemblyFacePick {
+                        comp_id: comp.id,
+                        comp_name: comp.name.clone(),
+                        face_id: fid,
+                        world_point: world_pt,
+                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
+                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
+                    });
+                }
             }
         }
     }
@@ -1948,5 +2246,72 @@ mod tests {
         assert!(hit.face_id > 0);
         assert!(hit.radius_mm >= 0.0);
         let _ = hit.is_cylindrical;
+    }
+
+    #[test]
+    fn assembly_ldr_picking_mate_flip_delete_by_id_and_cleanup_work() {
+        let mut ws = AssemblyWorkspaceState::default();
+        ws.load_assembly(AssemblyDocument::sample_hainbuch_chuck_assembly());
+        ws.lightweight_ldr_mode = true;
+
+        // 1. Lightweight LDR solve populates local_mesh; ray-picking still hits components cleanly!
+        let ldr_out = ws.assembly.solve_and_build_lightweight(0.45, None);
+        let c0 = &ldr_out.components[0];
+        assert!(c0.local_mesh.is_some());
+        let lm = c0.local_mesh.as_ref().unwrap();
+        let local_target = lm
+            .faces
+            .first()
+            .map(|f| Vec3::from_array(f.centroid))
+            .unwrap_or(Vec3::ZERO);
+        let model = Mat4::from_translation(Vec3::new(
+            c0.translation_mm[0] as f32,
+            c0.translation_mm[1] as f32,
+            c0.translation_mm[2] as f32,
+        )) * Mat4::from_rotation_z(c0.rotation_deg[2].to_radians() as f32)
+            * Mat4::from_rotation_y(c0.rotation_deg[1].to_radians() as f32)
+            * Mat4::from_rotation_x(c0.rotation_deg[0].to_radians() as f32);
+        let world_target = model.transform_point3(local_target);
+        let origin = world_target + Vec3::new(0.0, 0.0, 300.0);
+        let dir = (world_target - origin).normalize();
+        let ldr_hit =
+            pick_assembly_face_ray(&ldr_out, origin, dir).expect("LDR ray pick via local_mesh");
+        assert!(ldr_hit.face_id > 0);
+
+        // Also verify ensure_component_world_meshes populates comp.mesh for wireframe & picking
+        let mut populated_ldr = ldr_out;
+        ensure_component_world_meshes(&mut populated_ldr);
+        assert!(!populated_ldr.components[0].mesh.positions.is_empty());
+
+        // 2. Flip mate alignment & delete mate by mate.id (not diagnostic row index)
+        if let Some(coinc_id) = ws
+            .assembly
+            .mates
+            .iter()
+            .find(|m| {
+                matches!(
+                    m.kind,
+                    MateKind::Coincident { .. } | MateKind::Parallel { .. }
+                )
+            })
+            .map(|m| m.id)
+        {
+            assert!(ws.assembly.flip_mate_alignment(coinc_id));
+            let before_cnt = ws.assembly.mates.len();
+            ws.assembly.mates.retain(|m| m.id != coinc_id);
+            assert_eq!(ws.assembly.mates.len(), before_cnt - 1);
+            assert!(ws.assembly.mates.iter().all(|m| m.id != coinc_id));
+        }
+
+        // 3. load_assembly cleans up stale picked_face_a, motion_report, contact_result, nbody_contact_result
+        ws.picked_face_a = Some(ldr_hit);
+        ws.contact_result = Some(Err("stale".into()));
+        ws.nbody_contact_result = Some(Err("stale".into()));
+        ws.load_assembly(AssemblyDocument::empty("FrischeBaugruppe"));
+        assert!(ws.picked_face_a.is_none());
+        assert!(ws.assembly.in_context_links.is_empty());
+        assert!(ws.motion_report.is_none());
+        assert!(ws.contact_result.is_none());
+        assert!(ws.nbody_contact_result.is_none());
     }
 }

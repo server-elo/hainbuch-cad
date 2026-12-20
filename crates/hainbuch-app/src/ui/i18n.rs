@@ -102,8 +102,38 @@ impl UnitSystem {
     /// Formats a force given in Newtons into `N` (`MMGS`) or `lbf` (`IPS`, `1 N = 0.22480894 lbf`).
     pub fn format_force_n(self, n: f64) -> String {
         match self {
-            UnitSystem::Mm => format!("{n:.1} N"),
-            UnitSystem::Inch => format!("{:.2} lbf", n * 0.22480894),
+            UnitSystem::Mm => format!("{n:.1} {}", self.force_suffix()),
+            UnitSystem::Inch => {
+                format!(
+                    "{:.2} {}",
+                    self.display_force_from_n(n),
+                    self.force_suffix()
+                )
+            }
+        }
+    }
+
+    /// Force unit suffix (`"N"` or `"lbf"`).
+    pub fn force_suffix(self) -> &'static str {
+        match self {
+            UnitSystem::Mm => "N",
+            UnitSystem::Inch => "lbf",
+        }
+    }
+
+    /// Converts canonical Newtons (`N`) to display value in this unit system (`N` or `lbf`).
+    pub fn display_force_from_n(self, n: f64) -> f64 {
+        match self {
+            UnitSystem::Mm => n,
+            UnitSystem::Inch => n * 0.2248089431,
+        }
+    }
+
+    /// Converts a user-entered force value in this unit system back to canonical Newtons (`N`).
+    pub fn force_to_n(self, display_val: f64) -> f64 {
+        match self {
+            UnitSystem::Mm => display_val,
+            UnitSystem::Inch => display_val / 0.2248089431,
         }
     }
 
@@ -379,6 +409,77 @@ pub fn drag_length_mm_precision(
     let resp = ui.add(dv);
     if resp.changed() {
         *mm = unit.to_mm(disp);
+    }
+    resp
+}
+
+/// Parses a user-typed force string (`"500 N"`, `"100 lbf"`, `"2.5 kN"`, or bare number in `default_unit`)
+/// into canonical Newtons (`N`).
+pub fn parse_force_to_n(raw: &str, default_unit: UnitSystem) -> Option<f64> {
+    let s = raw.trim().replace(',', ".");
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (num_part, factor_to_n) = if let Some(p) = lower.strip_suffix("lbf") {
+        (p.trim(), 1.0 / 0.2248089431)
+    } else if let Some(p) = lower.strip_suffix("kn") {
+        (p.trim(), 1000.0)
+    } else if let Some(p) = lower.strip_suffix('n') {
+        (p.trim(), 1.0)
+    } else {
+        (lower.as_str(), default_unit.force_to_n(1.0))
+    };
+    let val: f64 = num_part.parse().ok()?;
+    let n = val * factor_to_n;
+    n.is_finite().then_some(n)
+}
+
+/// Bidirectional unit-aware force `egui::DragValue` (`N` in MMGS, `lbf` in IPS) storing canonical Newtons.
+pub fn drag_force_n_prefixed(
+    ui: &mut egui::Ui,
+    force_n: &mut f64,
+    prefix: &str,
+    speed_n: f64,
+    range_n: RangeInclusive<f64>,
+) -> egui::Response {
+    let unit = active_unit_system();
+    let f = unit.display_force_from_n(1.0);
+    let mut disp = unit.display_force_from_n(*force_n);
+    let min_d = *range_n.start() * f;
+    let max_d = *range_n.end() * f;
+    let speed_d = (speed_n * f).max(1e-4);
+    let suffix = match unit {
+        UnitSystem::Mm => " N",
+        UnitSystem::Inch => " lbf",
+    };
+    let decimals = match unit {
+        UnitSystem::Mm => 1,
+        UnitSystem::Inch => 2,
+    };
+    let prefix_owned = prefix.trim().to_string();
+    let mut dv = egui::DragValue::new(&mut disp)
+        .speed(speed_d)
+        .range(min_d..=max_d)
+        .fixed_decimals(decimals)
+        .suffix(suffix)
+        .update_while_editing(false)
+        .custom_parser(move |text| {
+            let cleaned = if !prefix_owned.is_empty() {
+                text.trim()
+                    .strip_prefix(prefix_owned.as_str())
+                    .unwrap_or(text)
+            } else {
+                text
+            };
+            parse_force_to_n(cleaned, unit).map(|parsed_n| unit.display_force_from_n(parsed_n))
+        });
+    if !prefix.is_empty() {
+        dv = dv.prefix(prefix);
+    }
+    let resp = ui.add(dv);
+    if resp.changed() {
+        *force_n = unit.force_to_n(disp);
     }
     resp
 }

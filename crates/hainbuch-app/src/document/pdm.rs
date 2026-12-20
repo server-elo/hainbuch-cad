@@ -205,8 +205,31 @@ pub fn init_pdm_repo(dir: &Path) -> Result<String, String> {
     ))
 }
 
+/// Inspects Git-PDM state for an optional active document path (`ctrl.current_file`).
+/// When `current_file` is `None` (unsaved part), returns `"Bitte Bauteil zuerst speichern"`
+/// without executing repo-wide `git log` on `current_dir`.
+pub fn inspect_pdm_for_optional_file(current_file: Option<&Path>, limit: usize) -> PdmRepoStatus {
+    match current_file {
+        Some(path) if path.is_file() => inspect_pdm_for_file(path, limit),
+        _ => PdmRepoStatus {
+            is_git_repo: false,
+            branch: String::new(),
+            revisions: Vec::new(),
+            last_error: Some("Bitte Bauteil zuerst speichern".into()),
+        },
+    }
+}
+
 /// Inspects Git-PDM branch and revision history (up to `limit` commits) for `file_path`.
 pub fn inspect_pdm_for_file(file_path: &Path, limit: usize) -> PdmRepoStatus {
+    if !file_path.is_file() {
+        return PdmRepoStatus {
+            is_git_repo: false,
+            branch: String::new(),
+            revisions: Vec::new(),
+            last_error: Some("Bitte Bauteil zuerst speichern".into()),
+        };
+    }
     let Some(root) = repo_root_for(file_path) else {
         return PdmRepoStatus::default();
     };
@@ -216,39 +239,27 @@ pub fn inspect_pdm_for_file(file_path: &Path, limit: usize) -> PdmRepoStatus {
 
     let lim_str = format!("-n{}", limit.clamp(1, 50));
 
-    let log_res = if file_path.is_file() {
-        match resolve_repo_relative_path(&root, file_path) {
-            Ok(rel_str) => run_git(
-                &root,
-                &[
-                    "log",
-                    "--follow",
-                    &lim_str,
-                    "--pretty=format:%h%x1f%H%x1f%ad%x1f%s%x1f%D",
-                    "--date=short",
-                    "--",
-                    &rel_str,
-                ],
-            ),
-            Err(e) => {
-                return PdmRepoStatus {
-                    is_git_repo: true,
-                    branch,
-                    revisions: Vec::new(),
-                    last_error: Some(e),
-                };
-            }
-        }
-    } else {
-        run_git(
+    let log_res = match resolve_repo_relative_path(&root, file_path) {
+        Ok(rel_str) => run_git(
             &root,
             &[
                 "log",
+                "--follow",
                 &lim_str,
                 "--pretty=format:%h%x1f%H%x1f%ad%x1f%s%x1f%D",
                 "--date=short",
+                "--",
+                &rel_str,
             ],
-        )
+        ),
+        Err(e) => {
+            return PdmRepoStatus {
+                is_git_repo: true,
+                branch,
+                revisions: Vec::new(),
+                last_error: Some(e),
+            };
+        }
     };
 
     let mut revisions = Vec::new();
@@ -508,5 +519,23 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_part_pdm_status_prompts_to_save_without_scanning_repo_directory() {
+        let st_none = inspect_pdm_for_optional_file(None, 25);
+        assert!(!st_none.is_git_repo);
+        assert!(st_none.revisions.is_empty());
+        assert_eq!(
+            st_none.last_error.as_deref(),
+            Some("Bitte Bauteil zuerst speichern")
+        );
+
+        // Passing a directory instead of a saved file must also return the clean save prompt
+        let st_dir = inspect_pdm_for_file(&std::env::temp_dir(), 25);
+        assert_eq!(
+            st_dir.last_error.as_deref(),
+            Some("Bitte Bauteil zuerst speichern")
+        );
     }
 }

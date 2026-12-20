@@ -312,19 +312,8 @@ pub(crate) fn extrude_profiles_nested(
     depth: f64,
     symmetric: bool,
 ) -> (Vec<(BrepSolid, crate::tnp::TnpRegistry)>, Vec<KernelError>) {
-    if profiles.len() <= 1 {
-        let mut solids = Vec::new();
-        let mut errs = Vec::new();
-        for prof in profiles {
-            match extrude_profile(frame, prof, depth, symmetric) {
-                Ok(s) => {
-                    let tnp = crate::tnp::TnpRegistry::from_generated_solid(feat_id, &s);
-                    solids.push((s, tnp));
-                }
-                Err(e) => errs.push(e),
-            }
-        }
-        return (solids, errs);
+    if profiles.is_empty() {
+        return (Vec::new(), Vec::new());
     }
 
     let n = profiles.len();
@@ -334,6 +323,25 @@ pub(crate) fn extrude_profiles_nested(
         .iter()
         .map(|p| polygon_has_self_intersection(p))
         .collect();
+
+    if n == 1 {
+        if self_intersecting[0] {
+            return (
+                Vec::new(),
+                vec![KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message: "Geschlossenes 2D-Profil #0 ist selbstueberschneidend und kann nicht sauber extrudiert werden".to_string(),
+                }],
+            );
+        }
+        return match extrude_profile(frame, &profiles[0], depth, symmetric) {
+            Ok(s) => {
+                let tnp = crate::tnp::TnpRegistry::from_generated_solid(feat_id, &s);
+                (vec![(s, tnp)], Vec::new())
+            }
+            Err(e) => (Vec::new(), vec![e]),
+        };
+    }
 
     let mut nesting_depth = vec![0usize; n];
     let mut immediate_parent: Vec<Option<usize>> = vec![None; n];

@@ -240,6 +240,73 @@ fn resolve_within_single_root(
     Ok(cur)
 }
 
+fn validate_existing_dir_no_escaping_symlinks(dir: &Path, canon_root: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("Failed to inspect directory '{}': {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("Failed to read entry inside '{}': {e}", dir.display()))?;
+        let entry_path = entry.path();
+        let meta = std::fs::symlink_metadata(&entry_path)
+            .map_err(|e| format!("Failed to stat '{}': {e}", entry_path.display()))?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(&entry_path).map_err(|_| {
+                format!(
+                    "Symlink '{}' is dangling or unreadable inside companion output directory",
+                    entry_path.display()
+                )
+            })?;
+            if !target.starts_with(canon_root) {
+                return Err(format!(
+                    "Symlink '{}' inside companion directory escapes workspace root '{}'",
+                    entry_path.display(),
+                    canon_root.display()
+                ));
+            }
+            return Err(format!(
+                "Symlink '{}' is not permitted inside URDF companion meshes directory",
+                entry_path.display()
+            ));
+        }
+        if meta.is_dir() {
+            let canon_sub = std::fs::canonicalize(&entry_path).map_err(|e| {
+                format!(
+                    "Failed to canonicalize subdirectory '{}': {e}",
+                    entry_path.display()
+                )
+            })?;
+            if !canon_sub.starts_with(canon_root) {
+                return Err(format!(
+                    "Subdirectory '{}' escapes workspace root '{}'",
+                    entry_path.display(),
+                    canon_root.display()
+                ));
+            }
+            validate_existing_dir_no_escaping_symlinks(&canon_sub, canon_root)?;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_urdf_ident_for_sandbox(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == ' ' || ch == '.' || ch == '/') && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("l_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
 /// Structured outcome of a single agent tool call.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
@@ -395,6 +462,87 @@ impl AgentSession {
             raw,
             self.hcproj_temp_dir.as_ref().map(|d| d.path()),
         )
+    }
+
+    /// Validates and resolves an output filesystem path strictly against `self.workspace_root`
+    /// when set (never permitting writes into temporary `.hcproj` extraction directories).
+    /// Rejects NUL bytes, `..` traversal escaping the root, dangling symlinks, and symlinks escaping the canonical root.
+    pub fn resolve_sandboxed_output_path(&self, raw: &str) -> Result<PathBuf, String> {
+        self.resolve_sandboxed_path_with_extra_root(raw, None)
+    }
+
+    /// Validates a URDF output path and its companion `<parent>/<stem>_meshes` directory
+    /// (including any pre-existing directory entries inside `<stem>_meshes`) against `self.workspace_root`.
+    fn validate_urdf_output_and_meshes_sandbox(
+        &self,
+        raw_urdf_path: &str,
+    ) -> Result<PathBuf, String> {
+        let urdf_path = self.resolve_sandboxed_output_path(raw_urdf_path)?;
+        if std::fs::symlink_metadata(&urdf_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Symlink '{}' is not permitted for URDF output target",
+                urdf_path.display()
+            ));
+        }
+        let parent_dir = urdf_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = urdf_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hainbuch_robot");
+        let sanitized_meshes_rel =
+            format!("{}_meshes", sanitize_urdf_ident_for_sandbox(stem, "robot"));
+        let raw_meshes_rel = format!("{stem}_meshes");
+
+        let mut candidate_dirs = vec![parent_dir.join(&sanitized_meshes_rel)];
+        if raw_meshes_rel != sanitized_meshes_rel {
+            candidate_dirs.push(parent_dir.join(&raw_meshes_rel));
+        }
+
+        let canon_root_opt = match self.workspace_root {
+            Some(ref root) => Some(std::fs::canonicalize(root).map_err(|e| {
+                format!(
+                    "Workspace root '{}' cannot be resolved: {e}",
+                    root.display()
+                )
+            })?),
+            None => None,
+        };
+
+        for meshes_dir in candidate_dirs {
+            if std::fs::symlink_metadata(&meshes_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!(
+                    "Companion URDF meshes directory '{}' cannot be a symlink",
+                    meshes_dir.display()
+                ));
+            }
+            let meshes_str = meshes_dir.to_str().ok_or_else(|| {
+                "Invalid non-UTF-8 URDF companion meshes directory path".to_string()
+            })?;
+            let resolved_meshes = self.resolve_sandboxed_output_path(meshes_str)?;
+            if resolved_meshes.exists() {
+                if let Some(ref canon_root) = canon_root_opt {
+                    let canon_meshes = std::fs::canonicalize(&resolved_meshes).map_err(|e| {
+                        format!(
+                            "Failed to canonicalize companion URDF meshes directory '{}': {e}",
+                            resolved_meshes.display()
+                        )
+                    })?;
+                    if !canon_meshes.starts_with(canon_root) {
+                        return Err(format!(
+                            "Companion URDF meshes directory '{}' escapes workspace root '{}'",
+                            resolved_meshes.display(),
+                            canon_root.display()
+                        ));
+                    }
+                    validate_existing_dir_no_escaping_symlinks(&canon_meshes, canon_root)?;
+                }
+            }
+        }
+
+        Ok(urdf_path)
     }
 
     fn resolve_sandboxed_path_with_extra_root(
@@ -740,6 +888,23 @@ impl AgentSession {
     where
         F: FnOnce(&mut PartDocument) -> Result<(Option<FeatureId>, Value), String>,
     {
+        self.run_transactional_with_commit_hook(dry_run, auto_rollback, mutate, |_| Ok(()))
+    }
+
+    /// Helper: executes a transactional mutation on `self.doc` with a pre-commit side-effect hook
+    /// (such as writing companion DXF/SVG exports). If `before_commit` fails, neither `self.doc`
+    /// nor `self.history` (undo/redo stacks) is modified.
+    fn run_transactional_with_commit_hook<F, B>(
+        &mut self,
+        dry_run: bool,
+        auto_rollback: bool,
+        mutate: F,
+        before_commit: B,
+    ) -> Result<(Option<FeatureId>, Value), ToolResult>
+    where
+        F: FnOnce(&mut PartDocument) -> Result<(Option<FeatureId>, Value), String>,
+        B: FnOnce(&RebuildOutput) -> Result<(), ToolResult>,
+    {
         let prev_doc = self.doc.clone();
         let prev_err_count = self
             .last_build
@@ -845,6 +1010,11 @@ impl AgentSession {
             ));
         }
 
+        if let Err(hook_err) = before_commit(&test_out) {
+            self.cache.clear();
+            return Err(hook_err);
+        }
+
         self.history.push(prev_doc);
         self.doc = working;
         self.last_build = test_out;
@@ -887,7 +1057,7 @@ impl AgentSession {
             } else {
                 return ToolResult::err(
                     format!("Unknown material '{mat_str}'"),
-                    json!({ "valid": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM"] }),
+                    json!({ "valid": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM", "CFRP", "Inconel718", "AZ91D", "CCMR", "Rubber"] }),
                 );
             }
         } else {
@@ -1038,10 +1208,14 @@ impl AgentSession {
     // Tool 3: cad_save
     // -------------------------------------------------------------------------
     fn tool_save(&mut self, args: &Value) -> ToolResult {
-        let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+        let Some(path_str) = args
+            .get("path")
+            .or_else(|| args.get("output_path"))
+            .and_then(|v| v.as_str())
+        else {
             return ToolResult::err("Missing required 'path' string", json!({}));
         };
-        let path = match self.resolve_sandboxed_path(path_str) {
+        let path = match self.resolve_sandboxed_output_path(path_str) {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
         };
@@ -1274,6 +1448,7 @@ impl AgentSession {
             "offset_angle" => {
                 let base = parse_base_plane(
                     args.get("base_plane")
+                        .or_else(|| args.get("plane"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("top"),
                 )
@@ -1338,9 +1513,11 @@ impl AgentSession {
             "midplane_between_faces" => {
                 let (Some(f1), Some(f2)) = (
                     args.get("face1_id")
+                        .or_else(|| args.get("face_a"))
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u32),
                     args.get("face2_id")
+                        .or_else(|| args.get("face_b"))
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u32),
                 ) else {
@@ -2033,15 +2210,32 @@ impl AgentSession {
                 })
                 .map(|f| f.id)
         };
-        let get_plane_ref = |key: &str| -> PlaneRef {
-            let base = parse_base_plane(args.get(key).and_then(|v| v.as_str()).unwrap_or("top"))
-                .unwrap_or(BasePlane::Top);
-            let offset = args
-                .get("offset_mm")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            PlaneRef::new(base, offset)
+        let get_plane_ref_with_fallback = |primary: &str, secondary: Option<&str>| -> PlaneRef {
+            let val = args
+                .get(primary)
+                .or_else(|| secondary.and_then(|s| args.get(s)));
+            if let Some(obj) = val.and_then(|v| v.as_object()) {
+                let base =
+                    parse_base_plane(obj.get("base").and_then(|v| v.as_str()).unwrap_or("top"))
+                        .unwrap_or(BasePlane::Top);
+                let offset = obj
+                    .get("offset_mm")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| args.get("offset_mm").and_then(|v| v.as_f64()))
+                    .unwrap_or(0.0);
+                let angle = obj.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                PlaneRef::with_angle(base, offset, angle)
+            } else {
+                let base = parse_base_plane(val.and_then(|v| v.as_str()).unwrap_or("top"))
+                    .unwrap_or(BasePlane::Top);
+                let offset = args
+                    .get("offset_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                PlaneRef::new(base, offset)
+            }
         };
+        let get_plane_ref = |key: &str| -> PlaneRef { get_plane_ref_with_fallback(key, None) };
         let collect_edge_sigs = |ids: &[u32]| -> Vec<EdgeSignature> {
             ids.iter()
                 .filter_map(|&id| {
@@ -2234,6 +2428,7 @@ impl AgentSession {
                     .ok_or("circular_hole_pattern requires 'bolt_circle_dia_mm'")?,
                 hole_dia_mm: args
                     .get("hole_dia_mm")
+                    .or_else(|| args.get("diameter_mm"))
                     .and_then(|v| v.as_f64())
                     .ok_or("circular_hole_pattern requires 'hole_dia_mm'")?,
                 count: args
@@ -2270,6 +2465,7 @@ impl AgentSession {
                 let edge_signatures = collect_edge_sigs(&edge_ids);
                 let distance_mm = args
                     .get("distance_mm")
+                    .or_else(|| args.get("dist_mm"))
                     .and_then(|v| v.as_f64())
                     .ok_or("chamfer requires 'distance_mm'")?;
                 Ok(FeatureKind::Chamfer {
@@ -2283,12 +2479,14 @@ impl AgentSession {
                 let edge_signatures = collect_edge_sigs(&edge_ids);
                 let dist1_mm = args
                     .get("dist1_mm")
+                    .or_else(|| args.get("d1_mm"))
                     .and_then(|v| v.as_f64())
-                    .ok_or("asymmetric_chamfer requires 'dist1_mm'")?;
+                    .ok_or("asymmetric_chamfer requires 'dist1_mm' (or 'd1_mm')")?;
                 let dist2_mm = args
                     .get("dist2_mm")
+                    .or_else(|| args.get("d2_mm"))
                     .and_then(|v| v.as_f64())
-                    .ok_or("asymmetric_chamfer requires 'dist2_mm'")?;
+                    .ok_or("asymmetric_chamfer requires 'dist2_mm' (or 'd2_mm')")?;
                 Ok(FeatureKind::AsymmetricChamfer {
                     edge_ids,
                     edge_signatures,
@@ -2365,10 +2563,23 @@ impl AgentSession {
                     ruled: args.get("ruled").and_then(|v| v.as_bool()).unwrap_or(false),
                 })
             }
-            "mirror_body" => Ok(FeatureKind::MirrorBody {
-                plane: get_plane_ref("plane"),
-                fuse: args.get("fuse").and_then(|v| v.as_bool()).unwrap_or(true),
-            }),
+            "mirror_body" | "mirror" => {
+                if let Some(raw_pl) = args
+                    .get("mirror_plane")
+                    .or_else(|| args.get("plane"))
+                    .and_then(|v| v.as_str())
+                {
+                    if parse_base_plane(raw_pl).is_none() {
+                        return Err(format!(
+                            "Unknown mirror plane '{raw_pl}' (expected front|back|top|bottom|right|left)"
+                        ));
+                    }
+                }
+                Ok(FeatureKind::MirrorBody {
+                    plane: get_plane_ref_with_fallback("mirror_plane", Some("plane")),
+                    fuse: args.get("fuse").and_then(|v| v.as_bool()).unwrap_or(true),
+                })
+            }
             "sweep_pipe" => {
                 let spine_sketch_3d_id = args
                     .get("spine_sketch_3d_id")
@@ -2405,12 +2616,17 @@ impl AgentSession {
                 let mut sketch = Sketch3D::new();
                 if let Some(lines) = args.get("lines").and_then(|v| v.as_array()) {
                     for (idx, line) in lines.iter().enumerate() {
-                        let start = parse_vec3_opt(line.get("start")).ok_or_else(|| {
+                        let start = parse_vec3_opt(
+                            line.get("start").or_else(|| line.get("start_mm")),
+                        )
+                        .ok_or_else(|| {
                             format!("sketch_3d.lines[{idx}] requires 'start': [x,y,z]")
                         })?;
-                        let end = parse_vec3_opt(line.get("end")).ok_or_else(|| {
-                            format!("sketch_3d.lines[{idx}] requires 'end': [x,y,z]")
-                        })?;
+                        let end =
+                            parse_vec3_opt(line.get("end").or_else(|| line.get("end_mm")))
+                                .ok_or_else(|| {
+                                    format!("sketch_3d.lines[{idx}] requires 'end': [x,y,z]")
+                                })?;
                         let construction = line
                             .get("construction")
                             .and_then(|v| v.as_bool())
@@ -2483,26 +2699,40 @@ impl AgentSession {
                 Ok(FeatureKind::Sketch3D { sketch })
             }
             "draft" => Ok(FeatureKind::Draft {
-                neutral_plane: get_plane_ref("neutral_plane"),
+                neutral_plane: get_plane_ref_with_fallback("neutral_plane", Some("plane")),
                 angle_deg: args
                     .get("angle_deg")
                     .and_then(|v| v.as_f64())
                     .ok_or("draft requires 'angle_deg'")?,
             }),
             "linear_pattern" => Ok(FeatureKind::LinearPattern {
-                count_x: args.get("count_x").and_then(|v| v.as_u64()).unwrap_or(2) as u32,
+                count_x: args
+                    .get("count_x")
+                    .or_else(|| args.get("count_1"))
+                    .or_else(|| args.get("count"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2) as u32,
                 spacing_x_mm: args
                     .get("spacing_x_mm")
+                    .or_else(|| args.get("spacing_1_mm"))
+                    .or_else(|| args.get("spacing_mm"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(30.0),
-                count_z: args.get("count_z").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                count_z: args
+                    .get("count_z")
+                    .or_else(|| args.get("count_y"))
+                    .or_else(|| args.get("count_2"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u32,
                 spacing_z_mm: args
                     .get("spacing_z_mm")
+                    .or_else(|| args.get("spacing_y_mm"))
+                    .or_else(|| args.get("spacing_2_mm"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(30.0),
             }),
             "circular_body_pattern" => Ok(FeatureKind::CircularBodyPattern {
-                axis_plane: get_plane_ref("axis_plane"),
+                axis_plane: get_plane_ref_with_fallback("axis_plane", Some("plane")),
                 axis_ref: args
                     .get("axis_ref")
                     .and_then(|v| v.as_u64())
@@ -2513,6 +2743,7 @@ impl AgentSession {
                     .ok_or("circular_body_pattern requires 'count'")? as u32,
                 total_angle_deg: args
                     .get("total_angle_deg")
+                    .or_else(|| args.get("angle_deg"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(360.0),
             }),
@@ -2536,12 +2767,13 @@ impl AgentSession {
                 direction: parse_vec3_opt(args.get("direction")).unwrap_or([0.0, 1.0, 0.0]),
             }),
             "ref_point" => Ok(FeatureKind::RefPoint {
-                position: parse_vec3_opt(args.get("position"))
+                position: parse_vec3_opt(args.get("position").or_else(|| args.get("point")))
                     .ok_or("ref_point requires 'position': [x, y, z]")?,
             }),
             "boolean_combine" => {
                 let op = match args
                     .get("op")
+                    .or_else(|| args.get("operation"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("fuse")
                     .to_ascii_lowercase()
@@ -3063,9 +3295,12 @@ impl AgentSession {
                     .unwrap_or(PipeScheduleKind::Dn25);
                 let custom_bend_radius_mm = args
                     .get("bend_radius_mm")
+                    .or_else(|| args.get("custom_bend_radius_mm"))
                     .and_then(|v| v.as_f64());
-                let waypoints_mm = if let Some(arr) =
-                    args.get("waypoints_mm").and_then(|v| v.as_array())
+                let waypoints_mm = if let Some(arr) = args
+                    .get("waypoints_mm")
+                    .or_else(|| args.get("waypoints"))
+                    .and_then(|v| v.as_array())
                 {
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, pt) in arr.iter().enumerate() {
@@ -3104,19 +3339,42 @@ impl AgentSession {
                     .get("miter_corners")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let members = if let Some(arr) = args.get("members").and_then(|v| v.as_array()) {
+                let members_val = args.get("members").or_else(|| args.get("segments"));
+                let members = if let Some(arr) = members_val.and_then(|v| v.as_array()) {
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, mv) in arr.iter().enumerate() {
-                        let start_mm = parse_vec3_opt(mv.get("start_mm"))
-                            .ok_or_else(|| format!("members[{i}].start_mm must be [x,y,z]"))?;
-                        let end_mm = parse_vec3_opt(mv.get("end_mm"))
-                            .ok_or_else(|| format!("members[{i}].end_mm must be [x,y,z]"))?;
-                        let roll_deg = mv.get("roll_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        out.push(WeldmentMember {
-                            start_mm,
-                            end_mm,
-                            roll_deg,
-                        });
+                        if let Some(pair) = mv.as_array().filter(|a| a.len() == 2) {
+                            let start_mm = parse_vec3_opt(Some(&pair[0])).ok_or_else(|| {
+                                format!("segments[{i}][0] must be [x,y,z]")
+                            })?;
+                            let end_mm = parse_vec3_opt(Some(&pair[1])).ok_or_else(|| {
+                                format!("segments[{i}][1] must be [x,y,z]")
+                            })?;
+                            out.push(WeldmentMember {
+                                start_mm,
+                                end_mm,
+                                roll_deg: 0.0,
+                            });
+                        } else {
+                            let start_mm = parse_vec3_opt(
+                                mv.get("start_mm").or_else(|| mv.get("start")),
+                            )
+                            .ok_or_else(|| {
+                                format!("members[{i}].start_mm (or start) must be [x,y,z]")
+                            })?;
+                            let end_mm =
+                                parse_vec3_opt(mv.get("end_mm").or_else(|| mv.get("end")))
+                                    .ok_or_else(|| {
+                                        format!("members[{i}].end_mm (or end) must be [x,y,z]")
+                                    })?;
+                            let roll_deg =
+                                mv.get("roll_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            out.push(WeldmentMember {
+                                start_mm,
+                                end_mm,
+                                roll_deg,
+                            });
+                        }
                     }
                     out
                 } else {
@@ -3130,8 +3388,77 @@ impl AgentSession {
                     },
                 })
             }
+            "sheet_base_flange" => {
+                let base_width_mm = args
+                    .get("base_width_mm")
+                    .or_else(|| args.get("width_mm"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(100.0);
+                let base_depth_mm = args
+                    .get("base_depth_mm")
+                    .or_else(|| args.get("depth_mm"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(60.0);
+                let mut params = SheetMetalParams::default();
+                if let Some(t) = args.get("thickness_mm").and_then(|v| v.as_f64()) {
+                    params.thickness_mm = t;
+                }
+                if let Some(r) = args.get("bend_radius_mm").and_then(|v| v.as_f64()) {
+                    params.bend_radius_mm = r;
+                }
+                if let Some(k) = args.get("k_factor").and_then(|v| v.as_f64()) {
+                    params.k_factor = k;
+                }
+                if let Some(rw) = args.get("relief_width_mm").and_then(|v| v.as_f64()) {
+                    params.relief_width_mm = rw;
+                }
+                if let Some(rd) = args.get("relief_depth_mm").and_then(|v| v.as_f64()) {
+                    params.relief_depth_mm = rd;
+                }
+                Ok(FeatureKind::SheetBaseFlange {
+                    base_width_mm,
+                    base_depth_mm,
+                    params,
+                })
+            }
+            "sheet_edge_flange" => {
+                let edge_str = args.get("edge").and_then(|v| v.as_str()).unwrap_or("pos_x");
+                let edge = parse_flange_edge(edge_str)?;
+                let length_mm = args
+                    .get("length_mm")
+                    .or_else(|| args.get("height_mm"))
+                    .and_then(|v| v.as_f64())
+                    .ok_or("sheet_edge_flange requires numeric 'length_mm'")?;
+                let angle_deg = args
+                    .get("angle_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(90.0);
+                let dir_str = args
+                    .get("direction")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("up");
+                let direction = parse_bend_direction(dir_str)?;
+                Ok(FeatureKind::SheetEdgeFlange {
+                    flange: EdgeFlangeSpec {
+                        edge,
+                        length_mm,
+                        angle_deg,
+                        direction,
+                        bend_radius_mm: args.get("bend_radius_mm").and_then(|v| v.as_f64()),
+                        relief_width_mm: args.get("relief_width_mm").and_then(|v| v.as_f64()),
+                        relief_depth_mm: args.get("relief_depth_mm").and_then(|v| v.as_f64()),
+                    },
+                })
+            }
+            "sheet_unfold" => {
+                let unfolded = args
+                    .get("unfolded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                Ok(FeatureKind::SheetUnfold { unfolded })
+            }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface, surface_trim, surface_extend, boundary_patch_g2, guide_loft, curve_driven_pattern, weldment_frame, pipe_routing, library_item"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, mirror, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface, surface_trim, surface_extend, boundary_patch_g2, guide_loft, curve_driven_pattern, weldment_frame, pipe_routing, sheet_base_flange, sheet_edge_flange, sheet_unfold, library_item"
             )),
         }
     }
@@ -3366,7 +3693,7 @@ impl AgentSession {
         let png_bytes = render_res.png_bytes;
 
         let saved_path = if let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) {
-            let p = match self.resolve_sandboxed_path(out_path) {
+            let p = match self.resolve_sandboxed_output_path(out_path) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
             };
@@ -3552,11 +3879,18 @@ impl AgentSession {
                     .get("tangent_modulus_mpa")
                     .and_then(|v| v.as_f64())
                     .unwrap_or_else(|| self.doc.material.youngs_modulus_mpa() * et_ratio);
-                let num_load_steps = args
-                    .get("num_load_steps")
-                    .or_else(|| args.get("load_steps"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(6) as usize;
+                let num_load_steps = match parse_nonlinear_fem_steps(args, 6, 20) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        return ToolResult::err(msg, json!({ "analysis_type": "elastoplastic" }));
+                    }
+                };
+                let max_newton_iters = match parse_nonlinear_max_newton_iters(args) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        return ToolResult::err(msg, json!({ "analysis_type": "elastoplastic" }));
+                    }
+                };
                 return match hainbuch_core::fem::run_elastoplastic_analysis(
                     solid,
                     &self.last_build.mesh,
@@ -3565,28 +3899,43 @@ impl AgentSession {
                     tangent_modulus_mpa,
                     num_load_steps,
                 ) {
-                    Ok(ep) => ToolResult::ok(json!({
-                        "ok": ep.converged,
-                        "analysis_type": "elastoplastic",
-                        "converged": ep.converged,
-                        "dof_count": ep.dof_count,
-                        "max_displacement_mm": ep.max_displacement_mm,
-                        "max_von_mises_mpa": ep.max_von_mises_mpa,
-                        "max_equiv_plastic_strain": ep.max_equiv_plastic_strain,
-                        "yielded_element_count": ep.yielded_element_count,
-                        "total_element_count": ep.total_element_count,
-                        "total_newton_iterations": ep.total_newton_iterations,
-                        "load_disp_curve": ep.load_disp_curve,
-                    })),
+                    Ok(ep) => {
+                        let within_budget = ep.total_newton_iterations
+                            <= num_load_steps.saturating_mul(max_newton_iters);
+                        let converged = ep.converged && within_budget;
+                        ToolResult::ok(json!({
+                            "ok": converged,
+                            "analysis_type": "elastoplastic",
+                            "converged": converged,
+                            "within_newton_budget": within_budget,
+                            "num_load_steps": num_load_steps,
+                            "max_newton_iters": max_newton_iters,
+                            "dof_count": ep.dof_count,
+                            "max_displacement_mm": ep.max_displacement_mm,
+                            "max_von_mises_mpa": ep.max_von_mises_mpa,
+                            "max_equiv_plastic_strain": ep.max_equiv_plastic_strain,
+                            "yielded_element_count": ep.yielded_element_count,
+                            "total_element_count": ep.total_element_count,
+                            "total_newton_iterations": ep.total_newton_iterations,
+                            "load_disp_curve": ep.load_disp_curve,
+                        }))
+                    }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "elastoplastic" })),
                 };
             }
             "nlgeom" | "large_deformation" | "geometric_nonlinear" => {
-                let num_load_steps = args
-                    .get("num_load_steps")
-                    .or_else(|| args.get("load_steps"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(8) as usize;
+                let num_load_steps = match parse_nonlinear_fem_steps(args, 8, 24) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        return ToolResult::err(msg, json!({ "analysis_type": "nlgeom" }));
+                    }
+                };
+                let max_newton_iters = match parse_nonlinear_max_newton_iters(args) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        return ToolResult::err(msg, json!({ "analysis_type": "nlgeom" }));
+                    }
+                };
                 return match hainbuch_core::fem::run_nlgeom_analysis(
                     solid,
                     &self.last_build.mesh,
@@ -3594,18 +3943,26 @@ impl AgentSession {
                     &cfg,
                     num_load_steps,
                 ) {
-                    Ok(nl) => ToolResult::ok(json!({
-                        "ok": nl.converged,
-                        "analysis_type": "nlgeom",
-                        "converged": nl.converged,
-                        "dof_count": nl.dof_count,
-                        "max_displacement_mm": nl.max_displacement_mm,
-                        "linear_max_displacement_mm": nl.linear_max_displacement_mm,
-                        "geometric_stiffening_ratio": nl.geometric_stiffening_ratio,
-                        "max_cauchy_von_mises_mpa": nl.max_cauchy_von_mises_mpa,
-                        "total_newton_iterations": nl.total_newton_iterations,
-                        "load_disp_curve": nl.load_disp_curve,
-                    })),
+                    Ok(nl) => {
+                        let within_budget = nl.total_newton_iterations
+                            <= num_load_steps.saturating_mul(max_newton_iters);
+                        let converged = nl.converged && within_budget;
+                        ToolResult::ok(json!({
+                            "ok": converged,
+                            "analysis_type": "nlgeom",
+                            "converged": converged,
+                            "within_newton_budget": within_budget,
+                            "num_load_steps": num_load_steps,
+                            "max_newton_iters": max_newton_iters,
+                            "dof_count": nl.dof_count,
+                            "max_displacement_mm": nl.max_displacement_mm,
+                            "linear_max_displacement_mm": nl.linear_max_displacement_mm,
+                            "geometric_stiffening_ratio": nl.geometric_stiffening_ratio,
+                            "max_cauchy_von_mises_mpa": nl.max_cauchy_von_mises_mpa,
+                            "total_newton_iterations": nl.total_newton_iterations,
+                            "load_disp_curve": nl.load_disp_curve,
+                        }))
+                    }
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "nlgeom" })),
                 };
             }
@@ -3687,10 +4044,14 @@ impl AgentSession {
             .and_then(|v| v.as_str())
             .unwrap_or("svg")
             .to_ascii_lowercase();
-        let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) else {
+        let Some(out_path) = args
+            .get("output_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+        else {
             return ToolResult::err("Missing required 'output_path'", json!({}));
         };
-        let p = match self.resolve_sandboxed_path(out_path) {
+        let p = match self.resolve_sandboxed_output_path(out_path) {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
         };
@@ -4660,11 +5021,34 @@ impl AgentSession {
             }
         }
 
-        let saved_hcasm_path = if let Some(sp) = args.get("save_path").and_then(|v| v.as_str()) {
-            let p = match self.resolve_sandboxed_path(sp) {
-                Ok(p) => p,
+        let validated_save_path = if let Some(sp) = args.get("save_path").and_then(|v| v.as_str()) {
+            match self.resolve_sandboxed_output_path(sp) {
+                Ok(p) => Some(p),
                 Err(e) => return ToolResult::err(e, json!({ "save_path": sp })),
+            }
+        } else {
+            None
+        };
+        let validated_export_step_path =
+            if let Some(ep) = args.get("export_step_path").and_then(|v| v.as_str()) {
+                match self.resolve_sandboxed_output_path(ep) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "export_step_path": ep })),
+                }
+            } else {
+                None
             };
+        let validated_export_urdf_path =
+            if let Some(up) = args.get("export_urdf_path").and_then(|v| v.as_str()) {
+                match self.validate_urdf_output_and_meshes_sandbox(up) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "export_urdf_path": up })),
+                }
+            } else {
+                None
+            };
+
+        let saved_hcasm_path = if let Some(p) = validated_save_path {
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(parent);
@@ -4678,13 +5062,7 @@ impl AgentSession {
             None
         };
 
-        let exported_step_path = if let Some(ep) =
-            args.get("export_step_path").and_then(|v| v.as_str())
-        {
-            let p = match self.resolve_sandboxed_path(ep) {
-                Ok(p) => p,
-                Err(e) => return ToolResult::err(e, json!({ "export_step_path": ep })),
-            };
+        let exported_step_path = if let Some(p) = validated_export_step_path {
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(parent);
@@ -4698,11 +5076,7 @@ impl AgentSession {
             None
         };
 
-        let urdf_export = if let Some(up) = args.get("export_urdf_path").and_then(|v| v.as_str()) {
-            let p = match self.resolve_sandboxed_path(up) {
-                Ok(p) => p,
-                Err(e) => return ToolResult::err(e, json!({ "export_urdf_path": up })),
-            };
+        let urdf_export = if let Some(p) = validated_export_urdf_path {
             match build.export_urdf(&asm, &p) {
                 Ok(rep) => Some(rep),
                 Err(e) => {
@@ -4936,7 +5310,7 @@ impl AgentSession {
         );
 
         let output_path = if let Some(op) = args.get("output_path").and_then(|v| v.as_str()) {
-            let p = match self.resolve_sandboxed_path(op) {
+            let p = match self.resolve_sandboxed_output_path(op) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::err(e, json!({ "output_path": op })),
             };
@@ -5510,18 +5884,17 @@ impl AgentSession {
     // Tool 15: cad_export
     // -------------------------------------------------------------------------
     fn tool_export(&self, args: &Value) -> ToolResult {
-        let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) else {
+        let Some(out_path) = args
+            .get("output_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+        else {
             return ToolResult::err("Missing required 'output_path'", json!({}));
         };
-        let p = match self.resolve_sandboxed_path(out_path) {
+        let p = match self.resolve_sandboxed_output_path(out_path) {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
         };
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
         let format = args
             .get("format")
             .and_then(|v| v.as_str())
@@ -5532,6 +5905,48 @@ impl AgentSession {
                     .unwrap_or("step")
                     .to_ascii_lowercase()
             });
+
+        if format == "step_ap242" || format == "ap242" {
+            let pmi_candidate = p.with_extension("pmi.json");
+            let Some(pmi_str) = pmi_candidate.to_str() else {
+                return ToolResult::err(
+                    "Invalid non-UTF-8 STEP AP242 PMI sidecar path",
+                    json!({ "output_path": out_path }),
+                );
+            };
+            if let Err(e) = self.resolve_sandboxed_output_path(pmi_str) {
+                return ToolResult::err(
+                    e,
+                    json!({ "output_path": out_path, "pmi_sidecar_path": pmi_str }),
+                );
+            }
+            if std::fs::symlink_metadata(&pmi_candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+                return ToolResult::err(
+                    format!(
+                        "STEP AP242 PMI sidecar target '{}' cannot be a symlink",
+                        pmi_candidate.display()
+                    ),
+                    json!({ "output_path": out_path, "pmi_sidecar_path": pmi_str }),
+                );
+            }
+            let raw_pmi_candidate = Path::new(out_path).with_extension("pmi.json");
+            if raw_pmi_candidate != pmi_candidate {
+                if let Some(raw_pmi_str) = raw_pmi_candidate.to_str() {
+                    if let Err(e) = self.resolve_sandboxed_output_path(raw_pmi_str) {
+                        return ToolResult::err(
+                            e,
+                            json!({ "output_path": out_path, "pmi_sidecar_path": raw_pmi_str }),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
 
         if matches!(format.as_str(), "step" | "stp") {
             if let (Some(ref asm_build), Some(ref asm)) =
@@ -6113,8 +6528,7 @@ impl AgentSession {
                         json!({}),
                     );
                 };
-                let prev = self.doc.clone();
-                if !self.doc.activate_configuration(cfg_name) {
+                if !self.doc.configurations.iter().any(|c| c.name == cfg_name) {
                     let available: Vec<String> = self
                         .doc
                         .configurations
@@ -6126,6 +6540,26 @@ impl AgentSession {
                         json!({ "available": available }),
                     );
                 }
+                let mut working = self.doc.clone();
+                if !working.activate_configuration(cfg_name) {
+                    let available: Vec<String> = self
+                        .doc
+                        .configurations
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect();
+                    return ToolResult::err(
+                        format!("Configuration '{cfg_name}' not found"),
+                        json!({ "available": available }),
+                    );
+                }
+                if let Err(msg) = self.canonicalize_part_paths_in_place(
+                    &mut working,
+                    self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+                ) {
+                    return ToolResult::err(msg, json!({ "action": "activate" }));
+                }
+                let prev = std::mem::replace(&mut self.doc, working);
                 self.history.push(prev);
                 self.rebuild();
                 ToolResult::ok(json!({
@@ -6614,20 +7048,42 @@ impl AgentSession {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        // Validate optional export paths before mutating the document
-        let dxf_path = match args.get("dxf_out_path").and_then(|v| v.as_str()) {
-            Some(raw) if !raw.trim().is_empty() => match self.resolve_sandboxed_path(raw) {
-                Ok(p) => Some(p),
-                Err(e) => return ToolResult::err(e, json!({ "dxf_out_path": raw })),
-            },
-            _ => None,
+        // Validate optional export paths before mutating the document or undo history
+        let dxf_path = match args
+            .get("dxf_out_path")
+            .or_else(|| args.get("export_dxf_path"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(raw) = v.as_str() else {
+                    return ToolResult::err(
+                        "dxf_out_path / export_dxf_path must be a string",
+                        json!({}),
+                    );
+                };
+                match self.resolve_sandboxed_output_path(raw) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "dxf_out_path": raw })),
+                }
+            }
         };
-        let svg_path = match args.get("svg_out_path").and_then(|v| v.as_str()) {
-            Some(raw) if !raw.trim().is_empty() => match self.resolve_sandboxed_path(raw) {
-                Ok(p) => Some(p),
-                Err(e) => return ToolResult::err(e, json!({ "svg_out_path": raw })),
-            },
-            _ => None,
+        let svg_path = match args
+            .get("svg_out_path")
+            .or_else(|| args.get("export_svg_path"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(raw) = v.as_str() else {
+                    return ToolResult::err(
+                        "svg_out_path / export_svg_path must be a string",
+                        json!({}),
+                    );
+                };
+                match self.resolve_sandboxed_output_path(raw) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "svg_out_path": raw })),
+                }
+            }
         };
 
         let mut part = if args
@@ -6812,45 +7268,58 @@ impl AgentSession {
 
         let feat_name = part.name.clone();
         let part_for_doc = part.clone();
-        match self.run_transactional(dry_run, auto_rollback, |doc| {
-            let fid = doc.add_sheet_metal(feat_name, part_for_doc);
-            Ok((Some(fid), json!({ "type": "sheet_metal" })))
-        }) {
-            Ok((fid, mut payload)) => {
-                let mut written_dxf: Option<String> = None;
-                let mut written_svg: Option<String> = None;
-                if !dry_run {
-                    if let Some(ref p) = dxf_path {
-                        if let Some(parent) = p.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
+        let mut written_dxf: Option<String> = None;
+        let mut written_svg: Option<String> = None;
+        match self.run_transactional_with_commit_hook(
+            dry_run,
+            auto_rollback,
+            |doc| {
+                let fid = doc.add_sheet_metal(feat_name, part_for_doc);
+                Ok((Some(fid), json!({ "type": "sheet_metal" })))
+            },
+            |_out| {
+                let mut created_new_dxf: Option<PathBuf> = None;
+                if let Some(ref p) = dxf_path {
+                    let existed = p.exists();
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
-                        let dxf = export_flat_pattern_dxf(&flat_pattern);
-                        if let Err(e) = std::fs::write(p, dxf.as_bytes()) {
-                            return ToolResult::err(
-                                format!("Failed to write Laser-DXF: {e}"),
-                                json!({ "dxf_out_path": p.to_string_lossy() }),
-                            );
-                        }
-                        written_dxf = Some(p.to_string_lossy().into_owned());
                     }
-                    if let Some(ref p) = svg_path {
-                        if let Some(parent) = p.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                        }
-                        let svg = export_flat_pattern_svg(&flat_pattern);
-                        if let Err(e) = std::fs::write(p, svg.as_bytes()) {
-                            return ToolResult::err(
-                                format!("Failed to write Flat-Pattern SVG: {e}"),
-                                json!({ "svg_out_path": p.to_string_lossy() }),
-                            );
-                        }
-                        written_svg = Some(p.to_string_lossy().into_owned());
+                    let dxf = export_flat_pattern_dxf(&flat_pattern);
+                    if let Err(e) = std::fs::write(p, dxf.as_bytes()) {
+                        return Err(ToolResult::err(
+                            format!("Failed to write Laser-DXF: {e}"),
+                            json!({ "dxf_out_path": p.to_string_lossy(), "rolled_back": true }),
+                        ));
                     }
+                    if !existed {
+                        created_new_dxf = Some(p.clone());
+                    }
+                    written_dxf = Some(p.to_string_lossy().into_owned());
                 }
+                if let Some(ref p) = svg_path {
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                    }
+                    let svg = export_flat_pattern_svg(&flat_pattern);
+                    if let Err(e) = std::fs::write(p, svg.as_bytes()) {
+                        if let Some(new_dxf) = created_new_dxf {
+                            let _ = std::fs::remove_file(new_dxf);
+                        }
+                        return Err(ToolResult::err(
+                            format!("Failed to write Flat-Pattern SVG: {e}"),
+                            json!({ "svg_out_path": p.to_string_lossy(), "rolled_back": true }),
+                        ));
+                    }
+                    written_svg = Some(p.to_string_lossy().into_owned());
+                }
+                Ok(())
+            },
+        ) {
+            Ok((fid, mut payload)) => {
                 let volume_mm3 = payload["mass_properties"]["volume_mm3"]
                     .as_f64()
                     .unwrap_or(0.0);
@@ -6878,11 +7347,15 @@ impl AgentSession {
     // Tool 29: cad_iso286_fit
     // -------------------------------------------------------------------------
     fn tool_iso286_fit(&self, args: &Value) -> ToolResult {
-        let nominal = match args.get("nominal_mm").and_then(|v| v.as_f64()) {
+        let nominal = match args
+            .get("nominal_mm")
+            .or_else(|| args.get("nominal_dia_mm"))
+            .and_then(|v| v.as_f64())
+        {
             Some(v) if v.is_finite() && v > 0.0 => v,
             _ => {
                 return ToolResult::err(
-                    "cad_iso286_fit requires finite positive 'nominal_mm'",
+                    "cad_iso286_fit requires finite positive 'nominal_mm' (or 'nominal_dia_mm')",
                     json!({}),
                 );
             }
@@ -6979,12 +7452,41 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let dxf_path = match args.get("dxf_out_path").and_then(|v| v.as_str()) {
-            Some(dxf_str) => match self.resolve_sandboxed_path(dxf_str) {
-                Ok(p) => Some(p),
-                Err(e) => return ToolResult::err(e, json!({})),
-            },
-            None => None,
+        let dxf_path = match args
+            .get("dxf_out_path")
+            .or_else(|| args.get("export_dxf_path"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(dxf_str) = v.as_str() else {
+                    return ToolResult::err(
+                        "dxf_out_path / export_dxf_path must be a string",
+                        json!({}),
+                    );
+                };
+                match self.resolve_sandboxed_output_path(dxf_str) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "dxf_out_path": dxf_str })),
+                }
+            }
+        };
+        let svg_path = match args
+            .get("svg_out_path")
+            .or_else(|| args.get("export_svg_path"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(svg_str) = v.as_str() else {
+                    return ToolResult::err(
+                        "svg_out_path / export_svg_path must be a string",
+                        json!({}),
+                    );
+                };
+                match self.resolve_sandboxed_output_path(svg_str) {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "svg_out_path": svg_str })),
+                }
+            }
         };
         let Some(solid) = self.last_build.solid.as_ref() else {
             return ToolResult::err("No active 3D solid to convert to sheet metal", json!({}));
@@ -7004,32 +7506,61 @@ impl AgentSession {
 
         let feat_name = sm_part.name.clone();
         let part_for_doc = sm_part.clone();
-        match self.run_transactional(dry_run, auto_rollback, move |doc| {
-            for f in &mut doc.features {
-                f.suppressed = true;
-            }
-            let fid = doc.add_sheet_metal(feat_name, part_for_doc);
-            Ok((Some(fid), json!({ "type": "sheet_metal" })))
-        }) {
-            Ok((fid, mut payload)) => {
-                let mut written_dxf: Option<String> = None;
-                if !dry_run {
-                    if let Some(ref p) = dxf_path {
-                        if let Some(parent) = p.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                        }
-                        let dxf = hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp);
-                        if let Err(e) = std::fs::write(p, dxf) {
-                            return ToolResult::err(
-                                format!("Failed writing Laser-DXF: {e}"),
-                                json!({ "dxf_out_path": p.to_string_lossy() }),
-                            );
-                        }
-                        written_dxf = Some(p.display().to_string());
-                    }
+        let mut written_dxf: Option<String> = None;
+        let mut written_svg: Option<String> = None;
+        match self.run_transactional_with_commit_hook(
+            dry_run,
+            auto_rollback,
+            move |doc| {
+                for f in &mut doc.features {
+                    f.suppressed = true;
                 }
+                let fid = doc.add_sheet_metal(feat_name, part_for_doc);
+                Ok((Some(fid), json!({ "type": "sheet_metal" })))
+            },
+            |_out| {
+                let mut created_new_dxf: Option<PathBuf> = None;
+                if let Some(ref p) = dxf_path {
+                    let existed = p.exists();
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                    }
+                    let dxf = hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp);
+                    if let Err(e) = std::fs::write(p, dxf) {
+                        return Err(ToolResult::err(
+                            format!("Failed writing Laser-DXF: {e}"),
+                            json!({ "dxf_out_path": p.to_string_lossy(), "rolled_back": true }),
+                        ));
+                    }
+                    if !existed {
+                        created_new_dxf = Some(p.clone());
+                    }
+                    written_dxf = Some(p.display().to_string());
+                }
+                if let Some(ref p) = svg_path {
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                    }
+                    let svg = export_flat_pattern_svg(&fp);
+                    if let Err(e) = std::fs::write(p, svg.as_bytes()) {
+                        if let Some(new_dxf) = created_new_dxf {
+                            let _ = std::fs::remove_file(new_dxf);
+                        }
+                        return Err(ToolResult::err(
+                            format!("Failed writing Flat-Pattern SVG: {e}"),
+                            json!({ "svg_out_path": p.to_string_lossy(), "rolled_back": true }),
+                        ));
+                    }
+                    written_svg = Some(p.display().to_string());
+                }
+                Ok(())
+            },
+        ) {
+            Ok((fid, mut payload)) => {
                 payload["feature_id"] = json!(fid);
                 payload["name"] = json!(sm_part.name);
                 payload["thickness_mm"] = json!(sm_part.params.thickness_mm);
@@ -7040,6 +7571,9 @@ impl AgentSession {
                 payload["flat_width_mm"] = json!(fp.flat_width_mm);
                 payload["flat_height_mm"] = json!(fp.flat_height_mm);
                 payload["dxf_out_path"] = json!(written_dxf);
+                if let Some(p) = written_svg {
+                    payload["svg_out_path"] = json!(p);
+                }
                 ToolResult::ok(payload)
             }
             Err(err_res) => err_res,
@@ -7497,6 +8031,56 @@ fn parse_base_plane(s: &str) -> Option<BasePlane> {
 
 fn parse_material(s: &str) -> Option<MaterialKind> {
     MaterialKind::from_str_alias(s)
+}
+
+fn parse_nonlinear_fem_steps(
+    args: &Value,
+    default_steps: usize,
+    max_steps: usize,
+) -> Result<usize, String> {
+    let Some(raw) = args
+        .get("num_load_steps")
+        .or_else(|| args.get("load_steps"))
+    else {
+        return Ok(default_steps);
+    };
+    if raw.is_null() {
+        return Ok(default_steps);
+    }
+    let Some(n) = raw.as_u64() else {
+        return Err(format!(
+            "Invalid 'load_steps' / 'num_load_steps': expected positive integer in 1..={max_steps}, got {raw}"
+        ));
+    };
+    if n < 1 || n as usize > max_steps {
+        return Err(format!(
+            "Invalid 'load_steps' / 'num_load_steps': value {n} must be within 1..={max_steps}"
+        ));
+    }
+    Ok(n as usize)
+}
+
+fn parse_nonlinear_max_newton_iters(args: &Value) -> Result<usize, String> {
+    let Some(raw) = args
+        .get("max_newton_iters")
+        .or_else(|| args.get("max_newton_iterations"))
+    else {
+        return Ok(25);
+    };
+    if raw.is_null() {
+        return Ok(25);
+    }
+    let Some(n) = raw.as_u64() else {
+        return Err(format!(
+            "Invalid 'max_newton_iters': expected integer in 2..=100, got {raw}"
+        ));
+    };
+    if !(2..=100).contains(&n) {
+        return Err(format!(
+            "Invalid 'max_newton_iters': value {n} must be within 2..=100"
+        ));
+    }
+    Ok(n as usize)
 }
 
 fn parse_boundary_side(s: &str) -> Option<BoundarySide> {
@@ -8169,9 +8753,26 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::Fillet { radius_end_mm, .. }, "radius_end_mm") => {
             *radius_end_mm = if val.is_null() { None } else { Some(as_f64()?) };
         }
-        (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm") => *distance_mm = as_f64()?,
-        (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm") => *dist1_mm = as_f64()?,
-        (FeatureKind::AsymmetricChamfer { dist2_mm, .. }, "dist2_mm") => *dist2_mm = as_f64()?,
+        (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm" | "dist_mm") => {
+            *distance_mm = as_f64()?
+        }
+        (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm" | "d1_mm") => {
+            *dist1_mm = as_f64()?
+        }
+        (FeatureKind::AsymmetricChamfer { dist2_mm, .. }, "dist2_mm" | "d2_mm") => {
+            *dist2_mm = as_f64()?
+        }
+        (FeatureKind::MirrorBody { plane, .. }, "plane" | "mirror_plane") => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| format!("Field '{field}' expects a plane name string"))?;
+            let base = parse_base_plane(s).ok_or_else(|| {
+                format!("Unknown mirror plane '{s}' (expected front|back|top|bottom|right|left)")
+            })?;
+            plane.base = base;
+        }
+        (FeatureKind::MirrorBody { plane, .. }, "offset_mm") => plane.offset_mm = as_f64()?,
+        (FeatureKind::MirrorBody { fuse, .. }, "fuse") => *fuse = as_bool()?,
         (FeatureKind::Shell { thickness_mm, .. }, "thickness_mm") => *thickness_mm = as_f64()?,
         (FeatureKind::LoftConic { bottom_dia_mm, .. }, "bottom_dia_mm") => {
             *bottom_dia_mm = as_f64()?
@@ -8216,26 +8817,27 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             *spine_points = pts;
         }
         (FeatureKind::Draft { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
-        (FeatureKind::LinearPattern { count_x, .. }, "count_x") => {
+        (FeatureKind::LinearPattern { count_x, .. }, "count_x" | "count_1") => {
             let c = as_u32()?;
             if c == 0 || c > 200 {
                 return Err("Field 'count_x' must be within 1..=200".into());
             }
             *count_x = c;
         }
-        (FeatureKind::LinearPattern { count_z, .. }, "count_z") => {
+        (FeatureKind::LinearPattern { count_z, .. }, "count_z" | "count_y" | "count_2") => {
             let c = as_u32()?;
             if c == 0 || c > 200 {
                 return Err("Field 'count_z' must be within 1..=200".into());
             }
             *count_z = c;
         }
-        (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => {
+        (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm" | "spacing_1_mm") => {
             *spacing_x_mm = as_f64()?
         }
-        (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => {
-            *spacing_z_mm = as_f64()?
-        }
+        (
+            FeatureKind::LinearPattern { spacing_z_mm, .. },
+            "spacing_z_mm" | "spacing_y_mm" | "spacing_2_mm",
+        ) => *spacing_z_mm = as_f64()?,
         (FeatureKind::CircularBodyPattern { count, .. }, "count") => {
             let c = as_u32()?;
             if c == 0 || c > 200 {
@@ -8247,7 +8849,7 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             FeatureKind::CircularBodyPattern {
                 total_angle_deg, ..
             },
-            "total_angle_deg",
+            "total_angle_deg" | "angle_deg",
         ) => {
             *total_angle_deg = as_f64()?;
         }
