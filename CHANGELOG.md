@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v12.0.0] - 2026-12-20
+
+### Neu in v12.0.0 — Industrielle Mesh-Engine, Exakter OCCT-Traegheitstensor, ISO 1940-1 Wuchtguete, 3D-B-Rep-Rundlauf (TIR) & GD&T-Pruefer, ISO 2768 + 1D-Toleranzkette, 360°-„Angst-Toleranzen“-Scanner, Auto-Defeaturing & CalculiX-`.inp`-Export
+- **Kernel Mesh-Engine & Exakter OCCT-Traegheitstensor (`hainbuch-kernel`)**:
+  - **`BRepTools::Clean`-Tessellation-Fix (`occt_bridge.cpp`)**: Bereinigt veraltete OCCT-Triangulierungscaches vor `BRepMesh_IncrementalMesh` bei Re-Tessellierung und STL-Export, damit feinere Deflection-Stufen sofort wirksam werden.
+  - **STL-Coplanar-Flaechenvereinigung**: Geschuetztes `ShapeUpgrade_UnifySameDomain` nach dem STL-Import mit Volumen- und `BRepCheck_Analyzer`-Validierung (reduziert importierte Dreiecksflaechen z. B. bei Quadern sauber auf 6 analytische Planflaechen).
+  - **Exakter 3×3-Traegheitstensor & Haupttraegheitsmomente (`BrepSolid::inertia_tensor`)**: Direkte Auswertung von `BRepGProp::VolumeProperties::MatrixOfInertia()` und `PrincipalProperties()` (`Ixx..Iyz`, sortierte `I1 <= I2 <= I3`, rechtshaendige Hauptachsen, Traegheitsradien & physikalische `MassInertiaKgMm2`).
+  - **Industrielles Mesh-Qualitaets-Audit (`RenderMesh::audit_mesh_quality`)**: 27-Nachbarn-Spatial-Hash-Vertex-Welding, Wasserdichtigkeits- (`watertight`), Randkanten- und Nicht-Mannigfaltigkeits-Pruefung, Minimalwinkel (`atan2`), normalisiertes Aspektverhaeltnis (`R/(2r)`), degenerierte Dreiecke, B-Rep-Volumenabweichung `[%]` und Einstufung (`Excellent / Good / Warning / Defective`).
+  - **Konfigurierbare OBJ/glTF-Export-Deflection (`export_obj_with_deflection`, `export_gltf_with_deflection`)**.
+- **Industrielle Metrologie, Wuchtguete & Toleranzrechnung (`crates/hainbuch-core/src/metrology.rs`)**:
+  - **ISO 1940-1 / ISO 21940-11 Rotor-Wuchtguete (`compute_balancing_report`)**: Berechnet Exzentrizitaet `e [µm]`, statische Unwucht `U = m·e [g·mm]`, dynamische Hauptachsen-Kippung, Wuchtgeschwindigkeit `G = e·ω [mm/s]`, erreichte und zulaessige Wuchtklasse (`G 0.4` bis `G 40`), Korrekturmasse `[g]` am Aussenradius und Fliehkraft `[N]`.
+  - **3D-B-Rep-ISO-1101-GD&T- & Rundlauf-(`TIR`)-Pruefer (`inspect_brep_metrology`)**: Automatische Bezugsachsen- (`A`) und Bezugsebenen-Erkennung (`B`), reale 3D-Messung von Radial-Rundlauf (`TIR`), Konzentrizitaet, Zylindrizitaet/Rundheit, Ebenheit, Planschlag/Rechtwinkligkeit und Parallelitaet inkl. direkter `PASS/FAIL`-Pruefung aller `pmi_gdt`-Eintraege.
+  - **ISO 2768-1 (`f/m/c/v`) & ISO 2768-2 (`H/K/L`) Tabellen** sowie **1D-Toleranzkette (`compute_tolerance_stackup`)** mit Worst-Case, statistischem RSS-3σ, `Cpk`, Ausschuss-PPM und Varianzanteil pro Einzelmass.
+- **360°-„Angst-Toleranzen“-Scanner, Auto-Defeaturing & CalculiX-`.inp`-Exporter (`crates/hainbuch-core/src/tolerance_scan.rs`)**:
+  - **Auto-Defeaturing fuer Simulationen (`defeature_for_simulation`)**: Unterdrueckt automatisch nicht-strukturelle Details (`TextEngrave`, 3D-Gewinde, Raendelungen, kleine Fasen/Verrundungen `<= 1,5 mm`), waehrend geschliffene Funktionsflaechen (Kegel, Fuehrungen, Anschlaege) voll erhalten bleiben.
+  - **360°-Elastischer Sensitivitaets- & Monte-Carlo-Toleranzscanner (`run_assembly_tolerance_scan`, `infer_scan_params_from_assembly`)**: Vergleicht starre Excel-Worst-Case-Ketten mit voller 360°-elastischer Ausmittelung unter 30–50 kN Einzugskraft, Fliehkraftverlust, Schnittkraft und 1D-Schraubenvorspannung — inkl. Fugenklaffen (`Klaffen` / Spaene- & KSS-Risiko), Kegel-Traganteil, Verschleissarbeit `[mJ/Zyklus]`, **Ueberbestimmungs-Erkennung** (Doppelpassung) und klarem **Ampel-Ranking (`GRUEN / GELB / ROT`)** zur Fertigungskosten-Optimierung.
+  - **Echter CalculiX-`.inp`-Exporter (`export_calculix_inp`)**: Erzeugt komplette `ccx`-Eingabedecks (`*NODE`, `*ELEMENT, TYPE=C3D4`, `*MATERIAL`, `*SOLID SECTION`, `*SURFACE INTERACTION` + `*FRICTION`, `*CONTACT PAIR`, `*PRE-TENSION SECTION`, `*STEP, NLGEOM`, `*DLOAD CENTRIF`, `*CLOAD`, `*CONTACT FILE`) direkt aus konformen Gmsh-Tet4-Netzen.
+- **Dynamisches GPU-PBR, Mesh-Wireframe-Overlay & Metrologie-/Scan-UI (`hainbuch-app`)**:
+  - Echte dynamische `metalness`- & `roughness`-Uniforms im `wgpu`-PBR-Shader (Stahl/Messing/Gummi/Kunststoff visuell differenziert), 1-Klick-**Triangle-Mesh-Wireframe-Overlay** & **Live-Mesh-Qualitaets-Presets** (`Entwurf / Standard / Fein / Ultra-Fein`), erweiterter **Masseneigenschaften**-Dialog (Traegheitstensor, ISO 1940-1 Wuchtguete, Mesh-Audit), erweiterter **Tab 4 (Toleranz-Manager)** (3D-Rundlauf/GD&T, ISO 2768, 1D-Toleranzkette) sowie neues Panel **„Toleranz-Scan (Angst-Toleranzen) & CalculiX-Export“** in FEM & Baugruppe.
+- **34. MCP-Tool `cad_tolerance_scan`, angereicherte Metrologie-Tools & CLI (`hainbuch-agent`)**:
+  - Neues MCP-Tool **`cad_tolerance_scan`** (`scan | defeature_preview | export_calculix | full`, vollstaendig `--workspace-root`-sandboxed) + CLI-Befehl `hainbuch-cli tolerance-scan`; `cad_get_state`, `cad_measure` (`mass_inertia_balancing`, `mesh_quality`, `gdt_runout`, `iso2768`, `tolerance_stackup`), `cad_verify_engineering` (Watertight-Mesh, ISO 1940-1 Balancing & PMI-GD&T) und `cad_export` (`deflection_mm` fuer OBJ/glTF) erweitert.
+
 ## [v11.1.1] - 2026-12-20
 
 ### Neu in v11.1.1 — Windows-DLL-Systembibliothek-Whitelist (`WSOCK32.dll`) fuer Cross-Platform-Release-Paketierung

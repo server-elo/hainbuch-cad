@@ -61,6 +61,8 @@
 #include <GC_MakeArcOfCircle.hxx>
 #include <GCPnts_UniformDeflection.hxx>
 #include <GProp_GProps.hxx>
+#include <GProp_PrincipalProps.hxx>
+#include <gp_Mat.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <GeomAPI_PointsToBSpline.hxx>
 #include <GeomAPI_ProjectPointOnSurf.hxx>
@@ -7148,10 +7150,13 @@ TessellationResult tessellate_shape(
             !is_valid_pos(angular_deflection, 1e-6)) {
             return out;
         }
+        // Purge any stale cached OCCT triangulation / edge polygons so re-tessellating
+        // at a finer or coarser deflection always generates a fresh mesh at the exact request.
+        BRepTools::Clean(shape.shape);
         IMeshTools_Parameters mesh_params;
         mesh_params.Deflection = linear_deflection;
         mesh_params.Angle = angular_deflection;
-        mesh_params.MinSize = std::max(linear_deflection * 0.1, 1e-3);
+        mesh_params.MinSize = std::max(linear_deflection * 0.08, 1e-4);
         mesh_params.Relative = Standard_False;
         mesh_params.InParallel = Standard_True;
         mesh_params.InternalVerticesMode = Standard_True;
@@ -7597,6 +7602,229 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
         return MassPropsResult{};
     } catch (...) {
         return MassPropsResult{};
+    }
+}
+
+InertiaPropsResult compute_inertia_props(const ShapeHandle& shape) {
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        InertiaPropsResult out{};
+        out.valid = false;
+        if (shape.shape.IsNull()) {
+            return out;
+        }
+
+        // Anchor the GProp integration frame near the shape's tight bounding-box center
+        // so distant translations do not suffer parallel-axis cancellation.
+        Bnd_Box bbox;
+        BRepBndLib::AddOptimal(shape.shape, bbox, Standard_False, Standard_False);
+        if (bbox.IsVoid()) {
+            BRepBndLib::Add(shape.shape, bbox);
+        }
+        gp_Pnt ref_pt(0.0, 0.0, 0.0);
+        if (!bbox.IsVoid()) {
+            double xmin = 0.0, ymin = 0.0, zmin = 0.0;
+            double xmax = 0.0, ymax = 0.0, zmax = 0.0;
+            bbox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+            if (std::isfinite(xmin) && std::isfinite(xmax) &&
+                std::isfinite(ymin) && std::isfinite(ymax) &&
+                std::isfinite(zmin) && std::isfinite(zmax)) {
+                ref_pt.SetCoord(
+                    0.5 * (xmin + xmax),
+                    0.5 * (ymin + ymax),
+                    0.5 * (zmin + zmax));
+            }
+        }
+
+        GProp_GProps vprops(ref_pt);
+        BRepGProp::VolumeProperties(shape.shape, vprops);
+        const double raw_vol = vprops.Mass();
+        if (!std::isfinite(raw_vol) || std::abs(raw_vol) <= 1e-12) {
+            return out;
+        }
+        const double sign = (raw_vol < 0.0) ? -1.0 : 1.0;
+
+        gp_Mat mat = vprops.MatrixOfInertia();
+        const double ixx = sign * mat(1, 1);
+        const double iyy = sign * mat(2, 2);
+        const double izz = sign * mat(3, 3);
+        // Symmetrize off-diagonal entries for numerical cleanliness.
+        // OCCT MatrixOfInertia() returns the central inertia tensor directly (off-diagonals = -integral(x_i x_j dV)).
+        const double ixy = sign * 0.5 * (mat(1, 2) + mat(2, 1));
+        const double ixz = sign * 0.5 * (mat(1, 3) + mat(3, 1));
+        const double iyz = sign * 0.5 * (mat(2, 3) + mat(3, 2));
+
+        if (!std::isfinite(ixx) || !std::isfinite(iyy) || !std::isfinite(izz) ||
+            !std::isfinite(ixy) || !std::isfinite(ixz) || !std::isfinite(iyz)) {
+            return out;
+        }
+
+        out.ixx_mm5 = std::max(ixx, 0.0);
+        out.iyy_mm5 = std::max(iyy, 0.0);
+        out.izz_mm5 = std::max(izz, 0.0);
+        out.ixy_mm5 = ixy;
+        out.ixz_mm5 = ixz;
+        out.iyz_mm5 = iyz;
+
+        GProp_PrincipalProps pr = vprops.PrincipalProperties();
+        double pm0 = 0.0, pm1 = 0.0, pm2 = 0.0;
+        pr.Moments(pm0, pm1, pm2);
+        pm0 = std::max(sign * pm0, 0.0);
+        pm1 = std::max(sign * pm1, 0.0);
+        pm2 = std::max(sign * pm2, 0.0);
+        if (!std::isfinite(pm0) || !std::isfinite(pm1) || !std::isfinite(pm2)) {
+            return out;
+        }
+
+        struct AxisPair {
+            double moment;
+            double dir[3];
+            bool has_dir;
+        };
+        AxisPair pairs[3] = {
+            {pm0, {1.0, 0.0, 0.0}, false},
+            {pm1, {0.0, 1.0, 0.0}, false},
+            {pm2, {0.0, 0.0, 1.0}, false},
+        };
+
+        auto try_get_axis = [&](int idx) {
+            try {
+                gp_Vec v;
+                if (idx == 0) {
+                    v = pr.FirstAxisOfInertia();
+                } else if (idx == 1) {
+                    v = pr.SecondAxisOfInertia();
+                } else {
+                    v = pr.ThirdAxisOfInertia();
+                }
+                const double mag = v.Magnitude();
+                if (std::isfinite(mag) && mag > 1e-12 &&
+                    std::isfinite(v.X()) && std::isfinite(v.Y()) && std::isfinite(v.Z())) {
+                    pairs[idx].dir[0] = v.X() / mag;
+                    pairs[idx].dir[1] = v.Y() / mag;
+                    pairs[idx].dir[2] = v.Z() / mag;
+                    pairs[idx].has_dir = true;
+                }
+            } catch (const Standard_Failure&) {
+                pairs[idx].has_dir = false;
+            } catch (...) {
+                pairs[idx].has_dir = false;
+            }
+        };
+        try_get_axis(0);
+        try_get_axis(1);
+        try_get_axis(2);
+
+        // Sort principal moments ascending: i1 <= i2 <= i3
+        std::sort(
+            std::begin(pairs),
+            std::end(pairs),
+            [](const AxisPair& a, const AxisPair& b) { return a.moment < b.moment; });
+
+        auto dot3 = [](const double a[3], const double b[3]) {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        };
+        auto cross3 = [](const double a[3], const double b[3], double r[3]) {
+            r[0] = a[1] * b[2] - a[2] * b[1];
+            r[1] = a[2] * b[0] - a[0] * b[2];
+            r[2] = a[0] * b[1] - a[1] * b[0];
+        };
+        auto normalize3 = [](double v[3]) -> bool {
+            const double len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (!std::isfinite(len) || len <= 1e-12) {
+                return false;
+            }
+            v[0] /= len;
+            v[1] /= len;
+            v[2] /= len;
+            return true;
+        };
+        auto pick_perp = [&](const double a[3], double r[3]) {
+            double ref[3] = {1.0, 0.0, 0.0};
+            if (std::abs(a[0]) > 0.9) {
+                ref[0] = 0.0;
+                ref[1] = 1.0;
+                ref[2] = 0.0;
+            }
+            cross3(a, ref, r);
+            normalize3(r);
+        };
+
+        int valid_indices[3];
+        int valid_count = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (pairs[i].has_dir) {
+                valid_indices[valid_count++] = i;
+            }
+        }
+
+        if (valid_count == 0) {
+            // Point symmetry (e.g., sphere or cube): standard Cartesian basis is principal.
+            pairs[0].dir[0] = 1.0; pairs[0].dir[1] = 0.0; pairs[0].dir[2] = 0.0;
+            pairs[1].dir[0] = 0.0; pairs[1].dir[1] = 1.0; pairs[1].dir[2] = 0.0;
+            pairs[2].dir[0] = 0.0; pairs[2].dir[1] = 0.0; pairs[2].dir[2] = 1.0;
+        } else if (valid_count == 1) {
+            // Axial symmetry (e.g., cylinder/cone): preserve the unique symmetry axis at its
+            // sorted index and span the orthogonal degenerate plane cleanly.
+            const int k = valid_indices[0];
+            const int a = (k == 0) ? 1 : 0;
+            const int b = (k == 2) ? 1 : 2;
+            pick_perp(pairs[k].dir, pairs[a].dir);
+            cross3(pairs[k].dir, pairs[a].dir, pairs[b].dir);
+            normalize3(pairs[b].dir);
+        } else if (valid_count == 2) {
+            const int i0 = valid_indices[0];
+            const int i1 = valid_indices[1];
+            const int missing = 3 - i0 - i1;
+            const double d = dot3(pairs[i0].dir, pairs[i1].dir);
+            for (int c = 0; c < 3; ++c) {
+                pairs[i1].dir[c] -= d * pairs[i0].dir[c];
+            }
+            if (!normalize3(pairs[i1].dir)) {
+                pick_perp(pairs[i0].dir, pairs[i1].dir);
+            }
+            cross3(pairs[i0].dir, pairs[i1].dir, pairs[missing].dir);
+            normalize3(pairs[missing].dir);
+        } else {
+            // All 3 axes returned: Gram-Schmidt clean-up to guarantee exact orthonormality.
+            const double d01 = dot3(pairs[0].dir, pairs[1].dir);
+            for (int c = 0; c < 3; ++c) {
+                pairs[1].dir[c] -= d01 * pairs[0].dir[c];
+            }
+            if (!normalize3(pairs[1].dir)) {
+                pick_perp(pairs[0].dir, pairs[1].dir);
+            }
+            cross3(pairs[0].dir, pairs[1].dir, pairs[2].dir);
+            normalize3(pairs[2].dir);
+        }
+
+        // Enforce a right-handed orthonormal frame: det([p1, p2, p3]) > 0.
+        double c01[3];
+        cross3(pairs[0].dir, pairs[1].dir, c01);
+        if (dot3(c01, pairs[2].dir) < 0.0) {
+            pairs[2].dir[0] = -pairs[2].dir[0];
+            pairs[2].dir[1] = -pairs[2].dir[1];
+            pairs[2].dir[2] = -pairs[2].dir[2];
+        }
+
+        out.i1_mm5 = pairs[0].moment;
+        out.i2_mm5 = pairs[1].moment;
+        out.i3_mm5 = pairs[2].moment;
+        out.p1_x = pairs[0].dir[0];
+        out.p1_y = pairs[0].dir[1];
+        out.p1_z = pairs[0].dir[2];
+        out.p2_x = pairs[1].dir[0];
+        out.p2_y = pairs[1].dir[1];
+        out.p2_z = pairs[1].dir[2];
+        out.p3_x = pairs[2].dir[0];
+        out.p3_y = pairs[2].dir[1];
+        out.p3_z = pairs[2].dir[2];
+        out.valid = true;
+        return out;
+    } catch (const Standard_Failure&) {
+        return InertiaPropsResult{};
+    } catch (...) {
+        return InertiaPropsResult{};
     }
 }
 
@@ -8482,6 +8710,47 @@ std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scal
             }
         }
 
+        // Merge coplanar adjacent STL triangles into clean unified planar B-Rep faces.
+        // Guarded: only accept if BRepCheck_Analyzer passes, solid count is preserved, and volume deviation < 0.5%.
+        try {
+            GProp_GProps vprops_pre;
+            BRepGProp::VolumeProperties(result, vprops_pre);
+            const double v_pre = std::isfinite(vprops_pre.Mass()) ? vprops_pre.Mass() : 0.0;
+            if (v_pre > 1e-6) {
+                ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
+                unify.SetSafeInputMode(Standard_True);
+                unify.SetLinearTolerance(1e-4);
+                unify.SetAngularTolerance(1e-4);
+                unify.Build();
+                const TopoDS_Shape& unified = unify.Shape();
+                if (!unified.IsNull() && BRepCheck_Analyzer(unified).IsValid()) {
+                    int unified_solids = 0;
+                    double v_post = 0.0;
+                    bool all_solids_valid = true;
+                    for (TopExp_Explorer sexp(unified, TopAbs_SOLID); sexp.More(); sexp.Next()) {
+                        GProp_GProps sp;
+                        BRepGProp::VolumeProperties(sexp.Current(), sp);
+                        const double sv = sp.Mass();
+                        if (!std::isfinite(sv) || sv <= 1e-6) {
+                            all_solids_valid = false;
+                            break;
+                        }
+                        v_post += sv;
+                        unified_solids++;
+                    }
+                    if (all_solids_valid && unified_solids == outer_solid_count &&
+                        std::isfinite(v_post) && v_post > 1e-6 &&
+                        std::abs(v_post - v_pre) / v_pre < 0.005) {
+                        result = unified;
+                    }
+                }
+            }
+        } catch (const Standard_Failure&) {
+            // Keep pre-unification valid solid on OCCT unification error.
+        } catch (...) {
+            // Keep pre-unification valid solid on unexpected error.
+        }
+
         return std::make_unique<ShapeHandle>(result);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STL import error: ") + occt_err_msg(ex));
@@ -8501,8 +8770,20 @@ void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection
         throw std::runtime_error("E_INVALID_INPUT|STL deflection must be finite and > 0");
     }
     try {
-        BRepMesh_IncrementalMesh mesher(shape.shape, deflection, false, 0.25, true);
-        mesher.Perform();
+        // Purge stale cached triangulation so STL export strictly respects the requested deflection.
+        BRepTools::Clean(shape.shape);
+        IMeshTools_Parameters mesh_params;
+        mesh_params.Deflection = deflection;
+        mesh_params.Angle = 0.25;
+        mesh_params.MinSize = std::max(deflection * 0.08, 1e-4);
+        mesh_params.Relative = Standard_False;
+        mesh_params.InParallel = Standard_True;
+        mesh_params.InternalVerticesMode = Standard_True;
+        mesh_params.ControlSurfaceDeflection = Standard_True;
+        BRepMesh_IncrementalMesh mesher(shape.shape, mesh_params);
+        if (!mesher.IsDone()) {
+            mesher.Perform();
+        }
         StlAPI_Writer writer;
         writer.ASCIIMode() = false;
         std::string p = to_std_string(path);

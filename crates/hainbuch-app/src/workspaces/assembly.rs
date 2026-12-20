@@ -10,6 +10,7 @@ use crate::viewport::{
     build_culled_lod_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
     InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
+use crate::workspaces::fem::{draw_tolerance_scan_section, ToleranceScanPanelState};
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::{Mat4, Vec3, Vec4};
 use hainbuch_core::assembly::{
@@ -258,6 +259,8 @@ pub fn ui_assembly(
     state: &mut AssemblyWorkspaceState,
     ui: &mut egui::Ui,
     active_part: &PartDocument,
+    active_part_has_solid: bool,
+    tolerance_scan: &mut ToleranceScanPanelState,
     status_toast: &mut String,
 ) {
     let mut need_solve = state.assembly_out.is_none();
@@ -1710,6 +1713,21 @@ pub fn ui_assembly(
         state.rebuild_gpu_mesh();
         user_mutated = true;
     }
+
+    // 360-degree Elastic Tolerance Scan ("Angst-Toleranzen") & CalculiX Export directly from Assembly Workspace
+    ui.add_space(6.0);
+    ui.separator();
+    draw_tolerance_scan_section(
+        tolerance_scan,
+        ui,
+        "asm",
+        active_part,
+        active_part_has_solid,
+        Some((&state.assembly, state.assembly_out.as_ref())),
+        true,
+        status_toast,
+    );
+
     if user_mutated {
         state.revision = state.revision.saturating_add(1);
     }
@@ -2112,11 +2130,14 @@ fn draw_assembly_3d_preview(
         view_proj: vp,
         eye_pos: state.preview_camera.eye().to_array(),
         base_color: [0.65, 0.70, 0.76],
+        pbr_metalness: 0.86,
+        pbr_roughness: 0.28,
         vertex_colors: None,
         instanced_batches: Some(state.gpu_instanced_batches.clone()),
         instanced_revision: state.gpu_revision,
         cap_color: [0.82, 0.20, 0.22],
         display_mode: state.display_mode,
+        show_mesh_wireframe: false,
         show_grid: state.show_grid,
         show_planes: false,
         plane_items: Vec::new(),

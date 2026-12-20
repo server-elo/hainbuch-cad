@@ -8,7 +8,7 @@ use crate::viewport::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
-use hainbuch_core::DetectedThread;
+use hainbuch_core::{DetectedThread, MaterialKind};
 use hainbuch_kernel::{PlaneFrame, RenderMesh};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -93,6 +93,59 @@ struct LineVertex {
     _pad: [u32; 3],
 }
 
+/// Physical PBR `(metalness, roughness)` defaults for each CAD engineering material.
+pub fn pbr_params_for_material(material: MaterialKind) -> (f32, f32) {
+    match material {
+        MaterialKind::AlloySteel42CrMo4 => (0.86, 0.28),
+        MaterialKind::Aluminum6061 => (0.85, 0.26),
+        MaterialKind::Stainless304 => (0.92, 0.24),
+        MaterialKind::TitaniumTi6Al4V => (0.80, 0.36),
+        MaterialKind::BrassCuZn39Pb3 => (0.92, 0.20),
+        MaterialKind::Inconel718 => (0.84, 0.32),
+        MaterialKind::MagnesiumAZ91D => (0.78, 0.38),
+        MaterialKind::CarbonFiberCFRP => (0.14, 0.36),
+        MaterialKind::CarbonCeramicCCMR => (0.18, 0.52),
+        MaterialKind::PomDelrin => (0.05, 0.48),
+        MaterialKind::RubberMotorsport => (0.04, 0.78),
+    }
+}
+
+/// Resolves clamped WGSL `pbr_params` uniform `[metalness, roughness, 0.0, 0.0]`
+/// from an optional AppearancePreset override or the active `MaterialKind`.
+pub fn resolve_pbr_params(material: MaterialKind, override_pbr: Option<(f32, f32)>) -> [f32; 4] {
+    let (m, r) = override_pbr.unwrap_or_else(|| pbr_params_for_material(material));
+    [m.clamp(0.0, 1.0), r.clamp(0.04, 1.0), 0.0, 0.0]
+}
+
+/// Builds deduplicated triangle-edge line segments from a `RenderMesh` for the
+/// live Mesh-Wireframe inspection overlay.
+pub fn build_triangle_wireframe_segments(mesh: &RenderMesh) -> Vec<([f32; 3], [f32; 3])> {
+    if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+        return Vec::new();
+    }
+    let n_pos = mesh.positions.len();
+    let tri_count = mesh.indices.len() / 3;
+    let mut seen: std::collections::HashSet<(u32, u32)> =
+        std::collections::HashSet::with_capacity(tri_count * 2);
+    let mut segments = Vec::with_capacity(tri_count * 2);
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+        if (i0 as usize) >= n_pos || (i1 as usize) >= n_pos || (i2 as usize) >= n_pos {
+            continue;
+        }
+        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+            if a == b {
+                continue;
+            }
+            let key = if a < b { (a, b) } else { (b, a) };
+            if seen.insert(key) {
+                segments.push((mesh.positions[a as usize], mesh.positions[b as usize]));
+            }
+        }
+    }
+    segments
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CadUniforms {
@@ -100,8 +153,9 @@ struct CadUniforms {
     eye_pos: [f32; 4],
     base_color: [f32; 4],      // rgb + alpha
     cap_color: [f32; 4],       // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
+    pbr_params: [f32; 4],      // x = metalness (0..1), y = roughness (0.04..1), z/w = reserved
     hover_counts: [u32; 4],    // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
-    cap_body_flags: [u32; 4],  // x=num_cap_faces, y=body_selected (0/1), z=fem_heatmap (0/1), w=0
+    cap_body_flags: [u32; 4], // x=num_cap_faces, y=body_selected (0/1), z=fem_heatmap (0/1), w=diag
     sel_faces: [[u32; 4]; 16], // 64 selected face IDs (packed as 16 x vec4<u32>)
     sel_edges: [[u32; 4]; 16], // 64 selected edge IDs (packed as 16 x vec4<u32>)
     cap_faces: [[u32; 4]; 16], // 64 section-cap face IDs (packed as 16 x vec4<u32>)
@@ -122,6 +176,7 @@ struct Uniforms {
     eye_pos: vec4<f32>,
     base_color: vec4<f32>,
     cap_color: vec4<f32>,
+    pbr_params: vec4<f32>,
     hover_counts: vec4<u32>,
     cap_body_flags: vec4<u32>,
     sel_faces: array<vec4<u32>, 16>,
@@ -310,8 +365,8 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     var albedo = select(u.base_color.rgb, f_in.vert_color, f_in.vert_color.x >= 0.0);
     var alpha = u.base_color.a;
-    var metalness: f32 = 0.62;
-    var rough: f32 = 0.28;
+    var metalness: f32 = clamp(u.pbr_params.x, 0.0, 1.0);
+    var rough: f32 = clamp(u.pbr_params.y, 0.04, 1.0);
 
     if (u.cap_color.w > 0.5) {
         // Live PropertyManager ghost preview mesh
@@ -411,6 +466,7 @@ struct Uniforms {
     eye_pos: vec4<f32>,
     base_color: vec4<f32>,
     cap_color: vec4<f32>,
+    pbr_params: vec4<f32>,
     hover_counts: vec4<u32>,
     cap_body_flags: vec4<u32>,
     sel_faces: array<vec4<u32>, 16>,
@@ -487,6 +543,7 @@ struct Uniforms {
     eye_pos: vec4<f32>,
     base_color: vec4<f32>,
     cap_color: vec4<f32>,
+    pbr_params: vec4<f32>,
     hover_counts: vec4<u32>,
     cap_body_flags: vec4<u32>,
     sel_faces: array<vec4<u32>, 16>,
@@ -553,6 +610,10 @@ pub struct CadGpuResources {
 
     edge_vbuf: Option<wgpu::Buffer>,
     edge_vert_count: u32,
+
+    tri_wire_vbuf: Option<wgpu::Buffer>,
+    tri_wire_vert_count: u32,
+    uploaded_tri_wire_revision: u64,
 
     ghost_vbuf: Option<wgpu::Buffer>,
     ghost_ibuf: Option<wgpu::Buffer>,
@@ -980,6 +1041,9 @@ impl CadGpuResources {
             uploaded_instanced_revision: 0,
             edge_vbuf: None,
             edge_vert_count: 0,
+            tri_wire_vbuf: None,
+            tri_wire_vert_count: 0,
+            uploaded_tri_wire_revision: 0,
             ghost_vbuf: None,
             ghost_ibuf: None,
             ghost_index_count: 0,
@@ -1345,6 +1409,48 @@ impl CadGpuResources {
         ));
         self.thread_line_vert_count = verts.len() as u32;
     }
+
+    pub fn upload_tri_wire_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: &RenderMesh,
+        revision: u64,
+    ) {
+        if self.uploaded_tri_wire_revision == revision
+            && (mesh.indices.len() < 3) == self.tri_wire_vbuf.is_none()
+        {
+            return;
+        }
+        self.uploaded_tri_wire_revision = revision;
+        let segs = build_triangle_wireframe_segments(mesh);
+        if segs.is_empty() {
+            self.tri_wire_vbuf = None;
+            self.tri_wire_vert_count = 0;
+            return;
+        }
+        // Subtle crisp dark-cyan/slate triangle mesh overlay (drawn with clip-space Z-bias in LINE_SHADER)
+        let col = [0.06, 0.36, 0.48, 0.62];
+        let mut verts = Vec::with_capacity(segs.len() * 2);
+        for (a, b) in segs {
+            push_line(&mut verts, a, b, col);
+        }
+        let max_buf = device.limits().max_buffer_size as usize;
+        let bytes = verts
+            .len()
+            .saturating_mul(std::mem::size_of::<LineVertex>());
+        if bytes > max_buf {
+            self.tri_wire_vbuf = None;
+            self.tri_wire_vert_count = 0;
+        } else {
+            self.tri_wire_vbuf = Some(create_buf(
+                device,
+                "cad_tri_wireframe_lines",
+                &verts,
+                wgpu::BufferUsages::VERTEX,
+            ));
+            self.tri_wire_vert_count = verts.len().min(u32::MAX as usize) as u32;
+        }
+    }
 }
 
 /// Builds Hainbuch CAD 3D cosmetic thread rings (DIN ISO 6410-1 270-deg thin rings
@@ -1431,12 +1537,15 @@ pub struct CadViewportCallback {
     pub view_proj: Mat4,
     pub eye_pos: [f32; 3],
     pub base_color: [f32; 3],
+    pub pbr_metalness: f32,
+    pub pbr_roughness: f32,
     pub vertex_colors: Option<Arc<Vec<[f32; 3]>>>,
     /// Optional GPU-instanced assembly or visual-diff batches (1 draw call per unique part geometry).
     pub instanced_batches: Option<Arc<Vec<InstancedMeshBatch>>>,
     pub instanced_revision: u64,
     pub cap_color: [f32; 3],
     pub display_mode: DisplayMode,
+    pub show_mesh_wireframe: bool,
     pub show_grid: bool,
     pub show_planes: bool,
     pub plane_items: Vec<PlaneRenderItem>,
@@ -1507,6 +1616,9 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             &self.thread_overlay_lines,
             self.thread_overlay_revision,
         );
+        if self.show_mesh_wireframe {
+            res.upload_tri_wire_if_needed(device, &self.mesh, self.revision);
+        }
 
         let (sel_f, n_sf) = pack_u32_64(&self.selected_faces);
         let (sel_e, n_se) = pack_u32_64(&self.selected_edges);
@@ -1527,6 +1639,12 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                 alpha,
             ],
             cap_color: [self.cap_color[0], self.cap_color[1], self.cap_color[2], 0.0],
+            pbr_params: [
+                self.pbr_metalness.clamp(0.0, 1.0),
+                self.pbr_roughness.clamp(0.04, 1.0),
+                0.0,
+                0.0,
+            ],
             hover_counts: [self.hover_face, self.hover_edge, n_sf, n_se],
             cap_body_flags: [
                 n_cf,
@@ -1546,6 +1664,7 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                 eye_pos: [self.eye_pos[0], self.eye_pos[1], self.eye_pos[2], 1.0],
                 base_color: self.ghost_color,
                 cap_color: [1.0, 0.85, 0.25, 1.0],
+                pbr_params: [0.15, 0.45, 0.0, 0.0],
                 hover_counts: [0; 4],
                 cap_body_flags: [0; 4],
                 sel_faces: [[0; 4]; 16],
@@ -1615,6 +1734,17 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                     render_pass.set_vertex_buffer(0, vb.slice(..));
                     render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     render_pass.draw_indexed(0..res.mesh_index_count, 0, 0..1);
+                }
+            }
+        }
+
+        if self.show_mesh_wireframe {
+            if let Some(twvb) = &res.tri_wire_vbuf {
+                if res.tri_wire_vert_count > 0 {
+                    render_pass.set_pipeline(&res.line_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, twvb.slice(..));
+                    render_pass.draw(0..res.tri_wire_vert_count, 0..1);
                 }
             }
         }
@@ -2783,5 +2913,67 @@ mod tests {
             "Rotated component reaching camera target must remain visible under frustum culling"
         );
         assert_eq!(stats.culled_instances, 0);
+    }
+
+    #[test]
+    fn pbr_material_metalness_roughness_mapping_and_clamping() {
+        for metal in [
+            MaterialKind::AlloySteel42CrMo4,
+            MaterialKind::Aluminum6061,
+            MaterialKind::Stainless304,
+            MaterialKind::TitaniumTi6Al4V,
+            MaterialKind::BrassCuZn39Pb3,
+            MaterialKind::Inconel718,
+            MaterialKind::MagnesiumAZ91D,
+        ] {
+            let (m, r) = pbr_params_for_material(metal);
+            assert!(
+                (0.75..=0.95).contains(&m),
+                "metal {metal:?} metalness {m} out of expected metallic range"
+            );
+            assert!(
+                (0.15..=0.45).contains(&r),
+                "metal {metal:?} roughness {r} out of expected range"
+            );
+        }
+
+        for polymer in [MaterialKind::PomDelrin, MaterialKind::RubberMotorsport] {
+            let (m, r) = pbr_params_for_material(polymer);
+            assert!(
+                (0.04..=0.08).contains(&m),
+                "polymer {polymer:?} metalness {m} out of dielectric range"
+            );
+            assert!(r >= 0.40);
+        }
+
+        // Override clamping
+        let clamped_lo = resolve_pbr_params(MaterialKind::AlloySteel42CrMo4, Some((-0.5, 0.0)));
+        assert_eq!(clamped_lo, [0.0, 0.04, 0.0, 0.0]);
+        let clamped_hi = resolve_pbr_params(MaterialKind::AlloySteel42CrMo4, Some((1.7, 2.5)));
+        assert_eq!(clamped_hi, [1.0, 1.0, 0.0, 0.0]);
+        let preset_ov = resolve_pbr_params(MaterialKind::AlloySteel42CrMo4, Some((0.18, 0.32)));
+        assert_eq!(preset_ov, [0.18, 0.32, 0.0, 0.0]);
+
+        // Verify CadUniforms byte alignment (multiple of 16 bytes for WGSL std140 uniform buffer)
+        assert_eq!(std::mem::size_of::<CadUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn triangle_wireframe_segments_deduplicate_shared_edges() {
+        let quad = RenderMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..RenderMesh::default()
+        };
+        let segs = build_triangle_wireframe_segments(&quad);
+        // 2 triangles sharing diagonal (0, 2) -> 5 unique undirected edges
+        assert_eq!(segs.len(), 5);
+        assert!(build_triangle_wireframe_segments(&RenderMesh::default()).is_empty());
     }
 }

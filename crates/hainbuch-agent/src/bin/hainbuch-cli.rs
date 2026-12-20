@@ -2,12 +2,13 @@
 //!
 //! Commands:
 //!   hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material MAT]
-//!   hainbuch-cli inspect <file.hcad|.hcproj>
+//!   hainbuch-cli inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
-//!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>
+//!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
-//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG]
+//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
+//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--grid-res 8] [--no-defeature] [--json]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
@@ -56,6 +57,19 @@ fn parse_f64_flag(args: &[String], key: &str) -> Result<Option<f64>, ToolResult>
         Ok(v) if v.is_finite() => Ok(Some(v)),
         _ => Err(ToolResult::err(
             format!("Invalid numeric value '{raw}' for flag '{key}'"),
+            json!({ "flag": key, "value": raw }),
+        )),
+    }
+}
+
+fn parse_u64_flag(args: &[String], key: &str) -> Result<Option<u64>, ToolResult> {
+    let Some(raw) = flag_val(args, key) else {
+        return Ok(None);
+    };
+    match raw.parse::<u64>() {
+        Ok(v) => Ok(Some(v)),
+        _ => Err(ToolResult::err(
+            format!("Invalid integer value '{raw}' for flag '{key}'"),
             json!({ "flag": key, "value": raw }),
         )),
     }
@@ -237,17 +251,270 @@ fn run_batch_command(script_path: &str, args: &[String], ws_root: Option<PathBuf
     }
 }
 
+fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let file_arg = args.get(1).filter(|a| !a.starts_with('-'));
+
+    let rpm = match parse_f64_flag(args, "--rpm") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let draw_force = match parse_f64_flag(args, "--draw-force") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let target_runout = match parse_f64_flag(args, "--target-runout") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let samples = match parse_u64_flag(args, "--samples") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let grid_res = match parse_u64_flag(args, "--grid-res") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let calculix_out = flag_val(args, "--calculix-out");
+    let explicit_mode = flag_val(args, "--mode");
+    let mode = explicit_mode.unwrap_or(if calculix_out.is_some() {
+        "full"
+    } else {
+        "scan"
+    });
+
+    let mut sess = if let Some(path) = file_arg {
+        match open_session(path, ws_root) {
+            Ok(s) => s,
+            Err(e) => return e,
+        }
+    } else {
+        let mut s = AgentSession::new_sample_flange();
+        if let Some(root) = ws_root {
+            s.set_workspace_root(Some(root));
+        }
+        s
+    };
+
+    let mut scan_args = json!({
+        "mode": mode,
+        "auto_defeature": !has_flag(args, "--no-defeature"),
+    });
+    if let Some(v) = rpm {
+        scan_args["spindle_rpm"] = json!(v);
+    }
+    if let Some(v) = draw_force {
+        scan_args["axial_draw_force_n"] = json!(v);
+    }
+    if let Some(v) = target_runout {
+        scan_args["target_max_runout_um"] = json!(v);
+    }
+    if let Some(v) = samples {
+        scan_args["sample_count"] = json!(v);
+    }
+    if let Some(v) = grid_res {
+        scan_args["grid_resolution"] = json!(v);
+    }
+    if let Some(out) = calculix_out {
+        scan_args["output_path"] = json!(out);
+    }
+
+    sess.call_tool("cad_tolerance_scan", &scan_args)
+}
+
+fn print_tolerance_scan_human(payload: &Value) {
+    let mode = payload
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("scan");
+    let scan_obj = payload.get("scan_report").unwrap_or(payload);
+
+    if let Some(items) = scan_obj.get("items").and_then(|v| v.as_array()) {
+        let name = scan_obj
+            .get("assembly_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Part");
+        let n_samples = scan_obj
+            .get("sample_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let f_rad_kn = scan_obj
+            .get("effective_radial_clamping_force_n")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            * 1e-3;
+        let f_cf_kn = scan_obj
+            .get("centrifugal_loss_n")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            * 1e-3;
+        let rigid_tir = scan_obj
+            .get("rigid_worst_case_runout_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let elastic_mean = scan_obj
+            .get("elastic_mean_runout_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let elastic_p99 = scan_obj
+            .get("elastic_p99_runout_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let avg_gain = scan_obj
+            .get("elastic_averaging_gain_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let bearing = scan_obj
+            .get("cone_contact_bearing_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let wear = scan_obj
+            .get("cone_wear_work_mj_per_cycle")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let bolt_sf = scan_obj
+            .get("bolt_lift_off_safety_factor")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let gap_um = scan_obj
+            .get("max_joint_gap_opening_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let savings = scan_obj
+            .get("total_safe_cost_saving_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let overconstrained = scan_obj
+            .get("overconstraint_detected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        println!(
+            "=== Hainbuch CAD 360° Tolerance Scan ({name}, {n_samples} samples, mode={mode}) ==="
+        );
+        println!("Clamping Force : {f_rad_kn:.1} kN radial (centrifugal loss: {f_cf_kn:.2} kN)");
+        println!(
+            "Runout (TIR)   : rigid={rigid_tir:.2} um | elastic mean={elastic_mean:.2} um | elastic P99={elastic_p99:.2} um (averaging gain: {avg_gain:.1}%)"
+        );
+        println!(
+            "Cone & Flange  : bearing={bearing:.1}% | wear={wear:.0} mJ/cycle | bolt SF={bolt_sf:.2} | gap={gap_um:.2} um"
+        );
+        println!(
+            "Summary        : overconstraint={overconstrained} | safe cost saving potential={savings:.0}%"
+        );
+        println!();
+        for item in items {
+            let tl = match item
+                .get("traffic_light")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+            {
+                "RedOverconstrained" => "RED-OVERCONSTRAINED",
+                "GreenLoosen" => "GREEN-LOOSEN",
+                "YellowControlDirection" => "YELLOW-DIRECTION",
+                "RedKeepTight" => "RED-KEEP-TIGHT",
+                other => other,
+            };
+            let item_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let cur = item
+                .get("current_tol")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let wide = item
+                .get("candidate_wider_tol")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let unit = item.get("unit").and_then(|v| v.as_str()).unwrap_or("");
+            let dtir = item
+                .get("delta_runout_um")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let rec = item
+                .get("recommendation_de")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            println!("  [{tl:<19}] {item_name}: {cur} -> {wide} {unit} (dTIR={dtir:+.2} um)");
+            if !rec.is_empty() {
+                println!("      {rec}");
+            }
+        }
+    }
+
+    let def_obj = payload.get("defeature_report").or_else(|| {
+        if mode == "defeature_preview" {
+            Some(payload)
+        } else {
+            None
+        }
+    });
+    if let Some(df) = def_obj.filter(|v| v.is_object()) {
+        let orig = df
+            .get("original_feature_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let active = df
+            .get("active_feature_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let preserved = df
+            .get("preserved_functional_features")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let red_pct = df
+            .get("triangle_reduction_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        println!(
+            "\nDefeature      : {orig} -> {active} active features ({preserved} functional preserved, triangle reduction={red_pct:.1}%)"
+        );
+    }
+
+    let ccx_obj = payload.get("calculix_export").or_else(|| {
+        if mode == "export_calculix" {
+            Some(payload)
+        } else {
+            None
+        }
+    });
+    if let Some(ccx) = ccx_obj.filter(|v| v.is_object()) {
+        let out_p = ccx
+            .get("output_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let nodes = ccx.get("node_count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let elems = ccx
+            .get("element_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let bolts = ccx
+            .get("bolt_pretension_sections")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mesher = ccx
+            .get("mesher_used")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let bytes = ccx
+            .get("file_size_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!(
+            "\nCalculiX .inp  : {out_p} ({mesher}, {nodes} nodes, {elems} C3D4 elements, {bolts} bolt pretension section(s), {bytes} bytes)"
+        );
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "hainbuch-cli {} — Headless JSON CAD Automation CLI\n\n\
          COMMANDS:\n  \
            new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
-           inspect <file.hcad|.hcproj>\n  \
+           inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]\n  \
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
-           export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>\n  \
+           export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
-           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG]\n  \
+           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
+           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--grid-res 8] [--no-defeature] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
@@ -306,11 +573,52 @@ fn main() -> ExitCode {
         }
         "inspect" => {
             let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli inspect <file.hcad|.hcproj>");
+                eprintln!("Usage: hainbuch-cli inspect <file.hcad|.hcproj> [--balancing-rpm RPM] [--axis X|Y|Z] [--balancing-grade G2.5] [--gdt]");
                 return ExitCode::FAILURE;
             };
+            let bal_rpm = match parse_f64_flag(&args, "--balancing-rpm") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool("cad_get_state", &json!({}))),
+                Ok(mut s) => {
+                    let mut st = s.call_tool("cad_get_state", &json!({}));
+                    if !st.is_error {
+                        if let Some(rpm) = bal_rpm {
+                            let mut m_args = json!({
+                                "mode": "mass_inertia_balancing",
+                                "rpm": rpm,
+                            });
+                            if let Some(ax) = flag_val(&args, "--axis") {
+                                m_args["axis"] = json!(ax);
+                            }
+                            if let Some(gr) = flag_val(&args, "--balancing-grade") {
+                                m_args["target_grade"] = json!(gr);
+                            }
+                            let bal_res = s.call_tool("cad_measure", &m_args);
+                            if bal_res.is_error {
+                                return print_result(&bal_res);
+                            }
+                            if let Some(obj) = st.payload.as_object_mut() {
+                                obj.insert(
+                                    "balancing_iso1940".into(),
+                                    bal_res.payload["balancing_iso1940"].clone(),
+                                );
+                            }
+                        }
+                        if has_flag(&args, "--gdt") {
+                            let gdt_res =
+                                s.call_tool("cad_measure", &json!({ "mode": "gdt_runout" }));
+                            if gdt_res.is_error {
+                                return print_result(&gdt_res);
+                            }
+                            if let Some(obj) = st.payload.as_object_mut() {
+                                obj.insert("gdt_metrology".into(), gdt_res.payload);
+                            }
+                        }
+                    }
+                    print_result(&st)
+                }
                 Err(e) => print_result(&e),
             }
         }
@@ -459,15 +767,22 @@ fn main() -> ExitCode {
         }
         "export" => {
             let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
-                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242]");
+                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]");
                 return ExitCode::FAILURE;
             };
+            let defl = match parse_f64_flag(&args, "--deflection") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
             let is_ap242 = args.iter().any(|a| a == "--ap242");
-            let exp_args = if is_ap242 {
+            let mut exp_args = if is_ap242 {
                 json!({ "output_path": out_file, "format": "step_ap242" })
             } else {
                 json!({ "output_path": out_file })
             };
+            if let Some(d) = defl {
+                exp_args["deflection_mm"] = json!(d);
+            }
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result(&s.call_tool("cad_export", &exp_args)),
                 Err(e) => print_result(&e),
@@ -618,7 +933,7 @@ fn main() -> ExitCode {
         }
         "verify" => {
             let Some(file) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--workspace-root DIR]");
+                eprintln!("Usage: hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt] [--workspace-root DIR]");
                 return ExitCode::FAILURE;
             };
             let min_wall = match parse_f64_flag(&args, "--min-wall") {
@@ -641,12 +956,22 @@ fn main() -> ExitCode {
                 Ok(v) => v,
                 Err(e) => return print_result(&e),
             };
+            let balancing_rpm = match parse_f64_flag(&args, "--balancing-rpm") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let max_mesh_vol_err = match parse_f64_flag(&args, "--max-mesh-vol-err-pct") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
             let mut sess = match open_session(file, ws_root) {
                 Ok(s) => s,
                 Err(e) => return print_result(&e),
             };
             let mut v_args = json!({
                 "verify_step_roundtrip": has_flag(&args, "--step-roundtrip"),
+                "require_watertight_mesh": !has_flag(&args, "--no-watertight-mesh"),
+                "verify_pmi_gdt": !has_flag(&args, "--no-gdt"),
             });
             if let Some(mw) = min_wall {
                 v_args["min_wall_thickness_mm"] = json!(mw);
@@ -663,6 +988,15 @@ fn main() -> ExitCode {
             if let Some(mm) = max_mass {
                 v_args["max_mass_kg"] = json!(mm);
             }
+            if let Some(rpm) = balancing_rpm {
+                v_args["balancing_rpm"] = json!(rpm);
+            }
+            if let Some(grade) = flag_val(&args, "--balancing-grade") {
+                v_args["target_balancing_grade"] = json!(grade);
+            }
+            if let Some(me) = max_mesh_vol_err {
+                v_args["max_mesh_volume_error_pct"] = json!(me);
+            }
             let res = sess.call_tool("cad_verify_engineering", &v_args);
             let exit_fail =
                 res.is_error || res.payload.get("ok").and_then(|v| v.as_bool()) == Some(false);
@@ -673,6 +1007,15 @@ fn main() -> ExitCode {
             if exit_fail {
                 ExitCode::FAILURE
             } else {
+                ExitCode::SUCCESS
+            }
+        }
+        "tolerance-scan" => {
+            let res = run_tolerance_scan_command(&args, ws_root);
+            if res.is_error || has_flag(&args, "--json") {
+                print_result(&res)
+            } else {
+                print_tolerance_scan_human(&res.payload);
                 ExitCode::SUCCESS
             }
         }
@@ -807,6 +1150,64 @@ mod tests {
             ok_res.payload
         );
         assert!(ws.join("saved_from_batch.hcad").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_tolerance_scan_runs_and_enforces_workspace_sandbox() {
+        let base = std::env::temp_dir().join(format!(
+            "hainbuch_cli_tolscan_{}_{}",
+            std::process::id(),
+            hainbuch_core::live_sync::now_unix_ms()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1. Default scan + CalculiX export inside workspace
+        let ok_res = run_tolerance_scan_command(
+            &svec(&[
+                "tolerance-scan",
+                "--rpm",
+                "6000",
+                "--draw-force",
+                "40000",
+                "--samples",
+                "64",
+                "--grid-res",
+                "4",
+                "--calculix-out",
+                "chuck_deck.inp",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !ok_res.is_error,
+            "CLI tolerance-scan failed: {}",
+            ok_res.payload
+        );
+        assert_eq!(ok_res.payload["mode"], "full");
+        assert!(ok_res.payload["scan_report"]["items"]
+            .as_array()
+            .is_some_and(|a| a.len() == 6));
+        assert!(ws.join("chuck_deck.inp").is_file());
+
+        // 2. Reject path traversal on --calculix-out
+        let bad_out = run_tolerance_scan_command(
+            &svec(&[
+                "tolerance-scan",
+                "--calculix-out",
+                "../escaped_deck.inp",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            bad_out.is_error,
+            "path traversal on --calculix-out must fail"
+        );
+        assert!(!base.join("escaped_deck.inp").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

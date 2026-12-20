@@ -4,7 +4,7 @@
 //! - Neutral-gray/white Hainbuch CAD desktop aesthetic with HAINBUCH-Red accents and 1px borders.
 
 use crate::commands::{PendingFeatureType, SketchTool};
-use crate::document::DocumentController;
+use crate::document::{DocumentController, MeshQualityPreset};
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_MENUBAR_BG, SW_RIBBON_BG,
@@ -197,6 +197,9 @@ pub enum RibbonAction {
     FitView,
     ToggleProjection,
     SetDisplayMode(DisplayMode),
+    ToggleMeshWireframe,
+    SetMeshQuality(MeshQualityPreset),
+    MaterialChanged,
     OpenViewPopup,
     ToggleMeasure,
     ToggleMassModal,
@@ -226,6 +229,7 @@ pub fn draw_command_ribbon(
     panels: &mut PanelVisibility,
     camera: &OrbitCamera,
     display_mode: &mut DisplayMode,
+    show_mesh_wireframe: &mut bool,
     show_planes: &mut bool,
     show_plane_labels: &mut bool,
     show_grid: &mut bool,
@@ -1901,6 +1905,7 @@ pub fn draw_command_ribbon(
                                         ctrl.mass_grams = (ctrl.mass_props.volume_mm3 / 1000.0)
                                             * ctrl.doc.material.density_g_cm3();
                                         ctrl.dirty = true;
+                                        action = RibbonAction::MaterialChanged;
                                     }
                                 }
                             });
@@ -1994,6 +1999,37 @@ pub fn draw_command_ribbon(
                         {
                             *show_grid = !*show_grid;
                         }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::DisplayWireframe,
+                            "Mesh-Netz",
+                            *show_mesh_wireframe,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Dreiecks-Netz (Mesh-Wireframe) ueber dem Koerper anzeigen")
+                        .clicked()
+                        {
+                            action = RibbonAction::ToggleMeshWireframe;
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Mesh:").small().color(CAD_MUTED));
+                        egui::ComboBox::from_id_salt("ribbon_mesh_quality_cb")
+                            .selected_text(ctrl.mesh_quality_preset.short_label())
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                for preset in MeshQualityPreset::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            ctrl.mesh_quality_preset == preset,
+                                            preset.label_de(),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = RibbonAction::SetMeshQuality(preset);
+                                    }
+                                }
+                            });
                     }
 
                     RibbonTab::Assembly => {

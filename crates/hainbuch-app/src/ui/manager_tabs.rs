@@ -19,6 +19,12 @@ use crate::ui::{LeftManagerTab, PanelVisibility};
 use crate::viewport::{SectionViewManager, SelectionEngine};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
+use hainbuch_core::metrology::{
+    compute_tolerance_stackup, inspect_brep_metrology, iso2768_angular_limit_deg,
+    iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm, iso2768_linear_limit_mm,
+    iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm, BrepMetrologyReport,
+    Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
+};
 use hainbuch_core::threads::ThreadDetectionSource;
 use hainbuch_core::PartConfiguration;
 
@@ -61,6 +67,36 @@ pub struct DimXpertDatum {
     pub face_id: Option<u32>,
 }
 
+/// Default 3-link industrial chuck 1D tolerance chain for Tab 4 Toleranz-Manager.
+pub fn default_tolerance_chain_links() -> Vec<ToleranceChainLink> {
+    vec![
+        ToleranceChainLink {
+            name: "Futter-Gehaeuse".to_string(),
+            nominal_mm: 100.0,
+            plus_tol_mm: 0.030,
+            minus_tol_mm: -0.030,
+            sign: 1,
+            process_cpk: 1.33,
+        },
+        ToleranceChainLink {
+            name: "Spannkopf-Laenge".to_string(),
+            nominal_mm: 58.0,
+            plus_tol_mm: 0.020,
+            minus_tol_mm: -0.020,
+            sign: -1,
+            process_cpk: 1.33,
+        },
+        ToleranceChainLink {
+            name: "Plananschlag".to_string(),
+            nominal_mm: 40.0,
+            plus_tol_mm: 0.015,
+            minus_tol_mm: -0.015,
+            sign: -1,
+            process_cpk: 1.33,
+        },
+    ]
+}
+
 /// Persistent state for the DimXpert / Toleranz-Manager tab.
 #[derive(Debug, Clone)]
 pub struct DimXpertState {
@@ -71,6 +107,19 @@ pub struct DimXpertState {
     pub annotations: Vec<DimXpertEntry>,
     pub datums: Vec<DimXpertDatum>,
     pub pmi_changed: bool,
+    // Live 3D B-Rep TIR & GD&T Metrology Auditor
+    pub metrology_report: Option<BrepMetrologyReport>,
+    pub metrology_mesh_rev: u64,
+    // Interactive ISO 2768-1 / 2768-2 General Tolerance Calculator
+    pub iso2768_nominal_mm: f64,
+    pub iso2768_linear_class: Iso2768LinearClass,
+    pub iso2768_geom_class: Iso2768GeomClass,
+    // Interactive 1D Tolerance Stack-up (Worst-Case + RSS 3-Sigma + Cpk)
+    pub stackup_links: Vec<ToleranceChainLink>,
+    pub stackup_use_target_min: bool,
+    pub stackup_target_min_mm: f64,
+    pub stackup_use_target_max: bool,
+    pub stackup_target_max_mm: f64,
 }
 
 impl Default for DimXpertState {
@@ -83,6 +132,16 @@ impl Default for DimXpertState {
             annotations: Vec::new(),
             datums: Vec::new(),
             pmi_changed: false,
+            metrology_report: None,
+            metrology_mesh_rev: 0,
+            iso2768_nominal_mm: 50.0,
+            iso2768_linear_class: Iso2768LinearClass::Medium,
+            iso2768_geom_class: Iso2768GeomClass::K,
+            stackup_links: default_tolerance_chain_links(),
+            stackup_use_target_min: true,
+            stackup_target_min_mm: 1.90,
+            stackup_use_target_max: true,
+            stackup_target_max_mm: 2.10,
         }
     }
 }
@@ -1371,6 +1430,574 @@ pub fn draw_dimxpert_manager_contents(
                     }
                 }
             });
+
+            ui.add_space(6.0);
+
+            // 5. Live 3D B-Rep Rundlauf (TIR) & GD&T-Pruefer
+            egui::CollapsingHeader::new(
+                RichText::new("[M] 3D-B-Rep Rundlauf (TIR) & GD&T-Pruefer")
+                    .strong()
+                    .color(CAD_NAVY),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                let datum_a_face = state
+                    .datums
+                    .iter()
+                    .find(|d| d.label.eq_ignore_ascii_case("A"))
+                    .and_then(|d| d.face_id);
+                if ui
+                    .add_enabled(
+                        ctrl.solid.is_some(),
+                        egui::Button::new(
+                            RichText::new("3D-Rundlauf & GD&T pruefen")
+                                .strong()
+                                .color(CAD_BLUE),
+                        ),
+                    )
+                    .on_hover_text(
+                        "Prueft alle B-Rep Flaechen auf Rundlauf (TIR), Planschlag, Ebenheit, Konzentrizitaet & PMI GD&T",
+                    )
+                    .clicked()
+                {
+                    if let Some(ref solid) = ctrl.solid {
+                        let rep = inspect_brep_metrology(
+                            solid,
+                            &ctrl.mesh,
+                            &ctrl.doc.pmi_datums,
+                            &ctrl.doc.pmi_gdt,
+                            datum_a_face,
+                        );
+                        let pass_str = if rep.gdt_checks.is_empty() {
+                            format!("TIR max {:.2} um", rep.max_radial_runout_um)
+                        } else if rep.overall_passed {
+                            format!(
+                                "OK ({} GD&T geprueft, TIR {:.2} um)",
+                                rep.gdt_checks.len(),
+                                rep.max_radial_runout_um
+                            )
+                        } else {
+                            let failed = rep.gdt_checks.iter().filter(|c| !c.passed).count();
+                            format!(
+                                "FAIL ({failed}/{} GD&T verletzt, TIR {:.2} um)",
+                                rep.gdt_checks.len(),
+                                rep.max_radial_runout_um
+                            )
+                        };
+                        state.metrology_report = Some(rep);
+                        state.metrology_mesh_rev = ctrl.mesh_revision;
+                        action = DimXpertAction::Toast(format!("3D-Metrologie: {pass_str}"));
+                    }
+                }
+
+                if let Some(ref rep) = state.metrology_report {
+                    if state.metrology_mesh_rev != ctrl.mesh_revision {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new("Modell geaendert - bitte erneut pruefen.").small(),
+                        );
+                    }
+                    let datum_a_lbl = match rep.datum_axis_face_id {
+                        Some(fid) => format!("Bezugsachse A: Flaeche #{fid}"),
+                        None => "Bezugsachse A: Auto-Achse".to_string(),
+                    };
+                    let datum_a_resp = ui.selectable_label(
+                        rep.datum_axis_face_id
+                            .is_some_and(|fid| selection.selected_faces.contains(&fid)),
+                        RichText::new(format!(
+                            "{datum_a_lbl} ({:.2}, {:.2}, {:.2})",
+                            rep.datum_axis_dir[0], rep.datum_axis_dir[1], rep.datum_axis_dir[2]
+                        ))
+                        .small()
+                        .strong()
+                        .color(CAD_NAVY),
+                    );
+                    if datum_a_resp.clicked() {
+                        if let Some(fid) = rep.datum_axis_face_id {
+                            action = DimXpertAction::FocusFace(fid);
+                        }
+                    }
+
+                    egui::Grid::new("dimxpert_metrology_summary_grid")
+                        .striped(true)
+                        .spacing([8.0, 2.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Max Radial-Rundlauf:").small());
+                            ui.label(
+                                RichText::new(format!("{:.2} um", rep.max_radial_runout_um))
+                                    .small()
+                                    .strong(),
+                            );
+                            ui.end_row();
+                            ui.label(RichText::new("Max Planschlag:").small());
+                            ui.label(
+                                RichText::new(format!("{:.2} um", rep.max_axial_runout_um))
+                                    .small()
+                                    .strong(),
+                            );
+                            ui.end_row();
+                            ui.label(RichText::new("Max Ebenheit:").small());
+                            ui.label(
+                                RichText::new(format!("{:.2} um", rep.max_flatness_um))
+                                    .small()
+                                    .strong(),
+                            );
+                            ui.end_row();
+                            ui.label(RichText::new("Max Konzentrizitaet:").small());
+                            ui.label(
+                                RichText::new(format!("{:.2} um", rep.max_concentricity_um))
+                                    .small()
+                                    .strong(),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(4.0);
+                    if rep.gdt_checks.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "(Keine PMI GD&T-Toleranzen vorhanden - oben anheften fuer Normpruefung)",
+                            )
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    } else {
+                        let (ov_lbl, ov_col) = if rep.overall_passed {
+                            ("GESAMT: PASS", CAD_GREEN)
+                        } else {
+                            ("GESAMT: FAIL", HAINBUCH_RED)
+                        };
+                        ui.colored_label(ov_col, RichText::new(ov_lbl).small().strong());
+                        egui::Grid::new("dimxpert_gdt_checks_grid")
+                            .striped(true)
+                            .spacing([6.0, 2.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("GD&T").small().strong());
+                                ui.label(RichText::new("Ist/Tol").small().strong());
+                                ui.label(RichText::new("Res.").small().strong());
+                                ui.label(RichText::new("Stat.").small().strong());
+                                ui.end_row();
+                                for chk in &rep.gdt_checks {
+                                    let tag = if chk.datum.is_empty() {
+                                        chk.symbol.ascii_code().to_string()
+                                    } else {
+                                        format!("{}|{}", chk.symbol.ascii_code(), chk.datum)
+                                    };
+                                    let is_sel = chk
+                                        .face_id
+                                        .is_some_and(|fid| selection.selected_faces.contains(&fid));
+                                    let resp = ui
+                                        .selectable_label(is_sel, RichText::new(tag).small().strong())
+                                        .on_hover_text(&chk.detail_de);
+                                    if resp.clicked() {
+                                        if let Some(fid) = chk.face_id {
+                                            action = DimXpertAction::FocusFace(fid);
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.3}/{:.3}",
+                                            chk.measured_mm, chk.tolerance_mm
+                                        ))
+                                        .small(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:+.3}", chk.margin_mm))
+                                            .small()
+                                            .color(if chk.margin_mm >= 0.0 {
+                                                CAD_GREEN
+                                            } else {
+                                                HAINBUCH_RED
+                                            }),
+                                    );
+                                    if chk.passed {
+                                        ui.colored_label(
+                                            CAD_GREEN,
+                                            RichText::new("PASS").small().strong(),
+                                        );
+                                    } else {
+                                        ui.colored_label(
+                                            HAINBUCH_RED,
+                                            RichText::new("FAIL").small().strong(),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Klicke auf '3D-Rundlauf & GD&T pruefen' fuer eine Live-Analyse.")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 6. Interactive ISO 2768-1 / 2768-2 General Tolerance Calculator
+            egui::CollapsingHeader::new(
+                RichText::new("[I] ISO 2768-1 / 2768-2 Allgemeintoleranz-Rechner")
+                    .strong()
+                    .color(CAD_NAVY),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Nennmass:").small());
+                    ui.add(
+                        egui::DragValue::new(&mut state.iso2768_nominal_mm)
+                            .speed(0.5)
+                            .range(0.5..=4000.0)
+                            .suffix(" mm"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("2768-1:").small());
+                    egui::ComboBox::from_id_salt("iso2768_lin_cb")
+                        .selected_text(state.iso2768_linear_class.code())
+                        .width(44.0)
+                        .show_ui(ui, |ui| {
+                            for cls in [
+                                Iso2768LinearClass::Fine,
+                                Iso2768LinearClass::Medium,
+                                Iso2768LinearClass::Coarse,
+                                Iso2768LinearClass::VeryCoarse,
+                            ] {
+                                ui.selectable_value(
+                                    &mut state.iso2768_linear_class,
+                                    cls,
+                                    cls.code(),
+                                );
+                            }
+                        });
+                    ui.label(RichText::new("2768-2:").small());
+                    egui::ComboBox::from_id_salt("iso2768_geom_cb")
+                        .selected_text(state.iso2768_geom_class.code())
+                        .width(44.0)
+                        .show_ui(ui, |ui| {
+                            for cls in [
+                                Iso2768GeomClass::H,
+                                Iso2768GeomClass::K,
+                                Iso2768GeomClass::L,
+                            ] {
+                                ui.selectable_value(
+                                    &mut state.iso2768_geom_class,
+                                    cls,
+                                    cls.code(),
+                                );
+                            }
+                        });
+                });
+                ui.add_space(3.0);
+                let nom = state.iso2768_nominal_mm;
+                let lc = state.iso2768_linear_class;
+                let gc = state.iso2768_geom_class;
+                let fmt_pm = |opt: Option<f64>| match opt {
+                    Some(v) => format!("+/- {v:.2} mm"),
+                    None => "-".to_string(),
+                };
+                let fmt_lim = |opt: Option<f64>| match opt {
+                    Some(v) => format!("{v:.2} mm"),
+                    None => "-".to_string(),
+                };
+                let fmt_deg = |opt: Option<f64>| match opt {
+                    Some(v) => format!("+/- {v:.3} deg"),
+                    None => "-".to_string(),
+                };
+                egui::Grid::new("iso2768_calc_grid")
+                    .striped(true)
+                    .spacing([8.0, 2.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Laengenmass:").small());
+                        ui.label(
+                            RichText::new(fmt_pm(iso2768_linear_limit_mm(nom, lc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Fase / Radius:").small());
+                        ui.label(
+                            RichText::new(fmt_pm(iso2768_chamfer_radius_limit_mm(nom, lc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Winkel (kurz):").small());
+                        ui.label(
+                            RichText::new(fmt_deg(iso2768_angular_limit_deg(nom, lc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Ebenheit/Geradh.:").small());
+                        ui.label(
+                            RichText::new(fmt_lim(iso2768_flatness_straightness_mm(nom, gc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Rechtwinkligkeit:").small());
+                        ui.label(
+                            RichText::new(fmt_lim(iso2768_perpendicularity_mm(nom, gc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Symmetrie:").small());
+                        ui.label(
+                            RichText::new(fmt_lim(iso2768_symmetry_mm(nom, gc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Rundlauf (2768-2):").small());
+                        ui.label(
+                            RichText::new(format!("{:.2} mm", iso2768_runout_mm(gc)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(6.0);
+
+            // 7. Interactive 1D Tolerance Stack-Up (Worst-Case + RSS 3-Sigma + Cpk)
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "[K] 1D-Toleranzkette (WC + RSS 3-Sigma, {})",
+                    state.stackup_links.len()
+                ))
+                .strong()
+                .color(CAD_NAVY),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut state.stackup_use_target_min, "Min:");
+                    ui.add_enabled(
+                        state.stackup_use_target_min,
+                        egui::DragValue::new(&mut state.stackup_target_min_mm)
+                            .speed(0.01)
+                            .fixed_decimals(3)
+                            .suffix(" mm"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut state.stackup_use_target_max, "Max:");
+                    ui.add_enabled(
+                        state.stackup_use_target_max,
+                        egui::DragValue::new(&mut state.stackup_target_max_mm)
+                            .speed(0.01)
+                            .fixed_decimals(3)
+                            .suffix(" mm"),
+                    );
+                });
+                ui.add_space(3.0);
+
+                let mut remove_idx: Option<usize> = None;
+                let link_count = state.stackup_links.len();
+                for (idx, link) in state.stackup_links.iter_mut().enumerate() {
+                    Frame::NONE
+                        .fill(SW_SURFACE_WHITE)
+                        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let sign_lbl = if link.sign < 0 { "-" } else { "+" };
+                                if ui
+                                    .small_button(RichText::new(sign_lbl).strong().color(CAD_BLUE))
+                                    .on_hover_text("Vorzeichen in Schliessmass-Gleichung (+ / -)")
+                                    .clicked()
+                                {
+                                    link.sign = if link.sign < 0 { 1 } else { -1 };
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut link.name)
+                                        .desired_width(135.0)
+                                        .hint_text("Glied"),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if link_count > 1
+                                            && ui
+                                                .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                                .on_hover_text("Glied entfernen")
+                                                .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut link.nominal_mm)
+                                        .prefix("N ")
+                                        .speed(0.1)
+                                        .fixed_decimals(2),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut link.plus_tol_mm)
+                                        .prefix("+")
+                                        .speed(0.005)
+                                        .fixed_decimals(3)
+                                        .range(-5.0..=5.0),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut link.minus_tol_mm)
+                                        .prefix("-")
+                                        .speed(0.005)
+                                        .fixed_decimals(3)
+                                        .range(-5.0..=5.0),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut link.process_cpk)
+                                        .prefix("Cpk ")
+                                        .speed(0.05)
+                                        .fixed_decimals(2)
+                                        .range(0.33..=3.0),
+                                );
+                            });
+                        });
+                    ui.add_space(2.0);
+                }
+                if let Some(ri) = remove_idx {
+                    state.stackup_links.remove(ri);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(RichText::new("+ Glied hinzufuegen").color(CAD_GREEN))
+                        .clicked()
+                    {
+                        let n = state.stackup_links.len() + 1;
+                        state.stackup_links.push(ToleranceChainLink {
+                            name: format!("Massglied {n}"),
+                            nominal_mm: 10.0,
+                            plus_tol_mm: 0.02,
+                            minus_tol_mm: -0.02,
+                            sign: 1,
+                            process_cpk: 1.33,
+                        });
+                    }
+                    if ui.small_button("Standard").clicked() {
+                        state.stackup_links = default_tolerance_chain_links();
+                        state.stackup_use_target_min = true;
+                        state.stackup_target_min_mm = 1.90;
+                        state.stackup_use_target_max = true;
+                        state.stackup_target_max_mm = 2.10;
+                    }
+                });
+
+                ui.add_space(4.0);
+                let tmin = state
+                    .stackup_use_target_min
+                    .then_some(state.stackup_target_min_mm);
+                let tmax = state
+                    .stackup_use_target_max
+                    .then_some(state.stackup_target_max_mm);
+                let rep = compute_tolerance_stackup(&state.stackup_links, tmin, tmax);
+
+                egui::Grid::new("dimxpert_stackup_res_grid")
+                    .striped(true)
+                    .spacing([6.0, 2.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Nenn / Mittel:").small());
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.3} / {:.3} mm",
+                                rep.nominal_mm, rep.mean_mm
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Worst-Case:").small());
+                        ui.colored_label(
+                            if rep.worst_case_passes {
+                                CAD_GREEN
+                            } else {
+                                HAINBUCH_RED
+                            },
+                            RichText::new(format!(
+                                "{:.3}..{:.3} [{}]",
+                                rep.worst_case_min_mm,
+                                rep.worst_case_max_mm,
+                                if rep.worst_case_passes { "OK" } else { "FAIL" }
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("RSS 3-Sigma:").small());
+                        ui.colored_label(
+                            if rep.rss_passes {
+                                CAD_GREEN
+                            } else {
+                                HAINBUCH_RED
+                            },
+                            RichText::new(format!(
+                                "{:.3}..{:.3} [{}]",
+                                rep.rss_min_mm,
+                                rep.rss_max_mm,
+                                if rep.rss_passes { "OK" } else { "FAIL" }
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Cpk / Ausschuss:").small());
+                        let cpk_col = if rep.cpk >= 1.33 {
+                            CAD_GREEN
+                        } else if rep.cpk >= 1.0 {
+                            CAD_AMBER
+                        } else {
+                            HAINBUCH_RED
+                        };
+                        ui.colored_label(
+                            cpk_col,
+                            RichText::new(format!(
+                                "Cpk {:.2} | {:.1} PPM",
+                                rep.cpk, rep.reject_ppm
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        ui.end_row();
+                    });
+
+                if !rep.contributors.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Varianz-Anteile (RSS % / WC %):")
+                            .small()
+                            .strong()
+                            .color(CAD_NAVY),
+                    );
+                    for c in &rep.contributors {
+                        let s = if c.sign < 0 { "-" } else { "+" };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{s}] {}: {:.1}% (WC {:.1}%)",
+                                    c.name, c.rss_variance_share_pct, c.worst_case_share_pct
+                                ))
+                                .small(),
+                            );
+                        });
+                        let frac = (c.rss_variance_share_pct / 100.0).clamp(0.0, 1.0) as f32;
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(210.0)
+                                .desired_height(6.0),
+                        );
+                    }
+                }
+            });
         });
 
     action
@@ -1535,6 +2162,62 @@ mod tests {
 
         // Collapsed rail render
         panels.show_feature_manager = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = draw_left_manager_panel(
+                ctx,
+                &mut ctrl,
+                &mut panels,
+                &mut tree_state,
+                &mut pending_cmd,
+                &selection,
+                &mut section,
+                &mut cfg_state,
+                &mut dimxpert,
+            );
+        });
+    }
+
+    #[test]
+    fn dimxpert_metrology_iso2768_and_stackup_render_cleanly() {
+        let mut ctrl =
+            DocumentController::new(hainbuch_core::PartDocument::sample_hainbuch_flange());
+        let mut dimxpert = DimXpertState::default();
+        assert_eq!(dimxpert.stackup_links.len(), 3);
+        assert_eq!(dimxpert.iso2768_linear_class, Iso2768LinearClass::Medium);
+        assert_eq!(dimxpert.iso2768_geom_class, Iso2768GeomClass::K);
+
+        let stack = compute_tolerance_stackup(
+            &dimxpert.stackup_links,
+            Some(dimxpert.stackup_target_min_mm),
+            Some(dimxpert.stackup_target_max_mm),
+        );
+        assert!((stack.nominal_mm - 2.0).abs() < 1e-9);
+        assert!(stack.worst_case_passes);
+        assert!(stack.rss_passes);
+        assert!(stack.cpk > 1.3);
+
+        // Populate live 3D B-Rep metrology report and render Tab 4 headlessly
+        if let Some(ref solid) = ctrl.solid {
+            dimxpert.metrology_report = Some(inspect_brep_metrology(
+                solid,
+                &ctrl.mesh,
+                &ctrl.doc.pmi_datums,
+                &ctrl.doc.pmi_gdt,
+                None,
+            ));
+            dimxpert.metrology_mesh_rev = ctrl.mesh_revision;
+        }
+        assert!(dimxpert.metrology_report.is_some());
+
+        let ctx = egui::Context::default();
+        let mut panels = PanelVisibility::default();
+        panels.select_left_tab(LeftManagerTab::DimXpertManager);
+        let mut tree_state = FeatureManagerState::default();
+        let mut pending_cmd: Option<PendingFeatureCmd> = None;
+        let selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let mut cfg_state = ConfigManagerState::default();
+
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let _ = draw_left_manager_panel(
                 ctx,

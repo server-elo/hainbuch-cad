@@ -1,9 +1,9 @@
-//! Stateful transactional CAD session providing 33 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 34 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
 use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset};
 use hainbuch_core::assembly::{
-    run_motion_study, AssemblyDocument, MateAnchor, MateAxis, MateKind, MotionKind,
+    run_motion_study, AssemblyDocument, ComponentSource, MateAnchor, MateAxis, MateKind, MotionKind,
 };
 use hainbuch_core::cam::{generate_cam_program, CamConfig, CamVerificationStatus, PostProcessor};
 use hainbuch_core::design_table::{export_configurations_csv, import_configurations_csv};
@@ -18,11 +18,22 @@ use hainbuch_core::fem::{
     run_fem_analysis, run_modal_analysis, BoundarySide, FemConfig, FemMesherKind, FemStatus,
 };
 use hainbuch_core::library::{builtin_library, insert_library_item};
+use hainbuch_core::metrology::{
+    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology,
+    iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
+    iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
+    BalancingAxis, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
+};
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::sheet_metal::{
     compute_flat_pattern, export_flat_pattern_dxf, export_flat_pattern_svg, BendDirection,
     EdgeFlangeSpec, FlangeEdge, SheetHemSpec, SheetHoleSpec, SheetJogSpec, SheetMetalParams,
     SheetMetalPart,
+};
+use hainbuch_core::tolerance_scan::{
+    default_chuck_tolerance_specs, defeature_for_simulation, export_calculix_inp,
+    infer_scan_params_from_assembly, run_assembly_tolerance_scan, CalculixExportConfig,
+    DefeatureConfig, ScanLoadCase, ToleranceParameterSpec,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::{
@@ -414,7 +425,7 @@ impl AgentSession {
         self.workspace_root = root;
     }
 
-    /// Returns `true` if `name` is one of the 33 official Hainbuch CAD agent tools.
+    /// Returns `true` if `name` is one of the 34 official Hainbuch CAD agent tools.
     pub fn is_known_tool(name: &str) -> bool {
         matches!(
             name,
@@ -436,6 +447,7 @@ impl AgentSession {
                 | "cad_diff_models"
                 | "cad_plan_engineering_design"
                 | "cad_verify_engineering"
+                | "cad_tolerance_scan"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
                 | "cad_measure"
@@ -669,7 +681,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 33 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 34 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -690,6 +702,7 @@ impl AgentSession {
             "cad_diff_models" => self.tool_diff_models(args),
             "cad_plan_engineering_design" => self.tool_plan_engineering_design(args),
             "cad_verify_engineering" => self.tool_verify_engineering(args),
+            "cad_tolerance_scan" => self.tool_tolerance_scan(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
@@ -847,6 +860,35 @@ impl AgentSession {
             serde_json::to_value(&self.last_build.feature_timings).unwrap_or_else(|_| json!([]));
         let geometry_audit =
             serde_json::to_value(&self.last_build.geometry_audit).unwrap_or(Value::Null);
+        let (mesh_quality, inertia_kg_mm2) = if let Some(ref solid) = self.last_build.solid {
+            let mp = &self.last_build.mass_props;
+            let mq = self.last_build.mesh.audit_mesh_quality(Some(mp.volume_mm3));
+            let mq_json = json!({
+                "watertight": mq.watertight,
+                "triangle_count": mq.triangle_count,
+                "boundary_edge_count": mq.boundary_edge_count,
+                "non_manifold_edge_count": mq.non_manifold_edge_count,
+                "min_angle_deg": mq.min_angle_deg,
+                "max_aspect_ratio": mq.max_aspect_ratio,
+                "brep_volume_error_pct": mq.brep_volume_error_pct,
+                "grade": mq.grade,
+            });
+            let inertia = solid.inertia_tensor();
+            let mi = inertia.mass_inertia_kg_mm2(self.doc.material.density_g_cm3());
+            let rog = inertia.radii_of_gyration_mm(mp.volume_mm3);
+            let inertia_json = json!({
+                "ixx": mi.ixx,
+                "iyy": mi.iyy,
+                "izz": mi.izz,
+                "i1": mi.i1,
+                "i2": mi.i2,
+                "i3": mi.i3,
+                "radii_of_gyration_mm": rog,
+            });
+            (mq_json, inertia_json)
+        } else {
+            (Value::Null, Value::Null)
+        };
         let config_names: Vec<String> = self
             .doc
             .configurations
@@ -861,6 +903,8 @@ impl AgentSession {
             "material_label": self.doc.material.name(),
             "model_fingerprint_sha256": self.model_fingerprint(),
             "mass_properties": Self::mass_props_json(&self.last_build),
+            "mesh_quality": mesh_quality,
+            "inertia_kg_mm2": inertia_kg_mm2,
             "features": features,
             "feature_timings": feature_timings,
             "geometry_audit": geometry_audit,
@@ -4193,10 +4237,6 @@ impl AgentSession {
     // Tool 16: cad_measure
     // -------------------------------------------------------------------------
     fn tool_measure(&self, args: &Value) -> ToolResult {
-        if self.last_build.solid.is_none() {
-            return ToolResult::err("No valid 3D solid available for measurement", json!({}));
-        }
-        let mesh = &self.last_build.mesh;
         let face_a_id = args
             .get("face_a")
             .and_then(|v| v.as_u64())
@@ -4213,6 +4253,311 @@ impl AgentSession {
             .get("edge_b")
             .and_then(|v| v.as_u64())
             .map(|n| n as u32);
+
+        let has_topo_ids = face_a_id.is_some()
+            || face_b_id.is_some()
+            || edge_a_id.is_some()
+            || edge_b_id.is_some();
+
+        let explicit_mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+
+        let inferred_mode: Option<&str> = if explicit_mode.is_none() && !has_topo_ids {
+            if args.get("links").is_some() {
+                Some("tolerance_stackup")
+            } else if args.get("nominal_mm").is_some()
+                || args.get("linear_class").is_some()
+                || args.get("geom_class").is_some()
+            {
+                Some("iso2768")
+            } else if args.get("datum_axis_face_id").is_some() {
+                Some("gdt_runout")
+            } else if args.get("rpm").is_some()
+                || args.get("axis").is_some()
+                || args.get("target_grade").is_some()
+                || args.get("correction_radius_mm").is_some()
+            {
+                Some("mass_inertia_balancing")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let active_metrology_mode = explicit_mode.as_deref().or(inferred_mode);
+
+        // Solid-independent metrology modes first (ISO 2768 table lookup & 1D tolerance stack-up)
+        match active_metrology_mode {
+            Some("iso2768" | "iso_2768" | "general_tolerance") => {
+                let lin_cls = match args.get("linear_class").and_then(|v| v.as_str()) {
+                    Some(s) => match parse_iso2768_linear_class(s) {
+                        Some(c) => c,
+                        None => {
+                            return ToolResult::err(
+                                format!(
+                                    "Unknown ISO 2768-1 linear_class '{s}' (valid: f, m, c, v)"
+                                ),
+                                json!({ "linear_class": s }),
+                            );
+                        }
+                    },
+                    None => Iso2768LinearClass::Medium,
+                };
+                let geom_cls = match args.get("geom_class").and_then(|v| v.as_str()) {
+                    Some(s) => match parse_iso2768_geom_class(s) {
+                        Some(c) => c,
+                        None => {
+                            return ToolResult::err(
+                                format!("Unknown ISO 2768-2 geom_class '{s}' (valid: H, K, L)"),
+                                json!({ "geom_class": s }),
+                            );
+                        }
+                    },
+                    None => Iso2768GeomClass::K,
+                };
+                let nominal_mm = match args.get("nominal_mm") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_f64() {
+                        Some(n) if n.is_finite() && n > 0.0 => Some(n),
+                        _ => {
+                            return ToolResult::err(
+                                "ISO 2768 'nominal_mm' must be a finite positive number",
+                                json!({}),
+                            );
+                        }
+                    },
+                };
+                let linear_limit_mm = nominal_mm.and_then(|n| iso2768_linear_limit_mm(n, lin_cls));
+                let chamfer_radius_limit_mm =
+                    nominal_mm.and_then(|n| iso2768_chamfer_radius_limit_mm(n, lin_cls));
+                let angular_limit_deg =
+                    nominal_mm.and_then(|n| iso2768_angular_limit_deg(n, lin_cls));
+                let flatness_straightness_mm =
+                    nominal_mm.and_then(|n| iso2768_flatness_straightness_mm(n, geom_cls));
+                let perpendicularity_mm =
+                    nominal_mm.and_then(|n| iso2768_perpendicularity_mm(n, geom_cls));
+                let symmetry_mm = nominal_mm.and_then(|n| iso2768_symmetry_mm(n, geom_cls));
+                let runout_mm = iso2768_runout_mm(geom_cls);
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "iso2768",
+                    "designation": format!("ISO 2768-{}{}", lin_cls.code(), geom_cls.code()),
+                    "nominal_mm": nominal_mm,
+                    "linear_class": lin_cls.code(),
+                    "geom_class": geom_cls.code(),
+                    "linear_limit_mm": linear_limit_mm,
+                    "chamfer_radius_limit_mm": chamfer_radius_limit_mm,
+                    "angular_limit_deg": angular_limit_deg,
+                    "flatness_straightness_mm": flatness_straightness_mm,
+                    "perpendicularity_mm": perpendicularity_mm,
+                    "symmetry_mm": symmetry_mm,
+                    "runout_mm": runout_mm,
+                }));
+            }
+            Some("tolerance_stackup" | "stackup" | "tolerance_chain") => {
+                let Some(links_val) = args.get("links") else {
+                    return ToolResult::err(
+                        "cad_measure mode='tolerance_stackup' requires a non-empty 'links' array",
+                        json!({}),
+                    );
+                };
+                let links: Vec<ToleranceChainLink> = match serde_json::from_value(links_val.clone())
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Invalid tolerance_stackup 'links' array: {e}"),
+                            json!({}),
+                        );
+                    }
+                };
+                if links.is_empty() {
+                    return ToolResult::err(
+                        "cad_measure mode='tolerance_stackup' requires at least one link",
+                        json!({}),
+                    );
+                }
+                let target_min_mm = match args.get("target_min_mm") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_f64() {
+                        Some(n) if n.is_finite() => Some(n),
+                        _ => {
+                            return ToolResult::err(
+                                "'target_min_mm' must be a finite number",
+                                json!({}),
+                            );
+                        }
+                    },
+                };
+                let target_max_mm = match args.get("target_max_mm") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_f64() {
+                        Some(n) if n.is_finite() => Some(n),
+                        _ => {
+                            return ToolResult::err(
+                                "'target_max_mm' must be a finite number",
+                                json!({}),
+                            );
+                        }
+                    },
+                };
+                let report = compute_tolerance_stackup(&links, target_min_mm, target_max_mm);
+                let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("tolerance_stackup"));
+                }
+                return ToolResult::ok(payload);
+            }
+            _ => {}
+        }
+
+        let Some(ref solid) = self.last_build.solid else {
+            return ToolResult::err("No valid 3D solid available for measurement", json!({}));
+        };
+        let mesh = &self.last_build.mesh;
+
+        // Solid-dependent metrology modes
+        match active_metrology_mode {
+            Some("mesh_quality") => {
+                let report = mesh.audit_mesh_quality(Some(self.last_build.mass_props.volume_mm3));
+                let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("mesh_quality"));
+                }
+                return ToolResult::ok(payload);
+            }
+            Some(
+                "mass_inertia_balancing" | "balancing" | "inertia" | "mass_inertia" | "iso1940",
+            ) => {
+                let rpm = match args.get("rpm") {
+                    None | Some(Value::Null) => 6_000.0,
+                    Some(v) => match v.as_f64() {
+                        Some(r) if r.is_finite() && r >= 0.0 => r,
+                        _ => {
+                            return ToolResult::err(
+                                "'rpm' must be a finite non-negative number",
+                                json!({}),
+                            );
+                        }
+                    },
+                };
+                let axis = match args.get("axis").and_then(|v| v.as_str()) {
+                    Some(s) => match parse_balancing_axis(s) {
+                        Some(a) => a,
+                        None => {
+                            return ToolResult::err(
+                                format!("Unknown balancing axis '{s}' (valid: X, Y, Z)"),
+                                json!({ "axis": s }),
+                            );
+                        }
+                    },
+                    None => BalancingAxis::Y,
+                };
+                let axis_origin_mm =
+                    parse_vec3_opt(args.get("axis_origin_mm")).unwrap_or([0.0, 0.0, 0.0]);
+                let target_grade = match args.get("target_grade").and_then(|v| v.as_str()) {
+                    Some(s) => match parse_iso1940_grade(s) {
+                        Some(g) => g,
+                        None => {
+                            return ToolResult::err(
+                                format!(
+                                    "Unknown ISO 1940-1 target_grade '{s}' (valid: G0_4/G0.4, G1_0/G1.0, G2_5/G2.5, G6_3/G6.3, G16, G40)"
+                                ),
+                                json!({ "target_grade": s }),
+                            );
+                        }
+                    },
+                    None => Iso1940Grade::G2_5,
+                };
+                let correction_radius_mm = match args.get("correction_radius_mm") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_f64() {
+                        Some(r) if r.is_finite() && r > 0.0 => Some(r),
+                        _ => {
+                            return ToolResult::err(
+                                "'correction_radius_mm' must be a finite positive number",
+                                json!({}),
+                            );
+                        }
+                    },
+                };
+                let mp = &self.last_build.mass_props;
+                let density = self.doc.material.density_g_cm3();
+                let inertia_tensor = solid.inertia_tensor();
+                let inertia_kg_mm2 = inertia_tensor.mass_inertia_kg_mm2(density);
+                let radii_of_gyration_mm = inertia_tensor.radii_of_gyration_mm(mp.volume_mm3);
+                let balancing = compute_balancing_report(
+                    mp,
+                    &inertia_tensor,
+                    density,
+                    axis,
+                    axis_origin_mm,
+                    rpm,
+                    target_grade,
+                    correction_radius_mm,
+                );
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "mass_inertia_balancing",
+                    "material": format!("{:?}", self.doc.material),
+                    "density_g_cm3": density,
+                    "volume_mm3": mp.volume_mm3,
+                    "mass_kg": balancing.mass_kg,
+                    "center_of_mass_mm": mp.center_of_mass,
+                    "inertia_tensor_mm5": inertia_tensor,
+                    "inertia_kg_mm2": inertia_kg_mm2,
+                    "radii_of_gyration_mm": radii_of_gyration_mm,
+                    "balancing_iso1940": balancing,
+                }));
+            }
+            Some("gdt_runout" | "gdt" | "runout" | "metrology" | "brep_metrology") => {
+                let datum_axis_face_id = args
+                    .get("datum_axis_face_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
+                let report = inspect_brep_metrology(
+                    solid,
+                    mesh,
+                    &self.doc.pmi_datums,
+                    &self.doc.pmi_gdt,
+                    datum_axis_face_id,
+                );
+                let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("gdt_runout"));
+                }
+                return ToolResult::ok(payload);
+            }
+            Some(
+                "face_to_face" | "edge_to_edge" | "face_to_edge" | "single_face" | "single_edge",
+            )
+            | None => {}
+            Some(other) => {
+                return ToolResult::err(
+                    format!("Unknown cad_measure mode '{other}'"),
+                    json!({
+                        "valid": [
+                            "face_to_face",
+                            "edge_to_edge",
+                            "face_to_edge",
+                            "single_face",
+                            "single_edge",
+                            "mass_inertia_balancing",
+                            "mesh_quality",
+                            "gdt_runout",
+                            "iso2768",
+                            "tolerance_stackup"
+                        ]
+                    }),
+                );
+            }
+        }
 
         let f64_vec3 = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
         let v3_sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -5977,8 +6322,10 @@ impl AgentSession {
 
         if format == "3mf" {
             let defl = args
-                .get("deflection")
+                .get("deflection_mm")
+                .or_else(|| args.get("deflection"))
                 .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
                 .unwrap_or(0.1)
                 .clamp(0.005, 5.0);
             let mesh_3mf = solid.tessellate(defl, 0.25);
@@ -6043,16 +6390,40 @@ impl AgentSession {
             "step" | "stp" => solid.export_step(&p),
             "stl" => {
                 let defl = args
-                    .get("deflection")
+                    .get("deflection_mm")
+                    .or_else(|| args.get("deflection"))
                     .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.1)
                     .clamp(0.005, 5.0);
                 solid.export_stl(&p, defl)
             }
             "iges" | "igs" => solid.export_iges(&p),
             "brep" | "brp" => solid.export_brep(&p),
-            "obj" => solid.export_obj(&p),
-            "gltf" => solid.export_gltf(&p),
+            "obj" => {
+                if let Some(d) = args
+                    .get("deflection_mm")
+                    .or_else(|| args.get("deflection"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                {
+                    solid.export_obj_with_deflection(&p, d.clamp(0.005, 2.0))
+                } else {
+                    solid.export_obj(&p)
+                }
+            }
+            "gltf" => {
+                if let Some(d) = args
+                    .get("deflection_mm")
+                    .or_else(|| args.get("deflection"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                {
+                    solid.export_gltf_with_deflection(&p, d.clamp(0.005, 2.0))
+                } else {
+                    solid.export_gltf(&p)
+                }
+            }
             other => {
                 return ToolResult::err(
                     format!("Unsupported export format '{other}' (step|step_ap242|iges|stl|3mf|brep|obj|gltf)"),
@@ -7616,25 +7987,24 @@ impl AgentSession {
     // Tool 33: cad_verify_engineering
     // -------------------------------------------------------------------------
     fn tool_verify_engineering(&self, args: &Value) -> ToolResult {
-        let spec: hainbuch_core::verify::EngineeringSpec = if let Some(spec_val) = args.get("spec")
-        {
-            match serde_json::from_value(spec_val.clone()) {
-                Ok(s) => s,
-                Err(e) => {
-                    return ToolResult::err(format!("Invalid EngineeringSpec JSON: {e}"), json!({}))
-                }
-            }
-        } else {
-            match serde_json::from_value(args.clone()) {
+        let raw_spec_val = match args.get("spec") {
+            Some(spec_val) => spec_val.clone(),
+            None => args.clone(),
+        };
+        let norm_spec_val = match normalize_verify_spec_json(raw_spec_val) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let spec: hainbuch_core::verify::EngineeringSpec =
+            match serde_json::from_value(norm_spec_val) {
                 Ok(s) => s,
                 Err(e) => {
                     return ToolResult::err(
-                        format!("Invalid verification parameters: {e}"),
+                        format!("Invalid EngineeringSpec / verification parameters: {e}"),
                         json!({}),
                     )
                 }
-            }
-        };
+            };
         let report =
             hainbuch_core::verify::verify_part_engineering(&self.doc, &spec, self.deflection);
         let passed = report.verdict != hainbuch_core::verify::CheckStatus::Fail;
@@ -7646,6 +8016,386 @@ impl AgentSession {
             payload,
             image_png_base64: None,
             is_error: false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 34: cad_tolerance_scan
+    // -------------------------------------------------------------------------
+    fn tool_tolerance_scan(&self, args: &Value) -> ToolResult {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("scan")
+            .trim()
+            .to_ascii_lowercase();
+
+        if !matches!(
+            mode.as_str(),
+            "scan" | "defeature_preview" | "export_calculix" | "full"
+        ) {
+            return ToolResult::err(
+                format!("Unknown cad_tolerance_scan mode '{mode}'"),
+                json!({ "valid": ["scan", "defeature_preview", "export_calculix", "full"] }),
+            );
+        }
+
+        // Security: validate output_path against workspace sandbox immediately if supplied
+        let validated_out_path: Option<PathBuf> = match args.get("output_path") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(raw_out) = v.as_str() else {
+                    return ToolResult::err("'output_path' must be a string", json!({}));
+                };
+                let resolved = match self.resolve_sandboxed_output_path(raw_out) {
+                    Ok(p) => p,
+                    Err(e) => return ToolResult::err(e, json!({ "output_path": raw_out })),
+                };
+                if std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return ToolResult::err(
+                        format!(
+                            "CalculiX output target '{}' cannot be a symlink",
+                            resolved.display()
+                        ),
+                        json!({ "output_path": raw_out }),
+                    );
+                }
+                Some(resolved)
+            }
+        };
+
+        if mode == "export_calculix" && validated_out_path.is_none() {
+            return ToolResult::err(
+                "cad_tolerance_scan mode='export_calculix' requires 'output_path' (.inp)",
+                json!({}),
+            );
+        }
+
+        // Security: if assembly_path is supplied, validate through workspace sandbox & canonicalize embedded paths
+        let loaded_asm_opt: Option<(AssemblyDocument, String)> = match args.get("assembly_path") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(raw_asm) = v.as_str() else {
+                    return ToolResult::err("'assembly_path' must be a string", json!({}));
+                };
+                if raw_asm.trim().is_empty() {
+                    None
+                } else {
+                    let resolved_asm = match self.resolve_sandboxed_path(raw_asm) {
+                        Ok(p) => p,
+                        Err(e) => return ToolResult::err(e, json!({ "assembly_path": raw_asm })),
+                    };
+                    let mut asm = match AssemblyDocument::load_from_file(&resolved_asm) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Failed to load assembly '{raw_asm}': {e}"),
+                                json!({ "assembly_path": raw_asm }),
+                            );
+                        }
+                    };
+                    if let Err(e) = self.canonicalize_assembly_paths_in_place(&mut asm, None) {
+                        return ToolResult::err(e, json!({ "assembly_path": raw_asm }));
+                    }
+                    Some((asm, resolved_asm.to_string_lossy().into_owned()))
+                }
+            }
+        };
+
+        // Determine baseline load case, tolerance specs, assembly name, and target PartDocument
+        let (mut load_case, mut specs, assembly_name, source_label, target_part_doc): (
+            ScanLoadCase,
+            Vec<ToleranceParameterSpec>,
+            String,
+            String,
+            &PartDocument,
+        ) = if let Some((ref asm, ref asm_path_label)) = loaded_asm_opt {
+            let build = asm.solve_and_build(self.deflection.max(0.2));
+            let (lc, sp) = infer_scan_params_from_assembly(asm, Some(&build));
+            let part_doc = first_embedded_part_in_assembly(asm).unwrap_or(&self.doc);
+            (
+                lc,
+                sp,
+                asm.name.clone(),
+                format!("assembly_file:{asm_path_label}"),
+                part_doc,
+            )
+        } else if let Some(ref asm) = self.last_assembly {
+            let (lc, sp) = infer_scan_params_from_assembly(asm, self.last_assembly_build.as_ref());
+            let part_doc = if self.last_build.solid.is_some() {
+                &self.doc
+            } else {
+                first_embedded_part_in_assembly(asm).unwrap_or(&self.doc)
+            };
+            (
+                lc,
+                sp,
+                asm.name.clone(),
+                "active_assembly".to_string(),
+                part_doc,
+            )
+        } else {
+            (
+                ScanLoadCase::default(),
+                default_chuck_tolerance_specs(),
+                self.doc.name.clone(),
+                "active_part".to_string(),
+                &self.doc,
+            )
+        };
+
+        // Parse & apply optional load-case overrides
+        let apply_f64 = |key: &str, min: f64, max: f64| -> Result<Option<f64>, ToolResult> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_f64() {
+                    Some(n) if n.is_finite() && n >= min && n <= max => Ok(Some(n)),
+                    _ => Err(ToolResult::err(
+                        format!("Parameter '{key}' must be a finite number in [{min}, {max}]"),
+                        json!({ "parameter": key }),
+                    )),
+                },
+            }
+        };
+
+        if let Some(v) = match apply_f64("axial_draw_force_n", 0.0, 1_000_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.axial_draw_force_n = v;
+        }
+        if let Some(v) = match apply_f64("spindle_rpm", 0.0, 200_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.spindle_rpm = v;
+        }
+        if let Some(v) = match apply_f64("cone_half_angle_deg", 0.5, 60.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.cone_half_angle_deg = v;
+        }
+        if let Some(v) = match apply_f64("cone_friction_mu", 0.0, 1.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.cone_friction_mu = v;
+        }
+        if let Some(v) = match apply_f64("radial_cutting_force_n", 0.0, 500_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.radial_cutting_force_n = v;
+        }
+        if let Some(v) = match apply_f64("axial_cutting_force_n", 0.0, 500_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.axial_cutting_force_n = v;
+        }
+        if let Some(v) = match apply_f64("cutting_overhang_mm", 0.0, 2_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.cutting_overhang_mm = v;
+        }
+        if let Some(v) = match apply_f64("target_max_runout_um", 0.1, 1_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.target_max_runout_um = v;
+        }
+        if let Some(v) = match apply_f64("max_allowed_gap_um", 0.0, 1_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.max_allowed_gap_um = v;
+        }
+        if let Some(v) = match apply_f64("workpiece_dia_mm", 1.0, 2_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.workpiece_dia_mm = v;
+        }
+        if let Some(v) = match apply_f64("cone_contact_length_mm", 1.0, 1_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.cone_contact_length_mm = v;
+        }
+        if let Some(v) = match apply_f64("segment_mass_kg", 0.001, 500.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.segment_mass_kg = v;
+        }
+        if let Some(v) = match apply_f64("segment_cg_radius_mm", 1.0, 2_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            load_case.segment_cg_radius_mm = v;
+        }
+
+        if let Some(ct_val) = args.get("custom_tolerances") {
+            if !ct_val.is_null() {
+                match serde_json::from_value::<Vec<ToleranceParameterSpec>>(ct_val.clone()) {
+                    Ok(custom) if !custom.is_empty() => specs = custom,
+                    Ok(_) => {}
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Invalid 'custom_tolerances' specification: {e}"),
+                            json!({}),
+                        );
+                    }
+                }
+            }
+        }
+
+        let sample_count = args
+            .get("sample_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(128)
+            .clamp(32, 512) as usize;
+        let auto_defeature = args
+            .get("auto_defeature")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let grid_resolution = args
+            .get("grid_resolution")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8)
+            .clamp(4, 20) as usize;
+
+        let mut defeature_cfg = DefeatureConfig::default();
+        if let Some(v) = match apply_f64("max_chamfer_fillet_mm", 0.0, 50.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            defeature_cfg.max_chamfer_fillet_mm = v;
+        }
+        if let Some(b) = args.get("suppress_engravings").and_then(|v| v.as_bool()) {
+            defeature_cfg.suppress_engravings = b;
+        }
+        if let Some(b) = args.get("suppress_threads").and_then(|v| v.as_bool()) {
+            defeature_cfg.suppress_threads = b;
+        }
+        if let Some(b) = args.get("suppress_knurls").and_then(|v| v.as_bool()) {
+            defeature_cfg.suppress_knurls = b;
+        }
+
+        let ccx_cfg = CalculixExportConfig {
+            auto_defeature,
+            defeature_config: defeature_cfg.clone(),
+            grid_resolution,
+            include_bolt_pretension: args
+                .get("include_bolt_pretension")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            include_contact_pair: args
+                .get("include_contact_pair")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            include_centrifugal: args
+                .get("include_centrifugal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        };
+
+        match mode.as_str() {
+            "defeature_preview" => {
+                let (_def_doc, report) =
+                    defeature_for_simulation(target_part_doc, &defeature_cfg, true);
+                let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("defeature_preview"));
+                    obj.insert("part_name".into(), json!(target_part_doc.name));
+                    obj.insert("source".into(), json!(source_label));
+                }
+                ToolResult::ok(payload)
+            }
+            "export_calculix" => {
+                let out_p = validated_out_path.expect("checked above");
+                match export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, &out_p) {
+                    Ok(report) => {
+                        let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("mode".into(), json!("export_calculix"));
+                            obj.insert("part_name".into(), json!(target_part_doc.name));
+                            obj.insert("source".into(), json!(source_label));
+                            obj.insert("load_case".into(), json!(load_case));
+                        }
+                        ToolResult::ok(payload)
+                    }
+                    Err(e) => ToolResult::err(
+                        format!("CalculiX .inp export failed: {e}"),
+                        json!({ "output_path": out_p.to_string_lossy() }),
+                    ),
+                }
+            }
+            "scan" => {
+                let scan_report =
+                    run_assembly_tolerance_scan(&assembly_name, &load_case, &specs, sample_count);
+                let calculix_export = if let Some(ref out_p) = validated_out_path {
+                    match export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, out_p) {
+                        Ok(rep) => Some(rep),
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("CalculiX .inp export failed: {e}"),
+                                json!({ "output_path": out_p.to_string_lossy() }),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut payload = serde_json::to_value(&scan_report).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("scan"));
+                    obj.insert("source".into(), json!(source_label));
+                    obj.insert("load_case".into(), json!(load_case));
+                    if let Some(ccx) = calculix_export {
+                        obj.insert(
+                            "calculix_export".into(),
+                            serde_json::to_value(&ccx).unwrap_or_default(),
+                        );
+                    }
+                }
+                ToolResult::ok(payload)
+            }
+            "full" => {
+                let (_def_doc, defeature_report) =
+                    defeature_for_simulation(target_part_doc, &defeature_cfg, true);
+                let scan_report =
+                    run_assembly_tolerance_scan(&assembly_name, &load_case, &specs, sample_count);
+                let calculix_export = if let Some(ref out_p) = validated_out_path {
+                    match export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, out_p) {
+                        Ok(rep) => Some(rep),
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("CalculiX .inp export failed: {e}"),
+                                json!({ "output_path": out_p.to_string_lossy() }),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "full",
+                    "source": source_label,
+                    "part_name": target_part_doc.name,
+                    "load_case": load_case,
+                    "defeature_report": defeature_report,
+                    "scan_report": scan_report,
+                    "calculix_export": calculix_export,
+                }))
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -9014,6 +9764,91 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         }
     }
     Ok(())
+}
+
+fn parse_balancing_axis(s: &str) -> Option<BalancingAxis> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "x" | "+x" | "-x" => Some(BalancingAxis::X),
+        "y" | "+y" | "-y" => Some(BalancingAxis::Y),
+        "z" | "+z" | "-z" => Some(BalancingAxis::Z),
+        _ => None,
+    }
+}
+
+fn parse_iso1940_grade(s: &str) -> Option<Iso1940Grade> {
+    let norm: String = s
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    match norm.as_str() {
+        "G0.4" | "G0_4" | "G0,4" | "0.4" => Some(Iso1940Grade::G0_4),
+        "G1" | "G1.0" | "G1_0" | "G1,0" | "1" | "1.0" => Some(Iso1940Grade::G1_0),
+        "G2.5" | "G2_5" | "G2,5" | "2.5" => Some(Iso1940Grade::G2_5),
+        "G6.3" | "G6_3" | "G6,3" | "6.3" => Some(Iso1940Grade::G6_3),
+        "G16" | "G16.0" | "16" | "16.0" => Some(Iso1940Grade::G16),
+        "G40" | "G40.0" | "40" | "40.0" => Some(Iso1940Grade::G40),
+        _ => None,
+    }
+}
+
+fn parse_iso2768_linear_class(s: &str) -> Option<Iso2768LinearClass> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "f" | "fine" | "fein" => Some(Iso2768LinearClass::Fine),
+        "m" | "medium" | "mittel" => Some(Iso2768LinearClass::Medium),
+        "c" | "coarse" | "grob" => Some(Iso2768LinearClass::Coarse),
+        "v" | "verycoarse" | "very_coarse" | "very-coarse" | "sehr_grob" => {
+            Some(Iso2768LinearClass::VeryCoarse)
+        }
+        _ => None,
+    }
+}
+
+fn parse_iso2768_geom_class(s: &str) -> Option<Iso2768GeomClass> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "H" => Some(Iso2768GeomClass::H),
+        "K" => Some(Iso2768GeomClass::K),
+        "L" => Some(Iso2768GeomClass::L),
+        _ => None,
+    }
+}
+
+fn normalize_verify_spec_json(mut val: Value) -> Result<Value, String> {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(grade_val) = obj.get("target_balancing_grade") {
+            if let Some(s) = grade_val.as_str() {
+                let parsed = parse_iso1940_grade(s).ok_or_else(|| {
+                    format!(
+                        "Unknown target_balancing_grade '{s}' (valid: G0_4/G0.4, G1_0/G1.0, G2_5/G2.5, G6_3/G6.3, G16, G40)"
+                    )
+                })?;
+                obj.insert(
+                    "target_balancing_grade".into(),
+                    serde_json::to_value(parsed).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    Ok(val)
+}
+
+fn first_embedded_part_in_assembly(asm: &AssemblyDocument) -> Option<&PartDocument> {
+    for comp in &asm.components {
+        if comp.suppressed {
+            continue;
+        }
+        match &comp.source {
+            ComponentSource::EmbeddedPart(part) => return Some(part),
+            ComponentSource::SubAssembly(sub) => {
+                if let Some(found) = first_embedded_part_in_assembly(sub) {
+                    return Some(found);
+                }
+            }
+            ComponentSource::StepFile { .. } => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

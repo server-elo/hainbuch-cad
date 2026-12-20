@@ -67,7 +67,7 @@ fn mcp_tool_catalog_count_and_names_match_all_agent_documentation() {
     let defs = tool_definitions();
     let arr = defs.as_array().expect("tool_definitions array");
     let count = arr.len();
-    assert!(count >= 33, "Expected >= 33 MCP tools, found {count}");
+    assert!(count >= 34, "Expected >= 34 MCP tools, found {count}");
 
     let readme = read_repo_file("README.md");
     let agents = read_repo_file("AGENTS.md");

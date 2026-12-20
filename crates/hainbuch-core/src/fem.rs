@@ -5368,12 +5368,12 @@ pub fn run_modal_analysis(
     }
 }
 
-type Tet4MeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>, f64);
+pub(crate) type Tet4MeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>, f64);
 
 /// Builds a compacted conformal `Tet4` mesh from a 3D `BrepSolid` using Gmsh, dropping degenerate
 /// tetrahedra and compacting away orphan `$Nodes` so every remaining node belongs to at least one
 /// non-degenerate element (preventing zero pivots in Sparse $LDL^T$).
-fn build_conformal_tet4_for_multiphysics(
+pub(crate) fn build_conformal_tet4_for_multiphysics(
     solid: &BrepSolid,
     mass_props: &MassProperties,
     grid_resolution: usize,

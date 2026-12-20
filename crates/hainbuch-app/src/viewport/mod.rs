@@ -26,9 +26,9 @@ pub use picking::{
 };
 pub use pmi_overlay::{build_3d_pmi_anchors_with_hints, draw_3d_pmi_overlay};
 pub use renderer::{
-    build_cosmetic_thread_rings, build_culled_lod_assembly_batches, CadGpuResources,
-    CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats, PlaneRenderItem,
-    STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    build_cosmetic_thread_rings, build_culled_lod_assembly_batches, resolve_pbr_params,
+    CadGpuResources, CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats,
+    PlaneRenderItem, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 pub use section_view::{SectionAxis, SectionViewManager};
 pub use selection::{MarqueeMode, SelectionEngine, SelectionFilter};

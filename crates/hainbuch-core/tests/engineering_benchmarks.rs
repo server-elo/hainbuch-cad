@@ -321,6 +321,9 @@ fn bench05_3d_bspline_swept_hydraulic_pipe() {
         min_volume_mm3: Some(5_000.0),
         max_volume_mm3: Some(40_000.0),
         verify_step_roundtrip: true,
+        // Thin-walled (2.5 mm) curved 3D B-Spline pipe tessellated at coarse 0.35 mm / 0.25 rad
+        // preview deflection has ~1.9% chordal polygon volume offset while remaining watertight.
+        max_mesh_volume_error_pct: 2.5,
         ..EngineeringSpec::default()
     };
     let rep = verify_part_engineering(&doc, &spec, 0.35);

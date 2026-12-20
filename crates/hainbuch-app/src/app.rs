@@ -8,7 +8,7 @@ use crate::document::{
     inspect_pdm_for_file, inspect_pdm_for_optional_file, BackgroundResult, BackgroundWorker,
     DocumentController, LiveSyncBridge,
 };
-use crate::ui::dialogs::{draw_dialogs, DialogAction, MeasurePick};
+use crate::ui::dialogs::{draw_dialogs, DialogAction, MassPropsDialogState, MeasurePick};
 use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
 use crate::ui::manager_tabs::{
     draw_left_manager_panel, ConfigManagerAction, ConfigManagerState, DimXpertAction, DimXpertState,
@@ -25,12 +25,12 @@ use crate::viewport::{
     build_cosmetic_thread_rings, build_selection_breadcrumbs, draw_drag_gizmo,
     draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs, draw_triad_gizmo,
     draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,
-    pick_sketch_plane_target, plane_target_of, project_world_to_viewport, BreadcrumbAction,
-    CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec, GestureCommand,
-    HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera,
-    PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter,
-    SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState, STUDIO_BG_BOTTOM,
-    STUDIO_BG_TOP,
+    pick_sketch_plane_target, plane_target_of, project_world_to_viewport, resolve_pbr_params,
+    BreadcrumbAction, CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec,
+    GestureCommand, HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState,
+    OrbitCamera, PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine,
+    SelectionFilter, SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState,
+    STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use crate::workspaces::fem::FemAction;
 use crate::workspaces::EngineeringWorkspaces;
@@ -49,11 +49,13 @@ pub struct HainbuchCadApp {
     selection: SelectionEngine,
     section: SectionViewManager,
     display_mode: DisplayMode,
+    pub show_mesh_wireframe: bool,
     show_grid: bool,
     show_planes: bool,
     show_plane_labels: bool,
     show_cosmetic_threads: bool,
     appearance_override_rgb: Option<[f32; 3]>,
+    appearance_override_pbr: Option<(f32, f32)>,
     hover_plane: Option<PlaneTarget>,
     selected_plane: Option<PlaneTarget>,
     awaiting_sketch_plane: bool,
@@ -92,6 +94,7 @@ pub struct HainbuchCadApp {
     last_published_asm_rev: u64,
     last_asm_publish_at: Option<std::time::Instant>,
     show_mass_modal: bool,
+    mass_dialog_state: MassPropsDialogState,
     show_profiler_modal: bool,
     show_featureworks_modal: bool,
     visual_diff: Option<VisualDiffState>,
@@ -330,11 +333,13 @@ impl HainbuchCadApp {
             selection: SelectionEngine::default(),
             section: SectionViewManager::default(),
             display_mode: DisplayMode::ShadedWithEdges,
+            show_mesh_wireframe: false,
             show_grid: true,
             show_planes: true,
             show_plane_labels: true,
             show_cosmetic_threads: true,
             appearance_override_rgb: None,
+            appearance_override_pbr: None,
             hover_plane: None,
             selected_plane: None,
             awaiting_sketch_plane: start_plane_pick,
@@ -369,6 +374,7 @@ impl HainbuchCadApp {
             last_published_asm_rev,
             last_asm_publish_at: None,
             show_mass_modal: false,
+            mass_dialog_state: MassPropsDialogState::default(),
             show_profiler_modal: false,
             show_featureworks_modal: false,
             visual_diff: None,
@@ -417,11 +423,13 @@ impl HainbuchCadApp {
             selection: SelectionEngine::default(),
             section: SectionViewManager::default(),
             display_mode: DisplayMode::ShadedWithEdges,
+            show_mesh_wireframe: false,
             show_grid: true,
             show_planes: true,
             show_plane_labels: true,
             show_cosmetic_threads: true,
             appearance_override_rgb: None,
+            appearance_override_pbr: None,
             hover_plane: None,
             selected_plane: None,
             awaiting_sketch_plane: start_plane_pick,
@@ -460,6 +468,7 @@ impl HainbuchCadApp {
             last_published_asm_rev,
             last_asm_publish_at: None,
             show_mass_modal: false,
+            mass_dialog_state: MassPropsDialogState::default(),
             show_profiler_modal: false,
             show_featureworks_modal: false,
             visual_diff: None,
@@ -1670,6 +1679,7 @@ impl HainbuchCadApp {
                         self.selection.clear();
                         self.selected_plane = None;
                         self.appearance_override_rgb = None;
+                        self.appearance_override_pbr = None;
                         self.workspaces.drawing =
                             crate::workspaces::drawing::DrawingWorkspaceState::default();
                         if let Some(mut drw) = pkg.drawing {
@@ -1721,6 +1731,7 @@ impl HainbuchCadApp {
                     self.selection.clear();
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
+                    self.appearance_override_pbr = None;
                     self.ctrl
                         .replace_document(loaded, Some(path.to_path_buf()), None, true);
                     self.reset_workspaces_for_standalone_part();
@@ -1807,6 +1818,7 @@ impl HainbuchCadApp {
                 self.selection.clear();
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
                 self.ctrl.replace_document(doc, None, None, true);
                 self.reset_workspaces_for_standalone_part();
                 self.tree_state.selected_feature = Some(id);
@@ -2147,6 +2159,7 @@ impl HainbuchCadApp {
                 self.selection.clear();
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
                 self.show_planes = true;
                 self.show_plane_labels = true;
                 self.awaiting_sketch_plane = true;
@@ -2168,6 +2181,7 @@ impl HainbuchCadApp {
                 self.selection.clear();
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
                 self.ctrl.replace_document(
                     PartDocument::sample_hainbuch_flange(),
                     None,
@@ -2452,6 +2466,7 @@ impl HainbuchCadApp {
                     self.selection.clear();
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
+                    self.appearance_override_pbr = None;
                     self.ctrl.replace_document(rec, None, None, true);
                     self.reset_workspaces_for_standalone_part();
                     self.cleanup_project_temp_dir();
@@ -2485,6 +2500,29 @@ impl HainbuchCadApp {
             RibbonAction::SetDisplayMode(m) => {
                 self.display_mode = m;
                 self.status_toast = format!("Darstellungsart: {}", m.label());
+            }
+            RibbonAction::ToggleMeshWireframe => {
+                self.show_mesh_wireframe = !self.show_mesh_wireframe;
+                self.status_toast = if self.show_mesh_wireframe {
+                    format!(
+                        "Dreiecks-Netz (Wireframe) aktiv ({} Dreiecke)",
+                        self.ctrl.mesh.indices.len() / 3
+                    )
+                } else {
+                    "Dreiecks-Netz (Wireframe) ausgeblendet".into()
+                };
+            }
+            RibbonAction::SetMeshQuality(preset) => {
+                if self.ctrl.set_mesh_quality_preset(preset) {
+                    let tris = self.ctrl.mesh.indices.len() / 3;
+                    self.status_toast =
+                        format!("Mesh-Qualitaet: {} ({tris} Dreiecke)", preset.label_de());
+                }
+            }
+            RibbonAction::MaterialChanged => {
+                self.appearance_override_rgb = None;
+                self.appearance_override_pbr = None;
+                self.status_toast = format!("Werkstoff: {}", self.ctrl.doc.material.name());
             }
             RibbonAction::OpenViewPopup => {
                 self.center_mode = CenterMode::Viewport3D;
@@ -3972,6 +4010,7 @@ impl HainbuchCadApp {
                     .section
                     .base_edges_to_display(&self.selection.selected_edges);
 
+                let pbr = resolve_pbr_params(self.ctrl.doc.material, self.appearance_override_pbr);
                 let cb = CadViewportCallback {
                     mesh: display_mesh.clone(),
                     revision: display_rev,
@@ -3983,11 +4022,14 @@ impl HainbuchCadApp {
                     base_color: self
                         .appearance_override_rgb
                         .unwrap_or_else(|| self.ctrl.doc.material.base_color()),
+                    pbr_metalness: pbr[0],
+                    pbr_roughness: pbr[1],
                     vertex_colors: None,
                     instanced_batches: diff_batches,
                     instanced_revision: diff_instanced_rev,
                     cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
+                    show_mesh_wireframe: self.show_mesh_wireframe,
                     show_grid: self.show_grid,
                     show_planes: render_planes,
                     plane_items,
@@ -4937,6 +4979,8 @@ impl HainbuchCadApp {
                     show_plane_labels: self.show_plane_labels,
                     show_grid: self.show_grid,
                     show_cosmetic_threads: self.show_cosmetic_threads,
+                    show_mesh_wireframe: self.show_mesh_wireframe,
+                    mesh_quality: self.ctrl.mesh_quality_preset,
                     has_normal_target,
                     in_sketch_mode: self.active_sketch_id.is_some(),
                     mouse_gestures_enabled: self.panels.mouse_gestures_enabled,
@@ -4982,6 +5026,26 @@ impl HainbuchCadApp {
                     }
                     HeadsUpAction::ToggleCosmeticThreads => {
                         self.show_cosmetic_threads = !self.show_cosmetic_threads;
+                    }
+                    HeadsUpAction::ToggleMeshWireframe => {
+                        self.show_mesh_wireframe = !self.show_mesh_wireframe;
+                        self.status_toast = if self.show_mesh_wireframe {
+                            format!(
+                                "Dreiecks-Netz (Wireframe) aktiv ({} Dreiecke)",
+                                self.ctrl.mesh.indices.len() / 3
+                            )
+                        } else {
+                            "Dreiecks-Netz (Wireframe) ausgeblendet".into()
+                        };
+                    }
+                    HeadsUpAction::SetMeshQuality(preset) => {
+                        if self.ctrl.set_mesh_quality_preset(preset) {
+                            let tris = self.ctrl.mesh.indices.len() / 3;
+                            self.status_toast = format!(
+                                "Mesh-Qualitaet: {} ({tris} Dreiecke)",
+                                preset.label_de()
+                            );
+                        }
                     }
                     HeadsUpAction::ToggleMouseGestures => {
                         self.panels.mouse_gestures_enabled = !self.panels.mouse_gestures_enabled;
@@ -6201,6 +6265,7 @@ impl eframe::App for HainbuchCadApp {
             &mut self.panels,
             &self.camera,
             &mut self.display_mode,
+            &mut self.show_mesh_wireframe,
             &mut self.show_planes,
             &mut self.show_plane_labels,
             &mut self.show_grid,
@@ -6360,6 +6425,7 @@ impl eframe::App for HainbuchCadApp {
                         self.selection.clear();
                         self.selected_plane = None;
                         self.appearance_override_rgb = None;
+                        self.appearance_override_pbr = None;
                         self.ctrl.replace_document(part_doc, None, None, true);
                         self.reset_workspaces_for_standalone_part();
                         self.cleanup_project_temp_dir();
@@ -6397,6 +6463,10 @@ impl eframe::App for HainbuchCadApp {
             }
             TaskPaneAction::ApplyAppearance(preset) => {
                 self.appearance_override_rgb = Some(preset.rgb);
+                self.appearance_override_pbr = Some((
+                    preset.metallic.clamp(0.0, 1.0),
+                    preset.roughness.clamp(0.04, 1.0),
+                ));
                 if let Some(mat) = preset.material_hint {
                     if self.ctrl.doc.material != mat {
                         self.ctrl
@@ -6590,6 +6660,8 @@ impl eframe::App for HainbuchCadApp {
                             &mut self.workspaces.assembly,
                             ui,
                             &self.ctrl.doc,
+                            self.ctrl.solid.is_some(),
+                            &mut self.workspaces.fem.tolerance_scan,
                             &mut self.status_toast,
                         );
                     });
@@ -6670,6 +6742,11 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Fem => {
                 let mut fem_act = FemAction::None;
+                let asm_ctx =
+                    (!self.workspaces.assembly.assembly.components.is_empty()).then_some((
+                        &self.workspaces.assembly.assembly,
+                        self.workspaces.assembly.assembly_out.as_ref(),
+                    ));
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         fem_act = crate::workspaces::fem::ui_fem(
@@ -6679,6 +6756,7 @@ impl eframe::App for HainbuchCadApp {
                             self.ctrl.solid.is_some(),
                             &self.ctrl.mesh,
                             &self.selection,
+                            asm_ctx,
                             self.worker.is_busy(),
                             self.worker.active_label(),
                             &mut self.status_toast,
@@ -6909,6 +6987,7 @@ impl eframe::App for HainbuchCadApp {
             self.tool,
             &mut self.measure_picks,
             &mut self.show_mass_modal,
+            &mut self.mass_dialog_state,
             &mut self.show_profiler_modal,
             &mut self.show_featureworks_modal,
             &mut self.featureworks_report,

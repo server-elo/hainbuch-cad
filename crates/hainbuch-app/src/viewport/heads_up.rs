@@ -3,6 +3,7 @@
 //! providing one-click access to Zoom-to-Fit, Previous View, Section View, Normal-To,
 //! Standard Views, Display Style, Visibility toggles, and Persp/Ortho projection.
 
+use crate::document::MeshQualityPreset;
 use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{CAD_NAVY, SW_BORDER};
@@ -21,6 +22,8 @@ pub struct HeadsUpState {
     pub show_plane_labels: bool,
     pub show_grid: bool,
     pub show_cosmetic_threads: bool,
+    pub show_mesh_wireframe: bool,
+    pub mesh_quality: MeshQualityPreset,
     pub has_normal_target: bool,
     pub in_sketch_mode: bool,
     pub mouse_gestures_enabled: bool,
@@ -37,6 +40,8 @@ impl Default for HeadsUpState {
             show_plane_labels: true,
             show_grid: true,
             show_cosmetic_threads: true,
+            show_mesh_wireframe: false,
+            mesh_quality: MeshQualityPreset::Standard,
             has_normal_target: false,
             in_sketch_mode: false,
             mouse_gestures_enabled: true,
@@ -60,6 +65,8 @@ pub enum HeadsUpAction {
     TogglePlaneLabels,
     ToggleGrid,
     ToggleCosmeticThreads,
+    ToggleMeshWireframe,
+    SetMeshQuality(MeshQualityPreset),
     ToggleMouseGestures,
 }
 
@@ -286,6 +293,10 @@ pub fn draw_heads_up_toolbar(
                             if ui.checkbox(&mut threads, "Kosmetische Gewinde").changed() {
                                 action = HeadsUpAction::ToggleCosmeticThreads;
                             }
+                            let mut mesh_wire = state.show_mesh_wireframe;
+                            if ui.checkbox(&mut mesh_wire, "Dreiecks-Netz (Wireframe)").changed() {
+                                action = HeadsUpAction::ToggleMeshWireframe;
+                            }
                             ui.separator();
                             let mut gestures = state.mouse_gestures_enabled;
                             if ui.checkbox(&mut gestures, "Mausgesten").changed() {
@@ -295,6 +306,57 @@ pub fn draw_heads_up_toolbar(
                     )
                     .response
                     .on_hover_text("Sichtbare Elemente ein-/ausblenden");
+
+                    // 1-click Triangle Mesh Wireframe toggle
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::DisplayWireframe,
+                        t("Netz", "Mesh"),
+                        state.show_mesh_wireframe,
+                        false,
+                        true,
+                    )
+                    .on_hover_text(t(
+                        "Dreiecks-Netz (Mesh-Wireframe) ein-/ausblenden",
+                        "Toggle triangle mesh wireframe overlay",
+                    ))
+                    .clicked()
+                    {
+                        action = HeadsUpAction::ToggleMeshWireframe;
+                    }
+
+                    // Live Mesh Quality Preset selector
+                    ui.menu_button(
+                        RichText::new(format!("{} v", state.mesh_quality.short_label()))
+                            .size(11.0)
+                            .strong()
+                            .color(CAD_NAVY),
+                        |ui| {
+                            ui.set_min_width(156.0);
+                            ui.label(
+                                RichText::new(t(
+                                    "Tessellierungs-Qualitaet:",
+                                    "Tessellation Quality:",
+                                ))
+                                .small()
+                                .strong()
+                                .color(CAD_NAVY),
+                            );
+                            ui.separator();
+                            for preset in MeshQualityPreset::ALL {
+                                let selected = state.mesh_quality == preset;
+                                if ui.selectable_label(selected, preset.label_de()).clicked() {
+                                    action = HeadsUpAction::SetMeshQuality(preset);
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    )
+                    .response
+                    .on_hover_text(t(
+                        "Live-Tessellierungsqualitaet umschalten (Entwurf / Standard / Fein / Ultra-Fein)",
+                        "Switch live tessellation quality (Draft / Standard / Fine / Ultra-Fine)",
+                    ));
 
                     ui.separator();
 
@@ -339,6 +401,8 @@ mod tests {
         assert!(st.show_plane_labels);
         assert!(st.show_grid);
         assert!(st.show_cosmetic_threads);
+        assert!(!st.show_mesh_wireframe);
+        assert_eq!(st.mesh_quality, MeshQualityPreset::Standard);
         assert!(!st.has_normal_target);
         assert!(!st.in_sketch_mode);
         assert!(st.mouse_gestures_enabled);
@@ -377,6 +441,8 @@ mod tests {
         assert!(HeadsUpAction::TogglePlaneLabels.is_triggered());
         assert!(HeadsUpAction::ToggleGrid.is_triggered());
         assert!(HeadsUpAction::ToggleCosmeticThreads.is_triggered());
+        assert!(HeadsUpAction::ToggleMeshWireframe.is_triggered());
+        assert!(HeadsUpAction::SetMeshQuality(MeshQualityPreset::Fine).is_triggered());
         assert!(HeadsUpAction::ToggleMouseGestures.is_triggered());
     }
 }

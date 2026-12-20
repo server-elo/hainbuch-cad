@@ -15,6 +15,7 @@ struct FaceMeta;
 struct EdgeMeta;
 struct TessellationResult;
 struct MassPropsResult;
+struct InertiaPropsResult;
 struct CollisionResult;
 struct HlrProjectionResult;
 struct FaceFrameResult;
@@ -403,6 +404,7 @@ TessellationResult tessellate_shape(
     double angular_deflection);
 
 MassPropsResult compute_mass_props(const ShapeHandle& shape);
+InertiaPropsResult compute_inertia_props(const ShapeHandle& shape);
 
 rust::Vec<ProjectedCurveFfi> project_face_boundary_2d(
     const ShapeHandle& shape,

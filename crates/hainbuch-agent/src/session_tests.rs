@@ -1604,3 +1604,426 @@ fn transactional_undo_integrity_on_failed_sheet_metal_export_and_missing_design_
         "failed cad_convert_sheet_metal DXF write must not push undo or wipe redo stack"
     );
 }
+
+#[test]
+fn mcp_cad_tolerance_scan_runs_360_scan_defeature_and_sandboxed_calculix_export() {
+    let base = PrivateTempDir::new("tol_scan_v12").expect("temp dir");
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+    assert!(AgentSession::is_known_tool("cad_tolerance_scan"));
+
+    // Add a cosmetic text engraving so defeature_preview suppresses at least one non-functional feature
+    let engr = sess.call_tool(
+        "cad_add_feature",
+        &json!({
+            "type": "text_engrave",
+            "name": "Seriennummer_Logo",
+            "text": "HB12",
+            "height_mm": 4.0,
+            "depth_mm": 0.4,
+            "plane": "top"
+        }),
+    );
+    assert!(
+        !engr.is_error,
+        "text_engrave setup failed: {}",
+        engr.payload
+    );
+
+    // 1. Defeature preview mode
+    let def_res = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "defeature_preview",
+            "max_chamfer_fillet_mm": 1.5
+        }),
+    );
+    assert!(
+        !def_res.is_error,
+        "defeature_preview failed: {}",
+        def_res.payload
+    );
+    assert_eq!(def_res.payload["mode"], "defeature_preview");
+    let suppressed_names = def_res.payload["suppressed_names"]
+        .as_array()
+        .expect("suppressed_names array");
+    assert!(
+        suppressed_names
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("Seriennummer_Logo"))),
+        "cosmetic engraving should be suppressed by defeature_preview, got: {:?}",
+        suppressed_names
+    );
+    assert!(
+        def_res.payload["triangle_count_before"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        def_res.payload["triangle_count_after"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // 2. 360° Angst-Toleranzen scan mode
+    let scan_res = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "scan",
+            "axial_draw_force_n": 42000.0,
+            "spindle_rpm": 6000.0,
+            "sample_count": 96
+        }),
+    );
+    assert!(!scan_res.is_error, "scan failed: {}", scan_res.payload);
+    assert_eq!(scan_res.payload["mode"], "scan");
+    assert_eq!(scan_res.payload["sample_count"], 96);
+    assert!(
+        scan_res.payload["effective_radial_clamping_force_n"]
+            .as_f64()
+            .unwrap()
+            > 10_000.0
+    );
+    assert!(
+        scan_res.payload["elastic_averaging_gain_pct"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let items = scan_res.payload["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 6);
+    assert!(
+        items.iter().any(|it| matches!(
+            it["traffic_light"].as_str(),
+            Some("GreenLoosen" | "RedOverconstrained")
+        )),
+        "scan should identify safe loosening or overconstraint items: {}",
+        scan_res.payload
+    );
+    assert!(
+        scan_res.payload["total_safe_cost_saving_pct"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    // 3. Full mode + sandboxed CalculiX .inp export
+    let full_res = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "full",
+            "spindle_rpm": 5500.0,
+            "sample_count": 64,
+            "grid_resolution": 4,
+            "auto_defeature": true,
+            "output_path": "fem/chuck_nonlinear.inp"
+        }),
+    );
+    assert!(!full_res.is_error, "full mode failed: {}", full_res.payload);
+    assert_eq!(full_res.payload["mode"], "full");
+    assert!(full_res.payload["defeature_report"].is_object());
+    assert!(full_res.payload["scan_report"]["items"]
+        .as_array()
+        .is_some_and(|a| a.len() == 6));
+    assert!(
+        full_res.payload["calculix_export"]["element_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        full_res.payload["calculix_export"]["bolt_pretension_sections"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    let inp_path = ws.join("fem/chuck_nonlinear.inp");
+    assert!(
+        inp_path.is_file(),
+        "CalculiX .inp file must exist in workspace"
+    );
+    let inp_text = std::fs::read_to_string(&inp_path).unwrap();
+    assert!(inp_text.contains("*NODE"));
+    assert!(inp_text.contains("*ELEMENT, TYPE=C3D4"));
+    assert!(inp_text.contains("*PRE-TENSION SECTION"));
+    assert!(inp_text.contains("*CONTACT PAIR"));
+    assert!(inp_text.contains("CENTRIF"));
+
+    // 4. Assembly inference from sandboxed .hcasm file
+    let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+    let asm_path = ws.join("sample_chuck.hcasm");
+    asm.save_to_file(&asm_path).unwrap();
+    let asm_scan = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "scan",
+            "assembly_path": "sample_chuck.hcasm",
+            "sample_count": 48
+        }),
+    );
+    assert!(
+        !asm_scan.is_error,
+        "assembly_path scan failed: {}",
+        asm_scan.payload
+    );
+    assert!(asm_scan.payload["source"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("assembly_file:")));
+    assert_eq!(asm_scan.payload["sample_count"], 48);
+
+    // 5. Security: path traversal outside workspace root must be rejected for BOTH output_path and assembly_path!
+    let bad_out = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "export_calculix",
+            "output_path": "../outside/pwned.inp",
+            "grid_resolution": 4
+        }),
+    );
+    assert!(
+        bad_out.is_error,
+        "output_path path traversal outside workspace root must be rejected"
+    );
+    assert!(!outside.join("pwned.inp").exists());
+
+    let outside_asm = outside.join("secret.hcasm");
+    asm.save_to_file(&outside_asm).unwrap();
+    let bad_asm = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "scan",
+            "assembly_path": "../outside/secret.hcasm"
+        }),
+    );
+    assert!(
+        bad_asm.is_error,
+        "assembly_path path traversal outside workspace root must be rejected"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_out = ws.join("escape_link.inp");
+        std::os::unix::fs::symlink(outside.join("via_symlink.inp"), &sym_out).unwrap();
+        let bad_sym = sess.call_tool(
+            "cad_tolerance_scan",
+            &json!({
+                "mode": "export_calculix",
+                "output_path": "escape_link.inp",
+                "grid_resolution": 4
+            }),
+        );
+        assert!(
+            bad_sym.is_error,
+            "symlink output_path escaping workspace must be rejected"
+        );
+        assert!(!outside.join("via_symlink.inp").exists());
+    }
+}
+
+#[test]
+fn mcp_cad_measure_supports_mesh_quality_balancing_gdt_and_stackup() {
+    let base = PrivateTempDir::new("measure_metrology_v12").expect("temp dir");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+
+    // 1. cad_get_state includes compact mesh_quality & inertia_kg_mm2
+    let st = sess.call_tool("cad_get_state", &json!({}));
+    assert!(!st.is_error, "cad_get_state failed: {}", st.payload);
+    let mq = &st.payload["mesh_quality"];
+    assert_eq!(mq["watertight"], true);
+    assert!(mq["triangle_count"].as_u64().unwrap_or(0) > 10);
+    assert_eq!(mq["boundary_edge_count"], 0);
+    assert_eq!(mq["non_manifold_edge_count"], 0);
+    assert!(mq["min_angle_deg"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(mq["max_aspect_ratio"].as_f64().unwrap_or(0.0) >= 1.0);
+    assert!(mq["brep_volume_error_pct"].as_f64().unwrap_or(99.0) < 2.0);
+    assert!(mq["grade"].is_string());
+
+    let inertia = &st.payload["inertia_kg_mm2"];
+    assert!(inertia["ixx"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(inertia["iyy"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(inertia["izz"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(inertia["i1"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(inertia["i2"].as_f64().unwrap_or(0.0) >= inertia["i1"].as_f64().unwrap_or(0.0));
+    assert!(inertia["i3"].as_f64().unwrap_or(0.0) >= inertia["i2"].as_f64().unwrap_or(0.0));
+    let rog = inertia["radii_of_gyration_mm"]
+        .as_array()
+        .expect("rog array");
+    assert_eq!(rog.len(), 3);
+    assert!(rog[0].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 2. cad_measure mode='mesh_quality'
+    let m_mq = sess.call_tool("cad_measure", &json!({ "mode": "mesh_quality" }));
+    assert!(!m_mq.is_error, "mesh_quality failed: {}", m_mq.payload);
+    assert_eq!(m_mq.payload["mode"], "mesh_quality");
+    assert_eq!(m_mq.payload["watertight"], true);
+    assert!(m_mq.payload["unique_welded_vertices"].as_u64().unwrap_or(0) > 4);
+    assert!(m_mq.payload["mesh_volume_mm3"].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 3. cad_measure mode='mass_inertia_balancing' (explicit args + graceful defaults)
+    let m_bal = sess.call_tool(
+        "cad_measure",
+        &json!({
+            "mode": "mass_inertia_balancing",
+            "rpm": 6000.0,
+            "axis": "Y",
+            "target_grade": "G2.5"
+        }),
+    );
+    assert!(!m_bal.is_error, "balancing failed: {}", m_bal.payload);
+    assert_eq!(m_bal.payload["mode"], "mass_inertia_balancing");
+    assert!(
+        m_bal.payload["inertia_kg_mm2"]["iyy"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+    assert_eq!(m_bal.payload["balancing_iso1940"]["rpm"], 6000.0);
+    assert_eq!(m_bal.payload["balancing_iso1940"]["target_grade"], "G2_5");
+    assert!(
+        m_bal.payload["balancing_iso1940"]["polar_inertia_kg_mm2"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+
+    let m_bal_default = sess.call_tool("cad_measure", &json!({ "mode": "mass_inertia_balancing" }));
+    assert!(
+        !m_bal_default.is_error,
+        "default balancing failed: {}",
+        m_bal_default.payload
+    );
+    assert_eq!(m_bal_default.payload["balancing_iso1940"]["rpm"], 6000.0);
+
+    // 4. cad_measure mode='gdt_runout'
+    let m_gdt = sess.call_tool("cad_measure", &json!({ "mode": "gdt_runout" }));
+    assert!(!m_gdt.is_error, "gdt_runout failed: {}", m_gdt.payload);
+    assert_eq!(m_gdt.payload["mode"], "gdt_runout");
+    assert!(m_gdt.payload["faces"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    assert!(m_gdt.payload["datum_axis_face_id"].as_u64().is_some());
+    assert!(m_gdt.payload["max_radial_runout_um"].as_f64().is_some());
+
+    // 5. cad_measure mode='iso2768'
+    let m_iso = sess.call_tool(
+        "cad_measure",
+        &json!({
+            "mode": "iso2768",
+            "nominal_mm": 50.0,
+            "linear_class": "m",
+            "geom_class": "K"
+        }),
+    );
+    assert!(!m_iso.is_error, "iso2768 failed: {}", m_iso.payload);
+    assert_eq!(m_iso.payload["designation"], "ISO 2768-mK");
+    assert!((m_iso.payload["linear_limit_mm"].as_f64().unwrap() - 0.3).abs() < 1e-9);
+    assert!((m_iso.payload["runout_mm"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    assert!((m_iso.payload["flatness_straightness_mm"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+
+    // 6. cad_measure mode='tolerance_stackup'
+    let m_stack = sess.call_tool(
+        "cad_measure",
+        &json!({
+            "mode": "tolerance_stackup",
+            "links": [
+                { "name": "HousingDepth", "nominal_mm": 50.0, "plus_tol_mm": 0.05, "minus_tol_mm": -0.05, "sign": 1, "process_cpk": 1.33 },
+                { "name": "SpacerWidth", "nominal_mm": 29.5, "plus_tol_mm": 0.02, "minus_tol_mm": -0.02, "sign": -1, "process_cpk": 1.33 },
+                { "name": "RingThickness", "nominal_mm": 20.0, "plus_tol_mm": 0.03, "minus_tol_mm": -0.03, "sign": -1, "process_cpk": 1.0 }
+            ],
+            "target_min_mm": 0.35,
+            "target_max_mm": 0.65
+        }),
+    );
+    assert!(
+        !m_stack.is_error,
+        "tolerance_stackup failed: {}",
+        m_stack.payload
+    );
+    assert_eq!(m_stack.payload["mode"], "tolerance_stackup");
+    assert!((m_stack.payload["nominal_mm"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert!((m_stack.payload["worst_case_half_band_mm"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+    assert_eq!(m_stack.payload["worst_case_passes"], true);
+    assert_eq!(m_stack.payload["rss_passes"], true);
+    assert!(m_stack.payload["cpk"].as_f64().unwrap() > 1.3);
+    assert_eq!(m_stack.payload["contributors"].as_array().unwrap().len(), 3);
+
+    // 7. Backward compatibility: single-face measurement still works unchanged
+    let m_face = sess.call_tool("cad_measure", &json!({ "face_a": 1 }));
+    assert!(!m_face.is_error, "single_face failed: {}", m_face.payload);
+    assert_eq!(m_face.payload["mode"], "single_face");
+
+    // 8. cad_verify_engineering exposes new v12 watertight/balancing/GD&T options
+    let ver = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "require_watertight_mesh": true,
+            "max_mesh_volume_error_pct": 2.0,
+            "balancing_rpm": 6000.0,
+            "target_balancing_grade": "G2.5",
+            "verify_pmi_gdt": true
+        }),
+    );
+    assert!(!ver.is_error, "verify failed: {}", ver.payload);
+    assert!(ver.payload["mesh_quality"].is_object());
+    assert!(ver.payload["inertia_kg_mm2"].is_object());
+    assert!(ver.payload["balancing_report"].is_object());
+    assert!(ver.payload["gdt_metrology"].is_object());
+    assert_eq!(ver.payload["balancing_report"]["target_grade"], "G2_5");
+
+    // 9. cad_export routes deflection_mm cleanly to OBJ & glTF exporters
+    let obj_fine = sess.call_tool(
+        "cad_export",
+        &json!({
+            "format": "obj",
+            "output_path": "part_fine.obj",
+            "deflection_mm": 0.05
+        }),
+    );
+    let obj_coarse = sess.call_tool(
+        "cad_export",
+        &json!({
+            "format": "obj",
+            "output_path": "part_coarse.obj",
+            "deflection_mm": 1.2
+        }),
+    );
+    assert!(
+        !obj_fine.is_error,
+        "fine OBJ export failed: {}",
+        obj_fine.payload
+    );
+    assert!(
+        !obj_coarse.is_error,
+        "coarse OBJ export failed: {}",
+        obj_coarse.payload
+    );
+    assert!(
+        obj_fine.payload["bytes_written"].as_u64().unwrap_or(0)
+            > obj_coarse.payload["bytes_written"].as_u64().unwrap_or(0),
+        "finer deflection_mm should produce a larger OBJ mesh than coarse deflection_mm"
+    );
+
+    let gltf_res = sess.call_tool(
+        "cad_export",
+        &json!({
+            "format": "gltf",
+            "output_path": "part_fine.gltf",
+            "deflection_mm": 0.1
+        }),
+    );
+    assert!(
+        !gltf_res.is_error,
+        "glTF export with deflection_mm failed: {}",
+        gltf_res.payload
+    );
+    assert!(ws.join("part_fine.gltf").is_file());
+}

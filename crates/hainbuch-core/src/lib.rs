@@ -22,6 +22,7 @@ pub mod history;
 pub mod iso286;
 pub mod library;
 pub mod live_sync;
+pub mod metrology;
 pub mod naming;
 pub mod params;
 pub mod project;
@@ -30,6 +31,7 @@ pub mod sheet_metal;
 pub mod surfacing;
 pub mod threads;
 pub mod tnp;
+pub mod tolerance_scan;
 pub mod toolbox;
 pub mod verify;
 pub mod weldments;
@@ -74,7 +76,8 @@ use crate::eval::valid_coord;
 use crate::naming::resolve_faces;
 use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame, RenderMesh};
 pub use hainbuch_kernel::{
-    CurveKind, DeepHealReport, GeometryAuditReport, KernelErrorCode, ProjectedCurve2D, SurfaceKind,
+    CurveKind, DeepHealReport, GeometryAuditReport, InertiaTensor, KernelErrorCode,
+    MassInertiaKgMm2, MeshQualityGrade, MeshQualityReport, ProjectedCurve2D, SurfaceKind,
 };
 pub use hainbuch_sketch::{Sketch3D, Sketch3DEntity};
 use serde::{Deserialize, Serialize};

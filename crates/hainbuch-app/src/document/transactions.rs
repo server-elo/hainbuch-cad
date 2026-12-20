@@ -5,12 +5,60 @@
 use crate::document::autosave;
 use hainbuch_core::{
     DependencyGraph, DetectedKnurl, DetectedThread, FeatureDiagnostic, FeatureId, FeatureKind,
-    FeatureTiming, PartDocument, RebuildCache, ResolvedRefPlane, UndoHistory,
+    FeatureTiming, InertiaTensor, MeshQualityReport, PartDocument, RebuildCache, ResolvedRefPlane,
+    UndoHistory,
 };
 use hainbuch_kernel::{BrepSolid, DeepHealReport, GeometryAuditReport, MassProperties, RenderMesh};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Live 3D viewport tessellation quality presets mapped directly to OCCT linear deflection (mm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshQualityPreset {
+    Draft,
+    #[default]
+    Standard,
+    Fine,
+    UltraFine,
+}
+
+impl MeshQualityPreset {
+    pub const ALL: [MeshQualityPreset; 4] = [
+        MeshQualityPreset::Draft,
+        MeshQualityPreset::Standard,
+        MeshQualityPreset::Fine,
+        MeshQualityPreset::UltraFine,
+    ];
+
+    /// OCCT linear chordal deflection in millimeters.
+    pub fn deflection_mm(self) -> f64 {
+        match self {
+            MeshQualityPreset::Draft => 0.35,
+            MeshQualityPreset::Standard => 0.15,
+            MeshQualityPreset::Fine => 0.06,
+            MeshQualityPreset::UltraFine => 0.025,
+        }
+    }
+
+    pub fn label_de(self) -> &'static str {
+        match self {
+            MeshQualityPreset::Draft => "Entwurf (0.35 mm)",
+            MeshQualityPreset::Standard => "Standard (0.15 mm)",
+            MeshQualityPreset::Fine => "Fein (0.06 mm)",
+            MeshQualityPreset::UltraFine => "Ultra-Fein (0.025 mm)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            MeshQualityPreset::Draft => "Entwurf",
+            MeshQualityPreset::Standard => "Standard",
+            MeshQualityPreset::Fine => "Fein",
+            MeshQualityPreset::UltraFine => "Ultra-Fein",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ActiveTransaction {
@@ -34,8 +82,11 @@ pub struct DocumentController {
     pub solid: Option<BrepSolid>,
     pub mesh: Arc<RenderMesh>,
     pub mesh_revision: u64,
+    pub mesh_quality_preset: MeshQualityPreset,
     pub mass_props: MassProperties,
     pub mass_grams: f64,
+    pub inertia_tensor: Option<InertiaTensor>,
+    pub mesh_quality: Option<MeshQualityReport>,
     pub diagnostics: Vec<FeatureDiagnostic>,
     pub resolved_planes: Vec<ResolvedRefPlane>,
     pub resolved_parameters: HashMap<String, f64>,
@@ -64,8 +115,11 @@ impl DocumentController {
             solid: None,
             mesh: Arc::new(RenderMesh::default()),
             mesh_revision: 0,
+            mesh_quality_preset: MeshQualityPreset::Standard,
             mass_props: MassProperties::default(),
             mass_grams: 0.0,
+            inertia_tensor: None,
+            mesh_quality: None,
             diagnostics: Vec::new(),
             resolved_planes: Vec::new(),
             resolved_parameters: HashMap::new(),
@@ -395,12 +449,23 @@ impl DocumentController {
     }
 
     pub fn rebuild_no_autosave(&mut self) {
-        let out = self.doc.rebuild_incremental(&mut self.rebuild_cache, 0.15);
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let out = self
+            .doc
+            .rebuild_incremental(&mut self.rebuild_cache, deflection);
         self.solid = out.solid;
         self.mesh = Arc::new(out.mesh);
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
         self.mass_props = out.mass_props;
         self.mass_grams = out.mass_grams;
+        self.inertia_tensor = self.solid.as_ref().map(|s| s.inertia_tensor());
+        let brep_vol = (self.mass_props.volume_mm3.is_finite() && self.mass_props.volume_mm3 > 0.0)
+            .then_some(self.mass_props.volume_mm3);
+        self.mesh_quality = if self.solid.is_some() && !self.mesh.indices.is_empty() {
+            Some(self.mesh.audit_mesh_quality(brep_vol))
+        } else {
+            None
+        };
         self.diagnostics = out.diagnostics;
         self.resolved_planes = out.resolved_planes;
         self.resolved_parameters = out.resolved_parameters;
@@ -412,6 +477,29 @@ impl DocumentController {
         self.dag = out.dag;
         self.tnp_registry = out.tnp_registry;
         self.rebuild_ms = out.elapsed_ms;
+    }
+
+    /// Switches live tessellation quality, re-tessellating the active B-Rep solid via
+    /// OCCT `BRepTools::Clean` and refreshing the cached `MeshQualityReport`.
+    pub fn set_mesh_quality_preset(&mut self, preset: MeshQualityPreset) -> bool {
+        if self.mesh_quality_preset == preset {
+            return false;
+        }
+        self.mesh_quality_preset = preset;
+        if let Some(ref solid) = self.solid {
+            let new_mesh = solid.tessellate(preset.deflection_mm(), 0.25);
+            self.mesh = Arc::new(new_mesh);
+            self.mesh_revision = self.mesh_revision.wrapping_add(1);
+            let brep_vol = (self.mass_props.volume_mm3.is_finite()
+                && self.mass_props.volume_mm3 > 0.0)
+                .then_some(self.mass_props.volume_mm3);
+            self.mesh_quality = if !self.mesh.indices.is_empty() {
+                Some(self.mesh.audit_mesh_quality(brep_vol))
+            } else {
+                None
+            };
+        }
+        true
     }
 
     /// Computes a model-scaled half-extent (in mm) for rendering and picking 3D reference planes.
@@ -740,5 +828,52 @@ mod tests {
         assert!(ctrl.undo_step());
         assert!(ctrl.doc.parameters.is_empty());
         assert!(!ctrl.undo.can_undo());
+    }
+
+    #[test]
+    fn mesh_quality_preset_deflections_and_live_retessellation() {
+        assert!((MeshQualityPreset::Draft.deflection_mm() - 0.35).abs() < 1e-9);
+        assert!((MeshQualityPreset::Standard.deflection_mm() - 0.15).abs() < 1e-9);
+        assert!((MeshQualityPreset::Fine.deflection_mm() - 0.06).abs() < 1e-9);
+        assert!((MeshQualityPreset::UltraFine.deflection_mm() - 0.025).abs() < 1e-9);
+        for preset in MeshQualityPreset::ALL {
+            assert!(preset.label_de().is_ascii());
+            assert!(preset.short_label().is_ascii());
+        }
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert_eq!(ctrl.mesh_quality_preset, MeshQualityPreset::Standard);
+        assert!(ctrl.inertia_tensor.as_ref().is_some_and(|t| t.valid));
+        let mq_std = ctrl
+            .mesh_quality
+            .as_ref()
+            .expect("mesh quality audit must be cached on rebuild");
+        assert!(mq_std.watertight);
+        assert!(mq_std.triangle_count > 10);
+
+        // No-op switch returns false and keeps revision unchanged
+        let rev0 = ctrl.mesh_revision;
+        assert!(!ctrl.set_mesh_quality_preset(MeshQualityPreset::Standard));
+        assert_eq!(ctrl.mesh_revision, rev0);
+
+        // Switching Draft -> Fine increments mesh_revision, increases triangle density, and updates audit
+        assert!(ctrl.set_mesh_quality_preset(MeshQualityPreset::Draft));
+        let tris_draft = ctrl.mesh.indices.len() / 3;
+        let rev_draft = ctrl.mesh_revision;
+        assert!(rev_draft > rev0);
+
+        assert!(ctrl.set_mesh_quality_preset(MeshQualityPreset::Fine));
+        let tris_fine = ctrl.mesh.indices.len() / 3;
+        assert!(ctrl.mesh_revision > rev_draft);
+        assert!(
+            tris_fine > tris_draft,
+            "Fine preset ({tris_fine} tris) must refine beyond Draft ({tris_draft} tris)"
+        );
+        let mq_fine = ctrl
+            .mesh_quality
+            .as_ref()
+            .expect("mesh quality audit must refresh on preset switch");
+        assert_eq!(mq_fine.triangle_count, tris_fine);
+        assert!(mq_fine.watertight);
     }
 }

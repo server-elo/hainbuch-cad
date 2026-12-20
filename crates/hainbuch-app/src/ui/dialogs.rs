@@ -10,6 +10,45 @@ use egui::{RichText, Vec2};
 use glam::Vec3;
 use hainbuch_core::featureworks::{recognize_brep_features, FeatureWorksReport};
 use hainbuch_core::library::builtin_library;
+use hainbuch_core::metrology::{compute_balancing_report, BalancingAxis, Iso1940Grade};
+use hainbuch_core::MeshQualityGrade;
+
+/// Persistent UI controls for the upgraded Mass Properties dialog (ISO 1940-1 balancing).
+#[derive(Debug, Clone)]
+pub struct MassPropsDialogState {
+    pub balancing_axis: BalancingAxis,
+    pub balancing_rpm: f64,
+    pub balancing_grade: Iso1940Grade,
+}
+
+impl Default for MassPropsDialogState {
+    fn default() -> Self {
+        Self {
+            balancing_axis: BalancingAxis::Y,
+            balancing_rpm: 6000.0,
+            balancing_grade: Iso1940Grade::G2_5,
+        }
+    }
+}
+
+pub const ALL_ISO1940_GRADES: [Iso1940Grade; 6] = [
+    Iso1940Grade::G0_4,
+    Iso1940Grade::G1_0,
+    Iso1940Grade::G2_5,
+    Iso1940Grade::G6_3,
+    Iso1940Grade::G16,
+    Iso1940Grade::G40,
+];
+
+/// Returns `(label, color)` for a `MeshQualityGrade` badge (strictly ASCII).
+pub fn mesh_quality_grade_badge(grade: MeshQualityGrade) -> (&'static str, egui::Color32) {
+    match grade {
+        MeshQualityGrade::Excellent => ("Excellent", CAD_GREEN),
+        MeshQualityGrade::Good => ("Good", CAD_BLUE),
+        MeshQualityGrade::Warning => ("Warning", CAD_AMBER),
+        MeshQualityGrade::Defective => ("Defective", HAINBUCH_RED),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MeasurePick {
@@ -38,6 +77,7 @@ pub fn draw_dialogs(
     tool: ViewportTool,
     measure_picks: &mut Vec<MeasurePick>,
     show_mass_modal: &mut bool,
+    mass_dialog_state: &mut MassPropsDialogState,
     show_profiler_modal: &mut bool,
     show_featureworks_modal: &mut bool,
     featureworks_report: &mut Option<FeatureWorksReport>,
@@ -106,44 +146,348 @@ pub fn draw_dialogs(
         let mut open = *show_mass_modal;
         egui::Window::new(t("Masseneigenschaften", "Mass Properties"))
             .open(&mut open)
-            .resizable(false)
+            .default_width(480.0)
+            .resizable(true)
             .show(ctx, |ui| {
                 let mp = ctrl.mass_props;
-                ui.label(RichText::new(ctrl.doc.material.name()).strong());
-                ui.separator();
-                ui.label(format!(
-                    "{}: {}",
-                    t("Masse", "Mass"),
-                    unit.format_mass_grams(ctrl.mass_grams)
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    t("Volumen", "Volume"),
-                    unit.format_volume_mm3(mp.volume_mm3)
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    t("Oberflaeche", "Surface Area"),
-                    unit.format_area_mm2(mp.surface_area_mm2)
-                ));
-                ui.label(format!(
-                    "{}: ({}, {}, {})",
-                    t("Schwerpunkt", "Center of Mass"),
-                    unit.format_length(mp.center_of_mass[0]),
-                    unit.format_length(mp.center_of_mass[1]),
-                    unit.format_length(mp.center_of_mass[2])
-                ));
-                ui.label(format!(
-                    "{}: {} × {} × {}",
-                    t("Huellquader", "Bounding Box"),
-                    unit.format_length(mp.bbox_max[0] - mp.bbox_min[0]),
-                    unit.format_length(mp.bbox_max[1] - mp.bbox_min[1]),
-                    unit.format_length(mp.bbox_max[2] - mp.bbox_min[2]),
-                ));
-                ui.label(format!(
-                    "Topologie: {} Koerper, {} Flaechen, {} Kanten",
-                    mp.num_solids, mp.num_faces, mp.num_edges
-                ));
+                let density = ctrl.doc.material.density_g_cm3();
+                egui::ScrollArea::vertical()
+                    .max_height(560.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(ctrl.doc.material.name()).strong().color(CAD_NAVY));
+                        ui.separator();
+                        egui::Grid::new("mass_props_basic_grid")
+                            .striped(true)
+                            .spacing([12.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.strong(t("Masse:", "Mass:"));
+                                ui.label(unit.format_mass_grams(ctrl.mass_grams));
+                                ui.end_row();
+                                ui.strong(t("Volumen:", "Volume:"));
+                                ui.label(unit.format_volume_mm3(mp.volume_mm3));
+                                ui.end_row();
+                                ui.strong(t("Oberflaeche:", "Surface Area:"));
+                                ui.label(unit.format_area_mm2(mp.surface_area_mm2));
+                                ui.end_row();
+                                ui.strong(t("Schwerpunkt:", "Center of Mass:"));
+                                ui.label(format!(
+                                    "({}, {}, {})",
+                                    unit.format_length(mp.center_of_mass[0]),
+                                    unit.format_length(mp.center_of_mass[1]),
+                                    unit.format_length(mp.center_of_mass[2])
+                                ));
+                                ui.end_row();
+                                ui.strong(t("Huellquader:", "Bounding Box:"));
+                                ui.label(format!(
+                                    "{} x {} x {}",
+                                    unit.format_length(mp.bbox_max[0] - mp.bbox_min[0]),
+                                    unit.format_length(mp.bbox_max[1] - mp.bbox_min[1]),
+                                    unit.format_length(mp.bbox_max[2] - mp.bbox_min[2]),
+                                ));
+                                ui.end_row();
+                                ui.strong("Topologie:");
+                                ui.label(format!(
+                                    "{} Koerper, {} Flaechen, {} Kanten",
+                                    mp.num_solids, mp.num_faces, mp.num_edges
+                                ));
+                                ui.end_row();
+                            });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+
+                        // 1. Mass Inertia Tensor & Principal Moments
+                        egui::CollapsingHeader::new(
+                            RichText::new("Traegheits-Tensor (kg*mm^2) & Haupttraegheitsmomente")
+                                .strong()
+                                .color(CAD_NAVY),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if let Some(ref tensor) = ctrl.inertia_tensor {
+                                if tensor.valid {
+                                    let mi = tensor.mass_inertia_kg_mm2(density);
+                                    let rg = tensor.radii_of_gyration_mm(mp.volume_mm3);
+                                    egui::Grid::new("mass_props_inertia_grid")
+                                        .striped(true)
+                                        .spacing([12.0, 3.0])
+                                        .show(ui, |ui| {
+                                            ui.strong("Ixx / Iyy / Izz:");
+                                            ui.label(format!(
+                                                "{:.3} / {:.3} / {:.3} kg*mm^2",
+                                                mi.ixx, mi.iyy, mi.izz
+                                            ));
+                                            ui.end_row();
+                                            ui.strong("Ixy / Ixz / Iyz:");
+                                            ui.label(format!(
+                                                "{:.3} / {:.3} / {:.3} kg*mm^2",
+                                                mi.ixy, mi.ixz, mi.iyz
+                                            ));
+                                            ui.end_row();
+                                            ui.strong("Hauptmomente (I1, I2, I3):");
+                                            ui.label(format!(
+                                                "{:.3} / {:.3} / {:.3} kg*mm^2",
+                                                mi.i1, mi.i2, mi.i3
+                                            ));
+                                            ui.end_row();
+                                            ui.strong("Traegheitsradien (r1, r2, r3):");
+                                            ui.label(format!(
+                                                "{:.2} / {:.2} / {:.2} mm",
+                                                rg[0], rg[1], rg[2]
+                                            ));
+                                            ui.end_row();
+                                        });
+                                } else {
+                                    ui.label(
+                                        RichText::new("Traegheits-Tensor nicht verfuegbar (leerer oder ungueltiger Koerper).")
+                                            .small()
+                                            .color(CAD_MUTED),
+                                    );
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Kein 3D-Volumenkoerper fuer Traegheits-Tensor vorhanden.")
+                                        .small()
+                                        .color(CAD_MUTED),
+                                );
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+
+                        // 2. Interactive ISO 1940-1 Dynamic Rotor Balancing Calculator
+                        egui::CollapsingHeader::new(
+                            RichText::new("ISO 1940-1 Wuchtguete-Rechner (Dynamische Auswuchtung)")
+                                .strong()
+                                .color(CAD_NAVY),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Drehachse:");
+                                egui::ComboBox::from_id_salt("mass_bal_axis_cb")
+                                    .selected_text(mass_dialog_state.balancing_axis.label())
+                                    .width(48.0)
+                                    .show_ui(ui, |ui| {
+                                        for ax in [BalancingAxis::X, BalancingAxis::Y, BalancingAxis::Z]
+                                        {
+                                            ui.selectable_value(
+                                                &mut mass_dialog_state.balancing_axis,
+                                                ax,
+                                                ax.label(),
+                                            );
+                                        }
+                                    });
+                                ui.label("Drehzahl:");
+                                ui.add(
+                                    egui::DragValue::new(&mut mass_dialog_state.balancing_rpm)
+                                        .speed(50.0)
+                                        .range(100.0..=25_000.0)
+                                        .suffix(" 1/min"),
+                                );
+                                ui.label("Zielgrad:");
+                                egui::ComboBox::from_id_salt("mass_bal_grade_cb")
+                                    .selected_text(mass_dialog_state.balancing_grade.label())
+                                    .width(68.0)
+                                    .show_ui(ui, |ui| {
+                                        for g in ALL_ISO1940_GRADES {
+                                            ui.selectable_value(
+                                                &mut mass_dialog_state.balancing_grade,
+                                                g,
+                                                g.label(),
+                                            );
+                                        }
+                                    });
+                            });
+
+                            if let Some(ref tensor) = ctrl.inertia_tensor {
+                                let rep = compute_balancing_report(
+                                    &mp,
+                                    tensor,
+                                    density,
+                                    mass_dialog_state.balancing_axis,
+                                    [0.0, 0.0, 0.0],
+                                    mass_dialog_state.balancing_rpm,
+                                    mass_dialog_state.balancing_grade,
+                                    None,
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let (badge_txt, badge_col) = if rep.passed {
+                                        ("OK", CAD_GREEN)
+                                    } else {
+                                        ("FAIL", HAINBUCH_RED)
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("[{badge_txt}]"))
+                                            .strong()
+                                            .color(badge_col),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Erreichter Grad: {} (Ziel: {} <= {:.1} mm/s)",
+                                            rep.achieved_grade,
+                                            rep.target_grade.label(),
+                                            rep.target_grade.max_mm_s()
+                                        ))
+                                        .strong()
+                                        .color(CAD_NAVY),
+                                    );
+                                });
+                                egui::Grid::new("mass_props_balancing_grid")
+                                    .striped(true)
+                                    .spacing([12.0, 3.0])
+                                    .show(ui, |ui| {
+                                        ui.strong("Exzentrizitaet e:");
+                                        ui.label(format!(
+                                            "{:.2} um (zul.: {:.2} um)",
+                                            rep.eccentricity_um, rep.permissible_eccentricity_um
+                                        ));
+                                        ui.end_row();
+                                        ui.strong("Unwucht U = m*e:");
+                                        ui.label(format!(
+                                            "{:.2} g*mm (zul.: {:.2} g*mm)",
+                                            rep.static_unbalance_g_mm,
+                                            rep.permissible_unbalance_g_mm
+                                        ));
+                                        ui.end_row();
+                                        ui.strong("Wuchtgeschw. G:");
+                                        ui.label(format!(
+                                            "{:.3} mm/s (omega = {:.1} rad/s)",
+                                            rep.g_value_mm_s, rep.omega_rad_s
+                                        ));
+                                        ui.end_row();
+                                        ui.strong("Korrekturmasse:");
+                                        ui.label(format!(
+                                            "{:.3} g bei R = {:.1} mm (Winkel {:.1} deg)",
+                                            rep.correction_mass_g,
+                                            rep.correction_radius_mm,
+                                            rep.correction_angle_deg
+                                        ));
+                                        ui.end_row();
+                                        ui.strong("Fliehkraft Fu:");
+                                        ui.label(format!(
+                                            "{:.2} N | Polares J = {:.3} kg*mm^2 | Kippwinkel {:.2} deg",
+                                            rep.centrifugal_unbalance_force_n,
+                                            rep.polar_inertia_kg_mm2,
+                                            rep.dynamic_principal_axis_tilt_deg
+                                        ));
+                                        ui.end_row();
+                                    });
+                            } else {
+                                ui.label(
+                                    RichText::new("Kein 3D-Volumenkoerper fuer Wuchtguete-Berechnung vorhanden.")
+                                        .small()
+                                        .color(CAD_MUTED),
+                                );
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+
+                        // 3. Mesh Quality Audit (RenderMesh)
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!(
+                                "Mesh-Qualitaets-Audit ({})",
+                                ctrl.mesh_quality_preset.label_de()
+                            ))
+                            .strong()
+                            .color(CAD_NAVY),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if let Some(ref mq) = ctrl.mesh_quality {
+                                let (grade_lbl, grade_col) = mesh_quality_grade_badge(mq.grade);
+                                ui.horizontal(|ui| {
+                                    ui.strong("Bewertung:");
+                                    ui.colored_label(
+                                        grade_col,
+                                        RichText::new(format!("[{grade_lbl}]")).strong(),
+                                    );
+                                    ui.separator();
+                                    ui.strong("Watertight:");
+                                    if mq.watertight {
+                                        ui.colored_label(CAD_GREEN, RichText::new("OK").strong());
+                                    } else {
+                                        ui.colored_label(
+                                            HAINBUCH_RED,
+                                            RichText::new("FAIL").strong(),
+                                        );
+                                    }
+                                });
+                                egui::Grid::new("mass_props_mesh_audit_grid")
+                                    .striped(true)
+                                    .spacing([12.0, 3.0])
+                                    .show(ui, |ui| {
+                                        ui.strong("Dreiecke / Vertices:");
+                                        ui.label(format!(
+                                            "{} Dreiecke | {} Vertices ({} verschweisst)",
+                                            mq.triangle_count,
+                                            mq.vertex_count,
+                                            mq.unique_welded_vertices
+                                        ));
+                                        ui.end_row();
+                                        ui.strong("Randkanten / Nicht-Mannigf.:");
+                                        let edge_col = if mq.boundary_edge_count == 0
+                                            && mq.non_manifold_edge_count == 0
+                                        {
+                                            CAD_GREEN
+                                        } else {
+                                            HAINBUCH_RED
+                                        };
+                                        ui.colored_label(
+                                            edge_col,
+                                            format!(
+                                                "{} Randkanten | {} Nicht-Mannigfaltig | {} Degeneriert",
+                                                mq.boundary_edge_count,
+                                                mq.non_manifold_edge_count,
+                                                mq.degenerate_triangle_count
+                                            ),
+                                        );
+                                        ui.end_row();
+                                        ui.strong("Min-Winkel / Aspektverh.:");
+                                        ui.label(format!(
+                                            "Min {:.2} deg | Max-Aspekt {:.2} (Mittel {:.2})",
+                                            mq.min_angle_deg,
+                                            mq.max_aspect_ratio,
+                                            mq.mean_aspect_ratio
+                                        ));
+                                        ui.end_row();
+                                        ui.strong("B-Rep-Volumenfehler:");
+                                        if let Some(err_pct) = mq.brep_volume_error_pct {
+                                            let vol_col = if err_pct <= 0.5 {
+                                                CAD_GREEN
+                                            } else if err_pct <= 2.0 {
+                                                CAD_AMBER
+                                            } else {
+                                                HAINBUCH_RED
+                                            };
+                                            ui.colored_label(
+                                                vol_col,
+                                                format!("{err_pct:.3} %"),
+                                            );
+                                        } else {
+                                            ui.label("-");
+                                        }
+                                        ui.end_row();
+                                    });
+                                for issue in &mq.issues {
+                                    ui.colored_label(
+                                        CAD_AMBER,
+                                        RichText::new(format!("- {issue}")).small(),
+                                    );
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Kein Dreiecks-Netz fuer Audit vorhanden.")
+                                        .small()
+                                        .color(CAD_MUTED),
+                                );
+                            }
+                        });
+                    });
             });
         *show_mass_modal = open;
     }
@@ -739,4 +1083,67 @@ pub fn draw_dialogs(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hainbuch_core::PartDocument;
+
+    #[test]
+    fn mass_props_dialog_state_badges_and_headless_render() {
+        let mut mass_st = MassPropsDialogState::default();
+        assert_eq!(mass_st.balancing_axis, BalancingAxis::Y);
+        assert!((mass_st.balancing_rpm - 6000.0).abs() < 1e-9);
+        assert_eq!(mass_st.balancing_grade, Iso1940Grade::G2_5);
+
+        for grade in [
+            MeshQualityGrade::Excellent,
+            MeshQualityGrade::Good,
+            MeshQualityGrade::Warning,
+            MeshQualityGrade::Defective,
+        ] {
+            let (lbl, _) = mesh_quality_grade_badge(grade);
+            assert!(lbl.is_ascii());
+        }
+
+        let ctx = egui::Context::default();
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let mut cam = OrbitCamera::default();
+        let mut view_name = String::new();
+        let mut picks = Vec::new();
+        let mut show_mass = true;
+        let mut show_prof = false;
+        let mut show_fw = false;
+        let mut fw_rep = None;
+        let mut show_lib = false;
+        let mut show_vp = false;
+        let mut show_sc = false;
+        let mut show_ab = false;
+        let mut show_rec = false;
+        let mut show_close = false;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = draw_dialogs(
+                ctx,
+                &mut ctrl,
+                &mut cam,
+                &mut view_name,
+                ViewportTool::Select,
+                &mut picks,
+                &mut show_mass,
+                &mut mass_st,
+                &mut show_prof,
+                &mut show_fw,
+                &mut fw_rep,
+                &mut show_lib,
+                &mut show_vp,
+                &mut show_sc,
+                &mut show_ab,
+                &mut show_rec,
+                &mut show_close,
+            );
+        });
+        assert!(show_mass);
+    }
 }

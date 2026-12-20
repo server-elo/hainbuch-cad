@@ -119,6 +119,9 @@ fn default_step_vol_tol_pct() -> f64 {
 fn default_min_wall_mm() -> f64 {
     1.0
 }
+fn default_mesh_vol_tol_pct() -> f64 {
+    1.0
+}
 
 /// Deterministic engineering acceptance criteria checked against a [`PartDocument`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +166,16 @@ pub struct EngineeringSpec {
     pub fem_thermal: Option<FemThermalRequirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_buckling: Option<FemBucklingRequirement>,
+    #[serde(default = "default_true")]
+    pub require_watertight_mesh: bool,
+    #[serde(default = "default_mesh_vol_tol_pct")]
+    pub max_mesh_volume_error_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing_rpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_balancing_grade: Option<crate::metrology::Iso1940Grade>,
+    #[serde(default = "default_true")]
+    pub verify_pmi_gdt: bool,
 }
 
 impl Default for EngineeringSpec {
@@ -188,6 +201,11 @@ impl Default for EngineeringSpec {
             fem_static: None,
             fem_thermal: None,
             fem_buckling: None,
+            require_watertight_mesh: true,
+            max_mesh_volume_error_pct: default_mesh_vol_tol_pct(),
+            balancing_rpm: None,
+            target_balancing_grade: None,
+            verify_pmi_gdt: true,
         }
     }
 }
@@ -219,6 +237,14 @@ pub struct EngineeringVerificationReport {
     pub edge_count: usize,
     pub checks: Vec<VerificationCheckResult>,
     pub remediation_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_quality: Option<hainbuch_kernel::MeshQualityReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inertia_kg_mm2: Option<hainbuch_kernel::MassInertiaKgMm2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing_report: Option<crate::metrology::BalancingReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdt_metrology: Option<crate::metrology::BrepMetrologyReport>,
 }
 
 /// Runs an independent, deterministic engineering verification audit of `doc` against `spec`.
@@ -310,6 +336,10 @@ pub fn verify_part_engineering(
             0,
             checks,
             hints,
+            None,
+            None,
+            None,
+            None,
         );
     };
 
@@ -381,6 +411,183 @@ pub fn verify_part_engineering(
             format!("Sliver face IDs: {:?}", audit.sliver_face_ids)
         },
     });
+
+    // 2b. Tessellated Mesh Quality Audit (Watertightness & Volume Fidelity)
+    let mesh_quality = out.mesh.audit_mesh_quality(Some(mp.volume_mm3));
+    let mesh_vol_err = mesh_quality.brep_volume_error_pct.unwrap_or(0.0);
+    let vol_tol_lim =
+        if spec.max_mesh_volume_error_pct.is_finite() && spec.max_mesh_volume_error_pct > 0.0 {
+            spec.max_mesh_volume_error_pct
+        } else {
+            default_mesh_vol_tol_pct()
+        };
+    let mesh_wt_ok = mesh_quality.watertight;
+    let mesh_vol_ok = mesh_vol_err <= vol_tol_lim;
+    let mesh_status = if (!mesh_wt_ok && spec.require_watertight_mesh) || !mesh_vol_ok {
+        if !mesh_wt_ok {
+            hints.push(format!(
+                "Tessellated mesh is not watertight (boundary_edges={}, non_manifold_edges={})",
+                mesh_quality.boundary_edge_count, mesh_quality.non_manifold_edge_count
+            ));
+        }
+        if !mesh_vol_ok {
+            hints.push(format!(
+                "Mesh volume deviates {:.3}% from exact B-Rep (limit {:.2}%); refine tessellation deflection",
+                mesh_vol_err, vol_tol_lim
+            ));
+        }
+        CheckStatus::Fail
+    } else if !mesh_wt_ok {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    checks.push(VerificationCheckResult {
+        category: "Mesh".into(),
+        name: "Watertight & Volume Fidelity".into(),
+        status: mesh_status,
+        actual: format!(
+            "watertight={}, vol_err={:.3}%, tris={}, grade={:?}",
+            mesh_quality.watertight, mesh_vol_err, mesh_quality.triangle_count, mesh_quality.grade
+        ),
+        expected: format!(
+            "watertight={}, vol_err <= {:.2}%",
+            spec.require_watertight_mesh, vol_tol_lim
+        ),
+        margin: format!("{:+.3}%", vol_tol_lim - mesh_vol_err),
+        detail: if mesh_quality.issues.is_empty() {
+            format!(
+                "Closed manifold mesh ({} welded vertices, min_angle={:.2} deg, max_AR={:.1})",
+                mesh_quality.unique_welded_vertices,
+                mesh_quality.min_angle_deg,
+                mesh_quality.max_aspect_ratio
+            )
+        } else {
+            mesh_quality.issues.join("; ")
+        },
+    });
+
+    // 2c. Exact Analytical Inertia Tensor & Optional ISO 1940-1 Dynamic Balancing
+    let inertia_tensor = solid.inertia_tensor();
+    let inertia_kg_mm2 = inertia_tensor.mass_inertia_kg_mm2(doc.material.density_g_cm3());
+    let mut balancing_report: Option<crate::metrology::BalancingReport> = None;
+    if let Some(rpm) = spec.balancing_rpm {
+        if rpm.is_finite() && rpm > 0.0 {
+            let target_grade = spec
+                .target_balancing_grade
+                .unwrap_or(crate::metrology::Iso1940Grade::G2_5);
+            let bal = crate::metrology::compute_balancing_report(
+                &mp,
+                &inertia_tensor,
+                doc.material.density_g_cm3(),
+                crate::metrology::BalancingAxis::Y,
+                [0.0, 0.0, 0.0],
+                rpm,
+                target_grade,
+                None,
+            );
+            if !bal.passed {
+                hints.push(format!(
+                    "ISO 1940-1 unbalance G={:.3} mm/s exceeds {} at {:.0} rpm (ecc={:.2} um; add {:.2} g @ {:.1} deg on R={:.1} mm)",
+                    bal.g_value_mm_s,
+                    target_grade.label(),
+                    rpm,
+                    bal.eccentricity_um,
+                    bal.correction_mass_g,
+                    bal.correction_angle_deg,
+                    bal.correction_radius_mm
+                ));
+            }
+            checks.push(VerificationCheckResult {
+                category: "Balancing".into(),
+                name: format!("ISO 1940-1 Rotor Balance ({} @ {:.0} rpm)", target_grade.label(), rpm),
+                status: if bal.passed {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                },
+                actual: format!(
+                    "G={:.3} mm/s ({}), e={:.2} um, U={:.2} g*mm",
+                    bal.g_value_mm_s,
+                    bal.achieved_grade,
+                    bal.eccentricity_um,
+                    bal.static_unbalance_g_mm
+                ),
+                expected: format!(
+                    "G <= {:.2} mm/s ({}, e_per={:.2} um)",
+                    target_grade.max_mm_s(),
+                    target_grade.label(),
+                    bal.permissible_eccentricity_um
+                ),
+                margin: format!("{:+.3} mm/s", target_grade.max_mm_s() - bal.g_value_mm_s),
+                detail: format!(
+                    "Polar J={:.2} kg*mm^2, tilt={:.3} deg, F_c={:.2} N, corr={:.3} g @ {:.1} deg (R={:.1} mm)",
+                    bal.polar_inertia_kg_mm2,
+                    bal.dynamic_principal_axis_tilt_deg,
+                    bal.centrifugal_unbalance_force_n,
+                    bal.correction_mass_g,
+                    bal.correction_angle_deg,
+                    bal.correction_radius_mm
+                ),
+            });
+            balancing_report = Some(bal);
+        }
+    }
+
+    // 2d. 3D B-Rep ISO 1101 GD&T & Rundlauf (TIR) Metrology Audit
+    let gdt_metrology = crate::metrology::inspect_brep_metrology(
+        solid,
+        &out.mesh,
+        &doc.pmi_datums,
+        &doc.pmi_gdt,
+        None,
+    );
+    if spec.verify_pmi_gdt && !doc.pmi_gdt.is_empty() {
+        for item in &gdt_metrology.gdt_checks {
+            if !item.passed {
+                hints.push(format!(
+                    "GD&T {} ({}) failed: measured {:.4} mm > tol {:.4} mm",
+                    item.symbol.label_de(),
+                    item.note,
+                    item.measured_mm,
+                    item.tolerance_mm
+                ));
+            }
+            checks.push(VerificationCheckResult {
+                category: "GD&T".into(),
+                name: format!(
+                    "ISO 1101 {} ({})",
+                    item.symbol.label_de(),
+                    if item.note.is_empty() {
+                        item.datum.as_str()
+                    } else {
+                        item.note.as_str()
+                    }
+                ),
+                status: if item.passed {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                },
+                actual: format!(
+                    "{:.4} mm ({:.1} um)",
+                    item.measured_mm,
+                    item.measured_mm * 1000.0
+                ),
+                expected: format!(
+                    "<= {:.4} mm (datum {})",
+                    item.tolerance_mm,
+                    if item.datum.is_empty() {
+                        "-"
+                    } else {
+                        item.datum.as_str()
+                    }
+                ),
+                margin: format!("{:+.4} mm", item.margin_mm),
+                detail: item.detail_de.clone(),
+            });
+        }
+    }
 
     // 3. Volume Checks
     if let Some(target_v) = spec.target_volume_mm3 {
@@ -1187,6 +1394,14 @@ pub fn verify_part_engineering(
         edge_count,
         checks,
         hints,
+        Some(mesh_quality),
+        if inertia_kg_mm2.valid {
+            Some(inertia_kg_mm2)
+        } else {
+            None
+        },
+        balancing_report,
+        Some(gdt_metrology),
     )
 }
 
@@ -1202,6 +1417,10 @@ fn finalize_report(
     edge_count: usize,
     checks: Vec<VerificationCheckResult>,
     remediation_hints: Vec<String>,
+    mesh_quality: Option<hainbuch_kernel::MeshQualityReport>,
+    inertia_kg_mm2: Option<hainbuch_kernel::MassInertiaKgMm2>,
+    balancing_report: Option<crate::metrology::BalancingReport>,
+    gdt_metrology: Option<crate::metrology::BrepMetrologyReport>,
 ) -> EngineeringVerificationReport {
     let passed_count = checks
         .iter()
@@ -1237,6 +1456,10 @@ fn finalize_report(
         edge_count,
         checks,
         remediation_hints,
+        mesh_quality,
+        inertia_kg_mm2,
+        balancing_report,
+        gdt_metrology,
     }
 }
 
@@ -1971,5 +2194,161 @@ mod tests {
             fem_chk.detail
         );
         assert!(rep.remediation_hints.iter().any(|h| h.contains("clamped")));
+    }
+
+    #[test]
+    fn verify_reports_mesh_quality_inertia_balancing_and_pmi_gdt() {
+        // 1. Symmetric axisymmetric flange rotor (OD Ø100, bore Ø40, 6x Ø9 on BCD Ø72)
+        let mut doc = PartDocument::empty("BalancedFlangeRotor");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 50.0, false);
+        sk.add_circle(0.0, 0.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "FlangeSk",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "FlangeBody",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 24.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "BoltCircle",
+            FeatureKind::CircularHolePattern {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 24.0),
+                bolt_circle_dia_mm: 72.0,
+                hole_dia_mm: 9.0,
+                count: 6,
+                start_angle_deg: 0.0,
+                depth_mm: 24.0,
+                through_all: true,
+            },
+        );
+        doc.pmi_datums.push(crate::drawing::DatumTag {
+            letter: "A".into(),
+            x_mm: 0.0,
+            y_mm: 0.0,
+        });
+        doc.pmi_gdt.push(crate::drawing::GdtCallout {
+            symbol: crate::drawing::GdtSymbol::Runout,
+            tolerance_mm: 0.02,
+            datum: "A".into(),
+            note: "Zentralbohrung".into(),
+        });
+        doc.pmi_gdt.push(crate::drawing::GdtCallout {
+            symbol: crate::drawing::GdtSymbol::Flatness,
+            tolerance_mm: 0.01,
+            datum: String::new(),
+            note: "Anlageflaeche".into(),
+        });
+
+        let spec = EngineeringSpec {
+            balancing_rpm: Some(6_000.0),
+            target_balancing_grade: Some(crate::metrology::Iso1940Grade::G2_5),
+            verify_pmi_gdt: true,
+            ..EngineeringSpec::default()
+        };
+        let rep = verify_part_engineering(&doc, &spec, 0.25);
+        assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+
+        let mq = rep.mesh_quality.as_ref().expect("mesh_quality populated");
+        assert!(mq.watertight);
+        let inertia = rep
+            .inertia_kg_mm2
+            .as_ref()
+            .expect("inertia_kg_mm2 populated");
+        assert!(inertia.valid);
+        assert!(inertia.iyy > 0.0);
+        let bal = rep
+            .balancing_report
+            .as_ref()
+            .expect("balancing_report populated");
+        assert!(bal.passed);
+        assert!(bal.eccentricity_um < 5.0);
+        let gdt = rep.gdt_metrology.as_ref().expect("gdt_metrology populated");
+        assert!(gdt.overall_passed);
+        assert_eq!(gdt.gdt_checks.len(), 2);
+
+        // Verify JSON round-trip compatibility
+        let json = serde_json::to_string(&rep).expect("serialize report");
+        let parsed: EngineeringVerificationReport =
+            serde_json::from_str(&json).expect("deserialize report");
+        assert_eq!(parsed.verdict, CheckStatus::Pass);
+        assert!(parsed.balancing_report.is_some());
+        assert!(parsed.mesh_quality.is_some());
+
+        // Now create an intentionally eccentric rotor (+0.5 mm offset) and verify both
+        // ISO 1940-1 balancing and ISO 1101 Runout catch the defect as FAIL!
+        let mut ecc_doc = PartDocument::empty("EccentricRotor");
+        let mut sk1 = hainbuch_sketch::Sketch2D::new();
+        sk1.add_circle(0.0, 0.0, 40.0, false);
+        let s1 = ecc_doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        );
+        ecc_doc.push_feature(
+            "Base",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 25.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk2 = hainbuch_sketch::Sketch2D::new();
+        sk2.add_circle(0.5, 0.0, 20.0, false);
+        let s2 = ecc_doc.push_feature(
+            "BossSk",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 25.0),
+                plane_feature_id: None,
+                sketch: sk2,
+            },
+        );
+        ecc_doc.push_feature(
+            "EccBoss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s2,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        ecc_doc.pmi_gdt.push(crate::drawing::GdtCallout {
+            symbol: crate::drawing::GdtSymbol::Runout,
+            tolerance_mm: 0.05,
+            datum: "A".into(),
+            note: "Zapfen Ø40".into(),
+        });
+        let ecc_rep = verify_part_engineering(&ecc_doc, &spec, 0.2);
+        assert_eq!(ecc_rep.verdict, CheckStatus::Fail);
+        assert!(
+            ecc_rep
+                .checks
+                .iter()
+                .any(|c| c.category == "Balancing" && c.status == CheckStatus::Fail),
+            "{:?}",
+            ecc_rep.checks
+        );
+        assert!(
+            ecc_rep
+                .checks
+                .iter()
+                .any(|c| c.category == "GD&T" && c.status == CheckStatus::Fail),
+            "{:?}",
+            ecc_rep.checks
+        );
     }
 }

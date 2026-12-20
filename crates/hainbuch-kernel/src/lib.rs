@@ -2,6 +2,7 @@
 
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
 
@@ -86,6 +87,29 @@ mod ffi {
         num_faces: u32,
         num_edges: u32,
         num_solids: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct InertiaPropsResult {
+        ixx_mm5: f64,
+        iyy_mm5: f64,
+        izz_mm5: f64,
+        ixy_mm5: f64,
+        ixz_mm5: f64,
+        iyz_mm5: f64,
+        i1_mm5: f64,
+        i2_mm5: f64,
+        i3_mm5: f64,
+        p1_x: f64,
+        p1_y: f64,
+        p1_z: f64,
+        p2_x: f64,
+        p2_y: f64,
+        p2_z: f64,
+        p3_x: f64,
+        p3_y: f64,
+        p3_z: f64,
+        valid: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -761,6 +785,7 @@ mod ffi {
         ) -> TessellationResult;
 
         fn compute_mass_props(shape: &ShapeHandle) -> MassPropsResult;
+        fn compute_inertia_props(shape: &ShapeHandle) -> InertiaPropsResult;
 
         #[allow(clippy::too_many_arguments)]
         fn project_face_boundary_2d(
@@ -1415,6 +1440,464 @@ pub struct RenderMesh {
     pub edge_segment_ids: Vec<u32>,
     pub faces: Vec<FaceInfo>,
     pub edges: Vec<EdgeInfo>,
+}
+
+/// Overall industrial quality classification for a tessellated triangle mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeshQualityGrade {
+    Excellent,
+    Good,
+    Warning,
+    Defective,
+}
+
+/// Quantitative watertightness, manifoldness, triangle-shape, and volume-accuracy audit
+/// of a tessellated [`RenderMesh`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshQualityReport {
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub unique_welded_vertices: usize,
+    pub boundary_edge_count: usize,
+    pub non_manifold_edge_count: usize,
+    pub watertight: bool,
+    pub degenerate_triangle_count: usize,
+    pub min_angle_deg: f64,
+    pub max_aspect_ratio: f64,
+    pub mean_aspect_ratio: f64,
+    pub min_edge_mm: f64,
+    pub max_edge_mm: f64,
+    pub mesh_volume_mm3: f64,
+    pub brep_volume_mm3: Option<f64>,
+    pub brep_volume_error_pct: Option<f64>,
+    pub grade: MeshQualityGrade,
+    pub issues: Vec<String>,
+}
+
+impl RenderMesh {
+    /// Audits mesh topology (watertightness & manifoldness after boundary-artifact-free
+    /// spatial-hash vertex welding), triangle shape quality (minimum angle, normalized
+    /// circumradius/inradius aspect ratio, edge lengths, degenerates), and tetrahedral
+    /// volume accuracy against an optional exact B-Rep reference volume.
+    pub fn audit_mesh_quality(&self, brep_volume_mm3: Option<f64>) -> MeshQualityReport {
+        let vertex_count = self.positions.len();
+        let triangle_count = self.indices.len() / 3;
+        let mut issues = Vec::new();
+
+        if vertex_count < 4 || triangle_count < 4 {
+            issues.push(format!(
+                "Mesh has insufficient geometry for a closed solid ({triangle_count} triangles, {vertex_count} vertices)"
+            ));
+            let brep_vol_clean = brep_volume_mm3.filter(|v| v.is_finite() && *v > 0.0);
+            return MeshQualityReport {
+                vertex_count,
+                triangle_count,
+                unique_welded_vertices: 0,
+                boundary_edge_count: 0,
+                non_manifold_edge_count: 0,
+                watertight: false,
+                degenerate_triangle_count: 0,
+                min_angle_deg: 0.0,
+                max_aspect_ratio: 0.0,
+                mean_aspect_ratio: 0.0,
+                min_edge_mm: 0.0,
+                max_edge_mm: 0.0,
+                mesh_volume_mm3: 0.0,
+                brep_volume_mm3: brep_vol_clean,
+                brep_volume_error_pct: brep_vol_clean.map(|_| 100.0),
+                grade: MeshQualityGrade::Defective,
+                issues,
+            };
+        }
+
+        // Compute finite bounding box to select scale-aware welding tolerance (>= 1e-4 mm,
+        // comfortably above f32 ULP even on meter-scale parts, capped at 1e-3 mm).
+        let mut bmin = DVec3::splat(f64::INFINITY);
+        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+        let mut non_finite_verts = 0usize;
+        for p in &self.positions {
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                let v = DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+                bmin = bmin.min(v);
+                bmax = bmax.max(v);
+            } else {
+                non_finite_verts += 1;
+            }
+        }
+        if non_finite_verts > 0 {
+            issues.push(format!(
+                "{non_finite_verts} non-finite vertex coordinate(s) found"
+            ));
+        }
+
+        let diag = if bmin.is_finite() && bmax.is_finite() {
+            (bmax - bmin).length()
+        } else {
+            0.0
+        };
+        let weld_tol = (diag * 5e-7).clamp(1e-4, 1e-3);
+        let weld_tol_sq = weld_tol * weld_tol;
+        let inv_cell = 1.0 / weld_tol;
+
+        // 27-neighbor intrusive-list spatial hash vertex welder (immune to quantization grid splits).
+        let mut cell_heads: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(vertex_count);
+        let mut welded_coords: Vec<DVec3> = Vec::with_capacity(vertex_count);
+        let mut next_in_cell: Vec<u32> = Vec::with_capacity(vertex_count);
+        let mut vert_to_welded: Vec<u32> = Vec::with_capacity(vertex_count);
+
+        for p in &self.positions {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                vert_to_welded.push(u32::MAX);
+                continue;
+            }
+            let pt = DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+            if pt.x.abs() > 1e11 || pt.y.abs() > 1e11 || pt.z.abs() > 1e11 {
+                vert_to_welded.push(u32::MAX);
+                continue;
+            }
+            let cx = (pt.x * inv_cell).floor() as i64;
+            let cy = (pt.y * inv_cell).floor() as i64;
+            let cz = (pt.z * inv_cell).floor() as i64;
+
+            let mut best_wid = u32::MAX;
+            let mut best_d2 = weld_tol_sq;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(&head) = cell_heads.get(&(cx + dx, cy + dy, cz + dz)) {
+                            let mut cur = head;
+                            while cur != u32::MAX {
+                                let d2 = (welded_coords[cur as usize] - pt).length_squared();
+                                if d2 <= best_d2 {
+                                    best_d2 = d2;
+                                    best_wid = cur;
+                                }
+                                cur = next_in_cell[cur as usize];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best_wid != u32::MAX {
+                vert_to_welded.push(best_wid);
+            } else {
+                let wid = welded_coords.len() as u32;
+                welded_coords.push(pt);
+                let prev = cell_heads.insert((cx, cy, cz), wid).unwrap_or(u32::MAX);
+                next_in_cell.push(prev);
+                vert_to_welded.push(wid);
+            }
+        }
+
+        let unique_welded_vertices = welded_coords.len();
+        let ref_pt = if bmin.is_finite() { bmin } else { DVec3::ZERO };
+
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangle_count * 2);
+        let mut degenerate_triangle_count = 0usize;
+        let mut invalid_index_tris = 0usize;
+        let mut min_angle_deg = f64::INFINITY;
+        let mut max_aspect_ratio = 0.0_f64;
+        let mut aspect_ratio_sum = 0.0_f64;
+        let mut aspect_ratio_count = 0usize;
+        let mut min_edge_mm = f64::INFINITY;
+        let mut max_edge_mm = 0.0_f64;
+        let mut signed_vol6 = 0.0_f64;
+
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count {
+                degenerate_triangle_count += 1;
+                invalid_index_tris += 1;
+                continue;
+            }
+            let (w0, w1, w2) = (vert_to_welded[i0], vert_to_welded[i1], vert_to_welded[i2]);
+            if w0 == u32::MAX || w1 == u32::MAX || w2 == u32::MAX {
+                degenerate_triangle_count += 1;
+                continue;
+            }
+
+            let p0 = DVec3::new(
+                f64::from(self.positions[i0][0]),
+                f64::from(self.positions[i0][1]),
+                f64::from(self.positions[i0][2]),
+            );
+            let p1 = DVec3::new(
+                f64::from(self.positions[i1][0]),
+                f64::from(self.positions[i1][1]),
+                f64::from(self.positions[i1][2]),
+            );
+            let p2 = DVec3::new(
+                f64::from(self.positions[i2][0]),
+                f64::from(self.positions[i2][1]),
+                f64::from(self.positions[i2][2]),
+            );
+
+            // Shift by ref_pt to prevent floating-point cancellation on distant parts.
+            let r0 = p0 - ref_pt;
+            let r1 = p1 - ref_pt;
+            let r2 = p2 - ref_pt;
+            signed_vol6 += r0.dot(r1.cross(r2));
+
+            if w0 == w1 || w1 == w2 || w2 == w0 {
+                degenerate_triangle_count += 1;
+                continue;
+            }
+
+            for (u, v) in [(w0, w1), (w1, w2), (w2, w0)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+
+            let e01 = p1 - p0;
+            let e12 = p2 - p1;
+            let e20 = p0 - p2;
+            let a = e01.length();
+            let b = e12.length();
+            let c = e20.length();
+            let area = 0.5 * e01.cross(p2 - p0).length();
+
+            if !area.is_finite() || area < 1e-10 {
+                degenerate_triangle_count += 1;
+                continue;
+            }
+
+            min_edge_mm = min_edge_mm.min(a).min(b).min(c);
+            max_edge_mm = max_edge_mm.max(a).max(b).max(c);
+
+            // Numerically stable interior angles via atan2(|u x v|, u . v).
+            let u0 = p1 - p0;
+            let v0 = p2 - p0;
+            let ang0 = u0.cross(v0).length().atan2(u0.dot(v0)).to_degrees();
+            let u1 = p2 - p1;
+            let v1 = p0 - p1;
+            let ang1 = u1.cross(v1).length().atan2(u1.dot(v1)).to_degrees();
+            let u2 = p0 - p2;
+            let v2 = p1 - p2;
+            let ang2 = u2.cross(v2).length().atan2(u2.dot(v2)).to_degrees();
+            min_angle_deg = min_angle_deg.min(ang0).min(ang1).min(ang2);
+
+            // Normalized circumradius / (2 * inradius) aspect ratio (equilateral == 1.0).
+            let s = 0.5 * (a + b + c);
+            let ar = ((a * b * c * s) / (8.0 * area * area)).max(1.0);
+            if ar.is_finite() {
+                max_aspect_ratio = max_aspect_ratio.max(ar);
+                aspect_ratio_sum += ar;
+                aspect_ratio_count += 1;
+            }
+        }
+
+        if invalid_index_tris > 0 {
+            issues.push(format!(
+                "{invalid_index_tris} triangle(s) had out-of-bounds vertex indices"
+            ));
+        }
+
+        let mut boundary_edge_count = 0usize;
+        let mut non_manifold_edge_count = 0usize;
+        for &count in edge_counts.values() {
+            if count == 1 {
+                boundary_edge_count += 1;
+            } else if count > 2 {
+                non_manifold_edge_count += 1;
+            }
+        }
+
+        let watertight =
+            triangle_count >= 4 && boundary_edge_count == 0 && non_manifold_edge_count == 0;
+
+        let mesh_volume_mm3 = if signed_vol6.is_finite() {
+            (signed_vol6 / 6.0).abs()
+        } else {
+            0.0
+        };
+
+        let brep_vol_clean = brep_volume_mm3.filter(|v| v.is_finite() && v.abs() > 1e-9);
+        let brep_volume_error_pct =
+            brep_vol_clean.map(|v| ((mesh_volume_mm3 - v.abs()).abs() / v.abs()) * 100.0);
+
+        let min_angle_deg = if min_angle_deg.is_finite() {
+            min_angle_deg
+        } else {
+            0.0
+        };
+        let min_edge_mm = if min_edge_mm.is_finite() {
+            min_edge_mm
+        } else {
+            0.0
+        };
+        let mean_aspect_ratio = if aspect_ratio_count > 0 {
+            aspect_ratio_sum / (aspect_ratio_count as f64)
+        } else {
+            0.0
+        };
+
+        if boundary_edge_count > 0 {
+            issues.push(format!(
+                "Mesh is not watertight: {boundary_edge_count} open boundary edge(s)"
+            ));
+        }
+        if non_manifold_edge_count > 0 {
+            issues.push(format!(
+                "Mesh has {non_manifold_edge_count} non-manifold edge(s) (> 2 incident triangles)"
+            ));
+        }
+        if degenerate_triangle_count > 0 {
+            issues.push(format!(
+                "{degenerate_triangle_count} degenerate triangle(s) (area < 1e-10 mm² or duplicate vertices)"
+            ));
+        }
+        if let Some(err_pct) = brep_volume_error_pct {
+            if err_pct > 1.0 {
+                issues.push(format!(
+                    "Tessellated volume deviates {err_pct:.3}% from exact B-Rep volume"
+                ));
+            }
+        }
+        if aspect_ratio_count > 0 && min_angle_deg < 0.5 {
+            issues.push(format!(
+                "Sliver triangle detected: minimum interior angle is {min_angle_deg:.3}°"
+            ));
+        }
+        if max_aspect_ratio > 500.0 {
+            issues.push(format!(
+                "Extreme triangle aspect ratio detected: max aspect ratio is {max_aspect_ratio:.1}"
+            ));
+        }
+
+        let grade = if !watertight
+            || non_finite_verts > 0
+            || invalid_index_tris > 0
+            || brep_volume_error_pct.is_some_and(|e| e > 5.0)
+        {
+            MeshQualityGrade::Defective
+        } else if degenerate_triangle_count > 0
+            || brep_volume_error_pct.is_some_and(|e| e > 1.0)
+            || (aspect_ratio_count > 0 && min_angle_deg < 0.5)
+            || max_aspect_ratio > 500.0
+        {
+            MeshQualityGrade::Warning
+        } else if brep_volume_error_pct.is_some_and(|e| e > 0.2)
+            || (aspect_ratio_count > 0 && min_angle_deg < 2.0)
+            || max_aspect_ratio > 100.0
+        {
+            MeshQualityGrade::Good
+        } else {
+            MeshQualityGrade::Excellent
+        };
+
+        MeshQualityReport {
+            vertex_count,
+            triangle_count,
+            unique_welded_vertices,
+            boundary_edge_count,
+            non_manifold_edge_count,
+            watertight,
+            degenerate_triangle_count,
+            min_angle_deg,
+            max_aspect_ratio,
+            mean_aspect_ratio,
+            min_edge_mm,
+            max_edge_mm,
+            mesh_volume_mm3,
+            brep_volume_mm3: brep_vol_clean,
+            brep_volume_error_pct,
+            grade,
+            issues,
+        }
+    }
+}
+
+/// Exact geometric second moments of volume about the center of mass (units: `mm^5`),
+/// computed analytically by OCCT `BRepGProp::VolumeProperties`.
+///
+/// Multiply by material density in `kg/mm³` (`density_g_cm3 * 1e-6`) to obtain
+/// physical mass moments of inertia in `kg·mm²` (see [`InertiaTensor::mass_inertia_kg_mm2`]).
+/// Off-diagonal entries follow the standard inertia tensor convention (`Ixy = -∫ x·y dV`),
+/// so the symmetric 3×3 matrix satisfies `I * p_k = i_k * p_k`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct InertiaTensor {
+    pub ixx_mm5: f64,
+    pub iyy_mm5: f64,
+    pub izz_mm5: f64,
+    pub ixy_mm5: f64,
+    pub ixz_mm5: f64,
+    pub iyz_mm5: f64,
+    /// Principal moments sorted ascending (`i1_mm5 <= i2_mm5 <= i3_mm5`).
+    pub i1_mm5: f64,
+    pub i2_mm5: f64,
+    pub i3_mm5: f64,
+    /// Right-handed orthonormal principal axes corresponding to `i1_mm5`, `i2_mm5`, `i3_mm5`.
+    pub p1_dir: [f64; 3],
+    pub p2_dir: [f64; 3],
+    pub p3_dir: [f64; 3],
+    pub valid: bool,
+}
+
+/// Physical mass moment of inertia tensor about the center of mass in `kg·mm²`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MassInertiaKgMm2 {
+    pub ixx: f64,
+    pub iyy: f64,
+    pub izz: f64,
+    pub ixy: f64,
+    pub ixz: f64,
+    pub iyz: f64,
+    pub i1: f64,
+    pub i2: f64,
+    pub i3: f64,
+    pub p1_dir: [f64; 3],
+    pub p2_dir: [f64; 3],
+    pub p3_dir: [f64; 3],
+    pub valid: bool,
+}
+
+impl InertiaTensor {
+    /// Converts geometric inertia (`mm^5`) into physical mass inertia (`kg·mm²`)
+    /// given uniform material density in `g/cm³` (`1 g/cm³ = 1e-6 kg/mm³`).
+    pub fn mass_inertia_kg_mm2(&self, density_g_cm3: f64) -> MassInertiaKgMm2 {
+        if !self.valid || !density_g_cm3.is_finite() || density_g_cm3 <= 0.0 {
+            return MassInertiaKgMm2::default();
+        }
+        let rho_kg_mm3 = density_g_cm3 * 1e-6;
+        MassInertiaKgMm2 {
+            ixx: self.ixx_mm5 * rho_kg_mm3,
+            iyy: self.iyy_mm5 * rho_kg_mm3,
+            izz: self.izz_mm5 * rho_kg_mm3,
+            ixy: self.ixy_mm5 * rho_kg_mm3,
+            ixz: self.ixz_mm5 * rho_kg_mm3,
+            iyz: self.iyz_mm5 * rho_kg_mm3,
+            i1: self.i1_mm5 * rho_kg_mm3,
+            i2: self.i2_mm5 * rho_kg_mm3,
+            i3: self.i3_mm5 * rho_kg_mm3,
+            p1_dir: self.p1_dir,
+            p2_dir: self.p2_dir,
+            p3_dir: self.p3_dir,
+            valid: true,
+        }
+    }
+
+    /// Computes principal radii of gyration `[r1, r2, r3]` in `mm` (`sqrt(I_k / V)`),
+    /// corresponding to ascending principal moments `[i1_mm5, i2_mm5, i3_mm5]`.
+    pub fn radii_of_gyration_mm(&self, volume_mm3: f64) -> [f64; 3] {
+        if !self.valid || !volume_mm3.is_finite() || volume_mm3 <= 1e-12 {
+            return [0.0; 3];
+        }
+        [
+            (self.i1_mm5.max(0.0) / volume_mm3).sqrt(),
+            (self.i2_mm5.max(0.0) / volume_mm3).sqrt(),
+            (self.i3_mm5.max(0.0) / volume_mm3).sqrt(),
+        ]
+    }
+
+    /// Returns the symmetric 3×3 geometric inertia matrix in `mm^5`.
+    pub fn matrix_mm5(&self) -> [[f64; 3]; 3] {
+        [
+            [self.ixx_mm5, self.ixy_mm5, self.ixz_mm5],
+            [self.ixy_mm5, self.iyy_mm5, self.iyz_mm5],
+            [self.ixz_mm5, self.iyz_mm5, self.izz_mm5],
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -2346,6 +2829,27 @@ impl BrepSolid {
         }
     }
 
+    /// Computes exact analytical 3×3 central inertia tensor (`mm^5`) and sorted principal
+    /// moments & right-handed orthonormal axes about the center of mass via OCCT `BRepGProp`.
+    pub fn inertia_tensor(&self) -> InertiaTensor {
+        let r = ffi::compute_inertia_props(&self.inner);
+        InertiaTensor {
+            ixx_mm5: r.ixx_mm5,
+            iyy_mm5: r.iyy_mm5,
+            izz_mm5: r.izz_mm5,
+            ixy_mm5: r.ixy_mm5,
+            ixz_mm5: r.ixz_mm5,
+            iyz_mm5: r.iyz_mm5,
+            i1_mm5: r.i1_mm5,
+            i2_mm5: r.i2_mm5,
+            i3_mm5: r.i3_mm5,
+            p1_dir: [r.p1_x, r.p1_y, r.p1_z],
+            p2_dir: [r.p2_x, r.p2_y, r.p2_z],
+            p3_dir: [r.p3_x, r.p3_y, r.p3_z],
+            valid: r.valid,
+        }
+    }
+
     pub fn export_step(&self, path: &Path) -> Result<(), KernelError> {
         let s = path.to_string_lossy();
         ffi::export_step_file(&self.inner, &s)?;
@@ -2661,10 +3165,28 @@ impl BrepSolid {
         Ok(())
     }
 
-    /// Exports a tessellated Wavefront `.obj` mesh (`v`, `vn`, `f i//i j//j k//k`).
+    /// Exports a tessellated Wavefront `.obj` mesh (`v`, `vn`, `f i//i j//j k//k`)
+    /// using the default chordal deflection (`0.08 mm`).
     pub fn export_obj(&self, path: &Path) -> Result<(), KernelError> {
+        self.export_obj_with_deflection(path, 0.08)
+    }
+
+    /// Exports a tessellated Wavefront `.obj` mesh (`v`, `vn`, `f i//i j//j k//k`)
+    /// at the specified linear chordal `deflection` (in `mm`).
+    pub fn export_obj_with_deflection(
+        &self,
+        path: &Path,
+        deflection: f64,
+    ) -> Result<(), KernelError> {
         use std::fmt::Write as _;
-        let mesh = self.tessellate(0.05, 0.25);
+        if !deflection.is_finite() || deflection <= 1e-5 {
+            return Err(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "OBJ export deflection must be finite and > 1e-5 mm".to_string(),
+            });
+        }
+        let angular = (deflection * 3.0).clamp(0.08, 0.25);
+        let mesh = self.tessellate(deflection, angular);
         if mesh.positions.is_empty() || mesh.indices.len() < 3 {
             return Err(KernelError {
                 code: KernelErrorCode::NullShape,
@@ -2696,11 +3218,28 @@ impl BrepSolid {
         })
     }
 
+    /// Exports a self-contained glTF 2.0 `.gltf` asset using the default chordal deflection (`0.08 mm`).
+    pub fn export_gltf(&self, path: &Path) -> Result<(), KernelError> {
+        self.export_gltf_with_deflection(path, 0.08)
+    }
+
     /// Exports a self-contained glTF 2.0 `.gltf` asset with a base64-encoded binary data URI
     /// containing packed little-endian `u32` indices, `f32` `POSITION` (with exact bounds),
-    /// `f32` `NORMAL`, and a default metallic-roughness PBR material.
-    pub fn export_gltf(&self, path: &Path) -> Result<(), KernelError> {
-        let mesh = self.tessellate(0.05, 0.25);
+    /// `f32` `NORMAL`, and a default metallic-roughness PBR material at the requested
+    /// linear chordal `deflection` (in `mm`).
+    pub fn export_gltf_with_deflection(
+        &self,
+        path: &Path,
+        deflection: f64,
+    ) -> Result<(), KernelError> {
+        if !deflection.is_finite() || deflection <= 1e-5 {
+            return Err(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "glTF export deflection must be finite and > 1e-5 mm".to_string(),
+            });
+        }
+        let angular = (deflection * 3.0).clamp(0.08, 0.25);
+        let mesh = self.tessellate(deflection, angular);
         if mesh.positions.is_empty() || mesh.indices.len() < 3 {
             return Err(KernelError {
                 code: KernelErrorCode::NullShape,
@@ -7751,5 +8290,405 @@ mod tests {
         assert!(mp_bsp.volume_mm3 > 2_000.0);
         assert!((mp_bsp.bbox_min[1] + 12.0).abs() < 1e-2);
         assert!((mp_bsp.bbox_max[1] - 0.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn brep_tools_clean_refines_re_tessellation_and_stl_export_on_same_solid() {
+        let cyl = BrepSolid::make_cylinder(50.0, 100.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder");
+        let brep_vol = cyl.mass_properties().volume_mm3;
+
+        // First tessellate coarsely, then re-tessellate the SAME BrepSolid finely.
+        let coarse = cyl.tessellate(0.6, 0.5);
+        let fine = cyl.tessellate(0.04, 0.12);
+
+        assert!(
+            fine.indices.len() > coarse.indices.len() * 2,
+            "fine tessellation must strictly refine stale coarse cache: coarse_idx={}, fine_idx={}",
+            coarse.indices.len(),
+            fine.indices.len()
+        );
+
+        let coarse_audit = coarse.audit_mesh_quality(Some(brep_vol));
+        let fine_audit = fine.audit_mesh_quality(Some(brep_vol));
+        let coarse_err = coarse_audit.brep_volume_error_pct.expect("coarse err");
+        let fine_err = fine_audit.brep_volume_error_pct.expect("fine err");
+        assert!(
+            fine_err < coarse_err,
+            "fine volume error ({fine_err:.4}%) must be strictly smaller than coarse ({coarse_err:.4}%)"
+        );
+        assert!(
+            fine_err < 0.15,
+            "fine volume error must be < 0.15%, got {fine_err:.4}%"
+        );
+
+        // Also verify export_stl strips stale coarse cache when exporting at fine 0.02 mm deflection.
+        let _re_coarse = cyl.tessellate(0.6, 0.5);
+        let coarse_stl = std::env::temp_dir().join("hainbuch_v12_clean_coarse.stl");
+        let fine_stl = std::env::temp_dir().join("hainbuch_v12_clean_fine.stl");
+        cyl.export_stl(&coarse_stl, 0.6).expect("coarse stl");
+        cyl.export_stl(&fine_stl, 0.02).expect("fine stl");
+        let coarse_bytes = std::fs::metadata(&coarse_stl).expect("coarse meta").len();
+        let fine_bytes = std::fs::metadata(&fine_stl).expect("fine meta").len();
+        let _ = std::fs::remove_file(&coarse_stl);
+        let _ = std::fs::remove_file(&fine_stl);
+        assert!(
+            fine_bytes > coarse_bytes * 2,
+            "fine STL export (0.02 mm) must produce >2x triangles of coarse STL (coarse={coarse_bytes} B, fine={fine_bytes} B)"
+        );
+    }
+
+    #[test]
+    fn audit_mesh_quality_validates_watertight_solids_and_catches_defects() {
+        // 1. Box
+        let bx = BrepSolid::make_box([40.0, 60.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
+        let bx_vol = bx.mass_properties().volume_mm3;
+        let bx_mesh = bx.tessellate(0.05, 0.15);
+        let bx_report = bx_mesh.audit_mesh_quality(Some(bx_vol));
+        assert!(
+            bx_report.watertight,
+            "box must be watertight: {:?}",
+            bx_report.issues
+        );
+        assert_eq!(bx_report.boundary_edge_count, 0);
+        assert_eq!(bx_report.non_manifold_edge_count, 0);
+        assert_eq!(bx_report.degenerate_triangle_count, 0);
+        assert_eq!(bx_report.unique_welded_vertices, 8);
+        assert!(bx_report.brep_volume_error_pct.unwrap() < 0.2);
+        assert_eq!(bx_report.grade, MeshQualityGrade::Excellent);
+
+        // 2. Cylinder
+        let cyl = BrepSolid::make_cylinder(40.0, 80.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder");
+        let cyl_vol = cyl.mass_properties().volume_mm3;
+        let cyl_mesh = cyl.tessellate(0.04, 0.12);
+        let cyl_report = cyl_mesh.audit_mesh_quality(Some(cyl_vol));
+        assert!(
+            cyl_report.watertight,
+            "cylinder must be watertight: {:?}",
+            cyl_report.issues
+        );
+        assert_eq!(cyl_report.boundary_edge_count, 0);
+        assert_eq!(cyl_report.non_manifold_edge_count, 0);
+        assert_eq!(cyl_report.degenerate_triangle_count, 0);
+        assert!(
+            cyl_report.brep_volume_error_pct.unwrap() < 0.2,
+            "cylinder volume error too high: {:?}",
+            cyl_report.brep_volume_error_pct
+        );
+
+        // 3. Boolean-cut holed cylinder (and filleted outer rim)
+        let bore = BrepSolid::make_cylinder(15.0, 100.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("bore");
+        let holed = cyl.cut(&bore).expect("boolean cut holed cylinder");
+        let holed_vol = holed.mass_properties().volume_mm3;
+        let holed_mesh = holed.tessellate(0.04, 0.12);
+        let holed_report = holed_mesh.audit_mesh_quality(Some(holed_vol));
+        assert!(
+            holed_report.watertight,
+            "holed cylinder must be watertight: {:?}",
+            holed_report.issues
+        );
+        assert_eq!(holed_report.boundary_edge_count, 0);
+        assert_eq!(holed_report.non_manifold_edge_count, 0);
+        assert_eq!(holed_report.degenerate_triangle_count, 0);
+        assert!(
+            holed_report.brep_volume_error_pct.unwrap() < 0.2,
+            "holed cylinder volume error too high: {:?}",
+            holed_report.brep_volume_error_pct
+        );
+
+        // Also check filleted holed cylinder
+        let outer_circ_edges: Vec<u32> = holed_mesh
+            .edges
+            .iter()
+            .filter(|e| e.is_circular && e.radius_mm > 35.0)
+            .map(|e| e.id)
+            .collect();
+        assert!(
+            !outer_circ_edges.is_empty(),
+            "expected outer circular edges"
+        );
+        let filleted = holed
+            .fillet(&outer_circ_edges, 3.0)
+            .expect("fillet holed cylinder");
+        let fil_vol = filleted.mass_properties().volume_mm3;
+        let fil_mesh = filleted.tessellate(0.04, 0.12);
+        let fil_report = fil_mesh.audit_mesh_quality(Some(fil_vol));
+        assert!(
+            fil_report.watertight,
+            "filleted holed cylinder must be watertight: {:?}",
+            fil_report.issues
+        );
+        assert_eq!(fil_report.boundary_edge_count, 0);
+        assert_eq!(fil_report.non_manifold_edge_count, 0);
+        assert_eq!(fil_report.degenerate_triangle_count, 0);
+        assert!(
+            fil_report.brep_volume_error_pct.unwrap() < 0.2,
+            "filleted holed cylinder volume error too high: {:?}",
+            fil_report.brep_volume_error_pct
+        );
+
+        // 4. Open mesh (drop one triangle from box) must be flagged Defective with boundary edges
+        let mut open_mesh = bx_mesh.clone();
+        open_mesh.indices.truncate(open_mesh.indices.len() - 3);
+        let open_report = open_mesh.audit_mesh_quality(Some(bx_vol));
+        assert!(!open_report.watertight);
+        assert_eq!(open_report.boundary_edge_count, 3);
+        assert_eq!(open_report.grade, MeshQualityGrade::Defective);
+
+        // 5. Non-manifold mesh (add extra fin triangle sharing an edge) must be flagged Defective
+        let mut nm_mesh = bx_mesh;
+        let extra_v = nm_mesh.positions.len() as u32;
+        nm_mesh.positions.push([20.0, 30.0, 50.0]);
+        let a = nm_mesh.indices[0];
+        let b = nm_mesh.indices[1];
+        nm_mesh.indices.extend_from_slice(&[a, b, extra_v]);
+        let nm_report = nm_mesh.audit_mesh_quality(Some(bx_vol));
+        assert!(!nm_report.watertight);
+        assert!(nm_report.non_manifold_edge_count >= 1);
+        assert_eq!(nm_report.grade, MeshQualityGrade::Defective);
+    }
+
+    #[test]
+    fn inertia_tensor_matches_analytical_box_cylinder_and_rotated_solid() {
+        let rel_err = |actual: f64, expected: f64| -> f64 {
+            (actual - expected).abs() / expected.abs().max(1e-12)
+        };
+        let assert_orthonormal_rh = |t: &InertiaTensor| {
+            let p1 = DVec3::from(t.p1_dir);
+            let p2 = DVec3::from(t.p2_dir);
+            let p3 = DVec3::from(t.p3_dir);
+            assert!((p1.length() - 1.0).abs() < 1e-6);
+            assert!((p2.length() - 1.0).abs() < 1e-6);
+            assert!((p3.length() - 1.0).abs() < 1e-6);
+            assert!(p1.dot(p2).abs() < 1e-6);
+            assert!(p1.dot(p3).abs() < 1e-6);
+            assert!(p2.dot(p3).abs() < 1e-6);
+            assert!(
+                p1.cross(p2).dot(p3) > 0.999999,
+                "principal axes must be right-handed"
+            );
+            assert!(t.i1_mm5 <= t.i2_mm5 + 1e-6 && t.i2_mm5 <= t.i3_mm5 + 1e-6);
+        };
+
+        // 1. Box a=40, b=60, c=20 mm (42CrMo4 steel: 7.85 g/cm^3)
+        let (a, b, c) = (40.0_f64, 60.0_f64, 20.0_f64);
+        let density_g_cm3 = 7.85_f64;
+        let bx = BrepSolid::make_box([a, b, c], [0.0, 0.0, 0.0]).expect("box");
+        let vol_box = bx.mass_properties().volume_mm3;
+        let m_box_kg = vol_box * density_g_cm3 * 1e-6;
+
+        let t_box = bx.inertia_tensor();
+        assert!(t_box.valid);
+        assert_orthonormal_rh(&t_box);
+        let mi_box = t_box.mass_inertia_kg_mm2(density_g_cm3);
+        assert!(mi_box.valid);
+
+        let exp_ixx = m_box_kg * (b * b + c * c) / 12.0;
+        let exp_iyy = m_box_kg * (a * a + c * c) / 12.0;
+        let exp_izz = m_box_kg * (a * a + b * b) / 12.0;
+        assert!(
+            rel_err(mi_box.ixx, exp_ixx) < 5e-4,
+            "Box Ixx mismatch: got {}, expected {}",
+            mi_box.ixx,
+            exp_ixx
+        );
+        assert!(
+            rel_err(mi_box.iyy, exp_iyy) < 5e-4,
+            "Box Iyy mismatch: got {}, expected {}",
+            mi_box.iyy,
+            exp_iyy
+        );
+        assert!(
+            rel_err(mi_box.izz, exp_izz) < 5e-4,
+            "Box Izz mismatch: got {}, expected {}",
+            mi_box.izz,
+            exp_izz
+        );
+        assert!(mi_box.ixy.abs() < 1e-6);
+        assert!(mi_box.ixz.abs() < 1e-6);
+        assert!(mi_box.iyz.abs() < 1e-6);
+
+        // Principal moments sorted ascending: Iyy < Ixx < Izz for a=40, b=60, c=20
+        assert!(rel_err(mi_box.i1, exp_iyy) < 5e-4);
+        assert!(rel_err(mi_box.i2, exp_ixx) < 5e-4);
+        assert!(rel_err(mi_box.i3, exp_izz) < 5e-4);
+        let rog_box = t_box.radii_of_gyration_mm(vol_box);
+        assert!(rel_err(rog_box[0], ((a * a + c * c) / 12.0).sqrt()) < 5e-4);
+        assert!(rel_err(rog_box[1], ((b * b + c * c) / 12.0).sqrt()) < 5e-4);
+        assert!(rel_err(rog_box[2], ((a * a + b * b) / 12.0).sqrt()) < 5e-4);
+
+        // Translation invariance for distant box
+        let far_box = BrepSolid::make_box([a, b, c], [5000.0, -3000.0, 2000.0]).expect("far box");
+        let t_far = far_box.inertia_tensor();
+        assert!(t_far.valid);
+        assert!(rel_err(t_far.ixx_mm5, t_box.ixx_mm5) < 1e-4);
+        assert!(rel_err(t_far.iyy_mm5, t_box.iyy_mm5) < 1e-4);
+        assert!(rel_err(t_far.izz_mm5, t_box.izz_mm5) < 1e-4);
+
+        // 2. Cylinder R=50, H=100 mm along +Y
+        let (r, h) = (50.0_f64, 100.0_f64);
+        let cyl =
+            BrepSolid::make_cylinder(r, h, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cylinder");
+        let vol_cyl = cyl.mass_properties().volume_mm3;
+        let m_cyl_kg = vol_cyl * density_g_cm3 * 1e-6;
+
+        let t_cyl = cyl.inertia_tensor();
+        assert!(t_cyl.valid);
+        assert_orthonormal_rh(&t_cyl);
+        let mi_cyl = t_cyl.mass_inertia_kg_mm2(density_g_cm3);
+
+        let exp_cyl_iyy = 0.5 * m_cyl_kg * r * r;
+        let exp_cyl_ixx = m_cyl_kg * (3.0 * r * r + h * h) / 12.0;
+        assert!(
+            rel_err(mi_cyl.iyy, exp_cyl_iyy) < 5e-4,
+            "Cylinder Iyy mismatch: got {}, expected {}",
+            mi_cyl.iyy,
+            exp_cyl_iyy
+        );
+        assert!(
+            rel_err(mi_cyl.ixx, exp_cyl_ixx) < 5e-4,
+            "Cylinder Ixx mismatch: got {}, expected {}",
+            mi_cyl.ixx,
+            exp_cyl_ixx
+        );
+        assert!(
+            rel_err(mi_cyl.izz, exp_cyl_ixx) < 5e-4,
+            "Cylinder Izz mismatch: got {}, expected {}",
+            mi_cyl.izz,
+            exp_cyl_ixx
+        );
+        assert!(rel_err(mi_cyl.i1, exp_cyl_iyy) < 5e-4);
+        assert!(rel_err(mi_cyl.i2, exp_cyl_ixx) < 5e-4);
+        assert!(rel_err(mi_cyl.i3, exp_cyl_ixx) < 5e-4);
+        // Principal axis 1 (minimum moment) must align with cylinder +Y/-Y axis.
+        assert!(
+            t_cyl.p1_dir[1].abs() > 0.9999,
+            "Cylinder minimum principal axis must align with Y, got {:?}",
+            t_cyl.p1_dir
+        );
+        let rog_cyl = t_cyl.radii_of_gyration_mm(vol_cyl);
+        assert!(rel_err(rog_cyl[0], r / 2.0_f64.sqrt()) < 5e-4);
+        assert!(rel_err(rog_cyl[1], ((3.0 * r * r + h * h) / 12.0).sqrt()) < 5e-4);
+
+        // 3. Rotated box (40 x 10 x 10 rotated +45 deg about Z) verifies off-diagonal sign & I*p = i*p
+        let bar = BrepSolid::make_box([40.0, 10.0, 10.0], [-20.0, -5.0, -5.0]).expect("bar");
+        let rot_bar = bar
+            .transformed([0.0, 0.0, 0.0], [0.0, 0.0, 45.0])
+            .expect("rotated bar");
+        let t_rot = rot_bar.inertia_tensor();
+        assert!(t_rot.valid);
+        assert_orthonormal_rh(&t_rot);
+        let v_bar = 40.0 * 10.0 * 10.0;
+        let exp_rot_ixy = -v_bar * (40.0_f64 * 40.0 - 10.0 * 10.0) / 24.0;
+        assert!(
+            rel_err(t_rot.ixy_mm5, exp_rot_ixy) < 5e-4,
+            "Rotated box Ixy sign/magnitude mismatch: got {}, expected {}",
+            t_rot.ixy_mm5,
+            exp_rot_ixy
+        );
+        // Verify matrix-eigenvector identity I * p_k == i_k * p_k for all 3 principal axes.
+        let m = t_rot.matrix_mm5();
+        for (moment, axis) in [
+            (t_rot.i1_mm5, t_rot.p1_dir),
+            (t_rot.i2_mm5, t_rot.p2_dir),
+            (t_rot.i3_mm5, t_rot.p3_dir),
+        ] {
+            let ip = [
+                m[0][0] * axis[0] + m[0][1] * axis[1] + m[0][2] * axis[2],
+                m[1][0] * axis[0] + m[1][1] * axis[1] + m[1][2] * axis[2],
+                m[2][0] * axis[0] + m[2][1] * axis[1] + m[2][2] * axis[2],
+            ];
+            let err = DVec3::new(
+                ip[0] - moment * axis[0],
+                ip[1] - moment * axis[1],
+                ip[2] - moment * axis[2],
+            )
+            .length();
+            assert!(
+                err / moment.max(1.0) < 1e-5,
+                "Eigenvalue equation I*p == i*p failed: err={err}, moment={moment}"
+            );
+        }
+    }
+
+    #[test]
+    fn stl_roundtrip_unifies_coplanar_box_faces_and_preserves_volume() {
+        let bx = BrepSolid::make_box([40.0, 25.0, 18.0], [0.0, 0.0, 0.0]).expect("box");
+        let v_orig = bx.mass_properties().volume_mm3;
+
+        let tmp = std::env::temp_dir().join("hainbuch_v12_stl_unify_box.stl");
+        bx.export_stl(&tmp, 0.05).expect("export stl");
+        let reimported = BrepSolid::import_stl(&tmp).expect("import stl");
+        let _ = std::fs::remove_file(&tmp);
+
+        let mp = reimported.mass_properties();
+        assert_eq!(mp.num_solids, 1);
+        assert_eq!(
+            mp.num_faces, 6,
+            "coplanar STL unification must merge 12 box triangles into 6 planar faces, got {}",
+            mp.num_faces
+        );
+        let vol_err_pct = ((mp.volume_mm3 - v_orig).abs() / v_orig) * 100.0;
+        assert!(
+            vol_err_pct < 0.1,
+            "STL round-trip volume error must be < 0.1%, got {vol_err_pct:.4}%"
+        );
+    }
+
+    #[test]
+    fn obj_and_gltf_export_with_deflection_refine_mesh_resolution() {
+        let cyl = BrepSolid::make_cylinder(30.0, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder");
+
+        let obj_coarse = std::env::temp_dir().join("hainbuch_v12_coarse.obj");
+        let obj_fine = std::env::temp_dir().join("hainbuch_v12_fine.obj");
+        cyl.export_obj_with_deflection(&obj_coarse, 0.5)
+            .expect("coarse obj");
+        cyl.export_obj_with_deflection(&obj_fine, 0.03)
+            .expect("fine obj");
+        let obj_c_tris = std::fs::read_to_string(&obj_coarse)
+            .expect("read coarse obj")
+            .lines()
+            .filter(|l| l.starts_with("f "))
+            .count();
+        let obj_f_tris = std::fs::read_to_string(&obj_fine)
+            .expect("read fine obj")
+            .lines()
+            .filter(|l| l.starts_with("f "))
+            .count();
+        let _ = std::fs::remove_file(&obj_coarse);
+        let _ = std::fs::remove_file(&obj_fine);
+        assert!(
+            obj_f_tris > obj_c_tris * 2,
+            "fine OBJ export must have >2x triangles of coarse (coarse={obj_c_tris}, fine={obj_f_tris})"
+        );
+
+        let gltf_coarse = std::env::temp_dir().join("hainbuch_v12_coarse.gltf");
+        let gltf_fine = std::env::temp_dir().join("hainbuch_v12_fine.gltf");
+        cyl.export_gltf_with_deflection(&gltf_coarse, 0.5)
+            .expect("coarse gltf");
+        cyl.export_gltf_with_deflection(&gltf_fine, 0.03)
+            .expect("fine gltf");
+        let gltf_c_len = std::fs::metadata(&gltf_coarse)
+            .expect("coarse gltf meta")
+            .len();
+        let gltf_f_len = std::fs::metadata(&gltf_fine).expect("fine gltf meta").len();
+        let _ = std::fs::remove_file(&gltf_coarse);
+        let _ = std::fs::remove_file(&gltf_fine);
+        assert!(
+            gltf_f_len > gltf_c_len * 2,
+            "fine glTF export must be >2x size of coarse (coarse={gltf_c_len} B, fine={gltf_f_len} B)"
+        );
+
+        let err = cyl
+            .export_obj_with_deflection(&obj_coarse, 0.0)
+            .expect_err("zero deflection must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        let err = cyl
+            .export_gltf_with_deflection(&gltf_coarse, -0.1)
+            .expect_err("negative deflection must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
     }
 }

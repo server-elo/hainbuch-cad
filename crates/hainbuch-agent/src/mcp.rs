@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 33 full-lifecycle typed CAD/Blech/Normteile/DFM/Verify/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
+//! Cursor, Codex, OpenCode): exposes 34 full-lifecycle typed CAD/Blech/Normteile/DFM/Verify/Metrology/Tolerance-Scan/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
 //! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
 //! rendered 3D viewport feedback with optional Face ID visual badges.
 
@@ -45,7 +45,7 @@ const AGENT_GUIDE_TEXT: &str = r#"# Hainbuch CAD MCP Agent Quick Guide
    By default `auto_rollback_on_error: true` guarantees a failed feature never corrupts the solid.
    Use `cad_edit_sketch(auto_repair: true)` for Skizzen-Diagnose repair and `convert_face_id` for Convert Entities.
    Use `cad_add_feature(type: "library_item", item_id: "...")` for DIN/ISO norm features.
-5. Verify dimensions, geometry & dynamics with `cad_measure`, `cad_dfm_check`, `cad_featureworks`, `cad_run_fem`, `cad_modal_analysis`, and `cad_cam_generate`.
+5. Verify dimensions, metrology, balancing & dynamics with `cad_measure` (inertia/ISO 1940-1 balancing, mesh quality, GD&T runout, ISO 2768, tolerance stack-up), `cad_verify_engineering`, `cad_tolerance_scan` (360° elastic Angst-Toleranzen scan, auto-defeaturing & CalculiX `.inp` export), `cad_dfm_check`, `cad_featureworks`, `cad_run_fem`, `cad_modal_analysis`, and `cad_cam_generate`.
 6. Manage variant families via `cad_design_table` (CSV export/import/activate), build & verify multi-part assemblies via `cad_assembly_run`, and sweep collisions with `cad_motion_study`.
 7. Annotate engineering drawings via `cad_drawing_annotate`, export SVG/PDF/DXF via `cad_generate_drawing`,
    and save/export manufacturing files via `cad_save` (`.hcproj`) & `cad_export` (`.step`/`.iges`/`.stl`/`.brep`/`.obj`/`.gltf`).
@@ -807,7 +807,7 @@ fn add_feature_schema_properties() -> Value {
     Value::Object(props)
 }
 
-/// Complete JSON Schema catalog for all 33 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 34 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -846,7 +846,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_get_state",
-            "description": "Inspect the full active part state: mass properties, bounding box, SHA-256 geometry fingerprint, feature tree with dependencies, per-feature rebuild profiler timings (feature_timings), B-Rep geometry quality audit (geometry_audit), configurations, 6+ reference planes, parameters, auto-recognized/explicit ISO threads (detected_threads), DIN 82 knurls (detected_knurls), and diagnostics.",
+            "description": "Inspect the full active part state: mass properties, compact tessellated mesh quality audit (mesh_quality), analytical mass inertia tensor & principal radii of gyration (inertia_kg_mm2), bounding box, SHA-256 geometry fingerprint, feature tree with dependencies, per-feature rebuild profiler timings (feature_timings), B-Rep geometry quality audit (geometry_audit), configurations, 6+ reference planes, parameters, auto-recognized/explicit ISO threads (detected_threads), DIN 82 knurls (detected_knurls), and diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1010,14 +1010,57 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_measure",
-            "description": "Measure distance, delta, planar normal angle, parallel plane spacing, cylinder radius/diameter, and axis separation between two B-Rep faces or edges (or inspect a single face/edge).",
+            "description": "Measure distance, delta, planar normal angle, parallel plane spacing, cylinder radius/diameter, and axis separation between two B-Rep faces or edges (or inspect a single face/edge), OR run industrial metrology queries via mode: 'mass_inertia_balancing' (exact inertia tensor + ISO 1940-1 dynamic rotor balancing), 'mesh_quality' (full watertightness/triangle/volume audit), 'gdt_runout' (3D B-Rep ISO 1101 GD&T & TIR inspection), 'iso2768' (ISO 2768-1/2 general tolerance lookup), or 'tolerance_stackup' (1D Worst-Case + RSS 3-sigma + Cpk stack-up).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": [
+                            "face_to_face",
+                            "edge_to_edge",
+                            "face_to_edge",
+                            "single_face",
+                            "single_edge",
+                            "mass_inertia_balancing",
+                            "mesh_quality",
+                            "gdt_runout",
+                            "iso2768",
+                            "tolerance_stackup"
+                        ],
+                        "description": "Optional explicit measurement/metrology mode (auto-inferred when omitted)"
+                    },
                     "face_a": { "type": "integer", "description": "First face ID (from cad_inspect_topology or annotated render)" },
                     "face_b": { "type": "integer", "description": "Second face ID" },
                     "edge_a": { "type": "integer", "description": "First edge ID" },
-                    "edge_b": { "type": "integer", "description": "Second edge ID" }
+                    "edge_b": { "type": "integer", "description": "Second edge ID" },
+                    "rpm": { "type": "number", "default": 6000.0, "description": "Spin speed in RPM for mode='mass_inertia_balancing'" },
+                    "axis": { "type": "string", "enum": ["X", "Y", "Z"], "default": "Y", "description": "Principal spin axis for mode='mass_inertia_balancing'" },
+                    "axis_origin_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional spin axis origin [x,y,z] in mm for mode='mass_inertia_balancing'" },
+                    "target_grade": { "type": "string", "enum": ["G0_4", "G1_0", "G2_5", "G6_3", "G16", "G40"], "default": "G2_5", "description": "ISO 1940-1 target balance grade (also accepts 'G0.4', 'G1.0', 'G2.5', 'G6.3', 'G16', 'G40')" },
+                    "correction_radius_mm": { "type": "number", "description": "Optional counter-balance correction radius in mm for mode='mass_inertia_balancing'" },
+                    "datum_axis_face_id": { "type": "integer", "description": "Optional 1-based cylindrical/conical face ID to use as primary datum axis A for mode='gdt_runout'" },
+                    "nominal_mm": { "type": "number", "description": "Nominal dimension in mm for mode='iso2768'" },
+                    "linear_class": { "type": "string", "enum": ["f", "m", "c", "v"], "default": "m", "description": "ISO 2768-1 linear tolerance class for mode='iso2768'" },
+                    "geom_class": { "type": "string", "enum": ["H", "K", "L"], "default": "K", "description": "ISO 2768-2 geometrical tolerance class for mode='iso2768'" },
+                    "links": {
+                        "type": "array",
+                        "description": "1D tolerance chain links for mode='tolerance_stackup'",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "nominal_mm", "plus_tol_mm", "minus_tol_mm", "sign"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "nominal_mm": { "type": "number" },
+                                "plus_tol_mm": { "type": "number" },
+                                "minus_tol_mm": { "type": "number" },
+                                "sign": { "type": "integer", "enum": [-1, 1] },
+                                "process_cpk": { "type": "number", "default": 1.0 }
+                            }
+                        }
+                    },
+                    "target_min_mm": { "type": "number", "description": "Optional lower specification limit in mm for mode='tolerance_stackup'" },
+                    "target_max_mm": { "type": "number", "description": "Optional upper specification limit in mm for mode='tolerance_stackup'" }
                 }
             }
         }),
@@ -1370,7 +1413,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "format": { "type": "string", "enum": ["step", "step_ap242", "iges", "stl", "3mf", "brep", "obj", "gltf"] },
                     "output_path": { "type": "string" },
-                    "deflection": { "type": "number", "default": 0.1 }
+                    "deflection": { "type": "number", "default": 0.1 },
+                    "deflection_mm": { "type": "number", "description": "Optional linear chordal tessellation deflection in mm for STL/3MF/OBJ/glTF export (OBJ/glTF clamped to 0.005..2.0 mm)" }
                 }
             }
         }),
@@ -1652,7 +1696,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_verify_engineering",
-            "description": "Independent, deterministic engineering verification audit of the active PartDocument: rebuilds from scratch, computes SHA-256 content fingerprint, validates B-Rep topology & watertightness (zero slivers), checks volume/mass/bounding-box tolerances, DFM wall/hole rules, optional STEP AP214 round-trip fidelity, ISO 286 fits, and optional static/thermal/buckling FEM acceptance criteria. Returns a PASS/WARN/FAIL certificate with remediation hints.",
+            "description": "Independent, deterministic engineering verification audit of the active PartDocument: rebuilds from scratch, computes SHA-256 content fingerprint, validates B-Rep topology & watertightness (zero slivers), audits tessellated mesh watertightness & volume fidelity, computes exact analytical inertia tensor, runs optional ISO 1940-1 dynamic rotor balancing & ISO 1101 PMI GD&T metrology, checks volume/mass/bounding-box tolerances, DFM wall/hole rules, optional STEP AP214 round-trip fidelity, ISO 286 fits, and optional static/thermal/buckling FEM acceptance criteria. Returns a PASS/WARN/FAIL certificate with remediation hints.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1666,12 +1710,68 @@ pub fn tool_definitions() -> Value {
                     "expected_bbox_size_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "bbox_tolerance_mm": { "type": "number", "default": 0.5 },
                     "min_wall_thickness_mm": { "type": "number", "default": 1.0 },
+                    "require_watertight_mesh": { "type": "boolean", "default": true, "description": "Require closed manifold tessellated mesh (zero boundary and non-manifold edges)" },
+                    "max_mesh_volume_error_pct": { "type": "number", "default": 1.0, "description": "Maximum allowed percentage volume error between tessellated mesh and exact B-Rep solid" },
+                    "balancing_rpm": { "type": "number", "description": "Optional spindle speed in RPM to evaluate ISO 1940-1 dynamic rotor balancing" },
+                    "target_balancing_grade": { "type": "string", "enum": ["G0_4", "G1_0", "G2_5", "G6_3", "G16", "G40"], "default": "G2_5", "description": "Target ISO 1940-1 balance quality grade (also accepts 'G0.4', 'G1.0', 'G2.5', 'G6.3', 'G16', 'G40')" },
+                    "verify_pmi_gdt": { "type": "boolean", "default": true, "description": "Audit all PMI ISO 1101 GD&T feature control frames against 3D B-Rep face metrology" },
                     "verify_step_roundtrip": { "type": "boolean", "default": false },
                     "step_volume_tolerance_pct": { "type": "number", "default": 0.5 },
                     "iso286_fit": { "type": "object", "description": "{ nominal_dia_mm, hole_zone, shaft_zone, expected_fit_kind? }" },
                     "fem_static": { "type": "object", "description": "{ fixed_side?, load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
                     "fem_thermal": { "type": "object", "description": "{ cold_side?, hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
                     "fem_buckling": { "type": "object", "description": "{ fixed_side?, load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_tolerance_scan",
+            "description": "360° elastic vs. rigid assembly tolerance sensitivity ('Angst-Toleranzen') scanner, automatic simulation defeaturing preview, and CalculiX (.inp) nonlinear contact + bolt pretension FEM deck exporter. Quantifies elastic averaging under draw force, cone bearing & wear work, bolted-joint lift-off ('Klaffen'), static overconstraint ('Doppelpassung') relief, and traffic-light cost-saving recommendations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["scan", "defeature_preview", "export_calculix", "full"],
+                        "default": "scan",
+                        "description": "'scan' (360° Angst-Toleranzen sensitivity scan), 'defeature_preview' (auto-defeature active part & report triangle reduction), 'export_calculix' (export CalculiX .inp deck to output_path), or 'full' (defeature preview + 360° scan + optional CalculiX export)"
+                    },
+                    "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters" },
+                    "axial_draw_force_n": { "type": "number", "default": 40000.0, "description": "Axial draw-tube clamping force in N" },
+                    "spindle_rpm": { "type": "number", "default": 6000.0, "description": "Spindle rotation speed in RPM" },
+                    "cone_half_angle_deg": { "type": "number", "default": 6.8428, "description": "Clamping cone half-angle in degrees" },
+                    "cone_friction_mu": { "type": "number", "default": 0.12, "description": "Cone friction coefficient mu" },
+                    "radial_cutting_force_n": { "type": "number", "default": 2500.0, "description": "Radial cutting load in N" },
+                    "axial_cutting_force_n": { "type": "number", "default": 1200.0, "description": "Axial cutting load in N" },
+                    "cutting_overhang_mm": { "type": "number", "default": 65.0, "description": "Workpiece cutting overhang from nose face in mm" },
+                    "target_max_runout_um": { "type": "number", "default": 10.0, "description": "Target maximum P99 workpiece TIR runout in um" },
+                    "max_allowed_gap_um": { "type": "number", "default": 5.0, "description": "Maximum allowed bolted flange joint gap opening ('Klaffen') in um" },
+                    "sample_count": { "type": "integer", "default": 128, "minimum": 32, "maximum": 512, "description": "Halton quasi-Monte-Carlo sample count (clamped 32..512)" },
+                    "custom_tolerances": {
+                        "type": "array",
+                        "description": "Optional custom list of ToleranceParameterSpec objects overriding the 6 default clamping-chuck tolerance specs",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "category", "unit", "current_tol", "candidate_wider_tol", "current_machining_process", "candidate_machining_process", "estimated_cost_saving_pct"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "category": { "type": "string", "enum": ["ConeAnglePairing", "EndstopFlatness", "PistonGuideClearance", "SegmentWallThickness", "ElastomerSlotWidth", "NonFunctionalPocket"] },
+                                "unit": { "type": "string" },
+                                "current_tol": { "type": "number" },
+                                "candidate_wider_tol": { "type": "number" },
+                                "current_machining_process": { "type": "string" },
+                                "candidate_machining_process": { "type": "string" },
+                                "estimated_cost_saving_pct": { "type": "number" }
+                            }
+                        }
+                    },
+                    "auto_defeature": { "type": "boolean", "default": true, "description": "Automatically suppress cosmetic engravings, threads, knurls, and small chamfers/fillets before CalculiX meshing" },
+                    "max_chamfer_fillet_mm": { "type": "number", "default": 1.5, "description": "Maximum non-functional chamfer/fillet size in mm suppressed during auto-defeaturing" },
+                    "grid_resolution": { "type": "integer", "default": 8, "minimum": 4, "maximum": 20, "description": "3D tetrahedral mesh resolution for CalculiX .inp export (clamped 4..20)" },
+                    "include_bolt_pretension": { "type": "boolean", "default": true, "description": "Include *PRE-TENSION SECTION cards in CalculiX .inp export" },
+                    "include_contact_pair": { "type": "boolean", "default": true, "description": "Include nonlinear frictional *CONTACT PAIR in CalculiX .inp export" },
+                    "include_centrifugal": { "type": "boolean", "default": true, "description": "Include *DLOAD CENTRIF rotational inertia load step in CalculiX .inp export" },
+                    "output_path": { "type": "string", "description": "Sandbox-validated output .inp file path for CalculiX export (required for mode='export_calculix', optional for mode='full' or 'scan')" }
                 }
             }
         }),
@@ -1705,7 +1805,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 33);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 34);
 
         // 2. Create new empty part
         let r = srv
@@ -1929,7 +2029,7 @@ mod tests {
     fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
         let mut srv = McpServer::default();
 
-        // 1. Verify all 33 unique tools in tools/list
+        // 1. Verify all 34 unique tools in tools/list
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -1939,10 +2039,10 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 33);
+        assert_eq!(tools.len(), 34);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 33, "all 33 tool names must be unique");
+        assert_eq!(names.len(), 34, "all 34 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -3007,7 +3107,7 @@ mod tests {
     fn mcp_e2e_v42_featureworks_design_table_modal_motion_sketchxpert_and_library() {
         let mut srv = McpServer::default();
 
-        // 0. Confirm tools/list exposes all 33 tools including v5/v6 engineering tools
+        // 0. Confirm tools/list exposes all 34 tools including v5/v6/v12 engineering tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -3017,7 +3117,7 @@ mod tests {
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 33);
+        assert_eq!(tools.len(), 34);
         for req_name in [
             "cad_featureworks",
             "cad_design_table",
@@ -3326,7 +3426,7 @@ DN140_Big,140,24,Aluminum6061
     fn mcp_v44_direct_edit_move_split_delete_and_deep_heal() {
         let mut srv = McpServer::default();
 
-        // Verify 33 MCP tools including cad_direct_edit
+        // Verify 34 MCP tools including cad_direct_edit
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -3336,7 +3436,7 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 33);
+        assert_eq!(tools.len(), 34);
         assert!(tools.iter().any(|t| t["name"] == "cad_direct_edit"));
 
         // 1. Build 40x40x20 box + offset Ø8 through-hole at (10, 0)
@@ -3960,7 +4060,7 @@ DN140_Big,140,24,Aluminum6061
         std::fs::create_dir_all(&tmp_dir).unwrap();
         srv.session.set_workspace_root(Some(tmp_dir.clone()));
 
-        // 1. Verify exactly 31 unique MCP tools including Phase 4 tools
+        // 1. Verify all 34 unique MCP tools including v12 tolerance scan tool
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -3970,10 +4070,10 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 33);
+        assert_eq!(tools.len(), 34);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 33);
+        assert_eq!(names.len(), 34);
         assert!(names.contains("cad_sheet_metal"));
         assert!(names.contains("cad_toolbox"));
         assert!(names.contains("cad_iso286_fit"));
@@ -3981,6 +4081,7 @@ DN140_Big,140,24,Aluminum6061
         assert!(names.contains("cad_convert_sheet_metal"));
         assert!(names.contains("cad_plan_engineering_design"));
         assert!(names.contains("cad_verify_engineering"));
+        assert!(names.contains("cad_tolerance_scan"));
 
         // 2. cad_sheet_metal with 2 flanges, 2 holes, and Laser-DXF export inside workspace sandbox
         let dxf_path = tmp_dir.join("bracket_flat.dxf");

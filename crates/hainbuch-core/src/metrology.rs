@@ -1,0 +1,2232 @@
+//! Industrial metrology, dynamic rotor balancing, 3D B-Rep GD&T auditing,
+//! ISO 2768-1/2 general tolerance tables, and 1D tolerance stack-up analysis.
+//!
+//! All calculations are deterministic, unit-explicit (`mm`, `µm`, `g`, `kg`, `N`, `rpm`),
+//! and JSON-serializable for GUI inspection, CLI automation, and MCP engineering workflows.
+
+use crate::drawing::{DatumTag, GdtCallout, GdtSymbol};
+use hainbuch_kernel::{
+    BrepSolid, FaceInfo, InertiaTensor, MassInertiaKgMm2, MassProperties, RenderMesh, SurfaceKind,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::f64::consts::{PI, SQRT_2};
+
+// ============================================================================
+// 1. ISO 1940-1 / ISO 21940-11 Dynamic Rotor Balancing
+// ============================================================================
+
+/// Principal spin axis for dynamic rotor balancing (ISO 1940-1 / ISO 21940-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BalancingAxis {
+    X,
+    #[default]
+    Y,
+    Z,
+}
+
+impl BalancingAxis {
+    pub fn unit_vec(self) -> [f64; 3] {
+        match self {
+            BalancingAxis::X => [1.0, 0.0, 0.0],
+            BalancingAxis::Y => [0.0, 1.0, 0.0],
+            BalancingAxis::Z => [0.0, 0.0, 1.0],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BalancingAxis::X => "X",
+            BalancingAxis::Y => "Y",
+            BalancingAxis::Z => "Z",
+        }
+    }
+}
+
+/// ISO 1940-1 / ISO 21940-11 balance quality grade (`G = e_per * omega` in `mm/s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub enum Iso1940Grade {
+    /// Precision grinding spindles, gyroscopes (`<= 0.4 mm/s`).
+    G0_4,
+    /// High-speed machining spindles, precision arbors (`<= 1.0 mm/s`).
+    G1_0,
+    /// Standard CNC lathe chucks, collet chucks, gas/steam turbines (`<= 2.5 mm/s`).
+    #[default]
+    G2_5,
+    /// General machinery, flywheels, fans, pump impellers (`<= 6.3 mm/s`).
+    G6_3,
+    /// Drive shafts, agricultural machinery (`<= 16 mm/s`).
+    G16,
+    /// Heavy slow-speed rotors, car wheels (`<= 40 mm/s`).
+    G40,
+}
+
+impl Iso1940Grade {
+    /// Maximum permissible specific unbalance velocity `e * omega` in `mm/s`.
+    pub fn max_mm_s(&self) -> f64 {
+        match self {
+            Iso1940Grade::G0_4 => 0.4,
+            Iso1940Grade::G1_0 => 1.0,
+            Iso1940Grade::G2_5 => 2.5,
+            Iso1940Grade::G6_3 => 6.3,
+            Iso1940Grade::G16 => 16.0,
+            Iso1940Grade::G40 => 40.0,
+        }
+    }
+
+    /// Standard ISO 1940-1 grade designation string.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Iso1940Grade::G0_4 => "G 0.4",
+            Iso1940Grade::G1_0 => "G 1.0",
+            Iso1940Grade::G2_5 => "G 2.5",
+            Iso1940Grade::G6_3 => "G 6.3",
+            Iso1940Grade::G16 => "G 16",
+            Iso1940Grade::G40 => "G 40",
+        }
+    }
+
+    /// Classifies a computed `G` value (`mm/s`) into its achieved ISO 1940-1 grade label.
+    pub fn classify_g_value(g_mm_s: f64) -> &'static str {
+        if !g_mm_s.is_finite() || g_mm_s < 0.0 {
+            "Invalid"
+        } else if g_mm_s <= 0.4 {
+            "G 0.4"
+        } else if g_mm_s <= 1.0 {
+            "G 1.0"
+        } else if g_mm_s <= 2.5 {
+            "G 2.5"
+        } else if g_mm_s <= 6.3 {
+            "G 6.3"
+        } else if g_mm_s <= 16.0 {
+            "G 16"
+        } else if g_mm_s <= 40.0 {
+            "G 40"
+        } else if g_mm_s <= 100.0 {
+            "G 100"
+        } else {
+            "> G 100"
+        }
+    }
+}
+
+/// Complete ISO 1940-1 / ISO 21940-11 dynamic rotor balancing report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalancingReport {
+    pub axis: BalancingAxis,
+    pub axis_origin_mm: [f64; 3],
+    pub rpm: f64,
+    pub omega_rad_s: f64,
+    pub target_grade: Iso1940Grade,
+    pub mass_kg: f64,
+    pub center_of_mass_mm: [f64; 3],
+    pub mass_inertia_kg_mm2: MassInertiaKgMm2,
+    pub radii_of_gyration_mm: [f64; 3],
+    /// Polar mass moment of inertia about the specified spin axis (via parallel-axis theorem), in `kg·mm²`.
+    pub polar_inertia_kg_mm2: f64,
+    /// Perpendicular distance of center of mass from the spin axis, in `µm`.
+    pub eccentricity_um: f64,
+    /// Static unbalance `U = m * e` in `g·mm`.
+    pub static_unbalance_g_mm: f64,
+    /// Minimum angle in degrees between the spin axis and the closest principal inertia axis
+    /// (nonzero tilt indicates couple / dynamic unbalance from off-diagonal inertia products).
+    pub dynamic_principal_axis_tilt_deg: f64,
+    /// ISO 1940-1 specific unbalance velocity `G = e_mm * omega` in `mm/s`.
+    pub g_value_mm_s: f64,
+    pub achieved_grade: String,
+    pub permissible_eccentricity_um: f64,
+    pub permissible_unbalance_g_mm: f64,
+    pub correction_radius_mm: f64,
+    /// Counter-balance mass to add at `correction_angle_deg` (or drill/remove opposite by 180°) in `g`.
+    pub correction_mass_g: f64,
+    /// Angle in `[0, 360)` degrees in the transverse plane pointing to the counter-weight addition position
+    /// (180° opposite the heavy-spot center of mass).
+    pub correction_angle_deg: f64,
+    /// Radial centrifugal unbalance force `F_u = m * e * omega²` in `N`.
+    pub centrifugal_unbalance_force_n: f64,
+    pub passed: bool,
+}
+
+/// Computes an ISO 1940-1 / ISO 21940-11 dynamic rotor balancing report from B-Rep mass
+/// properties and the analytical central inertia tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_balancing_report(
+    mass_props: &MassProperties,
+    inertia: &InertiaTensor,
+    density_g_cm3: f64,
+    axis: BalancingAxis,
+    axis_origin_mm: [f64; 3],
+    rpm: f64,
+    target_grade: Iso1940Grade,
+    correction_radius_mm: Option<f64>,
+) -> BalancingReport {
+    let density = if density_g_cm3.is_finite() && density_g_cm3 > 0.0 {
+        density_g_cm3
+    } else {
+        7.85
+    };
+    let volume_mm3 = if mass_props.volume_mm3.is_finite() && mass_props.volume_mm3 > 0.0 {
+        mass_props.volume_mm3
+    } else {
+        0.0
+    };
+    let mass_kg = volume_mm3 * density * 1e-6;
+    let mass_g = mass_kg * 1000.0;
+
+    let mass_inertia = inertia.mass_inertia_kg_mm2(density);
+    let radii_of_gyration_mm = inertia.radii_of_gyration_mm(volume_mm3);
+
+    let u = axis.unit_vec();
+    let com = mass_props.center_of_mass;
+    let rel = [
+        com[0] - axis_origin_mm[0],
+        com[1] - axis_origin_mm[1],
+        com[2] - axis_origin_mm[2],
+    ];
+    let ax_proj = dot3(rel, u);
+    let e_vec = [
+        rel[0] - ax_proj * u[0],
+        rel[1] - ax_proj * u[1],
+        rel[2] - ax_proj * u[2],
+    ];
+    let e_mm = norm3(e_vec);
+    let eccentricity_um = e_mm * 1000.0;
+
+    let i_com_spin = match axis {
+        BalancingAxis::X => mass_inertia.ixx,
+        BalancingAxis::Y => mass_inertia.iyy,
+        BalancingAxis::Z => mass_inertia.izz,
+    };
+    let polar_inertia_kg_mm2 = (i_com_spin + mass_kg * e_mm * e_mm).max(0.0);
+
+    // Dynamic couple unbalance indicator: minimum angle between spin axis and principal inertia axes
+    let dynamic_principal_axis_tilt_deg = if inertia.valid {
+        let mut min_tilt = 90.0_f64;
+        for p in [inertia.p1_dir, inertia.p2_dir, inertia.p3_dir] {
+            let plen = norm3(p);
+            if plen > 1e-9 && plen.is_finite() {
+                let cos_a = (dot3(p, u) / plen).abs().clamp(0.0, 1.0);
+                let deg = cos_a.acos().to_degrees();
+                if deg < min_tilt {
+                    min_tilt = deg;
+                }
+            }
+        }
+        if min_tilt.is_finite() {
+            min_tilt
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let rpm_clean = if rpm.is_finite() && rpm > 0.0 {
+        rpm
+    } else {
+        0.0
+    };
+    let omega_rad_s = 2.0 * PI * rpm_clean / 60.0;
+
+    let static_unbalance_g_mm = mass_g * e_mm;
+    let g_value_mm_s = e_mm * omega_rad_s;
+    let achieved_grade = Iso1940Grade::classify_g_value(g_value_mm_s).to_string();
+
+    let (permissible_eccentricity_um, permissible_unbalance_g_mm) = if omega_rad_s > 1e-9 {
+        let e_per_mm = target_grade.max_mm_s() / omega_rad_s;
+        (e_per_mm * 1000.0, mass_g * e_per_mm)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let corr_r_mm = match correction_radius_mm {
+        Some(r) if r.is_finite() && r > 1e-6 => r,
+        _ => derive_correction_radius_mm(mass_props, axis, axis_origin_mm, radii_of_gyration_mm),
+    };
+    let correction_mass_g = if corr_r_mm > 1e-9 {
+        static_unbalance_g_mm / corr_r_mm
+    } else {
+        0.0
+    };
+
+    let correction_angle_deg = if e_mm > 1e-12 {
+        let (eu, ev) = match axis {
+            BalancingAxis::Y => (e_vec[0], e_vec[2]),
+            BalancingAxis::Z => (e_vec[0], e_vec[1]),
+            BalancingAxis::X => (e_vec[1], e_vec[2]),
+        };
+        let mut deg = (-ev).atan2(-eu).to_degrees();
+        if deg < 0.0 {
+            deg += 360.0;
+        }
+        deg
+    } else {
+        0.0
+    };
+
+    // F_u = m_kg * (e_mm * 1e-3) * omega^2 = static_unbalance_g_mm * 1e-6 * omega^2 [N]
+    let centrifugal_unbalance_force_n = static_unbalance_g_mm * 1e-6 * omega_rad_s * omega_rad_s;
+    let passed = mass_kg > 0.0 && g_value_mm_s <= target_grade.max_mm_s() + 1e-9;
+
+    BalancingReport {
+        axis,
+        axis_origin_mm,
+        rpm: rpm_clean,
+        omega_rad_s,
+        target_grade,
+        mass_kg,
+        center_of_mass_mm: com,
+        mass_inertia_kg_mm2: mass_inertia,
+        radii_of_gyration_mm,
+        polar_inertia_kg_mm2,
+        eccentricity_um,
+        static_unbalance_g_mm,
+        dynamic_principal_axis_tilt_deg,
+        g_value_mm_s,
+        achieved_grade,
+        permissible_eccentricity_um,
+        permissible_unbalance_g_mm,
+        correction_radius_mm: corr_r_mm,
+        correction_mass_g,
+        correction_angle_deg,
+        centrifugal_unbalance_force_n,
+        passed,
+    }
+}
+
+fn derive_correction_radius_mm(
+    mp: &MassProperties,
+    axis: BalancingAxis,
+    origin: [f64; 3],
+    radii_of_gyration_mm: [f64; 3],
+) -> f64 {
+    let (idx_a, idx_b) = match axis {
+        BalancingAxis::X => (1, 2),
+        BalancingAxis::Y => (0, 2),
+        BalancingAxis::Z => (0, 1),
+    };
+    let ra = (mp.bbox_min[idx_a] - origin[idx_a])
+        .abs()
+        .max((mp.bbox_max[idx_a] - origin[idx_a]).abs());
+    let rb = (mp.bbox_min[idx_b] - origin[idx_b])
+        .abs()
+        .max((mp.bbox_max[idx_b] - origin[idx_b]).abs());
+    let outer = ra.max(rb);
+    if outer.is_finite() && outer > 1e-3 {
+        (outer * 0.85).max(1.0)
+    } else {
+        let rg = radii_of_gyration_mm
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 1e-3)
+            .fold(0.0_f64, f64::max);
+        if rg > 1e-3 {
+            rg
+        } else {
+            10.0
+        }
+    }
+}
+
+// ============================================================================
+// 2. Real 3D B-Rep ISO 1101 GD&T & Rundlauf (TIR) Metrology
+// ============================================================================
+
+/// Metrological measurements evaluated on a single B-Rep face relative to the primary datum system.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceMetrologyEntry {
+    pub face_id: u32,
+    pub surface_kind: SurfaceKind,
+    pub area_mm2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_eccentricity_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_tilt_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circularity_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cylindricity_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_runout_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentricity_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatness_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perpendicularity_um: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism_um: Option<f64>,
+}
+
+/// Audit verdict for a single ISO 1101 PMI GD&T feature control frame against measured B-Rep geometry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GdtVerificationItem {
+    pub symbol: GdtSymbol,
+    pub datum: String,
+    pub tolerance_mm: f64,
+    pub measured_mm: f64,
+    pub margin_mm: f64,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_id: Option<u32>,
+    pub note: String,
+    pub detail_de: String,
+}
+
+/// Full 3D B-Rep GD&T and Rundlauf (`TIR`) inspection report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrepMetrologyReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_axis_face_id: Option<u32>,
+    pub datum_axis_origin_mm: [f64; 3],
+    pub datum_axis_dir: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_plane_face_id: Option<u32>,
+    pub faces: Vec<FaceMetrologyEntry>,
+    pub gdt_checks: Vec<GdtVerificationItem>,
+    pub max_radial_runout_um: f64,
+    pub max_axial_runout_um: f64,
+    pub max_flatness_um: f64,
+    pub max_concentricity_um: f64,
+    pub overall_passed: bool,
+}
+
+/// Inspects exact B-Rep face metadata and tessellated surface vertices to compute ISO 1101
+/// flatness, perpendicularity, parallelism, circularity, cylindricity, concentricity, and
+/// radial/axial total runout (`TIR`), auditing every supplied PMI `GdtCallout`.
+pub fn inspect_brep_metrology(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    datums: &[DatumTag],
+    gdt_callouts: &[GdtCallout],
+    datum_axis_face_id: Option<u32>,
+) -> BrepMetrologyReport {
+    let owned_mesh;
+    let work_mesh = if !mesh.faces.is_empty() && !mesh.positions.is_empty() {
+        mesh
+    } else {
+        owned_mesh = solid.tessellate(0.08, 0.2);
+        &owned_mesh
+    };
+
+    // Map each face_id to its tessellated vertices in f64
+    let mut face_verts: HashMap<u32, Vec<[f64; 3]>> = HashMap::with_capacity(work_mesh.faces.len());
+    let n_verts = work_mesh.positions.len().min(work_mesh.vert_face_ids.len());
+    for i in 0..n_verts {
+        let p = work_mesh.positions[i];
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            let fid = work_mesh.vert_face_ids[i];
+            face_verts.entry(fid).or_default().push([
+                f64::from(p[0]),
+                f64::from(p[1]),
+                f64::from(p[2]),
+            ]);
+        }
+    }
+
+    // 1. Select primary datum axis A (explicit or largest-area cylinder/cone)
+    let datum_face_opt: Option<&FaceInfo> = datum_axis_face_id
+        .and_then(|req_id| {
+            work_mesh.faces.iter().find(|f| {
+                f.id == req_id
+                    && (f.is_cylindrical
+                        || matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Cone))
+            })
+        })
+        .or_else(|| {
+            work_mesh
+                .faces
+                .iter()
+                .filter(|f| {
+                    f.is_cylindrical
+                        || matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Cone)
+                })
+                .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+        });
+
+    let (datum_axis_face_id_out, datum_axis_origin_mm, datum_axis_dir, datum_radius_mm) =
+        if let Some(df) = datum_face_opt {
+            let dir = canonical_unit_dir([
+                f64::from(df.normal[0]),
+                f64::from(df.normal[1]),
+                f64::from(df.normal[2]),
+            ])
+            .unwrap_or([0.0, 1.0, 0.0]);
+            if df.is_cylindrical || df.surface_type == SurfaceKind::Cylinder {
+                let orig = [
+                    f64::from(df.axis_origin[0]),
+                    f64::from(df.axis_origin[1]),
+                    f64::from(df.axis_origin[2]),
+                ];
+                (Some(df.id), orig, dir, df.radius_mm.max(1.0))
+            } else {
+                // Cone: fit cone axis from vertices
+                let pts = face_verts.get(&df.id).map(Vec::as_slice).unwrap_or(&[]);
+                let fit = fit_cone_axis(pts, dir, f32_to_f64_3(df.centroid));
+                (Some(df.id), fit.axis_origin, dir, fit.mean_radius.max(1.0))
+            }
+        } else {
+            let mp = solid.mass_properties();
+            let mid = [
+                0.5 * (mp.bbox_min[0] + mp.bbox_max[0]),
+                0.5 * (mp.bbox_min[1] + mp.bbox_max[1]),
+                0.5 * (mp.bbox_min[2] + mp.bbox_max[2]),
+            ];
+            let r_est = 0.5
+                * (mp.bbox_max[0] - mp.bbox_min[0])
+                    .abs()
+                    .max((mp.bbox_max[2] - mp.bbox_min[2]).abs())
+                    .max(2.0);
+            (None, mid, [0.0, 1.0, 0.0], r_est)
+        };
+
+    // 2. Select primary datum plane B (largest planar face normal to datum axis A: |dot(n, A)| > 0.95)
+    let datum_plane_face_opt: Option<&FaceInfo> = work_mesh
+        .faces
+        .iter()
+        .filter(|f| {
+            (f.is_planar || f.surface_type == SurfaceKind::Plane)
+                && unit_dir_or_none(f32_to_f64_3(f.normal))
+                    .is_some_and(|n| dot3(n, datum_axis_dir).abs() > 0.95)
+        })
+        .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2));
+
+    let datum_plane_face_id = datum_plane_face_opt.map(|f| f.id);
+    let datum_plane_normal = datum_plane_face_opt
+        .and_then(|f| unit_dir_or_none(f32_to_f64_3(f.normal)))
+        .unwrap_or(datum_axis_dir);
+
+    // 3. Measure every B-Rep face
+    let mut entries: Vec<FaceMetrologyEntry> = Vec::with_capacity(work_mesh.faces.len());
+    let mut face_info_map: HashMap<u32, &FaceInfo> = HashMap::with_capacity(work_mesh.faces.len());
+
+    let mut max_radial_runout_um = 0.0_f64;
+    let mut max_axial_runout_um = 0.0_f64;
+    let mut max_flatness_um = 0.0_f64;
+    let mut max_concentricity_um = 0.0_f64;
+
+    for face in &work_mesh.faces {
+        face_info_map.insert(face.id, face);
+        let pts = face_verts.get(&face.id).map(Vec::as_slice).unwrap_or(&[]);
+        let kind = if face.is_planar {
+            SurfaceKind::Plane
+        } else if face.is_cylindrical {
+            SurfaceKind::Cylinder
+        } else {
+            face.surface_type
+        };
+
+        let mut entry = FaceMetrologyEntry {
+            face_id: face.id,
+            surface_kind: kind,
+            area_mm2: face.area_mm2,
+            radius_mm: None,
+            axis_eccentricity_um: None,
+            axis_tilt_deg: None,
+            circularity_um: None,
+            cylindricity_um: None,
+            total_runout_um: None,
+            concentricity_um: None,
+            flatness_um: None,
+            perpendicularity_um: None,
+            parallelism_um: None,
+        };
+
+        match kind {
+            SurfaceKind::Plane => {
+                if let Some(n_face) = unit_dir_or_none(f32_to_f64_3(face.normal)) {
+                    let c = f32_to_f64_3(face.centroid);
+                    let flat_um = projection_range_mm(pts, c, n_face) * 1000.0;
+                    entry.flatness_um = Some(flat_um);
+                    if flat_um > max_flatness_um {
+                        max_flatness_um = flat_um;
+                    }
+
+                    let align = dot3(n_face, datum_axis_dir).abs();
+                    if align > 0.985 {
+                        // Face nominally perpendicular to datum axis A (axial face / endstop)
+                        let perp_um = projection_range_mm(pts, c, datum_axis_dir) * 1000.0;
+                        entry.perpendicularity_um = Some(perp_um);
+                        if perp_um > max_axial_runout_um {
+                            max_axial_runout_um = perp_um;
+                        }
+                        let par_um = projection_range_mm(pts, c, datum_plane_normal) * 1000.0;
+                        entry.parallelism_um = Some(par_um);
+                    } else if align < 0.15 {
+                        // Face nominally parallel to datum axis A (side flat / keyway)
+                        let n_orth_raw =
+                            sub3(n_face, scale3(datum_axis_dir, dot3(n_face, datum_axis_dir)));
+                        if let Some(n_orth) = unit_dir_or_none(n_orth_raw) {
+                            let par_um = projection_range_mm(pts, c, n_orth) * 1000.0;
+                            entry.parallelism_um = Some(par_um);
+                        }
+                    }
+                }
+            }
+            SurfaceKind::Cylinder => {
+                let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(datum_axis_dir);
+                let ax_orig = f32_to_f64_3(face.axis_origin);
+                let r_nom = face.radius_mm;
+                entry.radius_mm = Some(r_nom);
+
+                let tilt_deg = dot3(ax_dir, datum_axis_dir)
+                    .abs()
+                    .clamp(0.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                let ecc_mm = point_to_line_distance(ax_orig, datum_axis_origin_mm, datum_axis_dir);
+                let ecc_um = ecc_mm * 1000.0;
+                let conc_um = 2.0 * ecc_um;
+                entry.axis_tilt_deg = Some(tilt_deg);
+                entry.axis_eccentricity_um = Some(ecc_um);
+                entry.concentricity_um = Some(conc_um);
+
+                if !pts.is_empty() {
+                    let cyl_um = radial_range_around_axis(pts, ax_orig, ax_dir) * 1000.0;
+                    let circ_um = sliced_circularity_mm(pts, ax_orig, ax_dir)
+                        .unwrap_or(cyl_um * 1e-3)
+                        * 1000.0;
+                    let tir_um =
+                        radial_range_around_axis(pts, datum_axis_origin_mm, datum_axis_dir)
+                            * 1000.0;
+                    entry.cylindricity_um = Some(cyl_um);
+                    entry.circularity_um = Some(circ_um.min(cyl_um));
+                    entry.total_runout_um = Some(tir_um);
+
+                    if is_functional_coaxial_candidate(
+                        face,
+                        r_nom,
+                        tilt_deg,
+                        ecc_mm,
+                        datum_radius_mm,
+                    ) {
+                        if tir_um > max_radial_runout_um {
+                            max_radial_runout_um = tir_um;
+                        }
+                        if conc_um > max_concentricity_um {
+                            max_concentricity_um = conc_um;
+                        }
+                    }
+                }
+            }
+            SurfaceKind::Cone => {
+                let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(datum_axis_dir);
+                let fit = fit_cone_axis(pts, ax_dir, f32_to_f64_3(face.centroid));
+                entry.radius_mm = Some(fit.mean_radius);
+
+                let tilt_deg = dot3(ax_dir, datum_axis_dir)
+                    .abs()
+                    .clamp(0.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                let ecc_mm =
+                    point_to_line_distance(fit.axis_origin, datum_axis_origin_mm, datum_axis_dir);
+                let ecc_um = ecc_mm * 1000.0;
+                let conc_um = 2.0 * ecc_um;
+                entry.axis_tilt_deg = Some(tilt_deg);
+                entry.axis_eccentricity_um = Some(ecc_um);
+                entry.concentricity_um = Some(conc_um);
+
+                if !pts.is_empty() {
+                    let form_um = conical_residual_range_mm(pts, fit.axis_origin, ax_dir) * 1000.0;
+                    let circ_um = sliced_circularity_mm(pts, fit.axis_origin, ax_dir)
+                        .unwrap_or(form_um * 1e-3)
+                        * 1000.0;
+                    let tir_um =
+                        conical_residual_range_mm(pts, datum_axis_origin_mm, datum_axis_dir)
+                            * 1000.0;
+                    entry.cylindricity_um = Some(form_um);
+                    entry.circularity_um = Some(circ_um.min(form_um));
+                    entry.total_runout_um = Some(tir_um);
+
+                    if is_functional_coaxial_candidate(
+                        face,
+                        fit.mean_radius,
+                        tilt_deg,
+                        ecc_mm,
+                        datum_radius_mm,
+                    ) {
+                        if tir_um > max_radial_runout_um {
+                            max_radial_runout_um = tir_um;
+                        }
+                        if conc_um > max_concentricity_um {
+                            max_concentricity_um = conc_um;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        entries.push(entry);
+    }
+
+    // 4. Audit every PMI GdtCallout against measured B-Rep faces
+    let datum_letters: Vec<String> = datums.iter().map(|d| d.letter.clone()).collect();
+    let mut gdt_checks: Vec<GdtVerificationItem> = Vec::with_capacity(gdt_callouts.len());
+    for callout in gdt_callouts {
+        let check = evaluate_gdt_callout(
+            callout,
+            &entries,
+            &face_info_map,
+            datum_axis_face_id_out,
+            datum_axis_origin_mm,
+            datum_axis_dir,
+            datum_radius_mm,
+            &datum_letters,
+        );
+        gdt_checks.push(check);
+    }
+
+    let overall_passed = gdt_checks.iter().all(|c| c.passed);
+
+    BrepMetrologyReport {
+        datum_axis_face_id: datum_axis_face_id_out,
+        datum_axis_origin_mm,
+        datum_axis_dir,
+        datum_plane_face_id,
+        faces: entries,
+        gdt_checks,
+        max_radial_runout_um,
+        max_axial_runout_um,
+        max_flatness_um,
+        max_concentricity_um,
+        overall_passed,
+    }
+}
+
+/// Filters out perpendicular cross-holes and off-axis bolt-circle hole/countersink patterns when
+/// aggregating spindle-coaxial summary runout/concentricity, while preserving eccentric bosses/bores.
+fn is_functional_coaxial_candidate(
+    face: &FaceInfo,
+    face_radius_mm: f64,
+    tilt_deg: f64,
+    ecc_mm: f64,
+    datum_radius_mm: f64,
+) -> bool {
+    if tilt_deg > 15.0 {
+        return false;
+    }
+    // Any small cylinder or countersink cone sitting far outside its own diameter on a bolt circle
+    // is a mounting-pattern feature, not a coaxial spindle seat.
+    let r_face = face_radius_mm.max(face.radius_mm).max(0.1);
+    !(ecc_mm > 1.5 * r_face && ecc_mm > 0.35 * datum_radius_mm && ecc_mm > 5.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_gdt_callout(
+    callout: &GdtCallout,
+    entries: &[FaceMetrologyEntry],
+    face_info_map: &HashMap<u32, &FaceInfo>,
+    datum_axis_face_id: Option<u32>,
+    datum_origin: [f64; 3],
+    datum_dir: [f64; 3],
+    datum_radius_mm: f64,
+    datum_letters: &[String],
+) -> GdtVerificationItem {
+    let note_lower = callout.note.to_ascii_lowercase();
+    let explicit_face_id = parse_explicit_face_id(&callout.note);
+    let dia_hint = parse_diameter_hint(&callout.note);
+    let coord_hint = parse_axis_coord_hint(&callout.note);
+    let wants_internal = note_lower.contains("bohrung")
+        || note_lower.contains("bore")
+        || note_lower.contains("innen")
+        || note_lower.contains("zentral");
+    let wants_external = note_lower.contains("zapfen")
+        || note_lower.contains("welle")
+        || note_lower.contains("aussen")
+        || note_lower.contains("außen")
+        || note_lower.contains("outer");
+
+    let pick_metric = |e: &FaceMetrologyEntry| -> Option<f64> {
+        match callout.symbol {
+            GdtSymbol::Flatness => e.flatness_um,
+            GdtSymbol::Perpendicularity => e.perpendicularity_um,
+            GdtSymbol::Parallelism => e.parallelism_um,
+            GdtSymbol::Runout => e.total_runout_um,
+            GdtSymbol::Concentricity => e.concentricity_um,
+            GdtSymbol::Circularity => e.circularity_um,
+            GdtSymbol::Cylindricity => e.cylindricity_um,
+            GdtSymbol::Position => e.concentricity_um,
+            GdtSymbol::Straightness => e.flatness_um.or(e.cylindricity_um),
+            GdtSymbol::Angularity => e
+                .perpendicularity_um
+                .or_else(|| e.axis_tilt_deg.map(|deg| deg.to_radians().sin() * 10_000.0)),
+            GdtSymbol::ProfileLine | GdtSymbol::ProfileSurface => {
+                e.total_runout_um.or(e.cylindricity_um).or(e.flatness_um)
+            }
+        }
+    };
+
+    let is_planar_symbol = matches!(
+        callout.symbol,
+        GdtSymbol::Flatness | GdtSymbol::Perpendicularity | GdtSymbol::Parallelism
+    );
+
+    // 1. Explicit #face_id match
+    let mut selected: Option<(&FaceMetrologyEntry, f64)> = explicit_face_id.and_then(|fid| {
+        entries
+            .iter()
+            .find(|e| e.face_id == fid)
+            .and_then(|e| pick_metric(e).map(|m| (e, m)))
+    });
+
+    // 2. Diameter hint match for cylindrical/conical symbols
+    if selected.is_none() && !is_planar_symbol {
+        if let Some(target_dia) = dia_hint {
+            let tol = (target_dia * 0.05).max(2.0);
+            selected = entries
+                .iter()
+                .filter_map(|e| {
+                    let r = e.radius_mm?;
+                    let err = (2.0 * r - target_dia).abs();
+                    if err <= tol {
+                        pick_metric(e).map(|m| (e, m, err))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
+                })
+                .map(|(e, m, _)| (e, m));
+        }
+    }
+
+    // 3. Coordinate hint match (e.g. "Y=111 mm") for planar symbols
+    if selected.is_none() && is_planar_symbol {
+        if let Some((axis_idx, coord_val)) = coord_hint {
+            selected = entries
+                .iter()
+                .filter_map(|e| {
+                    let fi = face_info_map.get(&e.face_id)?;
+                    if !(fi.is_planar || fi.surface_type == SurfaceKind::Plane) {
+                        return None;
+                    }
+                    let c = f64::from(fi.centroid[axis_idx]);
+                    let err = (c - coord_val).abs();
+                    if err <= 2.5 {
+                        pick_metric(e).map(|m| (e, m, err))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
+                })
+                .map(|(e, m, _)| (e, m));
+        }
+    }
+
+    // 4. Keyword position hint for planar faces (front/top vs spindle/bottom)
+    if selected.is_none() && is_planar_symbol {
+        let wants_max = note_lower.contains("front")
+            || note_lower.contains("oben")
+            || note_lower.contains("top")
+            || note_lower.contains("anschlag");
+        let wants_min = note_lower.contains("spindel")
+            || note_lower.contains("ap140")
+            || note_lower.contains("hinten")
+            || note_lower.contains("unten")
+            || note_lower.contains("bottom")
+            || note_lower.contains("basis");
+        if wants_max || wants_min {
+            let candidates: Vec<(&FaceMetrologyEntry, f64, f64)> = entries
+                .iter()
+                .filter_map(|e| {
+                    let fi = face_info_map.get(&e.face_id)?;
+                    if !(fi.is_planar || fi.surface_type == SurfaceKind::Plane) {
+                        return None;
+                    }
+                    let m = pick_metric(e)?;
+                    let s = dot3(sub3(f32_to_f64_3(fi.centroid), datum_origin), datum_dir);
+                    Some((e, m, s))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                selected = if wants_max {
+                    candidates
+                        .into_iter()
+                        .max_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(e, m, _)| (e, m))
+                } else {
+                    candidates
+                        .into_iter()
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(e, m, _)| (e, m))
+                };
+            }
+        }
+    }
+
+    // 5. General worst-case functional face selection for the requested GD&T symbol
+    if selected.is_none() {
+        let mut functional: Vec<(&FaceMetrologyEntry, f64)> = entries
+            .iter()
+            .filter_map(|e| {
+                let m = pick_metric(e)?;
+                let fi = face_info_map.get(&e.face_id)?;
+                if !is_planar_symbol {
+                    let tilt = e.axis_tilt_deg.unwrap_or(0.0);
+                    let ecc_mm = e.axis_eccentricity_um.unwrap_or(0.0) * 1e-3;
+                    if !is_functional_coaxial_candidate(
+                        fi,
+                        e.radius_mm.unwrap_or(fi.radius_mm),
+                        tilt,
+                        ecc_mm,
+                        datum_radius_mm,
+                    ) {
+                        return None;
+                    }
+                    if wants_internal && !wants_external && !fi.is_internal {
+                        return None;
+                    }
+                    if wants_external && !wants_internal && fi.is_internal {
+                        return None;
+                    }
+                }
+                Some((e, m))
+            })
+            .collect();
+
+        // Fallback if internal/external hint matched nothing: retry without internal/external filter
+        if functional.is_empty() && !is_planar_symbol && (wants_internal || wants_external) {
+            functional = entries
+                .iter()
+                .filter_map(|e| {
+                    let m = pick_metric(e)?;
+                    let fi = face_info_map.get(&e.face_id)?;
+                    let tilt = e.axis_tilt_deg.unwrap_or(0.0);
+                    let ecc_mm = e.axis_eccentricity_um.unwrap_or(0.0) * 1e-3;
+                    if !is_functional_coaxial_candidate(
+                        fi,
+                        e.radius_mm.unwrap_or(fi.radius_mm),
+                        tilt,
+                        ecc_mm,
+                        datum_radius_mm,
+                    ) {
+                        return None;
+                    }
+                    Some((e, m))
+                })
+                .collect();
+        }
+
+        // For relative datum checks (Runout / Concentricity), prefer non-datum functional faces
+        // when at least one exists so eccentric features are never masked by datum A itself.
+        if matches!(callout.symbol, GdtSymbol::Runout | GdtSymbol::Concentricity) {
+            if let Some(da_id) = datum_axis_face_id {
+                let non_datum: Vec<(&FaceMetrologyEntry, f64)> = functional
+                    .iter()
+                    .copied()
+                    .filter(|(e, _)| e.face_id != da_id)
+                    .collect();
+                if !non_datum.is_empty() {
+                    functional = non_datum;
+                }
+            }
+        }
+
+        selected = functional.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+    }
+
+    let (face_id, measured_mm, detail_de) = match selected {
+        Some((entry, measured_um)) => {
+            let meas_mm = measured_um * 1e-3;
+            let margin = callout.tolerance_mm - meas_mm;
+            let kind_de = surface_kind_de(entry.surface_kind);
+            let dia_str = entry
+                .radius_mm
+                .map(|r| format!(" Ø{:.1} mm", 2.0 * r))
+                .unwrap_or_default();
+            let datum_ctx = if callout.datum.is_empty() {
+                String::new()
+            } else if datum_letters.is_empty() {
+                format!(" [Bezug {}]", callout.datum)
+            } else {
+                format!(
+                    " [Bezug {}; PMI-Bezüge: {}]",
+                    callout.datum,
+                    datum_letters.join(",")
+                )
+            };
+            let cmp = if meas_mm <= callout.tolerance_mm + 1e-6 {
+                "<="
+            } else {
+                ">"
+            };
+            let detail = format!(
+                "Fläche #{} ({}{}){}: {} gemessen {:.4} mm ({:.1} µm) {} Tol. {:.4} mm (Reserve {:+.4} mm)",
+                entry.face_id,
+                kind_de,
+                dia_str,
+                datum_ctx,
+                callout.symbol.label_de(),
+                meas_mm,
+                measured_um,
+                cmp,
+                callout.tolerance_mm,
+                margin
+            );
+            (Some(entry.face_id), meas_mm, detail)
+        }
+        None => (
+            None,
+            0.0,
+            format!(
+                "Keine passende B-Rep-Fläche für {} ({}) gefunden",
+                callout.symbol.label_de(),
+                callout.note
+            ),
+        ),
+    };
+
+    let margin_mm = callout.tolerance_mm - measured_mm;
+    let passed = measured_mm <= callout.tolerance_mm + 1e-6;
+
+    GdtVerificationItem {
+        symbol: callout.symbol,
+        datum: callout.datum.clone(),
+        tolerance_mm: callout.tolerance_mm,
+        measured_mm,
+        margin_mm,
+        passed,
+        face_id,
+        note: callout.note.clone(),
+        detail_de,
+    }
+}
+
+fn surface_kind_de(kind: SurfaceKind) -> &'static str {
+    match kind {
+        SurfaceKind::Plane => "Ebene",
+        SurfaceKind::Cylinder => "Zylinder",
+        SurfaceKind::Cone => "Kegel",
+        SurfaceKind::Sphere => "Kugel",
+        SurfaceKind::Torus => "Torus",
+        SurfaceKind::BSpline => "Freiformfläche",
+        SurfaceKind::Other => "Fläche",
+    }
+}
+
+fn parse_explicit_face_id(note: &str) -> Option<u32> {
+    let bytes = note.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' {
+            let rest = &note[i + 1..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u32>() {
+                if id >= 1 {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_diameter_hint(note: &str) -> Option<f64> {
+    // Match UTF-8 'Ø' or 'ø' followed by optional spaces and a floating-point number
+    for sym in ['Ø', 'ø'] {
+        if let Some(pos) = note.find(sym) {
+            let rest = note[pos + sym.len_utf8()..].trim_start();
+            if let Some(val) = parse_leading_f64(rest) {
+                if val > 0.0 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    // Match standalone "D<num>" (e.g., "D40" or "D129")
+    for token in
+        note.split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '(' || c == ')')
+    {
+        if let Some(rest) = token.strip_prefix('D').or_else(|| token.strip_prefix('d')) {
+            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if let Some(val) = parse_leading_f64(rest) {
+                    if val > 0.0 {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_axis_coord_hint(note: &str) -> Option<(usize, f64)> {
+    let upper = note.to_ascii_uppercase();
+    for (idx, pat) in [(0usize, "X="), (1usize, "Y="), (2usize, "Z=")] {
+        if let Some(pos) = upper.find(pat) {
+            let rest = upper[pos + 2..].trim_start();
+            if let Some(val) = parse_leading_f64(rest) {
+                return Some((idx, val));
+            }
+        }
+    }
+    None
+}
+
+fn parse_leading_f64(s: &str) -> Option<f64> {
+    let mut buf = String::new();
+    let mut seen_dot = false;
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_ascii_digit() || ((ch == '+' || ch == '-') && i == 0) {
+            buf.push(ch);
+        } else if (ch == '.' || ch == ',') && !seen_dot {
+            seen_dot = true;
+            buf.push('.');
+        } else {
+            break;
+        }
+    }
+    if buf.is_empty() || buf == "+" || buf == "-" || buf == "." {
+        None
+    } else {
+        buf.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+}
+
+struct ConeAxisFit {
+    axis_origin: [f64; 3],
+    mean_radius: f64,
+}
+
+/// Fits a cone's axis point `(u0, v0)` and linear radius profile `r(s) = r0 + k*s` from its
+/// tessellated surface vertices given the known OCCT cone axis unit direction `axis_dir`.
+fn fit_cone_axis(pts: &[[f64; 3]], axis_dir: [f64; 3], fallback_centroid: [f64; 3]) -> ConeAxisFit {
+    if pts.len() < 4 {
+        let r = if pts.is_empty() {
+            0.0
+        } else {
+            pts.iter()
+                .map(|&p| point_to_line_distance(p, fallback_centroid, axis_dir))
+                .sum::<f64>()
+                / (pts.len() as f64)
+        };
+        return ConeAxisFit {
+            axis_origin: fallback_centroid,
+            mean_radius: r,
+        };
+    }
+
+    let (u_ax, v_ax) = orthonormal_basis_perp(axis_dir);
+    let mut mean_s = 0.0;
+    let mut mean_u = 0.0;
+    let mut mean_v = 0.0;
+    for &p in pts {
+        let rel = sub3(p, fallback_centroid);
+        mean_s += dot3(rel, axis_dir);
+        mean_u += dot3(rel, u_ax);
+        mean_v += dot3(rel, v_ax);
+    }
+    let inv_n = 1.0 / (pts.len() as f64);
+    mean_s *= inv_n;
+    mean_u *= inv_n;
+    mean_v *= inv_n;
+
+    let mut u0 = mean_u;
+    let mut v0 = mean_v;
+    let mut r0 = pts
+        .iter()
+        .map(|&p| {
+            let rel = sub3(p, fallback_centroid);
+            let du = dot3(rel, u_ax) - u0;
+            let dv = dot3(rel, v_ax) - v0;
+            du.hypot(dv)
+        })
+        .sum::<f64>()
+        * inv_n;
+    let mut k = 0.0_f64;
+
+    // 8 damped Gauss-Newton iterations on f_i = hypot(u_i - u0, v_i - v0) - (r0 + k * (s_i - mean_s))
+    for _ in 0..8 {
+        let mut ata = [[0.0_f64; 4]; 4];
+        let mut atb = [0.0_f64; 4];
+        for &p in pts {
+            let rel = sub3(p, fallback_centroid);
+            let s = dot3(rel, axis_dir) - mean_s;
+            let du = dot3(rel, u_ax) - u0;
+            let dv = dot3(rel, v_ax) - v0;
+            let d = du.hypot(dv);
+            if d < 1e-9 {
+                continue;
+            }
+            let res = d - (r0 + k * s);
+            let j = [-du / d, -dv / d, -1.0, -s];
+            for r in 0..4 {
+                atb[r] -= j[r] * res;
+                for c in 0..4 {
+                    ata[r][c] += j[r] * j[c];
+                }
+            }
+        }
+        // Mild Levenberg-Marquardt damping for partial-azimuth cones
+        for (idx, row) in ata.iter_mut().enumerate() {
+            row[idx] += 1e-6;
+        }
+        if let Some(delta) = solve_4x4(ata, atb) {
+            if delta.iter().all(|v| v.is_finite()) && delta[0].hypot(delta[1]) < 1e4 {
+                u0 += delta[0];
+                v0 += delta[1];
+                r0 = (r0 + delta[2]).max(1e-6);
+                k += delta[3];
+                if delta.iter().map(|v| v.abs()).fold(0.0_f64, f64::max) < 1e-9 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let axis_origin = add3(
+        add3(fallback_centroid, scale3(axis_dir, mean_s)),
+        add3(scale3(u_ax, u0), scale3(v_ax, v0)),
+    );
+    let mean_radius = pts
+        .iter()
+        .map(|&p| point_to_line_distance(p, axis_origin, axis_dir))
+        .sum::<f64>()
+        * inv_n;
+
+    ConeAxisFit {
+        axis_origin,
+        mean_radius,
+    }
+}
+
+fn projection_range_mm(pts: &[[f64; 3]], origin: [f64; 3], unit_dir: [f64; 3]) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &p in pts {
+        let d = dot3(sub3(p, origin), unit_dir);
+        if d < lo {
+            lo = d;
+        }
+        if d > hi {
+            hi = d;
+        }
+    }
+    if lo.is_finite() && hi.is_finite() {
+        (hi - lo).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn radial_range_around_axis(pts: &[[f64; 3]], axis_origin: [f64; 3], axis_dir: [f64; 3]) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut rmin = f64::INFINITY;
+    let mut rmax = f64::NEG_INFINITY;
+    for &p in pts {
+        let r = point_to_line_distance(p, axis_origin, axis_dir);
+        if r < rmin {
+            rmin = r;
+        }
+        if r > rmax {
+            rmax = r;
+        }
+    }
+    if rmin.is_finite() && rmax.is_finite() {
+        (rmax - rmin).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Computes worst-case circularity across axial slices along `axis_dir`.
+fn sliced_circularity_mm(
+    pts: &[[f64; 3]],
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
+) -> Option<f64> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut sr: Vec<(f64, f64)> = pts
+        .iter()
+        .map(|&p| {
+            let rel = sub3(p, axis_origin);
+            let s = dot3(rel, axis_dir);
+            let perp = sub3(rel, scale3(axis_dir, s));
+            (s, norm3(perp))
+        })
+        .collect();
+    sr.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let s_span = (sr.last()?.0 - sr.first()?.0).abs();
+    let slice_tol = (s_span * 0.01).clamp(0.02, 0.25);
+
+    let mut worst = 0.0_f64;
+    let mut found_slice = false;
+    let mut start = 0usize;
+    while start < sr.len() {
+        let s_ref = sr[start].0;
+        let mut end = start + 1;
+        while end < sr.len() && (sr[end].0 - s_ref).abs() <= slice_tol {
+            end += 1;
+        }
+        if end - start >= 3 {
+            let mut rmin = f64::INFINITY;
+            let mut rmax = f64::NEG_INFINITY;
+            for &(_, r) in &sr[start..end] {
+                if r < rmin {
+                    rmin = r;
+                }
+                if r > rmax {
+                    rmax = r;
+                }
+            }
+            let diff = (rmax - rmin).max(0.0);
+            if diff > worst {
+                worst = diff;
+            }
+            found_slice = true;
+        }
+        start = end;
+    }
+
+    if found_slice {
+        Some(worst)
+    } else {
+        None
+    }
+}
+
+/// Computes axial-compensated radial residual range `max(e) - min(e)` against least-squares
+/// `r(s) = r0 + k * s`, capturing conical form error (around own axis) or conical TIR (around datum A).
+fn conical_residual_range_mm(pts: &[[f64; 3]], axis_origin: [f64; 3], axis_dir: [f64; 3]) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut sr: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    let mut sum_s = 0.0;
+    let mut sum_r = 0.0;
+    for &p in pts {
+        let rel = sub3(p, axis_origin);
+        let s = dot3(rel, axis_dir);
+        let r = norm3(sub3(rel, scale3(axis_dir, s)));
+        sr.push((s, r));
+        sum_s += s;
+        sum_r += r;
+    }
+    let n = sr.len() as f64;
+    let mean_s = sum_s / n;
+    let mean_r = sum_r / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for &(s, r) in &sr {
+        let ds = s - mean_s;
+        num += ds * (r - mean_r);
+        den += ds * ds;
+    }
+    let slope = if den > 1e-12 { num / den } else { 0.0 };
+    let intercept = mean_r - slope * mean_s;
+
+    let mut emin = f64::INFINITY;
+    let mut emax = f64::NEG_INFINITY;
+    for &(s, r) in &sr {
+        let err = r - (intercept + slope * s);
+        if err < emin {
+            emin = err;
+        }
+        if err > emax {
+            emax = err;
+        }
+    }
+    if emin.is_finite() && emax.is_finite() {
+        (emax - emin).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+// ============================================================================
+// 3. ISO 2768-1 (f/m/c/v) & ISO 2768-2 (H/K/L) General Tolerance Tables
+// ============================================================================
+
+/// ISO 2768-1 linear & angular general tolerance class (`f`, `m`, `c`, `v`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Iso2768LinearClass {
+    /// Fine (`f`).
+    Fine,
+    /// Medium (`m`) — standard CNC machining default.
+    #[default]
+    Medium,
+    /// Coarse (`c`).
+    Coarse,
+    /// Very coarse (`v`).
+    VeryCoarse,
+}
+
+impl Iso2768LinearClass {
+    pub fn code(self) -> &'static str {
+        match self {
+            Iso2768LinearClass::Fine => "f",
+            Iso2768LinearClass::Medium => "m",
+            Iso2768LinearClass::Coarse => "c",
+            Iso2768LinearClass::VeryCoarse => "v",
+        }
+    }
+}
+
+/// ISO 2768-2 geometrical general tolerance class (`H`, `K`, `L`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Iso2768GeomClass {
+    /// Fine geometrical class (`H`).
+    H,
+    /// Medium geometrical class (`K`) — standard CNC default (`ISO 2768-mK`).
+    #[default]
+    K,
+    /// Coarse geometrical class (`L`).
+    L,
+}
+
+impl Iso2768GeomClass {
+    pub fn code(self) -> &'static str {
+        match self {
+            Iso2768GeomClass::H => "H",
+            Iso2768GeomClass::K => "K",
+            Iso2768GeomClass::L => "L",
+        }
+    }
+}
+
+/// ISO 2768-1 Table 1: permissible ± deviation in `mm` for linear dimensions (`0.5 ..= 4000 mm`).
+pub fn iso2768_linear_limit_mm(nominal_mm: f64, class: Iso2768LinearClass) -> Option<f64> {
+    if !nominal_mm.is_finite() || nominal_mm < 0.5 || nominal_mm > 4000.0 {
+        return None;
+    }
+    let band = if nominal_mm <= 3.0 {
+        0
+    } else if nominal_mm <= 6.0 {
+        1
+    } else if nominal_mm <= 30.0 {
+        2
+    } else if nominal_mm <= 120.0 {
+        3
+    } else if nominal_mm <= 400.0 {
+        4
+    } else if nominal_mm <= 1000.0 {
+        5
+    } else if nominal_mm <= 2000.0 {
+        6
+    } else {
+        7
+    };
+    const F: [Option<f64>; 8] = [
+        Some(0.05),
+        Some(0.05),
+        Some(0.1),
+        Some(0.15),
+        Some(0.2),
+        Some(0.3),
+        Some(0.5),
+        None,
+    ];
+    const M: [Option<f64>; 8] = [
+        Some(0.1),
+        Some(0.1),
+        Some(0.2),
+        Some(0.3),
+        Some(0.5),
+        Some(0.8),
+        Some(1.2),
+        Some(2.0),
+    ];
+    const C: [Option<f64>; 8] = [
+        Some(0.2),
+        Some(0.3),
+        Some(0.5),
+        Some(0.8),
+        Some(1.2),
+        Some(2.0),
+        Some(3.0),
+        Some(4.0),
+    ];
+    const V: [Option<f64>; 8] = [
+        None,
+        Some(0.5),
+        Some(1.0),
+        Some(1.5),
+        Some(2.5),
+        Some(4.0),
+        Some(6.0),
+        Some(8.0),
+    ];
+    match class {
+        Iso2768LinearClass::Fine => F[band],
+        Iso2768LinearClass::Medium => M[band],
+        Iso2768LinearClass::Coarse => C[band],
+        Iso2768LinearClass::VeryCoarse => V[band],
+    }
+}
+
+/// ISO 2768-1 Table 2: permissible ± deviation in `mm` for broken edges (external radii & chamfer heights).
+pub fn iso2768_chamfer_radius_limit_mm(nominal_mm: f64, class: Iso2768LinearClass) -> Option<f64> {
+    if !nominal_mm.is_finite() || nominal_mm < 0.5 {
+        return None;
+    }
+    let band = if nominal_mm <= 3.0 {
+        0
+    } else if nominal_mm <= 6.0 {
+        1
+    } else {
+        2
+    };
+    match class {
+        Iso2768LinearClass::Fine | Iso2768LinearClass::Medium => Some([0.2, 0.5, 1.0][band]),
+        Iso2768LinearClass::Coarse | Iso2768LinearClass::VeryCoarse => Some([0.4, 1.0, 2.0][band]),
+    }
+}
+
+/// ISO 2768-1 Table 3: permissible ± angular deviation in degrees based on the shorter side length (`mm`).
+pub fn iso2768_angular_limit_deg(shorter_side_mm: f64, class: Iso2768LinearClass) -> Option<f64> {
+    if !shorter_side_mm.is_finite() || shorter_side_mm <= 0.0 {
+        return None;
+    }
+    let band = if shorter_side_mm <= 10.0 {
+        0
+    } else if shorter_side_mm <= 50.0 {
+        1
+    } else if shorter_side_mm <= 120.0 {
+        2
+    } else if shorter_side_mm <= 400.0 {
+        3
+    } else {
+        4
+    };
+    match class {
+        Iso2768LinearClass::Fine | Iso2768LinearClass::Medium => {
+            Some([1.0, 0.5, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0][band])
+        }
+        Iso2768LinearClass::Coarse => Some([1.5, 1.0, 0.5, 0.25, 1.0 / 6.0][band]),
+        Iso2768LinearClass::VeryCoarse => Some([3.0, 2.0, 1.0, 0.5, 1.0 / 3.0][band]),
+    }
+}
+
+/// ISO 2768-2 Table 1: general tolerance in `mm` for straightness and flatness (`0 < L <= 3000 mm`).
+pub fn iso2768_flatness_straightness_mm(
+    nominal_length_mm: f64,
+    class: Iso2768GeomClass,
+) -> Option<f64> {
+    if !nominal_length_mm.is_finite() || nominal_length_mm <= 0.0 || nominal_length_mm > 3000.0 {
+        return None;
+    }
+    let band = if nominal_length_mm <= 10.0 {
+        0
+    } else if nominal_length_mm <= 30.0 {
+        1
+    } else if nominal_length_mm <= 100.0 {
+        2
+    } else if nominal_length_mm <= 300.0 {
+        3
+    } else if nominal_length_mm <= 1000.0 {
+        4
+    } else {
+        5
+    };
+    match class {
+        Iso2768GeomClass::H => Some([0.02, 0.05, 0.1, 0.2, 0.3, 0.4][band]),
+        Iso2768GeomClass::K => Some([0.05, 0.1, 0.2, 0.4, 0.6, 0.8][band]),
+        Iso2768GeomClass::L => Some([0.1, 0.2, 0.4, 0.8, 1.2, 1.6][band]),
+    }
+}
+
+/// ISO 2768-2 Table 2: general tolerance in `mm` for perpendicularity (`0 < L_shorter <= 3000 mm`).
+pub fn iso2768_perpendicularity_mm(shorter_side_mm: f64, class: Iso2768GeomClass) -> Option<f64> {
+    if !shorter_side_mm.is_finite() || shorter_side_mm <= 0.0 || shorter_side_mm > 3000.0 {
+        return None;
+    }
+    let band = if shorter_side_mm <= 100.0 {
+        0
+    } else if shorter_side_mm <= 300.0 {
+        1
+    } else if shorter_side_mm <= 1000.0 {
+        2
+    } else {
+        3
+    };
+    match class {
+        Iso2768GeomClass::H => Some([0.2, 0.3, 0.4, 0.5][band]),
+        Iso2768GeomClass::K => Some([0.4, 0.6, 0.8, 1.0][band]),
+        Iso2768GeomClass::L => Some([0.6, 1.0, 1.5, 2.0][band]),
+    }
+}
+
+/// ISO 2768-2 Table 3: general tolerance in `mm` for symmetry (`0 < L <= 3000 mm`).
+pub fn iso2768_symmetry_mm(nominal_length_mm: f64, class: Iso2768GeomClass) -> Option<f64> {
+    if !nominal_length_mm.is_finite() || nominal_length_mm <= 0.0 || nominal_length_mm > 3000.0 {
+        return None;
+    }
+    let band = if nominal_length_mm <= 100.0 {
+        0
+    } else if nominal_length_mm <= 300.0 {
+        1
+    } else if nominal_length_mm <= 1000.0 {
+        2
+    } else {
+        3
+    };
+    match class {
+        Iso2768GeomClass::H => Some([0.5, 0.5, 0.5, 0.5][band]),
+        Iso2768GeomClass::K => Some([0.6, 0.6, 0.8, 1.0][band]),
+        Iso2768GeomClass::L => Some([0.6, 1.0, 1.5, 2.0][band]),
+    }
+}
+
+/// ISO 2768-2 Table 4: general circular run-out tolerance in `mm`.
+pub fn iso2768_runout_mm(class: Iso2768GeomClass) -> f64 {
+    match class {
+        Iso2768GeomClass::H => 0.1,
+        Iso2768GeomClass::K => 0.2,
+        Iso2768GeomClass::L => 0.5,
+    }
+}
+
+// ============================================================================
+// 4. 1D Tolerance Stack-Up (Worst-Case + RSS 3σ + Cpk + Variance Contribution %)
+// ============================================================================
+
+fn default_process_cpk() -> f64 {
+    1.0
+}
+
+/// Single dimensional contributor in a 1D tolerance chain.
+///
+/// Deviations follow standard ISO signed convention (`minus_tol_mm <= plus_tol_mm`):
+/// - Symmetric `±0.05 mm`: `plus_tol_mm = 0.05, minus_tol_mm = -0.05`
+/// - Unilateral H7 `[0, +0.025]`: `plus_tol_mm = 0.025, minus_tol_mm = 0.0`
+/// - Shifted f7 `[-0.050, -0.025]`: `plus_tol_mm = -0.025, minus_tol_mm = -0.050`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToleranceChainLink {
+    pub name: String,
+    pub nominal_mm: f64,
+    pub plus_tol_mm: f64,
+    pub minus_tol_mm: f64,
+    /// Sign in the 1D closure equation: `+1` (increases gap) or `-1` (decreases gap).
+    pub sign: i8,
+    /// Process capability index `Cpk` (`sigma = half_band / (3 * process_cpk)`; default `1.0`).
+    #[serde(default = "default_process_cpk")]
+    pub process_cpk: f64,
+}
+
+/// Per-link sensitivity breakdown in a 1D tolerance stack-up report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToleranceStackupContributor {
+    pub name: String,
+    pub sign: i8,
+    pub half_band_mm: f64,
+    pub worst_case_share_pct: f64,
+    pub rss_variance_share_pct: f64,
+}
+
+/// Complete 1D Worst-Case + RSS 3σ statistical tolerance stack-up report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToleranceStackupReport {
+    pub nominal_mm: f64,
+    pub mean_shift_mm: f64,
+    pub mean_mm: f64,
+    pub worst_case_half_band_mm: f64,
+    pub worst_case_min_mm: f64,
+    pub worst_case_max_mm: f64,
+    pub rss_sigma_mm: f64,
+    pub rss_3sigma_half_band_mm: f64,
+    pub rss_min_mm: f64,
+    pub rss_max_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_min_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_max_mm: Option<f64>,
+    pub cpk: f64,
+    pub reject_ppm: f64,
+    pub worst_case_passes: bool,
+    pub rss_passes: bool,
+    pub contributors: Vec<ToleranceStackupContributor>,
+}
+
+/// Evaluates a 1D tolerance chain using both Worst-Case arithmetic and statistical RSS (`3σ`),
+/// accounting for asymmetric mean shifts, per-link `Cpk`, assembly `Cpk`, reject PPM (`erfc`),
+/// and variance contribution percentages sorted descending.
+pub fn compute_tolerance_stackup(
+    links: &[ToleranceChainLink],
+    target_min_mm: Option<f64>,
+    target_max_mm: Option<f64>,
+) -> ToleranceStackupReport {
+    let mut nominal_mm = 0.0_f64;
+    let mut mean_shift_mm = 0.0_f64;
+    let mut wc_half = 0.0_f64;
+    let mut total_var = 0.0_f64;
+
+    struct RawContrib {
+        name: String,
+        sign: i8,
+        half_band_mm: f64,
+        variance_mm2: f64,
+    }
+    let mut raw: Vec<RawContrib> = Vec::with_capacity(links.len());
+
+    for link in links {
+        let sign_i8: i8 = if link.sign < 0 { -1 } else { 1 };
+        let s = f64::from(sign_i8);
+        let nom = if link.nominal_mm.is_finite() {
+            link.nominal_mm
+        } else {
+            0.0
+        };
+        let p = if link.plus_tol_mm.is_finite() {
+            link.plus_tol_mm
+        } else {
+            0.0
+        };
+        let m = if link.minus_tol_mm.is_finite() {
+            link.minus_tol_mm
+        } else {
+            0.0
+        };
+        let lo = p.min(m);
+        let hi = p.max(m);
+        let mid_shift = 0.5 * (lo + hi);
+        let half_band = 0.5 * (hi - lo);
+        let cpk_i = if link.process_cpk.is_finite() && link.process_cpk > 0.0 {
+            link.process_cpk
+        } else {
+            1.0
+        };
+        let sigma_i = half_band / (3.0 * cpk_i);
+        let var_i = sigma_i * sigma_i;
+
+        nominal_mm += s * nom;
+        mean_shift_mm += s * mid_shift;
+        wc_half += half_band;
+        total_var += var_i;
+
+        raw.push(RawContrib {
+            name: link.name.clone(),
+            sign: sign_i8,
+            half_band_mm: half_band,
+            variance_mm2: var_i,
+        });
+    }
+
+    let mean_mm = nominal_mm + mean_shift_mm;
+    let worst_case_min_mm = mean_mm - wc_half;
+    let worst_case_max_mm = mean_mm + wc_half;
+    let rss_sigma_mm = total_var.sqrt();
+    let rss_3sigma_half_band_mm = 3.0 * rss_sigma_mm;
+    let rss_min_mm = mean_mm - rss_3sigma_half_band_mm;
+    let rss_max_mm = mean_mm + rss_3sigma_half_band_mm;
+
+    let tmin_clean = target_min_mm.filter(|v| v.is_finite());
+    let tmax_clean = target_max_mm.filter(|v| v.is_finite());
+
+    let worst_case_passes = tmin_clean.is_none_or(|tmin| worst_case_min_mm >= tmin - 1e-12)
+        && tmax_clean.is_none_or(|tmax| worst_case_max_mm <= tmax + 1e-12);
+    let rss_passes = tmin_clean.is_none_or(|tmin| rss_min_mm >= tmin - 1e-12)
+        && tmax_clean.is_none_or(|tmax| rss_max_mm <= tmax + 1e-12);
+
+    let (cpk, reject_ppm) = if rss_sigma_mm > 1e-15 {
+        let cpk_lo = tmin_clean.map(|tmin| (mean_mm - tmin) / (3.0 * rss_sigma_mm));
+        let cpk_hi = tmax_clean.map(|tmax| (tmax - mean_mm) / (3.0 * rss_sigma_mm));
+        let cpk_val = match (cpk_lo, cpk_hi) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 1.0,
+        };
+        let p_lo = tmin_clean
+            .map(|tmin| 0.5 * erfc_approx((mean_mm - tmin) / (SQRT_2 * rss_sigma_mm)))
+            .unwrap_or(0.0);
+        let p_hi = tmax_clean
+            .map(|tmax| 0.5 * erfc_approx((tmax - mean_mm) / (SQRT_2 * rss_sigma_mm)))
+            .unwrap_or(0.0);
+        let prob = (p_lo + p_hi).clamp(0.0, 1.0);
+        (cpk_val, prob * 1_000_000.0)
+    } else if worst_case_passes {
+        (99.0, 0.0)
+    } else {
+        (0.0, 1_000_000.0)
+    };
+
+    let mut contributors: Vec<ToleranceStackupContributor> = raw
+        .into_iter()
+        .map(|r| ToleranceStackupContributor {
+            name: r.name,
+            sign: r.sign,
+            half_band_mm: r.half_band_mm,
+            worst_case_share_pct: if wc_half > 1e-15 {
+                (r.half_band_mm / wc_half) * 100.0
+            } else {
+                0.0
+            },
+            rss_variance_share_pct: if total_var > 1e-30 {
+                (r.variance_mm2 / total_var) * 100.0
+            } else {
+                0.0
+            },
+        })
+        .collect();
+
+    contributors.sort_by(|a, b| {
+        b.rss_variance_share_pct
+            .total_cmp(&a.rss_variance_share_pct)
+            .then_with(|| b.worst_case_share_pct.total_cmp(&a.worst_case_share_pct))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    ToleranceStackupReport {
+        nominal_mm,
+        mean_shift_mm,
+        mean_mm,
+        worst_case_half_band_mm: wc_half,
+        worst_case_min_mm,
+        worst_case_max_mm,
+        rss_sigma_mm,
+        rss_3sigma_half_band_mm,
+        rss_min_mm,
+        rss_max_mm,
+        target_min_mm: tmin_clean,
+        target_max_mm: tmax_clean,
+        cpk,
+        reject_ppm,
+        worst_case_passes,
+        rss_passes,
+        contributors,
+    }
+}
+
+/// High-precision complementary error function `erfc(x)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
+fn erfc_approx(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_sign_negative() { 2.0 } else { 0.0 };
+    }
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erfc_pos = (poly * (-ax * ax).exp()).clamp(0.0, 1.0);
+    if x >= 0.0 {
+        erfc_pos
+    } else {
+        2.0 - erfc_pos
+    }
+}
+
+// ============================================================================
+// Internal 3D Vector & Small Linear Algebra Helpers
+// ============================================================================
+
+#[inline]
+fn f32_to_f64_3(v: [f32; 3]) -> [f64; 3] {
+    [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
+}
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+fn unit_dir_or_none(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(v);
+    if n.is_finite() && n > 1e-12 {
+        Some([v[0] / n, v[1] / n, v[2] / n])
+    } else {
+        None
+    }
+}
+
+fn canonical_unit_dir(v: [f64; 3]) -> Option<[f64; 3]> {
+    let mut u = unit_dir_or_none(v)?;
+    let dom = if u[1].abs() >= u[0].abs() && u[1].abs() >= u[2].abs() {
+        u[1]
+    } else if u[2].abs() >= u[0].abs() {
+        u[2]
+    } else {
+        u[0]
+    };
+    if dom < 0.0 {
+        u = [-u[0], -u[1], -u[2]];
+    }
+    Some(u)
+}
+
+fn point_to_line_distance(p: [f64; 3], line_origin: [f64; 3], line_unit_dir: [f64; 3]) -> f64 {
+    let rel = sub3(p, line_origin);
+    let proj = dot3(rel, line_unit_dir);
+    let perp = sub3(rel, scale3(line_unit_dir, proj));
+    norm3(perp)
+}
+
+fn orthonormal_basis_perp(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ref_v = if n[0].abs() < 0.85 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = unit_dir_or_none(sub3(ref_v, scale3(n, dot3(ref_v, n)))).unwrap_or([1.0, 0.0, 0.0]);
+    let v = unit_dir_or_none(cross3(n, u)).unwrap_or([0.0, 0.0, 1.0]);
+    (u, v)
+}
+
+fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for (row, rvals) in a.iter().enumerate().skip(col + 1) {
+            if rvals[col].abs() > max_abs {
+                max_abs = rvals[col].abs();
+                pivot = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..4 {
+            let f = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..4 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 4];
+    for row in (0..4).rev() {
+        let mut s = b[row];
+        for k in (row + 1)..4 {
+            s -= a[row][k] * x[k];
+        }
+        x[row] = s / a[row][row];
+    }
+    Some(x)
+}
+
+// ============================================================================
+// Unit & Integration Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso1940_eccentric_cylinder_analytical_boundary() {
+        // Steel cylinder R=40 mm, H=50 mm shifted by e = +0.003 mm (3.0 µm) in +X from spin axis Y
+        let radius = 40.0_f64;
+        let height = 50.0_f64;
+        let offset_mm = 0.003_f64; // 3.0 µm
+        let solid =
+            BrepSolid::make_cylinder(radius, height, [offset_mm, 0.0, 0.0], [0.0, 1.0, 0.0])
+                .expect("make eccentric cylinder");
+        let mp = solid.mass_properties();
+        let inertia = solid.inertia_tensor();
+        let density = 7.85; // 42CrMo4 steel
+
+        let expected_vol = PI * radius * radius * height;
+        let expected_mass_kg = expected_vol * density * 1e-6;
+        let expected_u_g_mm = expected_mass_kg * 1000.0 * offset_mm;
+
+        // At 6000 rpm: omega = 200*pi = 628.31853 rad/s -> G = 0.003 * 628.31853 = 1.885 mm/s <= G 2.5 (PASS)
+        let rep_pass = compute_balancing_report(
+            &mp,
+            &inertia,
+            density,
+            BalancingAxis::Y,
+            [0.0, 0.0, 0.0],
+            6_000.0,
+            Iso1940Grade::G2_5,
+            Some(35.0),
+        );
+        assert!((rep_pass.mass_kg - expected_mass_kg).abs() < 1e-4);
+        assert!(
+            (rep_pass.eccentricity_um - 3.0).abs() < 1e-3,
+            "ecc_um={}",
+            rep_pass.eccentricity_um
+        );
+        assert!(
+            (rep_pass.static_unbalance_g_mm - expected_u_g_mm).abs() < 1e-2,
+            "U={} vs {}",
+            rep_pass.static_unbalance_g_mm,
+            expected_u_g_mm
+        );
+        let omega_6k = 2.0 * PI * 6_000.0 / 60.0;
+        assert!((rep_pass.g_value_mm_s - offset_mm * omega_6k).abs() < 1e-4);
+        assert_eq!(rep_pass.achieved_grade, "G 2.5");
+        assert!(rep_pass.passed);
+        assert!((rep_pass.correction_mass_g - expected_u_g_mm / 35.0).abs() < 1e-4);
+        assert!((rep_pass.correction_angle_deg - 180.0).abs() < 1e-3);
+
+        // At 10000 rpm: omega = 1047.1976 rad/s -> G = 0.003 * 1047.2 = 3.1416 mm/s > G 2.5 (FAIL)
+        let rep_fail = compute_balancing_report(
+            &mp,
+            &inertia,
+            density,
+            BalancingAxis::Y,
+            [0.0, 0.0, 0.0],
+            10_000.0,
+            Iso1940Grade::G2_5,
+            Some(35.0),
+        );
+        assert!(!rep_fail.passed);
+        assert_eq!(rep_fail.achieved_grade, "G 6.3");
+        assert!(rep_fail.g_value_mm_s > 2.5);
+    }
+
+    #[test]
+    fn brep_metrology_coaxial_pass_vs_eccentric_boss_fail() {
+        // 1. Coaxial stepped cylinder (base R=40 H=30 + top boss R=20 H=20 on same Y axis)
+        let base = BrepSolid::make_cylinder(40.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let boss_coax =
+            BrepSolid::make_cylinder(20.0, 20.0, [0.0, 30.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let coaxial = base.fuse(&boss_coax).unwrap();
+        let mesh_coax = coaxial.tessellate(0.08, 0.2);
+
+        let callouts = vec![GdtCallout {
+            symbol: GdtSymbol::Runout,
+            tolerance_mm: 0.05,
+            datum: "A".into(),
+            note: "Oberer Zapfen Ø40".into(),
+        }];
+        let datums = vec![DatumTag {
+            letter: "A".into(),
+            x_mm: 0.0,
+            y_mm: 0.0,
+        }];
+        let rep_coax = inspect_brep_metrology(&coaxial, &mesh_coax, &datums, &callouts, None);
+        assert!(
+            rep_coax.max_radial_runout_um < 5.0,
+            "coaxial TIR should be < 5 µm, got {:.3} µm",
+            rep_coax.max_radial_runout_um
+        );
+        assert!(rep_coax.overall_passed, "{:?}", rep_coax.gdt_checks);
+        assert_eq!(rep_coax.gdt_checks.len(), 1);
+        assert!(rep_coax.gdt_checks[0].passed);
+
+        // 2. Eccentrically offset boss (+0.5 mm off-axis in +X) -> concentricity ≈ 1000 µm, TIR ≈ 1000 µm -> FAIL 0.05 mm!
+        let boss_ecc =
+            BrepSolid::make_cylinder(20.0, 20.0, [0.5, 30.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let eccentric = base.fuse(&boss_ecc).unwrap();
+        let mesh_ecc = eccentric.tessellate(0.08, 0.2);
+        let rep_ecc = inspect_brep_metrology(&eccentric, &mesh_ecc, &datums, &callouts, None);
+        assert!(
+            (rep_ecc.max_concentricity_um - 1000.0).abs() < 15.0,
+            "expected ~1000 µm concentricity, got {:.2} µm",
+            rep_ecc.max_concentricity_um
+        );
+        assert!(
+            (rep_ecc.max_radial_runout_um - 1000.0).abs() < 35.0,
+            "expected ~1000 µm TIR, got {:.2} µm",
+            rep_ecc.max_radial_runout_um
+        );
+        assert!(!rep_ecc.overall_passed);
+        assert!(!rep_ecc.gdt_checks[0].passed);
+        assert!(rep_ecc.gdt_checks[0].measured_mm > 0.95);
+    }
+
+    #[test]
+    fn brep_metrology_handles_conical_frustum_runout_and_flatness() {
+        // Coaxial conical frustum along Y (R_bot=40 -> R_top=25, H=45)
+        let cone = BrepSolid::loft_circles(
+            hainbuch_kernel::PlaneFrame::top(),
+            &[0.0, 45.0],
+            &[40.0, 25.0],
+            true,
+        )
+        .expect("loft frustum cone");
+        let mesh = cone.tessellate(0.08, 0.2);
+        let callouts = vec![
+            GdtCallout {
+                symbol: GdtSymbol::Runout,
+                tolerance_mm: 0.02,
+                datum: "A".into(),
+                note: "Spannkegel".into(),
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Flatness,
+                tolerance_mm: 0.01,
+                datum: String::new(),
+                note: "Plananschlag Y=45 mm".into(),
+            },
+        ];
+        let rep = inspect_brep_metrology(&cone, &mesh, &[], &callouts, None);
+        assert!(
+            rep.faces
+                .iter()
+                .any(|f| f.surface_kind == SurfaceKind::Cone),
+            "expected at least one conical B-Rep face"
+        );
+        assert!(
+            rep.max_radial_runout_um < 10.0,
+            "coaxial cone TIR should be < 10 µm, got {:.3} µm",
+            rep.max_radial_runout_um
+        );
+        assert!(rep.max_flatness_um < 5.0);
+        assert!(rep.overall_passed, "{:?}", rep.gdt_checks);
+    }
+
+    #[test]
+    fn iso2768_standard_tables_exact_spot_checks() {
+        // ISO 2768-1 linear dimensions
+        assert_eq!(
+            iso2768_linear_limit_mm(40.0, Iso2768LinearClass::Medium),
+            Some(0.3)
+        );
+        assert_eq!(
+            iso2768_linear_limit_mm(100.0, Iso2768LinearClass::Fine),
+            Some(0.15)
+        );
+        assert_eq!(
+            iso2768_linear_limit_mm(2.0, Iso2768LinearClass::VeryCoarse),
+            None
+        );
+        assert_eq!(
+            iso2768_linear_limit_mm(2500.0, Iso2768LinearClass::Fine),
+            None
+        );
+        assert_eq!(
+            iso2768_linear_limit_mm(2500.0, Iso2768LinearClass::Coarse),
+            Some(4.0)
+        );
+        assert_eq!(
+            iso2768_linear_limit_mm(0.2, Iso2768LinearClass::Medium),
+            None
+        );
+
+        // ISO 2768-1 chamfer / broken edges & angular
+        assert_eq!(
+            iso2768_chamfer_radius_limit_mm(2.0, Iso2768LinearClass::Medium),
+            Some(0.2)
+        );
+        assert_eq!(
+            iso2768_chamfer_radius_limit_mm(5.0, Iso2768LinearClass::Coarse),
+            Some(1.0)
+        );
+        assert_eq!(
+            iso2768_angular_limit_deg(25.0, Iso2768LinearClass::Medium),
+            Some(0.5)
+        );
+        assert_eq!(
+            iso2768_angular_limit_deg(250.0, Iso2768LinearClass::Coarse),
+            Some(0.25)
+        );
+
+        // ISO 2768-2 geometrical tolerances
+        assert_eq!(
+            iso2768_flatness_straightness_mm(80.0, Iso2768GeomClass::K),
+            Some(0.2)
+        );
+        assert_eq!(
+            iso2768_perpendicularity_mm(150.0, Iso2768GeomClass::H),
+            Some(0.3)
+        );
+        assert_eq!(iso2768_symmetry_mm(500.0, Iso2768GeomClass::L), Some(1.5));
+        assert_eq!(iso2768_runout_mm(Iso2768GeomClass::H), 0.1);
+        assert_eq!(iso2768_runout_mm(Iso2768GeomClass::K), 0.2);
+        assert_eq!(iso2768_runout_mm(Iso2768GeomClass::L), 0.5);
+    }
+
+    #[test]
+    fn tolerance_stackup_worst_case_rss_cpk_analytical() {
+        let links = vec![
+            ToleranceChainLink {
+                name: "Gehaeusebohrung".into(),
+                nominal_mm: 50.0,
+                plus_tol_mm: 0.04,
+                minus_tol_mm: 0.0, // asymmetric: mean shift +0.02, half-band 0.02
+                sign: 1,
+                process_cpk: 1.0,
+            },
+            ToleranceChainLink {
+                name: "Distanzbuchse".into(),
+                nominal_mm: 20.0,
+                plus_tol_mm: 0.03,
+                minus_tol_mm: -0.03, // half-band 0.03
+                sign: -1,
+                process_cpk: 1.0,
+            },
+            ToleranceChainLink {
+                name: "Wellenabsatz".into(),
+                nominal_mm: 29.8,
+                plus_tol_mm: 0.04,
+                minus_tol_mm: -0.04, // half-band 0.04
+                sign: -1,
+                process_cpk: 1.0,
+            },
+        ];
+
+        // Nominal gap = 50.0 - 20.0 - 29.8 = 0.20 mm
+        // Mean shift = +0.02 mm -> mean = 0.22 mm
+        // WC half-band = 0.02 + 0.03 + 0.04 = 0.09 mm -> [0.13, 0.31]
+        // RSS 3σ half-band = sqrt(0.02^2 + 0.03^2 + 0.04^2) = sqrt(0.0029) ≈ 0.05385165 mm
+        // Target [0.15, 0.30]: WC fails (0.13 < 0.15 & 0.31 > 0.30), RSS passes (0.1661..0.2739)!
+        let rep = compute_tolerance_stackup(&links, Some(0.15), Some(0.30));
+        assert!((rep.nominal_mm - 0.20).abs() < 1e-12);
+        assert!((rep.mean_shift_mm - 0.02).abs() < 1e-12);
+        assert!((rep.mean_mm - 0.22).abs() < 1e-12);
+        assert!((rep.worst_case_half_band_mm - 0.09).abs() < 1e-12);
+        assert!((rep.worst_case_min_mm - 0.13).abs() < 1e-12);
+        assert!((rep.worst_case_max_mm - 0.31).abs() < 1e-12);
+        let expected_rss = (0.02_f64.powi(2) + 0.03_f64.powi(2) + 0.04_f64.powi(2)).sqrt();
+        assert!((rep.rss_3sigma_half_band_mm - expected_rss).abs() < 1e-9);
+        assert!(!rep.worst_case_passes);
+        assert!(rep.rss_passes);
+        // Cpk = min((0.22 - 0.15), (0.30 - 0.22)) / expected_rss = 0.07 / 0.05385165 ≈ 1.29987
+        let expected_cpk = 0.07 / expected_rss;
+        assert!((rep.cpk - expected_cpk).abs() < 1e-5);
+        assert!(
+            rep.reject_ppm > 5.0 && rep.reject_ppm < 200.0,
+            "ppm={}",
+            rep.reject_ppm
+        );
+        // Contributors sorted descending by variance share: Wellenabsatz (16/29 = 55.17%) first
+        assert_eq!(rep.contributors[0].name, "Wellenabsatz");
+        assert!((rep.contributors[0].rss_variance_share_pct - (16.0 / 29.0) * 100.0).abs() < 1e-6);
+    }
+}
