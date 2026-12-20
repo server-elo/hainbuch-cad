@@ -2055,7 +2055,7 @@
     },
     {
       "id": 2,
-      "name": "Spannkopf TOPG 65 SE Ø40,0 glatt",
+      "name": "Spannkopf TOPG 65 SE Ø40,0 (3x Gummi, 4x Loch)",
       "part_number": "top65gr40,0",
       "source": {
         "EmbeddedPart": {
@@ -2532,7 +2532,7 @@
             },
             {
               "id": 12,
-              "name": "Skizze_6x_Vulkanisationsbohrung_Flankenmitte_D5",
+              "name": "Skizze_3x_Vulkanisations_Gummikanaele_6mm",
               "suppressed": false,
               "kind": {
                 "Sketch": {
@@ -2546,145 +2546,8 @@
                       {
                         "Point": {
                           "id": 1,
-                          "x": 0.0,
-                          "y": 24.5,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 2,
-                          "center": 1,
-                          "radius": 2.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 3,
-                          "x": 0.0,
-                          "y": -24.5,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 4,
-                          "center": 3,
-                          "radius": 2.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 5,
-                          "x": 21.2176,
-                          "y": 12.25,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 6,
-                          "center": 5,
-                          "radius": 2.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 7,
-                          "x": -21.2176,
-                          "y": -12.25,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 8,
-                          "center": 7,
-                          "radius": 2.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 9,
-                          "x": -21.2176,
-                          "y": 12.25,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 10,
-                          "center": 9,
-                          "radius": 2.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 11,
-                          "x": 21.2176,
-                          "y": -12.25,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 12,
-                          "center": 11,
-                          "radius": 2.5,
-                          "construction": false
-                        }
-                      }
-                    ],
-                    "constraints": [],
-                    "next_entity_id": 13,
-                    "next_constraint_id": 1
-                  }
-                }
-              }
-            },
-            {
-              "id": 13,
-              "name": "Vulkanisations_Entlastungsbohrungen_6xD5",
-              "suppressed": false,
-              "kind": {
-                "ExtrudeCut": {
-                  "sketch_id": 12,
-                  "depth_mm": 40.0,
-                  "through_all": false,
-                  "symmetric": false,
-                  "reverse": true
-                }
-              }
-            },
-            {
-              "id": 14,
-              "name": "Skizze_6x_Vulkanisationsschlitze_Flankenmitte_2_4mm",
-              "suppressed": false,
-              "kind": {
-                "Sketch": {
-                  "plane": {
-                    "base": "Top",
-                    "offset_mm": 49.0,
-                    "angle_deg": 0.0
-                  },
-                  "sketch": {
-                    "entities": [
-                      {
-                        "Point": {
-                          "id": 1,
-                          "x": -1.2,
-                          "y": 24.5,
+                          "x": 18.0,
+                          "y": -3.0,
                           "fixed": false,
                           "construction": false
                         }
@@ -2692,8 +2555,8 @@
                       {
                         "Point": {
                           "id": 2,
-                          "x": 1.2,
-                          "y": 24.5,
+                          "x": 60.0,
+                          "y": -3.0,
                           "fixed": false,
                           "construction": false
                         }
@@ -2701,8 +2564,8 @@
                       {
                         "Point": {
                           "id": 3,
-                          "x": 1.2,
-                          "y": 55.0,
+                          "x": 60.0,
+                          "y": 3.0,
                           "fixed": false,
                           "construction": false
                         }
@@ -2710,8 +2573,8 @@
                       {
                         "Point": {
                           "id": 4,
-                          "x": -1.2,
-                          "y": 55.0,
+                          "x": 18.0,
+                          "y": 3.0,
                           "fixed": false,
                           "construction": false
                         }
@@ -2751,8 +2614,8 @@
                       {
                         "Point": {
                           "id": 9,
-                          "x": 1.2,
-                          "y": -24.5,
+                          "x": -6.4019,
+                          "y": 17.0885,
                           "fixed": false,
                           "construction": false
                         }
@@ -2760,8 +2623,8 @@
                       {
                         "Point": {
                           "id": 10,
-                          "x": -1.2,
-                          "y": -24.5,
+                          "x": -27.4019,
+                          "y": 53.4615,
                           "fixed": false,
                           "construction": false
                         }
@@ -2769,8 +2632,8 @@
                       {
                         "Point": {
                           "id": 11,
-                          "x": -1.2,
-                          "y": -55.0,
+                          "x": -32.5981,
+                          "y": 50.4615,
                           "fixed": false,
                           "construction": false
                         }
@@ -2778,8 +2641,8 @@
                       {
                         "Point": {
                           "id": 12,
-                          "x": 1.2,
-                          "y": -55.0,
+                          "x": -11.5981,
+                          "y": 14.0885,
                           "fixed": false,
                           "construction": false
                         }
@@ -2819,8 +2682,8 @@
                       {
                         "Point": {
                           "id": 17,
-                          "x": 21.8176,
-                          "y": 11.2108,
+                          "x": -6.4019,
+                          "y": -17.0885,
                           "fixed": false,
                           "construction": false
                         }
@@ -2828,8 +2691,8 @@
                       {
                         "Point": {
                           "id": 18,
-                          "x": 48.2314,
-                          "y": 26.4608,
+                          "x": -11.5981,
+                          "y": -14.0885,
                           "fixed": false,
                           "construction": false
                         }
@@ -2837,8 +2700,8 @@
                       {
                         "Point": {
                           "id": 19,
-                          "x": 47.0314,
-                          "y": 28.5392,
+                          "x": -32.5981,
+                          "y": -50.4615,
                           "fixed": false,
                           "construction": false
                         }
@@ -2846,8 +2709,8 @@
                       {
                         "Point": {
                           "id": 20,
-                          "x": 20.6176,
-                          "y": 13.2892,
+                          "x": -27.4019,
+                          "y": -53.4615,
                           "fixed": false,
                           "construction": false
                         }
@@ -2883,367 +2746,122 @@
                           "end": 17,
                           "construction": false
                         }
-                      },
-                      {
-                        "Point": {
-                          "id": 25,
-                          "x": -21.8176,
-                          "y": -11.2108,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 26,
-                          "x": -48.2314,
-                          "y": -26.4608,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 27,
-                          "x": -47.0314,
-                          "y": -28.5392,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 28,
-                          "x": -20.6176,
-                          "y": -13.2892,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 29,
-                          "start": 25,
-                          "end": 26,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 30,
-                          "start": 26,
-                          "end": 27,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 31,
-                          "start": 27,
-                          "end": 28,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 32,
-                          "start": 28,
-                          "end": 25,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 33,
-                          "x": -21.8176,
-                          "y": 11.2108,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 34,
-                          "x": -48.2314,
-                          "y": 26.4608,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 35,
-                          "x": -47.0314,
-                          "y": 28.5392,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 36,
-                          "x": -20.6176,
-                          "y": 13.2892,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 37,
-                          "start": 33,
-                          "end": 34,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 38,
-                          "start": 34,
-                          "end": 35,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 39,
-                          "start": 35,
-                          "end": 36,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 40,
-                          "start": 36,
-                          "end": 33,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 41,
-                          "x": 21.8176,
-                          "y": -11.2108,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 42,
-                          "x": 48.2314,
-                          "y": -26.4608,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 43,
-                          "x": 47.0314,
-                          "y": -28.5392,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 44,
-                          "x": 20.6176,
-                          "y": -13.2892,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 45,
-                          "start": 41,
-                          "end": 42,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 46,
-                          "start": 42,
-                          "end": 43,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 47,
-                          "start": 43,
-                          "end": 44,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Line": {
-                          "id": 48,
-                          "start": 44,
-                          "end": 41,
-                          "construction": false
-                        }
                       }
                     ],
                     "constraints": [],
-                    "next_entity_id": 49,
+                    "next_entity_id": 25,
                     "next_constraint_id": 1
                   }
+                }
+              }
+            },
+            {
+              "id": 13,
+              "name": "Vulkanisations_Gummischlitze_3x120deg_6mm",
+              "suppressed": false,
+              "kind": {
+                "ExtrudeCut": {
+                  "sketch_id": 12,
+                  "depth_mm": 39.0,
+                  "through_all": false,
+                  "symmetric": false,
+                  "reverse": true
+                }
+              }
+            },
+            {
+              "id": 14,
+              "name": "Wechselvorrichtung_Bohrung_1_30deg",
+              "suppressed": false,
+              "kind": {
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Bottom",
+                    "offset_mm": -49.0,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": 30.7439,
+                  "y_mm": -17.75,
+                  "diameter_mm": 9.0,
+                  "depth_mm": 16.0,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "countersink_dia_mm": 11.0,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
                 }
               }
             },
             {
               "id": 15,
-              "name": "TOPlus_6_Vulkanisationsschlitze_Flankenmitte",
+              "name": "Wechselvorrichtung_Bohrung_2_150deg",
               "suppressed": false,
               "kind": {
-                "ExtrudeCut": {
-                  "sketch_id": 14,
-                  "depth_mm": 40.0,
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Bottom",
+                    "offset_mm": -49.0,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": -30.7439,
+                  "y_mm": -17.75,
+                  "diameter_mm": 9.0,
+                  "depth_mm": 16.0,
                   "through_all": false,
-                  "symmetric": false,
-                  "reverse": true
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "countersink_dia_mm": 11.0,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
                 }
               }
             },
             {
               "id": 16,
-              "name": "Skizze_6x_Wechselvorrichtung_Bohrungen_D9_Ecken",
+              "name": "Wechselvorrichtung_Bohrung_3_210deg",
               "suppressed": false,
               "kind": {
-                "Sketch": {
+                "HoleWizard": {
                   "plane": {
-                    "base": "Top",
-                    "offset_mm": 49.0,
+                    "base": "Bottom",
+                    "offset_mm": -49.0,
                     "angle_deg": 0.0
                   },
-                  "sketch": {
-                    "entities": [
-                      {
-                        "Point": {
-                          "id": 1,
-                          "x": 39.0,
-                          "y": 0.0,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 2,
-                          "center": 1,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 3,
-                          "x": -39.0,
-                          "y": 0.0,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 4,
-                          "center": 3,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 5,
-                          "x": 19.5,
-                          "y": 33.775,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 6,
-                          "center": 5,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 7,
-                          "x": -19.5,
-                          "y": -33.775,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 8,
-                          "center": 7,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 9,
-                          "x": -19.5,
-                          "y": 33.775,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 10,
-                          "center": 9,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 11,
-                          "x": 19.5,
-                          "y": -33.775,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 12,
-                          "center": 11,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      }
-                    ],
-                    "constraints": [],
-                    "next_entity_id": 13,
-                    "next_constraint_id": 1
-                  }
+                  "x_mm": -30.7439,
+                  "y_mm": 17.75,
+                  "diameter_mm": 9.0,
+                  "depth_mm": 16.0,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "countersink_dia_mm": 11.0,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
                 }
               }
             },
             {
               "id": 17,
-              "name": "Wechselvorrichtung_Aufnahmebohrungen_6xD9",
+              "name": "Wechselvorrichtung_Bohrung_4_330deg",
               "suppressed": false,
               "kind": {
-                "ExtrudeCut": {
-                  "sketch_id": 16,
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Bottom",
+                    "offset_mm": -49.0,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": 30.7439,
+                  "y_mm": 17.75,
+                  "diameter_mm": 9.0,
                   "depth_mm": 16.0,
                   "through_all": false,
-                  "symmetric": false,
-                  "reverse": true
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "countersink_dia_mm": 11.0,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
                 }
               }
             }
@@ -3974,6 +3592,450 @@
         0.64,
         0.42
       ]
+    },
+    {
+      "id": 5,
+      "name": "Vulkanisationsgummi Pos.1 (0 deg)",
+      "part_number": "top65-elastomer",
+      "source": {
+        "EmbeddedPart": {
+          "schema_version": 2,
+          "name": "Vulkanisationsgummi_TOPG_65",
+          "material": "RubberMotorsport",
+          "features": [
+            {
+              "id": 1,
+              "name": "Skizze_Vulkanisationsgummi_Konisch",
+              "suppressed": false,
+              "kind": {
+                "Sketch": {
+                  "plane": {
+                    "base": "Front",
+                    "offset_mm": 0.0,
+                    "angle_deg": 0.0
+                  },
+                  "sketch": {
+                    "entities": [
+                      {
+                        "Point": {
+                          "id": 1,
+                          "x": 21.0,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 2,
+                          "x": 49.5,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 3,
+                          "x": 54.5,
+                          "y": 38.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 4,
+                          "x": 21.0,
+                          "y": 38.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 5,
+                          "start": 1,
+                          "end": 2,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 6,
+                          "start": 2,
+                          "end": 3,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 7,
+                          "start": 3,
+                          "end": 4,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 8,
+                          "start": 4,
+                          "end": 1,
+                          "construction": false
+                        }
+                      }
+                    ],
+                    "constraints": [],
+                    "next_entity_id": 9,
+                    "next_constraint_id": 1
+                  }
+                }
+              }
+            },
+            {
+              "id": 2,
+              "name": "Elastomer_Vulkanisationssteg_5_4mm",
+              "suppressed": false,
+              "kind": {
+                "ExtrudeBoss": {
+                  "sketch_id": 1,
+                  "depth_mm": 5.4,
+                  "symmetric": true,
+                  "reverse": false
+                }
+              }
+            }
+          ],
+          "rollback_count": null,
+          "configurations": [],
+          "active_configuration": null,
+          "parameters": [],
+          "parameter_bindings": [],
+          "standard_plane_visibility": [
+            true,
+            false,
+            true,
+            false,
+            true,
+            false
+          ],
+          "next_id": 3
+        }
+      },
+      "translation_mm": [
+        0.0,
+        72.5,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "fixed": false,
+      "flexible": false,
+      "suppressed": false,
+      "color": [
+        0.11,
+        0.11,
+        0.13
+      ]
+    },
+    {
+      "id": 6,
+      "name": "Vulkanisationsgummi Pos.2 (120 deg)",
+      "part_number": "top65-elastomer",
+      "source": {
+        "EmbeddedPart": {
+          "schema_version": 2,
+          "name": "Vulkanisationsgummi_TOPG_65",
+          "material": "RubberMotorsport",
+          "features": [
+            {
+              "id": 1,
+              "name": "Skizze_Vulkanisationsgummi_Konisch",
+              "suppressed": false,
+              "kind": {
+                "Sketch": {
+                  "plane": {
+                    "base": "Front",
+                    "offset_mm": 0.0,
+                    "angle_deg": 0.0
+                  },
+                  "sketch": {
+                    "entities": [
+                      {
+                        "Point": {
+                          "id": 1,
+                          "x": 21.0,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 2,
+                          "x": 49.5,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 3,
+                          "x": 54.5,
+                          "y": 38.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 4,
+                          "x": 21.0,
+                          "y": 38.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 5,
+                          "start": 1,
+                          "end": 2,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 6,
+                          "start": 2,
+                          "end": 3,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 7,
+                          "start": 3,
+                          "end": 4,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 8,
+                          "start": 4,
+                          "end": 1,
+                          "construction": false
+                        }
+                      }
+                    ],
+                    "constraints": [],
+                    "next_entity_id": 9,
+                    "next_constraint_id": 1
+                  }
+                }
+              }
+            },
+            {
+              "id": 2,
+              "name": "Elastomer_Vulkanisationssteg_5_4mm",
+              "suppressed": false,
+              "kind": {
+                "ExtrudeBoss": {
+                  "sketch_id": 1,
+                  "depth_mm": 5.4,
+                  "symmetric": true,
+                  "reverse": false
+                }
+              }
+            }
+          ],
+          "rollback_count": null,
+          "configurations": [],
+          "active_configuration": null,
+          "parameters": [],
+          "parameter_bindings": [],
+          "standard_plane_visibility": [
+            true,
+            false,
+            true,
+            false,
+            true,
+            false
+          ],
+          "next_id": 3
+        }
+      },
+      "translation_mm": [
+        0.0,
+        72.5,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        120.0,
+        0.0
+      ],
+      "fixed": false,
+      "flexible": false,
+      "suppressed": false,
+      "color": [
+        0.11,
+        0.11,
+        0.13
+      ]
+    },
+    {
+      "id": 7,
+      "name": "Vulkanisationsgummi Pos.3 (240 deg)",
+      "part_number": "top65-elastomer",
+      "source": {
+        "EmbeddedPart": {
+          "schema_version": 2,
+          "name": "Vulkanisationsgummi_TOPG_65",
+          "material": "RubberMotorsport",
+          "features": [
+            {
+              "id": 1,
+              "name": "Skizze_Vulkanisationsgummi_Konisch",
+              "suppressed": false,
+              "kind": {
+                "Sketch": {
+                  "plane": {
+                    "base": "Front",
+                    "offset_mm": 0.0,
+                    "angle_deg": 0.0
+                  },
+                  "sketch": {
+                    "entities": [
+                      {
+                        "Point": {
+                          "id": 1,
+                          "x": 21.0,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 2,
+                          "x": 49.5,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 3,
+                          "x": 54.5,
+                          "y": 38.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 4,
+                          "x": 21.0,
+                          "y": 38.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 5,
+                          "start": 1,
+                          "end": 2,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 6,
+                          "start": 2,
+                          "end": 3,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 7,
+                          "start": 3,
+                          "end": 4,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 8,
+                          "start": 4,
+                          "end": 1,
+                          "construction": false
+                        }
+                      }
+                    ],
+                    "constraints": [],
+                    "next_entity_id": 9,
+                    "next_constraint_id": 1
+                  }
+                }
+              }
+            },
+            {
+              "id": 2,
+              "name": "Elastomer_Vulkanisationssteg_5_4mm",
+              "suppressed": false,
+              "kind": {
+                "ExtrudeBoss": {
+                  "sketch_id": 1,
+                  "depth_mm": 5.4,
+                  "symmetric": true,
+                  "reverse": false
+                }
+              }
+            }
+          ],
+          "rollback_count": null,
+          "configurations": [],
+          "active_configuration": null,
+          "parameters": [],
+          "parameter_bindings": [],
+          "standard_plane_visibility": [
+            true,
+            false,
+            true,
+            false,
+            true,
+            false
+          ],
+          "next_id": 3
+        }
+      },
+      "translation_mm": [
+        0.0,
+        72.5,
+        0.0
+      ],
+      "rotation_deg": [
+        0.0,
+        240.0,
+        0.0
+      ],
+      "fixed": false,
+      "flexible": false,
+      "suppressed": false,
+      "color": [
+        0.11,
+        0.11,
+        0.13
+      ]
     }
   ],
   "mates": [
@@ -4066,14 +4128,104 @@
       "anchor_a": null,
       "anchor_b": null,
       "suppressed": false
+    },
+    {
+      "id": 7,
+      "name": "Gummi_1_Vulkanisation_0deg",
+      "comp_a": 2,
+      "comp_b": 5,
+      "kind": {
+        "Slider": {
+          "axis": "Y",
+          "angle_deg": 0.0
+        }
+      },
+      "anchor_a": null,
+      "anchor_b": null,
+      "suppressed": false
+    },
+    {
+      "id": 8,
+      "name": "Gummi_1_Tiefe_Y10_5",
+      "comp_a": 2,
+      "comp_b": 5,
+      "kind": {
+        "Distance": {
+          "axis": "Y",
+          "distance_mm": 10.5
+        }
+      },
+      "anchor_a": null,
+      "anchor_b": null,
+      "suppressed": false
+    },
+    {
+      "id": 9,
+      "name": "Gummi_2_Vulkanisation_120deg",
+      "comp_a": 2,
+      "comp_b": 6,
+      "kind": {
+        "Slider": {
+          "axis": "Y",
+          "angle_deg": 120.0
+        }
+      },
+      "anchor_a": null,
+      "anchor_b": null,
+      "suppressed": false
+    },
+    {
+      "id": 10,
+      "name": "Gummi_2_Tiefe_Y10_5",
+      "comp_a": 2,
+      "comp_b": 6,
+      "kind": {
+        "Distance": {
+          "axis": "Y",
+          "distance_mm": 10.5
+        }
+      },
+      "anchor_a": null,
+      "anchor_b": null,
+      "suppressed": false
+    },
+    {
+      "id": 11,
+      "name": "Gummi_3_Vulkanisation_240deg",
+      "comp_a": 2,
+      "comp_b": 7,
+      "kind": {
+        "Slider": {
+          "axis": "Y",
+          "angle_deg": 240.0
+        }
+      },
+      "anchor_a": null,
+      "anchor_b": null,
+      "suppressed": false
+    },
+    {
+      "id": 12,
+      "name": "Gummi_3_Tiefe_Y10_5",
+      "comp_a": 2,
+      "comp_b": 7,
+      "kind": {
+        "Distance": {
+          "axis": "Y",
+          "distance_mm": 10.5
+        }
+      },
+      "anchor_a": null,
+      "anchor_b": null,
+      "suppressed": false
     }
   ],
   "patterns": [],
   "assembly_features": [],
   "in_context_links": [],
   "exploded_factor": 0.0,
-  "next_comp_id": 5,
-  "next_mate_id": 7,
+  "next_comp_id": 8,
+  "next_mate_id": 13,
   "next_pattern_id": 1,
   "next_link_id": 1
 }
