@@ -61,7 +61,7 @@ jobs:
 
       - name: Install OpenCASCADE & Gmsh (Windows)
         if: runner.os == 'Windows'
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: occt-env
           create-args: >-
