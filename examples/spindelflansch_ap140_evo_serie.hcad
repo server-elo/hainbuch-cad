@@ -1,0 +1,738 @@
+{
+  "schema_version": 2,
+  "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_SERIE",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze_Spindelflansch_AP140_Zentrierbund_D120H6",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 70.0,
+                  "y": 5.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 70.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 73.5,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 73.5,
+                  "y": 2.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 76.5,
+                  "y": 2.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 76.5,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 81.5,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 82.5,
+                  "y": 1.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 82.5,
+                  "y": 12.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 81.3,
+                  "y": 12.6,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 81.3,
+                  "y": 14.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 82.5,
+                  "y": 15.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 13,
+                  "x": 82.5,
+                  "y": 25.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 14,
+                  "x": 81.3,
+                  "y": 25.6,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 15,
+                  "x": 81.3,
+                  "y": 27.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 16,
+                  "x": 82.5,
+                  "y": 28.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 17,
+                  "x": 82.5,
+                  "y": 41.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 18,
+                  "x": 81.5,
+                  "y": 42.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 19,
+                  "x": 60.01,
+                  "y": 42.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 20,
+                  "x": 60.01,
+                  "y": 38.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 21,
+                  "x": 45.025,
+                  "y": 38.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 22,
+                  "x": 45.025,
+                  "y": 29.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 23,
+                  "x": 47.6,
+                  "y": 29.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 24,
+                  "x": 47.6,
+                  "y": 26.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 25,
+                  "x": 45.025,
+                  "y": 26.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 26,
+                  "x": 45.025,
+                  "y": 5.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 27,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 28,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 29,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 30,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 31,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 32,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 33,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 34,
+                  "start": 8,
+                  "end": 9,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 35,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 36,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 37,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 38,
+                  "start": 12,
+                  "end": 13,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 39,
+                  "start": 13,
+                  "end": 14,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 40,
+                  "start": 14,
+                  "end": 15,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 41,
+                  "start": 15,
+                  "end": 16,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 42,
+                  "start": 16,
+                  "end": 17,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 43,
+                  "start": 17,
+                  "end": 18,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 44,
+                  "start": 18,
+                  "end": 19,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 45,
+                  "start": 19,
+                  "end": 20,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 46,
+                  "start": 20,
+                  "end": 21,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 47,
+                  "start": 21,
+                  "end": 22,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 48,
+                  "start": 22,
+                  "end": 23,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 49,
+                  "start": 23,
+                  "end": 24,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 50,
+                  "start": 24,
+                  "end": 25,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 51,
+                  "start": 25,
+                  "end": 26,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 52,
+                  "start": 26,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 53,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Spindelflansch_AP140_Grundkoerper",
+      "suppressed": false,
+      "kind": {
+        "RevolveBoss": {
+          "sketch_id": 1,
+          "angle_deg": 360.0
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "AP140_Spindellochkreis_LK104_8_6xM10",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 104.8,
+          "hole_dia_mm": 8.5,
+          "count": 6,
+          "start_angle_deg": 0.0,
+          "depth_mm": 20.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "EVO_Leichtbautaschen_6xD14x28_LK124",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 124.0,
+          "hole_dia_mm": 14.0,
+          "count": 6,
+          "start_angle_deg": 30.0,
+          "depth_mm": 28.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Skizze_8x_M8_Flanschgewinde_LK140",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 42.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 64.6716,
+                  "y": 26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 26.7878,
+                  "y": 64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -26.7878,
+                  "y": 64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -64.6716,
+                  "y": 26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -64.6716,
+                  "y": -26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": -26.7878,
+                  "y": -64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 13,
+                  "x": 26.7878,
+                  "y": -64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 14,
+                  "center": 13,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 15,
+                  "x": 64.6716,
+                  "y": -26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 16,
+                  "center": 15,
+                  "radius": 3.4,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Flanschgewinde_8x_M8x16_LK140",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 5,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [],
+  "parameter_bindings": [],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 85.0,
+      "y_mm": 145.0
+    },
+    {
+      "letter": "B",
+      "x_mm": 135.0,
+      "y_mm": 195.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.005,
+      "datum": "A",
+      "note": "Futter-Zentrieraufnahme \u00d8120 H6 zu AP140 \u00d8140 H6"
+    },
+    {
+      "symbol": "Perpendicularity",
+      "tolerance_mm": 0.005,
+      "datum": "A",
+      "note": "Spindel-Anlageflaeche Y=0 & Trennebene Y=42"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.045,
+      "datum": "A",
+      "note": "Zugkolben-Zylinder \u00d890 H8 (schwimmend)"
+    }
+  ],
+  "next_id": 7
+}

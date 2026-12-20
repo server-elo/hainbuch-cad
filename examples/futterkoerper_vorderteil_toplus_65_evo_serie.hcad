@@ -1,0 +1,1619 @@
+{
+  "schema_version": 2,
+  "name": "Futterkoerper_Vorderteil_TOPlus_65_EVO_SERIE",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze_Futterkoerper_Vorderteil_D120g6_D129f7",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 45.025,
+                  "y": 0.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 59.49,
+                  "y": 0.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 59.99,
+                  "y": 0.7,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 59.99,
+                  "y": 4.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 81.5,
+                  "y": 4.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 82.5,
+                  "y": 5.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 82.5,
+                  "y": 21.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 81.5,
+                  "y": 22.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 78.0,
+                  "y": 22.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 78.0,
+                  "y": 23.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 77.2,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 72.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 13,
+                  "x": 64.5,
+                  "y": 53.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 14,
+                  "x": 64.5,
+                  "y": 71.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 15,
+                  "x": 63.0,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 16,
+                  "x": 45.025,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 17,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 18,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 19,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 20,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 21,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 22,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 23,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 24,
+                  "start": 8,
+                  "end": 9,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 25,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 26,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 27,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 28,
+                  "start": 12,
+                  "end": 13,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 29,
+                  "start": 13,
+                  "end": 14,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 30,
+                  "start": 14,
+                  "end": 15,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 31,
+                  "start": 15,
+                  "end": 16,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 32,
+                  "start": 16,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 33,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Futterkoerper_Vorderteil_Grundkoerper",
+      "suppressed": false,
+      "kind": {
+        "RevolveBoss": {
+          "sketch_id": 1,
+          "angle_deg": 360.0
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Skizze_TOPlus_Sechskant_SW99_8",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 73.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 57.6,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 28.8,
+                  "y": 49.88,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -28.8,
+                  "y": 49.88,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -57.6,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -28.8,
+                  "y": -49.88,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 28.8,
+                  "y": -49.88,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 7,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 8,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 6,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "TOPlus_Sechskant_Tasche_H49",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 3,
+          "depth_mm": 49.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Skizze_Pyramidenkeil_Paar1_90_270",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -51.5,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": -44.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -49.88,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -51.5,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 44.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 51.5,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 51.5,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 49.88,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 4,
+                  "end": 1,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 8,
+                  "end": 5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "TOPlus_Pyramidenkegel_Flanken_1_4",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 5,
+          "depth_mm": 68.0,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Meridianebene_TOPlus_30deg",
+      "suppressed": false,
+      "kind": {
+        "RefPlane": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "definition": {
+            "ThroughThreePoints": {
+              "p1": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "p2": [
+                0.8660254,
+                0.0,
+                0.5
+              ],
+              "p3": [
+                0.0,
+                1.0,
+                0.0
+              ]
+            }
+          },
+          "visible": false
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Meridianebene_TOPlus_150deg",
+      "suppressed": false,
+      "kind": {
+        "RefPlane": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "definition": {
+            "ThroughThreePoints": {
+              "p1": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "p2": [
+                -0.8660254,
+                0.0,
+                0.5
+              ],
+              "p3": [
+                0.0,
+                1.0,
+                0.0
+              ]
+            }
+          },
+          "visible": false
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Skizze_Pyramidenkeil_Paar2_30_210",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "plane_feature_id": 7,
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -51.5,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": -44.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -49.88,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -51.5,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 44.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 51.5,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 51.5,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 49.88,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 4,
+                  "end": 1,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 8,
+                  "end": 5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "TOPlus_Pyramidenkegel_Flanken_2_5",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 9,
+          "depth_mm": 68.0,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "Skizze_Pyramidenkeil_Paar3_150_330",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "plane_feature_id": 8,
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -51.5,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": -44.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -49.88,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -51.5,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 44.0,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 51.5,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 51.5,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 49.88,
+                  "y": 73.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 4,
+                  "end": 1,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 8,
+                  "end": 5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "TOPlus_Pyramidenkegel_Flanken_3_6",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 11,
+          "depth_mm": 68.0,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 13,
+      "name": "Skizze_8x_DIN912_M8_Senkung_D13_5_LK140",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 24.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 64.6716,
+                  "y": 26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 26.7878,
+                  "y": 64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -26.7878,
+                  "y": 64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -64.6716,
+                  "y": 26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -64.6716,
+                  "y": -26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": -26.7878,
+                  "y": -64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 13,
+                  "x": 26.7878,
+                  "y": -64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 14,
+                  "center": 13,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 15,
+                  "x": 64.6716,
+                  "y": -26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 16,
+                  "center": 15,
+                  "radius": 6.75,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 14,
+      "name": "Flansch_8x_DIN912_Senkungen",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 13,
+          "depth_mm": 10.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "Skizze_8x_M8_Durchgang_D9_LK140",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 14.5,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 64.6716,
+                  "y": 26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 26.7878,
+                  "y": 64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -26.7878,
+                  "y": 64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -64.6716,
+                  "y": 26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -64.6716,
+                  "y": -26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": -26.7878,
+                  "y": -64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 13,
+                  "x": 26.7878,
+                  "y": -64.6716,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 14,
+                  "center": 13,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 15,
+                  "x": 64.6716,
+                  "y": -26.7878,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 16,
+                  "center": 15,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "Flansch_8x_M8_Durchgangsbohrungen",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 15,
+          "depth_mm": 12.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "Frontanschlag_LK112_M8_Pos1",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -73.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": -56.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 9.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false,
+          "thread_designation": "M8"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "name": "Frontanschlag_LK112_M8_Pos2",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -73.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -48.4974,
+          "y_mm": 28.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 9.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false,
+          "thread_designation": "M8"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "Frontanschlag_LK112_M8_Pos3",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -73.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 48.4974,
+          "y_mm": 28.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 16.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 9.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false,
+          "thread_designation": "M8"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "name": "Schmiernippel_Pos7_LK112_1",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -73.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 56.0,
+          "diameter_mm": 5.5,
+          "depth_mm": 14.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 8.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 21,
+      "name": "Schmiernippel_Pos7_LK112_2",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -73.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 48.4974,
+          "y_mm": -28.0,
+          "diameter_mm": 5.5,
+          "depth_mm": 14.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 8.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 22,
+      "name": "Schmiernippel_Pos7_LK112_3",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -73.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -48.4974,
+          "y_mm": -28.0,
+          "diameter_mm": 5.5,
+          "depth_mm": 14.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 8.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 23,
+      "name": "Klemmschraube_Grundanschlag_M8_Y52_Links",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Left",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 14.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 40.0,
+          "through_all": false,
+          "counterbore_dia_mm": 12.0,
+          "counterbore_depth_mm": 10.0,
+          "thread_designation": "M8",
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 24,
+      "name": "Klemmschraube_Symmetrie_M8_Y52_Rechts",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 14.0,
+          "diameter_mm": 6.8,
+          "depth_mm": 40.0,
+          "through_all": false,
+          "counterbore_dia_mm": 12.0,
+          "counterbore_depth_mm": 10.0,
+          "thread_designation": "M8",
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [],
+  "parameter_bindings": [],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 85.0,
+      "y_mm": 145.0
+    },
+    {
+      "letter": "B",
+      "x_mm": 135.0,
+      "y_mm": 195.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Runout",
+      "tolerance_mm": 0.01,
+      "datum": "A-B",
+      "note": "TOPlus 6-Kant-Kegel zu Zentrierbund \u00d8120 g6"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.008,
+      "datum": "A-B",
+      "note": "Frontanschlag-Zentriersitz \u00d8129 f7"
+    },
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.005,
+      "datum": "",
+      "note": "Flansch-Anlageflaeche Y=4 & Front Y=73"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.045,
+      "datum": "A",
+      "note": "Zugkolben-Zylinder \u00d890 H8 (schwimmend)"
+    }
+  ],
+  "next_id": 25
+}
