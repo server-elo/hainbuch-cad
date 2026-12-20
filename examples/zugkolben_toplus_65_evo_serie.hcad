@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "name": "Zugkolben_TOPlus_65_EVO_SERIE_42CrMo4",
+  "name": "Zugkolben_TOPlus_65_EVO_SERIE_42CrMo4_RevC",
   "material": "AlloySteel42CrMo4",
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Zugkolben_D90f7_Innen_D72H7",
+      "name": "Skizze_Zugkolben_D82f7_D68H7_M68x2_DIN76",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -19,7 +19,7 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 35.0,
+                  "x": 33.0,
                   "y": 1.0,
                   "fixed": false,
                   "construction": false
@@ -28,7 +28,7 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 36.0,
+                  "x": 34.0,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -37,7 +37,7 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 44.175,
+                  "x": 40.175,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -46,7 +46,7 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": 44.975,
+                  "x": 40.975,
                   "y": 0.8,
                   "fixed": false,
                   "construction": false
@@ -55,8 +55,8 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": 44.975,
-                  "y": 27.5,
+                  "x": 40.975,
+                  "y": 26.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -64,8 +64,8 @@
               {
                 "Point": {
                   "id": 6,
-                  "x": 43.5,
-                  "y": 28.0,
+                  "x": 39.5,
+                  "y": 27.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -73,8 +73,8 @@
               {
                 "Point": {
                   "id": 7,
-                  "x": 43.5,
-                  "y": 30.5,
+                  "x": 39.5,
+                  "y": 29.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -82,8 +82,8 @@
               {
                 "Point": {
                   "id": 8,
-                  "x": 44.975,
-                  "y": 31.0,
+                  "x": 40.975,
+                  "y": 30.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -91,7 +91,7 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": 44.975,
+                  "x": 40.975,
                   "y": 49.0,
                   "fixed": false,
                   "construction": false
@@ -100,8 +100,8 @@
               {
                 "Point": {
                   "id": 10,
-                  "x": 43.0,
-                  "y": 51.0,
+                  "x": 39.2,
+                  "y": 50.8,
                   "fixed": false,
                   "construction": false
                 }
@@ -109,8 +109,8 @@
               {
                 "Point": {
                   "id": 11,
-                  "x": 39.0,
-                  "y": 51.0,
+                  "x": 37.0,
+                  "y": 50.8,
                   "fixed": false,
                   "construction": false
                 }
@@ -118,7 +118,7 @@
               {
                 "Point": {
                   "id": 12,
-                  "x": 39.0,
+                  "x": 37.0,
                   "y": 55.0,
                   "fixed": false,
                   "construction": false
@@ -127,7 +127,7 @@
               {
                 "Point": {
                   "id": 13,
-                  "x": 42.0,
+                  "x": 39.0,
                   "y": 55.0,
                   "fixed": false,
                   "construction": false
@@ -136,7 +136,7 @@
               {
                 "Point": {
                   "id": 14,
-                  "x": 42.0,
+                  "x": 39.0,
                   "y": 58.2,
                   "fixed": false,
                   "construction": false
@@ -145,7 +145,7 @@
               {
                 "Point": {
                   "id": 15,
-                  "x": 41.2,
+                  "x": 38.2,
                   "y": 59.0,
                   "fixed": false,
                   "construction": false
@@ -154,7 +154,7 @@
               {
                 "Point": {
                   "id": 16,
-                  "x": 36.815,
+                  "x": 34.815,
                   "y": 59.0,
                   "fixed": false,
                   "construction": false
@@ -163,7 +163,7 @@
               {
                 "Point": {
                   "id": 17,
-                  "x": 36.015,
+                  "x": 34.015,
                   "y": 58.2,
                   "fixed": false,
                   "construction": false
@@ -172,8 +172,8 @@
               {
                 "Point": {
                   "id": 18,
-                  "x": 36.015,
-                  "y": 18.0,
+                  "x": 34.015,
+                  "y": 19.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -181,15 +181,33 @@
               {
                 "Point": {
                   "id": 19,
-                  "x": 35.0,
-                  "y": 17.0,
+                  "x": 34.4,
+                  "y": 18.6,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 20,
+                  "x": 34.4,
+                  "y": 15.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 21,
+                  "x": 33.0,
+                  "y": 15.2,
                   "fixed": false,
                   "construction": false
                 }
               },
               {
                 "Line": {
-                  "id": 20,
+                  "id": 22,
                   "start": 1,
                   "end": 2,
                   "construction": false
@@ -197,7 +215,7 @@
               },
               {
                 "Line": {
-                  "id": 21,
+                  "id": 23,
                   "start": 2,
                   "end": 3,
                   "construction": false
@@ -205,7 +223,7 @@
               },
               {
                 "Line": {
-                  "id": 22,
+                  "id": 24,
                   "start": 3,
                   "end": 4,
                   "construction": false
@@ -213,7 +231,7 @@
               },
               {
                 "Line": {
-                  "id": 23,
+                  "id": 25,
                   "start": 4,
                   "end": 5,
                   "construction": false
@@ -221,7 +239,7 @@
               },
               {
                 "Line": {
-                  "id": 24,
+                  "id": 26,
                   "start": 5,
                   "end": 6,
                   "construction": false
@@ -229,7 +247,7 @@
               },
               {
                 "Line": {
-                  "id": 25,
+                  "id": 27,
                   "start": 6,
                   "end": 7,
                   "construction": false
@@ -237,7 +255,7 @@
               },
               {
                 "Line": {
-                  "id": 26,
+                  "id": 28,
                   "start": 7,
                   "end": 8,
                   "construction": false
@@ -245,7 +263,7 @@
               },
               {
                 "Line": {
-                  "id": 27,
+                  "id": 29,
                   "start": 8,
                   "end": 9,
                   "construction": false
@@ -253,7 +271,7 @@
               },
               {
                 "Line": {
-                  "id": 28,
+                  "id": 30,
                   "start": 9,
                   "end": 10,
                   "construction": false
@@ -261,7 +279,7 @@
               },
               {
                 "Line": {
-                  "id": 29,
+                  "id": 31,
                   "start": 10,
                   "end": 11,
                   "construction": false
@@ -269,7 +287,7 @@
               },
               {
                 "Line": {
-                  "id": 30,
+                  "id": 32,
                   "start": 11,
                   "end": 12,
                   "construction": false
@@ -277,7 +295,7 @@
               },
               {
                 "Line": {
-                  "id": 31,
+                  "id": 33,
                   "start": 12,
                   "end": 13,
                   "construction": false
@@ -285,7 +303,7 @@
               },
               {
                 "Line": {
-                  "id": 32,
+                  "id": 34,
                   "start": 13,
                   "end": 14,
                   "construction": false
@@ -293,7 +311,7 @@
               },
               {
                 "Line": {
-                  "id": 33,
+                  "id": 35,
                   "start": 14,
                   "end": 15,
                   "construction": false
@@ -301,7 +319,7 @@
               },
               {
                 "Line": {
-                  "id": 34,
+                  "id": 36,
                   "start": 15,
                   "end": 16,
                   "construction": false
@@ -309,7 +327,7 @@
               },
               {
                 "Line": {
-                  "id": 35,
+                  "id": 37,
                   "start": 16,
                   "end": 17,
                   "construction": false
@@ -317,7 +335,7 @@
               },
               {
                 "Line": {
-                  "id": 36,
+                  "id": 38,
                   "start": 17,
                   "end": 18,
                   "construction": false
@@ -325,7 +343,7 @@
               },
               {
                 "Line": {
-                  "id": 37,
+                  "id": 39,
                   "start": 18,
                   "end": 19,
                   "construction": false
@@ -333,15 +351,31 @@
               },
               {
                 "Line": {
-                  "id": 38,
+                  "id": 40,
                   "start": 19,
+                  "end": 20,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 41,
+                  "start": 20,
+                  "end": 21,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 42,
+                  "start": 21,
                   "end": 1,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 39,
+            "next_entity_id": 43,
             "next_constraint_id": 1
           }
         }
@@ -531,7 +565,349 @@
     },
     {
       "id": 5,
-      "name": "Zugrohr_Adaptergewinde_M72x2_Hinten",
+      "name": "Skizze_Verdrehsicherung_Nut_Vorne_6_1x20",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 41.5,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -1.6775,
+                  "y": 4.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 1.6775,
+                  "y": 4.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 3.05,
+                  "y": 5.3725,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 3.05,
+                  "y": 22.6275,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 1.6775,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": -1.6775,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -3.05,
+                  "y": 22.6275,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": -3.05,
+                  "y": 5.3725,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 8,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Verdrehsicherung_Nut_Vorne_t2_8",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 5,
+          "depth_mm": 3.3,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Skizze_Verdrehsicherung_Nut_Hinten_6_1x20",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Back",
+            "offset_mm": 41.5,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -1.6775,
+                  "y": 4.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 1.6775,
+                  "y": 4.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 3.05,
+                  "y": 5.3725,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 3.05,
+                  "y": 22.6275,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 1.6775,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": -1.6775,
+                  "y": 24.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -3.05,
+                  "y": 22.6275,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": -3.05,
+                  "y": 5.3725,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 8,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Verdrehsicherung_Nut_Hinten_t2_8",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 7,
+          "depth_mm": 3.3,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Zugrohr_Adaptergewinde_M68x2_DIN76",
       "suppressed": false,
       "kind": {
         "Thread": {
@@ -542,10 +918,10 @@
           },
           "x_mm": 0.0,
           "y_mm": 0.0,
-          "designation": "M72x2",
-          "nominal_dia_mm": 72.0,
+          "designation": "M68x2",
+          "nominal_dia_mm": 68.0,
           "pitch_mm": 2.0,
-          "length_mm": 16.0,
+          "length_mm": 15.0,
           "through_all": false,
           "is_internal": true,
           "left_hand": false,
@@ -580,19 +956,19 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Fuehrungszylinder \u00d890 f7 schwimmend (H8/f7)"
+      "note": "Fuehrungszylinder \u00d882 f7 schwimmend (H8/f7)"
     },
     {
       "symbol": "Concentricity",
       "tolerance_mm": 0.015,
       "datum": "A",
-      "note": "Innenbohrung Anschlagaufnahme \u00d872 H7"
+      "note": "Anschlagbohrung \u00d868 H7 (BQ=\u00d866 frei)"
     },
     {
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.01,
       "datum": "A",
-      "note": "Kupplungsbund \u00d884 (Y=55 mm) zu A"
+      "note": "Kupplungs-Rohbund \u00d878 (nach TOPG 65 anzupassen)"
     },
     {
       "symbol": "Flatness",
@@ -601,5 +977,5 @@
       "note": "Stirnanlage Zugrohr Y=0 mm"
     }
   ],
-  "next_id": 6
+  "next_id": 10
 }

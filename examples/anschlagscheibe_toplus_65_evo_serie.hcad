@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "name": "Anschlagscheibe_TOPlus_65_EVO_SERIE_Messing_6xKSS",
+  "name": "Anschlagscheibe_TOPlus_65_EVO_SERIE_Messing_6xKSS_RevC",
   "material": "BrassCuZn39Pb3",
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Anschlagscheibe_D72f7_VKlemmnut",
+      "name": "Skizze_Anschlagscheibe_D68f7_VKlemmnut",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -28,7 +28,7 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 35.185,
+                  "x": 33.185,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -37,7 +37,7 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 35.985,
+                  "x": 33.985,
                   "y": 0.8,
                   "fixed": false,
                   "construction": false
@@ -46,7 +46,7 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": 35.985,
+                  "x": 33.985,
                   "y": 3.2,
                   "fixed": false,
                   "construction": false
@@ -55,7 +55,7 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": 34.2,
+                  "x": 32.2,
                   "y": 5.0,
                   "fixed": false,
                   "construction": false
@@ -64,7 +64,7 @@
               {
                 "Point": {
                   "id": 6,
-                  "x": 35.985,
+                  "x": 33.985,
                   "y": 6.8,
                   "fixed": false,
                   "construction": false
@@ -73,7 +73,7 @@
               {
                 "Point": {
                   "id": 7,
-                  "x": 35.985,
+                  "x": 33.985,
                   "y": 7.7,
                   "fixed": false,
                   "construction": false
@@ -82,7 +82,7 @@
               {
                 "Point": {
                   "id": 8,
-                  "x": 35.185,
+                  "x": 33.185,
                   "y": 8.5,
                   "fixed": false,
                   "construction": false
@@ -91,7 +91,7 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": 16.5,
+                  "x": 15.5,
                   "y": 8.5,
                   "fixed": false,
                   "construction": false
@@ -100,7 +100,7 @@
               {
                 "Point": {
                   "id": 10,
-                  "x": 16.0,
+                  "x": 15.0,
                   "y": 10.0,
                   "fixed": false,
                   "construction": false
@@ -249,7 +249,7 @@
     },
     {
       "id": 4,
-      "name": "Skizze_KSS_Bohrungen_6xD8_5_LK48",
+      "name": "Skizze_KSS_Bohrungen_6xD8_LK45",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -263,7 +263,7 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 24.0,
+                  "x": 22.5,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -273,15 +273,15 @@
                 "Circle": {
                   "id": 2,
                   "center": 1,
-                  "radius": 4.25,
+                  "radius": 4.0,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 3,
-                  "x": 12.0,
-                  "y": 20.7846,
+                  "x": 11.25,
+                  "y": 19.4856,
                   "fixed": false,
                   "construction": false
                 }
@@ -290,15 +290,15 @@
                 "Circle": {
                   "id": 4,
                   "center": 3,
-                  "radius": 4.25,
+                  "radius": 4.0,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 5,
-                  "x": -12.0,
-                  "y": 20.7846,
+                  "x": -11.25,
+                  "y": 19.4856,
                   "fixed": false,
                   "construction": false
                 }
@@ -307,14 +307,14 @@
                 "Circle": {
                   "id": 6,
                   "center": 5,
-                  "radius": 4.25,
+                  "radius": 4.0,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 7,
-                  "x": -24.0,
+                  "x": -22.5,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -324,15 +324,15 @@
                 "Circle": {
                   "id": 8,
                   "center": 7,
-                  "radius": 4.25,
+                  "radius": 4.0,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 9,
-                  "x": -12.0,
-                  "y": -20.7846,
+                  "x": -11.25,
+                  "y": -19.4856,
                   "fixed": false,
                   "construction": false
                 }
@@ -341,15 +341,15 @@
                 "Circle": {
                   "id": 10,
                   "center": 9,
-                  "radius": 4.25,
+                  "radius": 4.0,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 11,
-                  "x": 12.0,
-                  "y": -20.7846,
+                  "x": 11.25,
+                  "y": -19.4856,
                   "fixed": false,
                   "construction": false
                 }
@@ -358,7 +358,7 @@
                 "Circle": {
                   "id": 12,
                   "center": 11,
-                  "radius": 4.25,
+                  "radius": 4.0,
                   "construction": false
                 }
               }
@@ -372,7 +372,7 @@
     },
     {
       "id": 5,
-      "name": "EVO_Kuehlmittel_Spuelbohrungen_6xD8_5",
+      "name": "EVO_Kuehlmittel_Spuelbohrungen_6xD8",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
@@ -410,7 +410,7 @@
       "symbol": "Parallelism",
       "tolerance_mm": 0.005,
       "datum": "A",
-      "note": "Plananschlagbund \u00d832 (E=54 mm) parallel zu A"
+      "note": "Plananschlagbund \u00d830 (E=54 mm) parallel zu A"
     },
     {
       "symbol": "Perpendicularity",

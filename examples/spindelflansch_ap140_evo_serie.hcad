@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_SERIE",
+  "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_SERIE_RevC",
   "material": "AlloySteel42CrMo4",
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Spindelflansch_AP140_Zentrierbund_D120H6",
+      "name": "Skizze_Spindelflansch_AP140_DIN509_D124H6_D82H8",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -20,7 +20,7 @@
                 "Point": {
                   "id": 1,
                   "x": 70.0,
-                  "y": 5.0,
+                  "y": 4.4,
                   "fixed": false,
                   "construction": false
                 }
@@ -181,7 +181,7 @@
               {
                 "Point": {
                   "id": 19,
-                  "x": 60.01,
+                  "x": 62.01,
                   "y": 42.0,
                   "fixed": false,
                   "construction": false
@@ -190,8 +190,8 @@
               {
                 "Point": {
                   "id": 20,
-                  "x": 60.01,
-                  "y": 38.0,
+                  "x": 62.01,
+                  "y": 38.6,
                   "fixed": false,
                   "construction": false
                 }
@@ -199,8 +199,8 @@
               {
                 "Point": {
                   "id": 21,
-                  "x": 45.025,
-                  "y": 38.0,
+                  "x": 62.5,
+                  "y": 38.2,
                   "fixed": false,
                   "construction": false
                 }
@@ -208,8 +208,8 @@
               {
                 "Point": {
                   "id": 22,
-                  "x": 45.025,
-                  "y": 29.4,
+                  "x": 62.5,
+                  "y": 37.7,
                   "fixed": false,
                   "construction": false
                 }
@@ -217,8 +217,8 @@
               {
                 "Point": {
                   "id": 23,
-                  "x": 47.6,
-                  "y": 29.4,
+                  "x": 61.4,
+                  "y": 37.7,
                   "fixed": false,
                   "construction": false
                 }
@@ -226,8 +226,8 @@
               {
                 "Point": {
                   "id": 24,
-                  "x": 47.6,
-                  "y": 26.0,
+                  "x": 61.1,
+                  "y": 38.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -235,8 +235,8 @@
               {
                 "Point": {
                   "id": 25,
-                  "x": 45.025,
-                  "y": 26.0,
+                  "x": 41.825,
+                  "y": 38.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -244,15 +244,105 @@
               {
                 "Point": {
                   "id": 26,
-                  "x": 45.025,
+                  "x": 41.025,
+                  "y": 37.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 27,
+                  "x": 41.025,
+                  "y": 28.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 28,
+                  "x": 43.6,
+                  "y": 28.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 29,
+                  "x": 43.6,
+                  "y": 25.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 30,
+                  "x": 41.025,
+                  "y": 25.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 31,
+                  "x": 41.025,
+                  "y": 5.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 32,
+                  "x": 41.825,
                   "y": 5.0,
                   "fixed": false,
                   "construction": false
                 }
               },
               {
+                "Point": {
+                  "id": 33,
+                  "x": 69.1,
+                  "y": 5.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 34,
+                  "x": 69.4,
+                  "y": 5.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 35,
+                  "x": 70.5,
+                  "y": 5.4,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 36,
+                  "x": 70.5,
+                  "y": 4.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
                 "Line": {
-                  "id": 27,
+                  "id": 37,
                   "start": 1,
                   "end": 2,
                   "construction": false
@@ -260,7 +350,7 @@
               },
               {
                 "Line": {
-                  "id": 28,
+                  "id": 38,
                   "start": 2,
                   "end": 3,
                   "construction": false
@@ -268,7 +358,7 @@
               },
               {
                 "Line": {
-                  "id": 29,
+                  "id": 39,
                   "start": 3,
                   "end": 4,
                   "construction": false
@@ -276,7 +366,7 @@
               },
               {
                 "Line": {
-                  "id": 30,
+                  "id": 40,
                   "start": 4,
                   "end": 5,
                   "construction": false
@@ -284,7 +374,7 @@
               },
               {
                 "Line": {
-                  "id": 31,
+                  "id": 41,
                   "start": 5,
                   "end": 6,
                   "construction": false
@@ -292,7 +382,7 @@
               },
               {
                 "Line": {
-                  "id": 32,
+                  "id": 42,
                   "start": 6,
                   "end": 7,
                   "construction": false
@@ -300,7 +390,7 @@
               },
               {
                 "Line": {
-                  "id": 33,
+                  "id": 43,
                   "start": 7,
                   "end": 8,
                   "construction": false
@@ -308,7 +398,7 @@
               },
               {
                 "Line": {
-                  "id": 34,
+                  "id": 44,
                   "start": 8,
                   "end": 9,
                   "construction": false
@@ -316,7 +406,7 @@
               },
               {
                 "Line": {
-                  "id": 35,
+                  "id": 45,
                   "start": 9,
                   "end": 10,
                   "construction": false
@@ -324,7 +414,7 @@
               },
               {
                 "Line": {
-                  "id": 36,
+                  "id": 46,
                   "start": 10,
                   "end": 11,
                   "construction": false
@@ -332,7 +422,7 @@
               },
               {
                 "Line": {
-                  "id": 37,
+                  "id": 47,
                   "start": 11,
                   "end": 12,
                   "construction": false
@@ -340,7 +430,7 @@
               },
               {
                 "Line": {
-                  "id": 38,
+                  "id": 48,
                   "start": 12,
                   "end": 13,
                   "construction": false
@@ -348,7 +438,7 @@
               },
               {
                 "Line": {
-                  "id": 39,
+                  "id": 49,
                   "start": 13,
                   "end": 14,
                   "construction": false
@@ -356,7 +446,7 @@
               },
               {
                 "Line": {
-                  "id": 40,
+                  "id": 50,
                   "start": 14,
                   "end": 15,
                   "construction": false
@@ -364,7 +454,7 @@
               },
               {
                 "Line": {
-                  "id": 41,
+                  "id": 51,
                   "start": 15,
                   "end": 16,
                   "construction": false
@@ -372,7 +462,7 @@
               },
               {
                 "Line": {
-                  "id": 42,
+                  "id": 52,
                   "start": 16,
                   "end": 17,
                   "construction": false
@@ -380,7 +470,7 @@
               },
               {
                 "Line": {
-                  "id": 43,
+                  "id": 53,
                   "start": 17,
                   "end": 18,
                   "construction": false
@@ -388,7 +478,7 @@
               },
               {
                 "Line": {
-                  "id": 44,
+                  "id": 54,
                   "start": 18,
                   "end": 19,
                   "construction": false
@@ -396,7 +486,7 @@
               },
               {
                 "Line": {
-                  "id": 45,
+                  "id": 55,
                   "start": 19,
                   "end": 20,
                   "construction": false
@@ -404,7 +494,7 @@
               },
               {
                 "Line": {
-                  "id": 46,
+                  "id": 56,
                   "start": 20,
                   "end": 21,
                   "construction": false
@@ -412,7 +502,7 @@
               },
               {
                 "Line": {
-                  "id": 47,
+                  "id": 57,
                   "start": 21,
                   "end": 22,
                   "construction": false
@@ -420,7 +510,7 @@
               },
               {
                 "Line": {
-                  "id": 48,
+                  "id": 58,
                   "start": 22,
                   "end": 23,
                   "construction": false
@@ -428,7 +518,7 @@
               },
               {
                 "Line": {
-                  "id": 49,
+                  "id": 59,
                   "start": 23,
                   "end": 24,
                   "construction": false
@@ -436,7 +526,7 @@
               },
               {
                 "Line": {
-                  "id": 50,
+                  "id": 60,
                   "start": 24,
                   "end": 25,
                   "construction": false
@@ -444,7 +534,7 @@
               },
               {
                 "Line": {
-                  "id": 51,
+                  "id": 61,
                   "start": 25,
                   "end": 26,
                   "construction": false
@@ -452,15 +542,95 @@
               },
               {
                 "Line": {
-                  "id": 52,
+                  "id": 62,
                   "start": 26,
+                  "end": 27,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 63,
+                  "start": 27,
+                  "end": 28,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 64,
+                  "start": 28,
+                  "end": 29,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 65,
+                  "start": 29,
+                  "end": 30,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 66,
+                  "start": 30,
+                  "end": 31,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 67,
+                  "start": 31,
+                  "end": 32,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 68,
+                  "start": 32,
+                  "end": 33,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 69,
+                  "start": 33,
+                  "end": 34,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 70,
+                  "start": 34,
+                  "end": 35,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 71,
+                  "start": 35,
+                  "end": 36,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 72,
+                  "start": 36,
                   "end": 1,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 53,
+            "next_entity_id": 73,
             "next_constraint_id": 1
           }
         }
@@ -479,47 +649,384 @@
     },
     {
       "id": 3,
-      "name": "AP140_Spindellochkreis_LK104_8_6xM10",
+      "name": "Skizze_AP140_6xM10_Senkung_D17_LK104_8",
       "suppressed": false,
       "kind": {
-        "CircularHolePattern": {
+        "Sketch": {
           "plane": {
             "base": "Top",
-            "offset_mm": 5.0,
+            "offset_mm": 38.5,
             "angle_deg": 0.0
           },
-          "bolt_circle_dia_mm": 104.8,
-          "hole_dia_mm": 8.5,
-          "count": 6,
-          "start_angle_deg": 0.0,
-          "depth_mm": 20.0,
-          "through_all": false
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 52.4,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 26.2,
+                  "y": 45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -26.2,
+                  "y": 45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -52.4,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -26.2,
+                  "y": -45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 26.2,
+                  "y": -45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 8.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
         }
       }
     },
     {
       "id": 4,
-      "name": "EVO_Leichtbautaschen_6xD14x28_LK124",
+      "name": "AP140_6xM10_Zylindersenkungen_Vorn",
       "suppressed": false,
       "kind": {
-        "CircularHolePattern": {
-          "plane": {
-            "base": "Top",
-            "offset_mm": 5.0,
-            "angle_deg": 0.0
-          },
-          "bolt_circle_dia_mm": 124.0,
-          "hole_dia_mm": 14.0,
-          "count": 6,
-          "start_angle_deg": 30.0,
-          "depth_mm": 28.0,
-          "through_all": false
+        "ExtrudeCut": {
+          "sketch_id": 3,
+          "depth_mm": 12.5,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
         }
       }
     },
     {
       "id": 5,
-      "name": "Skizze_8x_M8_Flanschgewinde_LK140",
+      "name": "Skizze_AP140_6xM10_Durchgang_D11_LK104_8",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 26.5,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 52.4,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 5.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 26.2,
+                  "y": 45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 5.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -26.2,
+                  "y": 45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 5.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -52.4,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 5.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -26.2,
+                  "y": -45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 5.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 26.2,
+                  "y": -45.3797,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 5.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "AP140_6xM10_Durchgangsbohrungen",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 5,
+          "depth_mm": 22.5,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Skizze_4x_EVO_Leichtbautaschen_D14_LK126",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 54.5596,
+                  "y": 31.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 7.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -54.5596,
+                  "y": 31.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 7.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -54.5596,
+                  "y": -31.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 7.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 54.5596,
+                  "y": -31.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 7.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 9,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "EVO_Leichtbautaschen_4xD14x20_LK126",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 7,
+          "depth_mm": 20.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Skizze_8x_M8_Flanschgewinde_LK146",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -533,8 +1040,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 64.6716,
-                  "y": 26.7878,
+                  "x": 67.4432,
+                  "y": 27.9359,
                   "fixed": false,
                   "construction": false
                 }
@@ -550,8 +1057,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 26.7878,
-                  "y": 64.6716,
+                  "x": 27.9359,
+                  "y": 67.4432,
                   "fixed": false,
                   "construction": false
                 }
@@ -567,8 +1074,8 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": -26.7878,
-                  "y": 64.6716,
+                  "x": -27.9359,
+                  "y": 67.4432,
                   "fixed": false,
                   "construction": false
                 }
@@ -584,8 +1091,8 @@
               {
                 "Point": {
                   "id": 7,
-                  "x": -64.6716,
-                  "y": 26.7878,
+                  "x": -67.4432,
+                  "y": 27.9359,
                   "fixed": false,
                   "construction": false
                 }
@@ -601,8 +1108,8 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": -64.6716,
-                  "y": -26.7878,
+                  "x": -67.4432,
+                  "y": -27.9359,
                   "fixed": false,
                   "construction": false
                 }
@@ -618,8 +1125,8 @@
               {
                 "Point": {
                   "id": 11,
-                  "x": -26.7878,
-                  "y": -64.6716,
+                  "x": -27.9359,
+                  "y": -67.4432,
                   "fixed": false,
                   "construction": false
                 }
@@ -635,8 +1142,8 @@
               {
                 "Point": {
                   "id": 13,
-                  "x": 26.7878,
-                  "y": -64.6716,
+                  "x": 27.9359,
+                  "y": -67.4432,
                   "fixed": false,
                   "construction": false
                 }
@@ -652,8 +1159,8 @@
               {
                 "Point": {
                   "id": 15,
-                  "x": 64.6716,
-                  "y": -26.7878,
+                  "x": 67.4432,
+                  "y": -27.9359,
                   "fixed": false,
                   "construction": false
                 }
@@ -675,16 +1182,64 @@
       }
     },
     {
-      "id": 6,
-      "name": "Flanschgewinde_8x_M8x16_LK140",
+      "id": 9,
+      "name": "Flanschgewinde_8x_M8x16_LK146",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
-          "sketch_id": 5,
+          "sketch_id": 8,
           "depth_mm": 16.0,
           "through_all": false,
           "symmetric": false,
           "reverse": true
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "Verdrehsicherung_Passstift_D6H7_Vorne",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 18.0,
+          "diameter_mm": 6.0,
+          "depth_mm": 44.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 7.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "Verdrehsicherung_Passstift_D6H7_Hinten",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Back",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 18.0,
+          "diameter_mm": 6.0,
+          "depth_mm": 44.0,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 7.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
         }
       }
     }
@@ -719,20 +1274,20 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.005,
       "datum": "A",
-      "note": "Futter-Zentrieraufnahme \u00d8120 H6 zu AP140 \u00d8140 H6"
+      "note": "Futter-Zentrieraufnahme \u00d8124 H6 zu AP140 \u00d8140 H6"
     },
     {
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.005,
       "datum": "A",
-      "note": "Spindel-Anlageflaeche Y=0 & Trennebene Y=42"
+      "note": "Spindel-Anlage Y=0 & Flansch-Trennebene Y=42"
     },
     {
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Zugkolben-Zylinder \u00d890 H8 (schwimmend)"
+      "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend)"
     }
   ],
-  "next_id": 7
+  "next_id": 13
 }
