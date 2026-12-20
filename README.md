@@ -10,13 +10,13 @@ Cross-platform parametric 3D mechanical CAD application (**v13.0.0**) built in *
 
 ---
 
-## What's New in v6.0 – v6.2 (Parametric Depth, Multiphysics FEM & Engineering Verification)
+## What's New in v12.0 – v13.0 (Engineering Studio Labs, Multi-Body CalculiX `ccx`, OpenFOAM CFD & Closed-Loop Optimizer)
 
-- **OCCT `BRepTools_History` Topological Naming (`tnp.rs`):** Exact per-operation OCCT face/edge history tracking across primitives, nested extrusions, booleans, fillets, chamfers, shells, sweeps, lofts, patterns, and direct edits, verified by 8 edit-sequence regression tests.
-- **Exact `BRepBndLib::AddOptimal` Geometry & Engineering Benchmark Suite (`verify.rs`, `engineering_benchmarks.rs`):** Sub-micron analytical bounding boxes, deterministic engineering verification (`verify_part_engineering`: B-Rep audit, volume/mass/bbox, DFM, STEP AP214 round-trip, ISO 286, Static/Thermal/Buckling FEM), and 15 end-to-end mechanical engineering benchmarks.
-- **Multiphysics FEM & Direct Sparse $LDL^T$ (`fem_direct.rs`, `fem_physics.rs`, `fem.rs`):** Davis elimination-tree Sparse $LDL^T$ SPD solver, live 3D steady-state thermal conduction, and Krylov Rayleigh-Ritz linear eigenvalue buckling exposed via `cad_run_fem` (`analysis_type: "static" | "thermal" | "buckling"`).
-- **ISO 286-1:2010 Fit Engine, Model Diff & Sheet-Metal Conversion:** Full ISO 286-1:2010 tables (`cad_iso286_fit`), parametric/geometric model revision diff (`cad_diff_models`), B-Rep-to-Sheet-Metal converter (`cad_convert_sheet_metal`), bidirectional unit parser (`mm`/`cm`/`m`/`in`/fractions), and clean plane auto-hide UX.
-- **AI-Native Engineering Loop (36 MCP Tools + `hainbuch-cli verify` / `tolerance-scan` / `openfoam` / `optimize`):** Deterministic `cad_plan_engineering_design`, independent `cad_verify_engineering` certificate workflow (with watertight mesh audit, ISO 1940-1 balancing & 3D GD&T metrology), 360° `cad_tolerance_scan` + live multi-body CalculiX `ccx` solver, `cad_openfoam_cfd` KSS/windage + OpenFOAM case export, closed-loop `cad_optimize_part`, and an automated CI docs/version consistency guard (`docs_consistency.rs`).
+- **4 Separated Desktop Engineering Studio Labs (`hainbuch-app/src/workspaces/`):** Focused 2-column studio workspaces with 1-click return to 3D — **Metrology & Balancing Lab**, **CalculiX `ccx` & 360° "Angst-Toleranzen" Lab** (with bundled **Gmsh + CalculiX `ccx`**), **OpenFOAM CFD KSS/Chip/Windage Lab**, and **Closed-Loop Parametric Part Optimizer**.
+- **Industrial Mesh Engine, Exact OCCT Inertia Tensor & 3D GD&T (`hainbuch-kernel`, `metrology.rs`):** `BRepTools::Clean` live re-tessellation, STL coplanar unification, watertightness/volume quality audit, exact 3×3 OCCT inertia tensors + ISO 1940-1 rotor balancing (`G 0.4`–`G 40`), 3D B-Rep ISO 1101 runout (`TIR`) & GD&T checks, ISO 2768-1/2 tables, and 1D Worst-Case/RSS/`Cpk` tolerance stack-ups.
+- **360° Elastic Tolerance Scanner & Live Multi-Body CalculiX `ccx` Solver (`tolerance_scan.rs`):** Auto-defeaturing for simulation, 360° Halton QMC elastic averaging vs. rigid worst-case stack-up, VDI 2230 bolted-joint lift-off (`Klaffen`), overconstraint detection, solver-verified single-part & multi-body surface-to-surface contact `.inp` export, and live `ccx` `.frd`/`.dat` solving.
+- **OpenFOAM CFD & Closed-Loop Parametric Optimizer (`openfoam.rs`, `optimizer.rs`):** KSS flushing jet / cubic annular Poiseuille gap leakage / aerodynamic windage physics + meter-scaled 15-file OpenFOAM case export & live runner, plus Undo-safe closed-loop auto-balancing, PMI GD&T tolerance application, symmetric KSS flush channels, and parameter/material tuning.
+- **AI-Native Engineering Loop (36 MCP Tools + `hainbuch-cli`):** Deterministic `cad_plan_engineering_design`, `cad_verify_engineering`, `cad_tolerance_scan`, `cad_openfoam_cfd`, `cad_optimize_part`, and an automated CI docs/version consistency guard (`docs_consistency.rs`).
 
 ---
 
@@ -106,7 +106,7 @@ cargo run --release -p hainbuch-app
 
 - **[Examples](examples/README.md)** — Ready-to-open parametric `.hcad` parts (`spannflansch_dn110.hcad`, `haltewinkel_m8.hcad`)
 - **[AGENTS.md](AGENTS.md)** & **[AI-Agent Integration Guide](docs/AI_AGENT_GUIDE.md)** — Setup and reference for all **36 MCP tools** (`hainbuch-mcp`) and `hainbuch-cli`
-- **[Development Roadmap](docs/ROADMAP.md)** — Milestone history from Phase 1 through v6.2.0
+- **[Development Roadmap](docs/ROADMAP.md)** — Milestone history from Phase 1 through v13.0.0
 - **[Changelog](CHANGELOG.md)** — Detailed release notes per version
 - **[Hainbuch CAM](https://github.com/server-elo/hainbuch-cam)** — Standalone companion CAM repository
 - **[Contributing](CONTRIBUTING.md)** & **[Security Policy](SECURITY.md)** — Build checks, engineering invariants, and vulnerability disclosure

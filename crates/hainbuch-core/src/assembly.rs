@@ -6738,9 +6738,11 @@ fn flatten_flexible_sub<'a>(
         .or_else(|| sub.components.iter().find(|c| !c.suppressed))
         .map(|c| c.id)?;
 
-    // Maps original inner component ID -> (flattened ID or group tag, local pose inside `sub`, was_inner_fixed, pattern_tag_id)
-    let mut local_map: HashMap<ComponentId, (ComponentId, Pose3D, bool, ComponentId)> =
-        HashMap::new();
+    // Maps original inner component ID -> (flattened ID, local pose inside `sub`, was_inner_fixed, pattern_tag_id, optional nested anchor local pose inside the nested sub-assembly)
+    let mut local_map: HashMap<
+        ComponentId,
+        (ComponentId, Pose3D, bool, ComponentId, Option<Pose3D>),
+    > = HashMap::new();
 
     for inner in &sub.components {
         if inner.suppressed {
@@ -6780,7 +6782,13 @@ fn flatten_flexible_sub<'a>(
                     };
                     local_map.insert(
                         inner.id,
-                        (nested_anc_id, combined_local, inner.fixed, nested_tag),
+                        (
+                            nested_anc_id,
+                            combined_local,
+                            inner.fixed,
+                            nested_tag,
+                            Some(nested_anc_local),
+                        ),
                     );
                 }
                 continue;
@@ -6804,10 +6812,10 @@ fn flatten_flexible_sub<'a>(
             material: inner.material,
         });
         collected_children.push(flat_id);
-        local_map.insert(inner.id, (flat_id, inner_local, inner.fixed, flat_id));
+        local_map.insert(inner.id, (flat_id, inner_local, inner.fixed, flat_id, None));
     }
 
-    let (anchor_flat_id, anchor_local_pose, _, _) = *local_map.get(&anchor_orig_id)?;
+    let (anchor_flat_id, anchor_local_pose, _, _, _) = *local_map.get(&anchor_orig_id)?;
     let anchor_world_pose = Pose3D {
         t: v3_add(parent_pose.t, parent_pose.q.rot_vec(anchor_local_pose.t)),
         q: parent_pose.q.mul(anchor_local_pose.q).normalized(),
@@ -6817,7 +6825,7 @@ fn flatten_flexible_sub<'a>(
     // grounded (`inner.fixed`) parts locked rigidly to the sub-assembly anchor WITH their true
     // relative 3D orientation `q_rel0 = anchor_local_pose.q^-1 * local_pose.q`!
     if !parent_fixed {
-        for (&orig_id, &(flat_id, local_pose, was_fixed, _)) in &local_map {
+        for (&orig_id, &(flat_id, local_pose, was_fixed, _, _)) in &local_map {
             if was_fixed && orig_id != anchor_orig_id {
                 let rel_offset = anchor_local_pose
                     .q
@@ -6903,12 +6911,12 @@ fn flatten_flexible_sub<'a>(
         }
     }
 
-    // Propagate internal mates into the parent constraint solver
+    // Propagate internal mates into the parent constraint solver (remapping anchor frames for nested flexible sub-assemblies)
     for m in &sub.mates {
         if m.suppressed {
             continue;
         }
-        let (Some(&(flat_a, _, _, _)), Some(&(flat_b, _, _, _))) =
+        let (Some(&(flat_a, _, _, _, nested_anc_a)), Some(&(flat_b, _, _, _, nested_anc_b))) =
             (local_map.get(&m.comp_a), local_map.get(&m.comp_b))
         else {
             continue;
@@ -6920,15 +6928,30 @@ fn flatten_flexible_sub<'a>(
         let mut remapped = m.clone();
         remapped.id = mate_id;
         remapped.name = format!("{name_prefix} / {}", m.name);
+        let default_ax = mate_default_axis(&remapped.kind);
         remapped.comp_a = flat_a;
+        if let Some(anc_pose_a) = nested_anc_a {
+            remapped.anchor_a = Some(remap_anchor_to_local(
+                remapped.anchor_a,
+                default_ax,
+                anc_pose_a,
+            ));
+        }
         remapped.comp_b = flat_b;
+        if let Some(anc_pose_b) = nested_anc_b {
+            remapped.anchor_b = Some(remap_anchor_to_local(
+                remapped.anchor_b,
+                default_ax,
+                anc_pose_b,
+            ));
+        }
         ctx.mates.push((mate_idx, remapped));
     }
 
     // Propagate internal patterns of the flexible sub-assembly (tagged with `depth + 1` so child
     // patterns execute BEFORE parent patterns, multiplying patterned instances cleanly!)
     for pat in &sub.patterns {
-        if let Some(&(_, _, _, pat_tag_src)) = local_map.get(&pat.source_component_id()) {
+        if let Some(&(_, _, _, pat_tag_src, _)) = local_map.get(&pat.source_component_id()) {
             let remapped = remap_pattern_source(pat, pat_tag_src);
             let world_pat = transform_pattern_world(&remapped, parent_pose);
             ctx.propagated_patterns.push((

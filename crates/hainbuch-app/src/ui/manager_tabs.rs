@@ -1586,40 +1586,54 @@ pub fn draw_dimxpert_manager_contents(
                                     let is_sel = chk
                                         .face_id
                                         .is_some_and(|fid| selection.selected_faces.contains(&fid));
+                                    let detail_clean =
+                                        crate::workspaces::sanitize_ui_text(&chk.detail_de);
                                     let resp = ui
                                         .selectable_label(is_sel, RichText::new(tag).small().strong())
-                                        .on_hover_text(&chk.detail_de);
+                                        .on_hover_text(detail_clean);
                                     if resp.clicked() {
                                         if let Some(fid) = chk.face_id {
                                             action = DimXpertAction::FocusFace(fid);
                                         }
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.3}/{:.3}",
-                                            chk.measured_mm, chk.tolerance_mm
-                                        ))
-                                        .small(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:+.3}", chk.margin_mm))
-                                            .small()
-                                            .color(if chk.margin_mm >= 0.0 {
-                                                CAD_GREEN
-                                            } else {
-                                                HAINBUCH_RED
-                                            }),
-                                    );
-                                    if chk.passed {
+                                    if chk.status == hainbuch_core::metrology::MetrologyStatus::NotVerified {
+                                        ui.label(
+                                            RichText::new(format!("N/V/{:.3}", chk.tolerance_mm))
+                                                .small(),
+                                        );
+                                        ui.label(RichText::new("-").small().color(CAD_AMBER));
                                         ui.colored_label(
-                                            CAD_GREEN,
-                                            RichText::new("PASS").small().strong(),
+                                            CAD_AMBER,
+                                            RichText::new("N/V").small().strong(),
                                         );
                                     } else {
-                                        ui.colored_label(
-                                            HAINBUCH_RED,
-                                            RichText::new("FAIL").small().strong(),
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.3}/{:.3}",
+                                                chk.measured_mm, chk.tolerance_mm
+                                            ))
+                                            .small(),
                                         );
+                                        ui.label(
+                                            RichText::new(format!("{:+.3}", chk.margin_mm))
+                                                .small()
+                                                .color(if chk.margin_mm >= 0.0 {
+                                                    CAD_GREEN
+                                                } else {
+                                                    HAINBUCH_RED
+                                                }),
+                                        );
+                                        if chk.passed {
+                                            ui.colored_label(
+                                                CAD_GREEN,
+                                                RichText::new("PASS").small().strong(),
+                                            );
+                                        } else {
+                                            ui.colored_label(
+                                                HAINBUCH_RED,
+                                                RichText::new("FAIL").small().strong(),
+                                            );
+                                        }
                                     }
                                     ui.end_row();
                                 }

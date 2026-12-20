@@ -46,9 +46,11 @@ const MAX_LINE_BYTES: u64 = 8192;
 const MAX_HEADERS: usize = 100;
 const MAX_ACTIVE_CONNS: usize = 64;
 const MAX_ACTIVE_FEM: usize = 2;
+const MAX_ACTIVE_CAM: usize = 2;
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_FEM: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_CAM: AtomicUsize = AtomicUsize::new(0);
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// RAII private (`0o700` on Unix) temporary directory removed automatically on drop.
@@ -218,6 +220,26 @@ impl Drop for FemGuard {
     }
 }
 
+struct CamGuard;
+
+impl CamGuard {
+    fn try_enter() -> Option<Self> {
+        let prev = ACTIVE_CAM.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_ACTIVE_CAM {
+            ACTIVE_CAM.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for CamGuard {
+    fn drop(&mut self) {
+        ACTIVE_CAM.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn is_allowed_local_origin(origin: &str, port: u16) -> bool {
     let trimmed = origin.trim().trim_end_matches('/');
     trimmed.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
@@ -330,6 +352,41 @@ fn sanitize_fem_config(cfg: &mut FemConfig) -> Result<(), &'static str> {
     cfg.grid_resolution = cfg.grid_resolution.clamp(4, 24);
     if !cfg.force_n.iter().all(|v| v.is_finite()) {
         return Err("force_n enthaelt ungueltige nicht-endliche Werte (NaN/Inf)");
+    }
+    Ok(())
+}
+
+fn sanitize_cam_config(cfg: &mut CamConfig) -> Result<(), &'static str> {
+    if !cfg.stock_allowance_mm.is_finite()
+        || !cfg.stepdown_mm.is_finite()
+        || !cfg.stepover_ratio.is_finite()
+        || !cfg.safe_z_mm.is_finite()
+    {
+        return Err("CAM-Konfiguration enthaelt nicht-endliche Werte (NaN/Inf)");
+    }
+    cfg.stock_allowance_mm = cfg.stock_allowance_mm.clamp(0.0, 50.0);
+    cfg.stepdown_mm = cfg.stepdown_mm.clamp(0.1, 50.0);
+    cfg.stepover_ratio = cfg.stepover_ratio.clamp(0.05, 0.95);
+    cfg.safe_z_mm = cfg.safe_z_mm.clamp(5.0, 500.0);
+    if cfg.fixtures.len() > 64 {
+        return Err("Maximal 64 Spannmittel-Fixtures pro CAM-Anfrage zulaessig");
+    }
+    for f in &cfg.fixtures {
+        if !f.min_cad.iter().all(|v| v.is_finite()) || !f.max_cad.iter().all(|v| v.is_finite()) {
+            return Err("Fixture-Koordinaten muessen endlich sein");
+        }
+    }
+    let env = &cfg.machine_envelope;
+    if ![
+        env.x_min, env.x_max, env.y_min, env.y_max, env.z_min, env.z_max,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || env.x_min >= env.x_max
+        || env.y_min >= env.y_max
+        || env.z_min >= env.z_max
+    {
+        return Err("Ungueltiger Maschinen-Arbeitsraum in CamConfig");
     }
     Ok(())
 }
@@ -2553,7 +2610,17 @@ fn handle_client_with_timeout_and_token(
         }
         // ===== Phase 5c: CAM & CNC G-Code =====
         ("POST", "/api/cam/generate") => {
-            let cfg: CamConfig = if body.is_empty() {
+            let Some(_cam_guard) = CamGuard::try_enter() else {
+                json_error(
+                    &mut stream,
+                    co,
+                    "429 Too Many Requests",
+                    "cam_busy",
+                    "Zu viele gleichzeitige CAM-Berechnungen aktiv",
+                );
+                return;
+            };
+            let mut cfg: CamConfig = if body.is_empty() {
                 CamConfig::default()
             } else {
                 match serde_json::from_slice(&body) {
@@ -2570,6 +2637,16 @@ fn handle_client_with_timeout_and_token(
                     }
                 }
             };
+            if let Err(msg) = sanitize_cam_config(&mut cfg) {
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_cam_config",
+                    msg,
+                );
+                return;
+            }
             let (rev, cam_seq, doc, mesh, mp) = {
                 let mut guard = lock_state(&state);
                 guard.cam_seq += 1;

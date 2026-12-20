@@ -1730,9 +1730,9 @@ pub fn tool_definitions() -> Value {
                     "verify_step_roundtrip": { "type": "boolean", "default": false },
                     "step_volume_tolerance_pct": { "type": "number", "default": 0.5 },
                     "iso286_fit": { "type": "object", "description": "{ nominal_dia_mm, hole_zone, shaft_zone, expected_fit_kind? }" },
-                    "fem_static": { "type": "object", "description": "{ fixed_side?, load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
-                    "fem_thermal": { "type": "object", "description": "{ cold_side?, hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
-                    "fem_buckling": { "type": "object", "description": "{ fixed_side?, load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" }
+                    "fem_static": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or BottomY|TopY|LeftX|RightX|BackZ|FrontZ), load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
+                    "fem_thermal": { "type": "object", "description": "{ cold_side? (bottom|top|left|right|back|front or PascalCase), hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
+                    "fem_buckling": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or PascalCase), load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" }
                 }
             }
         }),
@@ -1759,6 +1759,10 @@ pub fn tool_definitions() -> Value {
                     "radial_cutting_force_n": { "type": "number", "default": 2500.0, "description": "Radial cutting load in N" },
                     "axial_cutting_force_n": { "type": "number", "default": 1200.0, "description": "Axial cutting load in N" },
                     "cutting_overhang_mm": { "type": "number", "default": 65.0, "description": "Workpiece cutting overhang from nose face in mm" },
+                    "workpiece_dia_mm": { "type": "number", "default": 40.0, "description": "Clamped workpiece outer diameter in mm" },
+                    "cone_contact_length_mm": { "type": "number", "default": 45.0, "description": "Axial clamping cone contact length in mm" },
+                    "segment_mass_kg": { "type": "number", "default": 0.36, "description": "Individual clamping segment mass in kg for centrifugal loss" },
+                    "segment_cg_radius_mm": { "type": "number", "default": 42.0, "description": "Clamping segment center-of-gravity radius in mm" },
                     "target_max_runout_um": { "type": "number", "default": 10.0, "description": "Target maximum P99 workpiece TIR runout in um" },
                     "max_allowed_gap_um": { "type": "number", "default": 5.0, "description": "Maximum allowed bolted flange joint gap opening ('Klaffen') in um" },
                     "sample_count": { "type": "integer", "default": 128, "minimum": 32, "maximum": 512, "description": "Halton quasi-Monte-Carlo sample count (clamped 32..512)" },
@@ -1781,6 +1785,9 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "auto_defeature": { "type": "boolean", "default": true, "description": "Automatically suppress cosmetic engravings, threads, knurls, and small chamfers/fillets before CalculiX meshing" },
+                    "suppress_engravings": { "type": "boolean", "default": true, "description": "Suppress TextEngrave features during auto-defeaturing" },
+                    "suppress_threads": { "type": "boolean", "default": true, "description": "Suppress Thread/3D helical thread features during auto-defeaturing" },
+                    "suppress_knurls": { "type": "boolean", "default": true, "description": "Suppress Knurl features during auto-defeaturing" },
                     "max_chamfer_fillet_mm": { "type": "number", "default": 1.5, "description": "Maximum non-functional chamfer/fillet size in mm suppressed during auto-defeaturing" },
                     "grid_resolution": { "type": "integer", "default": 8, "minimum": 4, "maximum": 20, "description": "3D tetrahedral mesh resolution for CalculiX .inp export (clamped 4..20)" },
                     "include_bolt_pretension": { "type": "boolean", "default": true, "description": "Include *PRE-TENSION SECTION cards in CalculiX .inp export" },
@@ -1857,6 +1864,13 @@ pub fn tool_definitions() -> Value {
                     },
                     "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm file for action='apply_tolerances'" },
                     "axial_draw_force_n": { "type": "number", "description": "Optional axial draw force override in N for action='apply_tolerances'" },
+                    "cone_half_angle_deg": { "type": "number", "description": "Optional clamping cone half-angle in degrees for action='apply_tolerances'" },
+                    "cone_friction_mu": { "type": "number", "description": "Optional cone friction coefficient mu for action='apply_tolerances'" },
+                    "radial_cutting_force_n": { "type": "number", "description": "Optional radial cutting force in N for action='apply_tolerances'" },
+                    "axial_cutting_force_n": { "type": "number", "description": "Optional axial cutting force in N for action='apply_tolerances'" },
+                    "cutting_overhang_mm": { "type": "number", "description": "Optional workpiece cutting overhang in mm for action='apply_tolerances'" },
+                    "target_max_runout_um": { "type": "number", "description": "Optional target P99 TIR limit in um for action='apply_tolerances'" },
+                    "max_allowed_gap_um": { "type": "number", "description": "Optional maximum allowed bolted-joint gap opening in um for action='apply_tolerances'" },
                     "sample_count": { "type": "integer", "default": 128, "minimum": 32, "maximum": 512, "description": "Halton QMC sample count for action='apply_tolerances'" }
                 }
             }

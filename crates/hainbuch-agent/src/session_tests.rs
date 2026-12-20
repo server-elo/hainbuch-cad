@@ -2492,3 +2492,58 @@ fn mcp_cad_tolerance_scan_runs_live_ccx_when_installed() {
         assert!(ws.join("fem/live_full.inp").is_file());
     }
 }
+
+#[test]
+fn regression_verify_lowercase_boundary_side_pmi_drawing_sync_and_measure_mode_strictness() {
+    let mut sess = AgentSession::new_sample_flange();
+
+    // 1. cad_verify_engineering accepts lowercase BoundarySide ("bottom", "top")
+    let ver = sess.call_tool(
+        "cad_verify_engineering",
+        &json!({
+            "fem_static": {
+                "fixed_side": "bottom",
+                "load_side": "top",
+                "force_n": [0.0, -500.0, 0.0],
+                "min_safety_factor": 1.0,
+                "grid_resolution": 5
+            }
+        }),
+    );
+    assert!(
+        !ver.is_error,
+        "lowercase BoundarySide must deserialize cleanly: {}",
+        ver.payload
+    );
+
+    // 2. Native 3D PMI GD&T from optimize(apply_tolerances) propagates into cad_drawing_annotate
+    let opt = sess.call_tool(
+        "cad_optimize_part",
+        &json!({ "action": "apply_tolerances", "sample_count": 32 }),
+    );
+    assert!(!opt.is_error, "apply_tolerances failed: {}", opt.payload);
+    let pmi_cnt = sess.doc.pmi_gdt.len();
+    assert!(pmi_cnt > 0);
+    let ann = sess.call_tool("cad_drawing_annotate", &json!({}));
+    assert!(!ann.is_error);
+    assert_eq!(
+        ann.payload["gdt_callouts_count"].as_u64(),
+        Some(pmi_cnt as u64),
+        "cad_drawing_annotate must preserve doc.pmi_gdt via DrawingDocument::for_part"
+    );
+
+    // 3. cad_measure strictly validates explicit mode & non-string enum args
+    let bad_mode = sess.call_tool(
+        "cad_measure",
+        &json!({ "mode": "face_to_face", "face_a": 1 }),
+    );
+    assert!(
+        bad_mode.is_error,
+        "explicit face_to_face with only face_a must error instead of falling through"
+    );
+    let bad_axis = sess.call_tool(
+        "cad_measure",
+        &json!({ "mode": "mass_inertia_balancing", "axis": 123 }),
+    );
+    assert!(bad_axis.is_error, "non-string balancing axis must error");
+}

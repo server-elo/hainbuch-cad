@@ -11,7 +11,9 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
 };
 use crate::ui::CenterMode;
-use crate::workspaces::{draw_studio_header, studio_card, StudioNavAction};
+use crate::workspaces::{
+    draw_studio_header, sanitize_ui_text, studio_card, LabTempDir, StudioNavAction,
+};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::openfoam::{
     compute_kss_windage_analysis, export_openfoam_case, find_openfoam_binary,
@@ -20,6 +22,7 @@ use hainbuch_core::openfoam::{
 };
 use hainbuch_core::PartDocument;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OpenFoamFluidChoice {
@@ -53,6 +56,7 @@ pub struct OpenFoamLabState {
     pub last_export_report: Option<OpenFoamExportReport>,
     pub last_solve_result: Option<OpenFoamSolveResult>,
     pub last_error: Option<String>,
+    live_temp_dir: Option<Arc<LabTempDir>>,
     openfoam_binary_cached: Option<Option<PathBuf>>,
 }
 
@@ -69,6 +73,7 @@ impl Default for OpenFoamLabState {
             last_export_report: None,
             last_solve_result: None,
             last_error: None,
+            live_temp_dir: None,
             openfoam_binary_cached: None,
         }
     }
@@ -112,6 +117,13 @@ impl OpenFoamLabState {
         self.last_export_report = None;
         self.last_solve_result = None;
         self.last_error = None;
+        self.live_temp_dir = None;
+    }
+
+    pub fn reset_for_new_document(&mut self) {
+        self.clear_results();
+        self.cfg = OpenFoamConfig::default();
+        self.fluid_choice = OpenFoamFluidChoice::Emulsion5Pct;
     }
 }
 
@@ -196,9 +208,6 @@ pub fn ui_openfoam_lab(
         });
 
     ui.add_space(10.0);
-
-    // Compute live KSS & Windage scorecard instantaneously
-    let quick = compute_kss_windage_analysis(&state.cfg);
 
     ui.columns(2, |cols| {
         // Left Column: Compact Inputs, Auto-Detection, and Export / Solve Actions
@@ -486,6 +495,11 @@ pub fn ui_openfoam_lab(
             }
         });
 
+        // Sync fluid & compute live KSS & Windage scorecard AFTER left-column input widgets so
+        // edits and "Aus aktuellem Bauteil erkennen" reflect immediately on the same frame.
+        state.sync_fluid_to_cfg();
+        let quick = compute_kss_windage_analysis(&state.cfg);
+
         // Right Column: Live KSS & Windage Scorecard + Case/Solver Output
         studio_card(&mut cols[1], "Live KSS- & Windage-Scorecard", |ui| {
             let (v_bg, v_col) = if quick.chip_ingress_risk {
@@ -505,7 +519,10 @@ pub fn ui_openfoam_lab(
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.colored_label(v_col, RichText::new(&quick.verdict_de).strong());
+                    ui.colored_label(
+                        v_col,
+                        RichText::new(sanitize_ui_text(&quick.verdict_de)).strong(),
+                    );
                     ui.add_space(4.0);
                     let frac = (quick.chip_evacuation_score / 100.0).clamp(0.0, 1.0) as f32;
                     ui.add(
@@ -525,7 +542,11 @@ pub fn ui_openfoam_lab(
                 .spacing([14.0, 5.0])
                 .show(ui, |ui| {
                     ui.strong("Reynoldszahl / Regime:");
-                    ui.label(format!("{:.0} ({})", quick.reynolds_bore, quick.flow_regime));
+                    ui.label(format!(
+                        "{:.0} ({})",
+                        quick.reynolds_bore,
+                        sanitize_ui_text(&quick.flow_regime)
+                    ));
                     ui.end_row();
 
                     ui.strong("Strahlgeschwindigkeit:");
@@ -601,7 +622,7 @@ pub fn ui_openfoam_lab(
                 ui.add_space(4.0);
                 ui.strong(RichText::new("Ingenieur-Empfehlungen:").color(CAD_NAVY));
                 for rec in &quick.recommendations_de {
-                    ui.label(RichText::new(format!("- {rec}")).small());
+                    ui.label(RichText::new(format!("- {}", sanitize_ui_text(rec))).small());
                 }
             }
         });
@@ -613,7 +634,10 @@ pub fn ui_openfoam_lab(
             cols[1].add_space(10.0);
             studio_card(&mut cols[1], "OpenFOAM Export- & Solver-Protokoll", |ui| {
                 if let Some(ref err) = state.last_error {
-                    ui.colored_label(HAINBUCH_RED, RichText::new(err).strong().small());
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new(sanitize_ui_text(err)).strong().small(),
+                    );
                     ui.add_space(4.0);
                 }
                 if let Some(ref rep) = state.last_export_report {
@@ -695,12 +719,17 @@ pub fn ui_openfoam_lab(
 }
 
 fn run_live_openfoam(state: &mut OpenFoamLabState, doc: &PartDocument, status_toast: &mut String) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let case_dir =
-        std::env::temp_dir().join(format!("hainbuch_of_live_{}_{}", std::process::id(), nanos));
+    let temp_dir = match LabTempDir::new("of_live") {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            let msg = format!("OpenFOAM Temp-Ordner konnte nicht angelegt werden: {e}");
+            *status_toast = msg.clone();
+            state.last_error = Some(msg);
+            return;
+        }
+    };
+    let case_dir = temp_dir.path().to_path_buf();
+    state.live_temp_dir = Some(temp_dir);
     match export_openfoam_case(doc, &state.cfg, &case_dir) {
         Ok(rep) => {
             state.last_export_report = Some(rep);

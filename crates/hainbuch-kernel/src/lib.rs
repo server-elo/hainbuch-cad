@@ -1544,6 +1544,7 @@ impl RenderMesh {
         let mut welded_coords: Vec<DVec3> = Vec::with_capacity(vertex_count);
         let mut next_in_cell: Vec<u32> = Vec::with_capacity(vertex_count);
         let mut vert_to_welded: Vec<u32> = Vec::with_capacity(vertex_count);
+        let mut out_of_range_verts = 0usize;
 
         for p in &self.positions {
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
@@ -1552,6 +1553,7 @@ impl RenderMesh {
             }
             let pt = DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
             if pt.x.abs() > 1e11 || pt.y.abs() > 1e11 || pt.z.abs() > 1e11 {
+                out_of_range_verts += 1;
                 vert_to_welded.push(u32::MAX);
                 continue;
             }
@@ -1594,6 +1596,7 @@ impl RenderMesh {
         let ref_pt = if bmin.is_finite() { bmin } else { DVec3::ZERO };
 
         let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangle_count * 2);
+        let mut valid_edge_tris = 0usize;
         let mut degenerate_triangle_count = 0usize;
         let mut invalid_index_tris = 0usize;
         let mut min_angle_deg = f64::INFINITY;
@@ -1644,6 +1647,7 @@ impl RenderMesh {
                 continue;
             }
 
+            valid_edge_tris += 1;
             for (u, v) in [(w0, w1), (w1, w2), (w2, w0)] {
                 let key = if u < v { (u, v) } else { (v, u) };
                 *edge_counts.entry(key).or_insert(0) += 1;
@@ -1687,6 +1691,11 @@ impl RenderMesh {
             }
         }
 
+        if out_of_range_verts > 0 {
+            issues.push(format!(
+                "{out_of_range_verts} vertex/vertices exceeded safe coordinate range (|coord| > 1e11 mm)"
+            ));
+        }
         if invalid_index_tris > 0 {
             issues.push(format!(
                 "{invalid_index_tris} triangle(s) had out-of-bounds vertex indices"
@@ -1703,8 +1712,13 @@ impl RenderMesh {
             }
         }
 
-        let watertight =
-            triangle_count >= 4 && boundary_edge_count == 0 && non_manifold_edge_count == 0;
+        let watertight = valid_edge_tris >= 4
+            && !edge_counts.is_empty()
+            && boundary_edge_count == 0
+            && non_manifold_edge_count == 0
+            && non_finite_verts == 0
+            && invalid_index_tris == 0
+            && out_of_range_verts == 0;
 
         let mesh_volume_mm3 = if signed_vol6.is_finite() {
             (signed_vol6 / 6.0).abs()
@@ -1767,6 +1781,7 @@ impl RenderMesh {
 
         let grade = if !watertight
             || non_finite_verts > 0
+            || out_of_range_verts > 0
             || invalid_index_tris > 0
             || brep_volume_error_pct.is_some_and(|e| e > 5.0)
         {
@@ -3179,10 +3194,10 @@ impl BrepSolid {
         deflection: f64,
     ) -> Result<(), KernelError> {
         use std::fmt::Write as _;
-        if !deflection.is_finite() || deflection <= 1e-5 {
+        if !deflection.is_finite() || deflection <= 1e-5 || deflection > 1e6 {
             return Err(KernelError {
                 code: KernelErrorCode::InvalidInput,
-                message: "OBJ export deflection must be finite and > 1e-5 mm".to_string(),
+                message: "OBJ export deflection must be finite and in (1e-5, 1e6] mm".to_string(),
             });
         }
         let angular = (deflection * 3.0).clamp(0.08, 0.25);
@@ -3232,10 +3247,10 @@ impl BrepSolid {
         path: &Path,
         deflection: f64,
     ) -> Result<(), KernelError> {
-        if !deflection.is_finite() || deflection <= 1e-5 {
+        if !deflection.is_finite() || deflection <= 1e-5 || deflection > 1e6 {
             return Err(KernelError {
                 code: KernelErrorCode::InvalidInput,
-                message: "glTF export deflection must be finite and > 1e-5 mm".to_string(),
+                message: "glTF export deflection must be finite and in (1e-5, 1e6] mm".to_string(),
             });
         }
         let angular = (deflection * 3.0).clamp(0.08, 0.25);
@@ -8690,5 +8705,39 @@ mod tests {
             .export_gltf_with_deflection(&gltf_coarse, -0.1)
             .expect_err("negative deflection must fail");
         assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        let err = cyl
+            .export_obj_with_deflection(&obj_coarse, 2.0e6)
+            .expect_err("excessive deflection must fail with InvalidInput");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn audit_mesh_quality_rejects_degenerate_and_oob_meshes_as_non_watertight_defective() {
+        // Mesh with 4 out-of-bounds triangles must NEVER be reported watertight
+        let bad_mesh = RenderMesh {
+            positions: vec![[0.0, 0.0, 0.0]; 3],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            indices: vec![0, 1, 99, 0, 1, 99, 0, 1, 99, 0, 1, 99],
+            ..Default::default()
+        };
+        let rep = bad_mesh.audit_mesh_quality(None);
+        assert!(!rep.watertight);
+        assert_eq!(rep.grade, MeshQualityGrade::Defective);
+
+        // Mesh with |coord| > 1e11 vertices must be Defective & non-watertight
+        let huge_mesh = RenderMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0e12, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2],
+            ..Default::default()
+        };
+        let rep_huge = huge_mesh.audit_mesh_quality(None);
+        assert!(!rep_huge.watertight);
+        assert_eq!(rep_huge.grade, MeshQualityGrade::Defective);
     }
 }

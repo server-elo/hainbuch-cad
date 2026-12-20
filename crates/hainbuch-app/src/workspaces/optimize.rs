@@ -13,7 +13,7 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::ui::CenterMode;
-use crate::workspaces::{draw_studio_header, studio_card, StudioNavAction};
+use crate::workspaces::{draw_studio_header, sanitize_ui_text, studio_card, StudioNavAction};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::BalancingAxis;
 use hainbuch_core::optimizer::{
@@ -70,6 +70,7 @@ impl OptimizeLabState {
         if self.synced_mesh_rev == ctrl.mesh_revision && self.synced_doc_name == ctrl.doc.name {
             return;
         }
+        let doc_changed = self.synced_doc_name != ctrl.doc.name;
         self.selected_material = ctrl.doc.material;
         self.param_drafts = ctrl
             .doc
@@ -85,16 +86,20 @@ impl OptimizeLabState {
                 (p.name.clone(), val, p.unit.clone())
             })
             .collect();
-        // Auto-suggest a sensible KSS bolt-circle diameter inside the active part's outer diameter
-        let dx = (ctrl.mass_props.bbox_max[0] - ctrl.mass_props.bbox_min[0]).abs();
-        let dz = (ctrl.mass_props.bbox_max[2] - ctrl.mass_props.bbox_min[2]).abs();
-        let outer_d = dx.max(dz);
-        if outer_d.is_finite() && outer_d > 20.0 {
-            self.kss_bcd_mm = (outer_d * 0.68).clamp(12.0, outer_d - 12.0).round();
-        }
-        let dy = (ctrl.mass_props.bbox_max[1] - ctrl.mass_props.bbox_min[1]).abs();
-        if dy.is_finite() && dy > 10.0 {
-            self.kss_depth_mm = (dy * 0.65).clamp(5.0, dy).round();
+        // Auto-suggest KSS bolt-circle diameter & depth only when switching documents (never clobber
+        // user-edited values or OpenFOAM -> Optimize handoff parameters on post-mutation resyncs).
+        if doc_changed {
+            let dx = (ctrl.mass_props.bbox_max[0] - ctrl.mass_props.bbox_min[0]).abs();
+            let dz = (ctrl.mass_props.bbox_max[2] - ctrl.mass_props.bbox_min[2]).abs();
+            let outer_d = dx.max(dz);
+            if outer_d.is_finite() && outer_d > 20.0 {
+                let max_bcd = (outer_d - 12.0).max(12.0);
+                self.kss_bcd_mm = (outer_d * 0.68).clamp(12.0, max_bcd).round();
+            }
+            let dy = (ctrl.mass_props.bbox_max[1] - ctrl.mass_props.bbox_min[1]).abs();
+            if dy.is_finite() && dy > 10.0 {
+                self.kss_depth_mm = (dy * 0.65).clamp(5.0, dy).round();
+            }
         }
         self.synced_mesh_rev = ctrl.mesh_revision;
         self.synced_doc_name = ctrl.doc.name.clone();
@@ -110,6 +115,7 @@ impl OptimizeLabState {
         self.last_result = None;
         self.last_error = None;
         self.synced_mesh_rev = u64::MAX;
+        self.synced_doc_name.clear();
     }
 }
 
@@ -497,7 +503,10 @@ pub fn ui_optimize_lab(
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
-                            ui.colored_label(HAINBUCH_RED, RichText::new(err).strong().small());
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(sanitize_ui_text(err)).strong().small(),
+                            );
                         });
                     ui.add_space(6.0);
                 }
@@ -539,7 +548,11 @@ pub fn ui_optimize_lab(
                                     );
                                 }
                             });
-                            ui.label(RichText::new(&res.summary_de).small().color(CAD_NAVY));
+                            ui.label(
+                                RichText::new(sanitize_ui_text(&res.summary_de))
+                                    .small()
+                                    .color(CAD_NAVY),
+                            );
                         });
 
                     ui.add_space(10.0);
@@ -574,8 +587,8 @@ pub fn ui_optimize_lab(
                                 DeltaGoal::LowerIsBetter,
                             );
 
-                            // Wuchtguete G with grade labels
-                            ui.strong("Wuchtguete G [mm/s]");
+                            // Wuchtguete G_stat and 2-plane G_dyn with grade labels
+                            ui.strong("Wuchtguete G_stat [mm/s]");
                             ui.label(format!("{:.3} ({})", b.balancing_g_mm_s, b.balancing_grade));
                             ui.label(
                                 RichText::new(format!(
@@ -588,6 +601,15 @@ pub fn ui_optimize_lab(
                             let dg_col = delta_color(dg, DeltaGoal::LowerIsBetter);
                             ui.colored_label(dg_col, RichText::new(format!("{dg:+.3}")).strong());
                             ui.end_row();
+
+                            delta_row_f64(
+                                ui,
+                                "2-Ebenen G_dyn [mm/s]",
+                                b.dynamic_g_mm_s,
+                                a.dynamic_g_mm_s,
+                                3,
+                                DeltaGoal::LowerIsBetter,
+                            );
 
                             delta_row_f64(
                                 ui,
@@ -655,7 +677,9 @@ pub fn ui_optimize_lab(
                         ui.add_space(4.0);
                         ui.strong(RichText::new("Details:").color(CAD_NAVY));
                         for line in &res.details_de {
-                            ui.label(RichText::new(format!("- {line}")).small());
+                            ui.label(
+                                RichText::new(format!("- {}", sanitize_ui_text(line))).small(),
+                            );
                         }
                     }
 
@@ -775,5 +799,40 @@ mod tests {
                 assert_eq!(act, OptimizeAction::None);
             });
         });
+    }
+
+    #[test]
+    fn optimize_sync_handles_22mm_part_without_clamp_panic_and_sanitizes_ui_text() {
+        let mut doc = PartDocument::empty("SmallShaft_22mm");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 11.0, false); // Ø22 mm -> 20.0 < D < 24.0
+        let sk_id = doc.push_feature(
+            "Skizze",
+            hainbuch_core::FeatureKind::Sketch {
+                plane: hainbuch_core::PlaneRef::new(hainbuch_core::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Welle",
+            hainbuch_core::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let ctrl = DocumentController::new(doc);
+        let mut state = OptimizeLabState::default();
+        state.sync_from_controller(&ctrl);
+        assert!(state.kss_bcd_mm.is_finite() && state.kss_bcd_mm >= 12.0);
+
+        let clean = sanitize_ui_text("G 12.0 → 0.4 — ΔTIR ≤ 5 µm, Re ≥ 4000");
+        assert!(
+            clean.chars().all(|c| (c as u32) <= 0x00FF),
+            "Sanitized UI text must contain only Latin-1/ASCII: {clean}"
+        );
+        assert!(clean.contains("->") && clean.contains("<=") && clean.contains(">="));
     }
 }

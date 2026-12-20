@@ -22,6 +22,86 @@ use metrology::MetrologyLabState;
 use openfoam_lab::OpenFoamLabState;
 use optimize::OptimizeLabState;
 use parameters::ParametersWorkspaceState;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static LAB_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Exclusive `0o700` temporary working directory for live Desktop Lab solvers (`CalculiX` / `OpenFOAM`),
+/// automatically removed when dropped (on next solve, document switch, or app exit).
+#[derive(Debug)]
+pub struct LabTempDir {
+    path: PathBuf,
+}
+
+impl LabTempDir {
+    pub fn new(prefix: &str) -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = LAB_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("hainbuch_{prefix}_{pid}_{seq}_{nanos:09}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&candidate) {
+                    Ok(()) => return Ok(Self { path: candidate }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Ok(Self { path: candidate }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Konnte kein eindeutiges privates Temp-Verzeichnis anlegen",
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LabTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Sanitizes core-generated strings to Windows-safe ASCII + Latin-1 (`<= U+00FF`) so
+/// egui default fonts never render missing-glyph boxes (`□`) for arrows, dashes, or math symbols.
+pub fn sanitize_ui_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\u{2192}' => out.push_str("->"),
+            '\u{2190}' => out.push_str("<-"),
+            '\u{2014}' | '\u{2013}' | '\u{2212}' => out.push('-'),
+            '\u{2264}' => out.push_str("<="),
+            '\u{2265}' => out.push_str(">="),
+            '\u{0394}' => out.push('d'),
+            '\u{2026}' => out.push_str("..."),
+            '\u{221D}' => out.push_str("~="),
+            c if (c as u32) <= 0x00FF => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
 
 #[derive(Default)]
 pub struct EngineeringWorkspaces {

@@ -286,6 +286,13 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
     let explicit_mode = flag_val(args, "--mode");
     let mode = match (explicit_mode, run_ccx) {
         (Some("export_calculix"), true) => "run_calculix",
+        (Some("scan"), true) => "full",
+        (Some("defeature_preview"), true) => {
+            return ToolResult::err(
+                "Incompatible flags: '--run-ccx' cannot be combined with '--mode defeature_preview' (use '--mode full' or '--mode run_calculix')",
+                json!({}),
+            );
+        }
         (Some(m), _) => m,
         (None, true) => "full",
         (None, false) if calculix_out.is_some() => "full",
@@ -442,7 +449,11 @@ fn print_openfoam_human(payload: &Value) {
         .get("part_name")
         .and_then(|v| v.as_str())
         .unwrap_or("Part");
-    let quick = payload.get("quick_analysis").unwrap_or(payload);
+    let report = payload.get("export_report").unwrap_or(payload);
+    let quick = report
+        .get("quick_analysis")
+        .or_else(|| payload.get("quick_analysis"))
+        .unwrap_or(payload);
 
     let fluid = quick
         .get("fluid_name")
@@ -504,17 +515,47 @@ fn print_openfoam_human(payload: &Value) {
         "Seal & Windage : gap leakage={leak:.2} ml/min (ingress_risk={ingress}) | windage={wind_w:.1} W ({wind_nm:.3} Nm)"
     );
     println!("Score / Verdict: {score:.0}/100 — {verdict}");
-    if let Some(case_dir) = payload.get("case_dir").and_then(|v| v.as_str()) {
-        let tris = payload
+    if let Some(case_dir) = report
+        .get("case_dir")
+        .or_else(|| payload.get("case_dir"))
+        .and_then(|v| v.as_str())
+    {
+        let tris = report
             .get("stl_triangle_count")
+            .or_else(|| payload.get("stl_triangle_count"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let nfiles = payload
+        let nfiles = report
             .get("files_written")
+            .or_else(|| payload.get("files_written"))
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
         println!("Exported Case  : {case_dir} ({nfiles} files, {tris} STL triangles)");
+    }
+    let solve = payload.get("solve_result").unwrap_or(payload);
+    if let Some(exit_code) = solve.get("exit_code").and_then(|v| v.as_i64()) {
+        let converged = solve
+            .get("converged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let elapsed_s = solve
+            .get("elapsed_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let dp_str = solve
+            .get("pressure_drop_bar")
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.3} bar"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let tq_str = solve
+            .get("drag_torque_nm")
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.4} Nm"))
+            .unwrap_or_else(|| "n/a".to_string());
+        println!(
+            "OpenFOAM Solve : exit={exit_code} | converged={converged} | elapsed={elapsed_s:.2}s | dP={dp_str} | M_drag={tq_str}"
+        );
     }
 }
 

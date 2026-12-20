@@ -4171,10 +4171,7 @@ impl AgentSession {
         let mut drw_cfg = self
             .last_drawing
             .clone()
-            .unwrap_or_else(|| DrawingDocument {
-                title: self.doc.name.clone(),
-                ..Default::default()
-            });
+            .unwrap_or_else(|| DrawingDocument::for_part(&self.doc));
         if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
             drw_cfg.title = t.to_string();
         }
@@ -4344,6 +4341,7 @@ impl AgentSession {
                 Some("gdt_runout")
             } else if args.get("rpm").is_some()
                 || args.get("axis").is_some()
+                || args.get("axis_origin_mm").is_some()
                 || args.get("target_grade").is_some()
                 || args.get("correction_radius_mm").is_some()
             {
@@ -4360,31 +4358,47 @@ impl AgentSession {
         // Solid-independent metrology modes first (ISO 2768 table lookup & 1D tolerance stack-up)
         match active_metrology_mode {
             Some("iso2768" | "iso_2768" | "general_tolerance") => {
-                let lin_cls = match args.get("linear_class").and_then(|v| v.as_str()) {
-                    Some(s) => match parse_iso2768_linear_class(s) {
-                        Some(c) => c,
+                let lin_cls = match args.get("linear_class") {
+                    None | Some(Value::Null) => Iso2768LinearClass::Medium,
+                    Some(v) => match v.as_str() {
+                        Some(s) => match parse_iso2768_linear_class(s) {
+                            Some(c) => c,
+                            None => {
+                                return ToolResult::err(
+                                    format!(
+                                        "Unknown ISO 2768-1 linear_class '{s}' (valid: f, m, c, v)"
+                                    ),
+                                    json!({ "linear_class": s }),
+                                );
+                            }
+                        },
                         None => {
                             return ToolResult::err(
-                                format!(
-                                    "Unknown ISO 2768-1 linear_class '{s}' (valid: f, m, c, v)"
-                                ),
-                                json!({ "linear_class": s }),
+                                "ISO 2768-1 'linear_class' must be a string (f, m, c, v)",
+                                json!({}),
                             );
                         }
                     },
-                    None => Iso2768LinearClass::Medium,
                 };
-                let geom_cls = match args.get("geom_class").and_then(|v| v.as_str()) {
-                    Some(s) => match parse_iso2768_geom_class(s) {
-                        Some(c) => c,
+                let geom_cls = match args.get("geom_class") {
+                    None | Some(Value::Null) => Iso2768GeomClass::K,
+                    Some(v) => match v.as_str() {
+                        Some(s) => match parse_iso2768_geom_class(s) {
+                            Some(c) => c,
+                            None => {
+                                return ToolResult::err(
+                                    format!("Unknown ISO 2768-2 geom_class '{s}' (valid: H, K, L)"),
+                                    json!({ "geom_class": s }),
+                                );
+                            }
+                        },
                         None => {
                             return ToolResult::err(
-                                format!("Unknown ISO 2768-2 geom_class '{s}' (valid: H, K, L)"),
-                                json!({ "geom_class": s }),
+                                "ISO 2768-2 'geom_class' must be a string (H, K, L)",
+                                json!({}),
                             );
                         }
                     },
-                    None => Iso2768GeomClass::K,
                 };
                 let nominal_mm = match args.get("nominal_mm") {
                     None | Some(Value::Null) => None,
@@ -4514,33 +4528,49 @@ impl AgentSession {
                         }
                     },
                 };
-                let axis = match args.get("axis").and_then(|v| v.as_str()) {
-                    Some(s) => match parse_balancing_axis(s) {
-                        Some(a) => a,
+                let axis = match args.get("axis") {
+                    None | Some(Value::Null) => BalancingAxis::Y,
+                    Some(v) => match v.as_str() {
+                        Some(s) => match parse_balancing_axis(s) {
+                            Some(a) => a,
+                            None => {
+                                return ToolResult::err(
+                                    format!("Unknown balancing axis '{s}' (valid: X, Y, Z)"),
+                                    json!({ "axis": s }),
+                                );
+                            }
+                        },
                         None => {
                             return ToolResult::err(
-                                format!("Unknown balancing axis '{s}' (valid: X, Y, Z)"),
-                                json!({ "axis": s }),
+                                "Balancing 'axis' must be a string (X, Y, Z)",
+                                json!({}),
                             );
                         }
                     },
-                    None => BalancingAxis::Y,
                 };
                 let axis_origin_mm =
                     parse_vec3_opt(args.get("axis_origin_mm")).unwrap_or([0.0, 0.0, 0.0]);
-                let target_grade = match args.get("target_grade").and_then(|v| v.as_str()) {
-                    Some(s) => match parse_iso1940_grade(s) {
-                        Some(g) => g,
+                let target_grade = match args.get("target_grade") {
+                    None | Some(Value::Null) => Iso1940Grade::G2_5,
+                    Some(v) => match v.as_str() {
+                        Some(s) => match parse_iso1940_grade(s) {
+                            Some(g) => g,
+                            None => {
+                                return ToolResult::err(
+                                    format!(
+                                        "Unknown ISO 1940-1 target_grade '{s}' (valid: G0_4/G0.4, G1_0/G1.0, G2_5/G2.5, G6_3/G6.3, G16, G40)"
+                                    ),
+                                    json!({ "target_grade": s }),
+                                );
+                            }
+                        },
                         None => {
                             return ToolResult::err(
-                                format!(
-                                    "Unknown ISO 1940-1 target_grade '{s}' (valid: G0_4/G0.4, G1_0/G1.0, G2_5/G2.5, G6_3/G6.3, G16, G40)"
-                                ),
-                                json!({ "target_grade": s }),
+                                "ISO 1940-1 'target_grade' must be a string (e.g. G2_5)",
+                                json!({}),
                             );
                         }
                     },
-                    None => Iso1940Grade::G2_5,
                 };
                 let correction_radius_mm = match args.get("correction_radius_mm") {
                     None | Some(Value::Null) => None,
@@ -4654,249 +4684,300 @@ impl AgentSession {
             ]
         };
 
+        // Strict validation when caller specifies an explicit geometry mode
+        match explicit_mode.as_deref() {
+            Some("face_to_face") if face_a_id.is_none() || face_b_id.is_none() => {
+                return ToolResult::err(
+                    "cad_measure mode='face_to_face' requires both 'face_a' and 'face_b'",
+                    json!({}),
+                );
+            }
+            Some("edge_to_edge") if edge_a_id.is_none() || edge_b_id.is_none() => {
+                return ToolResult::err(
+                    "cad_measure mode='edge_to_edge' requires both 'edge_a' and 'edge_b'",
+                    json!({}),
+                );
+            }
+            Some("face_to_edge")
+                if face_a_id.or(face_b_id).is_none() || edge_a_id.or(edge_b_id).is_none() =>
+            {
+                return ToolResult::err(
+                    "cad_measure mode='face_to_edge' requires one face (face_a/face_b) and one edge (edge_a/edge_b)",
+                    json!({}),
+                );
+            }
+            Some("single_face") if face_a_id.or(face_b_id).is_none() => {
+                return ToolResult::err(
+                    "cad_measure mode='single_face' requires 'face_a' or 'face_b'",
+                    json!({}),
+                );
+            }
+            Some("single_edge") if edge_a_id.or(edge_b_id).is_none() => {
+                return ToolResult::err(
+                    "cad_measure mode='single_edge' requires 'edge_a' or 'edge_b'",
+                    json!({}),
+                );
+            }
+            _ => {}
+        }
+
         // Case 1: Face-to-Face
-        if let (Some(fa_id), Some(fb_id)) = (face_a_id, face_b_id) {
-            let Some(fa) = mesh.faces.iter().find(|f| f.id == fa_id) else {
-                return ToolResult::err(format!("face_a #{fa_id} not found"), json!({}));
-            };
-            let Some(fb) = mesh.faces.iter().find(|f| f.id == fb_id) else {
-                return ToolResult::err(format!("face_b #{fb_id} not found"), json!({}));
-            };
-            let pa = f64_vec3(fa.centroid);
-            let pb = f64_vec3(fb.centroid);
-            let delta = v3_sub(pb, pa);
-            let centroid_dist = v3_len(delta);
-            let na = v3_norm(f64_vec3(fa.normal));
-            let nb = v3_norm(f64_vec3(fb.normal));
+        let allow_f2f = explicit_mode.as_deref().is_none_or(|m| m == "face_to_face");
+        if allow_f2f {
+            if let (Some(fa_id), Some(fb_id)) = (face_a_id, face_b_id) {
+                let Some(fa) = mesh.faces.iter().find(|f| f.id == fa_id) else {
+                    return ToolResult::err(format!("face_a #{fa_id} not found"), json!({}));
+                };
+                let Some(fb) = mesh.faces.iter().find(|f| f.id == fb_id) else {
+                    return ToolResult::err(format!("face_b #{fb_id} not found"), json!({}));
+                };
+                let pa = f64_vec3(fa.centroid);
+                let pb = f64_vec3(fb.centroid);
+                let delta = v3_sub(pb, pa);
+                let centroid_dist = v3_len(delta);
+                let na = v3_norm(f64_vec3(fa.normal));
+                let nb = v3_norm(f64_vec3(fb.normal));
 
-            let mut planar_angle_deg: Option<f64> = None;
-            let mut parallel_plane_dist: Option<f64> = None;
-            let mut are_parallel: Option<bool> = None;
-            let mut are_perpendicular: Option<bool> = None;
-            if fa.is_planar && fb.is_planar {
-                let d = v3_dot(na, nb).clamp(-1.0, 1.0);
-                planar_angle_deg = Some(d.acos().to_degrees());
-                let par = d.abs() > 0.9995;
-                are_parallel = Some(par);
-                are_perpendicular = Some(d.abs() < 0.005);
-                if par {
-                    parallel_plane_dist = Some(v3_dot(delta, na).abs());
+                let mut planar_angle_deg: Option<f64> = None;
+                let mut parallel_plane_dist: Option<f64> = None;
+                let mut are_parallel: Option<bool> = None;
+                let mut are_perpendicular: Option<bool> = None;
+                if fa.is_planar && fb.is_planar {
+                    let d = v3_dot(na, nb).clamp(-1.0, 1.0);
+                    planar_angle_deg = Some(d.acos().to_degrees());
+                    let par = d.abs() > 0.9995;
+                    are_parallel = Some(par);
+                    are_perpendicular = Some(d.abs() < 0.005);
+                    if par {
+                        parallel_plane_dist = Some(v3_dot(delta, na).abs());
+                    }
                 }
-            }
 
-            let mut axis_angle_deg: Option<f64> = None;
-            let mut axis_separation_mm: Option<f64> = None;
-            let mut are_coaxial: Option<bool> = None;
-            if fa.is_cylindrical && fb.is_cylindrical {
-                let ca = if v3_len(f64_vec3(fa.axis_origin)) > 1e-6
-                    || fa.axis_origin != [0.0, 0.0, 0.0]
+                let mut axis_angle_deg: Option<f64> = None;
+                let mut axis_separation_mm: Option<f64> = None;
+                let mut are_coaxial: Option<bool> = None;
+                if fa.is_cylindrical && fb.is_cylindrical {
+                    let fa_orig = f64_vec3(fa.axis_origin);
+                    let ca = if fa_orig.iter().all(|v| v.is_finite()) {
+                        fa_orig
+                    } else {
+                        bbox_mid(fa.bbox_min, fa.bbox_max)
+                    };
+                    let fb_orig = f64_vec3(fb.axis_origin);
+                    let cb = if fb_orig.iter().all(|v| v.is_finite()) {
+                        fb_orig
+                    } else {
+                        bbox_mid(fb.bbox_min, fb.bbox_max)
+                    };
+                    let dc = v3_sub(cb, ca);
+                    let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
+                    axis_angle_deg = Some(dot_ax.acos().to_degrees());
+                    let cross = v3_cross(na, nb);
+                    let cross_len = v3_len(cross);
+                    let sep = if cross_len < 1e-4 {
+                        // Parallel axes: perpendicular distance between the two lines
+                        let along = v3_dot(dc, na);
+                        let perp = [
+                            dc[0] - along * na[0],
+                            dc[1] - along * na[1],
+                            dc[2] - along * na[2],
+                        ];
+                        v3_len(perp)
+                    } else {
+                        // Skew axes: exact shortest distance between two 3D lines
+                        v3_dot(dc, cross).abs() / cross_len
+                    };
+                    axis_separation_mm = Some(sep);
+                    are_coaxial = Some(cross_len < 1e-4 && sep < 1e-2);
+                } else if (fa.is_planar && fb.is_cylindrical) || (fa.is_cylindrical && fb.is_planar)
                 {
-                    f64_vec3(fa.axis_origin)
-                } else {
-                    bbox_mid(fa.bbox_min, fa.bbox_max)
-                };
-                let cb = if v3_len(f64_vec3(fb.axis_origin)) > 1e-6
-                    || fb.axis_origin != [0.0, 0.0, 0.0]
-                {
-                    f64_vec3(fb.axis_origin)
-                } else {
-                    bbox_mid(fb.bbox_min, fb.bbox_max)
-                };
-                let dc = v3_sub(cb, ca);
-                let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
-                axis_angle_deg = Some(dot_ax.acos().to_degrees());
-                let cross = v3_cross(na, nb);
-                let cross_len = v3_len(cross);
-                let sep = if cross_len < 1e-4 {
-                    // Parallel axes: perpendicular distance between the two lines
-                    let along = v3_dot(dc, na);
-                    let perp = [
-                        dc[0] - along * na[0],
-                        dc[1] - along * na[1],
-                        dc[2] - along * na[2],
-                    ];
-                    v3_len(perp)
-                } else {
-                    // Skew axes: exact shortest distance between two 3D lines
-                    v3_dot(dc, cross).abs() / cross_len
-                };
-                axis_separation_mm = Some(sep);
-                are_coaxial = Some(cross_len < 1e-4 && sep < 1e-2);
-            } else if (fa.is_planar && fb.is_cylindrical) || (fa.is_cylindrical && fb.is_planar) {
-                let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
-                axis_angle_deg = Some(dot_ax.acos().to_degrees());
+                    let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
+                    axis_angle_deg = Some(dot_ax.acos().to_degrees());
+                }
+
+                let brep_dist = self
+                    .last_build
+                    .solid
+                    .as_ref()
+                    .and_then(|s| s.measure_faces_distance(fa.id, fb.id));
+
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "face_to_face",
+                    "face_a": {
+                        "id": fa.id,
+                        "surface_type": format!("{:?}", fa.surface_type),
+                        "is_planar": fa.is_planar,
+                        "is_cylindrical": fa.is_cylindrical,
+                        "is_internal": fa.is_internal,
+                        "area_mm2": fa.area_mm2,
+                        "radius_mm": if fa.is_cylindrical { Some(fa.radius_mm) } else { None },
+                        "diameter_mm": if fa.is_cylindrical { Some(fa.radius_mm * 2.0) } else { None },
+                        "centroid_mm": pa,
+                        "normal": na,
+                    },
+                    "face_b": {
+                        "id": fb.id,
+                        "surface_type": format!("{:?}", fb.surface_type),
+                        "is_planar": fb.is_planar,
+                        "is_cylindrical": fb.is_cylindrical,
+                        "is_internal": fb.is_internal,
+                        "area_mm2": fb.area_mm2,
+                        "radius_mm": if fb.is_cylindrical { Some(fb.radius_mm) } else { None },
+                        "diameter_mm": if fb.is_cylindrical { Some(fb.radius_mm * 2.0) } else { None },
+                        "centroid_mm": pb,
+                        "normal": nb,
+                    },
+                    "delta_mm": delta,
+                    "centroid_distance_mm": centroid_dist,
+                    "min_brep_distance_mm": brep_dist.as_ref().map(|d| d.min_distance_mm),
+                    "closest_point_a_mm": brep_dist.as_ref().map(|d| d.p1),
+                    "closest_point_b_mm": brep_dist.as_ref().map(|d| d.p2),
+                    "planar_normal_angle_deg": planar_angle_deg,
+                    "are_parallel": are_parallel,
+                    "are_perpendicular": are_perpendicular,
+                    "parallel_plane_distance_mm": parallel_plane_dist,
+                    "axis_angle_deg": axis_angle_deg,
+                    "axis_separation_mm": axis_separation_mm,
+                    "are_coaxial": are_coaxial,
+                }));
             }
-
-            let brep_dist = self
-                .last_build
-                .solid
-                .as_ref()
-                .and_then(|s| s.measure_faces_distance(fa.id, fb.id));
-
-            return ToolResult::ok(json!({
-                "ok": true,
-                "mode": "face_to_face",
-                "face_a": {
-                    "id": fa.id,
-                    "surface_type": format!("{:?}", fa.surface_type),
-                    "is_planar": fa.is_planar,
-                    "is_cylindrical": fa.is_cylindrical,
-                    "is_internal": fa.is_internal,
-                    "area_mm2": fa.area_mm2,
-                    "radius_mm": if fa.is_cylindrical { Some(fa.radius_mm) } else { None },
-                    "diameter_mm": if fa.is_cylindrical { Some(fa.radius_mm * 2.0) } else { None },
-                    "centroid_mm": pa,
-                    "normal": na,
-                },
-                "face_b": {
-                    "id": fb.id,
-                    "surface_type": format!("{:?}", fb.surface_type),
-                    "is_planar": fb.is_planar,
-                    "is_cylindrical": fb.is_cylindrical,
-                    "is_internal": fb.is_internal,
-                    "area_mm2": fb.area_mm2,
-                    "radius_mm": if fb.is_cylindrical { Some(fb.radius_mm) } else { None },
-                    "diameter_mm": if fb.is_cylindrical { Some(fb.radius_mm * 2.0) } else { None },
-                    "centroid_mm": pb,
-                    "normal": nb,
-                },
-                "delta_mm": delta,
-                "centroid_distance_mm": centroid_dist,
-                "min_brep_distance_mm": brep_dist.as_ref().map(|d| d.min_distance_mm),
-                "closest_point_a_mm": brep_dist.as_ref().map(|d| d.p1),
-                "closest_point_b_mm": brep_dist.as_ref().map(|d| d.p2),
-                "planar_normal_angle_deg": planar_angle_deg,
-                "are_parallel": are_parallel,
-                "are_perpendicular": are_perpendicular,
-                "parallel_plane_distance_mm": parallel_plane_dist,
-                "axis_angle_deg": axis_angle_deg,
-                "axis_separation_mm": axis_separation_mm,
-                "are_coaxial": are_coaxial,
-            }));
         }
 
         // Case 2: Edge-to-Edge
-        if let (Some(ea_id), Some(eb_id)) = (edge_a_id, edge_b_id) {
-            let Some(ea) = mesh.edges.iter().find(|e| e.id == ea_id) else {
-                return ToolResult::err(format!("edge_a #{ea_id} not found"), json!({}));
-            };
-            let Some(eb) = mesh.edges.iter().find(|e| e.id == eb_id) else {
-                return ToolResult::err(format!("edge_b #{eb_id} not found"), json!({}));
-            };
-            let pa = f64_vec3(ea.midpoint);
-            let pb = f64_vec3(eb.midpoint);
-            let delta = v3_sub(pb, pa);
-            let dist = v3_len(delta);
-            let ta = v3_norm(f64_vec3(ea.tangent));
-            let tb = v3_norm(f64_vec3(eb.tangent));
-            let tangent_angle_deg = if v3_len(ta) > 0.5 && v3_len(tb) > 0.5 {
-                Some(v3_dot(ta, tb).clamp(-1.0, 1.0).acos().to_degrees())
-            } else {
-                None
-            };
-            let center_sep = if ea.is_circular && eb.is_circular {
-                let ca = bbox_mid(ea.bbox_min, ea.bbox_max);
-                let cb = bbox_mid(eb.bbox_min, eb.bbox_max);
-                Some(v3_len(v3_sub(cb, ca)))
-            } else {
-                None
-            };
+        let allow_e2e = explicit_mode.as_deref().is_none_or(|m| m == "edge_to_edge");
+        if allow_e2e {
+            if let (Some(ea_id), Some(eb_id)) = (edge_a_id, edge_b_id) {
+                let Some(ea) = mesh.edges.iter().find(|e| e.id == ea_id) else {
+                    return ToolResult::err(format!("edge_a #{ea_id} not found"), json!({}));
+                };
+                let Some(eb) = mesh.edges.iter().find(|e| e.id == eb_id) else {
+                    return ToolResult::err(format!("edge_b #{eb_id} not found"), json!({}));
+                };
+                let pa = f64_vec3(ea.midpoint);
+                let pb = f64_vec3(eb.midpoint);
+                let delta = v3_sub(pb, pa);
+                let dist = v3_len(delta);
+                let ta = v3_norm(f64_vec3(ea.tangent));
+                let tb = v3_norm(f64_vec3(eb.tangent));
+                let tangent_angle_deg = if v3_len(ta) > 0.5 && v3_len(tb) > 0.5 {
+                    Some(v3_dot(ta, tb).clamp(-1.0, 1.0).acos().to_degrees())
+                } else {
+                    None
+                };
+                let center_sep = if ea.is_circular && eb.is_circular {
+                    let ca = bbox_mid(ea.bbox_min, ea.bbox_max);
+                    let cb = bbox_mid(eb.bbox_min, eb.bbox_max);
+                    Some(v3_len(v3_sub(cb, ca)))
+                } else {
+                    None
+                };
 
-            return ToolResult::ok(json!({
-                "ok": true,
-                "mode": "edge_to_edge",
-                "edge_a": {
-                    "id": ea.id,
-                    "curve_type": format!("{:?}", ea.curve_type),
-                    "is_circular": ea.is_circular,
-                    "length_mm": ea.length_mm,
-                    "radius_mm": if ea.is_circular { Some(ea.radius_mm) } else { None },
-                    "diameter_mm": if ea.is_circular { Some(ea.radius_mm * 2.0) } else { None },
-                    "midpoint_mm": pa,
-                    "tangent": ta,
-                },
-                "edge_b": {
-                    "id": eb.id,
-                    "curve_type": format!("{:?}", eb.curve_type),
-                    "is_circular": eb.is_circular,
-                    "length_mm": eb.length_mm,
-                    "radius_mm": if eb.is_circular { Some(eb.radius_mm) } else { None },
-                    "diameter_mm": if eb.is_circular { Some(eb.radius_mm * 2.0) } else { None },
-                    "midpoint_mm": pb,
-                    "tangent": tb,
-                },
-                "delta_mm": delta,
-                "centroid_distance_mm": dist,
-                "tangent_angle_deg": tangent_angle_deg,
-                "axis_separation_mm": center_sep,
-            }));
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "edge_to_edge",
+                    "edge_a": {
+                        "id": ea.id,
+                        "curve_type": format!("{:?}", ea.curve_type),
+                        "is_circular": ea.is_circular,
+                        "length_mm": ea.length_mm,
+                        "radius_mm": if ea.is_circular { Some(ea.radius_mm) } else { None },
+                        "diameter_mm": if ea.is_circular { Some(ea.radius_mm * 2.0) } else { None },
+                        "midpoint_mm": pa,
+                        "tangent": ta,
+                    },
+                    "edge_b": {
+                        "id": eb.id,
+                        "curve_type": format!("{:?}", eb.curve_type),
+                        "is_circular": eb.is_circular,
+                        "length_mm": eb.length_mm,
+                        "radius_mm": if eb.is_circular { Some(eb.radius_mm) } else { None },
+                        "diameter_mm": if eb.is_circular { Some(eb.radius_mm * 2.0) } else { None },
+                        "midpoint_mm": pb,
+                        "tangent": tb,
+                    },
+                    "delta_mm": delta,
+                    "centroid_distance_mm": dist,
+                    "tangent_angle_deg": tangent_angle_deg,
+                    "axis_separation_mm": center_sep,
+                }));
+            }
         }
 
         // Case 3: Mixed Face-to-Edge
-        if let (Some(f_id), Some(e_id)) = (face_a_id.or(face_b_id), edge_a_id.or(edge_b_id)) {
-            let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
-                return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
-            };
-            let Some(e) = mesh.edges.iter().find(|x| x.id == e_id) else {
-                return ToolResult::err(format!("Edge #{e_id} not found"), json!({}));
-            };
-            let pf = f64_vec3(f.centroid);
-            let pe = f64_vec3(e.midpoint);
-            let delta = v3_sub(pe, pf);
-            let nf = v3_norm(f64_vec3(f.normal));
-            let plane_dist = if f.is_planar {
-                Some(v3_dot(delta, nf).abs())
-            } else {
-                None
-            };
-            return ToolResult::ok(json!({
-                "ok": true,
-                "mode": "face_to_edge",
-                "face_id": f.id,
-                "edge_id": e.id,
-                "delta_mm": delta,
-                "centroid_distance_mm": v3_len(delta),
-                "parallel_plane_distance_mm": plane_dist,
-                "face_radius_mm": if f.is_cylindrical { Some(f.radius_mm) } else { None },
-                "edge_radius_mm": if e.is_circular { Some(e.radius_mm) } else { None },
-            }));
+        let allow_f2e = explicit_mode.as_deref().is_none_or(|m| m == "face_to_edge");
+        if allow_f2e {
+            if let (Some(f_id), Some(e_id)) = (face_a_id.or(face_b_id), edge_a_id.or(edge_b_id)) {
+                let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
+                    return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
+                };
+                let Some(e) = mesh.edges.iter().find(|x| x.id == e_id) else {
+                    return ToolResult::err(format!("Edge #{e_id} not found"), json!({}));
+                };
+                let pf = f64_vec3(f.centroid);
+                let pe = f64_vec3(e.midpoint);
+                let delta = v3_sub(pe, pf);
+                let nf = v3_norm(f64_vec3(f.normal));
+                let plane_dist = if f.is_planar {
+                    Some(v3_dot(delta, nf).abs())
+                } else {
+                    None
+                };
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "face_to_edge",
+                    "face_id": f.id,
+                    "edge_id": e.id,
+                    "delta_mm": delta,
+                    "centroid_distance_mm": v3_len(delta),
+                    "parallel_plane_distance_mm": plane_dist,
+                    "face_radius_mm": if f.is_cylindrical { Some(f.radius_mm) } else { None },
+                    "edge_radius_mm": if e.is_circular { Some(e.radius_mm) } else { None },
+                }));
+            }
         }
 
         // Case 4: Single Face or Single Edge inspection
-        if let Some(f_id) = face_a_id.or(face_b_id) {
-            let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
-                return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
-            };
-            return ToolResult::ok(json!({
-                "ok": true,
-                "mode": "single_face",
-                "face_id": f.id,
-                "surface_type": format!("{:?}", f.surface_type),
-                "is_planar": f.is_planar,
-                "is_cylindrical": f.is_cylindrical,
-                "area_mm2": f.area_mm2,
-                "radius_mm": if f.is_cylindrical { Some(f.radius_mm) } else { None },
-                "diameter_mm": if f.is_cylindrical { Some(f.radius_mm * 2.0) } else { None },
-                "centroid_mm": f64_vec3(f.centroid),
-                "normal": v3_norm(f64_vec3(f.normal)),
-            }));
+        let allow_sf = explicit_mode.as_deref().is_none_or(|m| m == "single_face");
+        if allow_sf {
+            if let Some(f_id) = face_a_id.or(face_b_id) {
+                let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
+                    return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
+                };
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "single_face",
+                    "face_id": f.id,
+                    "surface_type": format!("{:?}", f.surface_type),
+                    "is_planar": f.is_planar,
+                    "is_cylindrical": f.is_cylindrical,
+                    "area_mm2": f.area_mm2,
+                    "radius_mm": if f.is_cylindrical { Some(f.radius_mm) } else { None },
+                    "diameter_mm": if f.is_cylindrical { Some(f.radius_mm * 2.0) } else { None },
+                    "centroid_mm": f64_vec3(f.centroid),
+                    "normal": v3_norm(f64_vec3(f.normal)),
+                }));
+            }
         }
-        if let Some(e_id) = edge_a_id.or(edge_b_id) {
-            let Some(e) = mesh.edges.iter().find(|x| x.id == e_id) else {
-                return ToolResult::err(format!("Edge #{e_id} not found"), json!({}));
-            };
-            return ToolResult::ok(json!({
-                "ok": true,
-                "mode": "single_edge",
-                "edge_id": e.id,
-                "curve_type": format!("{:?}", e.curve_type),
-                "is_circular": e.is_circular,
-                "length_mm": e.length_mm,
-                "radius_mm": if e.is_circular { Some(e.radius_mm) } else { None },
-                "diameter_mm": if e.is_circular { Some(e.radius_mm * 2.0) } else { None },
-                "midpoint_mm": f64_vec3(e.midpoint),
-                "tangent": v3_norm(f64_vec3(e.tangent)),
-            }));
+        let allow_se = explicit_mode.as_deref().is_none_or(|m| m == "single_edge");
+        if allow_se {
+            if let Some(e_id) = edge_a_id.or(edge_b_id) {
+                let Some(e) = mesh.edges.iter().find(|x| x.id == e_id) else {
+                    return ToolResult::err(format!("Edge #{e_id} not found"), json!({}));
+                };
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "single_edge",
+                    "edge_id": e.id,
+                    "curve_type": format!("{:?}", e.curve_type),
+                    "is_circular": e.is_circular,
+                    "length_mm": e.length_mm,
+                    "radius_mm": if e.is_circular { Some(e.radius_mm) } else { None },
+                    "diameter_mm": if e.is_circular { Some(e.radius_mm * 2.0) } else { None },
+                    "midpoint_mm": f64_vec3(e.midpoint),
+                    "tangent": v3_norm(f64_vec3(e.tangent)),
+                }));
+            }
         }
 
         ToolResult::err(
@@ -5832,10 +5913,7 @@ impl AgentSession {
         let mut drw = self
             .last_drawing
             .clone()
-            .unwrap_or_else(|| DrawingDocument {
-                title: self.doc.name.clone(),
-                ..Default::default()
-            });
+            .unwrap_or_else(|| DrawingDocument::for_part(&self.doc));
 
         if args
             .get("clear_existing")
@@ -6423,10 +6501,7 @@ impl AgentSession {
             let drw_cfg = self
                 .last_drawing
                 .clone()
-                .unwrap_or_else(|| DrawingDocument {
-                    title: self.doc.name.clone(),
-                    ..Default::default()
-                });
+                .unwrap_or_else(|| DrawingDocument::for_part(&self.doc));
             let drw_out = generate_drawing(
                 &self.doc,
                 solid,
@@ -9467,6 +9542,13 @@ impl AgentSession {
         self.history.push(prev_doc);
         self.doc = working;
         self.last_build = test_out;
+        // Keep cached drawing PMI synchronized whenever native 3D PMI GD&T tolerances are updated.
+        if action == "apply_tolerances" {
+            if let Some(ref mut drw) = self.last_drawing {
+                drw.datum_tags = self.doc.pmi_datums.clone();
+                drw.gdt_callouts = self.doc.pmi_gdt.clone();
+            }
+        }
 
         let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {

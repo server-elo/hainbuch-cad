@@ -14,14 +14,16 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::ui::CenterMode;
-use crate::workspaces::{draw_studio_header, draw_subtab_pill, studio_card, StudioNavAction};
+use crate::workspaces::{
+    draw_studio_header, draw_subtab_pill, sanitize_ui_text, studio_card, StudioNavAction,
+};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology,
     iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
     BalancingAxis, BrepMetrologyReport, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass,
-    ToleranceChainLink,
+    MetrologyStatus, ToleranceChainLink,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -373,29 +375,37 @@ fn draw_balancing_and_inertia_tab(
                     corr_r,
                 );
 
-                let (bg_col, border_col, status_txt, status_col) = if rep.passed {
-                    (
+                let (bg_col, border_col, status_txt, status_col) = match rep.status {
+                    MetrologyStatus::Pass => (
                         Color32::from_rgb(235, 249, 240),
                         CAD_GREEN,
                         format!(
                             "OK - Zielguete {} eingehalten ({})",
                             rep.target_grade.label(),
-                            rep.achieved_grade
+                            sanitize_ui_text(&rep.achieved_grade)
                         ),
                         CAD_GREEN,
-                    )
-                } else {
-                    (
+                    ),
+                    MetrologyStatus::NotVerified => (
+                        Color32::from_rgb(255, 248, 232),
+                        CAD_AMBER,
+                        format!(
+                            "NOT_VERIFIED - {}",
+                            sanitize_ui_text(&rep.achieved_grade)
+                        ),
+                        CAD_AMBER,
+                    ),
+                    MetrologyStatus::Fail => (
                         Color32::from_rgb(254, 240, 240),
                         HAINBUCH_RED,
                         format!(
                             "FAIL - Unwucht zu hoch: {} (Ziel: {} <= {:.1} mm/s)",
-                            rep.achieved_grade,
+                            sanitize_ui_text(&rep.achieved_grade),
                             rep.target_grade.label(),
                             rep.target_grade.max_mm_s()
                         ),
                         HAINBUCH_RED,
-                    )
+                    ),
                 };
 
                 Frame::NONE
@@ -408,10 +418,10 @@ fn draw_balancing_and_inertia_tab(
                         ui.label(RichText::new(status_txt).strong().size(13.5).color(status_col));
                         ui.label(
                             RichText::new(format!(
-                                "G = {:.3} mm/s bei {:.0} 1/min (omega = {:.1} rad/s, Achse {})",
+                                "G_stat = {:.3} mm/s | G_dyn(2-Ebene) = {:.3} mm/s bei {:.0} 1/min (Achse {})",
                                 rep.g_value_mm_s,
+                                rep.dynamic_g_value_mm_s,
                                 rep.rpm,
-                                rep.omega_rad_s,
                                 rep.axis.label()
                             ))
                             .small()
@@ -427,8 +437,10 @@ fn draw_balancing_and_inertia_tab(
                     .show(ui, |ui| {
                         ui.strong("Exzentrizitaet e:");
                         ui.label(format!(
-                            "{:.2} um  (zulaessig: {:.2} um)",
-                            rep.eccentricity_um, rep.permissible_eccentricity_um
+                            "{:.2} +/- {:.2} um  (zulaessig: {:.2} um)",
+                            rep.eccentricity_um,
+                            rep.numerical_uncertainty_um,
+                            rep.permissible_eccentricity_um
                         ));
                         ui.end_row();
 
@@ -436,6 +448,13 @@ fn draw_balancing_and_inertia_tab(
                         ui.label(format!(
                             "{:.2} g*mm  (zulaessig: {:.2} g*mm)",
                             rep.static_unbalance_g_mm, rep.permissible_unbalance_g_mm
+                        ));
+                        ui.end_row();
+
+                        ui.strong("Momentenunwucht C (2-Ebene):");
+                        ui.label(format!(
+                            "{:.1} g*mm^2 (Ebenenabstand L = {:.1} mm)",
+                            rep.couple_unbalance_g_mm2, rep.correction_plane_separation_mm
                         ));
                         ui.end_row();
 
@@ -462,7 +481,7 @@ fn draw_balancing_and_inertia_tab(
                         ui.label(format!("{:.3} deg", rep.dynamic_principal_axis_tilt_deg));
                         ui.end_row();
 
-                        ui.strong("Korrekturmasse (Ausgleich):");
+                        ui.strong("Korrekturmasse (1-Ebene):");
                         ui.label(
                             RichText::new(format!(
                                 "{:.3} g bei R = {:.1} mm (Gegenseite {:.1} deg)",
@@ -473,6 +492,16 @@ fn draw_balancing_and_inertia_tab(
                             .strong()
                             .color(CAD_BLUE),
                         );
+                        ui.end_row();
+
+                        ui.strong("2-Ebenen-Ausgleich (P1 / P2):");
+                        ui.label(format!(
+                            "P1: {:.3} g @ {:.1} deg | P2: {:.3} g @ {:.1} deg",
+                            rep.plane1_correction_mass_g,
+                            rep.plane1_correction_angle_deg,
+                            rep.plane2_correction_mass_g,
+                            rep.plane2_correction_angle_deg
+                        ));
                         ui.end_row();
                     });
 
@@ -688,11 +717,12 @@ fn draw_runout_and_gdt_tab(
 
                                     for chk in &rep.gdt_checks {
                                         let label = chk.symbol.ascii_code();
+                                        let detail_clean = sanitize_ui_text(&chk.detail_de);
                                         let resp = if let Some(fid) = chk.face_id {
                                             ui.link(format!("{label} (#{fid})"))
-                                                .on_hover_text(&chk.detail_de)
+                                                .on_hover_text(&detail_clean)
                                         } else {
-                                            ui.label(label).on_hover_text(&chk.detail_de)
+                                            ui.label(label).on_hover_text(&detail_clean)
                                         };
                                         if resp.clicked() {
                                             if let Some(fid) = chk.face_id {
@@ -704,26 +734,36 @@ fn draw_runout_and_gdt_tab(
                                         } else {
                                             chk.datum.as_str()
                                         });
-                                        ui.label(format!("{:.4}", chk.measured_mm));
-                                        ui.label(format!("{:.4}", chk.tolerance_mm));
-                                        ui.colored_label(
-                                            if chk.margin_mm >= 0.0 {
-                                                CAD_GREEN
-                                            } else {
-                                                HAINBUCH_RED
-                                            },
-                                            format!("{:+.4}", chk.margin_mm),
-                                        );
-                                        if chk.passed {
+                                        if chk.status == MetrologyStatus::NotVerified {
+                                            ui.label("N/V");
+                                            ui.label(format!("{:.4}", chk.tolerance_mm));
+                                            ui.colored_label(CAD_AMBER, "-");
                                             ui.colored_label(
-                                                CAD_GREEN,
-                                                RichText::new("PASS").strong(),
+                                                CAD_AMBER,
+                                                RichText::new("NOT_VERIFIED").strong(),
                                             );
                                         } else {
+                                            ui.label(format!("{:.4}", chk.measured_mm));
+                                            ui.label(format!("{:.4}", chk.tolerance_mm));
                                             ui.colored_label(
-                                                HAINBUCH_RED,
-                                                RichText::new("FAIL").strong(),
+                                                if chk.margin_mm >= 0.0 {
+                                                    CAD_GREEN
+                                                } else {
+                                                    HAINBUCH_RED
+                                                },
+                                                format!("{:+.4}", chk.margin_mm),
                                             );
+                                            if chk.status == MetrologyStatus::Pass {
+                                                ui.colored_label(
+                                                    CAD_GREEN,
+                                                    RichText::new("PASS").strong(),
+                                                );
+                                            } else {
+                                                ui.colored_label(
+                                                    HAINBUCH_RED,
+                                                    RichText::new("FAIL").strong(),
+                                                );
+                                            }
                                         }
                                         ui.end_row();
                                     }

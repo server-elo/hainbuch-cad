@@ -191,7 +191,7 @@ pub fn infer_openfoam_config_from_part(
     }
     if dy.is_finite() && dy > 1.0 {
         cfg.body_length_mm = dy;
-        cfg.flush_bore_length_mm = (dy * 0.75).clamp(12.0, dy);
+        cfg.flush_bore_length_mm = (dy * 0.75).clamp(dy.min(12.0), dy);
     }
 
     // Group coaxial internal cylindrical faces (r in 1.0..=8.0 mm -> Ø2..16 mm flush/coolant bores)
@@ -342,6 +342,18 @@ pub struct OpenFoamQuickResult {
     pub total_flow_l_min: f64,
     pub pressure_drop_bar: f64,
     pub outlet_pressure_bar: f64,
+    /// Pipe wall Darcy-Weisbach friction pressure loss (`f * L/D * 0.5 * rho * v^2`) in `bar`.
+    #[serde(default)]
+    pub friction_loss_bar: f64,
+    /// Bore entrance minor loss (`K_entrance * 0.5 * rho * v^2`) in `bar`.
+    #[serde(default)]
+    pub entrance_loss_bar: f64,
+    /// Exit jet kinetic/dynamic pressure (`K_exit * 0.5 * rho * v^2`) in `bar`.
+    #[serde(default)]
+    pub exit_jet_dynamic_pressure_bar: f64,
+    /// Total consistent hydraulic balance `friction + entrance + exit_jet_dynamic == supply_pressure_bar`.
+    #[serde(default)]
+    pub total_loss_balance_bar: f64,
     pub gap_leakage_ml_min: f64,
     pub chip_ingress_risk: bool,
     pub windage_power_loss_w: f64,
@@ -429,11 +441,20 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
     let total_flow_m3_s = (bore_count as f64) * bore_area_m2 * jet_velocity_m_s;
     let total_flow_l_min = total_flow_m3_s * 60_000.0;
 
-    // Internal friction + entrance pressure drop vs. remaining jet dynamic pressure at nozzle exit
+    // Consistent hydraulic energy balance:
+    // supply_pressure_bar == friction_loss_bar + entrance_loss_bar + exit_jet_dynamic_pressure_bar
+    // where K_TOTAL = K_ENTRANCE (0.5) + K_EXIT (1.0) = 1.5.
+    const K_EXIT: f64 = 1.0;
     let q_dyn_pa = 0.5 * rho * jet_velocity_m_s * jet_velocity_m_s;
-    let internal_dp_pa = (f_darcy * l_over_d + K_ENTRANCE) * q_dyn_pa;
-    let pressure_drop_bar = (internal_dp_pa * 1.0e-5).min(supply_pressure_bar);
+    let friction_loss_bar = (f_darcy * l_over_d * q_dyn_pa * 1.0e-5).min(supply_pressure_bar);
+    let entrance_loss_bar =
+        (K_ENTRANCE * q_dyn_pa * 1.0e-5).min((supply_pressure_bar - friction_loss_bar).max(0.0));
+    let pressure_drop_bar = (friction_loss_bar + entrance_loss_bar).min(supply_pressure_bar);
+    let exit_jet_dynamic_pressure_bar =
+        (K_EXIT * q_dyn_pa * 1.0e-5).min((supply_pressure_bar - pressure_drop_bar).max(0.0));
     let outlet_pressure_bar = (supply_pressure_bar - pressure_drop_bar).max(0.0);
+    let total_loss_balance_bar =
+        friction_loss_bar + entrance_loss_bar + exit_jet_dynamic_pressure_bar;
 
     // 2. Exact annular Poiseuille gap leakage: Q_leak = (π * D_seal * h³ * Δp) / (12 * μ * L_seal)
     // Strictly obeys the cubic h³ law (3x gap -> exactly 27x leakage).
@@ -448,11 +469,12 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         0.111
     };
     let d_seal_m = 0.72 * outer_d_m;
-    let h_m = if cfg.joint_gap_um.is_finite() {
-        cfg.joint_gap_um.max(0.0) * 1.0e-6
+    let joint_gap_um = if cfg.joint_gap_um.is_finite() {
+        cfg.joint_gap_um.max(0.0)
     } else {
         0.0
     };
+    let h_m = joint_gap_um * 1.0e-6;
     let l_seal_m = if cfg.gap_seal_length_mm.is_finite() && cfg.gap_seal_length_mm > 0.1 {
         cfg.gap_seal_length_mm * 1.0e-3
     } else {
@@ -460,7 +482,7 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
     };
     let q_leak_m3_s = (PI * d_seal_m * h_m * h_m * h_m * dp_pa) / (12.0 * mu * l_seal_m);
     let gap_leakage_ml_min = q_leak_m3_s * 6.0e7;
-    let chip_ingress_risk = cfg.joint_gap_um > 10.0 || gap_leakage_ml_min > 50.0;
+    let chip_ingress_risk = joint_gap_um > 10.0 || gap_leakage_ml_min > 50.0;
 
     // 3. Rotating cylinder aerodynamic windage in air/mist environment (ρ_air = 1.2, ν_air = 1.5e-5)
     const RHO_AIR: f64 = 1.2;
@@ -475,12 +497,14 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         let c_m_turb = 0.073 * re_theta.powf(-0.2);
         c_m_lam.max(c_m_turb)
     };
+    // T = 0.5 * C_m * rho * omega^2 * r^5 * (2*pi*L/r + 1) [N*m]
+    // (cylinder wall shear torque: 0.5*C_m*rho*(omega*r)^2 * (2*pi*r*L) * r + end-face disk torque)
     let windage_torque_nm = 0.5
         * c_m
         * RHO_AIR
         * omega
         * omega
-        * r_outer.powi(4)
+        * r_outer.powi(5)
         * (2.0 * PI * body_l_m / r_outer + 1.0);
     let windage_power_loss_w = windage_torque_nm * omega;
 
@@ -495,7 +519,7 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
     let flow_pts = 25.0 * (total_flow_l_min / 20.0).clamp(0.0, 1.0);
     let seal_pts = if !chip_ingress_risk {
         20.0
-    } else if cfg.joint_gap_um <= 15.0 && gap_leakage_ml_min <= 200.0 {
+    } else if joint_gap_um <= 15.0 && gap_leakage_ml_min <= 200.0 {
         8.0
     } else {
         0.0
@@ -511,7 +535,7 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
     if chip_ingress_risk {
         recommendations_de.push(format!(
             "Spaltklaffen ({:.1} µm → {:.1} ml/min Leckage, kubisches h³-Gesetz): Flansch-Schraubenvorspannung erhöhen oder Dichtlippe/O-Ring vorsehen, um Späne- und KSS-Eintritt zu verhindern.",
-            cfg.joint_gap_um, gap_leakage_ml_min
+            joint_gap_um, gap_leakage_ml_min
         ));
     }
     if jet_velocity_m_s < 15.0 {
@@ -542,7 +566,7 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
     let verdict_de = if chip_ingress_risk {
         format!(
             "KRITISCH (Score {chip_evacuation_score:.0}/100): Späne-/KSS-Eintrittsrisiko am Fügespalt ({:.1} µm, {gap_leakage_ml_min:.1} ml/min).",
-            cfg.joint_gap_um
+            joint_gap_um
         )
     } else if chip_evacuation_score >= 80.0 {
         format!(
@@ -568,6 +592,10 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         total_flow_l_min,
         pressure_drop_bar,
         outlet_pressure_bar,
+        friction_loss_bar,
+        entrance_loss_bar,
+        exit_jet_dynamic_pressure_bar,
+        total_loss_balance_bar,
         gap_leakage_ml_min,
         chip_ingress_risk,
         windage_power_loss_w,
@@ -615,6 +643,12 @@ pub struct OpenFoamExportReport {
     pub files_written: Vec<String>,
     pub stl_triangle_count: usize,
     pub omega_rad_s: f64,
+    /// Explicit physical modeling scope of the exported OpenFOAM mesh vs. analytical KSS model.
+    #[serde(default)]
+    pub domain_scope: String,
+    /// Whether an active MRF cellZone (`rotorZone`) is enabled in `constant/MRFProperties`.
+    #[serde(default)]
+    pub mrf_zone_generated: bool,
     pub quick_analysis: OpenFoamQuickResult,
 }
 
@@ -665,7 +699,10 @@ pub fn export_openfoam_case(
     let stl_filename = format!("{safe_name}.stl");
     let stl_path = dir_tri.join(&stl_filename);
     solid.export_stl(&stl_path, 0.12)?;
-    let stl_triangle_count = read_stl_triangle_count(&stl_path)?;
+    // OpenCASCADE exports STL vertices in mm, whereas OpenFOAM blockMesh (`convertToMeters 0.001`),
+    // snappyHexMesh (`locationInMesh`), and 0/U (`origin`) operate in SI meters. Scale STL in place
+    // by 1e-3 so snappyHexMesh intersects the exact chuck surface.
+    let stl_triangle_count = scale_stl_mm_to_meters(&stl_path)?;
 
     let quick_analysis = compute_kss_windage_analysis(cfg);
     let mp = solid.mass_properties();
@@ -709,7 +746,6 @@ pub fn export_openfoam_case(
     let nu = cfg.fluid.kinematic_viscosity_m2_s().max(1e-12);
 
     let u_in = quick_analysis.jet_velocity_m_s.max(0.1);
-    let p_in_kin = (quick_analysis.supply_pressure_bar * 1.0e5) / rho;
     // Standard 5% inlet turbulence intensity & hydraulic diameter length scale
     let turb_i = 0.05;
     let k_in = (1.5 * (turb_i * u_in).powi(2)).max(1.0e-4);
@@ -780,43 +816,41 @@ boundaryField
 
     write_case_file(
         "0/p",
-        format!(
-            r#"FoamFile
-{{
+        r#"FoamFile
+{
     version     2.0;
     format      ascii;
     class       volScalarField;
     location    "0";
     object      p;
-}}
+}
 
 dimensions      [0 2 -2 0 0 0 0];
 
 internalField   uniform 0;
 
 boundaryField
-{{
+{
     inlet
-    {{
-        type            fixedValue;
-        value           uniform {p_in_kin:.6};
-    }}
+    {
+        type            zeroGradient;
+    }
     outlet
-    {{
+    {
         type            fixedValue;
         value           uniform 0;
-    }}
+    }
     outerWalls
-    {{
+    {
         type            zeroGradient;
-    }}
+    }
     chuckWall
-    {{
+    {
         type            zeroGradient;
-    }}
-}}
+    }
+}
 "#
-        ),
+        .to_string(),
     )?;
 
     write_case_file(
@@ -1002,8 +1036,10 @@ RAS
 
 chuckMRF
 {{
+    // Disabled by default because chuckWall already prescribes rotatingWallVelocity in 0/U
+    // and no cellZone 'rotorZone' is created until topoSet/cellZone meshing is configured.
     cellZone        rotorZone;
-    active          yes;
+    active          no;
 
     // Non-rotating external patches excluded from MRF frame
     nonRotatingPatches (inlet outlet outerWalls);
@@ -1109,7 +1145,7 @@ mergePatchPairs
     object      surfaceFeatureExtractDict;
 }}
 
-{stl_filename}
+"{stl_filename}"
 {{
     extractionMethod    extractFromSurface;
     extractFromSurfaceCoeffs
@@ -1141,7 +1177,7 @@ addLayers       true;
 
 geometry
 {{
-    {stl_filename}
+    "{stl_filename}"
     {{
         type triSurfaceMesh;
         name chuckWall;
@@ -1496,6 +1532,8 @@ fi
         files_written,
         stl_triangle_count,
         omega_rad_s,
+        domain_scope: "external_rotating_wall (chuckWall rotatingWallVelocity in SI meters; internal KSS flushing & annular gap leakage evaluated analytically)".to_string(),
+        mrf_zone_generated: false,
         quick_analysis,
     })
 }
@@ -1647,6 +1685,14 @@ pub fn run_openfoam_case(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Place bash + all spawned OpenFOAM tools (blockMesh/snappyHexMesh/simpleFoam) in their own
+    // process group so timeouts terminate the entire tree and close inherited pipe FDs cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     if let Some(bin_dir) = solver_bin.parent() {
         let mut paths: Vec<PathBuf> = vec![bin_dir.to_path_buf()];
         if let Some(existing) = std::env::var_os("PATH") {
@@ -1663,33 +1709,16 @@ pub fn run_openfoam_case(
             allrun.display()
         ))
     })?;
+    let child_pid = child.id();
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.by_ref().take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.by_ref().take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
-            buf
-        })
-    });
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_pipe_tail(pipe, MAX_PIPE_BYTES as usize)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_pipe_tail(pipe, MAX_PIPE_BYTES as usize)));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -1698,8 +1727,7 @@ pub fn run_openfoam_case(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_process_tree(&mut child, child_pid);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -1707,7 +1735,7 @@ pub fn run_openfoam_case(
                         let _ = h.join();
                     }
                     return Err(CoreError::InvalidDocument(format!(
-                        "OpenFOAM Timeout nach {} s — Subprozess wurde abgebrochen.",
+                        "OpenFOAM Timeout nach {} s - Subprozess wurde abgebrochen.",
                         timeout.as_secs()
                     )));
                 }
@@ -1715,8 +1743,7 @@ pub fn run_openfoam_case(
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_tree(&mut child, child_pid);
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
@@ -1770,6 +1797,46 @@ pub fn run_openfoam_case(
 // Internal Helpers
 // ============================================================================
 
+fn read_pipe_tail<R: Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    let mut ring = std::collections::VecDeque::with_capacity(max_bytes.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        if max_bytes == 0 {
+            continue;
+        }
+        if n >= max_bytes {
+            ring.clear();
+            ring.extend(&chunk[n - max_bytes..n]);
+        } else {
+            let overflow = (ring.len() + n).saturating_sub(max_bytes);
+            if overflow > 0 {
+                ring.drain(..overflow);
+            }
+            ring.extend(&chunk[..n]);
+        }
+    }
+    ring.into_iter().collect()
+}
+
+fn terminate_process_tree(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    {
+        // Send SIGKILL to the entire process group (-pid) created via process_group(0).
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn sanitize_case_identifier(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1782,23 +1849,74 @@ fn sanitize_case_identifier(raw: &str) -> String {
             out.push('_');
         }
     }
-    out.trim_matches('_').to_string()
+    let trimmed = out.trim_matches(|c| c == '_' || c == '-');
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("part_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
-fn read_stl_triangle_count(path: &Path) -> Result<usize, CoreError> {
-    let bytes = std::fs::read(path)?;
+/// Scales an STL file written in millimeters into SI meters (`* 1e-3`) in place, returning the
+/// triangle count so OpenFOAM `snappyHexMesh` matches `blockMeshDict` (`convertToMeters 0.001`).
+fn scale_stl_mm_to_meters(path: &Path) -> Result<usize, CoreError> {
+    let mut bytes = std::fs::read(path)?;
     if bytes.len() >= 84 {
         let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
         if bytes.len() == 84 + count.saturating_mul(50) {
+            for t in 0..count {
+                let base = 84 + t * 50;
+                // Binary STL triangle: bytes 0..12 = unit normal (keep), bytes 12..48 = 9 vertex f32s
+                for v in 0..9 {
+                    let off = base + 12 + v * 4;
+                    let val = f32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                    let scaled = (val * 1.0e-3_f32).to_le_bytes();
+                    bytes[off..off + 4].copy_from_slice(&scaled);
+                }
+            }
+            std::fs::write(path, &bytes)?;
             return Ok(count);
         }
     }
     // Fallback for ASCII STL
     let text = String::from_utf8_lossy(&bytes);
-    let count = text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("facet normal"))
-        .count();
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("facet normal") {
+            count += 1;
+            out.push_str(line);
+            out.push('\n');
+        } else if let Some(rest) = trimmed.strip_prefix("vertex ") {
+            let nums: Vec<f64> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f64>().ok())
+                .collect();
+            if nums.len() == 3 {
+                out.push_str(&format!(
+                    "      vertex {:.9e} {:.9e} {:.9e}\n",
+                    nums[0] * 1.0e-3,
+                    nums[1] * 1.0e-3,
+                    nums[2] * 1.0e-3
+                ));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    std::fs::write(path, out.as_bytes())?;
     Ok(count)
 }
 
@@ -1874,8 +1992,11 @@ fn parse_latest_surface_scalar(root: &Path) -> Option<f64> {
 }
 
 fn parse_latest_drag_torque_y(root: &Path) -> Option<f64> {
-    let dat =
-        find_latest_dat_file(root, "moment").or_else(|| find_latest_dat_file(root, "forces"))?;
+    let (dat, is_moment_file) = if let Some(p) = find_latest_dat_file(root, "moment") {
+        (p, true)
+    } else {
+        (find_latest_dat_file(root, "forces")?, false)
+    };
     let text = std::fs::read_to_string(dat).ok()?;
     for line in text.lines().rev() {
         let t = line.trim();
@@ -1887,9 +2008,25 @@ fn parse_latest_drag_torque_y(root: &Path) -> Option<f64> {
             .split_whitespace()
             .filter_map(|tok| tok.parse::<f64>().ok())
             .collect();
-        // OpenFOAM moment.dat columns: time, total(x y z), pressure(x y z), viscous(x y z)
-        if nums.len() >= 4 && nums[2].is_finite() {
-            return Some(nums[2].abs());
+        if is_moment_file {
+            // OpenFOAM moment.dat columns: time, total(x y z), pressure(x y z), viscous(x y z)
+            if nums.len() >= 4 && nums[2].is_finite() {
+                return Some(nums[2].abs());
+            }
+        } else if nums.len() >= 19 {
+            // Combined forces.dat with porous terms:
+            // time, Fp(1..4), Fv(4..7), Fpor(7..10), Mp(10..13), Mv(13..16), Mpor(16..19)
+            let my = nums[11] + nums[14] + nums[17];
+            if my.is_finite() {
+                return Some(my.abs());
+            }
+        } else if nums.len() >= 13 {
+            // Combined forces.dat without porous terms:
+            // time, Fp(1..4), Fv(4..7), Mp(7..10), Mv(10..13)
+            let my = nums[8] + nums[11];
+            if my.is_finite() {
+                return Some(my.abs());
+            }
         }
     }
     None
@@ -2019,8 +2156,11 @@ mod tests {
             res_tight.flow_regime
         );
         assert!(
-            res_tight.windage_torque_nm > 0.1 && res_tight.windage_power_loss_w > 50.0,
-            "Rotating Ø165 chuck at 6000 rpm must report positive windage loss: {res_tight:?}"
+            res_tight.windage_torque_nm > 0.02
+                && res_tight.windage_torque_nm < 0.2
+                && res_tight.windage_power_loss_w > 15.0
+                && res_tight.windage_power_loss_w < 100.0,
+            "Rotating Ø165 chuck at 6000 rpm must report physically scaled windage loss (~0.05 Nm / ~32 W): {res_tight:?}"
         );
         assert!(
             (res_tight.pressure_drop_bar + res_tight.outlet_pressure_bar
@@ -2127,7 +2267,98 @@ mod tests {
             assert_ne!(mode & 0o111, 0, "Allrun must be executable (0o755)");
         }
 
+        // Verify exported STL is scaled to SI meters (matching blockMeshDict convertToMeters 0.001)
+        let stl_bytes = std::fs::read(&report.stl_path).unwrap();
+        assert_eq!(stl_bytes.len(), 84 + report.stl_triangle_count * 50);
+        let mut max_abs_m = 0.0_f32;
+        for t in 0..report.stl_triangle_count {
+            let base = 84 + t * 50;
+            for v in 0..9 {
+                let off = base + 12 + v * 4;
+                let val = f32::from_le_bytes([
+                    stl_bytes[off],
+                    stl_bytes[off + 1],
+                    stl_bytes[off + 2],
+                    stl_bytes[off + 3],
+                ]);
+                max_abs_m = max_abs_m.max(val.abs());
+            }
+        }
+        assert!(
+            max_abs_m > 0.05 && max_abs_m < 0.25,
+            "OpenFOAM STL must be scaled to SI meters (~0.10 m), got max_abs={max_abs_m}"
+        );
+
+        let p0 = std::fs::read_to_string(case_dir.join("0/p")).unwrap();
+        assert!(
+            p0.contains("inlet\n    {\n        type            zeroGradient;"),
+            "0/p inlet must use zeroGradient when 0/U prescribes fixedValue"
+        );
+        assert!(
+            mrf.contains("active          no;"),
+            "MRFProperties must stay inactive unless rotorZone cellZone is generated"
+        );
+
         // Cleanup temporary test directory
         let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    #[test]
+    fn thin_part_inference_identifier_sanitization_and_forces_dat_moment_parsing() {
+        // Regression: thin part (1.0 < dy < 12.0 mm) must NOT panic in f64::clamp
+        let mut thin = PartDocument::empty("ThinWasher_6mm");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 11.0, false);
+        let sk_id = thin.push_feature(
+            "Skizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        thin.push_feature(
+            "Scheibe",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 6.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let cfg = infer_openfoam_config_from_part(&thin, None);
+        assert!((cfg.body_length_mm - 6.0).abs() < 0.1);
+        assert!(cfg.flush_bore_length_mm > 0.0 && cfg.flush_bore_length_mm <= 6.0);
+
+        // Regression: leading '-' or digits must not break OpenFOAM dict keys
+        assert_eq!(sanitize_case_identifier("-10000747"), "part_10000747");
+        assert_eq!(sanitize_case_identifier("123_chuck"), "part_123_chuck");
+
+        // Regression: infinite joint_gap_um must not flag chip_ingress_risk inconsistently
+        let inf_res = compute_kss_windage_analysis(&OpenFoamConfig {
+            joint_gap_um: f64::INFINITY,
+            ..Default::default()
+        });
+        assert!(!inf_res.chip_ingress_risk);
+        assert!(inf_res.gap_leakage_ml_min.is_finite());
+
+        // Regression: forces.dat parser must extract moment M_y (not pressure force F_y!)
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_of_forces_parse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let time_dir = tmp.join("100");
+        std::fs::create_dir_all(&time_dir).unwrap();
+        std::fs::write(
+            time_dir.join("forces.dat"),
+            "# Time (Fpx Fpy Fpz) (Fvx Fvy Fvz) (Mpx Mpy Mpz) (Mvx Mvy Mvz)\n\
+             100 ((10.0 999.0 20.0) (1.0 2.0 3.0)) ((0.01 -0.04 0.02) (0.005 -0.015 0.002))\n",
+        )
+        .unwrap();
+        let torque = parse_latest_drag_torque_y(&tmp).expect("parse forces.dat moment");
+        assert!(
+            (torque - 0.055).abs() < 1e-6,
+            "expected |Mpy+Mvy| = 0.055 Nm (not Fpy=999 N), got {torque}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

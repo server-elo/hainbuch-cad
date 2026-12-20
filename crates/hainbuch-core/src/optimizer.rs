@@ -30,6 +30,10 @@ pub struct PartEngineeringSnapshot {
     pub mesh_watertight: bool,
     pub eccentricity_um: f64,
     pub balancing_g_mm_s: f64,
+    #[serde(default)]
+    pub dynamic_g_mm_s: f64,
+    #[serde(default)]
+    pub couple_unbalance_g_mm2: f64,
     pub balancing_grade: String,
     pub centrifugal_unbalance_force_n: f64,
     pub max_radial_runout_um: f64,
@@ -107,6 +111,8 @@ fn capture_engineering_snapshot_from_build(
         mesh_watertight: mesh_quality.watertight,
         eccentricity_um: bal.eccentricity_um,
         balancing_g_mm_s: bal.g_value_mm_s,
+        dynamic_g_mm_s: bal.dynamic_g_value_mm_s,
+        couple_unbalance_g_mm2: bal.couple_unbalance_g_mm2,
         balancing_grade: bal.achieved_grade,
         centrifugal_unbalance_force_n: bal.centrifugal_unbalance_force_n,
         max_radial_runout_um: metro.max_radial_runout_um,
@@ -178,26 +184,30 @@ pub fn apply_auto_balance_hole(
     doc: &mut PartDocument,
     cfg: &AutoBalanceConfig,
 ) -> Result<OptimizationActionResult, CoreError> {
-    let rpm = if cfg.rpm.is_finite() && cfg.rpm > 0.0 {
-        cfg.rpm
-    } else {
-        6000.0
-    };
-    let max_dia = if cfg.max_hole_dia_mm.is_finite() && cfg.max_hole_dia_mm >= 4.0 {
-        cfg.max_hole_dia_mm
-    } else {
-        16.0
-    };
-    let max_depth = if cfg.max_hole_depth_mm.is_finite() && cfg.max_hole_depth_mm >= 3.0 {
-        cfg.max_hole_depth_mm
-    } else {
-        30.0
-    };
-    let wall_margin = if cfg.min_wall_margin_mm.is_finite() && cfg.min_wall_margin_mm >= 1.0 {
-        cfg.min_wall_margin_mm
-    } else {
-        6.0
-    };
+    if !cfg.rpm.is_finite() || cfg.rpm <= 0.0 {
+        return Err(CoreError::InvalidDocument(
+            "Ungültige Drehzahl für Auto-Auswuchten (rpm muss endlich und > 0 sein).".into(),
+        ));
+    }
+    if !cfg.max_hole_dia_mm.is_finite() || cfg.max_hole_dia_mm < 2.0 {
+        return Err(CoreError::InvalidDocument(
+            "Ungültiger maximaler Bohrungsdurchmesser (muss endlich und >= 2,0 mm sein).".into(),
+        ));
+    }
+    if !cfg.max_hole_depth_mm.is_finite() || cfg.max_hole_depth_mm < 1.0 {
+        return Err(CoreError::InvalidDocument(
+            "Ungültige maximale Bohrtiefe (muss endlich und >= 1,0 mm sein).".into(),
+        ));
+    }
+    if !cfg.min_wall_margin_mm.is_finite() || cfg.min_wall_margin_mm < 0.5 {
+        return Err(CoreError::InvalidDocument(
+            "Ungültige Mindestwandstärke (muss endlich und >= 0,5 mm sein).".into(),
+        ));
+    }
+    let rpm = cfg.rpm;
+    let max_dia = cfg.max_hole_dia_mm;
+    let max_depth = cfg.max_hole_depth_mm;
+    let wall_margin = cfg.min_wall_margin_mm;
 
     let mut cache = RebuildCache::default();
     let build_before = doc.rebuild_incremental(&mut cache, 0.25);
@@ -215,7 +225,7 @@ pub fn apply_auto_balance_hole(
             applied: false,
             feature_id_added: None,
             summary_de: format!(
-                "Bauteil erfüllt bereits {} (G = {:.3} mm/s ≤ {:.1} mm/s) — keine Wuchtbohrung erforderlich.",
+                "Bauteil erfüllt bereits {} (G = {:.3} mm/s <= {:.1} mm/s) - keine Wuchtbohrung erforderlich.",
                 cfg.target_grade.label(),
                 before.balancing_g_mm_s,
                 cfg.target_grade.max_mm_s()
@@ -229,7 +239,24 @@ pub fn apply_auto_balance_hole(
         });
     }
 
-    let mp_before = &build_before.mass_props;
+    // If re-balancing a part that already has an auto-balance hole, calibrate against a clean base
+    // with the prior auto-balance hole(s) removed so we replace it cleanly instead of drilling air.
+    let had_prior_balance_hole = doc
+        .features
+        .iter()
+        .any(|f| !f.suppressed && f.name == "Wuchtbohrung_ISO1940_Auto");
+    let mut base_doc = doc.clone();
+    if had_prior_balance_hole {
+        base_doc
+            .features
+            .retain(|f| f.name != "Wuchtbohrung_ISO1940_Auto");
+    }
+    let build_base = if had_prior_balance_hole {
+        base_doc.rebuild_incremental(&mut cache, 0.25)
+    } else {
+        build_before
+    };
+    let mp_before = &build_base.mass_props;
     let density = doc.material.density_g_cm3();
     let mass_g_before = mp_before.volume_mm3 * density * 1.0e-3;
     let omega = 2.0 * PI * rpm / 60.0;
@@ -237,7 +264,8 @@ pub fn apply_auto_balance_hole(
     // Extract heavy-side transverse CoG components (e_a, e_b) and outer radius perpendicular to spin axis
     let (e_a, e_b, r_outer) = transverse_cog_and_outer_radius(mp_before, cfg.axis);
     let e_mm = e_a.hypot(e_b);
-    if e_mm <= 1.0e-9 || r_outer <= 2.0 * wall_margin + 2.0 {
+    let min_possible_dia = 2.0_f64.min(max_dia);
+    if e_mm <= 1.0e-9 || r_outer <= 2.0 * wall_margin + min_possible_dia {
         return Ok(OptimizationActionResult {
             action_name: "Auto-Auswuchten (ISO 1940-1)".to_string(),
             applied: false,
@@ -264,16 +292,26 @@ pub fn apply_auto_balance_hole(
     let target_g = cfg.target_grade.max_mm_s();
 
     for &frac in &candidate_fracs {
-        let r_min = (wall_margin + 2.0).min(r_outer * 0.5);
-        let r_max = (r_outer - 0.5 * max_dia - wall_margin).max(r_min);
+        let r_min = (wall_margin + 0.5 * min_possible_dia).min(r_outer * 0.5);
+        let r_max = r_outer - wall_margin - 0.5 * min_possible_dia;
+        if r_max < r_min {
+            continue;
+        }
         let r_drill = (frac * r_outer).clamp(r_min, r_max);
         if r_drill <= 1.0 {
+            continue;
+        }
+        // Strictly enforce outer wall margin and spin-axis clearance at this specific drill radius
+        let dia_outer_limit = 2.0 * (r_outer - r_drill - wall_margin);
+        let dia_inner_limit = 2.0 * (r_drill - 1.0);
+        let dia_cap = max_dia.min(dia_outer_limit).min(dia_inner_limit);
+        if !dia_cap.is_finite() || dia_cap < 2.0 {
             continue;
         }
 
         // Theoretical steel volume to remove at r_drill: dV = (m * e / r_drill) / (rho [g/mm³])
         let dv_req_mm3 = (u_before_g_mm / r_drill) / (density * 1.0e-3);
-        let mut dia = choose_clean_drill_diameter(dv_req_mm3, max_dia, max_depth);
+        let mut dia = choose_clean_drill_diameter(dv_req_mm3, dia_cap, max_depth);
         let area = 0.25 * PI * dia * dia;
         let depth_est = (dv_req_mm3 / area).clamp(3.0, max_depth);
 
@@ -284,7 +322,8 @@ pub fn apply_auto_balance_hole(
         // so recessed faces like AP140 centering spigots still engage solid material).
         let depth_1 = depth_est.clamp(3.0, max_depth);
         let Some(eval_1) = evaluate_balance_hole_candidate(
-            doc, &mut cache, plane, x_mm, y_mm, dia, depth_1, density, omega, cfg.axis, u_a, u_b,
+            &base_doc, &mut cache, plane, x_mm, y_mm, dia, depth_1, density, omega, cfg.axis, u_a,
+            u_b,
         ) else {
             continue;
         };
@@ -297,7 +336,7 @@ pub fn apply_auto_balance_hole(
         if delta_u_1 <= 1.0e-3 * u_before_g_mm && depth_1 < max_depth * 0.65 {
             let probe_depth = (depth_1 + 8.0).min(max_depth);
             if let Some(eval_probe) = evaluate_balance_hole_candidate(
-                doc,
+                &base_doc,
                 &mut cache,
                 plane,
                 x_mm,
@@ -340,11 +379,11 @@ pub fn apply_auto_balance_hole(
         let sensitivity = delta_u_1 / d1_active;
         let raw_depth_2 = u_before_g_mm / sensitivity;
         let mut same_dia_for_secant = true;
-        let depth_2 = if raw_depth_2 > max_depth && dia < max_dia - 0.05 {
+        let depth_2 = if raw_depth_2 > max_depth && dia < dia_cap - 0.05 {
             let needed_scale = (raw_depth_2 / (0.85 * max_depth)).sqrt();
-            let new_dia = (dia * needed_scale).min(max_dia);
+            let new_dia = (dia * needed_scale).min(dia_cap);
             let adjusted = raw_depth_2 * (dia / new_dia).powi(2);
-            dia = round_tenth(new_dia).min(max_dia);
+            dia = round_tenth(new_dia).min(dia_cap);
             same_dia_for_secant = false;
             adjusted.clamp(2.0, max_depth)
         } else {
@@ -353,8 +392,8 @@ pub fn apply_auto_balance_hole(
 
         if (depth_2 - d1_active).abs() > 0.02 || !same_dia_for_secant {
             if let Some(eval_2) = evaluate_balance_hole_candidate(
-                doc, &mut cache, plane, x_mm, y_mm, dia, depth_2, density, omega, cfg.axis, u_a,
-                u_b,
+                &base_doc, &mut cache, plane, x_mm, y_mm, dia, depth_2, density, omega, cfg.axis,
+                u_a, u_b,
             ) {
                 let u2_proj = eval_2.u_proj_g_mm;
                 let g2 = eval_2.g_value_mm_s;
@@ -385,8 +424,8 @@ pub fn apply_auto_balance_hole(
                         let depth_3 = depth_3_raw.clamp(2.0, max_depth);
                         if (depth_3 - depth_2).abs() > 0.02 {
                             if let Some(eval_3) = evaluate_balance_hole_candidate(
-                                doc, &mut cache, plane, x_mm, y_mm, dia, depth_3, density, omega,
-                                cfg.axis, u_a, u_b,
+                                &base_doc, &mut cache, plane, x_mm, y_mm, dia, depth_3, density,
+                                omega, cfg.axis, u_a, u_b,
                             ) {
                                 if eval_3.g_value_mm_s < best_for_r.0.g_value_mm_s {
                                     best_for_r = (
@@ -458,7 +497,11 @@ pub fn apply_auto_balance_hole(
         });
     }
 
-    // Commit winning feature directly into *doc
+    // Commit winning feature directly into *doc (replacing any prior auto-balance hole cleanly)
+    if had_prior_balance_hole {
+        doc.features
+            .retain(|f| f.name != "Wuchtbohrung_ISO1940_Auto");
+    }
     let fid = doc.push_feature(
         "Wuchtbohrung_ISO1940_Auto",
         make_balance_hole_feature(
@@ -482,9 +525,20 @@ pub fn apply_auto_balance_hole(
     } else {
         0.0
     };
-    let achieved_target = after.balancing_g_mm_s <= target_g + 1.0e-9;
-    let status_tag = if achieved_target {
-        format!("Zielgüte {} erreicht", cfg.target_grade.label())
+    let achieved_static_target = after.balancing_g_mm_s <= target_g + 1.0e-9;
+    let achieved_dynamic_target = after.dynamic_g_mm_s <= target_g + 1.0e-9;
+    let status_tag = if achieved_static_target && achieved_dynamic_target {
+        format!(
+            "Zielgüte {} statisch & dynamisch erreicht",
+            cfg.target_grade.label()
+        )
+    } else if achieved_static_target {
+        format!(
+            "Statisch {} erreicht, aber 2-Ebenen G_dyn = {:.2} mm/s (Rest-Momentenunwucht C = {:.1} g·mm² erfordert 2-Ebenen-Ausgleich)",
+            cfg.target_grade.label(),
+            after.dynamic_g_mm_s,
+            after.couple_unbalance_g_mm2
+        )
     } else {
         format!(
             "Unwucht deutlich reduziert ({}, Ziel {})",
@@ -494,13 +548,15 @@ pub fn apply_auto_balance_hole(
     };
 
     let summary_de = format!(
-        "Wuchtbohrung Ø{:.1} mm × {:.2} mm bei r = {:.1} mm eingefügt: G {:.2} → {:.2} mm/s (-{:.1} %, {status_tag}).",
+        "Wuchtbohrung Ø{:.1} mm × {:.2} mm bei r = {:.1} mm eingefügt: G_stat {:.2} → {:.2} mm/s (-{:.1} %, G_dyn {:.2} → {:.2} mm/s, {status_tag}).",
         winner.diameter_mm,
         winner.depth_mm,
         winner.r_drill_mm,
         before.balancing_g_mm_s,
         after.balancing_g_mm_s,
         improvement_pct,
+        before.dynamic_g_mm_s,
+        after.dynamic_g_mm_s,
     );
     let details_de = vec![
         format!(
@@ -511,12 +567,14 @@ pub fn apply_auto_balance_hole(
             winner.y_mm
         ),
         format!(
-            "Exzentrizität: {:.2} µm → {:.2} µm | Fliehkraft bei {:.0} rpm: {:.1} N → {:.1} N.",
+            "Exzentrizität: {:.2} µm → {:.2} µm | Fliehkraft bei {:.0} rpm: {:.1} N → {:.1} N | Momentenunwucht C: {:.1} → {:.1} g·mm².",
             before.eccentricity_um,
             after.eccentricity_um,
             rpm,
             before.centrifugal_unbalance_force_n,
-            after.centrifugal_unbalance_force_n
+            after.centrifugal_unbalance_force_n,
+            before.couple_unbalance_g_mm2,
+            after.couple_unbalance_g_mm2
         ),
         format!(
             "Abgetragenes Volumen: {:.1} mm³ ({:.2} g), kalibriert in {} Closed-Loop-Durchläufen (0 Rebuild-Fehler).",
@@ -695,7 +753,9 @@ fn balance_hole_plane_and_xy(
 }
 
 fn choose_clean_drill_diameter(dv_mm3: f64, max_dia: f64, max_depth: f64) -> f64 {
-    const STANDARD_DRILLS: [f64; 10] = [4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0];
+    const STANDARD_DRILLS: [f64; 12] = [
+        2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0,
+    ];
     let target_depth = (0.75 * max_depth).max(4.0);
     for &d in &STANDARD_DRILLS {
         if d > max_dia + 1.0e-6 {
@@ -707,7 +767,7 @@ fn choose_clean_drill_diameter(dv_mm3: f64, max_dia: f64, max_depth: f64) -> f64
             return d;
         }
     }
-    max_dia.max(4.0)
+    round_tenth(max_dia).max(2.0).min(max_dia)
 }
 
 fn round_tenth(v: f64) -> f64 {
@@ -758,17 +818,22 @@ pub fn apply_tolerance_optimizations(
 
     let mut updated_count = 0usize;
     let mut added_count = 0usize;
+    let mut dimensional_notes_count = 0usize;
     let mut total_saving_pct = 0.0_f64;
     let mut details_de: Vec<String> = Vec::new();
 
     for item in actionable {
-        let (symbol, datum) = match item.category {
-            ToleranceCategory::ConeAnglePairing => (GdtSymbol::Angularity, "A"),
-            ToleranceCategory::EndstopFlatness => (GdtSymbol::Flatness, ""),
-            ToleranceCategory::PistonGuideClearance => (GdtSymbol::Concentricity, "A"),
-            ToleranceCategory::SegmentWallThickness => (GdtSymbol::Runout, "A"),
-            ToleranceCategory::ElastomerSlotWidth => (GdtSymbol::Position, "A"),
-            ToleranceCategory::NonFunctionalPocket => (GdtSymbol::ProfileSurface, "A"),
+        // Only genuinely geometric ISO 1101 categories map to PMI GD&T feature control frames.
+        // Linear / ISO 286 dimensional categories (guide clearance, wall thickness, slot width)
+        // must NOT be mislabeled as Concentricity/Runout/Position GD&T frames; report them as
+        // dimensional / ISO 286 fit recommendations instead.
+        let gdt_mapping = match item.category {
+            ToleranceCategory::ConeAnglePairing => Some((GdtSymbol::Angularity, "A")),
+            ToleranceCategory::EndstopFlatness => Some((GdtSymbol::Flatness, "")),
+            ToleranceCategory::NonFunctionalPocket => Some((GdtSymbol::ProfileSurface, "A")),
+            ToleranceCategory::PistonGuideClearance
+            | ToleranceCategory::SegmentWallThickness
+            | ToleranceCategory::ElastomerSlotWidth => None,
         };
 
         let tol_mm = tolerance_value_to_mm(item.candidate_wider_tol, &item.unit);
@@ -776,51 +841,65 @@ pub fn apply_tolerance_optimizations(
             TrafficLight::RedOverconstrained => "Doppelpassung gelöst",
             _ => "Angst-Toleranz aufgeweitet",
         };
-        let note = format!(
-            "{} [{tag}: {:.3} → {:.3} {}, Ersparnis ~{:.0} %]",
-            item.name,
-            item.current_tol,
-            item.candidate_wider_tol,
-            item.unit,
-            item.estimated_cost_saving_pct
-        );
-
-        let name_lower = item.name.to_ascii_lowercase();
-        if let Some(existing) = doc
-            .pmi_gdt
-            .iter_mut()
-            .find(|g| g.note.to_ascii_lowercase().contains(&name_lower))
-        {
-            existing.symbol = symbol;
-            existing.tolerance_mm = tol_mm;
-            existing.datum = datum.to_string();
-            existing.note = note.clone();
-            updated_count += 1;
-        } else {
-            doc.pmi_gdt.push(GdtCallout {
-                symbol,
-                tolerance_mm: tol_mm,
-                datum: datum.to_string(),
-                note: note.clone(),
-            });
-            added_count += 1;
-        }
         total_saving_pct += item.estimated_cost_saving_pct.max(0.0);
-        details_de.push(format!(
-            "{} ({}): {:.3} → {:.3} {} ({:.4} mm) — Kostenvorteil ~{:.0} %.",
-            item.name,
-            symbol.label_de(),
-            item.current_tol,
-            item.candidate_wider_tol,
-            item.unit,
-            tol_mm,
-            item.estimated_cost_saving_pct
-        ));
+
+        if let Some((symbol, datum)) = gdt_mapping {
+            let note = format!(
+                "{} [{tag}: {:.3} → {:.3} {}, Ersparnis ~{:.0} %]",
+                item.name,
+                item.current_tol,
+                item.candidate_wider_tol,
+                item.unit,
+                item.estimated_cost_saving_pct
+            );
+
+            let name_lower = item.name.to_ascii_lowercase();
+            if let Some(existing) = doc
+                .pmi_gdt
+                .iter_mut()
+                .find(|g| g.note.to_ascii_lowercase().contains(&name_lower))
+            {
+                existing.symbol = symbol;
+                existing.tolerance_mm = tol_mm;
+                existing.datum = datum.to_string();
+                existing.note = note.clone();
+                updated_count += 1;
+            } else {
+                doc.pmi_gdt.push(GdtCallout {
+                    symbol,
+                    tolerance_mm: tol_mm,
+                    datum: datum.to_string(),
+                    note: note.clone(),
+                });
+                added_count += 1;
+            }
+            details_de.push(format!(
+                "{} ({}): {:.3} → {:.3} {} ({:.4} mm) — Kostenvorteil ~{:.0} %.",
+                item.name,
+                symbol.label_de(),
+                item.current_tol,
+                item.candidate_wider_tol,
+                item.unit,
+                tol_mm,
+                item.estimated_cost_saving_pct
+            ));
+        } else {
+            dimensional_notes_count += 1;
+            details_de.push(format!(
+                "{} [ISO-286 / Maßtoleranz — kein GD&T-Formsymbol]: {:.3} → {:.3} {} ({:.4} mm) — Kostenvorteil ~{:.0} %.",
+                item.name,
+                item.current_tol,
+                item.candidate_wider_tol,
+                item.unit,
+                tol_mm,
+                item.estimated_cost_saving_pct
+            ));
+        }
     }
 
     let after = capture_engineering_snapshot_from_build(doc, &build, rpm, axis, target_grade)?;
     let summary_de = format!(
-        "{} PMI-GD&T-Toleranzen optimiert ({added_count} neu, {updated_count} aktualisiert), geschätztes Fertigungs-Einsparpotenzial ~{:.0} %.",
+        "{} PMI-GD&T-Toleranzen optimiert ({added_count} neu, {updated_count} aktualisiert), {dimensional_notes_count} ISO-286/Maß-Empfehlungen dokumentiert, geschätztes Fertigungs-Einsparpotenzial ~{:.0} %.",
         added_count + updated_count,
         total_saving_pct.min(60.0)
     );
@@ -893,12 +972,32 @@ pub fn apply_kss_flush_channels(
     let mp = &build_before.mass_props;
 
     // Remember: extrude_circle extrudes strictly along +plane.normal!
-    // - drill_from_top == false: start at bottom face y = bbox_min[1], drill UP (+Y) via BasePlane::Top.
-    // - drill_from_top == true: start at top face y = bbox_max[1], drill DOWN (-Y) via BasePlane::Bottom (offset = -bbox_max[1]).
-    let plane = if drill_from_top {
-        PlaneRef::new(BasePlane::Bottom, -mp.bbox_max[1])
-    } else {
-        PlaneRef::new(BasePlane::Top, mp.bbox_min[1])
+    // Map (axis, drill_from_top) to the axial end face perpendicular to the spin axis.
+    let (plane, end_label) = match (axis, drill_from_top) {
+        (BalancingAxis::Y, true) => (
+            PlaneRef::new(BasePlane::Bottom, -mp.bbox_max[1]),
+            "Stirnseite oben (-Y)",
+        ),
+        (BalancingAxis::Y, false) => (
+            PlaneRef::new(BasePlane::Top, mp.bbox_min[1]),
+            "Spindelseite unten (+Y)",
+        ),
+        (BalancingAxis::Z, true) => (
+            PlaneRef::new(BasePlane::Back, -mp.bbox_max[2]),
+            "Stirnseite vorn (-Z)",
+        ),
+        (BalancingAxis::Z, false) => (
+            PlaneRef::new(BasePlane::Front, mp.bbox_min[2]),
+            "Spindelseite hinten (+Z)",
+        ),
+        (BalancingAxis::X, true) => (
+            PlaneRef::new(BasePlane::Left, -mp.bbox_max[0]),
+            "Stirnseite rechts (-X)",
+        ),
+        (BalancingAxis::X, false) => (
+            PlaneRef::new(BasePlane::Right, mp.bbox_min[0]),
+            "Spindelseite links (+X)",
+        ),
     };
 
     let feat_kind = FeatureKind::CircularHolePattern {
@@ -927,9 +1026,27 @@ pub fn apply_kss_flush_channels(
             applied: false,
             feature_id_added: None,
             summary_de:
-                "KSS-Spülkanäle verursachten Rebuild-Fehler auf dem Test-Klon — Bauteil unverändert."
+                "KSS-Spülkanäle verursachten Rebuild-Fehler auf dem Test-Klon - Bauteil unverändert."
                     .to_string(),
             details_de: errs,
+            after: before.clone(),
+            before,
+        });
+    }
+
+    let removed_vol_mm3 = mp.volume_mm3 - build_after.mass_props.volume_mm3;
+    if !removed_vol_mm3.is_finite() || removed_vol_mm3 <= 1.0e-3 {
+        return Ok(OptimizationActionResult {
+            action_name: "KSS-Spülkanäle einfügen".to_string(),
+            applied: false,
+            feature_id_added: None,
+            summary_de: format!(
+                "KSS-Spülkanäle auf LK Ø{bcd_mm:.1} mm schneiden kein Material (Abtrag {removed_vol_mm3:.4} mm³) - Bauteil unverändert."
+            ),
+            details_de: vec![format!(
+                "Bitte Lochkreis Ø{bcd_mm:.1} mm und Bohrtiefe {depth_mm:.1} mm auf der {}-Achse prüfen.",
+                axis.label()
+            )],
             after: before.clone(),
             before,
         });
@@ -940,17 +1057,12 @@ pub fn apply_kss_flush_channels(
         capture_engineering_snapshot_from_build(doc, &build_after, rpm, axis, target_grade)?;
 
     let summary_de = format!(
-        "{count}× Ø{dia_mm:.1} mm KSS-Spülkanäle auf LK Ø{bcd_mm:.1} mm (Tiefe {depth_mm:.1} mm) eingefügt: KSS-Strom {:.1} → {:.1} l/min.",
+        "{count}× Ø{dia_mm:.1} mm KSS-Spülkanäle auf LK Ø{bcd_mm:.1} mm (Tiefe {depth_mm:.1} mm) eingefügt: KSS-Strom {:.1} -> {:.1} l/min.",
         before.kss_flow_l_min, after.kss_flow_l_min
     );
     let details_de = vec![
         format!(
-            "Feature #{fid} 'KSS_Spuelkanaele_Auto' von {} (Ebene {}, Offset {:.2} mm).",
-            if drill_from_top {
-                "Stirnseite oben (-Y)"
-            } else {
-                "Spindelseite unten (+Y)"
-            },
+            "Feature #{fid} 'KSS_Spuelkanaele_Auto' von {end_label} (Ebene {}, Offset {:.2} mm, Abtrag {removed_vol_mm3:.1} mm³).",
             plane.base.short_label(),
             plane.offset_mm
         ),
@@ -1219,6 +1331,9 @@ mod tests {
             return;
         }
         let mut doc = PartDocument::load_from_file(&path).expect("load TOPlus mini 65");
+        // Strip any pre-shipped auto-balance hole so we test balancing from the raw unbalanced chuck body.
+        doc.features
+            .retain(|f| f.name != "Wuchtbohrung_ISO1940_Auto");
         let cfg = AutoBalanceConfig::default();
 
         let res = apply_auto_balance_hole(&mut doc, &cfg).expect("auto balance TOPlus mini 65");

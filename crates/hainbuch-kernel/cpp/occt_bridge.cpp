@@ -7669,12 +7669,12 @@ InertiaPropsResult compute_inertia_props(const ShapeHandle& shape) {
         GProp_PrincipalProps pr = vprops.PrincipalProperties();
         double pm0 = 0.0, pm1 = 0.0, pm2 = 0.0;
         pr.Moments(pm0, pm1, pm2);
-        pm0 = std::max(sign * pm0, 0.0);
-        pm1 = std::max(sign * pm1, 0.0);
-        pm2 = std::max(sign * pm2, 0.0);
         if (!std::isfinite(pm0) || !std::isfinite(pm1) || !std::isfinite(pm2)) {
             return out;
         }
+        pm0 = std::max(sign * pm0, 0.0);
+        pm1 = std::max(sign * pm1, 0.0);
+        pm2 = std::max(sign * pm2, 0.0);
 
         struct AxisPair {
             double moment;

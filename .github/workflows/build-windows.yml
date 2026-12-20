@@ -48,6 +48,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $envRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env"
           $occtBin = Join-Path $envRoot "Library\bin"
           $outDir = "dist\HainbuchCAD"
@@ -121,7 +122,10 @@ jobs:
           out_dir = r'$outDir'
           search_dirs = [
               os.path.join(env_root, 'Library', 'bin'),
+              os.path.join(env_root, 'Library', 'mingw-w64', 'bin'),
+              os.path.join(env_root, 'Library', 'usr', 'bin'),
               os.path.join(env_root, 'bin'),
+              os.path.join(env_root, 'Scripts'),
           ]
 
           vswhere = r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
@@ -230,6 +234,10 @@ jobs:
               if f.lower().endswith('.dll')
           }
           verify_queue = list(core_exes)
+          for helper_exe in ('gmsh.exe', 'ccx.exe'):
+              helper_dst = os.path.join(out_dir, helper_exe)
+              if os.path.isfile(helper_dst):
+                  verify_queue.append(helper_dst)
           verified = set()
           missing_deps = []
           while verify_queue:
@@ -267,6 +275,7 @@ jobs:
           WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             choco install nsis -y --no-progress
           }
@@ -344,9 +353,10 @@ jobs:
       - name: Install OpenCASCADE, Gmsh & CalculiX via Homebrew
         run: |
           brew install opencascade gmsh
-          brew tap costerwi/calculix
-          brew trust --formula costerwi/calculix/calculix-ccx
-          brew install costerwi/calculix/calculix-ccx || echo "::warning::calculix-ccx Homebrew install skipped"
+          (brew tap costerwi/calculix \
+            && (brew trust --formula costerwi/calculix/calculix-ccx || true) \
+            && brew install costerwi/calculix/calculix-ccx) \
+            || echo "::warning::calculix-ccx Homebrew install skipped"
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -512,6 +522,7 @@ jobs:
           </plist>
           EOF
 
+          export CCX_SRC
           python3 - <<'PY'
           import os, glob, shutil, subprocess
 
@@ -527,13 +538,34 @@ jobs:
                   "/usr/local/lib",
               ]
               + glob.glob(os.path.join(brew_prefix, "opt", "*", "lib"))
+              + glob.glob(os.path.join(brew_prefix, "opt", "gcc", "lib", "gcc", "*"))
               + glob.glob(os.path.join(brew_prefix, "Cellar", "*", "*", "lib"))
+              + glob.glob(os.path.join(brew_prefix, "Cellar", "gcc", "*", "lib", "gcc", "*"))
           )
+
+          def list_rpaths(binary_path: str) -> list[str]:
+              try:
+                  out = subprocess.check_output(["otool", "-l", binary_path], text=True)
+              except subprocess.CalledProcessError:
+                  return []
+              rpaths = []
+              in_rpath = False
+              for line in out.splitlines():
+                  s = line.strip()
+                  if s == "cmd LC_RPATH":
+                      in_rpath = True
+                  elif s.startswith("cmd "):
+                      in_rpath = False
+                  elif in_rpath and s.startswith("path "):
+                      rp = s[len("path "):].split(" (offset", 1)[0].strip()
+                      if rp and rp not in rpaths:
+                          rpaths.append(rp)
+              return rpaths
 
           def is_system_lib(dep: str) -> bool:
               return dep.startswith("/usr/lib/") or dep.startswith("/System/Library/")
 
-          def resolve_dep(dep: str, origin_dir: str) -> str | None:
+          def resolve_dep(dep: str, origin_dir: str, extra_rpaths: list[str] | None = None) -> str | None:
               if os.path.isabs(dep) and os.path.exists(dep):
                   return dep
               if dep.startswith("@loader_path/"):
@@ -542,7 +574,15 @@ jobs:
                       return cand
               if dep.startswith("@rpath/"):
                   rel = dep[len("@rpath/"):]
-                  for d in [origin_dir, os.path.normpath(os.path.join(origin_dir, "..", "lib"))] + search_dirs:
+                  rpath_dirs = []
+                  for rp in (extra_rpaths or []):
+                      if rp.startswith("@loader_path/"):
+                          rpath_dirs.append(os.path.normpath(os.path.join(origin_dir, rp[len("@loader_path/"):])))
+                      elif rp == "@loader_path":
+                          rpath_dirs.append(origin_dir)
+                      elif os.path.isabs(rp):
+                          rpath_dirs.append(rp)
+                  for d in rpath_dirs + [origin_dir, os.path.normpath(os.path.join(origin_dir, "..", "lib"))] + search_dirs:
                       cand = os.path.join(d, rel)
                       if os.path.exists(cand):
                           return cand
@@ -556,9 +596,13 @@ jobs:
           def list_deps(binary_path: str) -> list[str]:
               out = subprocess.check_output(["otool", "-L", binary_path], text=True)
               deps = []
-              for line in out.splitlines()[1:]:
+              seen_deps = set()
+              for line in out.splitlines():
+                  if not line.startswith("\t"):
+                      continue
                   tok = line.strip().split(" ", 1)[0]
-                  if tok:
+                  if tok and tok not in seen_deps:
+                      seen_deps.add(tok)
                       deps.append(tok)
               return deps
 
@@ -575,8 +619,15 @@ jobs:
               queue.append((gmsh_bundle_path, os.path.dirname(gmsh_real_src)))
           ccx_bundle_path = os.path.join(macos_dir, "ccx")
           if os.path.isfile(ccx_bundle_path):
-              ccx_cands = sorted(glob.glob(os.path.join(brew_prefix, "bin", "ccx*")), reverse=True)
-              ccx_orig_dir = os.path.dirname(os.path.realpath(ccx_cands[0])) if ccx_cands else os.path.join(brew_prefix, "bin")
+              ccx_src_env = os.environ.get("CCX_SRC", "").strip()
+              if ccx_src_env and os.path.isfile(ccx_src_env):
+                  ccx_orig_dir = os.path.dirname(os.path.realpath(ccx_src_env))
+              else:
+                  ccx_cands = sorted(
+                      (p for p in glob.glob(os.path.join(brew_prefix, "bin", "ccx*")) if os.path.isfile(p) and os.access(p, os.X_OK)),
+                      reverse=True,
+                  )
+                  ccx_orig_dir = os.path.dirname(os.path.realpath(ccx_cands[0])) if ccx_cands else os.path.join(brew_prefix, "bin")
               queue.append((ccx_bundle_path, ccx_orig_dir))
           processed = set()
           bundled = {}
@@ -589,6 +640,7 @@ jobs:
 
               os.chmod(cur_path, 0o755)
               cur_name = os.path.basename(cur_path)
+              cur_rpaths = list_rpaths(cur_path)
 
               for dep in list_deps(cur_path):
                   if is_system_lib(dep):
@@ -599,7 +651,7 @@ jobs:
                   if cur_path.startswith(fw_dir) and os.path.basename(dep) == cur_name:
                       continue
 
-                  src = resolve_dep(dep, orig_dir)
+                  src = resolve_dep(dep, orig_dir, cur_rpaths)
                   if not src:
                       print(f"Warning: could not resolve dependency {dep} for {cur_path}")
                       continue
@@ -1104,13 +1156,13 @@ jobs:
           Section: science
           Priority: optional
           Architecture: amd64
-          Depends: libc6 (>= 2.35), libstdc++6, libx11-6, libgl1, libglu1-mesa, libxft2, libfontconfig1, libfreetype6
+          Depends: libc6 (>= 2.35), libstdc++6, libx11-6, libgl1, libglu1-mesa, libxft2, libfontconfig1, libfreetype6, libgtk-3-0t64 | libgtk-3-0, libxkbcommon0
           Maintainer: Hainbuch CAD Contributors <noreply@github.com>
           Description: Cross-Platform Parametric 3D Mechanical CAD (Rust + OpenCASCADE)
            Native parametric 3D mechanical CAD with B-Rep kernel, 2D/3D sketching,
            Sheet Metal (DIN 6935), Structural Weldments, Technical Drawings (ISO 216),
            Multiphysics FEM (Static/Thermal/Elastoplastic/NLGEOM/N-Body Contact),
-           STEP AP242 Semantic PMI, Offline Web CAD, and 33-tool AI-Agent MCP Server.
+           STEP AP242 Semantic PMI, Offline Web CAD, and 36-tool AI-Agent MCP Server.
           EOF
           cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
           #!/bin/sh

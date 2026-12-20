@@ -556,8 +556,8 @@ impl HainbuchCadApp {
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
         self.workspaces.fem.fem_cfg.load_face_ids.clear();
         self.workspaces.metrology.clear_results();
-        self.workspaces.calculix_lab.clear_results();
-        self.workspaces.openfoam_lab.clear_results();
+        self.workspaces.calculix_lab.reset_for_new_document();
+        self.workspaces.openfoam_lab.reset_for_new_document();
         self.workspaces.optimize.clear_results();
         self.workspaces.cam.clear_results();
         self.workspaces.cam.cam_cfg.fixtures.clear();
@@ -661,9 +661,14 @@ impl HainbuchCadApp {
             OptimizeAction::UndoLast => {
                 self.handle_ribbon_action(ctx, RibbonAction::Undo);
                 self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.workspaces.optimize.last_result = None;
+                self.workspaces.optimize.last_error = None;
                 self.workspaces.optimize.force_resync();
                 if self.ctrl.solid.is_some() {
                     self.refresh_optimize_snapshot();
+                } else {
+                    self.workspaces.optimize.current_snapshot = None;
+                    self.workspaces.optimize.snapshot_mesh_rev = u64::MAX;
                 }
             }
             OptimizeAction::RunAutoBalance => {
@@ -2706,6 +2711,7 @@ impl HainbuchCadApp {
             RibbonAction::MaterialChanged => {
                 self.appearance_override_rgb = None;
                 self.appearance_override_pbr = None;
+                self.workspaces.optimize.force_resync();
                 self.status_toast = format!("Werkstoff: {}", self.ctrl.doc.material.name());
             }
             RibbonAction::OpenViewPopup => {
@@ -6659,6 +6665,7 @@ impl eframe::App for HainbuchCadApp {
                         self.ctrl.mass_grams = (self.ctrl.mass_props.volume_mm3 / 1000.0)
                             * self.ctrl.doc.material.density_g_cm3();
                         self.ctrl.dirty = true;
+                        self.workspaces.optimize.force_resync();
                     }
                     self.status_toast = format!(
                         "Erscheinungsbild '{}' zugewiesen (Werkstoff: {})",
@@ -7278,13 +7285,16 @@ impl eframe::App for HainbuchCadApp {
                         depth_mm,
                         outer_dia_mm,
                     } => {
+                        // Sync current document BEFORE applying handoff values so next-frame sync
+                        // does not overwrite kss_bcd_mm / kss_depth_mm with default bbox heuristics.
+                        self.workspaces.optimize.sync_from_controller(&self.ctrl);
                         self.workspaces.optimize.kss_count = count;
                         self.workspaces.optimize.kss_dia_mm = dia_mm;
                         self.workspaces.optimize.kss_depth_mm = depth_mm;
                         if outer_dia_mm.is_finite() && outer_dia_mm > 20.0 {
-                            self.workspaces.optimize.kss_bcd_mm = (outer_dia_mm * 0.68)
-                                .clamp(12.0, outer_dia_mm - 12.0)
-                                .round();
+                            let max_bcd = (outer_dia_mm - 12.0).max(12.0);
+                            self.workspaces.optimize.kss_bcd_mm =
+                                (outer_dia_mm * 0.68).clamp(12.0, max_bcd).round();
                         }
                         self.center_mode = CenterMode::Optimize;
                         self.ribbon_tab = RibbonTab::Engineering;

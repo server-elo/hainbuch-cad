@@ -414,7 +414,8 @@ pub fn verify_part_engineering(
 
     // 2b. Tessellated Mesh Quality Audit (Watertightness & Volume Fidelity)
     let mesh_quality = out.mesh.audit_mesh_quality(Some(mp.volume_mm3));
-    let mesh_vol_err = mesh_quality.brep_volume_error_pct.unwrap_or(0.0);
+    let mesh_vol_err_opt = mesh_quality.brep_volume_error_pct;
+    let mesh_vol_err = mesh_vol_err_opt.unwrap_or(f64::INFINITY);
     let vol_tol_lim =
         if spec.max_mesh_volume_error_pct.is_finite() && spec.max_mesh_volume_error_pct > 0.0 {
             spec.max_mesh_volume_error_pct
@@ -422,8 +423,19 @@ pub fn verify_part_engineering(
             default_mesh_vol_tol_pct()
         };
     let mesh_wt_ok = mesh_quality.watertight;
-    let mesh_vol_ok = mesh_vol_err <= vol_tol_lim;
-    let mesh_status = if (!mesh_wt_ok && spec.require_watertight_mesh) || !mesh_vol_ok {
+    let mesh_defective = mesh_quality.grade == hainbuch_kernel::MeshQualityGrade::Defective;
+    let mesh_vol_missing = mp.volume_mm3 > 1e-9 && mesh_vol_err_opt.is_none();
+    let mesh_vol_ok = !mesh_vol_missing && mesh_vol_err <= vol_tol_lim;
+    let mesh_status = if mesh_defective
+        || (!mesh_wt_ok && spec.require_watertight_mesh)
+        || !mesh_vol_ok
+    {
+        if mesh_defective && mesh_wt_ok {
+            hints.push(format!(
+                "Tessellated mesh graded Defective: {}",
+                mesh_quality.issues.join("; ")
+            ));
+        }
         if !mesh_wt_ok {
             hints.push(format!(
                 "Tessellated mesh is not watertight (boundary_edges={}, non_manifold_edges={})",
@@ -486,15 +498,21 @@ pub fn verify_part_engineering(
                 target_grade,
                 None,
             );
+            let eff_g = bal.g_value_mm_s.max(bal.dynamic_g_value_mm_s);
             if !bal.passed {
                 hints.push(format!(
-                    "ISO 1940-1 unbalance G={:.3} mm/s exceeds {} at {:.0} rpm (ecc={:.2} um; add {:.2} g @ {:.1} deg on R={:.1} mm)",
+                    "ISO 21940-11 unbalance G_eff={:.3} mm/s (G_stat={:.3}, G_dyn={:.3}) exceeds {} at {:.0} rpm (ecc={:.2} um, C={:.1} g*mm^2; P1 {:.2} g @ {:.1} deg, P2 {:.2} g @ {:.1} deg on R={:.1} mm)",
+                    eff_g,
                     bal.g_value_mm_s,
+                    bal.dynamic_g_value_mm_s,
                     target_grade.label(),
                     rpm,
                     bal.eccentricity_um,
-                    bal.correction_mass_g,
-                    bal.correction_angle_deg,
+                    bal.couple_unbalance_g_mm2,
+                    bal.plane1_correction_mass_g,
+                    bal.plane1_correction_angle_deg,
+                    bal.plane2_correction_mass_g,
+                    bal.plane2_correction_angle_deg,
                     bal.correction_radius_mm
                 ));
             }
@@ -507,10 +525,12 @@ pub fn verify_part_engineering(
                     CheckStatus::Fail
                 },
                 actual: format!(
-                    "G={:.3} mm/s ({}), e={:.2} um, U={:.2} g*mm",
+                    "G={:.3} mm/s (G_dyn={:.3}, {}), e={:.2} +/- {:.2} um, U={:.2} g*mm",
                     bal.g_value_mm_s,
+                    bal.dynamic_g_value_mm_s,
                     bal.achieved_grade,
                     bal.eccentricity_um,
+                    bal.numerical_uncertainty_um,
                     bal.static_unbalance_g_mm
                 ),
                 expected: format!(
@@ -519,18 +539,34 @@ pub fn verify_part_engineering(
                     target_grade.label(),
                     bal.permissible_eccentricity_um
                 ),
-                margin: format!("{:+.3} mm/s", target_grade.max_mm_s() - bal.g_value_mm_s),
+                margin: format!("{:+.3} mm/s", target_grade.max_mm_s() - eff_g),
                 detail: format!(
-                    "Polar J={:.2} kg*mm^2, tilt={:.3} deg, F_c={:.2} N, corr={:.3} g @ {:.1} deg (R={:.1} mm)",
+                    "Polar J={:.2} kg*mm^2, C={:.1} g*mm^2, tilt={:.3} deg, F_c={:.2} N, P1={:.3} g@{:.1} deg, P2={:.3} g@{:.1} deg (R={:.1} mm)",
                     bal.polar_inertia_kg_mm2,
+                    bal.couple_unbalance_g_mm2,
                     bal.dynamic_principal_axis_tilt_deg,
                     bal.centrifugal_unbalance_force_n,
-                    bal.correction_mass_g,
-                    bal.correction_angle_deg,
+                    bal.plane1_correction_mass_g,
+                    bal.plane1_correction_angle_deg,
+                    bal.plane2_correction_mass_g,
+                    bal.plane2_correction_angle_deg,
                     bal.correction_radius_mm
                 ),
             });
             balancing_report = Some(bal);
+        } else {
+            hints.push(format!(
+                "Invalid balancing_rpm={rpm}: must be finite and > 0 rpm for ISO 1940-1 verification"
+            ));
+            checks.push(VerificationCheckResult {
+                category: "Balancing".into(),
+                name: "ISO 1940-1 Rotor Balance".into(),
+                status: CheckStatus::Fail,
+                actual: format!("rpm={rpm}"),
+                expected: "finite rpm > 0".into(),
+                margin: "invalid input".into(),
+                detail: "spec.balancing_rpm must be finite and strictly positive".into(),
+            });
         }
     }
 
@@ -545,13 +581,22 @@ pub fn verify_part_engineering(
     if spec.verify_pmi_gdt && !doc.pmi_gdt.is_empty() {
         for item in &gdt_metrology.gdt_checks {
             if !item.passed {
-                hints.push(format!(
-                    "GD&T {} ({}) failed: measured {:.4} mm > tol {:.4} mm",
-                    item.symbol.label_de(),
-                    item.note,
-                    item.measured_mm,
-                    item.tolerance_mm
-                ));
+                if item.face_id.is_none() {
+                    hints.push(format!(
+                        "GD&T {} ({}) failed: no matching B-Rep face found ({})",
+                        item.symbol.label_de(),
+                        item.note,
+                        item.detail_de
+                    ));
+                } else {
+                    hints.push(format!(
+                        "GD&T {} ({}) failed: measured {:.4} mm > tol {:.4} mm",
+                        item.symbol.label_de(),
+                        item.note,
+                        item.measured_mm,
+                        item.tolerance_mm
+                    ));
+                }
             }
             checks.push(VerificationCheckResult {
                 category: "GD&T".into(),
@@ -569,11 +614,16 @@ pub fn verify_part_engineering(
                 } else {
                     CheckStatus::Fail
                 },
-                actual: format!(
-                    "{:.4} mm ({:.1} um)",
-                    item.measured_mm,
-                    item.measured_mm * 1000.0
-                ),
+                actual: if item.status == crate::metrology::MetrologyStatus::NotVerified {
+                    "NOT_VERIFIED (no measurable B-Rep face)".to_string()
+                } else {
+                    format!(
+                        "{:.4} mm ({:.1} um +/- {:.1} um)",
+                        item.measured_mm,
+                        item.measured_mm * 1000.0,
+                        item.measurement_uncertainty_um
+                    )
+                },
                 expected: format!(
                     "<= {:.4} mm (datum {})",
                     item.tolerance_mm,

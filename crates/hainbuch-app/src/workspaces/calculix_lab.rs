@@ -9,7 +9,10 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
 };
 use crate::ui::CenterMode;
-use crate::workspaces::{draw_studio_header, draw_subtab_pill, studio_card, StudioNavAction};
+use crate::workspaces::{
+    draw_studio_header, draw_subtab_pill, sanitize_ui_text, studio_card, LabTempDir,
+    StudioNavAction,
+};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
 use hainbuch_core::tolerance_scan::{
@@ -21,6 +24,7 @@ use hainbuch_core::tolerance_scan::{
 };
 use hainbuch_core::PartDocument;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CalculixSubTab {
@@ -54,6 +58,7 @@ pub struct CalculixLabState {
     pub last_ccx_validation_errors: Option<Vec<String>>,
     pub last_ccx_solve: Option<CalculixSolveResult>,
     pub last_ccx_error: Option<String>,
+    live_temp_dir: Option<Arc<LabTempDir>>,
     ccx_binary_cached: Option<Option<PathBuf>>,
 }
 
@@ -75,6 +80,7 @@ impl Default for CalculixLabState {
             last_ccx_validation_errors: None,
             last_ccx_solve: None,
             last_ccx_error: None,
+            live_temp_dir: None,
             ccx_binary_cached: None,
         }
     }
@@ -126,6 +132,14 @@ impl CalculixLabState {
         self.last_ccx_validation_errors = None;
         self.last_ccx_solve = None;
         self.last_ccx_error = None;
+        self.live_temp_dir = None;
+    }
+
+    pub fn reset_for_new_document(&mut self) {
+        self.clear_results();
+        self.load_case = ScanLoadCase::default();
+        self.tol_specs = default_chuck_tolerance_specs();
+        self.export_mode = CalculixExportMode::SinglePart;
     }
 }
 
@@ -583,9 +597,9 @@ fn draw_tolerance_scan_tab(
                                         badge_col,
                                         RichText::new(badge_txt).strong().small(),
                                     )
-                                    .on_hover_text(&item.recommendation_de);
-                                    ui.label(RichText::new(&item.name).small().strong())
-                                        .on_hover_text(&item.engineering_reason_de);
+                                    .on_hover_text(sanitize_ui_text(&item.recommendation_de));
+                                    ui.label(RichText::new(sanitize_ui_text(&item.name)).small().strong())
+                                        .on_hover_text(sanitize_ui_text(&item.engineering_reason_de));
                                     ui.label(
                                         RichText::new(format!(
                                             "{} -> {} {}",
@@ -816,7 +830,10 @@ fn draw_calculix_solver_tab(
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
-                            ui.colored_label(HAINBUCH_RED, RichText::new(err).strong().small());
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new(sanitize_ui_text(err)).strong().small(),
+                            );
                         });
                     ui.add_space(6.0);
                 }
@@ -1026,14 +1043,17 @@ fn run_live_calculix_solve(
     status_toast: &mut String,
 ) {
     state.ccx_cfg.defeature_config = state.defeature_cfg.clone();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let job_dir =
-        std::env::temp_dir().join(format!("hainbuch_ccx_job_{}_{}", std::process::id(), nanos));
-    let _ = std::fs::create_dir_all(&job_dir);
-    let inp_path = job_dir.join("hainbuch_live.inp");
+    let temp_dir = match LabTempDir::new("ccx_job") {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            let msg = format!("CalculiX Temp-Ordner konnte nicht angelegt werden: {e}");
+            *status_toast = msg.clone();
+            state.last_ccx_error = Some(msg);
+            return;
+        }
+    };
+    let inp_path = temp_dir.path().join("hainbuch_live.inp");
+    state.live_temp_dir = Some(temp_dir);
 
     if !run_export_and_validate(state, doc, assembly_ctx, &inp_path, status_toast) {
         return;

@@ -316,3 +316,14 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
   - Echter OCCT-Boolescher 3D-Diff-Viewport (`diff_overlay.rs`: Grün=Hinzugefügt, Rot=Entfernt, Grau=Unverändert), Gribb-Hartmann 6-Ebenen-Frustum-Culling + distanzbasiertes Coarse-LOD-Instancing für 1.000-Teile-Baugruppen (`<= 2` Draw-Calls), natives Linux-`.deb`-Paket + optionale macOS/Windows-Code-Signing-Hooks (`bench27`).
 - **Release 11.0.0 – SHA-256 Disk-Cache (LDR), Pro-Surfacing (`G1`/`GuideLoft`/`CurvePattern`), Eingebautes Git-PDM, DIN-2605-Rohrleitungs-Routing & Modularisierung:**
   - Persistenter gzip-komprimierter SHA-256 Mesh-Disk-Cache (`disk_cache.rs`) + `solve_and_build_lightweight` LDR-Baugruppen-Modus, native OCCT-Operationen `GuideLoft`, `CurveDrivenPattern`, `project_curve_on_face` & `GeomAbs_G1`-Stützflächen-Patch, 5. Task-Pane-Tab **Versionen / Git-PDM** (`pdm.rs`) mit 1-Klick-3D-Diff gegen jeden Git-Commit, **DIN 2605 Rohrleitungs-Routing** (`routing.rs`, `DN15`–`DN100` + CNC-YBC-Biegeliste), erweiterte DE/EN- & IPS-Durchgängigkeit sowie Modularisierung der 4 größten Dateien (`bench28` & `bench29`).
+
+---
+
+## Releases 11.1.0 – 13.0.0 – Engineering Studio Labs, Multi-Body CalculiX `ccx`, OpenFOAM CFD & Closed-Loop Bauteil-Optimierer *(Umgesetzt)*
+
+- **Release 11.1.0 – 74-Bug Deep-Audit-Härtung, Lokaler Skizzen-Undo, Native 3D-PMI & Katalog-Referenzbaugruppe:**
+  - Dedizierter 2D-Skizzen-Undo/Redo-Stack, Schnittansicht-Rückprojektion, native `.hcad`-PMI-Persistenz (`pmi_datums` / `pmi_gdt`), Smartphone-Touch-Web-CAD (`HAINBUCH_REMOTE_TOKEN`), und kataloggetreue `TOPlus mini Axzug Gr. 65 AP140`-Baugruppe (`Mat.-Nr. 10000747`).
+- **Release 12.0.0 – Industrielle Mesh-Engine, Exakter OCCT-Trägheitstensor, ISO 1940-1 Wuchtgüte, 3D-B-Rep-GD&T & 360°-Toleranzscanner:**
+  - `BRepTools::Clean`-Re-Tessellierung, STL-Coplanar-Vereinigung, Wasserdichtigkeits-/Volumen-Audit, exakter OCCT-3×3-Trägheitstensor, ISO 1940-1 Wuchtgüte (`metrology.rs`), 3D-B-Rep-Rundlauf (`TIR`) & GD&T, ISO 2768-1/2 + 1D-Toleranzkette sowie 360°-„Angst-Toleranzen“-Scanner, Auto-Defeaturing & CalculiX-`.inp`-Export (`tolerance_scan.rs`, 34 MCP-Tools).
+- **Release 13.0.0 – Getrenntes Engineering-Studio (4 Labs), Echter Multi-Body CalculiX-Solver, OpenFOAM CFD & Closed-Loop Bauteil-Optimierer (36 MCP-Tools):**
+  - 4 fokussierte Desktop-Studio-Labs (`Messlabor & Wuchten`, `CalculiX & 360°-Toleranz`, `OpenFOAM CFD (KSS)` und `Bauteil-Optimierer`), gebündeltes `Gmsh` + `CalculiX (ccx)` auf Windows/macOS/Linux, echter 2-Körper-Oberflächenkontakt mit 1D-`B31`-Schraubenvorspannung & `.frd`/`.dat`-Auswertung, KSS-Strahl-/Spaltleckage-/Windage-CFD + 15-Datei-OpenFOAM-Case-Export (`openfoam.rs`) sowie Undo-sicherer Closed-Loop-Optimierer (`optimizer.rs`, 36 MCP-Tools + `hainbuch-cli`).

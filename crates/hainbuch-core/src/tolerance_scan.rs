@@ -638,17 +638,43 @@ pub fn run_assembly_tolerance_scan(
         specs.to_vec()
     };
 
-    // 1. Wedge clamping force & centrifugal loss
-    let alpha_rad = load_case.cone_half_angle_deg.clamp(1.0, 45.0).to_radians();
-    let rho_f_rad = load_case.cone_friction_mu.clamp(0.0, 0.6).atan();
-    let f_rad_nom = load_case.axial_draw_force_n.max(0.0) / (alpha_rad + rho_f_rad).tan();
-    let omega = 2.0 * PI * load_case.spindle_rpm.max(0.0) / 60.0;
+    // 1. Wedge clamping force & centrifugal loss (guard NaN/Inf inputs cleanly)
+    let cone_angle_deg = if load_case.cone_half_angle_deg.is_finite() {
+        load_case.cone_half_angle_deg.clamp(1.0, 45.0)
+    } else {
+        6.8428
+    };
+    let alpha_rad = cone_angle_deg.to_radians();
+    let cone_mu = if load_case.cone_friction_mu.is_finite() {
+        load_case.cone_friction_mu.clamp(0.0, 0.6)
+    } else {
+        0.12
+    };
+    let rho_f_rad = cone_mu.atan();
+    let draw_force = if load_case.axial_draw_force_n.is_finite() {
+        load_case.axial_draw_force_n.max(0.0)
+    } else {
+        0.0
+    };
+    let rpm_clean = if load_case.spindle_rpm.is_finite() {
+        load_case.spindle_rpm.max(0.0)
+    } else {
+        0.0
+    };
+    let seg_mass = if load_case.segment_mass_kg.is_finite() {
+        load_case.segment_mass_kg.max(0.0)
+    } else {
+        0.0
+    };
+    let seg_cg_r = if load_case.segment_cg_radius_mm.is_finite() {
+        load_case.segment_cg_radius_mm.max(0.0)
+    } else {
+        0.0
+    };
+    let f_rad_nom = draw_force / (alpha_rad + rho_f_rad).tan();
+    let omega = 2.0 * PI * rpm_clean / 60.0;
     let n_seg = load_case.segment_count.max(3);
-    let centrifugal_loss_n = (n_seg as f64)
-        * load_case.segment_mass_kg.max(0.0)
-        * (load_case.segment_cg_radius_mm.max(0.0) * 1e-3)
-        * omega
-        * omega;
+    let centrifugal_loss_n = (n_seg as f64) * seg_mass * (seg_cg_r * 1e-3) * omega * omega;
     let effective_radial_clamping_force_n = (f_rad_nom - centrifugal_loss_n).max(0.0);
 
     // 2. Bolted joint 1D VDI 2230 pre-tension & gap opening ("Klaffen")
@@ -862,13 +888,41 @@ fn simulate_360_elastic_ensemble(
     ];
 
     let n_seg = lc.segment_count.clamp(3, 6);
-    let k_seg = lc.segment_radial_stiffness_n_per_mm.max(1_000.0);
-    let k_el_nom = lc.elastomer_stiffness_n_per_mm.max(10.0);
-    let wp_dia = lc.workpiece_dia_mm.max(5.0);
-    let overhang = lc.cutting_overhang_mm.max(5.0);
-    let cone_len = lc.cone_contact_length_mm.max(5.0);
-    let alpha_rad = lc.cone_half_angle_deg.clamp(1.0, 45.0).to_radians();
-    let mu = lc.cone_friction_mu.clamp(0.01, 0.5);
+    let k_seg = if lc.segment_radial_stiffness_n_per_mm.is_finite() {
+        lc.segment_radial_stiffness_n_per_mm.max(1_000.0)
+    } else {
+        1_000.0
+    };
+    let k_el_nom = if lc.elastomer_stiffness_n_per_mm.is_finite() {
+        lc.elastomer_stiffness_n_per_mm.max(10.0)
+    } else {
+        10.0
+    };
+    let wp_dia = if lc.workpiece_dia_mm.is_finite() {
+        lc.workpiece_dia_mm.max(5.0)
+    } else {
+        40.0
+    };
+    let overhang = if lc.cutting_overhang_mm.is_finite() {
+        lc.cutting_overhang_mm.max(5.0)
+    } else {
+        65.0
+    };
+    let cone_len = if lc.cone_contact_length_mm.is_finite() {
+        lc.cone_contact_length_mm.max(5.0)
+    } else {
+        45.0
+    };
+    let alpha_rad = if lc.cone_half_angle_deg.is_finite() {
+        lc.cone_half_angle_deg.clamp(1.0, 45.0).to_radians()
+    } else {
+        6.8428_f64.to_radians()
+    };
+    let mu = if lc.cone_friction_mu.is_finite() {
+        lc.cone_friction_mu.clamp(0.01, 0.5)
+    } else {
+        0.12
+    };
 
     // Preload radial deflection per segment (mm -> µm) drives Hertzian elastic averaging
     let f_seg_nom = f_eff_n / (n_seg as f64);
@@ -1038,9 +1092,12 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
             min_sf = sf;
         }
 
+        // Post-separation (f_ext_bolt > f_preload / (1 - phi)): flange contact drops to zero so
+        // 100% of excess tension (f_ext_bolt - F_sep) = -f_res / (1 - phi) stretches the bolt (k_s).
         let f_res = f_preload - unload;
         let gap_um = if f_res < 0.0 {
-            (-f_res / k_s) * 1000.0
+            let one_minus_phi = (1.0 - phi).max(1e-6);
+            (-f_res / (one_minus_phi * k_s)) * 1000.0
         } else {
             0.0
         };
@@ -1276,6 +1333,12 @@ pub struct CalculixExportReport {
     pub defeature_report: Option<DefeatureReport>,
     pub mesher_used: String,
     pub file_size_bytes: usize,
+    /// Assembly component names omitted from the multi-body mesh due to body cap (never silently dropped).
+    #[serde(default)]
+    pub omitted_components: Vec<String>,
+    /// Explicit simplification/export warnings documented alongside the generated `.inp` deck.
+    #[serde(default)]
+    pub export_warnings: Vec<String>,
 }
 
 /// Exterior triangular boundary face of a CalculiX `C3D4` tetrahedral element.
@@ -1595,30 +1658,43 @@ fn write_b31_bolts_section(inp: &mut String, bolts: &[GeneratedBolt1D], mat_id: 
             b.ctrl_node_id, b.ctrl_pos[0], b.ctrl_pos[1], b.ctrl_pos[2]
         );
     }
-    let _ = writeln!(inp, "*ELEMENT, TYPE=B31, ELSET=E_BOLTS");
+    // Group bolts by distinct nominal diameter so multi-ring assemblies get exact per-ring stiffness.
+    // B31 linear beams in CalculiX require SECTION=RECT; side s = d * sqrt(pi)/2 preserves exact
+    // circular shank cross-sectional area (s^2 = pi * d^2 / 4) and axial stiffness EA/L.
+    let mut dia_groups: std::collections::BTreeMap<u32, Vec<&GeneratedBolt1D>> =
+        std::collections::BTreeMap::new();
     for b in bolts {
-        let _ = writeln!(
-            inp,
-            "{}, {}, {}",
-            b.b31_lower_elem_id, b.bot_node_id, b.mid_node_id
-        );
-        let _ = writeln!(
-            inp,
-            "{}, {}, {}",
-            b.b31_upper_elem_id, b.mid_node_id, b.top_node_id
-        );
+        let d_key = (b.bolt_dia_mm.clamp(3.0, 36.0) * 100.0).round() as u32;
+        dia_groups.entry(d_key).or_default().push(b);
     }
-    let d_bolt = bolts
-        .first()
-        .map(|b| b.bolt_dia_mm)
-        .unwrap_or(10.0)
-        .clamp(3.0, 36.0);
-    let _ = writeln!(
-        inp,
-        "*BEAM SECTION, ELSET=E_BOLTS, MATERIAL={mat_id}, SECTION=RECT"
-    );
-    let _ = writeln!(inp, "{d_bolt:.3}, {d_bolt:.3}");
-    let _ = writeln!(inp, "1.0, 0.0, 0.0");
+    let mut group_elsets: Vec<String> = Vec::with_capacity(dia_groups.len());
+    for (g_idx, (d_key, group)) in dia_groups.into_iter().enumerate() {
+        let elset_name = format!("E_BOLTS_G{}", g_idx + 1);
+        let _ = writeln!(inp, "*ELEMENT, TYPE=B31, ELSET={elset_name}");
+        for b in &group {
+            let _ = writeln!(
+                inp,
+                "{}, {}, {}",
+                b.b31_lower_elem_id, b.bot_node_id, b.mid_node_id
+            );
+            let _ = writeln!(
+                inp,
+                "{}, {}, {}",
+                b.b31_upper_elem_id, b.mid_node_id, b.top_node_id
+            );
+        }
+        let d_bolt = (d_key as f64) / 100.0;
+        let eq_side = d_bolt * (PI.sqrt() * 0.5);
+        let _ = writeln!(
+            inp,
+            "*BEAM SECTION, ELSET={elset_name}, MATERIAL={mat_id}, SECTION=RECT"
+        );
+        let _ = writeln!(inp, "{eq_side:.3}, {eq_side:.3}");
+        let _ = writeln!(inp, "1.0, 0.0, 0.0");
+        group_elsets.push(elset_name);
+    }
+    let _ = writeln!(inp, "*ELSET, ELSET=E_BOLTS");
+    let _ = writeln!(inp, "{}", group_elsets.join(", "));
 
     // Tie each free C3D4 solid flange node (dependent) to its B31 bolt head node (independent)
     // so B31 internal expansion MPCs never conflict with user *EQUATION dependent DOFs.
@@ -1930,7 +2006,9 @@ pub fn export_calculix_inp(
         let _ = writeln!(inp, "*DSLOAD");
         let _ = writeln!(inp, "SURF_CONE, P, {cone_pressure_mpa:.4}");
     }
-    let _ = writeln!(inp, "*NODE FILE");
+    // Restrict DISP output to solid nodes (`NALL`) so generalized B31 *PRE-TENSION control DOFs
+    // do not pollute physical displacement or radial TIR calculations.
+    let _ = writeln!(inp, "*NODE FILE, NSET=NALL");
     let _ = writeln!(inp, "U");
     let _ = writeln!(inp, "*EL FILE");
     let _ = writeln!(inp, "S, E");
@@ -1938,10 +2016,16 @@ pub fn export_calculix_inp(
     let _ = writeln!(inp, "U");
     let _ = writeln!(inp, "*END STEP");
 
-    // Step 2: Centrifugal Speed + Cutting Load
+    // Step 2: Lock Bolt Pre-Tension + Centrifugal Speed + Superimposed Draw & Cutting Loads
     let _ = writeln!(inp, "*STEP, NLGEOM");
     let _ = writeln!(inp, "*STATIC");
     let _ = writeln!(inp, "0.25, 1.0, 1.0E-5, 0.5");
+    if !bolts.is_empty() {
+        // Freeze pre-tension control DOF 1 at its end-of-Step-1 shortening so bolts behave as
+        // tightened elastic fasteners rather than constant-force actuators under cutting load.
+        let _ = writeln!(inp, "*BOUNDARY, FIXED");
+        let _ = writeln!(inp, "N_PRETENSION_CTRL, 1, 1");
+    }
     if cfg.include_centrifugal && load_case.spindle_rpm > 0.0 {
         let omega = 2.0 * PI * load_case.spindle_rpm / 60.0;
         let omega_sq = omega * omega;
@@ -1952,16 +2036,29 @@ pub fn export_calculix_inp(
             bmin_y = bmin[1]
         );
     }
-    let _ = writeln!(inp, "*CLOAD");
+    // Use OP=NEW to clear Step 1's bolt preload *CLOAD (now locked via *BOUNDARY, FIXED) and
+    // explicitly superimpose Step 1 axial draw load + Step 2 radial/axial cutting loads without
+    // OP=MOD overwriting shared nodes.
+    let mut step2_cloads: std::collections::BTreeMap<(usize, u8), f64> =
+        std::collections::BTreeMap::new();
+    for &nid in &n_draw_load {
+        *step2_cloads.entry((nid, 2)).or_insert(0.0) += f_draw_per_node;
+    }
     let f_rad_node = load_case.radial_cutting_force_n / (n_cone_contact.len().max(1) as f64);
     let f_ax_cut_node = -load_case.axial_cutting_force_n / (n_cone_contact.len().max(1) as f64);
     for &nid in &n_cone_contact {
-        let _ = writeln!(inp, "{nid}, 1, {f_rad_node:.4}");
+        *step2_cloads.entry((nid, 1)).or_insert(0.0) += f_rad_node;
         if f_ax_cut_node.abs() > 1e-6 {
-            let _ = writeln!(inp, "{nid}, 2, {f_ax_cut_node:.4}");
+            *step2_cloads.entry((nid, 2)).or_insert(0.0) += f_ax_cut_node;
         }
     }
-    let _ = writeln!(inp, "*NODE FILE");
+    let _ = writeln!(inp, "*CLOAD, OP=NEW");
+    for ((nid, dof), val) in step2_cloads {
+        if val.abs() > 1e-9 {
+            let _ = writeln!(inp, "{nid}, {dof}, {val:.4}");
+        }
+    }
+    let _ = writeln!(inp, "*NODE FILE, NSET=NALL");
     let _ = writeln!(inp, "U");
     let _ = writeln!(inp, "*EL FILE");
     let _ = writeln!(inp, "S, E");
@@ -1987,6 +2084,8 @@ pub fn export_calculix_inp(
         defeature_report,
         mesher_used,
         file_size_bytes: inp.len(),
+        omitted_components: Vec::new(),
+        export_warnings: Vec::new(),
     })
 }
 
@@ -2046,7 +2145,8 @@ pub fn export_assembly_calculix_inp(
         }
     }
 
-    // Rank built solids by volume descending and select up to 4 main structural bodies
+    // Rank built solids by volume descending and select up to 4 main structural bodies,
+    // explicitly recording every omitted component in both the .inp header and CalculixExportReport.
     let mut ranked: Vec<(usize, f64, MassProperties)> = build
         .component_parts
         .iter()
@@ -2061,7 +2161,22 @@ pub fn export_assembly_calculix_inp(
         })
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    ranked.truncate(4);
+    let mut omitted_components: Vec<String> = Vec::new();
+    let mut export_warnings: Vec<String> = Vec::new();
+    const MAX_CCX_ASSEMBLY_BODIES: usize = 4;
+    if ranked.len() > MAX_CCX_ASSEMBLY_BODIES {
+        for &(idx, vol, _) in &ranked[MAX_CCX_ASSEMBLY_BODIES..] {
+            let name = build.component_parts[idx].name.clone();
+            omitted_components.push(format!("{name} ({vol:.1} mm^3)"));
+        }
+        export_warnings.push(format!(
+            "Multi-Body CalculiX export included the {} largest structural bodies and omitted {} smaller component(s): {}",
+            MAX_CCX_ASSEMBLY_BODIES,
+            omitted_components.len(),
+            omitted_components.join(", ")
+        ));
+        ranked.truncate(MAX_CCX_ASSEMBLY_BODIES);
+    }
 
     if ranked.is_empty() {
         return Err(CoreError::InvalidDocument(
@@ -2270,31 +2385,22 @@ pub fn export_assembly_calculix_inp(
                 contact_adjust_mm = (max_gap + 0.25).clamp(0.15, 2.5);
             }
             // Pull co-planar / co-conical master facets directly under the slave patch so every
-            // slave contact integration point projects cleanly onto the master surface
+            // slave contact integration point projects cleanly onto the master surface.
+            // Check opposing normals locally per nearby slave face (so 360° cones/cylinders do not
+            // cancel out radial normals under global averaging).
             if !slave_contact_faces.is_empty() {
-                let mut avg_sn = [0.0_f64; 3];
-                for sf in &slave_contact_faces {
-                    avg_sn[0] += sf.outward_normal[0];
-                    avg_sn[1] += sf.outward_normal[1];
-                    avg_sn[2] += sf.outward_normal[2];
-                }
-                let sn_len = (avg_sn[0].powi(2) + avg_sn[1].powi(2) + avg_sn[2].powi(2))
-                    .sqrt()
-                    .max(1e-9);
-                avg_sn = [avg_sn[0] / sn_len, avg_sn[1] / sn_len, avg_sn[2] / sn_len];
-
                 let expand_tol_sq = centroid_tol.powi(2);
                 for (mi, mf) in master.ext_faces.iter().enumerate() {
                     if master_used.contains(&mi) {
                         continue;
                     }
-                    let ndot = mf.outward_normal[0] * avg_sn[0]
-                        + mf.outward_normal[1] * avg_sn[1]
-                        + mf.outward_normal[2] * avg_sn[2];
-                    if ndot > -0.5 {
-                        continue;
-                    }
                     let near = slave_contact_faces.iter().any(|sf| {
+                        let ndot = mf.outward_normal[0] * sf.outward_normal[0]
+                            + mf.outward_normal[1] * sf.outward_normal[1]
+                            + mf.outward_normal[2] * sf.outward_normal[2];
+                        if ndot > -0.5 {
+                            return false;
+                        }
                         let dx = sf.centroid[0] - mf.centroid[0];
                         let dy = sf.centroid[1] - mf.centroid[1];
                         let dz = sf.centroid[2] - mf.centroid[2];
@@ -2455,6 +2561,9 @@ pub fn export_assembly_calculix_inp(
         slave_contact_faces.len(),
         master_contact_faces.len()
     );
+    for w in &export_warnings {
+        let _ = writeln!(inp, "** WARNING: {w}");
+    }
 
     // Emit strictly disjoint nodes & elements per body
     for b in &bodies {
@@ -2493,7 +2602,16 @@ pub fn export_assembly_calculix_inp(
         }
     }
 
-    // Combined solid ELSET=EALL
+    // Combined solid NSET=N_SOLIDS & ELSET=EALL
+    let _ = writeln!(inp, "*NSET, NSET=N_SOLIDS");
+    for (i, b) in bodies.iter().enumerate() {
+        if i > 0 {
+            inp.push_str(", ");
+        }
+        let _ = write!(inp, "N_BODY_{}", b.body_index);
+    }
+    inp.push('\n');
+
     let _ = writeln!(inp, "*ELSET, ELSET=EALL");
     for (i, b) in bodies.iter().enumerate() {
         if i > 0 {
@@ -2603,7 +2721,7 @@ pub fn export_assembly_calculix_inp(
     for &nid in &n_slave_draw {
         let _ = writeln!(inp, "{nid}, 2, {f_draw_per_node:.4}");
     }
-    let _ = writeln!(inp, "*NODE FILE");
+    let _ = writeln!(inp, "*NODE FILE, NSET=N_SOLIDS");
     let _ = writeln!(inp, "U");
     let _ = writeln!(inp, "*EL FILE");
     let _ = writeln!(inp, "S, E");
@@ -2615,10 +2733,14 @@ pub fn export_assembly_calculix_inp(
     let _ = writeln!(inp, "U");
     let _ = writeln!(inp, "*END STEP");
 
-    // Step 2: Centrifugal Speed + Cutting Load
+    // Step 2: Lock Bolt Pre-Tension + Centrifugal Speed + Superimposed Draw & Cutting Loads
     let _ = writeln!(inp, "*STEP, NLGEOM");
     let _ = writeln!(inp, "*STATIC");
     let _ = writeln!(inp, "0.25, 1.0, 1.0E-5, 0.5");
+    if !bolts.is_empty() {
+        let _ = writeln!(inp, "*BOUNDARY, FIXED");
+        let _ = writeln!(inp, "N_PRETENSION_CTRL, 1, 1");
+    }
     if cfg.include_centrifugal && load_case.spindle_rpm > 0.0 {
         let omega = 2.0 * PI * load_case.spindle_rpm / 60.0;
         let omega_sq = omega * omega;
@@ -2629,16 +2751,44 @@ pub fn export_assembly_calculix_inp(
             bmin_y = g_bmin[1]
         );
     }
-    let _ = writeln!(inp, "*CLOAD");
-    let f_rad_node = load_case.radial_cutting_force_n / (n_cone_contact.len().max(1) as f64);
+    // Superimpose Step 1 axial draw load + Step 2 radial/axial cutting loads explicitly under OP=NEW
+    // so Step 2 never wipes out the 40 kN clamping draw force. Apply radial cutting load only to
+    // non-guide nodes when available so N_SLAVE_GUIDE (DOF 1 fixed) does not absorb the cutting force.
+    let guide_set: HashSet<usize> = n_slave_guide_xz.iter().copied().collect();
+    let rad_load_nodes: Vec<usize> = {
+        let free: Vec<usize> = n_cone_contact
+            .iter()
+            .copied()
+            .filter(|nid| !guide_set.contains(nid))
+            .collect();
+        if free.is_empty() {
+            n_cone_contact.clone()
+        } else {
+            free
+        }
+    };
+    let mut step2_cloads: std::collections::BTreeMap<(usize, u8), f64> =
+        std::collections::BTreeMap::new();
+    for &nid in &n_slave_draw {
+        *step2_cloads.entry((nid, 2)).or_insert(0.0) += f_draw_per_node;
+    }
+    let f_rad_node = load_case.radial_cutting_force_n / (rad_load_nodes.len().max(1) as f64);
+    for &nid in &rad_load_nodes {
+        *step2_cloads.entry((nid, 1)).or_insert(0.0) += f_rad_node;
+    }
     let f_ax_cut_node = -load_case.axial_cutting_force_n / (n_cone_contact.len().max(1) as f64);
-    for &nid in &n_cone_contact {
-        let _ = writeln!(inp, "{nid}, 1, {f_rad_node:.4}");
-        if f_ax_cut_node.abs() > 1e-6 {
-            let _ = writeln!(inp, "{nid}, 2, {f_ax_cut_node:.4}");
+    if f_ax_cut_node.abs() > 1e-6 {
+        for &nid in &n_cone_contact {
+            *step2_cloads.entry((nid, 2)).or_insert(0.0) += f_ax_cut_node;
         }
     }
-    let _ = writeln!(inp, "*NODE FILE");
+    let _ = writeln!(inp, "*CLOAD, OP=NEW");
+    for ((nid, dof), val) in step2_cloads {
+        if val.abs() > 1e-9 {
+            let _ = writeln!(inp, "{nid}, {dof}, {val:.4}");
+        }
+    }
+    let _ = writeln!(inp, "*NODE FILE, NSET=N_SOLIDS");
     let _ = writeln!(inp, "U");
     let _ = writeln!(inp, "*EL FILE");
     let _ = writeln!(inp, "S, E");
@@ -2671,7 +2821,35 @@ pub fn export_assembly_calculix_inp(
         defeature_report: None,
         mesher_used: mesher_summary,
         file_size_bytes: inp.len(),
+        omitted_components,
+        export_warnings,
     })
+}
+
+fn ccx_element_node_count(elem_type: &str) -> Option<usize> {
+    match elem_type {
+        "C3D4" => Some(4),
+        "C3D10" => Some(10),
+        "C3D6" => Some(6),
+        "C3D15" => Some(15),
+        "C3D8" | "C3D8R" | "C3D8I" => Some(8),
+        "C3D20" | "C3D20R" => Some(20),
+        "B31" | "T3D2" => Some(2),
+        "B32" | "T3D3" => Some(3),
+        "SPRING1" => Some(1),
+        _ => None,
+    }
+}
+
+fn ccx_surface_face_valid_for_element(elem_type: &str, face_label: &str) -> bool {
+    match elem_type {
+        "C3D4" | "C3D10" => matches!(face_label, "S1" | "S2" | "S3" | "S4"),
+        "C3D6" | "C3D15" => matches!(face_label, "S1" | "S2" | "S3" | "S4" | "S5"),
+        "C3D8" | "C3D8R" | "C3D8I" | "C3D20" | "C3D20R" => {
+            matches!(face_label, "S1" | "S2" | "S3" | "S4" | "S5" | "S6")
+        }
+        _ => false,
+    }
 }
 
 /// Strictly validates a CalculiX `.inp` input deck against real `ccx` solver rules:
@@ -2959,11 +3137,11 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
-                let expected_nodes = match elem_type.as_str() {
-                    "C3D4" => 4usize,
-                    "B31" => 2usize,
-                    "SPRING1" => 1usize,
-                    _ => 2usize,
+                let Some(expected_nodes) = ccx_element_node_count(elem_type.as_str()) else {
+                    errors.push(format!(
+                        "Line {line_no}: unsupported or unknown *ELEMENT TYPE='{elem_type}'"
+                    ));
+                    continue;
                 };
                 if parts.len() < 1 + expected_nodes {
                     errors.push(format!(
@@ -3042,21 +3220,24 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                     let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
                     if parts.len() != 2 {
                         errors.push(format!(
-                            "Line {line_no}: *SURFACE, TYPE=ELEMENT '{name}' expects '<elem_id>, <S1..S4>'"
+                            "Line {line_no}: *SURFACE, TYPE=ELEMENT '{name}' expects '<elem_id>, <S1..Sn>'"
                         ));
                     } else {
                         let eid_ok = parts[0].parse::<usize>().ok();
                         let flabel = parts[1].to_ascii_uppercase();
-                        let valid_label =
-                            matches!(flabel.as_str(), "S1" | "S2" | "S3" | "S4" | "S5" | "S6");
-                        match eid_ok {
-                            Some(eid) if elements.contains_key(&eid) && valid_label => {
+                        match eid_ok.and_then(|eid| elements.get(&eid).map(|et| (eid, et))) {
+                            Some((eid, etype))
+                                if ccx_surface_face_valid_for_element(etype, &flabel) =>
+                            {
                                 if let Some(entry) = surfaces.get_mut(name) {
                                     entry.1.insert(eid);
                                 }
                             }
-                            _ => errors.push(format!(
-                                "Line {line_no}: invalid element surface face '{trimmed}' in '{name}'"
+                            Some((eid, etype)) => errors.push(format!(
+                                "Line {line_no}: invalid face label '{flabel}' for {etype} element {eid} in surface '{name}'"
+                            )),
+                            None => errors.push(format!(
+                                "Line {line_no}: invalid or undefined element surface face '{trimmed}' in '{name}'"
                             )),
                         }
                     }
@@ -3412,7 +3593,13 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
                 .map(|m| (m.permissions().mode() & 0o111) != 0)
                 .unwrap_or(false)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             true
         }
@@ -3547,31 +3734,11 @@ pub fn run_calculix_solver(
             ))
         })?;
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.by_ref().take(MAX_CCX_PIPE_BYTES).read_to_end(&mut buf);
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
-            buf
-        })
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || read_ccx_pipe_tail_and_diags(pipe, MAX_CCX_PIPE_BYTES as usize))
     });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.by_ref().take(MAX_CCX_PIPE_BYTES).read_to_end(&mut buf);
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
-            buf
-        })
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || read_ccx_pipe_tail_and_diags(pipe, MAX_CCX_PIPE_BYTES as usize))
     });
 
     let deadline = Instant::now() + timeout;
@@ -3590,7 +3757,7 @@ pub fn run_calculix_solver(
                         let _ = h.join();
                     }
                     return Err(CoreError::InvalidDocument(format!(
-                        "CalculiX Timeout nach {} s — Subprozess wurde abgebrochen",
+                        "CalculiX Timeout nach {} s - Subprozess wurde abgebrochen",
                         timeout.as_secs()
                     )));
                 }
@@ -3614,10 +3781,10 @@ pub fn run_calculix_solver(
     };
 
     let elapsed_s = t0.elapsed().as_secs_f64();
-    let stdout_bytes = stdout_handle
+    let (stdout_bytes, stdout_diags, stdout_has_error) = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    let stderr_bytes = stderr_handle
+    let (stderr_bytes, stderr_diags, stderr_has_error) = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stdout_str = String::from_utf8_lossy(&stdout_bytes).to_string();
@@ -3625,13 +3792,9 @@ pub fn run_calculix_solver(
 
     let exit_code = status.code().unwrap_or(-1);
     let mut warnings: Vec<String> = Vec::new();
-    for line in stdout_str.lines().chain(stderr_str.lines()) {
-        let up = line.to_ascii_uppercase();
-        if up.contains("*WARNING") || up.contains("*ERROR") {
-            let clean = line.trim().to_string();
-            if !clean.is_empty() && warnings.len() < 40 {
-                warnings.push(clean);
-            }
+    for line in stdout_diags.into_iter().chain(stderr_diags) {
+        if warnings.len() < 40 {
+            warnings.push(line);
         }
     }
 
@@ -3664,7 +3827,9 @@ pub fn run_calculix_solver(
 
     let stdout_lower = stdout_str.to_ascii_lowercase();
     let stderr_lower = stderr_str.to_ascii_lowercase();
-    let has_fatal_error = stdout_lower.contains("*error")
+    let has_fatal_error = stdout_has_error
+        || stderr_has_error
+        || stdout_lower.contains("*error")
         || stderr_lower.contains("*error")
         || stdout_lower.contains("too many cutbacks")
         || stdout_lower.contains("increment size smaller than minimum");
@@ -3692,6 +3857,66 @@ pub fn run_calculix_solver(
         frd_path,
         dat_path,
     })
+}
+
+fn read_ccx_pipe_tail_and_diags<R: Read>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> (Vec<u8>, Vec<String>, bool) {
+    let mut ring = std::collections::VecDeque::with_capacity(max_bytes.min(64 * 1024));
+    let mut diags: Vec<String> = Vec::new();
+    let mut has_error = false;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut chunk = [0u8; 8192];
+
+    let mut scan_line = |raw: &[u8]| {
+        let s = String::from_utf8_lossy(raw);
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let up = trimmed.to_ascii_uppercase();
+        if up.contains("*ERROR")
+            || up.contains("TOO MANY CUTBACKS")
+            || up.contains("INCREMENT SIZE SMALLER THAN MINIMUM")
+        {
+            has_error = true;
+        }
+        if (up.contains("*WARNING") || up.contains("*ERROR")) && diags.len() < 40 {
+            diags.push(trimmed.to_string());
+        }
+    };
+
+    while let Ok(n) = pipe.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        for &b in slice {
+            if b == b'\n' {
+                scan_line(&line_buf);
+                line_buf.clear();
+            } else if line_buf.len() < 1024 {
+                line_buf.push(b);
+            }
+        }
+        if max_bytes > 0 {
+            if n >= max_bytes {
+                ring.clear();
+                ring.extend(&slice[n - max_bytes..]);
+            } else {
+                let overflow = (ring.len() + n).saturating_sub(max_bytes);
+                if overflow > 0 {
+                    ring.drain(..overflow);
+                }
+                ring.extend(slice);
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        scan_line(&line_buf);
+    }
+    (ring.into_iter().collect(), diags, has_error)
 }
 
 /// Parses a CalculiX ASCII `.frd` results file, handling both fixed-width FORTRAN format
@@ -4067,10 +4292,11 @@ fn build_structured_5tet_fallback(
         }
     }
 
-    let mut inside = solid.classify_points_in_solid(&centers);
+    let inside = solid.classify_points_in_solid(&centers);
     if !inside.iter().any(|&v| v) {
-        // Fallback for ultra-thin parts where cell centers miss the skin
-        inside.fill(true);
+        return Err(CoreError::InvalidDocument(format!(
+            "Voxel-Fallback ({nx}x{ny}x{nz}) fand keine inneren Festkoerperzellen fuer das Bauteil; bitte Gmsh installieren oder grid_resolution erhoehen."
+        )));
     }
 
     let mut grid_to_node: HashMap<(usize, usize, usize), usize> = HashMap::new();
@@ -4595,5 +4821,118 @@ mod tests {
         assert!(rep.effective_radial_clamping_force_n > 50_000.0);
         assert!(rep.elastic_p99_runout_um < rep.rigid_worst_case_runout_um);
         assert!(rep.total_safe_cost_saving_pct > 20.0);
+    }
+
+    #[test]
+    fn vdi2230_gap_includes_one_minus_phi_and_step2_preserves_draw_and_locks_bolts() {
+        // 1. Exact VDI 2230 post-lift-off gap: g = (F_ext - F_sep) / k_s = -f_res / ((1 - phi) * k_s)
+        let mut lc = ScanLoadCase {
+            radial_cutting_force_n: 0.0,
+            axial_cutting_force_n: 20_000.0, // 5000 N/bolt across 4 bolts
+            ..ScanLoadCase::default()
+        };
+        lc.bolts = vec![BoltPreloadSpec {
+            name: "TestRing".into(),
+            bolt_size_label: "M10".into(),
+            bolt_count: 4,
+            bolt_circle_dia_mm: 100.0,
+            preload_per_bolt_n: 2_000.0,
+            bolt_stiffness_n_per_mm: 200_000.0,
+            flange_stiffness_n_per_mm: 200_000.0, // phi = 0.5 -> F_sep = 4000 N -> excess = 1000 N -> g = 5.0 um
+        }];
+        let (sf, gap_um) = evaluate_bolted_joint_gap(&lc);
+        assert!((sf - 0.8).abs() < 1e-6, "expected SF=0.8, got {sf}");
+        assert!(
+            (gap_um - 5.0).abs() < 1e-4,
+            "expected VDI 2230 gap = 5.0 um (not 2.5 um), got {gap_um}"
+        );
+
+        // 2. NaN cone_half_angle_deg must not propagate NaN into wear work
+        let nan_lc = ScanLoadCase {
+            cone_half_angle_deg: f64::NAN,
+            ..ScanLoadCase::default()
+        };
+        let nan_rep = run_assembly_tolerance_scan("NaN_Guard", &nan_lc, &[], 32);
+        assert!(nan_rep.cone_wear_work_mj_per_cycle.is_finite());
+        assert!(nan_rep.elastic_p99_runout_um.is_finite());
+
+        // 3. Multi-ring distinct bolt diameters + Step 2 *BOUNDARY, FIXED + *CLOAD, OP=NEW + NSET=NALL
+        let multi_bolt_lc = ScanLoadCase {
+            bolts: vec![
+                BoltPreloadSpec {
+                    bolt_size_label: "M10".into(),
+                    bolt_count: 3,
+                    ..BoltPreloadSpec::default()
+                },
+                BoltPreloadSpec {
+                    name: "M8_Ring".into(),
+                    bolt_size_label: "M8".into(),
+                    bolt_count: 3,
+                    bolt_circle_dia_mm: 80.0,
+                    preload_per_bolt_n: 12_000.0,
+                    ..BoltPreloadSpec::default()
+                },
+            ],
+            ..ScanLoadCase::default()
+        };
+        let doc = PartDocument::sample_hainbuch_flange();
+        let cfg = CalculixExportConfig {
+            grid_resolution: 5,
+            ..CalculixExportConfig::default()
+        };
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_ccx_step2_reg_{}.inp", std::process::id()));
+        export_calculix_inp(&doc, &multi_bolt_lc, &cfg, &tmp).expect("export multi-bolt inp");
+        let txt = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(txt.contains("ELSET=E_BOLTS_G1"));
+        assert!(txt.contains("ELSET=E_BOLTS_G2"));
+        assert!(txt.contains("*BOUNDARY, FIXED\nN_PRETENSION_CTRL, 1, 1"));
+        assert!(txt.contains("*CLOAD, OP=NEW"));
+        assert!(txt.contains("*NODE FILE, NSET=NALL"));
+        assert!(
+            validate_calculix_inp(&txt).is_empty(),
+            "multi-bolt deck failed validation: {:?}",
+            validate_calculix_inp(&txt)
+        );
+
+        // 4. Validator MUST reject invalid C3D4 face S5 and unknown *ELEMENT types
+        let bad_surface_deck = "\
+*NODE, NSET=NALL
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+3, 0.0, 1.0, 0.0
+4, 0.0, 0.0, 1.0
+*ELEMENT, TYPE=C3D4, ELSET=EALL
+1, 1, 2, 3, 4
+*SURFACE, NAME=S_BAD, TYPE=ELEMENT
+1, S5
+*STEP
+*STATIC
+*END STEP
+";
+        let bad_surf_errs = validate_calculix_inp(bad_surface_deck);
+        assert!(
+            bad_surf_errs
+                .iter()
+                .any(|e| e.contains("S5") && e.contains("C3D4")),
+            "C3D4 with S5 face must be rejected, got: {bad_surf_errs:?}"
+        );
+
+        let unknown_elem_deck = "\
+*NODE, NSET=NALL
+1, 0.0, 0.0, 0.0
+2, 1.0, 0.0, 0.0
+*ELEMENT, TYPE=FOO99, ELSET=EALL
+1, 1, 2
+*STEP
+*STATIC
+*END STEP
+";
+        let unk_errs = validate_calculix_inp(unknown_elem_deck);
+        assert!(
+            unk_errs.iter().any(|e| e.contains("FOO99")),
+            "Unknown element type FOO99 must be rejected, got: {unk_errs:?}"
+        );
     }
 }

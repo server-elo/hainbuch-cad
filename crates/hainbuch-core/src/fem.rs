@@ -14,11 +14,17 @@ const MAX_GMSH_PIPE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoundarySide {
+    #[serde(alias = "bottom", alias = "bottom_y", alias = "Bottom")]
     BottomY,
+    #[serde(alias = "top", alias = "top_y", alias = "Top")]
     TopY,
+    #[serde(alias = "left", alias = "left_x", alias = "Left")]
     LeftX,
+    #[serde(alias = "right", alias = "right_x", alias = "Right")]
     RightX,
+    #[serde(alias = "back", alias = "back_z", alias = "Back")]
     BackZ,
+    #[serde(alias = "front", alias = "front_z", alias = "Front")]
     FrontZ,
 }
 
