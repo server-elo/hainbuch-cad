@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v11.1.1] - 2026-12-20
+
+### Neu in v11.1.1 — Windows-DLL-Systembibliothek-Whitelist (`WSOCK32.dll`) fuer Cross-Platform-Release-Paketierung
+- **Windows-Release-Pipeline (`.github/workflows/build-windows.yml`)**: Ergaenzt `WSOCK32.dll` (sowie `WINSPOOL`/`MPR`/`OLEACC`/`HID`/`IMAGEHLP`) in der Windows-System-DLL-Whitelist der transitiven `dumpbin /dependents`-Pruefung fuer `TKernel.dll`, damit Windows-Setup (`.exe`) und Portable-ZIP gemeinsam mit macOS (`.dmg`) und Linux (`.deb`/`.tar.gz`) im offiziellen GitHub-Release veroeffentlicht werden.
+
 ## [v11.1.0] - 2026-12-20
 
 ### Neu in v11.1.0 — 74-Bug Deep-Audit-Haertung ueber alle 6 Crates, Lokaler 2D-Skizzen-Undo/Redo-Stack, Native `.hcad` 3D-PMI/GD&T-Persistenz, Echte Schnittansicht-Rueckprojektion, Volle Smartphone-Touch-Bedienung & Kataloggetreue TOPlus-mini-65-AP140-Baugruppe
