@@ -390,5 +390,32 @@
     true,
     false
   ],
-  "next_id": 3
+  "next_id": 3,
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 90.0,
+      "y_mm": 145.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.045,
+      "datum": "A",
+      "note": "Fuehrungszylinder \u00d890 f7 schwimmend (H8/f7, keine Doppelpassung)"
+    },
+    {
+      "symbol": "Perpendicularity",
+      "tolerance_mm": 0.01,
+      "datum": "A",
+      "note": "Kupplungs-Zugbund \u00d858 (Y=38 mm) rechtwinklig zur Fuehrung"
+    },
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.01,
+      "datum": "",
+      "note": "Stirnanlage Zugrohr-Adapter Y=0 mm"
+    }
+  ]
 }

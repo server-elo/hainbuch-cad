@@ -3623,7 +3623,34 @@
             true,
             false
           ],
-          "next_id": 3
+          "next_id": 3,
+          "pmi_datums": [
+            {
+              "letter": "A",
+              "x_mm": 90.0,
+              "y_mm": 145.0
+            }
+          ],
+          "pmi_gdt": [
+            {
+              "symbol": "Concentricity",
+              "tolerance_mm": 0.045,
+              "datum": "A",
+              "note": "Fuehrungszylinder \u00d890 f7 schwimmend (H8/f7, keine Doppelpassung)"
+            },
+            {
+              "symbol": "Perpendicularity",
+              "tolerance_mm": 0.01,
+              "datum": "A",
+              "note": "Kupplungs-Zugbund \u00d858 (Y=38 mm) rechtwinklig zur Fuehrung"
+            },
+            {
+              "symbol": "Flatness",
+              "tolerance_mm": 0.01,
+              "datum": "",
+              "note": "Stirnanlage Zugrohr-Adapter Y=0 mm"
+            }
+          ]
         }
       },
       "translation_mm": [
@@ -3647,12 +3674,12 @@
     },
     {
       "id": 4,
-      "name": "Grundanschlag stehend (E=54, BG=M12)",
+      "name": "Pos4_Anschlagscheibe_EVO_SERIE_Messing_6xKSS",
       "part_number": "10000747-GA",
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Grundanschlag_TOPlus_65_BG_M12",
+          "name": "Anschlagscheibe_TOPlus_65_EVO_SERIE_Messing_6xKSS",
           "material": "BrassCuZn39Pb3",
           "features": [
             {
@@ -3932,7 +3959,7 @@
                       {
                         "Point": {
                           "id": 3,
-                          "x": -13.0,
+                          "x": 13.0,
                           "y": 22.5167,
                           "fixed": false,
                           "construction": false
@@ -3950,7 +3977,7 @@
                         "Point": {
                           "id": 5,
                           "x": -13.0,
-                          "y": -22.5167,
+                          "y": 22.5167,
                           "fixed": false,
                           "construction": false
                         }
@@ -3962,18 +3989,70 @@
                           "radius": 4.5,
                           "construction": false
                         }
+                      },
+                      {
+                        "Point": {
+                          "id": 7,
+                          "x": -26.0,
+                          "y": 0.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Circle": {
+                          "id": 8,
+                          "center": 7,
+                          "radius": 4.5,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 9,
+                          "x": -13.0,
+                          "y": -22.5167,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Circle": {
+                          "id": 10,
+                          "center": 9,
+                          "radius": 4.5,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 11,
+                          "x": 13.0,
+                          "y": -22.5167,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Circle": {
+                          "id": 12,
+                          "center": 11,
+                          "radius": 4.5,
+                          "construction": false
+                        }
                       }
                     ],
                     "constraints": [],
                     "next_entity_id": 7,
-                    "next_constraint_id": 1
+                    "next_constraint_id": 1,
+                    "next_id": 13
                   }
                 }
               }
             },
             {
               "id": 5,
-              "name": "Kuehlmittel_Spuelbohrungen_3xD9",
+              "name": "EVO_Kuehlmittel_Spuelbohrungen_6xD9",
               "suppressed": false,
               "kind": {
                 "ExtrudeCut": {
@@ -3999,7 +4078,28 @@
             true,
             false
           ],
-          "next_id": 6
+          "next_id": 6,
+          "pmi_datums": [
+            {
+              "letter": "A",
+              "x_mm": 95.0,
+              "y_mm": 150.0
+            }
+          ],
+          "pmi_gdt": [
+            {
+              "symbol": "Parallelism",
+              "tolerance_mm": 0.005,
+              "datum": "A",
+              "note": "Plananschlagbund E=54 mm parallel zur Auflageflaeche"
+            },
+            {
+              "symbol": "Perpendicularity",
+              "tolerance_mm": 0.01,
+              "datum": "A",
+              "note": "Anschlaggewinde BG=M12 rechtwinklig zur Plananlage"
+            }
+          ]
         }
       },
       "translation_mm": [
@@ -4028,7 +4128,7 @@
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Vulkanisationsgummi_TOPG_65",
+          "name": "Vulkanisationsgummi_TOPG_65_EVO_SERIE",
           "material": "RubberMotorsport",
           "features": [
             {
@@ -4147,7 +4247,22 @@
             true,
             false
           ],
-          "next_id": 3
+          "next_id": 3,
+          "pmi_datums": [
+            {
+              "letter": "A",
+              "x_mm": 80.0,
+              "y_mm": 135.0
+            }
+          ],
+          "pmi_gdt": [
+            {
+              "symbol": "ProfileSurface",
+              "tolerance_mm": 0.3,
+              "datum": "A",
+              "note": "Elastomer-Vulkanisationssteg 5,4 mm (NBR 70 Shore A, 3x 120 deg)"
+            }
+          ]
         }
       },
       "translation_mm": [
@@ -4176,7 +4291,7 @@
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Vulkanisationsgummi_TOPG_65",
+          "name": "Vulkanisationsgummi_TOPG_65_EVO_SERIE",
           "material": "RubberMotorsport",
           "features": [
             {
@@ -4295,7 +4410,22 @@
             true,
             false
           ],
-          "next_id": 3
+          "next_id": 3,
+          "pmi_datums": [
+            {
+              "letter": "A",
+              "x_mm": 80.0,
+              "y_mm": 135.0
+            }
+          ],
+          "pmi_gdt": [
+            {
+              "symbol": "ProfileSurface",
+              "tolerance_mm": 0.3,
+              "datum": "A",
+              "note": "Elastomer-Vulkanisationssteg 5,4 mm (NBR 70 Shore A, 3x 120 deg)"
+            }
+          ]
         }
       },
       "translation_mm": [
@@ -4324,7 +4454,7 @@
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Vulkanisationsgummi_TOPG_65",
+          "name": "Vulkanisationsgummi_TOPG_65_EVO_SERIE",
           "material": "RubberMotorsport",
           "features": [
             {
@@ -4443,7 +4573,22 @@
             true,
             false
           ],
-          "next_id": 3
+          "next_id": 3,
+          "pmi_datums": [
+            {
+              "letter": "A",
+              "x_mm": 80.0,
+              "y_mm": 135.0
+            }
+          ],
+          "pmi_gdt": [
+            {
+              "symbol": "ProfileSurface",
+              "tolerance_mm": 0.3,
+              "datum": "A",
+              "note": "Elastomer-Vulkanisationssteg 5,4 mm (NBR 70 Shore A, 3x 120 deg)"
+            }
+          ]
         }
       },
       "translation_mm": [
