@@ -5,7 +5,7 @@
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Zugkolben_Axzug_Querschnitt",
+      "name": "Skizze_Zugkolben_D90f7_Innen_D72H7",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -19,8 +19,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 33.0,
-                  "y": 0.0,
+                  "x": 35.0,
+                  "y": 1.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -28,7 +28,7 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 44.2,
+                  "x": 36.0,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -37,8 +37,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 45.0,
-                  "y": 0.8,
+                  "x": 44.175,
+                  "y": 0.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -46,8 +46,8 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": 45.0,
-                  "y": 12.0,
+                  "x": 44.975,
+                  "y": 0.8,
                   "fixed": false,
                   "construction": false
                 }
@@ -55,8 +55,8 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": 43.5,
-                  "y": 12.5,
+                  "x": 44.975,
+                  "y": 27.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -65,7 +65,7 @@
                 "Point": {
                   "id": 6,
                   "x": 43.5,
-                  "y": 15.0,
+                  "y": 28.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -73,8 +73,8 @@
               {
                 "Point": {
                   "id": 7,
-                  "x": 45.0,
-                  "y": 15.5,
+                  "x": 43.5,
+                  "y": 30.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -82,8 +82,8 @@
               {
                 "Point": {
                   "id": 8,
-                  "x": 45.0,
-                  "y": 30.0,
+                  "x": 44.975,
+                  "y": 31.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -91,8 +91,8 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": 41.5,
-                  "y": 33.0,
+                  "x": 44.975,
+                  "y": 49.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -100,8 +100,8 @@
               {
                 "Point": {
                   "id": 10,
-                  "x": 25.0,
-                  "y": 33.0,
+                  "x": 43.0,
+                  "y": 51.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -109,8 +109,8 @@
               {
                 "Point": {
                   "id": 11,
-                  "x": 25.0,
-                  "y": 38.0,
+                  "x": 39.0,
+                  "y": 51.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -118,8 +118,8 @@
               {
                 "Point": {
                   "id": 12,
-                  "x": 29.0,
-                  "y": 38.0,
+                  "x": 39.0,
+                  "y": 55.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -127,8 +127,8 @@
               {
                 "Point": {
                   "id": 13,
-                  "x": 29.0,
-                  "y": 41.5,
+                  "x": 42.0,
+                  "y": 55.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -136,8 +136,8 @@
               {
                 "Point": {
                   "id": 14,
-                  "x": 21.0,
-                  "y": 41.5,
+                  "x": 42.0,
+                  "y": 58.2,
                   "fixed": false,
                   "construction": false
                 }
@@ -145,8 +145,8 @@
               {
                 "Point": {
                   "id": 15,
-                  "x": 21.0,
-                  "y": 30.0,
+                  "x": 41.2,
+                  "y": 59.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -154,8 +154,8 @@
               {
                 "Point": {
                   "id": 16,
-                  "x": 40.0,
-                  "y": 30.0,
+                  "x": 36.815,
+                  "y": 59.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -163,8 +163,8 @@
               {
                 "Point": {
                   "id": 17,
-                  "x": 40.0,
-                  "y": 16.5,
+                  "x": 36.015,
+                  "y": 58.2,
                   "fixed": false,
                   "construction": false
                 }
@@ -172,8 +172,8 @@
               {
                 "Point": {
                   "id": 18,
-                  "x": 38.5,
-                  "y": 15.0,
+                  "x": 36.015,
+                  "y": 18.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -181,24 +181,15 @@
               {
                 "Point": {
                   "id": 19,
-                  "x": 38.5,
-                  "y": 3.0,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 20,
-                  "x": 33.0,
-                  "y": 3.0,
+                  "x": 35.0,
+                  "y": 17.0,
                   "fixed": false,
                   "construction": false
                 }
               },
               {
                 "Line": {
-                  "id": 21,
+                  "id": 20,
                   "start": 1,
                   "end": 2,
                   "construction": false
@@ -206,7 +197,7 @@
               },
               {
                 "Line": {
-                  "id": 22,
+                  "id": 21,
                   "start": 2,
                   "end": 3,
                   "construction": false
@@ -214,7 +205,7 @@
               },
               {
                 "Line": {
-                  "id": 23,
+                  "id": 22,
                   "start": 3,
                   "end": 4,
                   "construction": false
@@ -222,7 +213,7 @@
               },
               {
                 "Line": {
-                  "id": 24,
+                  "id": 23,
                   "start": 4,
                   "end": 5,
                   "construction": false
@@ -230,7 +221,7 @@
               },
               {
                 "Line": {
-                  "id": 25,
+                  "id": 24,
                   "start": 5,
                   "end": 6,
                   "construction": false
@@ -238,7 +229,7 @@
               },
               {
                 "Line": {
-                  "id": 26,
+                  "id": 25,
                   "start": 6,
                   "end": 7,
                   "construction": false
@@ -246,7 +237,7 @@
               },
               {
                 "Line": {
-                  "id": 27,
+                  "id": 26,
                   "start": 7,
                   "end": 8,
                   "construction": false
@@ -254,7 +245,7 @@
               },
               {
                 "Line": {
-                  "id": 28,
+                  "id": 27,
                   "start": 8,
                   "end": 9,
                   "construction": false
@@ -262,7 +253,7 @@
               },
               {
                 "Line": {
-                  "id": 29,
+                  "id": 28,
                   "start": 9,
                   "end": 10,
                   "construction": false
@@ -270,7 +261,7 @@
               },
               {
                 "Line": {
-                  "id": 30,
+                  "id": 29,
                   "start": 10,
                   "end": 11,
                   "construction": false
@@ -278,7 +269,7 @@
               },
               {
                 "Line": {
-                  "id": 31,
+                  "id": 30,
                   "start": 11,
                   "end": 12,
                   "construction": false
@@ -286,7 +277,7 @@
               },
               {
                 "Line": {
-                  "id": 32,
+                  "id": 31,
                   "start": 12,
                   "end": 13,
                   "construction": false
@@ -294,7 +285,7 @@
               },
               {
                 "Line": {
-                  "id": 33,
+                  "id": 32,
                   "start": 13,
                   "end": 14,
                   "construction": false
@@ -302,7 +293,7 @@
               },
               {
                 "Line": {
-                  "id": 34,
+                  "id": 33,
                   "start": 14,
                   "end": 15,
                   "construction": false
@@ -310,7 +301,7 @@
               },
               {
                 "Line": {
-                  "id": 35,
+                  "id": 34,
                   "start": 15,
                   "end": 16,
                   "construction": false
@@ -318,7 +309,7 @@
               },
               {
                 "Line": {
-                  "id": 36,
+                  "id": 35,
                   "start": 16,
                   "end": 17,
                   "construction": false
@@ -326,7 +317,7 @@
               },
               {
                 "Line": {
-                  "id": 37,
+                  "id": 36,
                   "start": 17,
                   "end": 18,
                   "construction": false
@@ -334,7 +325,7 @@
               },
               {
                 "Line": {
-                  "id": 38,
+                  "id": 37,
                   "start": 18,
                   "end": 19,
                   "construction": false
@@ -342,37 +333,224 @@
               },
               {
                 "Line": {
-                  "id": 39,
+                  "id": 38,
                   "start": 19,
-                  "end": 20,
-                  "construction": false
-                }
-              },
-              {
-                "Line": {
-                  "id": 40,
-                  "start": 20,
                   "end": 1,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 29,
-            "next_constraint_id": 1,
-            "next_id": 41
+            "next_entity_id": 39,
+            "next_constraint_id": 1
           }
         }
       }
     },
     {
       "id": 2,
-      "name": "Zugkolben_Axzug_Huelse_Revolve",
+      "name": "Zugkolben_Huelse_42CrMo4_Revolve",
       "suppressed": false,
       "kind": {
         "RevolveBoss": {
           "sketch_id": 1,
           "angle_deg": 360.0
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Skizze_Langloch_Klemmschraube_11x16_Y44",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": -3.025,
+                  "y": 36.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 3.025,
+                  "y": 36.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 5.5,
+                  "y": 38.475,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 5.5,
+                  "y": 49.525,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 3.025,
+                  "y": 52.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": -3.025,
+                  "y": 52.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -5.5,
+                  "y": 49.525,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": -5.5,
+                  "y": 38.475,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 8,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 17,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Klemmschrauben_Langloecher_2x180deg",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 3,
+          "depth_mm": 100.0,
+          "through_all": true,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Zugrohr_Adaptergewinde_M72x2_Hinten",
+      "suppressed": false,
+      "kind": {
+        "Thread": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 0.0,
+          "designation": "M72x2",
+          "nominal_dia_mm": 72.0,
+          "pitch_mm": 2.0,
+          "length_mm": 16.0,
+          "through_all": false,
+          "is_internal": true,
+          "left_hand": false,
+          "modeled_3d": false,
+          "add_chamfer_lead": true
         }
       }
     }
@@ -390,7 +568,6 @@
     true,
     false
   ],
-  "next_id": 3,
   "pmi_datums": [
     {
       "letter": "A",
@@ -403,19 +580,26 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Fuehrungszylinder \u00d890 f7 schwimmend (H8/f7, keine Doppelpassung)"
+      "note": "Fuehrungszylinder \u00d890 f7 schwimmend (H8/f7)"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.015,
+      "datum": "A",
+      "note": "Innenbohrung Anschlagaufnahme \u00d872 H7"
     },
     {
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.01,
       "datum": "A",
-      "note": "Kupplungs-Zugbund \u00d858 (Y=38 mm) rechtwinklig zur Fuehrung"
+      "note": "Kupplungsbund \u00d884 (Y=55 mm) zu A"
     },
     {
       "symbol": "Flatness",
       "tolerance_mm": 0.01,
       "datum": "",
-      "note": "Stirnanlage Zugrohr-Adapter Y=0 mm"
+      "note": "Stirnanlage Zugrohr Y=0 mm"
     }
-  ]
+  ],
+  "next_id": 6
 }

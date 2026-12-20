@@ -5,7 +5,7 @@
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Grundanschlag_D76_Klemmnut",
+      "name": "Skizze_Anschlagscheibe_D72f7_VKlemmnut",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -28,7 +28,7 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 37.2,
+                  "x": 35.185,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -37,7 +37,7 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 38.0,
+                  "x": 35.985,
                   "y": 0.8,
                   "fixed": false,
                   "construction": false
@@ -46,7 +46,7 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": 38.0,
+                  "x": 35.985,
                   "y": 3.2,
                   "fixed": false,
                   "construction": false
@@ -55,7 +55,7 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": 36.2,
+                  "x": 34.2,
                   "y": 5.0,
                   "fixed": false,
                   "construction": false
@@ -64,7 +64,7 @@
               {
                 "Point": {
                   "id": 6,
-                  "x": 38.0,
+                  "x": 35.985,
                   "y": 6.8,
                   "fixed": false,
                   "construction": false
@@ -73,8 +73,8 @@
               {
                 "Point": {
                   "id": 7,
-                  "x": 38.0,
-                  "y": 7.8,
+                  "x": 35.985,
+                  "y": 7.7,
                   "fixed": false,
                   "construction": false
                 }
@@ -82,7 +82,7 @@
               {
                 "Point": {
                   "id": 8,
-                  "x": 37.2,
+                  "x": 35.185,
                   "y": 8.5,
                   "fixed": false,
                   "construction": false
@@ -91,7 +91,7 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": 18.5,
+                  "x": 16.5,
                   "y": 8.5,
                   "fixed": false,
                   "construction": false
@@ -100,7 +100,7 @@
               {
                 "Point": {
                   "id": 10,
-                  "x": 18.0,
+                  "x": 16.0,
                   "y": 10.0,
                   "fixed": false,
                   "construction": false
@@ -213,7 +213,7 @@
     },
     {
       "id": 2,
-      "name": "Grundanschlag_Koerper_V_Klemmnut",
+      "name": "Anschlagscheibe_Messing_Revolve",
       "suppressed": false,
       "kind": {
         "RevolveBoss": {
@@ -249,7 +249,7 @@
     },
     {
       "id": 4,
-      "name": "Skizze_Spuelbohrungen_3xD9_LK52",
+      "name": "Skizze_KSS_Bohrungen_6xD8_5_LK48",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -263,7 +263,7 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 26.0,
+                  "x": 24.0,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -273,15 +273,15 @@
                 "Circle": {
                   "id": 2,
                   "center": 1,
-                  "radius": 4.5,
+                  "radius": 4.25,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 3,
-                  "x": 13.0,
-                  "y": 22.5167,
+                  "x": 12.0,
+                  "y": 20.7846,
                   "fixed": false,
                   "construction": false
                 }
@@ -290,15 +290,15 @@
                 "Circle": {
                   "id": 4,
                   "center": 3,
-                  "radius": 4.5,
+                  "radius": 4.25,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 5,
-                  "x": -13.0,
-                  "y": 22.5167,
+                  "x": -12.0,
+                  "y": 20.7846,
                   "fixed": false,
                   "construction": false
                 }
@@ -307,14 +307,14 @@
                 "Circle": {
                   "id": 6,
                   "center": 5,
-                  "radius": 4.5,
+                  "radius": 4.25,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 7,
-                  "x": -26.0,
+                  "x": -24.0,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -324,15 +324,15 @@
                 "Circle": {
                   "id": 8,
                   "center": 7,
-                  "radius": 4.5,
+                  "radius": 4.25,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 9,
-                  "x": -13.0,
-                  "y": -22.5167,
+                  "x": -12.0,
+                  "y": -20.7846,
                   "fixed": false,
                   "construction": false
                 }
@@ -341,15 +341,15 @@
                 "Circle": {
                   "id": 10,
                   "center": 9,
-                  "radius": 4.5,
+                  "radius": 4.25,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 11,
-                  "x": 13.0,
-                  "y": -22.5167,
+                  "x": 12.0,
+                  "y": -20.7846,
                   "fixed": false,
                   "construction": false
                 }
@@ -358,22 +358,21 @@
                 "Circle": {
                   "id": 12,
                   "center": 11,
-                  "radius": 4.5,
+                  "radius": 4.25,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 7,
-            "next_constraint_id": 1,
-            "next_id": 13
+            "next_entity_id": 13,
+            "next_constraint_id": 1
           }
         }
       }
     },
     {
       "id": 5,
-      "name": "EVO_Kuehlmittel_Spuelbohrungen_6xD9",
+      "name": "EVO_Kuehlmittel_Spuelbohrungen_6xD8_5",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
@@ -399,7 +398,6 @@
     true,
     false
   ],
-  "next_id": 6,
   "pmi_datums": [
     {
       "letter": "A",
@@ -412,13 +410,14 @@
       "symbol": "Parallelism",
       "tolerance_mm": 0.005,
       "datum": "A",
-      "note": "Plananschlagbund E=54 mm parallel zur Auflageflaeche"
+      "note": "Plananschlagbund \u00d832 (E=54 mm) parallel zu A"
     },
     {
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.01,
       "datum": "A",
-      "note": "Anschlaggewinde BG=M12 rechtwinklig zur Plananlage"
+      "note": "Anschlaggewinde BG=M12 rechtwinklig zu A"
     }
-  ]
+  ],
+  "next_id": 6
 }
