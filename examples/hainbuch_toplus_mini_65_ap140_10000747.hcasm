@@ -581,7 +581,7 @@
                         "Point": {
                           "id": 4,
                           "x": -57.5965,
-                          "y": 7.053536936709053e-15,
+                          "y": 7.0535369367090525e-15,
                           "fixed": false,
                           "construction": false
                         }
@@ -1958,12 +1958,12 @@
                   "designation": "M94x2",
                   "nominal_dia_mm": 94.0,
                   "pitch_mm": 2.0,
-                  "length_mm": 18.0,
+                  "length_mm": 16.0,
                   "through_all": false,
                   "is_internal": true,
                   "left_hand": false,
                   "modeled_3d": true,
-                  "add_chamfer_lead": false
+                  "add_chamfer_lead": true
                 }
               }
             },
@@ -2016,6 +2016,30 @@
                   "emboss": false
                 }
               }
+            },
+            {
+              "id": 38,
+              "name": "Wuchtbohrung_ISO1940_Auto",
+              "suppressed": false,
+              "kind": {
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Top",
+                    "offset_mm": 0.0,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": -64.34233758548535,
+                  "y_mm": -0.9930226761960916,
+                  "diameter_mm": 12.0,
+                  "depth_mm": 21.28477921726175,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "countersink_dia_mm": 0.0,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
+                }
+              }
             }
           ],
           "rollback_count": null,
@@ -2031,7 +2055,63 @@
             true,
             false
           ],
-          "next_id": 38
+          "pmi_datums": [
+            {
+              "letter": "A",
+              "x_mm": 85.0,
+              "y_mm": 145.0
+            },
+            {
+              "letter": "B",
+              "x_mm": 135.0,
+              "y_mm": 195.0
+            }
+          ],
+          "pmi_gdt": [
+            {
+              "symbol": "Runout",
+              "tolerance_mm": 0.01,
+              "datum": "A-B",
+              "note": "TOPlus 6-Kant-Pyramidenaufnahme (Rundlauf <= 0,010 mm)"
+            },
+            {
+              "symbol": "Concentricity",
+              "tolerance_mm": 0.008,
+              "datum": "A-B",
+              "note": "Frontanschlag-Zentriersitz \u00d8129 f7"
+            },
+            {
+              "symbol": "Perpendicularity",
+              "tolerance_mm": 0.005,
+              "datum": "A",
+              "note": "Spindel-Anlageflaeche AP140 \u00d8140 H6"
+            },
+            {
+              "symbol": "Flatness",
+              "tolerance_mm": 0.005,
+              "datum": "",
+              "note": "Anlageflaeche Frontanschlag Y=111 mm"
+            },
+            {
+              "symbol": "Concentricity",
+              "tolerance_mm": 0.045,
+              "datum": "A",
+              "note": "F\u00fchrungsspiel Zugkolben (Hinterf\u00fchrung) [Doppelpassung gel\u00f6st: 8.000 \u2192 45.000 \u00b5m, Ersparnis ~16 %]"
+            },
+            {
+              "symbol": "ProfileSurface",
+              "tolerance_mm": 0.5,
+              "datum": "A",
+              "note": "Freistiche / R\u00fcckseiten-Taschen [Angst-Toleranz aufgeweitet: 0.050 \u2192 0.500 mm, Ersparnis ~15 %]"
+            },
+            {
+              "symbol": "Position",
+              "tolerance_mm": 0.3,
+              "datum": "A",
+              "note": "Schlitzbreite / Elastomer-Steg [Angst-Toleranz aufgeweitet: 0.050 \u2192 0.300 mm, Ersparnis ~12 %]"
+            }
+          ],
+          "next_id": 39
         }
       },
       "translation_mm": [
@@ -2055,7 +2135,7 @@
     },
     {
       "id": 2,
-      "name": "Spannkopf TOPG 65 SE Ø40,0 (3x Gummi, 4x Loch)",
+      "name": "Spannkopf TOPG 65 SE \u00d840,0 (3x Gummi, 4x Loch)",
       "part_number": "top65gr40,0",
       "source": {
         "EmbeddedPart": {
@@ -4041,7 +4121,7 @@
   "mates": [
     {
       "id": 1,
-      "name": "TOPlus_Pyramide_Axzug_Führung",
+      "name": "TOPlus_Pyramide_Axzug_F\u00fchrung",
       "comp_a": 1,
       "comp_b": 2,
       "kind": {
@@ -4056,7 +4136,7 @@
     },
     {
       "id": 2,
-      "name": "Spannkopf_Stirnbündig_H49_Y62",
+      "name": "Spannkopf_Stirnb\u00fcndig_H49_Y62",
       "comp_a": 1,
       "comp_b": 2,
       "kind": {
@@ -4071,7 +4151,7 @@
     },
     {
       "id": 3,
-      "name": "Zugkolben_Axzug_Führung_D92",
+      "name": "Zugkolben_Axzug_F\u00fchrung_D92",
       "comp_a": 1,
       "comp_b": 3,
       "kind": {

@@ -581,7 +581,7 @@
                 "Point": {
                   "id": 5,
                   "x": -28.798250000000024,
-                  "y": -49.880032169070404,
+                  "y": -49.8800321690704,
                   "fixed": false,
                   "construction": false
                 }
@@ -1914,7 +1914,7 @@
             "centroid": [
               -0.17063174,
               44.957317,
-              1.4841642e-08
+              1.4841642e-8
             ],
             "normal": [
               -0.0,
@@ -1935,7 +1935,7 @@
               62.0,
               46.0
             ],
-            "area_mm2": 9790.562749950803,
+            "area_mm2": 9790.562749950805,
             "is_internal": true,
             "adjacency_hash": 9893815667580986833
           },
@@ -1949,12 +1949,12 @@
           "designation": "M94x2",
           "nominal_dia_mm": 94.0,
           "pitch_mm": 2.0,
-          "length_mm": 18.0,
+          "length_mm": 16.0,
           "through_all": false,
           "is_internal": true,
           "left_hand": false,
           "modeled_3d": true,
-          "add_chamfer_lead": false
+          "add_chamfer_lead": true
         }
       }
     },
@@ -1997,7 +1997,7 @@
               49.0,
               81.8
             ],
-            "area_mm2": 214.48543074064514,
+            "area_mm2": 214.4854307406451,
             "is_internal": false,
             "adjacency_hash": 1295781993451268383
           },
@@ -2005,6 +2005,30 @@
           "depth_mm": 0.9,
           "spacing_mm": 0.7,
           "emboss": false
+        }
+      }
+    },
+    {
+      "id": 38,
+      "name": "Wuchtbohrung_ISO1940_Auto",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -64.34233758548535,
+          "y_mm": -0.9930226761960916,
+          "diameter_mm": 12.0,
+          "depth_mm": 21.28477921726175,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
         }
       }
     }
@@ -2022,7 +2046,6 @@
     true,
     false
   ],
-  "next_id": 38,
   "pmi_datums": [
     {
       "letter": "A",
@@ -2059,6 +2082,25 @@
       "tolerance_mm": 0.005,
       "datum": "",
       "note": "Anlageflaeche Frontanschlag Y=111 mm"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.045,
+      "datum": "A",
+      "note": "Führungsspiel Zugkolben (Hinterführung) [Doppelpassung gelöst: 8.000 → 45.000 µm, Ersparnis ~16 %]"
+    },
+    {
+      "symbol": "ProfileSurface",
+      "tolerance_mm": 0.5,
+      "datum": "A",
+      "note": "Freistiche / Rückseiten-Taschen [Angst-Toleranz aufgeweitet: 0.050 → 0.500 mm, Ersparnis ~15 %]"
+    },
+    {
+      "symbol": "Position",
+      "tolerance_mm": 0.3,
+      "datum": "A",
+      "note": "Schlitzbreite / Elastomer-Steg [Angst-Toleranz aufgeweitet: 0.050 → 0.300 mm, Ersparnis ~12 %]"
     }
-  ]
+  ],
+  "next_id": 39
 }
