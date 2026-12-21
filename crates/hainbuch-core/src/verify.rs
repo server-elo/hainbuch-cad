@@ -573,8 +573,8 @@ pub fn verify_part_engineering(
         }
     }
 
-    // 2d. 3D B-Rep ISO 1101 GD&T & Rundlauf (TIR) Metrology Audit
-    let gdt_metrology = crate::metrology::inspect_brep_metrology(
+    // 2d. 3D B-Rep ISO 1101 GD&T & Rundlauf (TIR) Metrology Audit (adaptive ISO 14253-1 guard-band)
+    let gdt_metrology = crate::metrology::inspect_brep_metrology_adaptive(
         solid,
         &out.mesh,
         &doc.pmi_datums,
@@ -584,7 +584,16 @@ pub fn verify_part_engineering(
     if spec.verify_pmi_gdt && !doc.pmi_gdt.is_empty() {
         for item in &gdt_metrology.gdt_checks {
             if !item.passed {
-                if item.face_id.is_none() {
+                if item.decision_zone == crate::metrology::Iso14253Zone::Indeterminate {
+                    hints.push(format!(
+                        "GD&T {} ({}) indeterminate per ISO 14253-1: measured {:.4} mm with U(k=2)=+/-{:.1} um overlaps tol {:.4} mm",
+                        item.symbol.label_de(),
+                        item.note,
+                        item.measured_mm,
+                        item.expanded_uncertainty_um,
+                        item.tolerance_mm
+                    ));
+                } else if item.face_id.is_none() {
                     hints.push(format!(
                         "GD&T {} ({}) failed: no matching B-Rep face found ({})",
                         item.symbol.label_de(),
@@ -617,14 +626,19 @@ pub fn verify_part_engineering(
                     crate::metrology::MetrologyStatus::NotVerified => CheckStatus::NotVerified,
                     crate::metrology::MetrologyStatus::Fail => CheckStatus::Fail,
                 },
-                actual: if item.status == crate::metrology::MetrologyStatus::NotVerified {
+                actual: if item.decision_zone == crate::metrology::Iso14253Zone::Indeterminate {
+                    format!(
+                        "{:.4} mm (INDETERMINATE: U(k=2)=+/-{:.1} um overlaps tol)",
+                        item.measured_mm, item.expanded_uncertainty_um
+                    )
+                } else if item.status == crate::metrology::MetrologyStatus::NotVerified {
                     "NOT_VERIFIED (no measurable B-Rep face)".to_string()
                 } else {
                     format!(
-                        "{:.4} mm ({:.1} um +/- {:.1} um)",
+                        "{:.4} mm ({:.1} um, U(k=2)=+/-{:.1} um)",
                         item.measured_mm,
                         item.measured_mm * 1000.0,
-                        item.measurement_uncertainty_um
+                        item.expanded_uncertainty_um
                     )
                 },
                 expected: format!(
@@ -1307,6 +1321,21 @@ pub fn verify_part_engineering(
                         th_req.max_allowed_heat_flux_w_m2.unwrap_or(0.0)
                     ));
                 }
+                let balance_ok = tres.energy_balance_passed
+                    && tres.balance_status != crate::fem_physics::ThermalBalanceStatus::Imbalanced;
+                let balance_warn =
+                    tres.balance_status == crate::fem_physics::ThermalBalanceStatus::Warning;
+                if !balance_ok {
+                    hints.push(format!(
+                        "Thermal FEM First-Law energy balance failed ({:.2}% > 5.0% acceptance limit)",
+                        tres.heat_balance_error_rel * 100.0
+                    ));
+                } else if balance_warn {
+                    hints.push(format!(
+                        "Thermal FEM energy balance warning ({:.2}% > 1.0% strict target)",
+                        tres.heat_balance_error_rel * 100.0
+                    ));
+                }
                 let clamp_note = if res_clamped {
                     hints.push(format!(
                         "Thermal FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
@@ -1322,22 +1351,30 @@ pub fn verify_part_engineering(
                 checks.push(VerificationCheckResult {
                     category: "FEM Thermal".into(),
                     name: "3D Steady-State Heat Conduction".into(),
-                    status: if !flux_ok {
+                    status: if !flux_ok || !balance_ok {
                         CheckStatus::Fail
-                    } else if res_clamped {
+                    } else if res_clamped || balance_warn {
                         CheckStatus::Warn
                     } else {
                         CheckStatus::Pass
                     },
                     actual: format!(
-                        "T=[{:.2}, {:.2}] C, max_flux={:.1} W/m^2",
-                        tres.min_temp_c, tres.max_temp_c, tres.max_heat_flux_w_m2
+                        "T=[{:.2}, {:.2}] C, max_flux={:.1} W/m^2, balance={:?} ({:.2}%)",
+                        tres.min_temp_c,
+                        tres.max_temp_c,
+                        tres.max_heat_flux_w_m2,
+                        tres.balance_status,
+                        tres.heat_balance_error_rel * 100.0
                     ),
                     expected: match th_req.max_allowed_heat_flux_w_m2 {
-                        Some(lim) => format!("max_flux <= {lim:.1} W/m^2"),
-                        None => "converged steady-state thermal field".into(),
+                        Some(lim) => format!("max_flux <= {lim:.1} W/m^2, energy_balance <= 5%"),
+                        None => "converged steady-state thermal field, energy_balance <= 5%".into(),
                     },
-                    margin: format!("rel_res={:.2e}", tres.relative_residual),
+                    margin: format!(
+                        "rel_res={:.2e}, q_bal={:.2}%",
+                        tres.relative_residual,
+                        tres.heat_balance_error_rel * 100.0
+                    ),
                     detail: format!(
                         "DOFs={}, k={:.2} W/(m*K){}",
                         tres.dof_count, th_req.conductivity_w_mk, clamp_note

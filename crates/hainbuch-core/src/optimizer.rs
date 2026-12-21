@@ -8,7 +8,7 @@
 use crate::drawing::{GdtCallout, GdtSymbol};
 use crate::eval::{RebuildCache, RebuildOutput, Severity};
 use crate::metrology::{
-    compute_balancing_report, inspect_brep_metrology, BalancingAxis, Iso1940Grade,
+    compute_balancing_report, inspect_brep_metrology_adaptive, BalancingAxis, Iso1940Grade,
 };
 use crate::openfoam::{compute_kss_windage_analysis, infer_openfoam_config_from_part};
 use crate::tolerance_scan::{ToleranceCategory, ToleranceScanReport, TrafficLight};
@@ -95,7 +95,8 @@ fn capture_engineering_snapshot_from_build(
         None,
     );
 
-    let metro = inspect_brep_metrology(solid, &build.mesh, &doc.pmi_datums, &doc.pmi_gdt, None);
+    let metro =
+        inspect_brep_metrology_adaptive(solid, &build.mesh, &doc.pmi_datums, &doc.pmi_gdt, None);
 
     let mut cfd_cfg = infer_openfoam_config_from_part(doc, Some(build));
     if rpm.is_finite() && rpm >= 0.0 {

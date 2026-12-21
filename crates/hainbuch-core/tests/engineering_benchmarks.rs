@@ -3381,3 +3381,557 @@ fn bench29_v11_guide_loft_curve_pattern_g1_patch_and_project_curve() {
         cyl_g1_out.mass_props.volume_mm3
     );
 }
+
+/// Benchmark 30 (v14.1 Independent Physics Cross-Verification):
+/// Validates internal FEM, Thermal, NLGEOM, Contact, and Metrology solvers against:
+/// 1) External live CalculiX (`ccx`) on the identical `C3D4` mesh, BCs, and loads + analytical bar formula,
+/// 2) Exact 1D Fourier conduction & Robin convective NAFEMS-style solutions + First-Law energy balance,
+/// 3) Exact closed-form 3D St. Venant-Kirchhoff Total-Lagrangian `NLGEOM` finite strain (`lambda = 1.15`),
+/// 4) Analytical 2-body normal contact pressure & Coulomb stick vs. slip friction, and
+/// 5) ISO 14253-1:2017 3-zone GD&T guard-band verification (`Conformance`, `Indeterminate`, `NonConformance`).
+#[test]
+fn bench30_v14_independent_physics_cross_verification() {
+    use hainbuch_core::drawing::{GdtCallout, GdtSymbol};
+    use hainbuch_core::fem_nonlinear::{
+        solve_elastoplastic_fem, solve_multibody_contact_fem, solve_nlgeom_fem, ContactBodyMesh,
+        ContactMode, ElastoplasticInput, MultiBodyContactInput, NlgeomInput,
+    };
+    use hainbuch_core::fem_physics::{
+        solve_steady_state_thermal, ThermalAnalysisInput, ThermalBalanceStatus,
+        ThermalConvectionBc, ThermalDirichletBc,
+    };
+    use hainbuch_core::metrology::{
+        inspect_brep_metrology, inspect_brep_metrology_adaptive, Iso14253Zone, MetrologyStatus,
+    };
+    use hainbuch_core::tolerance_scan::{
+        find_calculix_binary, run_calculix_solver, validate_calculix_inp,
+    };
+    use std::fmt::Write as _;
+
+    // Conformal positive-Jacobian 5-tet-per-hex structured Tet4 box mesher
+    let make_conformal_box_tet4 =
+        |origin: [f64; 3], size: [f64; 3], n: [usize; 3]| -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+            let (nx, ny, nz) = (n[0], n[1], n[2]);
+            let mut nodes = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
+            for k in 0..=nz {
+                for j in 0..=ny {
+                    for i in 0..=nx {
+                        nodes.push([
+                            origin[0] + size[0] * (i as f64) / (nx as f64),
+                            origin[1] + size[1] * (j as f64) / (ny as f64),
+                            origin[2] + size[2] * (k as f64) / (nz as f64),
+                        ]);
+                    }
+                }
+            }
+            let idx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
+            let mut tets = Vec::with_capacity(nx * ny * nz * 5);
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let c000 = idx(i, j, k);
+                        let c100 = idx(i + 1, j, k);
+                        let c110 = idx(i + 1, j + 1, k);
+                        let c010 = idx(i, j + 1, k);
+                        let c001 = idx(i, j, k + 1);
+                        let c101 = idx(i + 1, j, k + 1);
+                        let c111 = idx(i + 1, j + 1, k + 1);
+                        let c011 = idx(i, j + 1, k + 1);
+                        let cell_tets = if (i + j + k) % 2 == 0 {
+                            [
+                                [c000, c100, c110, c101],
+                                [c000, c110, c010, c011],
+                                [c000, c001, c101, c011],
+                                [c110, c101, c011, c111],
+                                [c000, c110, c101, c011],
+                            ]
+                        } else {
+                            [
+                                [c000, c100, c010, c001],
+                                [c100, c110, c010, c111],
+                                [c100, c001, c101, c111],
+                                [c010, c001, c011, c111],
+                                [c100, c010, c001, c111],
+                            ]
+                        };
+                        for mut tet in cell_tets {
+                            let p0 = nodes[tet[0]];
+                            let p1 = nodes[tet[1]];
+                            let p2 = nodes[tet[2]];
+                            let p3 = nodes[tet[3]];
+                            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                            let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+                            let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+                                + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
+                                + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+                            if det < 0.0 {
+                                tet.swap(1, 2);
+                            }
+                            tets.push(tet);
+                        }
+                    }
+                }
+            }
+            (nodes, tets)
+        };
+
+    // ------------------------------------------------------------------------
+    // 1. Internal 3D Tet4 FEM vs. External Live CalculiX (`ccx`) + Analytical
+    // ------------------------------------------------------------------------
+    // Steel bar: 100 x 20 x 20 mm (A = 400 mm^2, L = 100 mm, E = 210 GPa, nu = 0.30)
+    // Clamped at X = 0, axial tension Fx = 40,000 N (sigma_xx = 100 MPa) + transverse tip shear Fy = 2,000 N.
+    let (bar_nodes, bar_tets) =
+        make_conformal_box_tet4([0.0, 0.0, 0.0], [100.0, 20.0, 20.0], [8, 2, 2]);
+    let fixed_x0: Vec<usize> = bar_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let tip_x100: Vec<usize> = bar_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[0] - 100.0).abs() < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let fx_total = 40_000.0_f64;
+    let fy_total = 2_000.0_f64;
+    let fx_node = fx_total / (tip_x100.len() as f64);
+    let fy_node = fy_total / (tip_x100.len() as f64);
+    let bar_loads: Vec<(usize, [f64; 3])> = tip_x100
+        .iter()
+        .map(|&nid| (nid, [fx_node, fy_node, 0.0]))
+        .collect();
+
+    // Pure linear elastic solve (yield_strength = 1e6 MPa >> stress so 100% elastic)
+    let int_bar = solve_elastoplastic_fem(&ElastoplasticInput {
+        nodes_mm: bar_nodes.clone(),
+        tets: bar_tets.clone(),
+        youngs_modulus_mpa: 210_000.0,
+        poissons_ratio: 0.30,
+        yield_strength_mpa: 1.0e6,
+        tangent_modulus_mpa: 10_000.0,
+        fixed_nodes: fixed_x0.clone(),
+        fixed_dofs: vec![],
+        nodal_forces_n: bar_loads.clone(),
+        num_load_steps: 1,
+    })
+    .expect("internal Tet4 elastic cross-verification solve");
+    assert!(int_bar.converged);
+    assert_eq!(int_bar.yielded_element_count, 0);
+
+    // Analytical axial elongation baseline: u_x = F*L / (E*A) = 40000*100 / (210000*400) = 0.047619 mm
+    let mean_tip_ux: f64 = tip_x100
+        .iter()
+        .map(|&nid| int_bar.displacements_mm[nid][0])
+        .sum::<f64>()
+        / (tip_x100.len() as f64);
+    let analytical_ux = fx_total * 100.0 / (210_000.0 * 400.0);
+    assert!(
+        ((mean_tip_ux - analytical_ux) / analytical_ux).abs() < 0.03,
+        "Internal Tet4 axial elongation {mean_tip_ux:.6} mm deviates > 3% from analytical FL/(EA)={analytical_ux:.6} mm"
+    );
+
+    // Cross-verify against live external CalculiX (`ccx`) on the EXACT same C3D4 mesh, BCs, and loads!
+    if find_calculix_binary().is_some() {
+        let mut inp = String::with_capacity(64 * 1024);
+        let _ = writeln!(inp, "*HEADING");
+        let _ = writeln!(
+            inp,
+            "Hainbuch CAD Bench30 Internal vs CalculiX C3D4 Cross-Verification"
+        );
+        let _ = writeln!(inp, "*NODE, NSET=NALL");
+        for (i, p) in bar_nodes.iter().enumerate() {
+            let _ = writeln!(inp, "{}, {:.6}, {:.6}, {:.6}", i + 1, p[0], p[1], p[2]);
+        }
+        let _ = writeln!(inp, "*ELEMENT, TYPE=C3D4, ELSET=EALL");
+        for (e, tet) in bar_tets.iter().enumerate() {
+            let _ = writeln!(
+                inp,
+                "{}, {}, {}, {}, {}",
+                e + 1,
+                tet[0] + 1,
+                tet[1] + 1,
+                tet[2] + 1,
+                tet[3] + 1
+            );
+        }
+        let _ = writeln!(inp, "*NSET, NSET=N_FIX");
+        for &nid in &fixed_x0 {
+            let _ = writeln!(inp, "{}", nid + 1);
+        }
+        let _ = writeln!(inp, "*MATERIAL, NAME=STEEL");
+        let _ = writeln!(inp, "*ELASTIC");
+        let _ = writeln!(inp, "210000.0, 0.30");
+        let _ = writeln!(inp, "*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL");
+        let _ = writeln!(inp, "*STEP");
+        let _ = writeln!(inp, "*STATIC");
+        let _ = writeln!(inp, "*BOUNDARY");
+        let _ = writeln!(inp, "N_FIX, 1, 3, 0.0");
+        let _ = writeln!(inp, "*CLOAD");
+        for &(nid, f) in &bar_loads {
+            let _ = writeln!(inp, "{}, 1, {:.6}", nid + 1, f[0]);
+            let _ = writeln!(inp, "{}, 2, {:.6}", nid + 1, f[1]);
+        }
+        let _ = writeln!(inp, "*NODE FILE, NSET=NALL");
+        let _ = writeln!(inp, "U");
+        let _ = writeln!(inp, "*EL FILE");
+        let _ = writeln!(inp, "S");
+        let _ = writeln!(inp, "*END STEP");
+
+        assert!(
+            validate_calculix_inp(&inp).is_empty(),
+            "Bench30 cross-verification deck errors: {:?}",
+            validate_calculix_inp(&inp)
+        );
+        let inp_path = temp_bench_file("inp");
+        std::fs::write(&inp_path, inp.as_bytes()).expect("write bench30 ccx deck");
+        let ccx = run_calculix_solver(&inp_path, 60).expect("run live ccx on bench30 bar");
+        let _ = std::fs::remove_file(&inp_path);
+        for ext in ["frd", "dat", "sta", "cvg", "12d", "rout"] {
+            let _ = std::fs::remove_file(inp_path.with_extension(ext));
+        }
+        assert!(
+            ccx.converged && ccx.exit_code == 0,
+            "Live ccx bench30 failed: exit={}, tail={}",
+            ccx.exit_code,
+            ccx.stdout_tail
+        );
+        let disp_rel_diff =
+            (int_bar.max_displacement_mm - ccx.max_displacement_mm).abs() / ccx.max_displacement_mm;
+        assert!(
+            disp_rel_diff < 5e-3,
+            "Internal Tet4 vs CalculiX C3D4 max displacement mismatch: internal={:.6} mm vs ccx={:.6} mm (rel={:.4e})",
+            int_bar.max_displacement_mm,
+            ccx.max_displacement_mm,
+            disp_rel_diff
+        );
+        let vm_rel_diff =
+            (int_bar.max_von_mises_mpa - ccx.max_von_mises_mpa).abs() / ccx.max_von_mises_mpa;
+        assert!(
+            vm_rel_diff < 0.08,
+            "Internal Tet4 vs CalculiX C3D4 max von Mises mismatch: internal={:.2} MPa vs ccx={:.2} MPa (rel={:.3})",
+            int_bar.max_von_mises_mpa,
+            ccx.max_von_mises_mpa,
+            vm_rel_diff
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Analytical 1D Fourier Conduction & Robin Convection + First-Law Energy Balance
+    // ------------------------------------------------------------------------
+    let (th_nodes, th_tets) =
+        make_conformal_box_tet4([0.0, 0.0, 0.0], [100.0, 20.0, 20.0], [4, 2, 2]);
+    let th_left: Vec<usize> = th_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let th_right: Vec<usize> = th_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[0] - 100.0).abs() < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let k_steel = 42.0_f64;
+    let th_cond = solve_steady_state_thermal(&ThermalAnalysisInput {
+        nodes_mm: th_nodes.clone(),
+        tets: th_tets.clone(),
+        conductivity_w_mk: k_steel,
+        internal_heat_w_m3: 0.0,
+        dirichlet_bcs: vec![
+            ThermalDirichletBc {
+                node_indices: th_left.clone(),
+                temperature_c: 120.0,
+            },
+            ThermalDirichletBc {
+                node_indices: th_right,
+                temperature_c: 20.0,
+            },
+        ],
+        convection_bcs: vec![],
+        heat_flux_bcs: vec![],
+    })
+    .expect("1D Fourier conduction solve");
+    assert_eq!(th_cond.balance_status, ThermalBalanceStatus::Balanced);
+    assert!(th_cond.energy_balance_passed);
+    assert!(th_cond.heat_balance_error_rel < 1e-6);
+    let expected_flux = k_steel * (120.0 - 20.0) / 0.10; // 42,000 W/m^2
+    assert!(
+        ((th_cond.max_heat_flux_w_m2 - expected_flux) / expected_flux).abs() < 1e-3,
+        "Fourier heat flux mismatch: got {:.2} vs exact {expected_flux:.2} W/m^2",
+        th_cond.max_heat_flux_w_m2
+    );
+    for (i, p) in th_nodes.iter().enumerate() {
+        let t_exact = 120.0 - 1.0 * p[0];
+        assert!(
+            (th_cond.temperatures_c[i] - t_exact).abs() < 1e-3,
+            "Linear Fourier T(x={:.1})={:.4} C != exact {t_exact:.4} C",
+            p[0],
+            th_cond.temperatures_c[i]
+        );
+    }
+
+    // Robin convective wall at x = 100 mm: h = 250 W/(m^2*K), T_inf = 20 C
+    // Match the alternating 5-tet surface diagonals on the x = 100 mm boundary face (i = 3 cells)
+    let th_idx = |i: usize, j: usize, k: usize| (k * 3 + j) * 5 + i;
+    let mut right_tris = Vec::new();
+    for j in 0..2 {
+        for k in 0..2 {
+            let a = th_idx(4, j, k);
+            let b = th_idx(4, j + 1, k);
+            let c = th_idx(4, j + 1, k + 1);
+            let d = th_idx(4, j, k + 1);
+            if (3 + j + k) % 2 == 0 {
+                right_tris.push([a, b, d]);
+                right_tris.push([b, c, d]);
+            } else {
+                right_tris.push([a, b, c]);
+                right_tris.push([a, c, d]);
+            }
+        }
+    }
+    let h_conv = 250.0_f64;
+    let th_robin = solve_steady_state_thermal(&ThermalAnalysisInput {
+        nodes_mm: th_nodes,
+        tets: th_tets,
+        conductivity_w_mk: k_steel,
+        internal_heat_w_m3: 0.0,
+        dirichlet_bcs: vec![ThermalDirichletBc {
+            node_indices: th_left,
+            temperature_c: 120.0,
+        }],
+        convection_bcs: vec![ThermalConvectionBc {
+            surface_tris: right_tris,
+            h_w_m2k: h_conv,
+            t_ambient_c: 20.0,
+        }],
+        heat_flux_bcs: vec![],
+    })
+    .expect("Robin convective wall solve");
+    let t_end_exact = ((k_steel / 0.10) * 120.0 + h_conv * 20.0) / (k_steel / 0.10 + h_conv);
+    assert_eq!(th_robin.balance_status, ThermalBalanceStatus::Balanced);
+    assert!(th_robin.heat_balance_error_rel < 1e-5);
+    assert!(
+        (th_robin.temperatures_c[th_idx(4, 1, 1)] - t_end_exact).abs() < 1e-3,
+        "Robin end temp {:.4} C != exact {t_end_exact:.4} C",
+        th_robin.temperatures_c[th_idx(4, 1, 1)]
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Exact Closed-Form 3D Total-Lagrangian NLGEOM Finite Strain (lambda = 1.15)
+    // ------------------------------------------------------------------------
+    // Rod: L0 = 100 mm, A0 = 10 x 10 = 100 mm^2, E = 1,000 MPa, nu = 0.0
+    // Exact 3D St. Venant-Kirchhoff uniaxial solution: F = A0 * (E/2) * lambda * (lambda^2 - 1)
+    let (rod_nodes, rod_tets) =
+        make_conformal_box_tet4([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], [4, 1, 1]);
+    let rod_fix: Vec<usize> = rod_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let e_rod = 1_000.0_f64;
+    let a0_rod = 100.0_f64;
+    let lambda = 1.15_f64;
+    let f_exact = a0_rod * 0.5 * e_rod * lambda * (lambda * lambda - 1.0);
+    let u_exact_nl = (lambda - 1.0) * 100.0; // 15.000 mm
+    let u_exact_lin = f_exact * 100.0 / (e_rod * a0_rod); // 18.54375 mm
+                                                          // Integrate uniform nominal axial traction t_x = F_exact / A0 consistently onto the x = 100 face
+                                                          // triangles (matching the alternating 5-tet diagonal of the i = 3 end cell, parity (3+0+0)%2 == 1)
+                                                          // so the 3D stress field is strictly uniform with zero corner-lumping distortion.
+    let rod_idx = |i: usize, j: usize, k: usize| (k * 2 + j) * 5 + i;
+    let ra = rod_idx(4, 0, 0);
+    let rb = rod_idx(4, 1, 0);
+    let rc = rod_idx(4, 1, 1);
+    let rd = rod_idx(4, 0, 1);
+    let end_tris = [[ra, rb, rc], [ra, rc, rd]];
+    let mut rod_nodal_f: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+    for tri in end_tris {
+        for nid in tri {
+            *rod_nodal_f.entry(nid).or_insert(0.0) += f_exact / 6.0;
+        }
+    }
+    let nl_res = solve_nlgeom_fem(&NlgeomInput {
+        nodes_mm: rod_nodes,
+        tets: rod_tets,
+        youngs_modulus_mpa: e_rod,
+        poissons_ratio: 0.0,
+        fixed_nodes: rod_fix,
+        fixed_dofs: vec![],
+        nodal_forces_n: rod_nodal_f
+            .into_iter()
+            .map(|(nid, fx)| (nid, [fx, 0.0, 0.0]))
+            .collect(),
+        num_load_steps: 10,
+    })
+    .expect("NLGEOM exact uniaxial finite-strain solve");
+    assert!(nl_res.converged, "NLGEOM finite-strain solve must converge");
+    assert!(
+        ((nl_res.max_displacement_mm - u_exact_nl) / u_exact_nl).abs() < 2e-3,
+        "NLGEOM displacement {:.5} mm != exact Total-Lagrangian {u_exact_nl:.5} mm",
+        nl_res.max_displacement_mm
+    );
+    assert!(
+        ((nl_res.linear_max_displacement_mm - u_exact_lin) / u_exact_lin).abs() < 2e-3,
+        "Linear baseline {:.5} mm != exact {u_exact_lin:.5} mm",
+        nl_res.linear_max_displacement_mm
+    );
+    let expected_stiff_ratio = u_exact_lin / u_exact_nl;
+    assert!(
+        ((nl_res.geometric_stiffening_ratio - expected_stiff_ratio) / expected_stiff_ratio).abs()
+            < 5e-3,
+        "Geometric stiffening ratio {:.4} != exact {expected_stiff_ratio:.4}",
+        nl_res.geometric_stiffening_ratio
+    );
+
+    // ------------------------------------------------------------------------
+    // 4. Analytical 2-Body Contact Normal Pressure & Coulomb Stick vs. Slip
+    // ------------------------------------------------------------------------
+    let (na, ta) = make_conformal_box_tet4([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+    let (nb, tb) = make_conformal_box_tet4([0.0, 20.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+    let fix_a: Vec<usize> = na
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1] < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let top_b: Vec<usize> = nb
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[1] - 40.0).abs() < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let inv_tb = 1.0 / (top_b.len() as f64);
+    let make_body = |name: &str, nodes: Vec<[f64; 3]>, tets: Vec<[usize; 4]>| ContactBodyMesh {
+        name: name.into(),
+        nodes_mm: nodes,
+        tets,
+        youngs_modulus_mpa: 210_000.0,
+        poissons_ratio: 0.30,
+        yield_strength_mpa: 650.0,
+    };
+
+    // Stick regime: Fn = 10,000 N (mean p = 25.0 MPa), mu = 0.25 -> limit = 2,500 N; apply Ft = 1,000 N
+    let c_stick = solve_multibody_contact_fem(&MultiBodyContactInput {
+        body_a: make_body("BaseBlock", na.clone(), ta.clone()),
+        body_b: make_body("UpperBlock", nb.clone(), tb.clone()),
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_normal_a_to_b: [0.0, 1.0, 0.0],
+        contact_tolerance_mm: 0.5,
+        contact_area_mm2: 400.0,
+        bolt_pretension_n: 0.0,
+        fixed_nodes_a: fix_a.clone(),
+        fixed_dofs_a: vec![],
+        fixed_dofs_b: vec![],
+        nodal_forces_b_n: top_b
+            .iter()
+            .map(|&nid| (nid, [1_000.0 * inv_tb, -10_000.0 * inv_tb, 0.0]))
+            .collect(),
+    })
+    .expect("2-body Coulomb stick solve");
+    assert!(c_stick.converged);
+    assert_eq!(
+        c_stick.sliding_contact_pairs, 0,
+        "Stick regime (Ft=1000 N < mu*Fn=2500 N) must have 0 sliding pairs"
+    );
+    assert!(
+        ((c_stick.transmitted_normal_force_n - 10_000.0) / 10_000.0).abs() < 0.03,
+        "Normal load equilibrium failed: {:.1} N vs 10,000 N",
+        c_stick.transmitted_normal_force_n
+    );
+    assert!(
+        ((c_stick.mean_contact_pressure_mpa - 25.0) / 25.0).abs() < 0.03,
+        "Mean contact pressure {:.3} MPa != analytical 25.0 MPa",
+        c_stick.mean_contact_pressure_mpa
+    );
+    // Scalar sum of pair shear magnitudes >= applied 1,000 N (with small symmetric Poisson radial shear)
+    assert!(
+        (980.0..=1_150.0).contains(&c_stick.transmitted_tangential_force_n),
+        "Stick tangential load {:.1} N outside expected [980, 1150] N for Ft=1000 N (nu=0.30)",
+        c_stick.transmitted_tangential_force_n
+    );
+
+    // Partial Coulomb micro-slip regime: Ft = 2,350 N (just below global mu*Fn = 2,500 N so static
+    // equilibrium exists, while overturning moment lowers trailing-edge normal load below Ft/mu!)
+    let c_slip = solve_multibody_contact_fem(&MultiBodyContactInput {
+        body_a: make_body("BaseBlock", na, ta),
+        body_b: make_body("UpperBlock", nb, tb),
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_normal_a_to_b: [0.0, 1.0, 0.0],
+        contact_tolerance_mm: 0.5,
+        contact_area_mm2: 400.0,
+        bolt_pretension_n: 0.0,
+        fixed_nodes_a: fix_a,
+        fixed_dofs_a: vec![],
+        fixed_dofs_b: vec![],
+        nodal_forces_b_n: top_b
+            .iter()
+            .map(|&nid| (nid, [2_350.0 * inv_tb, -10_000.0 * inv_tb, 0.0]))
+            .collect(),
+    })
+    .expect("2-body Coulomb micro-slip solve");
+    assert!(
+        c_slip.converged,
+        "Partial Coulomb micro-slip solve must converge in static equilibrium"
+    );
+    assert!(
+        c_slip.sliding_contact_pairs > 0,
+        "Micro-slip regime (Ft=2350 N near mu*Fn=2500 N with overturning) must trigger Coulomb sliding pairs"
+    );
+
+    // ------------------------------------------------------------------------
+    // 5. ISO 14253-1:2017 3-Zone GD&T Guard-Band Verification
+    // ------------------------------------------------------------------------
+    let callout_tir = vec![GdtCallout {
+        symbol: GdtSymbol::Runout,
+        tolerance_mm: 0.020,
+        datum: "A".into(),
+        note: "Zapfen Ø40".into(),
+    }];
+    let make_spindle = |ecc_mm: f64| -> BrepSolid {
+        let b = BrepSolid::make_cylinder(40.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let t = BrepSolid::make_cylinder(20.0, 20.0, [ecc_mm, 30.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        b.fuse(&t).unwrap()
+    };
+
+    // 5a. Conforming coaxial spindle -> coarse display mesh rejected as Indeterminate,
+    //     adaptive metrology refines and proves Conformance (Pass).
+    let s_ok = make_spindle(0.0);
+    let m_coarse = s_ok.tessellate(0.20, 0.35);
+    let r_coarse = inspect_brep_metrology(&s_ok, &m_coarse, &[], &callout_tir, None);
+    assert_eq!(
+        r_coarse.gdt_checks[0].decision_zone,
+        Iso14253Zone::Indeterminate
+    );
+    assert_eq!(r_coarse.gdt_checks[0].status, MetrologyStatus::NotVerified);
+    let r_adapt = inspect_brep_metrology_adaptive(&s_ok, &m_coarse, &[], &callout_tir, None);
+    assert_eq!(
+        r_adapt.gdt_checks[0].decision_zone,
+        Iso14253Zone::Conformance
+    );
+    assert_eq!(r_adapt.gdt_checks[0].status, MetrologyStatus::Pass);
+
+    // 5b. Near-limit spindle (ecc = 0.0095 mm -> TIR ≈ 19 um vs 20 um tol with U(k=2) > 2 um) -> Indeterminate
+    let s_indet = make_spindle(0.0095);
+    let m_indet = s_indet.tessellate(0.003, 0.04);
+    let r_indet = inspect_brep_metrology(&s_indet, &m_indet, &[], &callout_tir, None);
+    assert_eq!(
+        r_indet.gdt_checks[0].decision_zone,
+        Iso14253Zone::Indeterminate
+    );
+    assert_eq!(r_indet.gdt_checks[0].status, MetrologyStatus::NotVerified);
+    assert!(!r_indet.gdt_checks[0].passed);
+
+    // 5c. Out-of-tolerance spindle (ecc = 0.030 mm -> TIR ≈ 60 um >> 20 um + U) -> NonConformance (Fail)
+    let s_fail = make_spindle(0.030);
+    let r_fail = inspect_brep_metrology_adaptive(&s_fail, &m_coarse, &[], &callout_tir, None);
+    assert_eq!(
+        r_fail.gdt_checks[0].decision_zone,
+        Iso14253Zone::NonConformance
+    );
+    assert_eq!(r_fail.gdt_checks[0].status, MetrologyStatus::Fail);
+    assert!(!r_fail.gdt_checks[0].passed);
+}

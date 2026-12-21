@@ -20,7 +20,7 @@ use crate::viewport::{SectionViewManager, SelectionEngine};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::drawing::{DatumTag, GdtCallout, GdtSymbol};
 use hainbuch_core::metrology::{
-    compute_tolerance_stackup, inspect_brep_metrology, iso2768_angular_limit_deg,
+    compute_tolerance_stackup, inspect_brep_metrology_adaptive, iso2768_angular_limit_deg,
     iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm, iso2768_linear_limit_mm,
     iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm, BrepMetrologyReport,
     Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
@@ -1461,7 +1461,7 @@ pub fn draw_dimxpert_manager_contents(
                     .clicked()
                 {
                     if let Some(ref solid) = ctrl.solid {
-                        let rep = inspect_brep_metrology(
+                        let rep = inspect_brep_metrology_adaptive(
                             solid,
                             &ctrl.mesh,
                             &ctrl.doc.pmi_datums,
@@ -2212,7 +2212,7 @@ mod tests {
 
         // Populate live 3D B-Rep metrology report and render Tab 4 headlessly
         if let Some(ref solid) = ctrl.solid {
-            dimxpert.metrology_report = Some(inspect_brep_metrology(
+            dimxpert.metrology_report = Some(inspect_brep_metrology_adaptive(
                 solid,
                 &ctrl.mesh,
                 &ctrl.doc.pmi_datums,

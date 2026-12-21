@@ -19,11 +19,11 @@ use crate::workspaces::{
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::{
-    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology,
+    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
     iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
-    BalancingAxis, BrepMetrologyReport, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass,
-    MetrologyStatus, ToleranceChainLink,
+    BalancingAxis, BrepMetrologyReport, Iso14253Zone, Iso1940Grade, Iso2768GeomClass,
+    Iso2768LinearClass, MetrologyStatus, ToleranceChainLink,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -553,7 +553,7 @@ fn draw_runout_and_gdt_tab(
             .corner_radius(CornerRadius::same(4));
             if ui.add_enabled(ctrl.solid.is_some(), run_btn).clicked() {
                 if let Some(ref solid) = ctrl.solid {
-                    let rep = inspect_brep_metrology(
+                    let rep = inspect_brep_metrology_adaptive(
                         solid,
                         &ctrl.mesh,
                         &ctrl.doc.pmi_datums,
@@ -734,18 +734,36 @@ fn draw_runout_and_gdt_tab(
                                         } else {
                                             chk.datum.as_str()
                                         });
-                                        if chk.status == MetrologyStatus::NotVerified {
+                                        if chk.status == MetrologyStatus::NotVerified
+                                            && chk.decision_zone == Iso14253Zone::Indeterminate
+                                        {
+                                            ui.label(format!(
+                                                "{:.4} (U=+/-{:.1}um)",
+                                                chk.measured_mm, chk.expanded_uncertainty_um
+                                            ));
+                                            ui.label(format!("{:.4}", chk.tolerance_mm));
+                                            ui.colored_label(
+                                                CAD_AMBER,
+                                                format!("{:+.4}", chk.margin_mm),
+                                            );
+                                            ui.colored_label(
+                                                CAD_AMBER,
+                                                RichText::new("INDET.").strong(),
+                                            )
+                                            .on_hover_text(&detail_clean);
+                                        } else if chk.status == MetrologyStatus::NotVerified {
                                             ui.label("N/V");
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
                                             ui.colored_label(CAD_AMBER, "-");
                                             ui.colored_label(
                                                 CAD_AMBER,
                                                 RichText::new("NOT_VERIFIED").strong(),
-                                            );
+                                            )
+                                            .on_hover_text(&detail_clean);
                                         } else {
                                             ui.label(format!(
-                                                "{:.4} (+/-{:.1}um)",
-                                                chk.measured_mm, chk.measurement_uncertainty_um
+                                                "{:.4} (U=+/-{:.1}um)",
+                                                chk.measured_mm, chk.expanded_uncertainty_um
                                             ));
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
                                             ui.colored_label(
@@ -1282,7 +1300,7 @@ mod tests {
         let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
         let mut state = MetrologyLabState::default();
         if let Some(ref solid) = ctrl.solid {
-            state.brep_report = Some(inspect_brep_metrology(
+            state.brep_report = Some(inspect_brep_metrology_adaptive(
                 solid,
                 &ctrl.mesh,
                 &ctrl.doc.pmi_datums,

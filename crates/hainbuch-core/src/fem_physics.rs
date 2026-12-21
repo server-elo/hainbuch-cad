@@ -130,6 +130,34 @@ pub struct ThermalAnalysisInput {
     pub heat_flux_bcs: Vec<ThermalHeatFluxBc>,
 }
 
+/// Explicit First-Law energy-balance acceptance classification for steady-state thermal FEM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ThermalBalanceStatus {
+    /// Global steady-state energy balance satisfied within strict industrial tolerance (`<= 1%`).
+    #[default]
+    Balanced,
+    /// Energy balance residual elevated (`1% < err <= 5%`) — check mesh refinement and BC consistency.
+    Warning,
+    /// Energy balance violated (`> 5%` or non-finite) — thermal solution cannot be accepted as valid.
+    Imbalanced,
+}
+
+/// Strict industrial acceptance thresholds for steady-state First-Law thermal energy conservation.
+pub const THERMAL_BALANCE_STRICT_LIMIT: f64 = 0.01;
+pub const THERMAL_BALANCE_FAIL_LIMIT: f64 = 0.05;
+
+/// Classifies the relative global thermal energy-balance residual `|sum Q| / sum |Q|`.
+pub fn classify_thermal_balance(heat_balance_error_rel: f64) -> ThermalBalanceStatus {
+    if !heat_balance_error_rel.is_finite() || heat_balance_error_rel > THERMAL_BALANCE_FAIL_LIMIT {
+        ThermalBalanceStatus::Imbalanced
+    } else if heat_balance_error_rel > THERMAL_BALANCE_STRICT_LIMIT {
+        ThermalBalanceStatus::Warning
+    } else {
+        ThermalBalanceStatus::Balanced
+    }
+}
+
 /// Output of 3D steady-state thermal analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThermalAnalysisResult {
@@ -150,10 +178,20 @@ pub struct ThermalAnalysisResult {
     /// Global First-Law steady-state heat conservation error `|sum Q| / sum |Q|`.
     #[serde(default)]
     pub heat_balance_error_rel: f64,
+    /// Explicit energy-balance acceptance verdict (`<= 1%` Balanced, `<= 5%` Warning, `> 5%` Imbalanced).
+    #[serde(default)]
+    pub balance_status: ThermalBalanceStatus,
+    /// True only when `balance_status != ThermalBalanceStatus::Imbalanced`.
+    #[serde(default = "default_true_thermal")]
+    pub energy_balance_passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<FemQualityReport>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+fn default_true_thermal() -> bool {
+    true
 }
 
 /// Solves 3D steady-state heat conduction `K_th * T = Q` on a `Tet4` mesh using Direct Sparse $LDL^T$.
@@ -500,15 +538,31 @@ pub fn solve_steady_state_thermal(
     }
     let q_net_w = q_gen_total_w + q_flux_total_w + q_conv_in_w + q_dir_in_w;
     let q_scale_w = q_gen_total_w.abs() + q_flux_total_w.abs() + q_conv_abs_w + q_dir_abs_w;
-    let heat_balance_error_rel = if q_scale_w > 1e-12 {
+    // Scale-aware floating-point roundoff floor for isothermal / zero-flux fields (`K * T ~ 0`):
+    // prevents dividing ~1e-12 W cancellation noise by ~1e-12 W into a spurious 100% error.
+    let t_abs_max = temps.iter().copied().map(f64::abs).fold(1.0_f64, f64::max);
+    let k_diag_sum: f64 = raw_triplets
+        .iter()
+        .filter(|&&(r, c, _)| r == c)
+        .map(|&(_, _, v)| v.abs())
+        .sum();
+    let q_roundoff_floor_w = (k_diag_sum * t_abs_max * 1e-11).max(1e-9);
+    let heat_balance_error_rel = if q_scale_w > q_roundoff_floor_w {
         q_net_w.abs() / q_scale_w
     } else {
         0.0
     };
-    if heat_balance_error_rel > 1e-3 {
+    let balance_status = classify_thermal_balance(heat_balance_error_rel);
+    let energy_balance_passed = balance_status != ThermalBalanceStatus::Imbalanced;
+    if balance_status == ThermalBalanceStatus::Imbalanced {
+        return Err(format!(
+            "Thermal FEM energy balance violated: rel_err={heat_balance_error_rel:.3e} > {THERMAL_BALANCE_FAIL_LIMIT:.2} (net Q={q_net_w:.3e} W)"
+        ));
+    }
+    if balance_status == ThermalBalanceStatus::Warning {
         warnings.push(format!(
-            "Wärmebilanz-Residuum erhöht: {:.3e} (Netto={q_net_w:.3e} W)",
-            heat_balance_error_rel
+            "Wärmebilanz-Residuum erhöht: {:.3e} > {:.2} (Netto={q_net_w:.3e} W)",
+            heat_balance_error_rel, THERMAL_BALANCE_STRICT_LIMIT
         ));
     }
 
@@ -565,6 +619,8 @@ pub fn solve_steady_state_thermal(
         applied_convection_tris,
         applied_heat_flux_tris,
         heat_balance_error_rel,
+        balance_status,
+        energy_balance_passed,
         quality: Some(quality),
         warnings,
     })
@@ -2506,6 +2562,24 @@ mod tests {
             good_th.heat_balance_error_rel < 1e-6,
             "Global heat conservation error too large: {}",
             good_th.heat_balance_error_rel
+        );
+        assert_eq!(good_th.balance_status, ThermalBalanceStatus::Balanced);
+        assert!(good_th.energy_balance_passed);
+        assert_eq!(
+            classify_thermal_balance(0.005),
+            ThermalBalanceStatus::Balanced
+        );
+        assert_eq!(
+            classify_thermal_balance(0.025),
+            ThermalBalanceStatus::Warning
+        );
+        assert_eq!(
+            classify_thermal_balance(0.06),
+            ThermalBalanceStatus::Imbalanced
+        );
+        assert_eq!(
+            classify_thermal_balance(f64::NAN),
+            ThermalBalanceStatus::Imbalanced
         );
         assert_eq!(
             good_th.applied_dirichlet_nodes,

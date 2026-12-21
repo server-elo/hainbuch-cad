@@ -501,6 +501,21 @@ pub struct FaceMetrologyEntry {
     pub uncertainty_um: f64,
 }
 
+/// ISO 14253-1:2017 decision zone accounting for expanded measurement uncertainty `U = k * u_c` (`k = 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Iso14253Zone {
+    /// `measured + U <= tolerance`: verified conformance inside the guard-banded acceptance zone.
+    Conformance,
+    /// `tolerance - U < measured <= tolerance + U`: uncertainty overlaps the tolerance limit (neither PASS nor FAIL proven).
+    Indeterminate,
+    /// `measured - U > tolerance`: verified non-conformance beyond the uncertainty zone.
+    NonConformance,
+    /// Feature not found, invalid tolerance, or datum/TED prerequisites unmet.
+    #[default]
+    NotApplicable,
+}
+
 /// Audit verdict for a single ISO 1101 PMI GD&T feature control frame against measured B-Rep geometry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GdtVerificationItem {
@@ -517,6 +532,15 @@ pub struct GdtVerificationItem {
     /// Tessellation chordal sag contribution to this measurement's uncertainty in `µm`.
     #[serde(default)]
     pub tessellation_uncertainty_um: f64,
+    /// ISO GUM / ISO 14253-1 expanded uncertainty `U = k * u_c` (`k = 2`, ~95% coverage) in `µm`.
+    #[serde(default)]
+    pub expanded_uncertainty_um: f64,
+    /// Guard band `g = U` applied to tolerance boundaries per ISO 14253-1 in `mm`.
+    #[serde(default)]
+    pub guard_band_mm: f64,
+    /// ISO 14253-1 decision zone (`CONFORMANCE`, `INDETERMINATE`, `NON_CONFORMANCE`, `NOT_APPLICABLE`).
+    #[serde(default)]
+    pub decision_zone: Iso14253Zone,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id: Option<u32>,
     /// Semantic type of the selected B-Rep face (e.g. `"Innenzylinder (Bohrung)"`, `"Ebene"`).
@@ -548,6 +572,72 @@ pub struct BrepMetrologyReport {
     #[serde(default)]
     pub measurement_uncertainty_um: f64,
     pub overall_passed: bool,
+}
+
+/// Inspects 3D B-Rep GD&T metrology with lazy two-pass adaptive metrology-grade refinement.
+///
+/// Pass 1 evaluates the supplied `display_mesh` strictly under ISO 14253-1. Only when the mesh is
+/// empty or at least one curved-surface GD&T callout falls into `Iso14253Zone::Indeterminate` due
+/// to tessellation chordal sag does Pass 2 re-tessellate at metrology linear deflection
+/// (`<= 12%` of the tightest indeterminate tolerance, clamped to `[0.0005, 0.004]` mm, angular
+/// deflection `0.12` rad so OCCT linear deflection governs functional cylinders/cones without
+/// over-subdividing tiny cosmetic fillets). `inspect_brep_metrology` remains untouched for strict
+/// audits of an explicitly supplied mesh.
+pub fn inspect_brep_metrology_adaptive(
+    solid: &BrepSolid,
+    display_mesh: &RenderMesh,
+    datums: &[DatumTag],
+    gdt_callouts: &[GdtCallout],
+    datum_axis_face_id: Option<u32>,
+) -> BrepMetrologyReport {
+    if display_mesh.faces.is_empty() || display_mesh.positions.is_empty() {
+        let min_tol = gdt_callouts
+            .iter()
+            .filter(|c| c.tolerance_mm.is_finite() && c.tolerance_mm > 0.0)
+            .map(|c| c.tolerance_mm)
+            .fold(f64::INFINITY, f64::min);
+        let target_lin = if min_tol.is_finite() {
+            (min_tol * 0.12).clamp(0.0005, 0.004)
+        } else {
+            0.004
+        };
+        let fine_mesh = solid.tessellate(target_lin, 0.12);
+        return inspect_brep_metrology(solid, &fine_mesh, datums, gdt_callouts, datum_axis_face_id);
+    }
+
+    let first_pass = inspect_brep_metrology(
+        solid,
+        display_mesh,
+        datums,
+        gdt_callouts,
+        datum_axis_face_id,
+    );
+    let min_indet_tol_mm = first_pass
+        .gdt_checks
+        .iter()
+        .filter(|c| {
+            c.decision_zone == Iso14253Zone::Indeterminate
+                && c.tessellation_uncertainty_um > 0.5
+                && c.tolerance_mm.is_finite()
+                && c.tolerance_mm > 0.0
+        })
+        .map(|c| c.tolerance_mm)
+        .fold(f64::INFINITY, f64::min);
+
+    if min_indet_tol_mm.is_finite() {
+        let target_lin = (min_indet_tol_mm * 0.12).clamp(0.0005, 0.004);
+        let fine_mesh = solid.tessellate(target_lin, 0.12);
+        if !fine_mesh.faces.is_empty() && !fine_mesh.positions.is_empty() {
+            return inspect_brep_metrology(
+                solid,
+                &fine_mesh,
+                datums,
+                gdt_callouts,
+                datum_axis_face_id,
+            );
+        }
+    }
+    first_pass
 }
 
 /// Inspects exact B-Rep face metadata and tessellated surface vertices to compute ISO 1101
@@ -1302,6 +1392,9 @@ fn evaluate_gdt_callout(
         passed,
         meas_uncertainty_um,
         tess_uncertainty_um,
+        expanded_uncertainty_um,
+        guard_band_mm,
+        decision_zone,
         selected_face_type,
         final_selection_reason,
         detail_de,
@@ -1352,6 +1445,9 @@ fn evaluate_gdt_callout(
                 sparse_um + cone_fit_um
             };
             let unc_um = (base_uncertainty_um.powi(2) + tess_um.powi(2) + method_um.powi(2)).sqrt();
+            // ISO GUM / ISO 14253-1:2017 expanded uncertainty U = k * u_c (k = 2, ~95% confidence)
+            let expanded_unc_um = 2.0 * unc_um;
+            let guard_mm = expanded_unc_um * 1e-3;
 
             if !tol_valid || !meas_mm.is_finite() {
                 (
@@ -1362,6 +1458,9 @@ fn evaluate_gdt_callout(
                     false,
                     unc_um,
                     tess_um,
+                    expanded_unc_um,
+                    guard_mm,
+                    Iso14253Zone::NotApplicable,
                     Some(face_type_label),
                     selection_reason.clone(),
                     format!(
@@ -1370,12 +1469,32 @@ fn evaluate_gdt_callout(
                     ),
                 )
             } else {
+                // ISO 14253-1:2017 guard-band decision rule for unilateral tolerance [0, T]:
+                //   - Conformance:     measured + U <= T  -> PASS
+                //   - NonConformance:  measured - U >  T  -> FAIL
+                //   - Indeterminate:   T - U < measured <= T + U -> NOT_VERIFIED (guard band violated)
                 let margin = callout.tolerance_mm - meas_mm;
-                let ok = meas_mm <= callout.tolerance_mm + 1e-6;
-                let st = if ok {
-                    MetrologyStatus::Pass
+                let (zone, st, ok, zone_de) = if meas_mm + guard_mm <= callout.tolerance_mm + 1e-6 {
+                    (
+                        Iso14253Zone::Conformance,
+                        MetrologyStatus::Pass,
+                        true,
+                        "ISO 14253-1 Konformität (Ist + U <= Tol.)",
+                    )
+                } else if meas_mm - guard_mm > callout.tolerance_mm + 1e-6 {
+                    (
+                        Iso14253Zone::NonConformance,
+                        MetrologyStatus::Fail,
+                        false,
+                        "ISO 14253-1 Nichtkonformität (Ist - U > Tol.)",
+                    )
                 } else {
-                    MetrologyStatus::Fail
+                    (
+                        Iso14253Zone::Indeterminate,
+                        MetrologyStatus::NotVerified,
+                        false,
+                        "ISO 14253-1 Unbestimmt (Guard-Band U überlappt Toleranzgrenze)",
+                    )
                 };
                 let dia_str = entry
                     .radius_mm
@@ -1392,20 +1511,12 @@ fn evaluate_gdt_callout(
                         datum_letters.join(",")
                     )
                 };
-                let cmp = if ok { "<=" } else { ">" };
-                let unc_warn = if unc_um > 0.5 * callout.tolerance_mm * 1000.0 {
-                    format!(
-                        " [Hinweis: Messunsicherheit ±{unc_um:.1} µm (Tessellierung {tess_um:.1} µm) > 50% Toleranz]"
-                    )
-                } else {
-                    String::new()
-                };
                 let sel_note = selection_reason
                     .as_deref()
                     .map(|s| format!(" [{s}]"))
                     .unwrap_or_default();
                 let detail = format!(
-                    "Fläche #{} ({}{}){}{}: {} gemessen {:.4} mm ({:.1} ± {:.1} µm, Tess. {:.1} µm) {} Tol. {:.4} mm (Reserve {:+.4} mm){}",
+                    "Fläche #{} ({}{}){}{}: {} gemessen {:.4} mm ({:.1} µm, u_c={:.1} µm, U(k=2)=±{:.1} µm, Tess. {:.1} µm) vs. Tol. {:.4} mm (Reserve {:+.4} mm) — {}",
                     entry.face_id,
                     face_type_label,
                     dia_str,
@@ -1415,11 +1526,11 @@ fn evaluate_gdt_callout(
                     meas_mm,
                     measured_um,
                     unc_um,
+                    expanded_unc_um,
                     tess_um,
-                    cmp,
                     callout.tolerance_mm,
                     margin,
-                    unc_warn
+                    zone_de
                 );
                 (
                     Some(entry.face_id),
@@ -1429,6 +1540,9 @@ fn evaluate_gdt_callout(
                     ok,
                     unc_um,
                     tess_um,
+                    expanded_unc_um,
+                    guard_mm,
+                    zone,
                     Some(face_type_label),
                     selection_reason.clone(),
                     detail,
@@ -1496,6 +1610,7 @@ fn evaluate_gdt_callout(
             } else {
                 0.0
             };
+            let exp_base_um = 2.0 * base_uncertainty_um;
             (
                 None,
                 0.0,
@@ -1504,6 +1619,9 @@ fn evaluate_gdt_callout(
                 false,
                 base_uncertainty_um,
                 0.0,
+                exp_base_um,
+                exp_base_um * 1e-3,
+                Iso14253Zone::NotApplicable,
                 None,
                 Some(sel_fail_reason),
                 reason,
@@ -1521,6 +1639,9 @@ fn evaluate_gdt_callout(
         passed,
         measurement_uncertainty_um: meas_uncertainty_um,
         tessellation_uncertainty_um: tess_uncertainty_um,
+        expanded_uncertainty_um,
+        guard_band_mm,
+        decision_zone,
         face_id,
         selected_face_type,
         selection_reason: final_selection_reason,
@@ -2588,7 +2709,7 @@ mod tests {
         let boss_coax =
             BrepSolid::make_cylinder(20.0, 20.0, [0.0, 30.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         let coaxial = base.fuse(&boss_coax).unwrap();
-        let mesh_coax = coaxial.tessellate(0.08, 0.2);
+        let mesh_coax = coaxial.tessellate(0.002, 0.03);
 
         let callouts = vec![GdtCallout {
             symbol: GdtSymbol::Runout,
@@ -2610,12 +2731,16 @@ mod tests {
         assert!(rep_coax.overall_passed, "{:?}", rep_coax.gdt_checks);
         assert_eq!(rep_coax.gdt_checks.len(), 1);
         assert!(rep_coax.gdt_checks[0].passed);
+        assert_eq!(
+            rep_coax.gdt_checks[0].decision_zone,
+            Iso14253Zone::Conformance
+        );
 
         // 2. Eccentrically offset boss (+0.5 mm off-axis in +X) -> concentricity ≈ 1000 µm, TIR ≈ 1000 µm -> FAIL 0.05 mm!
         let boss_ecc =
             BrepSolid::make_cylinder(20.0, 20.0, [0.5, 30.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         let eccentric = base.fuse(&boss_ecc).unwrap();
-        let mesh_ecc = eccentric.tessellate(0.08, 0.2);
+        let mesh_ecc = eccentric.tessellate(0.002, 0.03);
         let rep_ecc = inspect_brep_metrology(&eccentric, &mesh_ecc, &datums, &callouts, None);
         assert!(
             (rep_ecc.max_concentricity_um - 1000.0).abs() < 15.0,
@@ -2629,6 +2754,10 @@ mod tests {
         );
         assert!(!rep_ecc.overall_passed);
         assert!(!rep_ecc.gdt_checks[0].passed);
+        assert_eq!(
+            rep_ecc.gdt_checks[0].decision_zone,
+            Iso14253Zone::NonConformance
+        );
         assert!(rep_ecc.gdt_checks[0].measured_mm > 0.95);
     }
 
@@ -2642,7 +2771,7 @@ mod tests {
             true,
         )
         .expect("loft frustum cone");
-        let mesh = cone.tessellate(0.08, 0.2);
+        let mesh = cone.tessellate(0.002, 0.03);
         let callouts = vec![
             GdtCallout {
                 symbol: GdtSymbol::Runout,
@@ -2999,10 +3128,61 @@ mod tests {
 
         assert_eq!(rep_fine.gdt_checks[1].status, MetrologyStatus::Pass);
         assert_eq!(
+            rep_fine.gdt_checks[1].decision_zone,
+            Iso14253Zone::Conformance
+        );
+        assert_eq!(
             rep_fine.gdt_checks[1].selected_face_type.as_deref(),
             Some("Außenzylinder (Zapfen)")
         );
         assert!(rep_fine.gdt_checks[1].selection_reason.is_some());
+
+        // Coarse mesh has U(k=2) >> 20 um tolerance -> ISO 14253-1 MUST classify it as Indeterminate / NotVerified
+        assert_eq!(
+            rep_coarse.gdt_checks[1].decision_zone,
+            Iso14253Zone::Indeterminate,
+            "Coarse mesh with huge tessellation sag must NOT pass ISO 14253-1 guard band: {:?}",
+            rep_coarse.gdt_checks[1]
+        );
+        assert_eq!(
+            rep_coarse.gdt_checks[1].status,
+            MetrologyStatus::NotVerified
+        );
+        assert!(!rep_coarse.gdt_checks[1].passed);
+
+        // Adaptive metrology auto-refines the coarse display mesh so the valid shaft passes cleanly
+        let rep_adaptive =
+            inspect_brep_metrology_adaptive(&shaft, &coarse_mesh, &[], &callouts[1..], None);
+        assert_eq!(
+            rep_adaptive.gdt_checks[0].decision_zone,
+            Iso14253Zone::Conformance
+        );
+        assert_eq!(rep_adaptive.gdt_checks[0].status, MetrologyStatus::Pass);
+
+        // Near-limit eccentricity: boss offset by 0.0095 mm -> TIR ≈ 19 µm vs 20 µm tol with U(k=2) ≈ 3–6 µm
+        // falls strictly inside the ISO 14253-1 indeterminate zone [T - U, T + U] -> NotVerified (never PASS!)
+        let base_gb =
+            BrepSolid::make_cylinder(40.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("base");
+        let boss_gb = BrepSolid::make_cylinder(20.0, 20.0, [0.0095, 30.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("boss_gb");
+        let near_limit = base_gb.fuse(&boss_gb).expect("fuse near_limit");
+        let mesh_gb = near_limit.tessellate(0.003, 0.04);
+        let gb_callout = vec![GdtCallout {
+            symbol: GdtSymbol::Runout,
+            tolerance_mm: 0.020,
+            datum: "A".into(),
+            note: "Zapfen Ø40".into(),
+        }];
+        let rep_gb = inspect_brep_metrology(&near_limit, &mesh_gb, &[], &gb_callout, None);
+        assert_eq!(
+            rep_gb.gdt_checks[0].decision_zone,
+            Iso14253Zone::Indeterminate,
+            "Near-limit TIR (~19 um vs 20 um tol with U={:.1} um) must be Indeterminate: {:?}",
+            rep_gb.gdt_checks[0].expanded_uncertainty_um,
+            rep_gb.gdt_checks[0]
+        );
+        assert_eq!(rep_gb.gdt_checks[0].status, MetrologyStatus::NotVerified);
+        assert!(!rep_gb.gdt_checks[0].passed);
 
         // 2. Per-measurement GUM uncertainty genuinely tracks actual tessellation chordal sag
         let unc_fine = rep_fine.gdt_checks[1].measurement_uncertainty_um;

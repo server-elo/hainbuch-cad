@@ -1345,6 +1345,9 @@ pub struct CalculixExportReport {
     /// Number of strictly verified opposing-normal `*CONTACT PAIR` interfaces emitted.
     #[serde(default)]
     pub contact_pairs_count: usize,
+    /// Total verified 2D projected polygon overlap area across emitted `*CONTACT PAIR` interfaces in `mm²`.
+    #[serde(default)]
+    pub contact_overlap_area_mm2: f64,
     /// Explicit kinematic boundary-condition classification for each meshed body (`Fixed`, `ContactCoupled`, `StabilizedFallback`).
     #[serde(default)]
     pub body_bc_summary: Vec<String>,
@@ -1923,7 +1926,7 @@ pub fn export_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v14.0.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v14.1.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
         work_doc.name
     );
     let _ = writeln!(
@@ -2096,6 +2099,7 @@ pub fn export_calculix_inp(
         omitted_components: Vec::new(),
         export_warnings: Vec::new(),
         contact_pairs_count: 0,
+        contact_overlap_area_mm2: 0.0,
         body_bc_summary: vec![format!(
             "Body 1 ({}): Fixed (N_SPINDLE_FIX, Einzelteil-Deck)",
             work_doc.name
@@ -2126,29 +2130,169 @@ struct DetectedContactPair {
     slave_faces: Vec<Tet4SurfaceFace>,
     adjust_mm: f64,
     min_gap_mm: f64,
+    overlap_area_mm2: f64,
 }
 
-/// Computes the 2D planar bounding radius of a triangular `Tet4SurfaceFace` around its centroid.
-fn face_patch_radius_mm(nodes: &[[f64; 3]], face: &Tet4SurfaceFace) -> f64 {
-    face.node_indices
-        .iter()
-        .filter_map(|&ni| nodes.get(ni))
-        .map(|p| {
-            let dx = p[0] - face.centroid[0];
-            let dy = p[1] - face.centroid[1];
-            let dz = p[2] - face.centroid[2];
-            (dx * dx + dy * dy + dz * dz).sqrt()
-        })
-        .fold(0.0_f64, f64::max)
+/// Projects both triangles onto the master face's local orthonormal tangent plane `(u, v)` and
+/// computes their exact 2D polygon intersection via zero-allocation Sutherland-Hodgman clipping.
+///
+/// Returns `Some((overlap_area_mm2, overlap_fraction))` where `overlap_fraction` is the clipped
+/// area divided by `min(area_master_2d, area_slave_2d)`, or `None` when the projected polygons
+/// are disjoint or touch only along a degenerate edge/vertex.
+fn projected_triangle_overlap_2d(
+    m_pts: [[f64; 3]; 3],
+    m_normal: [f64; 3],
+    m_origin: [f64; 3],
+    s_pts: [[f64; 3]; 3],
+) -> Option<(f64, f64)> {
+    let ref_v = if m_normal[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let d = ref_v[0] * m_normal[0] + ref_v[1] * m_normal[1] + ref_v[2] * m_normal[2];
+    let ux = ref_v[0] - d * m_normal[0];
+    let uy = ref_v[1] - d * m_normal[1];
+    let uz = ref_v[2] - d * m_normal[2];
+    let u_len = (ux * ux + uy * uy + uz * uz).sqrt();
+    if !u_len.is_finite() || u_len < 1e-12 {
+        return None;
+    }
+    let u = [ux / u_len, uy / u_len, uz / u_len];
+    let v = [
+        m_normal[1] * u[2] - m_normal[2] * u[1],
+        m_normal[2] * u[0] - m_normal[0] * u[2],
+        m_normal[0] * u[1] - m_normal[1] * u[0],
+    ];
+
+    let proj = |p: [f64; 3]| -> [f64; 2] {
+        let r = [p[0] - m_origin[0], p[1] - m_origin[1], p[2] - m_origin[2]];
+        [
+            r[0] * u[0] + r[1] * u[1] + r[2] * u[2],
+            r[0] * v[0] + r[1] * v[1] + r[2] * v[2],
+        ]
+    };
+    let mut tm = [proj(m_pts[0]), proj(m_pts[1]), proj(m_pts[2])];
+    let mut ts = [proj(s_pts[0]), proj(s_pts[1]), proj(s_pts[2])];
+
+    // Fast 2D AABB separating-axis rejection
+    let (mut m_min_x, mut m_max_x) = (tm[0][0], tm[0][0]);
+    let (mut m_min_y, mut m_max_y) = (tm[0][1], tm[0][1]);
+    let (mut s_min_x, mut s_max_x) = (ts[0][0], ts[0][0]);
+    let (mut s_min_y, mut s_max_y) = (ts[0][1], ts[0][1]);
+    for k in 1..3 {
+        m_min_x = m_min_x.min(tm[k][0]);
+        m_max_x = m_max_x.max(tm[k][0]);
+        m_min_y = m_min_y.min(tm[k][1]);
+        m_max_y = m_max_y.max(tm[k][1]);
+        s_min_x = s_min_x.min(ts[k][0]);
+        s_max_x = s_max_x.max(ts[k][0]);
+        s_min_y = s_min_y.min(ts[k][1]);
+        s_max_y = s_max_y.max(ts[k][1]);
+    }
+    if m_max_x <= s_min_x || s_max_x <= m_min_x || m_max_y <= s_min_y || s_max_y <= m_min_y {
+        return None;
+    }
+
+    let signed_tri_area = |t: [[f64; 2]; 3]| -> f64 {
+        0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+            - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]))
+    };
+    let mut am = signed_tri_area(tm);
+    if am < 0.0 {
+        tm.swap(1, 2);
+        am = -am;
+    }
+    let mut as_ = signed_tri_area(ts);
+    if as_ < 0.0 {
+        ts.swap(1, 2);
+        as_ = -as_;
+    }
+    if !am.is_finite() || !as_.is_finite() || am <= 1e-8 || as_ <= 1e-8 {
+        return None;
+    }
+
+    // Sutherland-Hodgman clip of subject triangle `ts` against the 3 CCW half-planes of `tm`
+    // (intersection of two triangles is a convex polygon with at most 6 vertices).
+    let mut poly = [[0.0_f64; 2]; 8];
+    poly[0] = ts[0];
+    poly[1] = ts[1];
+    poly[2] = ts[2];
+    let mut n_poly = 3usize;
+    for edge_i in 0..3 {
+        let a = tm[edge_i];
+        let b = tm[(edge_i + 1) % 3];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let edge_dist = |p: [f64; 2]| -> f64 { ex * (p[1] - a[1]) - ey * (p[0] - a[0]) };
+
+        let mut out = [[0.0_f64; 2]; 8];
+        let mut n_out = 0usize;
+        let mut prev = poly[n_poly - 1];
+        let mut prev_d = edge_dist(prev);
+        for &cur in &poly[..n_poly] {
+            let cur_d = edge_dist(cur);
+            let prev_in = prev_d >= -1e-11;
+            let cur_in = cur_d >= -1e-11;
+            if cur_in {
+                if !prev_in {
+                    let denom = prev_d - cur_d;
+                    if denom.abs() > 1e-15 && n_out < out.len() {
+                        let t = (prev_d / denom).clamp(0.0, 1.0);
+                        out[n_out] = [
+                            prev[0] + t * (cur[0] - prev[0]),
+                            prev[1] + t * (cur[1] - prev[1]),
+                        ];
+                        n_out += 1;
+                    }
+                }
+                if n_out < out.len() {
+                    out[n_out] = cur;
+                    n_out += 1;
+                }
+            } else if prev_in {
+                let denom = prev_d - cur_d;
+                if denom.abs() > 1e-15 && n_out < out.len() {
+                    let t = (prev_d / denom).clamp(0.0, 1.0);
+                    out[n_out] = [
+                        prev[0] + t * (cur[0] - prev[0]),
+                        prev[1] + t * (cur[1] - prev[1]),
+                    ];
+                    n_out += 1;
+                }
+            }
+            prev = cur;
+            prev_d = cur_d;
+        }
+        poly = out;
+        n_poly = n_out;
+        if n_poly < 3 {
+            return None;
+        }
+    }
+
+    let mut area2 = 0.0_f64;
+    for i in 0..n_poly {
+        let p = poly[i];
+        let q = poly[(i + 1) % n_poly];
+        area2 += p[0] * q[1] - q[0] * p[1];
+    }
+    let overlap_area = 0.5 * area2.abs();
+    if !overlap_area.is_finite() || overlap_area <= 1e-8 {
+        return None;
+    }
+    let overlap_frac = overlap_area / am.min(as_);
+    Some((overlap_area, overlap_frac))
 }
 
 /// Strict contact-interface detector requiring:
 /// 1) bounded AABB proximity (<= 6 mm),
 /// 2) strictly opposing outward normals (`dot(n_slave, n_master) <= -0.35`, rejecting side walls),
-/// 3) bounded normal gap (<= 5 mm), and
-/// 4) genuine projected 2D overlap on the master face plane.
+/// 3) bounded front-facing normal gap (`-1.5 mm <= signed_n <= 5.0 mm`), and
+/// 4) exact 2D projected triangle-triangle polygon intersection (`Sutherland-Hodgman`) on the
+///    master tangent plane with positive overlap area (`>= 1e-4 mm²`, fraction `>= 1%`).
 ///
-/// Never fabricates contact from non-opposing faces via an unchecked fallback.
+/// Never fabricates contact from non-opposing or horizontally disjoint faces.
 fn find_strict_opposing_contact_pair(
     master: &MeshedAssemblyBody,
     master_body_idx: usize,
@@ -2173,23 +2317,18 @@ fn find_strict_opposing_contact_pair(
 
     const MAX_NORMAL_DOT: f64 = -0.35;
     const MAX_NORMAL_GAP_MM: f64 = 5.0;
+    const MAX_INTERFERENCE_MM: f64 = 1.5;
+    const MIN_OVERLAP_AREA_MM2: f64 = 1e-4;
+    const MIN_OVERLAP_FRACTION: f64 = 0.01;
 
-    let master_radii: Vec<f64> = master
-        .ext_faces
-        .iter()
-        .map(|f| face_patch_radius_mm(&master.nodes, f))
-        .collect();
-    let slave_radii: Vec<f64> = slave
-        .ext_faces
-        .iter()
-        .map(|f| face_patch_radius_mm(&slave.nodes, f))
-        .collect();
-
-    // (slave_idx, master_idx, dist3d, ndot, n_gap)
-    let mut scored: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    // Collect every exact 2D overlapping opposing-normal triangle pair `(si, mi, n_gap, ov_area)`
+    let mut overlaps: Vec<(usize, usize, f64, f64)> = Vec::new();
     for (si, sf) in slave.ext_faces.iter().enumerate() {
-        let rs = slave_radii[si];
-        let mut best_m: Option<(usize, f64, f64, f64)> = None;
+        let s_pts = [
+            slave.nodes[sf.node_indices[0]],
+            slave.nodes[sf.node_indices[1]],
+            slave.nodes[sf.node_indices[2]],
+        ];
         for (mi, mf) in master.ext_faces.iter().enumerate() {
             let ndot = sf.outward_normal[0] * mf.outward_normal[0]
                 + sf.outward_normal[1] * mf.outward_normal[1]
@@ -2202,55 +2341,54 @@ fn find_strict_opposing_contact_pair(
             let dz = sf.centroid[2] - mf.centroid[2];
             let signed_n =
                 dx * mf.outward_normal[0] + dy * mf.outward_normal[1] + dz * mf.outward_normal[2];
+            if !signed_n.is_finite()
+                || signed_n < -MAX_INTERFERENCE_MM
+                || signed_n > MAX_NORMAL_GAP_MM
+            {
+                continue;
+            }
             let n_gap = signed_n.abs();
-            if !n_gap.is_finite() || n_gap > MAX_NORMAL_GAP_MM {
+            let m_pts = [
+                master.nodes[mf.node_indices[0]],
+                master.nodes[mf.node_indices[1]],
+                master.nodes[mf.node_indices[2]],
+            ];
+            let Some((ov_area, ov_frac)) =
+                projected_triangle_overlap_2d(m_pts, mf.outward_normal, mf.centroid, s_pts)
+            else {
                 continue;
+            };
+            if ov_area >= MIN_OVERLAP_AREA_MM2 && ov_frac >= MIN_OVERLAP_FRACTION {
+                overlaps.push((si, mi, n_gap, ov_area));
             }
-            // Project slave centroid onto master face plane and verify tangential overlap
-            let tx = dx - signed_n * mf.outward_normal[0];
-            let ty = dy - signed_n * mf.outward_normal[1];
-            let tz = dz - signed_n * mf.outward_normal[2];
-            let tang_dist = (tx * tx + ty * ty + tz * tz).sqrt();
-            let overlap_limit = master_radii[mi] + rs + 2.5;
-            if tang_dist > overlap_limit {
-                continue;
-            }
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2.is_finite() && best_m.is_none_or(|(_, bd2, _, _)| d2 < bd2) {
-                best_m = Some((mi, d2, ndot, n_gap));
-            }
-        }
-        if let Some((mi, d2, ndot, n_gap)) = best_m {
-            scored.push((si, mi, d2.sqrt(), ndot, n_gap));
         }
     }
 
-    if scored.is_empty() {
+    if overlaps.is_empty() {
         return Err(format!(
-            "Keine gegenüberliegenden überlappenden Kontaktflächen zwischen Körper {} ('{}') und Körper {} ('{}') gefunden (Normalen-Check dot <= {:.2}, Spalt <= {:.1} mm)",
+            "Keine gegenüberliegenden 2D-überlappenden Kontaktflächen zwischen Körper {} ('{}') und Körper {} ('{}') gefunden (Normalen-Check dot <= {:.2}, Spalt <= {:.1} mm)",
             master.body_index, master.name, slave.body_index, slave.name, MAX_NORMAL_DOT, MAX_NORMAL_GAP_MM
         ));
     }
 
-    scored.sort_by(|a, b| a.4.total_cmp(&b.4).then_with(|| a.2.total_cmp(&b.2)));
-    let min_n_gap = scored[0].4;
-    let d_min_3d = scored[0].2;
+    let min_n_gap = overlaps.iter().map(|o| o.2).fold(f64::INFINITY, f64::min);
     let gap_tol = (min_n_gap + 0.50).clamp(0.35, 1.50).min(MAX_NORMAL_GAP_MM);
-    let centroid_tol = (d_min_3d * 1.5 + 5.0).clamp(6.0, 20.0);
 
     let mut master_used: HashSet<usize> = HashSet::new();
     let mut slave_used: HashSet<usize> = HashSet::new();
     let mut master_faces: Vec<Tet4SurfaceFace> = Vec::new();
     let mut slave_faces: Vec<Tet4SurfaceFace> = Vec::new();
+    let mut slave_overlap_acc: HashMap<usize, f64> = HashMap::new();
 
-    for &(si, mi, dist3d, _ndot, n_gap) in &scored {
-        if n_gap <= gap_tol && dist3d <= centroid_tol {
+    for &(si, mi, n_gap, ov_area) in &overlaps {
+        if n_gap <= gap_tol {
             if slave_used.insert(si) {
                 slave_faces.push(slave.ext_faces[si]);
             }
             if master_used.insert(mi) {
                 master_faces.push(master.ext_faces[mi]);
             }
+            *slave_overlap_acc.entry(si).or_insert(0.0) += ov_area;
         }
     }
 
@@ -2261,40 +2399,11 @@ fn find_strict_opposing_contact_pair(
         ));
     }
 
-    // Expand co-planar / co-conical master facets directly under the verified slave patch
-    // strictly enforcing opposing normals + bounded gap + tangential overlap.
-    let expand_tol_sq = centroid_tol.powi(2);
-    for (mi, mf) in master.ext_faces.iter().enumerate() {
-        if master_used.contains(&mi) {
-            continue;
-        }
-        let rm = master_radii[mi];
-        let near = slave_faces.iter().any(|sf| {
-            let ndot = mf.outward_normal[0] * sf.outward_normal[0]
-                + mf.outward_normal[1] * sf.outward_normal[1]
-                + mf.outward_normal[2] * sf.outward_normal[2];
-            if ndot > MAX_NORMAL_DOT {
-                return false;
-            }
-            let dx = sf.centroid[0] - mf.centroid[0];
-            let dy = sf.centroid[1] - mf.centroid[1];
-            let dz = sf.centroid[2] - mf.centroid[2];
-            let signed_n =
-                dx * mf.outward_normal[0] + dy * mf.outward_normal[1] + dz * mf.outward_normal[2];
-            let n_gap = signed_n.abs();
-            if n_gap > gap_tol || (dx * dx + dy * dy + dz * dz) > expand_tol_sq {
-                return false;
-            }
-            let tx = dx - signed_n * mf.outward_normal[0];
-            let ty = dy - signed_n * mf.outward_normal[1];
-            let tz = dz - signed_n * mf.outward_normal[2];
-            let tang_dist = (tx * tx + ty * ty + tz * tz).sqrt();
-            tang_dist <= rm + face_patch_radius_mm(&slave.nodes, sf) + 2.5
-        });
-        if near && master_used.insert(mi) {
-            master_faces.push(*mf);
-        }
-    }
+    // Clamp each slave face's accumulated clipped overlap to its own physical area to avoid double-counting
+    let overlap_area_mm2: f64 = slave_overlap_acc
+        .iter()
+        .map(|(&si, &acc)| acc.min(slave.ext_faces[si].area_mm2))
+        .sum();
 
     // Base ADJUST on the true minimum interface gap (+ small closure margin) so curved cylindrical/
     // conical surfaces are never snapped across >1 mm into artificial initial interpenetration.
@@ -2306,6 +2415,7 @@ fn find_strict_opposing_contact_pair(
         slave_faces,
         adjust_mm,
         min_gap_mm: min_n_gap,
+        overlap_area_mm2,
     })
 }
 
@@ -2860,7 +2970,7 @@ pub fn export_assembly_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v14.0.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v14.1.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
         asm.name
     );
     let _ = writeln!(
@@ -3007,13 +3117,14 @@ pub fn export_assembly_calculix_inp(
             };
             let _ = writeln!(
                 inp,
-                "** Contact Pair #{}: Body {} ('{}') <-> Body {} ('{}'), min_gap={:.3} mm",
+                "** Contact Pair #{}: Body {} ('{}') <-> Body {} ('{}'), min_gap={:.3} mm, overlap_2d={:.1} mm^2",
                 p_idx + 1,
                 bodies[pair.master_body_idx].body_index,
                 bodies[pair.master_body_idx].name,
                 bodies[pair.slave_body_idx].body_index,
                 bodies[pair.slave_body_idx].name,
-                pair.min_gap_mm
+                pair.min_gap_mm,
+                pair.overlap_area_mm2
             );
             let _ = writeln!(inp, "*SURFACE, TYPE=ELEMENT, NAME={m_name}");
             for f in &pair.master_faces {
@@ -3189,6 +3300,8 @@ pub fn export_assembly_calculix_inp(
         .collect::<Vec<_>>()
         .join("+");
 
+    let total_overlap_area_mm2: f64 = contact_pairs.iter().map(|p| p.overlap_area_mm2).sum();
+
     Ok(CalculixExportReport {
         output_path: out_path.to_string_lossy().to_string(),
         node_count: next_node_id - 1,
@@ -3200,6 +3313,7 @@ pub fn export_assembly_calculix_inp(
         omitted_components,
         export_warnings,
         contact_pairs_count: contact_pairs.len(),
+        contact_overlap_area_mm2: total_overlap_area_mm2,
         body_bc_summary,
     })
 }
@@ -5432,6 +5546,12 @@ mod tests {
             rep_stack.contact_pairs_count,
             rep_stack.export_warnings
         );
+        // Analytical contact overlap: Pair 1 (42x42=1764 mm^2) + Pair 2 (34x34=1156 mm^2) = 2920 mm^2
+        assert!(
+            (rep_stack.contact_overlap_area_mm2 - 2920.0).abs() < 120.0,
+            "Expected ~2920 mm^2 total 2D projected contact overlap, got {:.1} mm^2",
+            rep_stack.contact_overlap_area_mm2
+        );
         assert!(
             rep_stack
                 .body_bc_summary
@@ -5463,5 +5583,74 @@ mod tests {
         for ext in ["frd", "dat", "sta", "cvg", "12d", "rout"] {
             let _ = std::fs::remove_file(tmp_stack.with_extension(ext));
         }
+
+        // 3. Horizontally disjoint coplanar blocks separated by only 1.0 mm in X (inside the old
+        //    bounding-circle + 2.5 mm pad heuristic, ZERO true 2D polygon intersection) MUST
+        //    produce ZERO contact pairs!
+        let mut disjoint_asm = AssemblyDocument::empty("HorizontallyDisjointCoplanar");
+        disjoint_asm.add_part_component(
+            "LeftBlock",
+            "B1",
+            make_block("LeftBlock", 40.0, 20.0), // X in [-20, 20], Y in [0, 20]
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        disjoint_asm.add_part_component(
+            "RightOffsetBlock",
+            "B2",
+            make_block("RightOffsetBlock", 40.0, 20.0), // X in [21, 61], Y in [20, 40] -> 1 mm horizontal gap, 0 vertical gap
+            [41.0, 20.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.6, 0.7, 0.8],
+        );
+        let tmp_disj =
+            std::env::temp_dir().join(format!("hainbuch_ccx_disjoint_{}.inp", std::process::id()));
+        let rep_disj = export_assembly_calculix_inp(&disjoint_asm, &lc, &cfg, &tmp_disj)
+            .expect("export horizontally disjoint assembly");
+        let txt_disj = std::fs::read_to_string(&tmp_disj).unwrap();
+        let _ = std::fs::remove_file(&tmp_disj);
+        assert_eq!(
+            rep_disj.contact_pairs_count, 0,
+            "Horizontally disjoint coplanar blocks (1 mm gap in X) must have ZERO 2D polygon overlap contact pairs, got {}",
+            rep_disj.contact_pairs_count
+        );
+        assert_eq!(rep_disj.contact_overlap_area_mm2, 0.0);
+        assert!(!txt_disj.contains("*CONTACT PAIR"));
+
+        // 4. Partially overlapping coplanar blocks (half-overlap 20 x 40 = 800 mm^2) MUST detect
+        //    exactly 1 contact pair with verified 2D projected overlap area ≈ 800 mm^2!
+        let mut partial_asm = AssemblyDocument::empty("HalfOverlapCoplanar");
+        partial_asm.add_part_component(
+            "LowerBlock",
+            "B1",
+            make_block("LowerBlock", 40.0, 20.0), // X in [-20, 20], Y in [0, 20]
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        partial_asm.add_part_component(
+            "HalfShiftedUpper",
+            "B2",
+            make_block("HalfShiftedUpper", 40.0, 20.0), // X in [0, 40], Y in [20, 40] -> exact 20x40=800 mm^2 overlap
+            [20.0, 20.0, 0.0],
+            [0.0, 0.0, 0.0],
+            false,
+            [0.6, 0.7, 0.8],
+        );
+        let tmp_part =
+            std::env::temp_dir().join(format!("hainbuch_ccx_partial_{}.inp", std::process::id()));
+        let rep_part = export_assembly_calculix_inp(&partial_asm, &lc, &cfg, &tmp_part)
+            .expect("export half-overlap assembly");
+        let _ = std::fs::remove_file(&tmp_part);
+        assert_eq!(rep_part.contact_pairs_count, 1);
+        assert!(
+            (rep_part.contact_overlap_area_mm2 - 800.0).abs() < 40.0,
+            "Half-overlapping 40x40 blocks must measure ~800 mm^2 2D polygon overlap, got {:.1} mm^2",
+            rep_part.contact_overlap_area_mm2
+        );
     }
 }

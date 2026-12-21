@@ -893,8 +893,8 @@ pub fn solve_multibody_contact_fem(
     let mut sliding = vec![false; pairs.len()];
     let max_as_iters = match input.contact_mode {
         ContactMode::Bonded => 1,
-        ContactMode::FrictionlessCompressionOnly => 10,
-        ContactMode::FrictionalCompressionOnly { .. } => 16,
+        ContactMode::FrictionlessCompressionOnly => 16,
+        ContactMode::FrictionalCompressionOnly { .. } => 48,
     };
 
     let mut u_vec = vec![0.0_f64; n_dof];
@@ -1018,10 +1018,15 @@ pub fn solve_multibody_contact_fem(
                     let ft_limit = mu * fn_comp;
                     let kt_stick = k_pen * 0.5;
                     let ft_trial = kt_stick * ut_mag;
-                    let (new_kt, is_slip) = if ut_mag > 1e-12 && ft_trial > ft_limit {
+                    let (raw_kt, is_slip) = if ut_mag > 1e-12 && ft_trial > ft_limit {
                         ((ft_limit / ut_mag).clamp(k_stab, kt_stick), true)
                     } else {
                         (kt_stick, false)
+                    };
+                    let new_kt = if is_slip && sliding[pi] {
+                        (0.75 * raw_kt + 0.25 * kt_pair[pi]).clamp(k_stab, kt_stick)
+                    } else {
+                        raw_kt
                     };
                     let rel_diff = (new_kt - kt_pair[pi]).abs() / kt_pair[pi].max(1.0);
                     if is_slip != sliding[pi] || rel_diff > 0.03 {

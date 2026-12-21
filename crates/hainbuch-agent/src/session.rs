@@ -19,7 +19,7 @@ use hainbuch_core::fem::{
 };
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::metrology::{
-    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology,
+    compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
     iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
     BalancingAxis, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
@@ -4785,7 +4785,7 @@ impl AgentSession {
                     Ok(v) => v,
                     Err(e) => return ToolResult::err(e, json!({})),
                 };
-                let report = inspect_brep_metrology(
+                let report = inspect_brep_metrology_adaptive(
                     solid,
                     mesh,
                     &self.doc.pmi_datums,

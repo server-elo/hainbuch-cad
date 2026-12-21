@@ -2015,24 +2015,25 @@ fn parse_openfoam_solver_log(
     }
 
     // Reached 'End' (e.g. endTime) without explicit SIMPLE convergence banner:
-    // verify whether parsed primary residuals actually satisfy fvSolution residualControl.
-    let has_pressure = final_residuals.contains_key("p");
-    let has_velocity = final_residuals.contains_key("Ux")
-        || final_residuals.contains_key("Uy")
-        || final_residuals.contains_key("Uz");
-    let failing_fields: Vec<String> = final_residuals
-        .iter()
-        .filter_map(|(field, &val)| {
-            let limit = residual_targets.get(field).copied().unwrap_or(1.0e-4);
-            if val > limit {
-                Some(format!("{field}={val:.2e} > {limit:.1e}"))
-            } else {
-                None
+    // strictly verify that EVERY configured residualControl field is BOTH present in stdout
+    // AND satisfies its residual target (missing residual fields NEVER count as converged!).
+    let mut missing_fields: Vec<String> = Vec::new();
+    let mut failing_fields: Vec<String> = Vec::new();
+    for (field, &limit) in residual_targets {
+        match final_residuals.get(field) {
+            None => missing_fields.push(field.clone()),
+            Some(&val) if !val.is_finite() || val > limit => {
+                failing_fields.push(format!("{field}={val:.2e} > {limit:.1e}"));
             }
-        })
-        .collect();
+            Some(_) => {}
+        }
+    }
 
-    if iterations > 0 && has_pressure && has_velocity && failing_fields.is_empty() {
+    if iterations > 0
+        && !residual_targets.is_empty()
+        && missing_fields.is_empty()
+        && failing_fields.is_empty()
+    {
         OpenFoamLogAnalysis {
             completed: true,
             converged: true,
@@ -2040,14 +2041,28 @@ fn parse_openfoam_solver_log(
             iterations,
             final_residuals,
             termination_reason: format!(
-                "Completed at iteration {iterations} with all tracked residuals below residualControl targets"
+                "Completed at iteration {iterations} with all {} residualControl fields below targets",
+                residual_targets.len()
             ),
         }
     } else {
-        let detail = if failing_fields.is_empty() {
-            "no verified pressure/velocity residual history below residualControl".to_string()
+        let mut reasons: Vec<String> = Vec::new();
+        if iterations == 0 {
+            reasons.push("0 solver iterations parsed".to_string());
+        }
+        if !missing_fields.is_empty() {
+            reasons.push(format!(
+                "missing residualControl fields [{}]",
+                missing_fields.join(", ")
+            ));
+        }
+        if !failing_fields.is_empty() {
+            reasons.push(failing_fields.join(", "));
+        }
+        let detail = if reasons.is_empty() {
+            "residualControl criteria not satisfied".to_string()
         } else {
-            failing_fields.join(", ")
+            reasons.join("; ")
         };
         OpenFoamLogAnalysis {
             completed: true,
@@ -2672,17 +2687,39 @@ End
         assert_eq!(r_conv.status, OpenFoamConvergenceStatus::Converged);
         assert_eq!(r_conv.iterations, 187);
 
-        // 3. Reached End with ALL primary residuals strictly below residualControl -> Converged
+        // 3. Reached End with ALL configured residualControl fields (p, Ux, Uy, Uz, k, omega) strictly below targets -> Converged
         let residual_ok_log = "\
+Time = 250
+smoothSolver:  Solving for Ux, Initial residual = 2.0e-05, Final residual = 1.0e-06, No Iterations 2
+smoothSolver:  Solving for Uy, Initial residual = 3.0e-05, Final residual = 1.0e-06, No Iterations 2
+smoothSolver:  Solving for Uz, Initial residual = 1.5e-05, Final residual = 1.0e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 5.0e-05, Final residual = 2.0e-06, No Iterations 4
+smoothSolver:  Solving for k, Initial residual = 4.0e-05, Final residual = 2.0e-06, No Iterations 2
+smoothSolver:  Solving for omega, Initial residual = 6.0e-05, Final residual = 3.0e-06, No Iterations 2
+End
+";
+        let r_res_ok = parse_openfoam_solver_log(residual_ok_log, 0, &targets);
+        assert!(r_res_ok.completed && r_res_ok.converged);
+        assert_eq!(r_res_ok.status, OpenFoamConvergenceStatus::Converged);
+
+        // 3b. Missing configured residualControl fields (e.g. Uz, k, omega absent) MUST NOT pass as converged!
+        let missing_fields_log = "\
 Time = 250
 smoothSolver:  Solving for Ux, Initial residual = 2.0e-05, Final residual = 1.0e-06, No Iterations 2
 smoothSolver:  Solving for Uy, Initial residual = 3.0e-05, Final residual = 1.0e-06, No Iterations 2
 GAMG:  Solving for p, Initial residual = 5.0e-05, Final residual = 2.0e-06, No Iterations 4
 End
 ";
-        let r_res_ok = parse_openfoam_solver_log(residual_ok_log, 0, &targets);
-        assert!(r_res_ok.completed && r_res_ok.converged);
-        assert_eq!(r_res_ok.status, OpenFoamConvergenceStatus::Converged);
+        let r_missing = parse_openfoam_solver_log(missing_fields_log, 0, &targets);
+        assert!(r_missing.completed && !r_missing.converged);
+        assert_eq!(r_missing.status, OpenFoamConvergenceStatus::NotConverged);
+        assert!(
+            r_missing.termination_reason.contains("Uz")
+                && r_missing.termination_reason.contains("k")
+                && r_missing.termination_reason.contains("omega"),
+            "Missing fields must be explicitly named in termination_reason: {}",
+            r_missing.termination_reason
+        );
 
         // 4. Bare 'End' without any solver iterations/residuals -> completed=true, converged=false (NotConverged)
         let bare_end = "End\n";

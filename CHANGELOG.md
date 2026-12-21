@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v14.1.0] - 2026-12-21
+
+### Neu in v14.1.0 — ISO 14253-1 Guard-Band Metrologie, Exakte 2D-Polygon-Kontaktüberlappung, Strikte OpenFOAM-Vollfeld-Konvergenz, Thermik-Energiebilanz-Abnahmegrenzen & Unabhängige Physik-Cross-Verification (`bench30`)
+- **ISO 14253-1:2017 Guard-Band-Entscheidungsregel & Adaptive Metrologie (`crates/hainbuch-core/src/metrology.rs`, `verify.rs`, `optimizer.rs`, `hainbuch-agent`, `hainbuch-app`)**:
+  - Neue `Iso14253Zone` (`CONFORMANCE`, `INDETERMINATE`, `NON_CONFORMANCE`, `NOT_APPLICABLE`) sowie `expanded_uncertainty_um` ($U = 2 \cdot u_c$) und `guard_band_mm` pro `GdtVerificationItem`.
+  - Strikte Anwendung der ISO-14253-1-Guard-Band-Regel: `PASS` nur bei $\text{Ist} + U \le \text{Tol.}$, `FAIL` bei $\text{Ist} - U > \text{Tol.}$, und explizites `Indeterminate` (`NOT_VERIFIED`) sobald das Unsicherheitsband die Toleranzgrenze überlappt oder ein zu grobes Netz verwendet wird.
+  - Neue `inspect_brep_metrology_adaptive(...)` für Produktions-Pipelines (`verify.rs`, `optimizer.rs`, MCP `cad_measure`, Messlabor- & DimXpert-UI), die gekrümmte Flächen automatisch auf metrologische Sehnenabweichung ($\le 10\,\%$ der engsten Toleranz) verfeinert, während `inspect_brep_metrology(...)` das übergebene Netz unverfälscht prüft.
+- **Exakte 2D-Sutherland-Hodgman-Polygonüberlappung in der CalculiX-Kontakterkennung (`crates/hainbuch-core/src/tolerance_scan.rs`)**:
+  - Ersetzt die alte Bounding-Circle-Heuristik (`r_m + r_s + 2.5 mm`) durch exakte Projektion jedes Master-/Slave-Dreieckspaares in die lokale Orthonormal-Tangentialebene `(u, v)` und allokationsfreies 2D-Sutherland-Hodgman-Polygon-Clipping mit Berechnung von exakter Überlappungsfläche (`contact_overlap_area_mm2`) und Flächenanteil ($\ge 1\,\%$).
+  - Verifiziert per Unit-Test: 1 mm horizontal versetzte koplanare Blöcke liefern `0` Kontaktpaare (`0.0 mm²`), halb überlappende Blöcke messen exakt die analytische Kontaktfläche (`~800 mm²`), und 3-Körper-Stapel sowie das 4-Körper-Hainbuch-Spannfutter lösen weiterhin live mit CalculiX `ccx` (`exit=0`, `0` Warnungen).
+- **Strikte OpenFOAM-Vollfeld-Konvergenzprüfung (`crates/hainbuch-core/src/openfoam.rs`)**:
+  - `parse_openfoam_solver_log` verlangt beim regulären Solver-Ende (`End` ohne `SIMPLE solution converged`), dass **sämtliche** konfigurierten `fvSolution`-Residualfelder (`p`, `Ux`, `Uy`, `Uz`, `k`, `omega`) vorhanden, endlich und unter ihrem jeweiligen Zielwert liegen — fehlende Felder führen niemals zu `Converged`, sondern werden explizit als `NotConverged` ausgewiesen.
+- **Explizite Thermik-FEM-Energiebilanz-Abnahmegrenzen (`crates/hainbuch-core/src/fem_physics.rs`, `verify.rs`)**:
+  - Neues `ThermalBalanceStatus` (`BALANCED <= 1%`, `WARNING <= 5%`, `IMBALANCED > 5%`) mit `classify_thermal_balance`, `energy_balance_passed`, skalenabhängiger Isotherm-Rundungsschwelle (`K * T ~ 0`) und direkter Durchreichung in `verify_part_engineering`; bei Verletzung (`> 5%`) bricht `solve_steady_state_thermal` explizit mit Fehler ab.
+  - Gedämpfte Coulomb-Sekanten-Konvergenz (`max_as_iters = 48`, Dämpfung `0.75 / 0.25`) in `solve_multibody_contact_fem` für zuverlässige Konvergenz bei partiellem Mikroschlupf.
+- **Unabhängige Physik-Cross-Verification (`bench30_v14_independent_physics_cross_verification` in `crates/hainbuch-core/tests/engineering_benchmarks.rs`)**:
+  - 5-Säulen-Referenzbenchmark: (1) Interner 3D-`Tet4`-FEM-Solver vs. externes Live-CalculiX (`ccx`) auf identischem `C3D4`-Netz (`< 0.5%` Verschiebungsabweichung) + analytischer Zugstab, (2) exakte 1D-Fourier-Leitung & Robin-Konvektion mit Erster-Hauptsatz-Bilanz `< 1e-6`, (3) geschlossene analytische 3D-Total-Lagrangian-`NLGEOM`-Großverformung ($\lambda = 1.15$, `< 0.2%`), (4) analytischer 2-Körper-Kontaktdruck & Coulomb-Haft-/Gleit-Nachweis und (5) ISO-14253-1-3-Zonen-GD&T-Verifikation.
+
+---
+
 ## [v14.0.0] - 2026-12-21
 
 ### Neu in v14.0.0 — Engineering Reliability: Gehärteter FEM-Kern, Transaktionaler Sketch-Solver, C++17 OCCT FFI-Sicherheit, GUM-Metrologie, All-Pair Multi-Body CalculiX, OpenFOAM-Konvergenztrennung & Gehärteter Optimizer/MCP
