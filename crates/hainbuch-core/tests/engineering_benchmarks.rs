@@ -4152,6 +4152,7 @@ fn bench31_v15_industrial_reliability_and_precision_engines() {
             target_energy_rel_pct: 25.0,
             target_stress_rel_pct: 30.0,
             probe_points_mm: vec![[0.0, 10.0, 0.0]],
+            ..Default::default()
         },
         None,
         &active_ctx,
@@ -4186,7 +4187,8 @@ fn bench31_v15_industrial_reliability_and_precision_engines() {
         "{}",
         clamp_ok.summary_de
     );
-    assert!(clamp_ok.max_safe_rpm > 6_000.0);
+    assert!(clamp_ok.estimated_grip_limit_rpm > 6_000.0);
+    assert!(clamp_ok.operating_envelope.has_valid_window);
     assert!(clamp_ok.operating_point.workpiece_bore_collapse_um > 0.0);
     assert!(
         clamp_ok
@@ -4284,4 +4286,224 @@ fn bench31_v15_industrial_reliability_and_precision_engines() {
     let cmm = inspect_cmm_point_cloud(&build0.mesh, &meas_pts, 0.03, true, 25);
     assert_eq!(cmm.status, MetrologyStatus::Pass);
     assert!(cmm.rms_deviation_um < 2.0);
+}
+
+#[test]
+fn bench32_v15_1_numerical_correctness_regression_suite() {
+    use hainbuch_core::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
+    use hainbuch_core::engineering::{
+        evaluate_coupled_engineering_envelope, evaluate_upper_limit, EngineeringScenario, Rpm,
+        VerificationVerdict,
+    };
+    use hainbuch_core::fem::{
+        relative_change_pct, run_adaptive_mesh_convergence, AdaptiveConvergenceConfig,
+        ConvergenceVerdict, FemConfig, FemMesherKind,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_core::metrology::{
+        run_3d_tolerance_monte_carlo, BalancingAxis, MonteCarlo3DConfig, Tolerance3DKind,
+        Tolerance3DSource,
+    };
+    use hainbuch_core::rotordynamics::{
+        compute_campbell_diagram, find_bidirectional_crossings, CampbellConfig,
+    };
+    use hainbuch_core::wall_thickness::{
+        analyze_wall_thickness, analyze_wall_thickness_with_brep, ThicknessSample,
+        WallThicknessStatus,
+    };
+    use hainbuch_core::PartDocument;
+    use hainbuch_kernel::BrepSolid;
+
+    // Regression 1: FEM value drops 100.0 -> 0.0 MUST report 100% change (NEVER false 0% convergence!)
+    let rel_drop = relative_change_pct(100.0, 0.0, 1e-9).expect("finite drop");
+    assert!((rel_drop - 100.0).abs() < 1e-9, "got {rel_drop}");
+    assert!(relative_change_pct(f64::NAN, 10.0, 1e-9).is_none());
+
+    // Regression 2: Missing / out-of-domain FEM stress probe MUST return ConvergenceVerdict::NotVerified
+    let bar = BrepSolid::make_box([40.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("bar");
+    let bar_mesh = bar.tessellate(0.25, 0.3);
+    let bar_mp = bar.mass_properties();
+    let ctx = JobContext::new();
+    let probe_missing = run_adaptive_mesh_convergence(
+        &bar,
+        &bar_mesh,
+        &bar_mp,
+        &FemConfig {
+            mesher: FemMesherKind::VoxelHex8,
+            force_n: [0.0, -250.0, 0.0],
+            ..Default::default()
+        },
+        &AdaptiveConvergenceConfig {
+            start_resolution: 5,
+            max_resolution: 7,
+            resolution_step: 2,
+            probe_points_mm: vec![[999.0, 999.0, 999.0]], // Far outside solid!
+            ..Default::default()
+        },
+        None,
+        &ctx,
+    );
+    assert_eq!(probe_missing.verdict, ConvergenceVerdict::NotVerified);
+    assert_eq!(probe_missing.steps[0].probe_von_mises_mpa[0], None);
+
+    // Regression 3: Unmeasured wall-thickness vertices stay Unmeasured / None (NEVER mean!)
+    let mut partial_mesh = bar_mesh.clone();
+    let base_v = partial_mesh.positions.len() as u32;
+    partial_mesh.positions.push([500.0, 0.0, 0.0]);
+    partial_mesh.positions.push([600.0, 0.0, 0.0]);
+    partial_mesh.positions.push([500.0, 0.0, 100.0]);
+    partial_mesh
+        .normals
+        .extend_from_slice(&[[0.0, 1.0, 0.0]; 3]);
+    partial_mesh.vert_face_ids.extend_from_slice(&[99, 99, 99]);
+    partial_mesh
+        .indices
+        .extend_from_slice(&[base_v, base_v + 1, base_v + 2]);
+    let wt_unmeas = analyze_wall_thickness(&partial_mesh, 2.0);
+    assert_eq!(wt_unmeas.unmeasured_vertex_count, 3);
+    assert_eq!(
+        wt_unmeas.vertex_samples[base_v as usize],
+        ThicknessSample::Unmeasured
+    );
+    assert_eq!(wt_unmeas.vertex_thickness_mm[base_v as usize], None);
+    assert_eq!(wt_unmeas.status, WallThicknessStatus::NotVerified);
+
+    // Regression 4: Thin 1.5 mm ligament between two parallel Ø10 mm bores MUST be caught as Fail
+    let block = BrepSolid::make_box([50.0, 20.0, 30.0], [-25.0, 0.0, -15.0]).expect("block");
+    let hole1 = BrepSolid::make_cylinder(5.0, 25.0, [-5.75, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let hole2 = BrepSolid::make_cylinder(5.0, 25.0, [5.75, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let twin = block.cut(&hole1).unwrap().cut(&hole2).unwrap();
+    let wt_lig = analyze_wall_thickness_with_brep(&twin, &twin.tessellate(0.15, 0.25), 2.5);
+    assert_eq!(wt_lig.status, WallThicknessStatus::Fail);
+    assert!((wt_lig.min_thickness_mm - 1.5).abs() < 0.05);
+
+    // Regression 5: Operating RPM above manufacturer nameplate limit MUST block release approval
+    let clamp_mfg = analyze_clamping_system(&ClampingSystemConfig {
+        axial_draw_force_n: 45_000.0,
+        workpiece_friction_mu: 0.25,
+        cutting_torque_nm: 60.0,
+        operating_rpm: 7_500.0,
+        manufacturer_max_rpm: Some(6_000.0),
+        max_rpm: 10_000.0,
+        ..Default::default()
+    })
+    .expect("clamping mfg limit");
+    assert_eq!(clamp_mfg.verdict, ClampingVerdict::Fail);
+    assert!(!clamp_mfg.passed);
+    assert!(clamp_mfg.operating_envelope.manufacturer_limit_exceeded);
+    assert_eq!(
+        clamp_mfg.operating_envelope.max_safe_envelope_rpm,
+        Some(6_000.0)
+    );
+
+    // Regression 6: Reverse-direction (- -> +) and tangential resonance crossings are detected
+    let rev_cross = find_bidirectional_crossings(|rpm| rpm - 4_500.0, 0.0, 10_000.0, 200);
+    assert_eq!(rev_cross.len(), 1);
+    assert!((rev_cross[0] - 4_500.0).abs() < 1e-2);
+
+    // Regression 7: No resonance inside search window MUST NOT fabricate 100% separation margin
+    let stiff_cyl = BrepSolid::make_cylinder(40.0, 50.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let cb_stiff = compute_campbell_diagram(
+        &stiff_cyl.mass_properties(),
+        &stiff_cyl.inertia_tensor(),
+        7.85,
+        &CampbellConfig {
+            spin_axis: BalancingAxis::Y,
+            operating_rpm: 2_500.0,
+            max_rpm: 6_000.0,
+            bearing_stiffness_n_mm: 5_000_000.0,
+            bearing_span_mm: 120.0,
+            overhang_mm: 10.0,
+            ..Default::default()
+        },
+    );
+    assert!(cb_stiff.nearest_critical_rpm.is_none());
+    assert!(cb_stiff.separation_margin_pct.is_none());
+
+    // Regression 8: 50,000 Monte-Carlo samples with 0 rejects -> 95% upper bound ≈ 59.91 ppm (never 0 ppm guarantee!)
+    let mc_zero_def = run_3d_tolerance_monte_carlo(&MonteCarlo3DConfig {
+        sources: vec![Tolerance3DSource {
+            name: "Spindel".into(),
+            kind: Tolerance3DKind::RadialEccentricity,
+            tol_3sigma_um: 2.0,
+            reference_length_mm: 40.0,
+            process_cpk: 1.33,
+        }],
+        eval_overhang_mm: 40.0,
+        target_max_tir_um: 50.0,
+        min_required_cpk: 1.0,
+        sample_count: 50_000,
+        seed: 151,
+    });
+    assert_eq!(mc_zero_def.observed_reject_count, 0);
+    assert_eq!(mc_zero_def.reject_ppm, 0.0);
+    assert!(
+        (mc_zero_def.reject_ppm_upper_95 - 59.914).abs() < 0.05,
+        "Expected 1-0.05^(1/50000) = 59.91 ppm, got {:.3}",
+        mc_zero_def.reject_ppm_upper_95
+    );
+
+    // Regression 9: AngularTilt with zero overhang (eval_overhang_mm == 0.0) MUST produce 0.0 um contribution
+    let mc_zero_arm = run_3d_tolerance_monte_carlo(&MonteCarlo3DConfig {
+        sources: vec![Tolerance3DSource {
+            name: "Kegelwinkel".into(),
+            kind: Tolerance3DKind::AngularTilt,
+            tol_3sigma_um: 10.0,
+            reference_length_mm: 40.0,
+            process_cpk: 1.0,
+        }],
+        eval_overhang_mm: 0.0,
+        target_max_tir_um: 10.0,
+        min_required_cpk: 1.0,
+        sample_count: 1_000,
+        seed: 7,
+    });
+    assert_eq!(mc_zero_arm.mean_tir_um, 0.0);
+    assert_eq!(mc_zero_arm.max_tir_um, 0.0);
+
+    // Regression 10: FEM mesh exceeding pre-solve RAM/DOF budget MUST abort cleanly BEFORE solver runs!
+    let ram_abort = run_adaptive_mesh_convergence(
+        &bar,
+        &bar_mesh,
+        &bar_mp,
+        &FemConfig {
+            mesher: FemMesherKind::VoxelHex8,
+            force_n: [0.0, -250.0, 0.0],
+            ..Default::default()
+        },
+        &AdaptiveConvergenceConfig {
+            start_resolution: 18,
+            max_resolution: 20,
+            resolution_step: 2,
+            max_dofs: 100_000,
+            max_memory_bytes: 1_048_576, // 1 MiB cap (< ~2.2 MiB est.) -> trips BEFORE running first solve!
+            ..Default::default()
+        },
+        None,
+        &ctx,
+    );
+    assert_eq!(ram_abort.verdict, ConvergenceVerdict::BudgetExhausted);
+    assert!(
+        ram_abort.steps.is_empty(),
+        "Pre-solve RAM check must abort BEFORE executing the solver (got {} steps)",
+        ram_abort.steps.len()
+    );
+
+    // Bonus: Coupled EngineeringScenario + conservative ISO 14253-1 guard-band gate
+    assert_eq!(
+        evaluate_upper_limit(8.0, 3.0, 10.0),
+        VerificationVerdict::NotVerified
+    );
+    let flange = PartDocument::sample_hainbuch_flange();
+    let fbuild = flange.rebuild(0.2);
+    let coupled = evaluate_coupled_engineering_envelope(
+        &flange,
+        &fbuild,
+        &EngineeringScenario {
+            operating_rpm: Rpm(6_000.0),
+            manufacturer_max_rpm: Some(Rpm(8_000.0)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(coupled.overall_verdict, VerificationVerdict::Pass);
 }

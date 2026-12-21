@@ -11,6 +11,7 @@ pub mod diff;
 pub mod disk_cache;
 pub mod document;
 pub mod drawing;
+pub mod engineering;
 pub mod eval;
 pub(crate) mod eval_profiles;
 pub mod export_3mf;

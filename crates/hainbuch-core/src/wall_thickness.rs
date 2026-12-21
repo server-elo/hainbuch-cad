@@ -11,8 +11,9 @@
 //! - Spatially clustered critical thin-wall `hotspots` with 3D coordinates and B-Rep `face_id`,
 //! - Explicit 3-state verification verdict (`Pass`, `Fail`, `NotVerified`).
 
-use hainbuch_kernel::RenderMesh;
+use hainbuch_kernel::{BrepSolid, RenderMesh};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Explicit 3-state verification verdict for wall-thickness analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,14 @@ pub enum WallThicknessStatus {
     Pass,
     Fail,
     NotVerified,
+}
+
+/// Explicit per-vertex measurement state: unmeasured vertices are NEVER silently replaced with a mean.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ThicknessSample {
+    Measured { value_mm: f64, uncertainty_mm: f64 },
+    Unmeasured,
+    InvalidGeometry,
 }
 
 /// A spatially clustered thin-wall / minimum-ligament critical location.
@@ -42,15 +51,38 @@ pub struct WallThicknessReport {
     pub p05_thickness_mm: f64,
     pub mean_thickness_mm: f64,
     pub max_thickness_mm: f64,
+    /// Estimated geometric discretization uncertainty (chordal sag + f32 precision) in mm.
+    #[serde(default)]
+    pub uncertainty_mm: f64,
+    /// `true` when Stage-2 exact B-Rep analytical ligament & fine-deflection verification was applied.
+    #[serde(default)]
+    pub brep_verified: bool,
     pub thin_area_mm2: f64,
     pub total_measured_area_mm2: f64,
     pub thin_area_pct: f64,
+    #[serde(default)]
+    pub total_triangles: usize,
     pub sampled_triangles: usize,
     pub measured_triangles: usize,
+    /// Percentage of valid mesh triangles evaluated (`sampled / total * 100`).
+    #[serde(default)]
+    pub sampling_coverage_pct: f64,
+    /// Percentage of sampled triangles yielding a valid opposing-wall hit (`measured / sampled * 100`).
+    #[serde(default)]
+    pub measurement_coverage_pct: f64,
+    /// Percentage of total surface area covered by valid measurements (`measured_area / total_area * 100`).
+    #[serde(default)]
+    pub area_coverage_pct: f64,
+    /// Count of vertices without any measured opposing-wall ray hit (explicitly `Unmeasured`, never interpolated).
+    #[serde(default)]
+    pub unmeasured_vertex_count: usize,
     pub thin_region_count: usize,
     pub hotspots: Vec<ThinWallHotspot>,
-    /// Per-vertex local wall thickness in mm (same length as `mesh.positions`, ready for 3D heatmap).
-    pub vertex_thickness_mm: Vec<f32>,
+    /// Explicit per-vertex measurement status (`Measured { value_mm, uncertainty_mm } | Unmeasured | InvalidGeometry`).
+    #[serde(default)]
+    pub vertex_samples: Vec<ThicknessSample>,
+    /// Per-vertex local wall thickness in mm (`None` for unmeasured vertices — NEVER filled with mean!).
+    pub vertex_thickness_mm: Vec<Option<f32>>,
     pub warnings: Vec<String>,
     pub summary_de: String,
 }
@@ -291,7 +323,54 @@ impl UniformTriGrid {
     }
 }
 
+fn empty_not_verified_report(
+    n_verts: usize,
+    min_allowed_mm: f64,
+    total_triangles: usize,
+    sampled_triangles: usize,
+    warning: String,
+    summary_de: String,
+    sample_kind: ThicknessSample,
+) -> WallThicknessReport {
+    WallThicknessReport {
+        status: WallThicknessStatus::NotVerified,
+        passed: false,
+        min_allowed_mm: if min_allowed_mm.is_finite() {
+            min_allowed_mm
+        } else {
+            0.0
+        },
+        min_thickness_mm: 0.0,
+        p05_thickness_mm: 0.0,
+        mean_thickness_mm: 0.0,
+        max_thickness_mm: 0.0,
+        uncertainty_mm: 0.0,
+        brep_verified: false,
+        thin_area_mm2: 0.0,
+        total_measured_area_mm2: 0.0,
+        thin_area_pct: 0.0,
+        total_triangles,
+        sampled_triangles,
+        measured_triangles: 0,
+        sampling_coverage_pct: 0.0,
+        measurement_coverage_pct: 0.0,
+        area_coverage_pct: 0.0,
+        unmeasured_vertex_count: n_verts,
+        thin_region_count: 0,
+        hotspots: Vec::new(),
+        vertex_samples: vec![sample_kind; n_verts],
+        vertex_thickness_mm: vec![None; n_verts],
+        warnings: vec![warning],
+        summary_de,
+    }
+}
+
 /// Computes a full 3D local wall-thickness and minimum-ligament map over `mesh`.
+///
+/// Unmeasured vertices remain explicitly [`ThicknessSample::Unmeasured`] (`None` in
+/// `vertex_thickness_mm`) and are NEVER replaced with `mean_thickness_mm`. Global `Pass`
+/// requires complete sampling coverage (`>= 99%`), surface area coverage (`>= 80%`), and
+/// conservative clearance above discretization uncertainty.
 pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThicknessReport {
     let n_verts = mesh.positions.len();
     if !min_allowed_mm.is_finite()
@@ -299,32 +378,16 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
         || n_verts < 4
         || mesh.indices.len() < 12
     {
-        return WallThicknessReport {
-            status: WallThicknessStatus::NotVerified,
-            passed: false,
-            min_allowed_mm: if min_allowed_mm.is_finite() {
-                min_allowed_mm
-            } else {
-                0.0
-            },
-            min_thickness_mm: 0.0,
-            p05_thickness_mm: 0.0,
-            mean_thickness_mm: 0.0,
-            max_thickness_mm: 0.0,
-            thin_area_mm2: 0.0,
-            total_measured_area_mm2: 0.0,
-            thin_area_pct: 0.0,
-            sampled_triangles: 0,
-            measured_triangles: 0,
-            thin_region_count: 0,
-            hotspots: Vec::new(),
-            vertex_thickness_mm: vec![0.0; n_verts],
-            warnings: vec![
-                "Wandstaerkenanalyse nicht verifizierbar: unzureichendes 3D-Netz oder ungueltiger Grenzwert."
-                    .into(),
-            ],
-            summary_de: "NOT_VERIFIED: Ungueltige Eingabe oder leeres 3D-Netz.".into(),
-        };
+        return empty_not_verified_report(
+            n_verts,
+            min_allowed_mm,
+            mesh.indices.len() / 3,
+            0,
+            "Wandstaerkenanalyse nicht verifizierbar: unzureichendes 3D-Netz oder ungueltiger Grenzwert."
+                .into(),
+            "NOT_VERIFIED: Ungueltige Eingabe oder leeres 3D-Netz.".into(),
+            ThicknessSample::InvalidGeometry,
+        );
     }
 
     // Build triangle geometry list with exact face normals & face IDs
@@ -332,6 +395,7 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
     let mut tris = Vec::with_capacity(n_tris);
     let mut bmin = [f64::INFINITY; 3];
     let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut total_mesh_area_mm2 = 0.0_f64;
 
     for t in 0..n_tris {
         let i0 = mesh.indices[t * 3] as usize;
@@ -363,6 +427,8 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
                 bmax[k] = bmax[k].max(v[k]);
             }
         }
+        let area = 0.5 * len;
+        total_mesh_area_mm2 += area;
         let face_id = mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
         tris.push(TriGeom {
             v0,
@@ -370,42 +436,108 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
             v2,
             centroid,
             normal,
-            area: 0.5 * len,
+            area,
             face_id,
             idx: [i0, i1, i2],
         });
     }
 
     if tris.len() < 4 {
-        return WallThicknessReport {
-            status: WallThicknessStatus::NotVerified,
-            passed: false,
+        return empty_not_verified_report(
+            n_verts,
             min_allowed_mm,
-            min_thickness_mm: 0.0,
-            p05_thickness_mm: 0.0,
-            mean_thickness_mm: 0.0,
-            max_thickness_mm: 0.0,
-            thin_area_mm2: 0.0,
-            total_measured_area_mm2: 0.0,
-            thin_area_pct: 0.0,
-            sampled_triangles: tris.len(),
-            measured_triangles: 0,
-            thin_region_count: 0,
-            hotspots: Vec::new(),
-            vertex_thickness_mm: vec![0.0; n_verts],
-            warnings: vec!["Weniger als 4 gueltige Dreiecke im Netz.".into()],
-            summary_de: "NOT_VERIFIED: Degeneriertes 3D-Netz.".into(),
-        };
+            tris.len(),
+            tris.len(),
+            "Weniger als 4 gueltige Dreiecke im Netz.".into(),
+            "NOT_VERIFIED: Degeneriertes 3D-Netz.".into(),
+            ThicknessSample::InvalidGeometry,
+        );
     }
 
     let diag = norm3(sub3(bmax, bmin)).max(1.0);
     let grid = UniformTriGrid::build(&tris, bmin, bmax);
     let ray_eps = (diag * 1e-5).clamp(1e-5, 5e-3);
-    // Stride sampling only on ultra-dense meshes (> 16,000 tris) to guarantee snappy latency
-    let stride = (tris.len() / 16_000).max(1);
+
+    // Measure actual geometric chordal sag directly from curved-face triangle edges rather than
+    // guessing facet counts, combined with f32 coordinate quantization precision.
+    let mut est_chord_sag_mm = (diag * 1e-5).max(1e-4);
+    let mut face_by_id: HashMap<u32, usize> = HashMap::with_capacity(mesh.faces.len());
+    for (idx, f) in mesh.faces.iter().enumerate() {
+        face_by_id.insert(f.id, idx);
+    }
+    let dist_to_axis = |p: [f64; 3], orig: [f64; 3], ax: [f64; 3]| -> f64 {
+        let d = sub3(p, orig);
+        let proj = dot3(d, ax);
+        let perp = [
+            d[0] - ax[0] * proj,
+            d[1] - ax[1] * proj,
+            d[2] - ax[2] * proj,
+        ];
+        norm3(perp)
+    };
+    for tri in &tris {
+        let Some(&fi) = face_by_id.get(&tri.face_id) else {
+            continue;
+        };
+        let f = &mesh.faces[fi];
+        if f.is_planar || !f.radius_mm.is_finite() || f.radius_mm <= 0.2 {
+            continue;
+        }
+        let r_nom = f.radius_mm;
+        if f.is_cylindrical {
+            let orig = [
+                f64::from(f.axis_origin[0]),
+                f64::from(f.axis_origin[1]),
+                f64::from(f.axis_origin[2]),
+            ];
+            let dir = [
+                f64::from(f.normal[0]),
+                f64::from(f.normal[1]),
+                f64::from(f.normal[2]),
+            ];
+            let dn = norm3(dir);
+            if dn > 1e-9 {
+                let ax = [dir[0] / dn, dir[1] / dn, dir[2] / dn];
+                for (a, b) in [(tri.v0, tri.v1), (tri.v1, tri.v2), (tri.v2, tri.v0)] {
+                    let mid = [
+                        0.5 * (a[0] + b[0]),
+                        0.5 * (a[1] + b[1]),
+                        0.5 * (a[2] + b[2]),
+                    ];
+                    let rm = dist_to_axis(mid, orig, ax);
+                    let sag = (r_nom - rm).abs();
+                    if sag.is_finite() && sag < r_nom * 0.25 {
+                        est_chord_sag_mm = est_chord_sag_mm.max(sag);
+                    }
+                }
+            }
+        } else {
+            // Non-cylindrical curved faces (fillets, cones, tori): bound sag from shortest chord edge
+            let e0 = norm3(sub3(tri.v1, tri.v0));
+            let e1 = norm3(sub3(tri.v2, tri.v1));
+            let e2 = norm3(sub3(tri.v0, tri.v2));
+            let chord = e0.min(e1).min(e2);
+            let half_c = (0.5 * chord).min(r_nom * 0.9);
+            let sag = r_nom - (r_nom * r_nom - half_c * half_c).max(0.0).sqrt();
+            if sag.is_finite() && sag < r_nom * 0.25 {
+                est_chord_sag_mm = est_chord_sag_mm.max(sag);
+            }
+        }
+    }
+    let uncertainty_mm = est_chord_sag_mm.clamp(1e-4, 1.0);
+
+    // Evaluate ALL triangles up to 250,000 without skipping features; only stride above 250,000
+    // (which explicitly drops sampling_coverage_pct < 99% and prevents a false global PASS).
+    let total_triangles = tris.len();
+    let stride = if total_triangles <= 250_000 {
+        1
+    } else {
+        (total_triangles / 250_000).max(2)
+    };
 
     let mut vertex_min_t = vec![f64::INFINITY; n_verts];
-    let mut samples: Vec<(f64, f64, usize, usize)> = Vec::with_capacity(tris.len() / stride + 1);
+    let mut samples: Vec<(f64, f64, usize, usize)> =
+        Vec::with_capacity(total_triangles / stride + 1);
     let mut sampled_triangles = 0usize;
 
     for (ti, tri) in tris.iter().enumerate() {
@@ -438,33 +570,29 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
     }
 
     if samples.is_empty() {
-        return WallThicknessReport {
-            status: WallThicknessStatus::NotVerified,
-            passed: false,
+        return empty_not_verified_report(
+            n_verts,
             min_allowed_mm,
-            min_thickness_mm: 0.0,
-            p05_thickness_mm: 0.0,
-            mean_thickness_mm: 0.0,
-            max_thickness_mm: 0.0,
-            thin_area_mm2: 0.0,
-            total_measured_area_mm2: 0.0,
-            thin_area_pct: 0.0,
+            total_triangles,
             sampled_triangles,
-            measured_triangles: 0,
-            thin_region_count: 0,
-            hotspots: Vec::new(),
-            vertex_thickness_mm: vec![0.0; n_verts],
-            warnings: vec![
-                "Keine gueltigen Gegenwand-Strahltreffer (offene Schale oder invertierte Normalen)."
-                    .into(),
-            ],
-            summary_de: "NOT_VERIFIED: Keine geschlossene Gegenwand gefunden.".into(),
-        };
+            "Keine gueltigen Gegenwand-Strahltreffer (offene Schale oder invertierte Normalen)."
+                .into(),
+            "NOT_VERIFIED: Keine geschlossene Gegenwand gefunden.".into(),
+            ThicknessSample::Unmeasured,
+        );
     }
 
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let total_measured_area_mm2: f64 = samples.iter().map(|s| s.1).sum();
+    let sampling_coverage_pct = (sampled_triangles as f64 / total_triangles as f64) * 100.0;
+    let measurement_coverage_pct = (samples.len() as f64 / sampled_triangles.max(1) as f64) * 100.0;
+    let area_coverage_pct = if total_mesh_area_mm2 > 1e-12 {
+        (total_measured_area_mm2 / total_mesh_area_mm2 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
     let min_thickness_mm = samples[0].0;
     let max_thickness_mm = samples.last().map(|s| s.0).unwrap_or(min_thickness_mm);
     let weighted_sum: f64 = samples.iter().map(|s| s.0 * s.1).sum();
@@ -490,7 +618,7 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
         .iter()
         .filter(|s| s.0 < min_allowed_mm)
         .map(|s| s.1)
-        .sum();
+        .fold(0.0_f64, |acc, v| acc + v);
     let thin_area_pct = if total_measured_area_mm2 > 1e-12 {
         (thin_area_mm2 / total_measured_area_mm2 * 100.0).clamp(0.0, 100.0)
     } else {
@@ -539,40 +667,69 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
         .filter(|h| h.thickness_mm < min_allowed_mm)
         .count();
 
-    let vertex_thickness_mm: Vec<f32> = vertex_min_t
-        .into_iter()
-        .map(|v| {
-            if v.is_finite() {
-                v as f32
-            } else {
-                mean_thickness_mm as f32
-            }
-        })
-        .collect();
-
-    let passed = min_thickness_mm + 1e-3 >= min_allowed_mm;
-    let status = if passed {
-        WallThicknessStatus::Pass
-    } else {
-        WallThicknessStatus::Fail
-    };
+    // NEVER replace unmeasured vertices with mean_thickness_mm: preserve explicit Unmeasured / None!
+    let mut unmeasured_vertex_count = 0usize;
+    let mut vertex_samples = Vec::with_capacity(n_verts);
+    let mut vertex_thickness_mm = Vec::with_capacity(n_verts);
+    for v in vertex_min_t {
+        if v.is_finite() {
+            vertex_samples.push(ThicknessSample::Measured {
+                value_mm: v,
+                uncertainty_mm,
+            });
+            vertex_thickness_mm.push(Some(v as f32));
+        } else {
+            unmeasured_vertex_count += 1;
+            vertex_samples.push(ThicknessSample::Unmeasured);
+            vertex_thickness_mm.push(None);
+        }
+    }
 
     let mut warnings = Vec::new();
-    if !passed {
+    let coverage_complete = sampling_coverage_pct >= 99.0 && area_coverage_pct >= 80.0;
+    if !coverage_complete {
+        warnings.push(format!(
+            "Unvollstaendige Messabdeckung (Stichprobe {:.1}%, Flaechenabdeckung {:.1}%, {} ungemessene Knoten): kein globales PASS moeglich.",
+            sampling_coverage_pct, area_coverage_pct, unmeasured_vertex_count
+        ));
+    } else if unmeasured_vertex_count > 0 {
+        warnings.push(format!(
+            "{unmeasured_vertex_count} von {n_verts} Knoten ohne direkten Gegenwand-Treffer sind explizit als Unmeasured markiert."
+        ));
+    }
+
+    let status = if min_thickness_mm + 1e-3 < min_allowed_mm {
         warnings.push(format!(
             "Lokale Mindestwandstaerke unterschritten: t_min={:.2} mm < Grenzwert {:.2} mm ({} kritische Zone(n), {:.1}% Oberflaechenanteil).",
             min_thickness_mm, min_allowed_mm, thin_region_count, thin_area_pct
         ));
-    }
+        WallThicknessStatus::Fail
+    } else if !coverage_complete {
+        WallThicknessStatus::NotVerified
+    } else if min_thickness_mm - uncertainty_mm + 1e-3 < min_allowed_mm {
+        warnings.push(format!(
+            "Grenznahe Wandstaerke innerhalb der Netz-Unsicherheit (±{:.3} mm): t_min={:.2} mm vs. Grenzwert {:.2} mm -> B-Rep-Nachpruefung erforderlich.",
+            uncertainty_mm, min_thickness_mm, min_allowed_mm
+        ));
+        WallThicknessStatus::NotVerified
+    } else {
+        WallThicknessStatus::Pass
+    };
+    let passed = status == WallThicknessStatus::Pass;
 
+    let status_lbl = match status {
+        WallThicknessStatus::Pass => "PASS",
+        WallThicknessStatus::Fail => "FAIL",
+        WallThicknessStatus::NotVerified => "NOT_VERIFIED",
+    };
     let summary_de = format!(
-        "{}: t_min={:.2} mm (Grenzwert {:.2} mm), P05={:.2} mm, Mittel={:.2} mm, t_max={:.2} mm, {} kritische Zone(n).",
-        if passed { "PASS" } else { "FAIL" },
+        "{status_lbl}: t_min={:.2} mm (±{:.3} mm, Grenzwert {:.2} mm), P05={:.2} mm, Mittel={:.2} mm, Abdeckung={:.1}%, {} kritische Zone(n).",
         min_thickness_mm,
+        uncertainty_mm,
         min_allowed_mm,
         p05_thickness_mm,
         mean_thickness_mm,
-        max_thickness_mm,
+        area_coverage_pct,
         thin_region_count,
     );
 
@@ -584,17 +741,293 @@ pub fn analyze_wall_thickness(mesh: &RenderMesh, min_allowed_mm: f64) -> WallThi
         p05_thickness_mm,
         mean_thickness_mm,
         max_thickness_mm,
+        uncertainty_mm,
+        brep_verified: false,
         thin_area_mm2,
         total_measured_area_mm2,
         thin_area_pct,
+        total_triangles,
         sampled_triangles,
         measured_triangles: samples.len(),
+        sampling_coverage_pct,
+        measurement_coverage_pct,
+        area_coverage_pct,
+        unmeasured_vertex_count,
         thin_region_count,
         hotspots,
+        vertex_samples,
         vertex_thickness_mm,
         warnings,
         summary_de,
     }
+}
+
+/// Two-stage industrial wall-thickness verification:
+/// 1. Fast mesh ray-cast map over `display_mesh`,
+/// 2. Exact analytical B-Rep bore-to-bore & bore-to-outer-wall ligament verification from `solid`
+///    plus fine metrology re-tessellation whenever the display mesh is coarse or near-threshold.
+pub fn analyze_wall_thickness_with_brep(
+    solid: &BrepSolid,
+    display_mesh: &RenderMesh,
+    min_allowed_mm: f64,
+) -> WallThicknessReport {
+    let mut rep = analyze_wall_thickness(display_mesh, min_allowed_mm);
+    if !min_allowed_mm.is_finite() || min_allowed_mm <= 0.0 {
+        return rep;
+    }
+
+    // Re-tessellate at metrology precision only if display mesh is NotVerified, coarse relative
+    // to the tolerance, or falls near the min_allowed_mm guard band.
+    let fine_mesh_opt = if rep.status == WallThicknessStatus::NotVerified
+        || rep.uncertainty_mm > (min_allowed_mm * 0.15).max(0.15)
+        || (rep.min_thickness_mm - rep.uncertainty_mm) < min_allowed_mm * 1.15
+    {
+        let fine = solid.tessellate(0.03, 0.18);
+        let fine_rep = analyze_wall_thickness(&fine, min_allowed_mm);
+        if fine_rep.measured_triangles > 0
+            && fine_rep.sampling_coverage_pct >= rep.sampling_coverage_pct - 1e-6
+        {
+            rep = fine_rep;
+        }
+        Some(fine)
+    } else {
+        None
+    };
+    let active_mesh = fine_mesh_opt.as_ref().unwrap_or(display_mesh);
+
+    // Stage-2 analytical OCCT cylindrical ligament audit:
+    // Checks exact axis-to-axis separation between parallel internal bores (`d_axis - r_a - r_b`)
+    // and between concentric/parallel internal bores and external cylinders (`R_ext - r_int - d_axis`).
+    struct CylEntry {
+        face_id: u32,
+        center: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        is_internal: bool,
+        axial_min: f64,
+        axial_max: f64,
+    }
+    let mut cyls: Vec<CylEntry> = Vec::new();
+    for f in &active_mesh.faces {
+        if !f.is_cylindrical || !f.radius_mm.is_finite() || f.radius_mm <= 1e-4 {
+            continue;
+        }
+        let origin = [
+            f64::from(f.axis_origin[0]),
+            f64::from(f.axis_origin[1]),
+            f64::from(f.axis_origin[2]),
+        ];
+        let dir = [
+            f64::from(f.normal[0]),
+            f64::from(f.normal[1]),
+            f64::from(f.normal[2]),
+        ];
+        let r_exact = f.radius_mm;
+        let n = norm3(dir);
+        if !n.is_finite() || n < 1e-9 || !r_exact.is_finite() || r_exact <= 1e-4 {
+            continue;
+        }
+        let axis = [dir[0] / n, dir[1] / n, dir[2] / n];
+        // Project all 8 face bbox corners onto axis to determine true axial span
+        let xs = [f64::from(f.bbox_min[0]), f64::from(f.bbox_max[0])];
+        let ys = [f64::from(f.bbox_min[1]), f64::from(f.bbox_max[1])];
+        let zs = [f64::from(f.bbox_min[2]), f64::from(f.bbox_max[2])];
+        let mut axial_min = f64::INFINITY;
+        let mut axial_max = f64::NEG_INFINITY;
+        for &x in &xs {
+            for &y in &ys {
+                for &z in &zs {
+                    let p = dot3([x, y, z], axis);
+                    axial_min = axial_min.min(p);
+                    axial_max = axial_max.max(p);
+                }
+            }
+        }
+        // Deduplicate split halves of the exact same cylinder
+        let already = cyls.iter_mut().find(|c| {
+            let parallel = dot3(c.axis, axis).abs() > 0.998;
+            let delta = sub3(origin, c.center);
+            let proj = dot3(delta, axis);
+            let perp = sub3(delta, [axis[0] * proj, axis[1] * proj, axis[2] * proj]);
+            parallel
+                && norm3(perp) < 0.05
+                && (c.radius - r_exact).abs() < 0.05
+                && c.is_internal == f.is_internal
+        });
+        if let Some(ex) = already {
+            ex.axial_min = ex.axial_min.min(axial_min);
+            ex.axial_max = ex.axial_max.max(axial_max);
+        } else {
+            cyls.push(CylEntry {
+                face_id: f.id,
+                center: origin,
+                axis,
+                radius: r_exact,
+                is_internal: f.is_internal,
+                axial_min,
+                axial_max,
+            });
+        }
+    }
+
+    let mut analytical_min_mm = rep.min_thickness_mm;
+    for i in 0..cyls.len() {
+        for j in (i + 1)..cyls.len() {
+            let a = &cyls[i];
+            let b = &cyls[j];
+            if dot3(a.axis, b.axis).abs() < 0.995 {
+                continue;
+            }
+            // Check axial overlap
+            let ov_min = a.axial_min.max(b.axial_min);
+            let ov_max = a.axial_max.min(b.axial_max);
+            if ov_max - ov_min < 0.1 {
+                continue;
+            }
+            let delta = sub3(b.center, a.center);
+            let proj = dot3(delta, a.axis);
+            let perp = sub3(
+                delta,
+                [a.axis[0] * proj, a.axis[1] * proj, a.axis[2] * proj],
+            );
+            let axis_dist = norm3(perp);
+            let ligament_opt = if a.is_internal && b.is_internal {
+                let lig = axis_dist - a.radius - b.radius;
+                if lig > 1e-4 {
+                    Some(lig)
+                } else {
+                    None
+                }
+            } else if a.is_internal != b.is_internal {
+                let (inner, outer) = if a.is_internal { (a, b) } else { (b, a) };
+                let lig = outer.radius - inner.radius - axis_dist;
+                if lig > 1e-4 {
+                    Some(lig)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(mut lig) = ligament_opt {
+                let mid_ax = 0.5 * (ov_min + ov_max);
+                // Refine analytical estimate with exact OCCT BRepExtrema_DistShapeShape when available
+                if let Some(m) = solid.measure_faces_distance(a.face_id, b.face_id) {
+                    if m.min_distance_mm.is_finite()
+                        && m.min_distance_mm > 1e-4
+                        && (m.min_distance_mm - lig).abs() <= 0.05
+                    {
+                        lig = m.min_distance_mm;
+                    }
+                }
+                // Build radial witness points at mid-axial plane and verify material continuity
+                // via exact OCCT BRepClass3d_SolidClassifier so an air pocket is never mistaken
+                // for a solid wall ligament.
+                let dir_ab = if axis_dist > 1e-9 {
+                    let raw = [
+                        perp[0] / axis_dist,
+                        perp[1] / axis_dist,
+                        perp[2] / axis_dist,
+                    ];
+                    if a.is_internal && !b.is_internal {
+                        [-raw[0], -raw[1], -raw[2]]
+                    } else {
+                        raw
+                    }
+                } else {
+                    // Concentric cylinders: pick any unit vector perpendicular to `a.axis`
+                    let trial = if a.axis[0].abs() < 0.8 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    let tp = dot3(trial, a.axis);
+                    let orth = sub3(trial, [a.axis[0] * tp, a.axis[1] * tp, a.axis[2] * tp]);
+                    let on = norm3(orth).max(1e-12);
+                    [orth[0] / on, orth[1] / on, orth[2] / on]
+                };
+                let (start_cyl, start_dir) = if !a.is_internal && b.is_internal {
+                    (b, dir_ab)
+                } else {
+                    (a, dir_ab)
+                };
+                let base_start = [
+                    start_cyl.center[0]
+                        + start_cyl.axis[0] * (mid_ax - dot3(start_cyl.center, start_cyl.axis)),
+                    start_cyl.center[1]
+                        + start_cyl.axis[1] * (mid_ax - dot3(start_cyl.center, start_cyl.axis)),
+                    start_cyl.center[2]
+                        + start_cyl.axis[2] * (mid_ax - dot3(start_cyl.center, start_cyl.axis)),
+                ];
+                let pos_a = [
+                    base_start[0] + start_dir[0] * start_cyl.radius,
+                    base_start[1] + start_dir[1] * start_cyl.radius,
+                    base_start[2] + start_dir[2] * start_cyl.radius,
+                ];
+                let pos_b = [
+                    pos_a[0] + start_dir[0] * lig,
+                    pos_a[1] + start_dir[1] * lig,
+                    pos_a[2] + start_dir[2] * lig,
+                ];
+                let probe_pts = [
+                    [
+                        pos_a[0] + 0.25 * (pos_b[0] - pos_a[0]),
+                        pos_a[1] + 0.25 * (pos_b[1] - pos_a[1]),
+                        pos_a[2] + 0.25 * (pos_b[2] - pos_a[2]),
+                    ],
+                    [
+                        0.5 * (pos_a[0] + pos_b[0]),
+                        0.5 * (pos_a[1] + pos_b[1]),
+                        0.5 * (pos_a[2] + pos_b[2]),
+                    ],
+                    [
+                        pos_a[0] + 0.75 * (pos_b[0] - pos_a[0]),
+                        pos_a[1] + 0.75 * (pos_b[1] - pos_a[1]),
+                        pos_a[2] + 0.75 * (pos_b[2] - pos_a[2]),
+                    ],
+                ];
+                let in_solid = solid.classify_points_in_solid(&probe_pts);
+                if in_solid.len() == 3
+                    && in_solid.iter().all(|&inside| inside)
+                    && lig < analytical_min_mm
+                {
+                    analytical_min_mm = lig;
+                    rep.hotspots.insert(
+                        0,
+                        ThinWallHotspot {
+                            position_mm: pos_a,
+                            opposing_point_mm: pos_b,
+                            thickness_mm: lig,
+                            face_id: a.face_id,
+                            opposing_face_id: b.face_id,
+                        },
+                    );
+                    rep.hotspots.truncate(8);
+                }
+            }
+        }
+    }
+
+    rep.brep_verified = true;
+    if analytical_min_mm < rep.min_thickness_mm {
+        rep.min_thickness_mm = analytical_min_mm;
+        rep.uncertainty_mm = rep.uncertainty_mm.min(0.005);
+    }
+    rep.thin_region_count = rep
+        .hotspots
+        .iter()
+        .filter(|h| h.thickness_mm < min_allowed_mm)
+        .count();
+    if rep.min_thickness_mm + 1e-3 < min_allowed_mm {
+        rep.status = WallThicknessStatus::Fail;
+        rep.passed = false;
+        rep.warnings.push(format!(
+            "B-Rep-Stegkontrolle: kritischer Mindeststeg t_min={:.3} mm < Grenzwert {:.2} mm.",
+            rep.min_thickness_mm, min_allowed_mm
+        ));
+    }
+    rep
 }
 
 #[cfg(test)]
@@ -618,6 +1051,8 @@ mod tests {
             rep_plate.vertex_thickness_mm.len(),
             mesh_plate.positions.len()
         );
+        assert_eq!(rep_plate.unmeasured_vertex_count, 0);
+        assert!(rep_plate.area_coverage_pct > 99.0);
 
         // 2. Hollow cylinder OD=100 mm (R=50), ID=80 mm (R=40), H=60 mm -> exact wall = 10.0 mm
         let outer =
@@ -626,16 +1061,17 @@ mod tests {
             BrepSolid::make_cylinder(40.0, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("inner");
         let sleeve = outer.cut(&inner).expect("hollow sleeve");
         let mesh_sleeve = sleeve.tessellate(0.08, 0.15);
-        let rep_sleeve = analyze_wall_thickness(&mesh_sleeve, 8.0);
+        let rep_sleeve = analyze_wall_thickness_with_brep(&sleeve, &mesh_sleeve, 8.0);
         assert_eq!(rep_sleeve.status, WallThicknessStatus::Pass);
+        assert!(rep_sleeve.brep_verified);
         assert!(
-            (rep_sleeve.min_thickness_mm - 10.0).abs() < 0.35,
+            (rep_sleeve.min_thickness_mm - 10.0).abs() < 0.1,
             "10 mm hollow sleeve min thickness should be ~10.0 mm, got {:.3}",
             rep_sleeve.min_thickness_mm
         );
 
         // 3. Same 10 mm sleeve audited against 12 mm minimum threshold MUST FAIL with hotspot
-        let rep_fail = analyze_wall_thickness(&mesh_sleeve, 12.0);
+        let rep_fail = analyze_wall_thickness_with_brep(&sleeve, &mesh_sleeve, 12.0);
         assert_eq!(rep_fail.status, WallThicknessStatus::Fail);
         assert!(!rep_fail.passed);
         assert!(rep_fail.thin_region_count >= 1);
@@ -645,5 +1081,60 @@ mod tests {
         let rep_empty = analyze_wall_thickness(&RenderMesh::default(), 2.0);
         assert_eq!(rep_empty.status, WallThicknessStatus::NotVerified);
         assert!(!rep_empty.passed);
+    }
+
+    #[test]
+    fn unmeasured_vertices_are_never_replaced_by_mean_and_thin_bore_ligament_is_caught() {
+        // 1. Add an isolated unmeasured open triangle next to a valid 10 mm box:
+        //    the 3 stray vertices have NO opposing wall -> MUST be Unmeasured / None (NEVER mean!)
+        let blk = BrepSolid::make_box([20.0, 10.0, 20.0], [0.0, 0.0, 0.0]).expect("blk");
+        let mut mesh_partial = blk.tessellate(0.2, 0.2);
+        let base_v = mesh_partial.positions.len() as u32;
+        mesh_partial.positions.push([200.0, 0.0, 0.0]);
+        mesh_partial.positions.push([260.0, 0.0, 0.0]);
+        mesh_partial.positions.push([200.0, 0.0, 60.0]);
+        mesh_partial
+            .normals
+            .extend_from_slice(&[[0.0, 1.0, 0.0]; 3]);
+        mesh_partial.vert_face_ids.extend_from_slice(&[99, 99, 99]);
+        mesh_partial
+            .indices
+            .extend_from_slice(&[base_v, base_v + 1, base_v + 2]);
+
+        let rep_partial = analyze_wall_thickness(&mesh_partial, 2.0);
+        assert_eq!(rep_partial.unmeasured_vertex_count, 3);
+        for vi in (base_v as usize)..(base_v as usize + 3) {
+            assert_eq!(rep_partial.vertex_samples[vi], ThicknessSample::Unmeasured);
+            assert_eq!(
+                rep_partial.vertex_thickness_mm[vi], None,
+                "Unmeasured vertex MUST be None, never replaced with mean_thickness_mm"
+            );
+        }
+        // Stray huge triangle accounts for >20% of area -> area coverage < 80% -> MUST be NotVerified!
+        assert!(rep_partial.area_coverage_pct < 80.0);
+        assert_eq!(rep_partial.status, WallThicknessStatus::NotVerified);
+        assert!(!rep_partial.passed);
+
+        // 2. Thin ligament (1.5 mm steel web) between two parallel Ø10 mm bores spaced 11.5 mm apart
+        let housing =
+            BrepSolid::make_box([60.0, 25.0, 40.0], [-30.0, 0.0, -20.0]).expect("housing");
+        let bore_a =
+            BrepSolid::make_cylinder(5.0, 30.0, [-5.75, -2.0, 0.0], [0.0, 1.0, 0.0]).expect("bA");
+        let bore_b =
+            BrepSolid::make_cylinder(5.0, 30.0, [5.75, -2.0, 0.0], [0.0, 1.0, 0.0]).expect("bB");
+        let twin_bore = housing
+            .cut(&bore_a)
+            .expect("cut A")
+            .cut(&bore_b)
+            .expect("cut B");
+        let mesh_twin = twin_bore.tessellate(0.15, 0.25);
+        let rep_lig = analyze_wall_thickness_with_brep(&twin_bore, &mesh_twin, 2.5);
+        assert_eq!(rep_lig.status, WallThicknessStatus::Fail);
+        assert!(!rep_lig.passed);
+        assert!(
+            (rep_lig.min_thickness_mm - 1.5).abs() < 0.05,
+            "Exact analytical ligament between two R=5 bores at ±5.75 mm must be 1.50 mm, got {:.3} mm",
+            rep_lig.min_thickness_mm
+        );
     }
 }

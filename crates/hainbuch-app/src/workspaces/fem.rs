@@ -721,12 +721,29 @@ pub fn ui_fem(
             ConvergenceVerdict::BudgetExhausted => {
                 ("ADAPTIVE KONVERGENZ: BUDGET ERREICHT", CAD_AMBER)
             }
+            ConvergenceVerdict::NotVerified => {
+                ("ADAPTIVE KONVERGENZ: NOT_VERIFIED (SONDENPUNKT)", CAD_AMBER)
+            }
             ConvergenceVerdict::Cancelled => ("ADAPTIVE KONVERGENZ: ABGEBROCHEN", CAD_MUTED),
             ConvergenceVerdict::Failed => ("ADAPTIVE KONVERGENZ: FEHLER", HAINBUCH_RED),
         };
         ui.add_space(4.0);
         ui.colored_label(col, RichText::new(badge).strong());
         ui.label(RichText::new(&arep.summary_de).small());
+        if let Some(ref gci) = arep.discretization_estimate {
+            ui.label(
+                RichText::new(format!(
+                    "Richardson/GCI: u_ext={:.4} mm (GCI={:.2}%), E_ext={:.3} mJ (GCI={:.2}%), Ordnung p={:.2}",
+                    gci.extrapolated_displacement_mm,
+                    gci.gci_disp_fine_pct,
+                    gci.extrapolated_strain_energy_mj,
+                    gci.gci_energy_fine_pct,
+                    gci.observed_order_disp
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+        }
         for w in &arep.warnings {
             ui.colored_label(CAD_AMBER, RichText::new(w).small());
         }

@@ -31,7 +31,8 @@ use hainbuch_core::rotordynamics::{
     compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
 };
 use hainbuch_core::wall_thickness::{
-    analyze_wall_thickness, WallThicknessReport, WallThicknessStatus,
+    analyze_wall_thickness, analyze_wall_thickness_with_brep, WallThicknessReport,
+    WallThicknessStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1045,7 +1046,11 @@ fn draw_mesh_audit_tab(
                     )
                     .clicked()
                 {
-                    let rep = analyze_wall_thickness(&ctrl.mesh, state.min_wall_mm);
+                    let rep = if let Some(ref solid) = ctrl.solid {
+                        analyze_wall_thickness_with_brep(solid, &ctrl.mesh, state.min_wall_mm)
+                    } else {
+                        analyze_wall_thickness(&ctrl.mesh, state.min_wall_mm)
+                    };
                     *status_toast = sanitize_ui_text(&rep.summary_de);
                     state.wall_report = Some(rep);
                 }

@@ -2767,14 +2767,28 @@ pub struct MonteCarlo3DReport {
     pub sample_count: usize,
     pub target_max_tir_um: f64,
     pub mean_tir_um: f64,
+    #[serde(default)]
+    pub median_tir_um: f64,
     pub std_dev_um: f64,
     pub min_tir_um: f64,
     pub max_tir_um: f64,
     pub p95_tir_um: f64,
     pub p9973_tir_um: f64,
     pub cpk: f64,
+    /// Non-normal quantile-based capability index (ISO 22514-2 percentile method for skewed TIR).
+    #[serde(default)]
+    pub cpk_quantile: f64,
     pub yield_pct: f64,
+    /// Conservative one-sided 95% lower confidence bound on yield (`100 - reject_ppm_upper_95 / 1e4`).
+    #[serde(default)]
+    pub yield_lower_95_pct: f64,
+    #[serde(default)]
+    pub observed_reject_count: usize,
     pub reject_ppm: f64,
+    /// One-sided 95% upper confidence bound on reject rate in ppm (`(1 - 0.05^(1/N))*1e6` when k=0,
+    /// Wilson upper 95% bound when k>0) so 0 observed rejects NEVER claims 0 ppm defect-free guarantee.
+    #[serde(default)]
+    pub reject_ppm_upper_95: f64,
     pub sensitivity_ranking: Vec<MonteCarlo3DSensitivity>,
     pub warnings: Vec<String>,
     pub summary_de: String,
@@ -2820,14 +2834,19 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
             0.0
         },
         mean_tir_um: 0.0,
+        median_tir_um: 0.0,
         std_dev_um: 0.0,
         min_tir_um: 0.0,
         max_tir_um: 0.0,
         p95_tir_um: 0.0,
         p9973_tir_um: 0.0,
         cpk: 0.0,
+        cpk_quantile: 0.0,
         yield_pct: 0.0,
+        yield_lower_95_pct: 0.0,
+        observed_reject_count: 0,
         reject_ppm: 1_000_000.0,
+        reject_ppm_upper_95: 1_000_000.0,
         sensitivity_ranking: Vec::new(),
         warnings: vec![msg.clone()],
         summary_de: format!("NOT_VERIFIED: {msg}"),
@@ -2864,7 +2883,7 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
         }
     }
 
-    let n = cfg.sample_count.clamp(200, 50_000);
+    let n = cfg.sample_count.clamp(200, 250_000);
     let m = cfg.sources.len();
     let mut rng = SplitMix64(if cfg.seed == 0 {
         default_mc_seed()
@@ -2884,8 +2903,8 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
                     base_sigma * 0.5
                 }
                 Tolerance3DKind::AngularTilt => {
-                    // Angular tilt tol over reference_length amplified linearly by eval_overhang_mm
-                    let lever = (cfg.eval_overhang_mm / s.reference_length_mm).max(0.1);
+                    // Exact geometric lever arm: at eval_overhang_mm == 0.0 -> lever == 0.0 (no artificial floor!)
+                    let lever = (cfg.eval_overhang_mm / s.reference_length_mm).max(0.0);
                     base_sigma * 0.5 * lever
                 }
                 Tolerance3DKind::FormRoundness => base_sigma,
@@ -2951,18 +2970,47 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
     let mut sorted = tirs.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let min_tir_um = sorted[0];
+    let median_tir_um = sorted[n / 2];
     let max_tir_um = *sorted.last().unwrap_or(&0.0);
     let p95_tir_um = sorted[((n as f64 * 0.95) as usize).min(n - 1)];
     let p9973_tir_um = sorted[((n as f64 * 0.9973) as usize).min(n - 1)];
+    let p99865_tir_um = sorted[((n as f64 * 0.99865) as usize).min(n - 1)];
 
     let within_count = tirs.iter().filter(|&&v| v <= cfg.target_max_tir_um).count();
+    let observed_reject_count = n.saturating_sub(within_count);
     let yield_pct = (within_count as f64) / n_f * 100.0;
-    let reject_ppm = (1.0 - (within_count as f64) / n_f) * 1_000_000.0;
+    let reject_ppm = (observed_reject_count as f64 / n_f) * 1_000_000.0;
 
-    // Upper one-sided capability index Cpu = (USL - mean) / (3 * sigma)
+    // One-sided 95% upper statistical confidence bound on defect probability:
+    // - k == 0: exact Clopper-Pearson upper bound p_upper = 1 - 0.05^(1/N) (e.g. 59.91 ppm at N=50,000)
+    // - k > 0 : one-sided Wilson score 95% upper bound (z_0.95 = 1.6448536269514722)
+    let p_upper_95 = if observed_reject_count == 0 {
+        1.0 - 0.05_f64.powf(1.0 / n_f)
+    } else {
+        let p_hat = observed_reject_count as f64 / n_f;
+        let z = 1.644_853_626_951_472_2_f64;
+        let z2 = z * z;
+        let denom = 1.0 + z2 / n_f;
+        let center = p_hat + z2 / (2.0 * n_f);
+        let half = z * ((p_hat * (1.0 - p_hat) + z2 / (4.0 * n_f)) / n_f).sqrt();
+        ((center + half) / denom).clamp(p_hat, 1.0)
+    };
+    let reject_ppm_upper_95 = p_upper_95 * 1_000_000.0;
+    let yield_lower_95_pct = ((1.0 - p_upper_95) * 100.0).clamp(0.0, 100.0);
+
+    // Upper one-sided Gaussian capability index Cpu = (USL - mean) / (3 * sigma)
     let cpk = if std_dev_um > 1e-12 {
         (cfg.target_max_tir_um - mean_tir_um) / (3.0 * std_dev_um)
     } else if mean_tir_um <= cfg.target_max_tir_um {
+        9.99
+    } else {
+        0.0
+    };
+    // ISO 22514-2 non-normal quantile capability index (robust for skewed Rayleigh TIR distributions)
+    let upper_tail_span = p99865_tir_um - median_tir_um;
+    let cpk_quantile = if upper_tail_span > 1e-12 {
+        (cfg.target_max_tir_um - median_tir_um) / upper_tail_span
+    } else if median_tir_um <= cfg.target_max_tir_um {
         9.99
     } else {
         0.0
@@ -3003,7 +3051,8 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
             .total_cmp(&a.variance_contribution_pct)
     });
 
-    let passed = cpk >= cfg.min_required_cpk && p9973_tir_um <= cfg.target_max_tir_um;
+    let effective_cpk = cpk.min(cpk_quantile);
+    let passed = effective_cpk >= cfg.min_required_cpk && p9973_tir_um <= cfg.target_max_tir_um;
     let status = if passed {
         MetrologyStatus::Pass
     } else {
@@ -3011,13 +3060,20 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
     };
 
     let mut warnings = Vec::new();
+    if observed_reject_count == 0 {
+        warnings.push(format!(
+            "Statistische Nachweisgrenze (95%-Konfidenz bei N={n}, 0 beobachtete Fehler): reale Ausschussrate <= {:.2} ppm (keine garantierte 0-ppm-Fehlerfreiheit).",
+            reject_ppm_upper_95
+        ));
+    }
     if !passed {
         if let Some(top) = sensitivity_ranking.first() {
             warnings.push(format!(
-                "3D-Rundlaufziel {:.1} um nicht prozesssicher erreicht (P99.73={:.2} um, Cpk={:.2} < {:.2}). Haupttreiber: '{}' ({:.1}% Varianzanteil).",
+                "3D-Rundlaufziel {:.1} um nicht prozesssicher erreicht (P99.73={:.2} um, Cpk={:.2}, Cpk_quantil={:.2} < {:.2}). Haupttreiber: '{}' ({:.1}% Varianzanteil).",
                 cfg.target_max_tir_um,
                 p9973_tir_um,
                 cpk,
+                cpk_quantile,
                 cfg.min_required_cpk,
                 top.name,
                 top.variance_contribution_pct
@@ -3030,15 +3086,17 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
         .map(|s| format!("{} ({:.0}%)", s.name, s.variance_contribution_pct))
         .unwrap_or_else(|| "-".into());
     let summary_de = format!(
-        "{}: 3D-Monte-Carlo (N={n}) TIR Mittel={:.2} um, P95={:.2} um, P99.73={:.2} um vs Soll {:.1} um | Cpk={:.2}, Ausbeute={:.2}% ({:.0} ppm) | Haupttreiber: {top_driver}.",
+        "{}: 3D-Monte-Carlo (N={n}) TIR Mittel={:.2} um, P95={:.2} um, P99.73={:.2} um vs Soll {:.1} um | Cpk={:.2} (Quantil {:.2}), Ausbeute={:.2}% (0b={:.0} ppm, 95%-Obergrenze <= {:.1} ppm) | Haupttreiber: {top_driver}.",
         if passed { "PASS" } else { "FAIL" },
         mean_tir_um,
         p95_tir_um,
         p9973_tir_um,
         cfg.target_max_tir_um,
         cpk,
+        cpk_quantile,
         yield_pct,
         reject_ppm,
+        reject_ppm_upper_95,
     );
 
     MonteCarlo3DReport {
@@ -3047,14 +3105,19 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
         sample_count: n,
         target_max_tir_um: cfg.target_max_tir_um,
         mean_tir_um,
+        median_tir_um,
         std_dev_um,
         min_tir_um,
         max_tir_um,
         p95_tir_um,
         p9973_tir_um,
         cpk,
+        cpk_quantile,
         yield_pct,
+        yield_lower_95_pct,
+        observed_reject_count,
         reject_ppm,
+        reject_ppm_upper_95,
         sensitivity_ranking,
         warnings,
         summary_de,

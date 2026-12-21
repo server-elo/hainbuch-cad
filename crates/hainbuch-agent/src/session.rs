@@ -4128,6 +4128,12 @@ impl AgentSession {
                     acfg.target_stress_rel_pct = v.clamp(0.2, 30.0);
                 }
             }
+            if let Some(v) = args.get("max_memory_mb").and_then(|v| v.as_u64()) {
+                acfg.max_memory_bytes = (v.clamp(1, 16_384) as usize) * 1024 * 1024;
+            }
+            if let Some(v) = args.get("max_dofs").and_then(|v| v.as_u64()) {
+                acfg.max_dofs = v.clamp(300, 1_000_000) as usize;
+            }
             if let Some(arr) = args.get("probe_points_mm").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(p) = parse_vec3_opt(Some(item)) {
@@ -4923,22 +4929,33 @@ impl AgentSession {
                     .get("min_wall_mm")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(2.0);
-                let rep = hainbuch_core::wall_thickness::analyze_wall_thickness(mesh, min_wall_mm);
+                let rep = hainbuch_core::wall_thickness::analyze_wall_thickness_with_brep(
+                    solid,
+                    mesh,
+                    min_wall_mm,
+                );
                 return ToolResult::ok(json!({
                     "ok": true,
                     "mode": "wall_thickness",
                     "status": format!("{:?}", rep.status),
                     "passed": rep.passed,
+                    "brep_verified": rep.brep_verified,
                     "min_allowed_mm": rep.min_allowed_mm,
                     "min_thickness_mm": rep.min_thickness_mm,
+                    "uncertainty_mm": rep.uncertainty_mm,
                     "p05_thickness_mm": rep.p05_thickness_mm,
                     "mean_thickness_mm": rep.mean_thickness_mm,
                     "max_thickness_mm": rep.max_thickness_mm,
                     "thin_area_mm2": rep.thin_area_mm2,
                     "total_measured_area_mm2": rep.total_measured_area_mm2,
                     "thin_area_pct": rep.thin_area_pct,
+                    "total_triangles": rep.total_triangles,
                     "sampled_triangles": rep.sampled_triangles,
                     "measured_triangles": rep.measured_triangles,
+                    "sampling_coverage_pct": rep.sampling_coverage_pct,
+                    "measurement_coverage_pct": rep.measurement_coverage_pct,
+                    "area_coverage_pct": rep.area_coverage_pct,
+                    "unmeasured_vertex_count": rep.unmeasured_vertex_count,
                     "thin_region_count": rep.thin_region_count,
                     "vertex_count": rep.vertex_thickness_mm.len(),
                     "hotspots": rep.hotspots,
@@ -5727,8 +5744,16 @@ impl AgentSession {
             );
         }
 
-        // 6. 3D Local Wall-Thickness & Minimum-Ligament Ray-Cast Audit
-        let wt_report = hainbuch_core::wall_thickness::analyze_wall_thickness(mesh, min_wall_mm);
+        // 6. 3D Local Wall-Thickness & Minimum-Ligament Ray-Cast + Stage-2 B-Rep Audit
+        let wt_report = if let Some(ref solid) = self.last_build.solid {
+            hainbuch_core::wall_thickness::analyze_wall_thickness_with_brep(
+                solid,
+                mesh,
+                min_wall_mm,
+            )
+        } else {
+            hainbuch_core::wall_thickness::analyze_wall_thickness(mesh, min_wall_mm)
+        };
         if wt_report.status == hainbuch_core::wall_thickness::WallThicknessStatus::Fail {
             score -= 15;
             risk_flags.push(json!({
@@ -8947,13 +8972,42 @@ impl AgentSession {
             };
         let report =
             hainbuch_core::verify::verify_part_engineering(&self.doc, &spec, self.deflection);
+        let coupled_envelope = match args.get("coupled_scenario") {
+            Some(sc_val) if !sc_val.is_null() => {
+                match serde_json::from_value::<hainbuch_core::engineering::EngineeringScenario>(
+                    sc_val.clone(),
+                ) {
+                    Ok(sc) => Some(
+                        hainbuch_core::engineering::evaluate_coupled_engineering_envelope(
+                            &self.doc,
+                            &self.last_build,
+                            &sc,
+                        ),
+                    ),
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Invalid 'coupled_scenario': {e}"),
+                            json!({}),
+                        );
+                    }
+                }
+            }
+            _ => None,
+        };
+        let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
         let passed = matches!(
             report.verdict,
             hainbuch_core::verify::CheckStatus::Pass | hainbuch_core::verify::CheckStatus::Warn
-        );
+        ) && coupled_ok;
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
+            if let Some(ce) = coupled_envelope {
+                obj.insert(
+                    "coupled_envelope".into(),
+                    serde_json::to_value(&ce).unwrap_or_default(),
+                );
+            }
         }
         ToolResult {
             payload,
@@ -9048,6 +9102,15 @@ impl AgentSession {
             }
             if let Some(v) = args.get("min_safety_factor").and_then(|v| v.as_f64()) {
                 ccfg.min_safety_factor = v;
+            }
+            if let Some(v) = args.get("manufacturer_max_rpm").and_then(|v| v.as_f64()) {
+                ccfg.manufacturer_max_rpm = Some(v);
+            }
+            if let Some(v) = args
+                .get("friction_uncertainty_pct")
+                .and_then(|v| v.as_f64())
+            {
+                ccfg.friction_uncertainty_pct = v;
             }
             return match hainbuch_core::clamping::analyze_clamping_system(&ccfg) {
                 Ok(rep) => {

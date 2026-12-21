@@ -1128,7 +1128,9 @@ pub fn tool_definitions() -> Value {
                     "adaptive_convergence": { "type": "boolean", "default": false, "description": "Run automatic multi-step adaptive mesh convergence study with strain energy & stress-singularity detection" },
                     "target_disp_pct": { "type": "number", "default": 2.0, "description": "Target relative displacement convergence tolerance (%) for adaptive_convergence" },
                     "target_stress_pct": { "type": "number", "default": 5.0, "description": "Target relative von Mises stress convergence tolerance (%) for adaptive_convergence" },
-                    "probe_points_mm": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Optional 3D stress probe coordinates [[x,y,z], ...] away from singularities for adaptive_convergence" },
+                    "probe_points_mm": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Optional 3D stress probe coordinates [[x,y,z], ...] away from singularities for adaptive_convergence (missing/out-of-domain probes yield NotVerified)" },
+                    "max_dofs": { "type": "integer", "default": 60000, "description": "Pre-solve DOF budget cap for adaptive_convergence (checked BEFORE invoking solver)" },
+                    "max_memory_mb": { "type": "integer", "default": 512, "description": "Pre-solve RAM budget cap in MiB for adaptive_convergence (checked BEFORE invoking solver)" },
                     "fixed_refs": { "type": "array", "items": { "type": "object" }, "description": "Optional persistent TNP BoundaryReference objects binding fixed supports across geometry edits" },
                     "load_refs": { "type": "array", "items": { "type": "object" }, "description": "Optional persistent TNP BoundaryReference objects binding loads across geometry edits" },
                     "timeout_secs": { "type": "number", "description": "Optional cooperative wall-clock cancellation deadline in seconds" },
@@ -1762,7 +1764,8 @@ pub fn tool_definitions() -> Value {
                     "iso286_fit": { "type": "object", "description": "{ nominal_dia_mm, hole_zone, shaft_zone, expected_fit_kind? }" },
                     "fem_static": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or BottomY|TopY|LeftX|RightX|BackZ|FrontZ), load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
                     "fem_thermal": { "type": "object", "description": "{ cold_side? (bottom|top|left|right|back|front or PascalCase), hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
-                    "fem_buckling": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or PascalCase), load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" }
+                    "fem_buckling": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or PascalCase), load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" },
+                    "coupled_scenario": { "type": "object", "description": "Optional unified EngineeringScenario JSON synchronizing RPM, manufacturer_max_rpm, delta_temp_k, draw force, cutting torque, min_wall, overhang, and target_max_tir_um across Clamping, B-Rep Wall Thickness, Campbell Rotordynamics, and 3D TIR Monte-Carlo" }
                 }
             }
         }),
@@ -1783,6 +1786,8 @@ pub fn tool_definitions() -> Value {
                     "workpiece_material": { "type": "string", "description": "Optional workpiece material alias (e.g. '6061', '42CrMo4') for mode='clamping_curve'" },
                     "cutting_torque_nm": { "type": "number", "default": 180.0, "description": "Peak cutting torque in Nm for mode='clamping_curve'" },
                     "delta_temp_c": { "type": "number", "default": 0.0, "description": "Operating temperature delta in K for differential thermal clamping shift in mode='clamping_curve'" },
+                    "manufacturer_max_rpm": { "type": "number", "description": "Optional manufacturer nameplate maximum permissible chuck speed in RPM (strictly blocks PASS when exceeded)" },
+                    "friction_uncertainty_pct": { "type": "number", "default": 15.0, "description": "Relative +/- uncertainty (%) on workpiece clamping friction coefficient mu_wp" },
                     "max_rpm": { "type": "number", "default": 12000.0, "description": "Upper RPM sweep limit for mode='clamping_curve'" },
                     "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters (and export multi-body CalculiX decks)" },
                     "multi_body": { "type": "boolean", "default": true, "description": "When an assembly (assembly_path or active assembly) is present, export a full multi-body surface-to-surface CalculiX .inp deck (default: true; set false to force single-part export)" },
@@ -4625,7 +4630,8 @@ DN140_Big,140,24,Aluminum6061
         );
         assert_eq!(r_cl["result"]["isError"], false);
         assert_eq!(p_cl["passed"], true);
-        assert!(p_cl["max_safe_rpm"].as_f64().unwrap() > 6000.0);
+        assert!(p_cl["estimated_grip_limit_rpm"].as_f64().unwrap() > 6000.0);
+        assert_eq!(p_cl["operating_envelope"]["has_valid_window"], true);
 
         // 2. cad_tolerance_scan mode='monte_carlo_3d'
         let (r_mc, p_mc) = call_json(
@@ -4674,7 +4680,7 @@ DN140_Big,140,24,Aluminum6061
             json!({ "mode": "wall_thickness", "min_wall_mm": 1.5 }),
         );
         assert_eq!(r_wt["result"]["isError"], false);
-        assert_eq!(p_wt["passed"], true);
+        assert_eq!(p_wt["passed"], true, "{p_wt}");
         assert!(p_wt["min_thickness_mm"].as_f64().unwrap() > 1.5);
 
         let (r_dfm, p_dfm) = call_json(&mut srv, 6, "cad_dfm_check", json!({ "min_wall_mm": 1.5 }));

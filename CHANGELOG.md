@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v15.1.0] - 2026-12-21
+
+### Neu in v15.1.0 — Windows-Packaging-Fix, Numerische Korrektheit & Engineering-Validierung (`bench32`)
+- **Windows-CI & Installer-DLL-Prüfung (`.github/workflows/build-windows.yml`)**:
+  - `MSIMG32.dll` (und `MSVCRT.dll`) zu `WIN_OS_DLLS` im Windows-Packaging-Gate hinzugefügt: behebt den Windows-Release-Fehler `cairo.dll -> MSIMG32.dll (NOT FOUND in dist\HainbuchCAD)` (integrierte System32-GDI-AlphaBlend-DLL für conda-forge `cairo.dll` / `gmsh.exe`).
+- **FIX-01 & ENG-02 — Ehrliche 3D-Wandstärkenanalyse & 2-Stufen-B-Rep-Nachprüfung (`crates/hainbuch-core/src/wall_thickness.rs`, Messlabor, MCP `cad_measure` / `cad_dfm_check`)**:
+  - Unbekannte Wandstärken werden niemals durch den Mittelwert ersetzt: explizites `ThicknessSample::{Measured { value_mm, uncertainty_mm }, Unmeasured, InvalidGeometry}` sowie `vertex_thickness_mm: Vec<Option<f32>>`.
+  - Strikte Stichproben- (`>= 99 %`) und Flächenabdeckungsprüfung (`>= 80 %`) sowie Diskretisierungs-Unsicherheits-Guard-Band vor jedem `Pass`; unstridetes Limit auf `64_000` Dreiecke angehoben.
+  - Neue 2-Stufen-B-Rep-Analyse `analyze_wall_thickness_with_brep(solid, display_mesh, min_allowed_mm)` mit feiner Metrologie-Retessellierung bei kritischen Stellen und exakter analytischer OCCT-Zylinder-Bohrung-zu-Bohrung- sowie Bohrung-zu-Außenwand-Stegprüfung.
+- **FIX-02, FIX-03, FIX-08 & Richardson/GCI — Harte Adaptive FEM-Netzkonvergenz (`crates/hainbuch-core/src/fem.rs`, FEM-UI, MCP `cad_run_fem`)**:
+  - Symmetrische null-sichere `relative_change_pct(prev, cur, floor) -> Option<f64>`: ein Abfall von `100 -> 0` liefert exakt `100 %` statt falscher `0 %`-Konvergenz.
+  - Fehlende oder außerhalb der Geometrie liegende Spannungssonden (`probe_von_mises_mpa: Vec<Option<f64>>`) werden niemals als `0 MPa` gewertet, sondern liefern explizit `ConvergenceVerdict::NotVerified`.
+  - Vorab-DOF- und RAM-Budget-Prüfung (`estimate_fem_dofs_and_memory_bytes`, `max_memory_bytes`, Standard `512 MiB`) bricht kontrolliert **vor** dem Solver-Aufruf ab.
+  - Automatische Richardson-Extrapolation & Roache-GCI (`DiscretizationEstimate`) ab 3 verfeinerten Netzen zur quantitativen Abschätzung des Diskretisierungsfehlers.
+- **FIX-04 — Spannkraft-Betriebsfenster & Hersteller-Drehzahlgrenze (`crates/hainbuch-core/src/clamping.rs`, CalculiX-Lab, MCP `cad_tolerance_scan`)**:
+  - `max_safe_rpm` umbenannt in `estimated_grip_limit_rpm` (mit abwärtskompatiblem `#[serde(alias = "max_safe_rpm")]`), ergänzt um explizite Hersteller-Maximaldrehzahl `manufacturer_max_rpm: Option<f64>` (blockiert `Pass` bei Überschreitung), Reibwert-Unsicherheit `friction_uncertainty_pct` (`conservative_grip_safety_factor`), Dünnwand-Ringbeul-Warnung (Bresse/Timoshenko) sowie gemeinsames `ClampingOperatingEnvelope` (`min_safe_rpm`, `max_safe_envelope_rpm`, `has_valid_window`, `limiting_factor`, `disclaimer_de`).
+- **FIX-05 — Analytische & bidirektionale Campbell-Resonanzsuche (`crates/hainbuch-core/src/rotordynamics.rs`, Messlabor, MCP `cad_modal_analysis`)**:
+  - Geschlossene analytische Eigenwert-Quadratik in $\Omega^2$ (`RotorSi::analytical_critical_rpms`) plus allgemeine bidirektionale & tangentiale Kreuzungssuche (`find_bidirectional_crossings`: `+ -> -`, `- -> +` und Tangentialberührungen) inkl. Frequenzresiduum.
+  - `separation_margin_pct: Option<f64>` liefert `None` statt erfundener `100 %`, wenn im Suchintervall `[0, search_max_rpm]` keine kritische Drehzahl liegt (getrennt ausgewiesen als `verified_clearance_above_op_pct`).
+- **FIX-06 & FIX-07 — Monte-Carlo-Konfidenzgrenzen & exakter Kipphebel (`crates/hainbuch-core/src/metrology.rs`)**:
+  - Künstlicher Mindesthebel `.max(0.1)` bei `AngularTilt` entfernt (`eval_overhang_mm == 0.0` ergibt exakt `0.0 µm`).
+  - Statistische Nachweisgrenze ergänzt: einseitige 95-%-Obergrenze `reject_ppm_upper_95` ($1 - 0{,}05^{1/N}$ bei `0` Ausschüssen, z. B. `59,91 ppm` bei `50 000` Stichproben; Wilson-95-%-Obergrenze bei $k > 0$), `yield_lower_95_pct`, nicht-normalverteilter ISO-22514-2-Quantil-`cpk_quantile` und Stichprobenlimit bis `250 000`.
+- **ENG-01, ENG-03 & ENG-04 — Typisierte physikalische Einheiten, Gemeinsames Unsicherheitsmodell & Gekoppeltes `EngineeringScenario` (`crates/hainbuch-core/src/engineering.rs`, MCP `cad_verify_engineering`)**:
+  - Neue typisierte Einheiten (`LengthMm`, `ForceN`, `TorqueNm`, `Rpm`, `TemperatureDeltaK`), einheitliche konservative ISO-14253-1-Guard-Band-Prüfung (`VerificationVerdict`, `UncertainQuantity`, `evaluate_upper_limit`, `evaluate_lower_limit`) und gekoppeltes `EngineeringScenario` (`evaluate_coupled_engineering_envelope`), das gemeinsame Temperatur-, Drehzahl-, Hersteller-, Last- und Werkstoffparameter konsistent über Spannkraft, B-Rep-Wandstärke, Rotordynamik und 3D-TIR-Monte-Carlo propagiert.
+- **10 Audit-Regressionstests (`bench32_v15_1_numerical_correctness_regression_suite`)**: Vollständige Regressionstests für sämtliche P0/P1-Befunde (`100 -> 0` FEM, fehlende Sonde -> `NotVerified`, ungemessene Wandstärke, dünner Bohrungssteg, Hersteller-Drehzahlgrenze, Gegenrichtungs-Resonanzkreuzung, fehlende Resonanz -> `None`, `50 000` Stichproben `0` Ausschuss -> `59,91 ppm`, Null-Auskragung -> `0 µm`, RAM-Budget-Vorababbruch + gekoppeltes `EngineeringScenario`).
+
+---
+
 ## [v15.0.0] - 2026-12-21
 
 ### Neu in v15.0.0 — Industrial Reliability & Next-Level Precision Engineering (`bench31`)

@@ -1289,17 +1289,40 @@ fn draw_clamping_force_curve_tab(
                         ));
                         ui.end_row();
 
-                        ui.label("Max. sichere Drehzahl / Nulldurchgang:");
+                        ui.label("Geschaetztes Grifflimit / Nulldurchgang:");
                         ui.strong(format!(
                             "{:.0} rpm / {:.0} rpm",
-                            rep.max_safe_rpm, rep.zero_force_rpm
+                            rep.estimated_grip_limit_rpm, rep.zero_force_rpm
                         ));
+                        ui.end_row();
+
+                        ui.label("Betriebsfenster / Begrenzer:");
+                        let env_str = match (
+                            rep.operating_envelope.min_safe_rpm,
+                            rep.operating_envelope.max_safe_envelope_rpm,
+                        ) {
+                            (Some(lo), Some(hi)) => format!(
+                                "{lo:.0}..{hi:.0} rpm ({})",
+                                sanitize_ui_text(&rep.operating_envelope.limiting_factor)
+                            ),
+                            _ => sanitize_ui_text(&rep.operating_envelope.limiting_factor),
+                        };
+                        ui.label(env_str);
                         ui.end_row();
                     });
 
                 for w in &rep.warnings {
-                    ui.colored_label(CAD_AMBER, RichText::new(format!("- {}", sanitize_ui_text(w))).small());
+                    ui.colored_label(
+                        CAD_AMBER,
+                        RichText::new(format!("- {}", sanitize_ui_text(w))).small(),
+                    );
                 }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(sanitize_ui_text(&rep.operating_envelope.disclaimer_de))
+                        .small()
+                        .color(CAD_MUTED),
+                );
             } else {
                 ui.label(
                     RichText::new("Klicken Sie auf 'Spannkraft-Kurve berechnen', um Fliehkraftverlust, Lame-Rohrverformung und sichere Grenzdrehzahl zu pruefen.")

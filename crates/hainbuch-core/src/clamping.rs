@@ -77,6 +77,9 @@ fn default_speed_steps() -> usize {
 fn default_min_safety_factor() -> f64 {
     2.0
 }
+fn default_friction_uncertainty_pct() -> f64 {
+    15.0
+}
 
 /// Complete physical configuration for nonlinear chuck/collet clamping-force analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +150,13 @@ pub struct ClampingSystemConfig {
     /// Minimum required grip safety factor (ISO 16156 / DIN 6386 typically `2.0`).
     #[serde(default = "default_min_safety_factor")]
     pub min_safety_factor: f64,
+    /// Optional manufacturer nameplate maximum permissible chuck speed in RPM.
+    /// Operating above this limit ALWAYS rejects release approval regardless of grip reserve.
+    #[serde(default)]
+    pub manufacturer_max_rpm: Option<f64>,
+    /// Relative uncertainty (+/- %) on workpiece clamping friction coefficient `mu_wp` (default `15%`).
+    #[serde(default = "default_friction_uncertainty_pct")]
+    pub friction_uncertainty_pct: f64,
 }
 
 impl Default for ClampingSystemConfig {
@@ -174,6 +184,8 @@ impl Default for ClampingSystemConfig {
             max_rpm: default_max_rpm(),
             speed_steps: default_speed_steps(),
             min_safety_factor: default_min_safety_factor(),
+            manufacturer_max_rpm: None,
+            friction_uncertainty_pct: default_friction_uncertainty_pct(),
         }
     }
 }
@@ -193,6 +205,9 @@ pub struct ClampingSpeedPoint {
     pub workpiece_max_hoop_stress_mpa: f64,
     pub workpiece_von_mises_mpa: f64,
     pub grip_safety_factor: f64,
+    /// Conservative lower-bound grip safety factor accounting for `-friction_uncertainty_pct`.
+    #[serde(default)]
+    pub conservative_grip_safety_factor: f64,
     pub crush_safety_factor: f64,
     pub safe: bool,
 }
@@ -203,6 +218,24 @@ pub enum ClampingVerdict {
     Pass,
     Fail,
     NotVerified,
+}
+
+/// Validated clamping operating speed window considering grip loss, workpiece crush/buckling,
+/// friction uncertainty, and manufacturer nameplate speed limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClampingOperatingEnvelope {
+    /// Minimum permissible RPM (can be > 0 for thin-walled tubes that crush statically at 0 rpm).
+    pub min_safe_rpm: Option<f64>,
+    /// Maximum permissible RPM bounded jointly by grip limit, friction uncertainty, and manufacturer nameplate.
+    pub max_safe_envelope_rpm: Option<f64>,
+    /// `true` iff a non-empty permissible speed window `[min_safe_rpm, max_safe_envelope_rpm]` exists.
+    pub has_valid_window: bool,
+    /// `true` if `operating_rpm` exceeds `manufacturer_max_rpm`.
+    pub manufacturer_limit_exceeded: bool,
+    /// Dominant physical or nameplate limit governing the upper/lower boundary.
+    pub limiting_factor: String,
+    /// Mandatory engineering disclaimer (analytical software check never replaces manufacturer rating).
+    pub disclaimer_de: String,
 }
 
 /// Complete nonlinear clamping force & speed-curve engineering report.
@@ -220,7 +253,14 @@ pub struct ClampingAnalysisReport {
     pub operating_point: ClampingSpeedPoint,
     pub required_radial_force_n: f64,
     pub resultant_cutting_friction_demand_n: f64,
-    pub max_safe_rpm: f64,
+    /// Analytical centrifugal grip-loss speed limit ONLY (does NOT include manufacturer rating or resonances!).
+    #[serde(alias = "max_safe_rpm")]
+    pub estimated_grip_limit_rpm: f64,
+    /// Optional manufacturer chuck nameplate maximum speed limit in RPM.
+    #[serde(default)]
+    pub manufacturer_max_rpm: Option<f64>,
+    /// Joint operating window incorporating grip safety, workpiece Lamé yield, and nameplate rating.
+    pub operating_envelope: ClampingOperatingEnvelope,
     pub zero_force_rpm: f64,
     pub clamping_force_loss_at_op_pct: f64,
     pub speed_curve: Vec<ClampingSpeedPoint>,
@@ -344,6 +384,17 @@ pub fn analyze_clamping_system(
     if !cfg.min_safety_factor.is_finite() || cfg.min_safety_factor <= 0.0 {
         return Err("min_safety_factor muss endlich und > 0 sein.".into());
     }
+    if let Some(mfg_rpm) = cfg.manufacturer_max_rpm {
+        if !mfg_rpm.is_finite() || mfg_rpm <= 0.0 {
+            return Err("manufacturer_max_rpm muss endlich und > 0 rpm sein.".into());
+        }
+    }
+    if !cfg.friction_uncertainty_pct.is_finite()
+        || cfg.friction_uncertainty_pct < 0.0
+        || cfg.friction_uncertainty_pct >= 80.0
+    {
+        return Err("friction_uncertainty_pct muss im Bereich [0, 80)% liegen.".into());
+    }
 
     let mut warnings = Vec::new();
 
@@ -429,13 +480,34 @@ pub fn analyze_clamping_system(
     let resultant_cutting_friction_demand_n = (tangential_cutting_n * tangential_cutting_n
         + cfg.axial_cutting_force_n * cfg.axial_cutting_force_n)
         .sqrt();
+    let mu_unc_factor = (1.0 - cfg.friction_uncertainty_pct / 100.0).max(0.2);
+    let mu_wp_conservative = cfg.workpiece_friction_mu * mu_unc_factor;
     let required_radial_force_n =
         cfg.min_safety_factor * resultant_cutting_friction_demand_n / cfg.workpiece_friction_mu;
+    let required_radial_force_conservative_n =
+        cfg.min_safety_factor * resultant_cutting_friction_demand_n / mu_wp_conservative;
+
+    // Maximum radial force permitted before hollow/solid workpiece hits crush safety limit (S_crush >= 1.25)
+    let lame_stress_per_mpa = if a > 1e-6 { 2.0 * b2 / (b2 - a2) } else { 1.0 };
+    let max_allowable_radial_crush_n = (yield_wp / 1.25) * contact_area_mm2 / lame_stress_per_mpa;
 
     // Centrifugal coefficient K_cf such that F_cf(omega) = K_cf * omega^2
     let k_cf_n_s2 =
         (cfg.segment_count as f64) * cfg.segment_mass_kg * (cfg.segment_cg_radius_mm * 1.0e-3);
     let base_radial_n = (static_radial_force_n + thermal_radial_shift_n).max(0.0);
+
+    // Optional thin-wall elastic ring buckling pressure check (Bresse/Timoshenko p_cr = E/(4*(1-nu^2))*(t/R_m)^3)
+    let thin_wall_buckling_p_cr_mpa = if a > 1e-6 {
+        let wall_t = b - a;
+        let r_mean = 0.5 * (a + b);
+        if wall_t / r_mean < 0.25 {
+            Some((e_wp / (4.0 * (1.0 - nu_wp * nu_wp))) * (wall_t / r_mean).powi(3))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let eval_point = |rpm: f64| -> ClampingSpeedPoint {
         let omega = 2.0 * PI * rpm / 60.0;
@@ -452,13 +524,7 @@ pub fn analyze_clamping_system(
         } else {
             0.0
         };
-        let max_hoop_stress_mpa = if a > 1e-6 {
-            2.0 * contact_pressure_mpa * b2 / (b2 - a2)
-        } else {
-            contact_pressure_mpa
-        };
-        // At inner bore r=a: sigma_r=0, sigma_theta=-max_hoop, sigma_z=0 => sigma_vM = max_hoop
-        // For solid bar a=0: sigma_r=sigma_theta=-p_o, sigma_z=0 => sigma_vM = p_o
+        let max_hoop_stress_mpa = contact_pressure_mpa * lame_stress_per_mpa;
         let von_mises_mpa = max_hoop_stress_mpa;
 
         let grip_safety_factor = if resultant_cutting_friction_demand_n > 1e-9 {
@@ -468,12 +534,16 @@ pub fn analyze_clamping_system(
         } else {
             0.0
         };
+        let conservative_grip_safety_factor = grip_safety_factor * mu_unc_factor;
         let crush_safety_factor = if von_mises_mpa > 1e-9 {
             yield_wp / von_mises_mpa
         } else {
             999.0
         };
-        let safe = grip_safety_factor >= cfg.min_safety_factor && crush_safety_factor >= 1.25;
+        let within_mfg_limit = cfg.manufacturer_max_rpm.is_none_or(|lim| rpm <= lim);
+        let safe = grip_safety_factor >= cfg.min_safety_factor
+            && crush_safety_factor >= 1.25
+            && within_mfg_limit;
 
         ClampingSpeedPoint {
             rpm,
@@ -488,13 +558,14 @@ pub fn analyze_clamping_system(
             workpiece_max_hoop_stress_mpa: max_hoop_stress_mpa,
             workpiece_von_mises_mpa: von_mises_mpa,
             grip_safety_factor,
+            conservative_grip_safety_factor,
             crush_safety_factor,
             safe,
         }
     };
 
-    // 5. Analytical max safe RPM and zero-force RPM
-    let max_safe_rpm = if base_radial_n <= required_radial_force_n {
+    // 5. Analytical centrifugal grip limit, crush lower-RPM bound, and unified operating envelope
+    let estimated_grip_limit_rpm = if base_radial_n <= required_radial_force_n {
         0.0
     } else if k_cf_n_s2 <= 1e-12 {
         cfg.max_rpm
@@ -502,6 +573,48 @@ pub fn analyze_clamping_system(
         let omega_safe = ((base_radial_n - required_radial_force_n) / k_cf_n_s2).sqrt();
         (omega_safe * 60.0 / (2.0 * PI)).max(0.0)
     };
+    let conservative_grip_limit_rpm = if base_radial_n <= required_radial_force_conservative_n {
+        0.0
+    } else if k_cf_n_s2 <= 1e-12 {
+        cfg.max_rpm
+    } else {
+        let omega_c = ((base_radial_n - required_radial_force_conservative_n) / k_cf_n_s2).sqrt();
+        (omega_c * 60.0 / (2.0 * PI)).max(0.0)
+    };
+    let min_crush_safe_rpm = if base_radial_n <= max_allowable_radial_crush_n {
+        Some(0.0)
+    } else if k_cf_n_s2 <= 1e-12 {
+        None
+    } else {
+        let omega_min = ((base_radial_n - max_allowable_radial_crush_n) / k_cf_n_s2).sqrt();
+        Some((omega_min * 60.0 / (2.0 * PI)).max(0.0))
+    };
+
+    let (upper_bound_rpm, limiting_factor) = match cfg.manufacturer_max_rpm {
+        Some(mfg) if mfg < estimated_grip_limit_rpm => {
+            (mfg, "Hersteller-Grenzdrehzahl (Typenschild)".to_string())
+        }
+        _ => (
+            estimated_grip_limit_rpm,
+            "Fliehkraft-Griffsicherheit (S_grip)".to_string(),
+        ),
+    };
+    let (min_safe_rpm, max_safe_envelope_rpm, has_valid_window, env_limiter) =
+        match min_crush_safe_rpm {
+            Some(lo) if lo <= upper_bound_rpm && base_radial_n > 0.0 => {
+                (Some(lo), Some(upper_bound_rpm), true, limiting_factor)
+            }
+            _ => (
+                None,
+                None,
+                false,
+                "Werkstueck-Quetschgrenze (Lame) / kein gueltiges Betriebsfenster".to_string(),
+            ),
+        };
+    let manufacturer_limit_exceeded = cfg
+        .manufacturer_max_rpm
+        .is_some_and(|lim| cfg.operating_rpm > lim);
+
     let zero_force_rpm = if base_radial_n <= 0.0 {
         0.0
     } else if k_cf_n_s2 <= 1e-12 {
@@ -518,10 +631,31 @@ pub fn analyze_clamping_system(
         100.0
     };
 
+    if manufacturer_limit_exceeded {
+        if let Some(mfg) = cfg.manufacturer_max_rpm {
+            warnings.push(format!(
+                "KEINE BETRIEBSFREIGABE: Betriebsdrehzahl {:.0} rpm ueberschreitet Hersteller-Grenzdrehzahl {:.0} rpm.",
+                cfg.operating_rpm, mfg
+            ));
+        }
+    }
     if operating_point.grip_safety_factor < cfg.min_safety_factor {
         warnings.push(format!(
-            "Spannsicherheit bei {:.0} rpm zu gering: S_grip={:.2} < S_min={:.2} (max. sichere Drehzahl: {:.0} rpm).",
-            cfg.operating_rpm, operating_point.grip_safety_factor, cfg.min_safety_factor, max_safe_rpm
+            "Spannsicherheit bei {:.0} rpm zu gering: S_grip={:.2} < S_min={:.2} (geschaetztes Fliehkraft-Grifflimit: {:.0} rpm).",
+            cfg.operating_rpm,
+            operating_point.grip_safety_factor,
+            cfg.min_safety_factor,
+            estimated_grip_limit_rpm
+        ));
+    } else if cfg.friction_uncertainty_pct > 0.0
+        && operating_point.conservative_grip_safety_factor < cfg.min_safety_factor
+    {
+        warnings.push(format!(
+            "Reibwert-Unsicherheit (±{:.0}%): konservative Griffsicherheit S_grip_min={:.2} < S_min={:.2} (konservatives Grifflimit {:.0} rpm).",
+            cfg.friction_uncertainty_pct,
+            operating_point.conservative_grip_safety_factor,
+            cfg.min_safety_factor,
+            conservative_grip_limit_rpm
         ));
     }
     if operating_point.crush_safety_factor < 1.25 {
@@ -532,6 +666,14 @@ pub fn analyze_clamping_system(
             operating_point.crush_safety_factor,
             operating_point.workpiece_outer_collapse_um
         ));
+    }
+    if let Some(p_cr) = thin_wall_buckling_p_cr_mpa {
+        if operating_point.contact_pressure_mpa > 0.5 * p_cr {
+            warnings.push(format!(
+                "Duennwand-Rohrbeulrisiko: Spanndruck {:.1} MPa vs. elastischer Ringbeuldruck p_cr={:.1} MPa.",
+                operating_point.contact_pressure_mpa, p_cr
+            ));
+        }
     }
     if clamping_force_loss_at_op_pct > 45.0 {
         warnings.push(format!(
@@ -548,15 +690,28 @@ pub fn analyze_clamping_system(
         speed_curve.push(eval_point(frac * sweep_max));
     }
 
-    let passed = operating_point.safe && base_radial_n > 0.0;
+    let passed = operating_point.safe && base_radial_n > 0.0 && !manufacturer_limit_exceeded;
     let verdict = if passed {
         ClampingVerdict::Pass
     } else {
         ClampingVerdict::Fail
     };
 
+    let operating_envelope = ClampingOperatingEnvelope {
+        min_safe_rpm,
+        max_safe_envelope_rpm,
+        has_valid_window,
+        manufacturer_limit_exceeded,
+        limiting_factor: env_limiter,
+        disclaimer_de: "Analytische Vorberechnung ersetzt keine Hersteller-Drehzahlfreigabe oder reale Spannkraftmessung (DIN 6386 / ISO 16156).".into(),
+    };
+
+    let env_txt = match (min_safe_rpm, max_safe_envelope_rpm) {
+        (Some(lo), Some(hi)) => format!("[{lo:.0}..{hi:.0}] rpm"),
+        _ => "kein gueltiges Fenster".to_string(),
+    };
     let summary_de = format!(
-        "{}: F_r(0)={:.1} kN -> F_r({:.0} rpm)={:.1} kN (-{:.1}% Fliehkraft), M_max={:.0} Nm, S_grip={:.2}, S_crush={:.2}, n_max_sicher={:.0} rpm, Lamé-Einfall={:.1} um.",
+        "{}: F_r(0)={:.1} kN -> F_r({:.0} rpm)={:.1} kN (-{:.1}% Fliehkraft), M_max={:.0} Nm, S_grip={:.2}, S_crush={:.2}, Betriebsfenster={}, Grifflimit={:.0} rpm, Lame-Einfall={:.1} um.",
         if passed { "PASS" } else { "FAIL" },
         base_radial_n / 1000.0,
         cfg.operating_rpm,
@@ -565,7 +720,8 @@ pub fn analyze_clamping_system(
         operating_point.transmittable_torque_nm,
         operating_point.grip_safety_factor,
         operating_point.crush_safety_factor,
-        max_safe_rpm,
+        env_txt,
+        estimated_grip_limit_rpm,
         operating_point.workpiece_outer_collapse_um,
     );
 
@@ -582,7 +738,9 @@ pub fn analyze_clamping_system(
         operating_point,
         required_radial_force_n,
         resultant_cutting_friction_demand_n,
-        max_safe_rpm,
+        estimated_grip_limit_rpm,
+        manufacturer_max_rpm: cfg.manufacturer_max_rpm,
+        operating_envelope,
         zero_force_rpm: if zero_force_rpm.is_finite() {
             zero_force_rpm
         } else {

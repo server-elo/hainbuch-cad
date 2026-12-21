@@ -4501,6 +4501,10 @@ pub fn run_mesh_convergence_with_context(
     }
 }
 
+fn default_adaptive_max_memory_bytes() -> usize {
+    512 * 1024 * 1024 // 512 MiB pre-solve safety cap
+}
+
 /// Configuration for automatic adaptive FEM mesh convergence refinement with singularity detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveConvergenceConfig {
@@ -4508,6 +4512,9 @@ pub struct AdaptiveConvergenceConfig {
     pub max_resolution: usize,
     pub resolution_step: usize,
     pub max_dofs: usize,
+    /// Pre-solve RAM budget in bytes checked BEFORE invoking the mesher/solver.
+    #[serde(default = "default_adaptive_max_memory_bytes")]
+    pub max_memory_bytes: usize,
     pub target_disp_rel_pct: f64,
     pub target_energy_rel_pct: f64,
     pub target_stress_rel_pct: f64,
@@ -4523,6 +4530,7 @@ impl Default for AdaptiveConvergenceConfig {
             max_resolution: 16,
             resolution_step: 3,
             max_dofs: 60_000,
+            max_memory_bytes: default_adaptive_max_memory_bytes(),
             target_disp_rel_pct: 2.0,
             target_energy_rel_pct: 3.0,
             target_stress_rel_pct: 5.0,
@@ -4540,12 +4548,25 @@ pub enum ConvergenceVerdict {
     /// Global displacement and strain energy converged while peak stress kept diverging
     /// monotonically (classic re-entrant corner / Dirichlet edge singularity).
     StressSingularityDetected,
-    /// Stopped upon hitting `max_resolution` or `max_dofs` before all targets converged.
+    /// Stopped upon hitting `max_resolution`, `max_dofs`, or `max_memory_bytes` before convergence.
     BudgetExhausted,
+    /// Requested probe measurement point was missing/invalid (never treated as 0 MPa or Converged).
+    NotVerified,
     /// Cancelled via [`crate::job::JobContext`].
     Cancelled,
     /// Solver or boundary-condition error prevented convergence evaluation.
     Failed,
+}
+
+/// Quantified Richardson-extrapolation & Roache Grid Convergence Index (GCI) discretization estimate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscretizationEstimate {
+    pub observed_order_disp: f64,
+    pub extrapolated_displacement_mm: f64,
+    pub gci_disp_fine_pct: f64,
+    pub extrapolated_strain_energy_mj: f64,
+    pub gci_energy_fine_pct: f64,
+    pub monotonic_convergence: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4556,7 +4577,8 @@ pub struct AdaptiveConvergenceStep {
     pub max_displacement_mm: f64,
     pub strain_energy_mj: f64,
     pub max_von_mises_mpa: f64,
-    pub probe_von_mises_mpa: Vec<f64>,
+    /// Measured von Mises stress at each requested 3D probe point (`None` if missing/unmeasured — NEVER 0.0!).
+    pub probe_von_mises_mpa: Vec<Option<f64>>,
     pub disp_delta_pct: Option<f64>,
     pub energy_delta_pct: Option<f64>,
     pub stress_delta_pct: Option<f64>,
@@ -4570,14 +4592,178 @@ pub struct AdaptiveConvergenceReport {
     pub steps: Vec<AdaptiveConvergenceStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_result: Option<FemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discretization_estimate: Option<DiscretizationEstimate>,
     pub singularity_suspected: bool,
     pub summary_de: String,
     pub warnings: Vec<String>,
 }
 
+/// Symmetric, sign- and zero-safe relative percentage change between `previous` and `current`.
+/// Scales by `max(|previous|, |current|, floor)` so a drop from `100.0 -> 0.0` yields `Some(100.0)`
+/// (never a false `0.0%`), and non-finite inputs yield `None`.
+pub fn relative_change_pct(previous: f64, current: f64, floor: f64) -> Option<f64> {
+    if !previous.is_finite() || !current.is_finite() || !floor.is_finite() || floor <= 0.0 {
+        return None;
+    }
+    let scale = previous.abs().max(current.abs()).max(floor);
+    Some(((current - previous).abs() / scale) * 100.0)
+}
+
+/// Conservative pre-solve estimate of `(estimated_dofs, estimated_memory_bytes)` for a given
+/// mesh resolution, mesher kind, and part bounding box so oversized problems abort cleanly
+/// BEFORE allocating sparse matrices or invoking external meshers.
+pub fn estimate_fem_dofs_and_memory_bytes(
+    grid_resolution: usize,
+    mesher: FemMesherKind,
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+) -> (usize, usize) {
+    let dx = (bbox_max[0] - bbox_min[0]).abs().max(1e-3);
+    let dy = (bbox_max[1] - bbox_min[1]).abs().max(1e-3);
+    let dz = (bbox_max[2] - bbox_min[2]).abs().max(1e-3);
+    let max_d = dx.max(dy).max(dz);
+    let r = grid_resolution.clamp(2, 64) as f64;
+    let nx = ((dx / max_d) * r).ceil().max(2.0) as usize;
+    let ny = ((dy / max_d) * r).ceil().max(2.0) as usize;
+    let nz = ((dz / max_d) * r).ceil().max(2.0) as usize;
+    let base_nodes = (nx + 1).saturating_mul(ny + 1).saturating_mul(nz + 1);
+    let (node_mult, bytes_per_dof) = match mesher {
+        FemMesherKind::VoxelHex8 => (1.0_f64, 1_600usize),
+        FemMesherKind::AutoConformalTet4 | FemMesherKind::ConformalTet4Gmsh => {
+            (1.35_f64, 1_800usize)
+        }
+        FemMesherKind::ConformalTet10Gmsh => (6.0_f64, 3_200usize),
+    };
+    let est_nodes = ((base_nodes as f64) * node_mult).ceil() as usize;
+    let est_dofs = est_nodes.saturating_mul(3);
+    let est_bytes = est_dofs.saturating_mul(bytes_per_dof);
+    (est_dofs, est_bytes)
+}
+
+fn compute_richardson_gci(
+    steps: &[AdaptiveConvergenceStep],
+    mesher: FemMesherKind,
+) -> Option<DiscretizationEstimate> {
+    if steps.len() < 3 {
+        return None;
+    }
+    let s1 = &steps[steps.len() - 3];
+    let s2 = &steps[steps.len() - 2];
+    let s3 = &steps[steps.len() - 1];
+    if s1.num_elements == 0
+        || s2.num_elements <= s1.num_elements
+        || s3.num_elements <= s2.num_elements
+    {
+        return None;
+    }
+    let r12 = (s2.num_elements as f64 / s1.num_elements as f64).cbrt();
+    let r23 = (s3.num_elements as f64 / s2.num_elements as f64).cbrt();
+    if r12 <= 1.02 || r23 <= 1.02 {
+        return None;
+    }
+    let formal_p = match mesher {
+        FemMesherKind::ConformalTet10Gmsh => 2.0_f64,
+        _ => 1.0_f64,
+    };
+
+    let e12_u = s2.max_displacement_mm - s1.max_displacement_mm;
+    let e23_u = s3.max_displacement_mm - s2.max_displacement_mm;
+    let monotonic = e12_u * e23_u > 0.0 && e12_u.abs() > e23_u.abs() && e23_u.abs() > 1e-12;
+    let p_obs = if monotonic {
+        let ratio = (e12_u.abs() / e23_u.abs()).ln();
+        let r_avg = 0.5 * (r12 + r23);
+        (ratio / r_avg.ln()).clamp(0.5, 4.0)
+    } else {
+        formal_p
+    };
+    let fs = if monotonic { 1.25 } else { 3.0 };
+    let denom = (r23.powf(p_obs) - 1.0).max(0.05);
+
+    let ext_u = s3.max_displacement_mm + e23_u / denom;
+    let rel_u =
+        relative_change_pct(s2.max_displacement_mm, s3.max_displacement_mm, 1e-9).unwrap_or(100.0);
+    let gci_u = (fs * rel_u / denom).min(100.0);
+
+    let e23_e = s3.strain_energy_mj - s2.strain_energy_mj;
+    let ext_e = s3.strain_energy_mj + e23_e / denom;
+    let rel_e =
+        relative_change_pct(s2.strain_energy_mj, s3.strain_energy_mj, 1e-9).unwrap_or(100.0);
+    let gci_e = (fs * rel_e / denom).min(100.0);
+
+    Some(DiscretizationEstimate {
+        observed_order_disp: p_obs,
+        extrapolated_displacement_mm: ext_u,
+        gci_disp_fine_pct: gci_u,
+        extrapolated_strain_energy_mj: ext_e,
+        gci_energy_fine_pct: gci_e,
+        monotonic_convergence: monotonic,
+    })
+}
+
+/// Exact closest point on triangle `(a, b, c)` returning `(dist_sq, [w_a, w_b, w_c])`.
+fn closest_point_on_triangle_bary(
+    p: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+) -> (f64, [f64; 3]) {
+    let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let dist_sq_bary = |w: [f64; 3]| -> (f64, [f64; 3]) {
+        let q = [
+            w[0] * a[0] + w[1] * b[0] + w[2] * c[0],
+            w[0] * a[1] + w[1] * b[1] + w[2] * c[1],
+            w[0] * a[2] + w[1] * b[2] + w[2] * c[2],
+        ];
+        let d = sub(p, q);
+        (dot(d, d), w)
+    };
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return dist_sq_bary([1.0, 0.0, 0.0]);
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return dist_sq_bary([0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-30);
+        return dist_sq_bary([1.0 - v, v, 0.0]);
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return dist_sq_bary([0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-30);
+        return dist_sq_bary([1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-30);
+        return dist_sq_bary([0.0, 1.0 - w, w]);
+    }
+    let denom = (va + vb + vc).max(1e-30);
+    let v = vb / denom;
+    let w = vc / denom;
+    dist_sq_bary([(1.0 - v - w).max(0.0), v.max(0.0), w.max(0.0)])
+}
+
 /// Automatically refines the FEM mesh until displacement, Clapeyron strain energy, and stresses
-/// (or user probe points) stabilize within [`AdaptiveConvergenceConfig`] tolerances, detecting
-/// stress singularities separately so re-entrant corners do not falsely block convergence checks.
+/// (or user probe points) stabilize within [`AdaptiveConvergenceConfig`] tolerances, checking
+/// DOF & RAM budgets BEFORE solving, never interpreting missing stress probes as 0 MPa, and
+/// reporting Richardson/GCI discretization error when >= 3 meshes are solved.
 pub fn run_adaptive_mesh_convergence(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -4590,29 +4776,71 @@ pub fn run_adaptive_mesh_convergence(
     let start_res = adaptive_cfg.start_resolution.clamp(4, 18);
     let max_res = adaptive_cfg.max_resolution.clamp(start_res, 20);
     let step_res = adaptive_cfg.resolution_step.max(1);
-    let max_dofs = adaptive_cfg.max_dofs.max(3_000);
+    let max_dofs = adaptive_cfg.max_dofs.max(300);
+    let max_mem = adaptive_cfg.max_memory_bytes.max(1_048_576);
     let target_disp = adaptive_cfg.target_disp_rel_pct.clamp(0.1, 25.0);
     let target_energy = adaptive_cfg.target_energy_rel_pct.clamp(0.1, 25.0);
     let target_stress = adaptive_cfg.target_stress_rel_pct.clamp(0.2, 30.0);
 
-    // Pre-map optional 3D stress probe points to nearest mesh vertex indices
-    let probe_vert_indices: Vec<Option<usize>> = adaptive_cfg
+    let bbox_diag = ((mass_props.bbox_max[0] - mass_props.bbox_min[0]).powi(2)
+        + (mass_props.bbox_max[1] - mass_props.bbox_min[1]).powi(2)
+        + (mass_props.bbox_max[2] - mass_props.bbox_min[2]).powi(2))
+    .sqrt()
+    .max(1.0);
+    let max_surface_tol = (bbox_diag * 0.05).max(1.0);
+
+    // Pre-map optional 3D stress probe points onto mesh triangles with barycentric weights.
+    // Valid interior points (verified via OCCT BRepClass3d_SolidClassifier) or points within
+    // `max_surface_tol` of the B-Rep surface resolve cleanly; out-of-domain or non-finite
+    // probes stay `None` (NEVER silently converted to 0.0 MPa!).
+    let finite_probes: Vec<[f64; 3]> = adaptive_cfg
+        .probe_points_mm
+        .iter()
+        .copied()
+        .filter(|pt| pt[0].is_finite() && pt[1].is_finite() && pt[2].is_finite())
+        .collect();
+    let inside_flags = if finite_probes.is_empty() {
+        Vec::new()
+    } else {
+        solid.classify_points_in_solid(&finite_probes)
+    };
+    let mut finite_cursor = 0usize;
+    let probe_tri_bary: Vec<Option<([usize; 3], [f64; 3])>> = adaptive_cfg
         .probe_points_mm
         .iter()
         .map(|&pt| {
-            mesh.positions
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    let da = (f64::from(a[0]) - pt[0]).powi(2)
-                        + (f64::from(a[1]) - pt[1]).powi(2)
-                        + (f64::from(a[2]) - pt[2]).powi(2);
-                    let db = (f64::from(b[0]) - pt[0]).powi(2)
-                        + (f64::from(b[1]) - pt[1]).powi(2)
-                        + (f64::from(b[2]) - pt[2]).powi(2);
-                    da.total_cmp(&db)
-                })
-                .map(|(idx, _)| idx)
+            if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
+                return None;
+            }
+            let is_inside = inside_flags.get(finite_cursor).copied().unwrap_or(false);
+            finite_cursor += 1;
+            let n_verts = mesh.positions.len();
+            let mut best: Option<(f64, [usize; 3], [f64; 3])> = None;
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+                    continue;
+                }
+                let p0 = mesh.positions[i0];
+                let p1 = mesh.positions[i1];
+                let p2 = mesh.positions[i2];
+                let (d2, bary) = closest_point_on_triangle_bary(
+                    pt,
+                    [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])],
+                    [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2])],
+                    [f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2])],
+                );
+                if best.as_ref().is_none_or(|b| d2 < b.0) {
+                    best = Some((d2, [i0, i1, i2], bary));
+                }
+            }
+            best.and_then(|(d2, tri, bary)| {
+                if is_inside || d2.sqrt() <= max_surface_tol {
+                    Some((tri, bary))
+                } else {
+                    None
+                }
+            })
         })
         .collect();
 
@@ -4628,6 +4856,7 @@ pub fn run_adaptive_mesh_convergence(
         if let Err(je) = ctx.check() {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
+                discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result,
                 singularity_suspected: false,
@@ -4635,6 +4864,23 @@ pub fn run_adaptive_mesh_convergence(
                 warnings,
             };
         }
+
+        // Pre-solve DOF & RAM budget check BEFORE allocating mesh or invoking the solver!
+        let (est_dofs, est_bytes) = estimate_fem_dofs_and_memory_bytes(
+            cur_res,
+            base_cfg.mesher,
+            mass_props.bbox_min,
+            mass_props.bbox_max,
+        );
+        if est_dofs > max_dofs || est_bytes > max_mem {
+            warnings.push(format!(
+                "Vorab-Budgetgrenze bei Aufloesung {cur_res} ueberschritten (geschaetzt ~{est_dofs} DOFs / {:.1} MiB vs. Budget {max_dofs} DOFs / {:.1} MiB): kontrollierter Abbruch vor Solver-Start.",
+                est_bytes as f64 / (1024.0 * 1024.0),
+                max_mem as f64 / (1024.0 * 1024.0)
+            ));
+            break;
+        }
+
         ctx.set_progress((step_idx as f32) / total_planned);
         step_idx += 1;
 
@@ -4644,6 +4890,7 @@ pub fn run_adaptive_mesh_convergence(
         if res.status == FemStatus::Cancelled {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
+                discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result,
                 singularity_suspected: false,
@@ -4655,6 +4902,7 @@ pub fn run_adaptive_mesh_convergence(
             warnings.extend(res.errors.clone());
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Failed,
+                discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result: Some(res),
                 singularity_suspected: false,
@@ -4666,32 +4914,24 @@ pub fn run_adaptive_mesh_convergence(
             };
         }
 
-        let probe_vm: Vec<f64> = probe_vert_indices
+        // Preserve missing/non-finite probe stress explicitly as `None` (NEVER 0.0 MPa!)
+        let probe_vm: Vec<Option<f64>> = probe_tri_bary
             .iter()
-            .map(|opt_i| {
-                opt_i
-                    .and_then(|i| res.vertex_von_mises_mpa.get(i))
-                    .map(|&v| f64::from(v))
-                    .unwrap_or(0.0)
+            .map(|opt_tb| {
+                let ([i0, i1, i2], bary) = (*opt_tb)?;
+                let v0 = f64::from(*res.vertex_von_mises_mpa.get(i0)?);
+                let v1 = f64::from(*res.vertex_von_mises_mpa.get(i1)?);
+                let v2 = f64::from(*res.vertex_von_mises_mpa.get(i2)?);
+                let val = bary[0] * v0 + bary[1] * v1 + bary[2] * v2;
+                val.is_finite().then_some(val)
             })
             .collect();
 
-        let rel_pct = |prev: f64, cur: f64, floor: f64| -> f64 {
-            if cur.abs() > floor {
-                ((cur - prev).abs() / cur.abs()) * 100.0
-            } else {
-                0.0
-            }
-        };
         let (disp_delta, energy_delta, stress_delta) = if let Some(prev) = steps.last() {
             (
-                Some(rel_pct(
-                    prev.max_displacement_mm,
-                    res.max_displacement_mm,
-                    1e-9,
-                )),
-                Some(rel_pct(prev.strain_energy_mj, res.strain_energy_mj, 1e-9)),
-                Some(rel_pct(prev.max_von_mises_mpa, res.max_von_mises_mpa, 1e-6)),
+                relative_change_pct(prev.max_displacement_mm, res.max_displacement_mm, 1e-9),
+                relative_change_pct(prev.strain_energy_mj, res.strain_energy_mj, 1e-9),
+                relative_change_pct(prev.max_von_mises_mpa, res.max_von_mises_mpa, 1e-6),
             )
         } else {
             (None, None, None)
@@ -4715,6 +4955,27 @@ pub fn run_adaptive_mesh_convergence(
         });
         final_result = Some(res);
 
+        // If any requested probe point could not be measured, block false convergence -> NotVerified!
+        let missing_probe = steps
+            .last()
+            .is_some_and(|s| s.probe_von_mises_mpa.iter().any(|p| p.is_none()));
+        if missing_probe {
+            warnings.push(
+                "Mindestens ein angeforderter 3D-Spannungs-Sondenpunkt liegt ausserhalb des Netzes oder hat keinen gueltigen Messwert (NOT_VERIFIED)."
+                    .into(),
+            );
+            ctx.set_progress(1.0);
+            return AdaptiveConvergenceReport {
+                verdict: ConvergenceVerdict::NotVerified,
+                discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
+                steps,
+                final_result,
+                singularity_suspected: false,
+                summary_de: "NOT_VERIFIED: Angeforderter FEM-Sondenpunkt nicht messbar.".into(),
+                warnings,
+            };
+        }
+
         // Evaluate stopping criteria once >= 2 strictly refined levels exist
         if steps.len() >= 2 {
             let prev = &steps[steps.len() - 2];
@@ -4730,7 +4991,12 @@ pub fn run_adaptive_mesh_convergence(
                 last.probe_von_mises_mpa
                     .iter()
                     .zip(&prev.probe_von_mises_mpa)
-                    .all(|(&c, &p)| rel_pct(p, c, 1e-3) <= target_stress)
+                    .all(|(c_opt, p_opt)| match (p_opt, c_opt) {
+                        (Some(p), Some(c)) => {
+                            relative_change_pct(*p, *c, 1e-3).is_some_and(|d| d <= target_stress)
+                        }
+                        _ => false,
+                    })
             };
 
             if refined
@@ -4739,15 +5005,21 @@ pub fn run_adaptive_mesh_convergence(
                 && sd <= target_stress
                 && probes_ok
             {
+                let disc = compute_richardson_gci(&steps, base_cfg.mesher);
+                let gci_suffix = disc
+                    .as_ref()
+                    .map(|g| format!(", GCI_u={:.2}%", g.gci_disp_fine_pct))
+                    .unwrap_or_default();
                 ctx.set_progress(1.0);
                 return AdaptiveConvergenceReport {
                     verdict: ConvergenceVerdict::Converged,
                     summary_de: format!(
-                        "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%).",
+                        "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
                         steps.len(),
                         last.grid_resolution,
                         last.num_elements
                     ),
+                    discretization_estimate: disc,
                     steps,
                     final_result,
                     singularity_suspected: false,
@@ -4766,12 +5038,14 @@ pub fn run_adaptive_mesh_convergence(
                     warnings.push(format!(
                         "Spannungssingularitaet vermutet: Verschiebung (dU={dd:.2}%) und Dehnenergie (dE={ed:.2}%) sind konvergiert, aber Max-Spannung steigt monoton ({s0:.1} -> {s1:.1} -> {s2:.1} MPa, +{sd:.1}%). Bitte Auswertung an Sondenpunkten oder Kerbradius verrunden."
                     ));
+                    let disc = compute_richardson_gci(&steps, base_cfg.mesher);
                     ctx.set_progress(1.0);
                     return AdaptiveConvergenceReport {
                         verdict: ConvergenceVerdict::StressSingularityDetected,
                         summary_de: format!(
                             "Globale Steifigkeit konvergiert (dU={dd:.2}%, dE={ed:.2}%), aber lokale Spannungssingularitaet erkannt ({s0:.1} -> {s1:.1} -> {s2:.1} MPa)."
                         ),
+                        discretization_estimate: disc,
                         steps,
                         final_result,
                         singularity_suspected: true,
@@ -4788,6 +5062,7 @@ pub fn run_adaptive_mesh_convergence(
     }
 
     ctx.set_progress(1.0);
+    let disc = compute_richardson_gci(&steps, base_cfg.mesher);
     let summary_de = if let Some(last) = steps.last() {
         format!(
             "Ressourcenbudget erreicht nach {} Stufen (res={}, {} DOFs, dU={:.2}%, dSigma={:.2}%).",
@@ -4798,10 +5073,12 @@ pub fn run_adaptive_mesh_convergence(
             last.stress_delta_pct.unwrap_or(f64::NAN)
         )
     } else {
-        "Keine Konvergenzstufe ausgewertet.".into()
+        "Ressourcenbudget vor dem ersten Solver-Lauf ueberschritten (kontrollierter Abbruch)."
+            .into()
     };
     AdaptiveConvergenceReport {
         verdict: ConvergenceVerdict::BudgetExhausted,
+        discretization_estimate: disc,
         steps,
         final_result,
         singularity_suspected: false,
@@ -8872,6 +9149,7 @@ mod tests {
             target_energy_rel_pct: 15.0,
             target_stress_rel_pct: 25.0,
             probe_points_mm: vec![[30.0, 7.5, 7.5]],
+            ..AdaptiveConvergenceConfig::default()
         };
         let ac_fem_cfg = FemConfig {
             fixed_side: BoundarySide::LeftX,

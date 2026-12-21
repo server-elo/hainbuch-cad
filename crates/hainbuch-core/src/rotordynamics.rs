@@ -138,7 +138,15 @@ pub struct CampbellReport {
     pub operating_point: CampbellSpeedPoint,
     pub first_1x_forward_critical_rpm: Option<f64>,
     pub nearest_critical_rpm: Option<f64>,
-    pub separation_margin_pct: f64,
+    /// Exact separation margin (%) to the nearest detected critical speed within `[0, search_max_rpm]`.
+    /// `None` when NO critical speed exists inside the searched RPM range (never fabricated as `100%`!).
+    pub separation_margin_pct: Option<f64>,
+    /// Upper RPM limit of the searched resonance window.
+    #[serde(default)]
+    pub search_max_rpm: f64,
+    /// Lower-bound clearance (%) verified resonance-free above `operating_rpm` up to `search_max_rpm`.
+    #[serde(default)]
+    pub verified_clearance_above_op_pct: f64,
     pub min_separation_margin_pct: f64,
     pub critical_speeds: Vec<CriticalSpeedCrossing>,
     pub speed_points: Vec<CampbellSpeedPoint>,
@@ -216,6 +224,45 @@ impl RotorSi {
         (w1, w2)
     }
 
+    /// Exact closed-form analytical critical speeds (RPM) for excitation order `order` (`omega = order * Omega`)
+    /// and whirl direction `sign` (`+1.0` Forward, `-1.0` Backward), obtained directly from the
+    /// characteristic quadratic `A * (Omega^2)^2 - B * (Omega^2) + C = 0`.
+    fn analytical_critical_rpms(&self, order: u32, sign: f64) -> Vec<f64> {
+        let n = f64::from(order);
+        let n2 = n * n;
+        let g_eff = self.it * n2 - sign * self.ip * n;
+        let a = self.m * n2 * g_eff;
+        let b = self.m * n2 * self.k22 + self.k11 * g_eff;
+        let c = self.k11 * self.k22 - self.k12 * self.k12;
+
+        let mut omega_sq_roots = Vec::new();
+        if a.abs() < 1e-18 {
+            if b.abs() > 1e-18 {
+                let x = c / b;
+                if x.is_finite() && x > 0.0 {
+                    omega_sq_roots.push(x);
+                }
+            }
+        } else {
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 {
+                let sq = disc.sqrt();
+                for x in [(b - sq) / (2.0 * a), (b + sq) / (2.0 * a)] {
+                    if x.is_finite() && x > 0.0 {
+                        omega_sq_roots.push(x);
+                    }
+                }
+            }
+        }
+        let mut rpms: Vec<f64> = omega_sq_roots
+            .into_iter()
+            .map(|x| x.sqrt() * 60.0 / (2.0 * PI))
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .collect();
+        rpms.sort_by(|x, y| x.total_cmp(y));
+        rpms
+    }
+
     fn eval_point(&self, rpm: f64) -> CampbellSpeedPoint {
         let spin_omega = 2.0 * PI * rpm / 60.0;
         let (w1_bwd, w2_bwd) = self.solve_whirl_pair(spin_omega, -1.0);
@@ -231,6 +278,97 @@ impl RotorSi {
             mode2_forward_hz: w2_fwd * inv_2pi,
         }
     }
+}
+
+/// Bidirectional adaptive crossing & near-tangential touch finder on `[x_min, x_max]`.
+/// Detects BOTH `+ -> -` and `- -> +` sign crossings (refined via 50-step bisection) as well as
+/// near-tangential local minima where `|f(x)|` approaches zero (refined via golden-section search).
+pub fn find_bidirectional_crossings<F>(f: F, x_min: f64, x_max: f64, samples: usize) -> Vec<f64>
+where
+    F: Fn(f64) -> f64,
+{
+    if !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
+        return Vec::new();
+    }
+    let steps = samples.clamp(32, 4096);
+    let mut xs = Vec::with_capacity(steps + 1);
+    let mut ys = Vec::with_capacity(steps + 1);
+    let mut max_abs_y = 0.0_f64;
+    for k in 0..=steps {
+        let x = x_min + (x_max - x_min) * (k as f64) / (steps as f64);
+        let y = f(x);
+        if y.is_finite() {
+            max_abs_y = max_abs_y.max(y.abs());
+        }
+        xs.push(x);
+        ys.push(y);
+    }
+
+    let mut roots: Vec<f64> = Vec::new();
+    let mut push_unique = |root: f64| {
+        if !root.is_finite() {
+            return;
+        }
+        let merge_tol = ((x_max - x_min) * 1e-4).max(1e-3);
+        if !roots.iter().any(|&r| (r - root).abs() <= merge_tol) {
+            roots.push(root);
+        }
+    };
+
+    for k in 0..steps {
+        let y0 = ys[k];
+        let y1 = ys[k + 1];
+        if !y0.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        if y0 == 0.0 {
+            push_unique(xs[k]);
+            continue;
+        }
+        // Detect BOTH crossing directions: (+ -> -) AND (- -> +)
+        if (y0 > 0.0 && y1 <= 0.0) || (y0 < 0.0 && y1 >= 0.0) {
+            let mut a = xs[k];
+            let mut b = xs[k + 1];
+            let fa = y0;
+            for _ in 0..50 {
+                let m = 0.5 * (a + b);
+                let fm = f(m);
+                if (fa > 0.0 && fm > 0.0) || (fa < 0.0 && fm < 0.0) {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            push_unique(0.5 * (a + b));
+        }
+    }
+
+    // Check interior local minima of |f(x)| for tangential touches (no sign flip)
+    let tangent_tol = (max_abs_y * 1e-3).max(1e-4);
+    let inv_phi = 0.618_033_988_749_894_9_f64;
+    for k in 1..steps {
+        let ym = ys[k].abs();
+        if ym < ys[k - 1].abs() && ym <= ys[k + 1].abs() && ym < (max_abs_y * 0.05).max(1.0) {
+            let mut a = xs[k - 1];
+            let mut b = xs[k + 1];
+            for _ in 0..40 {
+                let c = b - (b - a) * inv_phi;
+                let d = a + (b - a) * inv_phi;
+                if f(c).abs() < f(d).abs() {
+                    b = d;
+                } else {
+                    a = c;
+                }
+            }
+            let x_star = 0.5 * (a + b);
+            if f(x_star).abs() <= tangent_tol {
+                push_unique(x_star);
+            }
+        }
+    }
+
+    roots.sort_by(|a, b| a.total_cmp(b));
+    roots
 }
 
 /// Computes a full speed-dependent gyroscopic Campbell diagram from B-Rep mass & inertia properties.
@@ -265,7 +403,9 @@ pub fn compute_campbell_diagram(
         },
         first_1x_forward_critical_rpm: None,
         nearest_critical_rpm: None,
-        separation_margin_pct: 0.0,
+        separation_margin_pct: None,
+        search_max_rpm: 0.0,
+        verified_clearance_above_op_pct: 0.0,
         min_separation_margin_pct: cfg.min_separation_margin_pct,
         critical_speeds: Vec::new(),
         speed_points: Vec::new(),
@@ -352,39 +492,49 @@ pub fn compute_campbell_diagram(
         orders.push(cfg.harmonic_order);
     }
 
-    type BranchDef = (u8, WhirlDirection, fn(&CampbellSpeedPoint) -> f64);
+    type BranchDef = (u8, WhirlDirection, f64, fn(&CampbellSpeedPoint) -> f64);
     let branches: [BranchDef; 4] = [
-        (1, WhirlDirection::Backward, |p| p.mode1_backward_hz),
-        (1, WhirlDirection::Forward, |p| p.mode1_forward_hz),
-        (2, WhirlDirection::Backward, |p| p.mode2_backward_hz),
-        (2, WhirlDirection::Forward, |p| p.mode2_forward_hz),
+        (1, WhirlDirection::Backward, -1.0, |p| p.mode1_backward_hz),
+        (1, WhirlDirection::Forward, 1.0, |p| p.mode1_forward_hz),
+        (2, WhirlDirection::Backward, -1.0, |p| p.mode2_backward_hz),
+        (2, WhirlDirection::Forward, 1.0, |p| p.mode2_forward_hz),
     ];
 
-    let search_samples = 160usize;
-    let mut critical_speeds = Vec::new();
+    let mut critical_speeds: Vec<CriticalSpeedCrossing> = Vec::new();
     for &order in &orders {
-        let ord_f = order as f64;
-        for &(mode_num, whirl, getter) in &branches {
-            let mut prev_rpm = 0.0_f64;
-            let mut prev_diff = getter(&rotor.eval_point(0.0)); // > 0 at rpm=0
-            for k in 1..=search_samples {
-                let rpm = search_max_rpm * (k as f64) / (search_samples as f64);
-                let diff = getter(&rotor.eval_point(rpm)) - ord_f * rpm / 60.0;
-                if prev_diff > 0.0 && diff <= 0.0 {
-                    // Bisection refinement to < 1e-4 RPM
-                    let mut a = prev_rpm;
-                    let mut b = rpm;
-                    for _ in 0..44 {
-                        let m = 0.5 * (a + b);
-                        let dm = getter(&rotor.eval_point(m)) - ord_f * m / 60.0;
-                        if dm > 0.0 {
-                            a = m;
-                        } else {
-                            b = m;
-                        }
-                    }
-                    let crit_rpm = 0.5 * (a + b);
-                    let freq_hz = ord_f * crit_rpm / 60.0;
+        let ord_f = f64::from(order);
+        for &(mode_num, whirl, sign, getter) in &branches {
+            // 1. Exact closed-form analytical roots from A*(Omega^2)^2 - B*(Omega^2) + C = 0
+            let mut cand_rpms: Vec<f64> = rotor
+                .analytical_critical_rpms(order, sign)
+                .into_iter()
+                .filter(|&r| r <= search_max_rpm)
+                .collect();
+            // 2. Bidirectional adaptive scan (+->-, -->+, and tangential touches) as cross-check
+            let scanned = find_bidirectional_crossings(
+                |rpm| getter(&rotor.eval_point(rpm)) - ord_f * rpm / 60.0,
+                0.0,
+                search_max_rpm,
+                320,
+            );
+            cand_rpms.extend(scanned);
+            cand_rpms.sort_by(|a, b| a.total_cmp(b));
+
+            // Deduplicate and verify exact frequency residual on THIS specific whirl branch!
+            let mut accepted_rpms: Vec<f64> = Vec::new();
+            for crit_rpm in cand_rpms {
+                if crit_rpm <= 0.0 || crit_rpm > search_max_rpm {
+                    continue;
+                }
+                if accepted_rpms.iter().any(|&r| (r - crit_rpm).abs() < 0.25) {
+                    continue;
+                }
+                let pt = rotor.eval_point(crit_rpm);
+                let branch_hz = getter(&pt);
+                let exc_hz = ord_f * crit_rpm / 60.0;
+                let res_tol = (exc_hz * 1e-3).max(0.05);
+                if (branch_hz - exc_hz).abs() <= res_tol {
+                    accepted_rpms.push(crit_rpm);
                     let sep_pct =
                         ((crit_rpm - cfg.operating_rpm).abs() / cfg.operating_rpm) * 100.0;
                     critical_speeds.push(CriticalSpeedCrossing {
@@ -392,12 +542,10 @@ pub fn compute_campbell_diagram(
                         whirl,
                         excitation_order: order,
                         critical_rpm: crit_rpm,
-                        frequency_hz: freq_hz,
+                        frequency_hz: exc_hz,
                         separation_from_operating_pct: sep_pct,
                     });
                 }
-                prev_rpm = rpm;
-                prev_diff = diff;
             }
         }
     }
@@ -408,17 +556,22 @@ pub fn compute_campbell_diagram(
         .find(|c| c.excitation_order == 1 && c.whirl == WhirlDirection::Forward)
         .map(|c| c.critical_rpm);
 
-    // Evaluate separation margin against synchronous (1X) and 2X / harmonic critical speeds
+    // Evaluate separation margin honestly: NEVER invent `100%` if no crossing occurred in the window!
     let nearest = critical_speeds.iter().min_by(|a, b| {
         a.separation_from_operating_pct
             .total_cmp(&b.separation_from_operating_pct)
     });
     let (nearest_critical_rpm, separation_margin_pct) = match nearest {
-        Some(c) => (Some(c.critical_rpm), c.separation_from_operating_pct),
-        None => (None, 100.0), // Super-stiff rotor: zero crossings within 2.5x operating speed
+        Some(c) => (Some(c.critical_rpm), Some(c.separation_from_operating_pct)),
+        None => (None, None),
     };
+    let verified_clearance_above_op_pct =
+        ((search_max_rpm - cfg.operating_rpm) / cfg.operating_rpm * 100.0).max(0.0);
 
-    let passed = separation_margin_pct >= cfg.min_separation_margin_pct;
+    let passed = match separation_margin_pct {
+        Some(sm) => sm >= cfg.min_separation_margin_pct,
+        None => verified_clearance_above_op_pct >= cfg.min_separation_margin_pct,
+    };
     let status = if passed {
         CampbellStatus::Pass
     } else {
@@ -444,11 +597,20 @@ pub fn compute_campbell_diagram(
                 cfg.min_separation_margin_pct
             ));
         }
+    } else {
+        warnings.push(format!(
+            "Keine Resonanzkreuzung im Suchbereich 0..{:.0} rpm gefunden (Abstand zum Suchfensterende >={:.1}%; Sicherheitsabstand nicht erfunden).",
+            search_max_rpm, verified_clearance_above_op_pct
+        ));
     }
 
     let gyro_ratio = ip_kg_m2 / it_kg_m2;
+    let margin_txt = match separation_margin_pct {
+        Some(sm) => format!("{sm:.1}%"),
+        None => format!("keine Kreuzung <= {search_max_rpm:.0} rpm"),
+    };
     let summary_de = format!(
-        "{}: m={:.2} kg, I_p/I_t={:.2}, f_1(0)={:.1} Hz -> [{:.1} BWD / {:.1} FWD Hz bei {:.0} rpm], {} kritische Kreuzung(en), Sicherheitsabstand={:.1}% (Soll >= {:.0}%).",
+        "{}: m={:.2} kg, I_p/I_t={:.2}, f_1(0)={:.1} Hz -> [{:.1} BWD / {:.1} FWD Hz bei {:.0} rpm], {} kritische Kreuzung(en), Sicherheitsabstand={} (Soll >= {:.0}%).",
         if passed { "PASS" } else { "FAIL" },
         rotor_mass_kg,
         gyro_ratio,
@@ -457,7 +619,7 @@ pub fn compute_campbell_diagram(
         operating_point.mode1_forward_hz,
         cfg.operating_rpm,
         critical_speeds.len(),
-        separation_margin_pct,
+        margin_txt,
         cfg.min_separation_margin_pct,
     );
 
@@ -475,6 +637,8 @@ pub fn compute_campbell_diagram(
         first_1x_forward_critical_rpm,
         nearest_critical_rpm,
         separation_margin_pct,
+        search_max_rpm,
+        verified_clearance_above_op_pct,
         min_separation_margin_pct: cfg.min_separation_margin_pct,
         critical_speeds,
         speed_points,
@@ -563,9 +727,35 @@ mod tests {
         let rep_res = compute_campbell_diagram(&mp, &inertia, density, &cfg_resonance);
         assert_eq!(rep_res.status, CampbellStatus::Fail);
         assert!(!rep_res.passed);
-        assert!(rep_res.separation_margin_pct < 1.0);
+        assert!(rep_res.separation_margin_pct.is_some_and(|sm| sm < 1.0));
 
-        // 4. Invalid RPM returns NotVerified (never Pass!)
+        // 4. Reverse-direction (- -> +) and tangential crossing detection verified explicitly
+        let rev_roots = find_bidirectional_crossings(|x| x - 3500.0, 0.0, 10_000.0, 200);
+        assert_eq!(rev_roots.len(), 1);
+        assert!((rev_roots[0] - 3500.0).abs() < 1e-2);
+        let tan_roots =
+            find_bidirectional_crossings(|x| ((x - 4200.0) / 1000.0).powi(2), 0.0, 10_000.0, 200);
+        assert_eq!(tan_roots.len(), 1);
+        assert!((tan_roots[0] - 4200.0).abs() < 5.0);
+
+        // 5. Super-stiff rotor with NO resonance inside search interval MUST NOT invent 100% margin
+        let cfg_stiff = CampbellConfig {
+            spin_axis: BalancingAxis::Y,
+            operating_rpm: 3_000.0,
+            max_rpm: 6_000.0,
+            bearing_stiffness_n_mm: 5_000_000.0,
+            bearing_span_mm: 120.0,
+            overhang_mm: 10.0,
+            ..CampbellConfig::default()
+        };
+        let rep_stiff = compute_campbell_diagram(&mp, &inertia, density, &cfg_stiff);
+        assert!(rep_stiff.nearest_critical_rpm.is_none());
+        assert!(
+            rep_stiff.separation_margin_pct.is_none(),
+            "No resonance in search window must report separation_margin_pct=None, never fabricated 100%"
+        );
+
+        // 6. Invalid RPM returns NotVerified (never Pass!)
         let mut cfg_bad = cfg_coupled;
         cfg_bad.operating_rpm = -100.0;
         let rep_bad = compute_campbell_diagram(&mp, &inertia, density, &cfg_bad);

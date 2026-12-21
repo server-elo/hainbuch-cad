@@ -140,14 +140,14 @@ jobs:
           print('dumpbin:', dumpbin)
 
           WIN_OS_DLLS = {
-              'KERNEL32', 'KERNELBASE', 'NTDLL', 'USER32', 'GDI32', 'GDIPLUS',
+              'KERNEL32', 'KERNELBASE', 'NTDLL', 'USER32', 'GDI32', 'GDIPLUS', 'MSIMG32',
               'SHELL32', 'SHLWAPI', 'SHCORE', 'ADVAPI32', 'SECHOST', 'RPCRT4',
               'OLE32', 'OLEAUT32', 'COMBASE', 'COMDLG32', 'COMCTL32', 'IMM32',
               'UXTHEME', 'DWMAPI', 'WS2_32', 'WSOCK32', 'MSWSOCK', 'DNSAPI', 'WINHTTP',
               'WININET', 'CRYPT32', 'NCRYPT', 'SECUR32', 'BCRYPT', 'BCRYPTPRIMITIVES',
               'USERENV', 'AUTHZ', 'NETAPI32', 'NETUTILS', 'SAMCLI', 'SRVCLI', 'WKSCLI',
               'LOGONCLI', 'MPR', 'WINSPOOL', 'OLEACC', 'HID', 'WINUSB', 'IMAGEHLP',
-              'SENSAPI', 'D3D9', 'D3D11', 'D3D12',
+              'SENSAPI', 'D3D9', 'D3D11', 'D3D12', 'MSVCRT',
               'D3DCOMPILER_47', 'DXGI', 'OPENGL32', 'GLU32', 'WINMM', 'AVRT',
               'MMDEVAPI', 'PROPSYS', 'SETUPAPI', 'CFGMGR32', 'POWRPROF', 'VERSION',
               'DBGHELP', 'PSAPI', 'IPHLPAPI', 'PDH', 'WTSAPI32', 'USP10',
@@ -291,7 +291,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "15.0.0"
+              $ver = "15.1.0"
             }
           }
 
@@ -420,7 +420,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.0.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.1.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -1122,7 +1122,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.0.0")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.1.0")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
