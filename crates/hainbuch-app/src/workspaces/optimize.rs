@@ -15,11 +15,13 @@ use crate::ui::theme::{
 use crate::ui::CenterMode;
 use crate::workspaces::{draw_studio_header, sanitize_ui_text, studio_card, StudioNavAction};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use hainbuch_core::evidence::EngineeringEvidenceGraph;
 use hainbuch_core::metrology::BalancingAxis;
 use hainbuch_core::optimizer::{
     AutoBalanceConfig, OptimizationActionResult, PartEngineeringSnapshot,
 };
 use hainbuch_core::tolerance_scan::{ToleranceScanReport, TrafficLight};
+use hainbuch_core::workholding::{WorkholdingOptimizationReport, WorkholdingRequirements};
 use hainbuch_core::MaterialKind;
 
 #[derive(Debug, Clone)]
@@ -41,6 +43,10 @@ pub struct OptimizeLabState {
     pub snapshot_mesh_rev: u64,
     pub last_result: Option<OptimizationActionResult>,
     pub last_error: Option<String>,
+    // v16 Multi-Fidelity Precision Workholding & Engineering Evidence Graph state
+    pub workholding_req: WorkholdingRequirements,
+    pub workholding_report: Option<WorkholdingOptimizationReport>,
+    pub evidence_graph: Option<EngineeringEvidenceGraph>,
 }
 
 impl Default for OptimizeLabState {
@@ -60,6 +66,9 @@ impl Default for OptimizeLabState {
             snapshot_mesh_rev: u64::MAX,
             last_result: None,
             last_error: None,
+            workholding_req: WorkholdingRequirements::default(),
+            workholding_report: None,
+            evidence_graph: None,
         }
     }
 }
@@ -114,6 +123,8 @@ impl OptimizeLabState {
         self.snapshot_mesh_rev = u64::MAX;
         self.last_result = None;
         self.last_error = None;
+        self.workholding_report = None;
+        self.evidence_graph = None;
         self.synced_mesh_rev = u64::MAX;
         self.synced_doc_name.clear();
     }
@@ -130,6 +141,9 @@ pub enum OptimizeAction {
     RunApplyTolerances,
     RunAddKssChannels,
     RunMaterialAndParams,
+    RefreshEvidenceGraph,
+    RunWorkholdingMultiFidelity,
+    LoadBestWorkholdingCandidate,
 }
 
 pub fn ui_optimize_lab(
@@ -701,6 +715,109 @@ pub fn ui_optimize_lab(
                         )
                         .color(CAD_MUTED),
                     );
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.strong(
+                    RichText::new(
+                        "v16 Engineering Evidence Graph & Multi-Fidelity Spannmittel-Optimierung",
+                    )
+                    .color(CAD_NAVY),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Drehzahl [rpm]:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.workholding_req.operating_rpm.0)
+                            .range(500.0..=30_000.0)
+                            .speed(100.0),
+                    );
+                    ui.label("Hersteller-Max [rpm]:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.workholding_req.manufacturer_max_rpm.0)
+                            .range(500.0..=40_000.0)
+                            .speed(100.0),
+                    );
+                    ui.label("Min. Spannkraft [kN]:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.workholding_req.min_clamping_force_kn)
+                            .range(2.0..=200.0)
+                            .speed(1.0),
+                    );
+                    ui.label("Max. Masse [kg]:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.workholding_req.max_mass_kg)
+                            .range(0.5..=40.0)
+                            .speed(0.1),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            has_solid,
+                            egui::Button::new("Evidence Graph pruefen (SHA-256)"),
+                        )
+                        .clicked()
+                    {
+                        action = OptimizeAction::RefreshEvidenceGraph;
+                    }
+                    if ui
+                        .button(
+                            RichText::new("Multi-Fidelity Spannmittel optimieren")
+                                .strong()
+                                .color(CAD_BLUE),
+                        )
+                        .clicked()
+                    {
+                        action = OptimizeAction::RunWorkholdingMultiFidelity;
+                    }
+                    let has_winner = state
+                        .workholding_report
+                        .as_ref()
+                        .and_then(|r| r.best_candidate_id.as_ref())
+                        .is_some();
+                    if ui
+                        .add_enabled(
+                            has_winner,
+                            egui::Button::new("Sieger-Futter als 3D-Modell laden"),
+                        )
+                        .clicked()
+                    {
+                        action = OptimizeAction::LoadBestWorkholdingCandidate;
+                    }
+                });
+                if let Some(ref eg) = state.evidence_graph {
+                    ui.add_space(4.0);
+                    let col = if eg.release_allowed {
+                        CAD_GREEN
+                    } else {
+                        HAINBUCH_RED
+                    };
+                    let short_cert = &eg.graph_certificate_sha256[..eg.graph_certificate_sha256.len().min(16)];
+                    ui.colored_label(
+                        col,
+                        RichText::new(format!(
+                            "Evidence Graph: {:?} | Freigabe={} | Knoten={} | SHA-256={}...",
+                            eg.overall_verdict,
+                            if eg.release_allowed { "JA" } else { "BLOCKIERT" },
+                            eg.nodes.len(),
+                            short_cert
+                        ))
+                        .strong(),
+                    );
+                    for lim in eg.limiting_factors.iter().take(3) {
+                        ui.label(
+                            RichText::new(format!("- {}", sanitize_ui_text(lim)))
+                                .small()
+                                .color(CAD_AMBER),
+                        );
+                    }
+                }
+                if let Some(ref wr) = state.workholding_report {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(sanitize_ui_text(&wr.summary_de)).small());
                 }
             },
         );

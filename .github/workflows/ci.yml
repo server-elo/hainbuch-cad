@@ -2,13 +2,20 @@ name: Cross-Platform Build & Test
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust stable (clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -33,8 +40,13 @@ jobs:
       - name: Check Workspace & Tests
         run: cargo check --workspace --tests
 
-      - name: Run Clippy across Workspace (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Strict Clippy across Workspace (-D warnings -D dead_code)
+        run: >-
+          cargo clippy --workspace --all-targets --
+          -D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code
+
+      - name: Verify Documentation, Version & 36-Tool MCP Consistency
+        run: cargo test -p hainbuch-agent --test docs_consistency
 
   build:
     strategy:
@@ -42,8 +54,9 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies & build artifacts
@@ -53,15 +66,21 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install opencascade gmsh
 
-      - name: Install OpenCASCADE & Gmsh (Linux)
+      - name: Install OpenCASCADE, Gmsh & CalculiX (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libocct-data-exchange-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev libgtk-3-dev gmsh
+          sudo apt-get install -y \
+            libocct-data-exchange-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-modeling-data-dev \
+            libgtk-3-dev \
+            gmsh \
+            calculix-ccx
 
-      - name: Install OpenCASCADE & Gmsh (Windows)
+      - name: Install OpenCASCADE, Gmsh & CalculiX (Windows)
         if: runner.os == 'Windows'
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: occt-env
           create-args: >-
@@ -69,8 +88,9 @@ jobs:
             occt
             tbb-devel
             gmsh
+            calculix
 
-      - name: Configure Windows OCCT & Gmsh PATH
+      - name: Configure Windows OCCT, Gmsh & CalculiX PATH
         if: runner.os == 'Windows'
         shell: pwsh
         run: |

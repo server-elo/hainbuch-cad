@@ -1,0 +1,1413 @@
+//! Engineering Evidence Graph — Strict Input Provenance, Dependency Invalidation & Release Gates.
+//!
+//! Every engineering calculation emits a typed [`EngineeringEvidence<T>`] bound to:
+//! - exact cryptographic SHA-256 hashes of its inputs (`input_hash`) and active geometry (`model_hash`),
+//! - explicit [`SolverIdentity`] (name, crate version, numerical/analytical method),
+//! - explicit dependency edges (`dependencies: Vec<EvidenceId>`),
+//! - quantitative [`UncertaintyBudget`] and documented [`ModelAssumption`]s,
+//! - explicit [`ValidationLevel`] separating analytical estimates, numerical simulations,
+//!   independently benchmarked solvers, and physically validated test-rig measurements,
+//! - strict [`EvidenceStatus`] (`Valid`, `Stale`, `NotVerified`, `Failed`, `SolverError`).
+//!
+//! When a parameter, material, operating temperature, or geometry feature changes,
+//! [`EngineeringEvidenceGraph::invalidate_changed_inputs`] propagates staleness ONLY through
+//! transitively affected nodes, while [`EngineeringEvidenceGraph::refresh_incremental`] reuses
+//! every unaffected `Valid` evidence node without recomputation.
+
+use crate::clamping::{
+    analyze_clamping_system, ClampingAnalysisReport, ClampingSystemConfig, ClampingVerdict,
+};
+use crate::document::PartDocument;
+use crate::drawing::sha256_hex;
+use crate::engineering::{EngineeringScenario, VerificationVerdict};
+use crate::eval::RebuildOutput;
+use crate::metrology::{
+    compute_balancing_report, run_3d_tolerance_monte_carlo, BalancingReport, Iso1940Grade,
+    MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport, Tolerance3DKind,
+};
+use crate::rotordynamics::{
+    compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus,
+};
+use crate::wall_thickness::{
+    analyze_wall_thickness_with_brep, WallThicknessReport, WallThicknessStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Cryptographic SHA-256 content hash for deterministic provenance tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContentHash(pub String);
+
+impl ContentHash {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self(sha256_hex(bytes))
+    }
+
+    pub fn from_json<T: Serialize>(value: &T) -> Self {
+        let bytes = serde_json::to_vec(value).unwrap_or_default();
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Stable hierarchical identifier for an evidence node inside an [`EngineeringEvidenceGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EvidenceId(pub String);
+
+impl EvidenceId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Identifies the exact solver/engine implementation and version that produced an evidence node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverIdentity {
+    pub name: String,
+    pub engine_version: String,
+    pub method: String,
+}
+
+/// Quantified uncertainty budget attached to an engineering evidence record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UncertaintyBudget {
+    pub expanded_uncertainty: Option<f64>,
+    pub unit: String,
+    pub coverage_factor_k: f64,
+    pub sources: Vec<String>,
+}
+
+/// Explicit modeling assumption documented alongside an evidence record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAssumption {
+    pub id: String,
+    pub description: String,
+    pub conservative: bool,
+}
+
+/// Distinguishes the evidentiary rigor backing a computed engineering result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ValidationLevel {
+    /// Closed-form or simplified analytical model without external benchmark cross-check.
+    AnalyticalEstimate,
+    /// Numerical discretization / simulation without independent external solver confirmation.
+    NumericalSimulation,
+    /// Cross-checked against independent analytical references and/or external solver (e.g. CalculiX).
+    IndependentlyBenchmarked,
+    /// Validated against calibrated physical instrumentation (clamping gauge, balancing machine, CMM).
+    PhysicallyValidated,
+}
+
+/// Lifecycle state of an evidence node in the dependency graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvidenceStatus {
+    Valid,
+    Stale,
+    NotVerified,
+    Failed,
+    SolverError,
+}
+
+/// Typed, provenance-carrying engineering evidence record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineeringEvidence<T> {
+    pub id: EvidenceId,
+    pub result: T,
+    pub input_hash: ContentHash,
+    pub model_hash: ContentHash,
+    pub solver: SolverIdentity,
+    pub dependencies: Vec<EvidenceId>,
+    pub uncertainty: UncertaintyBudget,
+    pub assumptions: Vec<ModelAssumption>,
+    pub validation: ValidationLevel,
+    pub status: EvidenceStatus,
+    pub verdict: VerificationVerdict,
+    pub summary_de: String,
+}
+
+/// Serializable, type-erased summary of one node inside [`EngineeringEvidenceGraph`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceNodeRecord {
+    pub id: EvidenceId,
+    pub input_hash: ContentHash,
+    pub model_hash: ContentHash,
+    pub solver: SolverIdentity,
+    pub dependencies: Vec<EvidenceId>,
+    pub uncertainty: UncertaintyBudget,
+    pub assumptions: Vec<ModelAssumption>,
+    pub validation: ValidationLevel,
+    pub status: EvidenceStatus,
+    pub verdict: VerificationVerdict,
+    pub key_metrics: BTreeMap<String, f64>,
+    pub summary_de: String,
+}
+
+/// Summary of an incremental graph refresh showing exactly which nodes were reused vs. recomputed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalRefreshReport {
+    pub changed_roots: Vec<String>,
+    pub invalidated_ids: Vec<String>,
+    pub reused_ids: Vec<String>,
+    pub recomputed_ids: Vec<String>,
+    pub overall_verdict: VerificationVerdict,
+    pub release_allowed: bool,
+    pub graph_certificate_sha256: String,
+}
+
+/// Cached typed payloads held alongside the provenance DAG so incremental refreshes avoid
+/// redundant OCCT ray-casting, balancing, Campbell, clamping, or Monte-Carlo runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvidenceArtifactStore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_thickness: Option<EngineeringEvidence<WallThicknessReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<EngineeringEvidence<BalancingReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotordynamics: Option<EngineeringEvidence<CampbellReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamping: Option<EngineeringEvidence<ClampingAnalysisReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monte_carlo_3d: Option<EngineeringEvidence<MonteCarlo3DReport>>,
+}
+
+/// Full Engineering Evidence Graph tracking root inputs, analysis nodes, transitive staleness,
+/// uncertainty budgets, documented limitations, and cryptographic release-gate provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineeringEvidenceGraph {
+    pub part_name: String,
+    pub model_hash: ContentHash,
+    pub nodes: BTreeMap<String, EvidenceNodeRecord>,
+    pub overall_verdict: VerificationVerdict,
+    pub release_allowed: bool,
+    pub limiting_factors: Vec<String>,
+    pub documented_limitations: Vec<String>,
+    pub graph_certificate_sha256: String,
+    pub artifacts: EvidenceArtifactStore,
+}
+
+pub const NODE_GEOMETRY: &str = "input.geometry_brep";
+pub const NODE_MATERIAL: &str = "input.material_spec";
+pub const NODE_THERMAL: &str = "input.scenario_thermal";
+pub const NODE_KINEMATICS: &str = "input.scenario_kinematics";
+pub const NODE_CLAMPING_LOADS: &str = "input.scenario_clamping_loads";
+pub const NODE_REQUIREMENTS: &str = "input.scenario_requirements";
+
+pub const NODE_WALL_THICKNESS: &str = "analysis.wall_thickness";
+pub const NODE_BALANCING: &str = "analysis.balancing_2plane";
+pub const NODE_ROTORDYNAMICS: &str = "analysis.rotordynamics_campbell";
+pub const NODE_CLAMPING: &str = "analysis.clamping_envelope";
+pub const NODE_MONTE_CARLO: &str = "analysis.tolerance_monte_carlo_3d";
+pub const NODE_RELEASE_GATE: &str = "gate.workholding_release";
+
+struct RootHashes {
+    geometry: ContentHash,
+    material: ContentHash,
+    thermal: ContentHash,
+    kinematics: ContentHash,
+    clamping_loads: ContentHash,
+    requirements: ContentHash,
+}
+
+fn compute_root_hashes(
+    doc: &PartDocument,
+    build: &RebuildOutput,
+    scenario: &EngineeringScenario,
+) -> RootHashes {
+    let geom_payload = serde_json::json!({
+        "features": &doc.features,
+        "parameters": &doc.parameters,
+        "volume_mm3": (build.mass_props.volume_mm3 * 1e6).round(),
+        "surface_area_mm2": (build.mass_props.surface_area_mm2 * 1e6).round(),
+        "bbox_min": build.mass_props.bbox_min.map(|v| (v * 1e6).round()),
+        "bbox_max": build.mass_props.bbox_max.map(|v| (v * 1e6).round()),
+        "face_count": build.mesh.faces.len(),
+        "edge_count": build.mesh.edges.len(),
+    });
+    let mat_payload = serde_json::json!({
+        "material": doc.material,
+        "density_g_cm3": doc.material.density_g_cm3(),
+        "youngs_modulus_mpa": doc.material.youngs_modulus_mpa(),
+        "poissons_ratio": doc.material.poissons_ratio(),
+        "yield_strength_mpa": doc.material.yield_strength_mpa(),
+        "thermal_expansion_per_k": doc.material.thermal_expansion_per_k(),
+    });
+    let thermal_payload = serde_json::json!({
+        "delta_temp_k": scenario.delta_temp_k.0,
+    });
+    let kin_payload = serde_json::json!({
+        "operating_rpm": scenario.operating_rpm.0,
+        "manufacturer_max_rpm": scenario.manufacturer_max_rpm.map(|r| r.0),
+        "spin_axis": scenario.spin_axis,
+        "bearing_stiffness_n_mm": scenario.bearing_stiffness_n_mm,
+        "overhang_mm": scenario.overhang.0,
+    });
+    let loads_payload = serde_json::json!({
+        "axial_draw_force_n": scenario.axial_draw_force.0,
+        "cutting_torque_nm": scenario.cutting_torque.0,
+        "workpiece_od_mm": scenario.workpiece_od.0,
+        "workpiece_id_mm": scenario.workpiece_id.0,
+        "workpiece_material": scenario.workpiece_material,
+        "workpiece_friction_mu": scenario.workpiece_friction_mu,
+        "friction_uncertainty_pct": scenario.friction_uncertainty_pct,
+    });
+    let req_payload = serde_json::json!({
+        "min_wall_mm": scenario.min_wall.0,
+        "target_max_tir_um": scenario.target_max_tir_um,
+    });
+    RootHashes {
+        geometry: ContentHash::from_json(&geom_payload),
+        material: ContentHash::from_json(&mat_payload),
+        thermal: ContentHash::from_json(&thermal_payload),
+        kinematics: ContentHash::from_json(&kin_payload),
+        clamping_loads: ContentHash::from_json(&loads_payload),
+        requirements: ContentHash::from_json(&req_payload),
+    }
+}
+
+fn combine_hashes(parts: &[(&str, &ContentHash)]) -> ContentHash {
+    let mut buf = String::new();
+    for (k, h) in parts {
+        buf.push_str(k);
+        buf.push('=');
+        buf.push_str(h.as_str());
+        buf.push(';');
+    }
+    ContentHash::from_bytes(buf.as_bytes())
+}
+
+fn make_root_node(
+    id: &str,
+    hash: &ContentHash,
+    model_hash: &ContentHash,
+    desc: &str,
+) -> EvidenceNodeRecord {
+    EvidenceNodeRecord {
+        id: EvidenceId::new(id),
+        input_hash: hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: SolverIdentity {
+            name: "hainbuch-core::input".into(),
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+            method: "Canonical SHA-256 input fingerprint".into(),
+        },
+        dependencies: Vec::new(),
+        uncertainty: UncertaintyBudget {
+            expanded_uncertainty: None,
+            unit: "exact".into(),
+            coverage_factor_k: 2.0,
+            sources: Vec::new(),
+        },
+        assumptions: Vec::new(),
+        validation: ValidationLevel::AnalyticalEstimate,
+        status: EvidenceStatus::Valid,
+        verdict: VerificationVerdict::Pass,
+        key_metrics: BTreeMap::new(),
+        summary_de: desc.into(),
+    }
+}
+
+fn verdict_to_status(verdict: VerificationVerdict) -> EvidenceStatus {
+    match verdict {
+        VerificationVerdict::Pass => EvidenceStatus::Valid,
+        VerificationVerdict::Fail => EvidenceStatus::Failed,
+        VerificationVerdict::NotVerified => EvidenceStatus::NotVerified,
+        VerificationVerdict::SolverError => EvidenceStatus::SolverError,
+    }
+}
+
+impl EngineeringEvidenceGraph {
+    /// Builds a fresh, fully populated Engineering Evidence Graph for the active part and
+    /// coupled [`EngineeringScenario`].
+    pub fn build(
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        scenario: &EngineeringScenario,
+    ) -> Self {
+        let mut graph = Self {
+            part_name: doc.name.clone(),
+            model_hash: ContentHash::from_bytes(b"uninitialized"),
+            nodes: BTreeMap::new(),
+            overall_verdict: VerificationVerdict::NotVerified,
+            release_allowed: false,
+            limiting_factors: Vec::new(),
+            documented_limitations: Vec::new(),
+            graph_certificate_sha256: String::new(),
+            artifacts: EvidenceArtifactStore::default(),
+        };
+        let _ = graph.refresh_incremental(doc, build, scenario);
+        graph
+    }
+
+    /// Explicitly marks the given root/node IDs and ALL transitively dependent downstream nodes
+    /// as [`EvidenceStatus::Stale`], leaving unaffected branches untouched.
+    pub fn invalidate_nodes(&mut self, changed_ids: &[&str]) -> Vec<String> {
+        let mut reverse_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (nid, rec) in &self.nodes {
+            for dep in &rec.dependencies {
+                reverse_edges
+                    .entry(dep.0.clone())
+                    .or_default()
+                    .push(nid.clone());
+            }
+        }
+
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for &cid in changed_ids {
+            if self.nodes.contains_key(cid) && visited.insert(cid.to_string()) {
+                queue.push_back(cid.to_string());
+            }
+        }
+
+        while let Some(curr) = queue.pop_front() {
+            if let Some(node) = self.nodes.get_mut(&curr) {
+                node.status = EvidenceStatus::Stale;
+            }
+            if let Some(children) = reverse_edges.get(&curr) {
+                for ch in children {
+                    if visited.insert(ch.clone()) {
+                        queue.push_back(ch.clone());
+                    }
+                }
+            }
+        }
+
+        if !visited.is_empty() {
+            self.release_allowed = false;
+            self.overall_verdict = VerificationVerdict::NotVerified;
+            self.recompute_certificate();
+        }
+        visited.into_iter().collect()
+    }
+
+    /// Incrementally updates the Evidence Graph against the latest `(doc, build, scenario)`:
+    /// detects which root inputs actually changed, invalidates ONLY transitively dependent
+    /// downstream nodes, reuses every valid unaffected node without recomputation, recomputes
+    /// stale/missing nodes, and seals a new cryptographic `graph_certificate_sha256`.
+    pub fn refresh_incremental(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        scenario: &EngineeringScenario,
+    ) -> IncrementalRefreshReport {
+        self.part_name = doc.name.clone();
+        let roots = compute_root_hashes(doc, build, scenario);
+        self.model_hash = roots.geometry.clone();
+
+        let root_specs: [(&str, &ContentHash, &str); 6] = [
+            (
+                NODE_GEOMETRY,
+                &roots.geometry,
+                "OCCT B-Rep Geometrie & Feature-Baum",
+            ),
+            (
+                NODE_MATERIAL,
+                &roots.material,
+                "Werkstoffkennwerte (E, nu, rho, Re, alpha)",
+            ),
+            (
+                NODE_THERMAL,
+                &roots.thermal,
+                "Thermisches Betriebsfenster (Delta T)",
+            ),
+            (
+                NODE_KINEMATICS,
+                &roots.kinematics,
+                "Drehzahl, Hersteller-Limit, Lagerung & Auskragung",
+            ),
+            (
+                NODE_CLAMPING_LOADS,
+                &roots.clamping_loads,
+                "Zugkraft, Schnittmoment, Werkstueck & Reibung",
+            ),
+            (
+                NODE_REQUIREMENTS,
+                &roots.requirements,
+                "Ziel-Mindestwandstaerke & Ziel-Rundlauf (TIR)",
+            ),
+        ];
+
+        let mut changed_roots = Vec::new();
+        for (id, hash, _) in &root_specs {
+            let changed = self.nodes.get(*id).is_none_or(|prev| {
+                prev.input_hash != **hash || prev.status == EvidenceStatus::Stale
+            });
+            if changed {
+                changed_roots.push((*id).to_string());
+            }
+        }
+        let changed_refs: Vec<&str> = changed_roots.iter().map(String::as_str).collect();
+        let invalidated_ids = self.invalidate_nodes(&changed_refs);
+
+        // Update root input nodes to Valid with fresh hashes
+        for (id, hash, desc) in &root_specs {
+            self.nodes.insert(
+                (*id).to_string(),
+                make_root_node(id, hash, &roots.geometry, desc),
+            );
+        }
+
+        let mut reused_ids = Vec::new();
+        let mut recomputed_ids = Vec::new();
+
+        // Helper: decide whether an analysis node can be reused cleanly without recomputing
+        let can_reuse = |graph: &Self, id: &str, expected_input: &ContentHash| -> bool {
+            graph.nodes.get(id).is_some_and(|n| {
+                n.input_hash == *expected_input
+                    && n.status != EvidenceStatus::Stale
+                    && n.dependencies.iter().all(|d| {
+                        graph
+                            .nodes
+                            .get(d.as_str())
+                            .is_some_and(|dn| dn.status != EvidenceStatus::Stale)
+                    })
+            })
+        };
+
+        // 1. Wall thickness node (depends ONLY on geometry + min_wall requirement!)
+        let wt_input = combine_hashes(&[
+            (NODE_GEOMETRY, &roots.geometry),
+            (NODE_REQUIREMENTS, &roots.requirements),
+        ]);
+        if can_reuse(self, NODE_WALL_THICKNESS, &wt_input)
+            && self.artifacts.wall_thickness.is_some()
+        {
+            reused_ids.push(NODE_WALL_THICKNESS.to_string());
+        } else {
+            recomputed_ids.push(NODE_WALL_THICKNESS.to_string());
+            let (rec, art) =
+                compute_wall_thickness_evidence(build, scenario, &wt_input, &roots.geometry);
+            self.nodes.insert(NODE_WALL_THICKNESS.to_string(), rec);
+            self.artifacts.wall_thickness = art;
+        }
+
+        // 2. 2-plane dynamic balancing node (depends ONLY on geometry + material + kinematics!)
+        let bal_input = combine_hashes(&[
+            (NODE_GEOMETRY, &roots.geometry),
+            (NODE_MATERIAL, &roots.material),
+            (NODE_KINEMATICS, &roots.kinematics),
+        ]);
+        if can_reuse(self, NODE_BALANCING, &bal_input) && self.artifacts.balancing.is_some() {
+            reused_ids.push(NODE_BALANCING.to_string());
+        } else {
+            recomputed_ids.push(NODE_BALANCING.to_string());
+            let (rec, art) =
+                compute_balancing_evidence(doc, build, scenario, &bal_input, &roots.geometry);
+            self.nodes.insert(NODE_BALANCING.to_string(), rec);
+            self.artifacts.balancing = art;
+        }
+
+        // 3. 4-DOF gyroscopic rotordynamics node (depends ONLY on geometry + material + kinematics!)
+        let rotor_input = combine_hashes(&[
+            (NODE_GEOMETRY, &roots.geometry),
+            (NODE_MATERIAL, &roots.material),
+            (NODE_KINEMATICS, &roots.kinematics),
+        ]);
+        if can_reuse(self, NODE_ROTORDYNAMICS, &rotor_input)
+            && self.artifacts.rotordynamics.is_some()
+        {
+            reused_ids.push(NODE_ROTORDYNAMICS.to_string());
+        } else {
+            recomputed_ids.push(NODE_ROTORDYNAMICS.to_string());
+            let (rec, art) =
+                compute_rotordynamics_evidence(doc, build, scenario, &rotor_input, &roots.geometry);
+            self.nodes.insert(NODE_ROTORDYNAMICS.to_string(), rec);
+            self.artifacts.rotordynamics = art;
+        }
+
+        // 4. Nonlinear clamping envelope node (depends on material + thermal + kinematics + loads!)
+        let clamp_input = combine_hashes(&[
+            (NODE_MATERIAL, &roots.material),
+            (NODE_THERMAL, &roots.thermal),
+            (NODE_KINEMATICS, &roots.kinematics),
+            (NODE_CLAMPING_LOADS, &roots.clamping_loads),
+        ]);
+        if can_reuse(self, NODE_CLAMPING, &clamp_input) && self.artifacts.clamping.is_some() {
+            reused_ids.push(NODE_CLAMPING.to_string());
+        } else {
+            recomputed_ids.push(NODE_CLAMPING.to_string());
+            let (rec, art) =
+                compute_clamping_evidence(doc, scenario, &clamp_input, &roots.geometry);
+            self.nodes.insert(NODE_CLAMPING.to_string(), rec);
+            self.artifacts.clamping = art;
+        }
+
+        // 5. 3D TIR Monte-Carlo node (depends on material + thermal + kinematics + requirements!)
+        let mc_input = combine_hashes(&[
+            (NODE_MATERIAL, &roots.material),
+            (NODE_THERMAL, &roots.thermal),
+            (NODE_KINEMATICS, &roots.kinematics),
+            (NODE_REQUIREMENTS, &roots.requirements),
+        ]);
+        if can_reuse(self, NODE_MONTE_CARLO, &mc_input) && self.artifacts.monte_carlo_3d.is_some() {
+            reused_ids.push(NODE_MONTE_CARLO.to_string());
+        } else {
+            recomputed_ids.push(NODE_MONTE_CARLO.to_string());
+            let (rec, art) =
+                compute_monte_carlo_evidence(doc, scenario, &mc_input, &roots.geometry);
+            self.nodes.insert(NODE_MONTE_CARLO.to_string(), rec);
+            self.artifacts.monte_carlo_3d = Some(art);
+        }
+
+        // 6. Release gate node (depends on ALL 5 analysis nodes!)
+        let analysis_ids = [
+            NODE_WALL_THICKNESS,
+            NODE_BALANCING,
+            NODE_ROTORDYNAMICS,
+            NODE_CLAMPING,
+            NODE_MONTE_CARLO,
+        ];
+        let mut gate_hash_parts: Vec<(&str, &ContentHash)> = Vec::with_capacity(5);
+        for aid in &analysis_ids {
+            if let Some(n) = self.nodes.get(*aid) {
+                gate_hash_parts.push((*aid, &n.input_hash));
+            }
+        }
+        let gate_input = combine_hashes(&gate_hash_parts);
+        let gate_reusable = can_reuse(self, NODE_RELEASE_GATE, &gate_input);
+        if gate_reusable {
+            reused_ids.push(NODE_RELEASE_GATE.to_string());
+        } else {
+            recomputed_ids.push(NODE_RELEASE_GATE.to_string());
+            let mut limiting = Vec::new();
+            let mut verdicts = Vec::new();
+            let mut min_validation = ValidationLevel::PhysicallyValidated;
+            for aid in &analysis_ids {
+                if let Some(n) = self.nodes.get(*aid) {
+                    verdicts.push(n.verdict);
+                    if n.validation < min_validation {
+                        min_validation = n.validation;
+                    }
+                    if n.verdict != VerificationVerdict::Pass || n.status != EvidenceStatus::Valid {
+                        limiting.push(format!("{}: {}", n.id.0, n.summary_de));
+                    }
+                } else {
+                    verdicts.push(VerificationVerdict::NotVerified);
+                    limiting.push(format!("{aid}: fehlender Evidenzknoten"));
+                }
+            }
+            let overall_verdict = if verdicts.contains(&VerificationVerdict::SolverError) {
+                VerificationVerdict::SolverError
+            } else if verdicts.contains(&VerificationVerdict::Fail) {
+                VerificationVerdict::Fail
+            } else if verdicts.contains(&VerificationVerdict::NotVerified) {
+                VerificationVerdict::NotVerified
+            } else {
+                VerificationVerdict::Pass
+            };
+            let release_allowed = overall_verdict == VerificationVerdict::Pass
+                && analysis_ids.iter().all(|aid| {
+                    self.nodes
+                        .get(*aid)
+                        .is_some_and(|n| n.status == EvidenceStatus::Valid)
+                });
+            let limitations = vec![
+                "Software-Evidenz (IndependentlyBenchmarked / AnalyticalEstimate) ersetzt keine physische Spannkraftmessung (DIN 6386), Wuchtmaschinen-Pruefung (ISO 21940-11) oder Herstellerfreigabe.".into(),
+                "4-DOF-Kreiselmodell bildet starren Rotor auf isotroper Lagersteifigkeit ab; flexible Rotor-FEM und anisotrope Spindellager bleiben zusaetzliche Pruefstufen.".into(),
+            ];
+            let gate_rec = EvidenceNodeRecord {
+                id: EvidenceId::new(NODE_RELEASE_GATE),
+                input_hash: gate_input,
+                model_hash: roots.geometry.clone(),
+                solver: SolverIdentity {
+                    name: "hainbuch-core::evidence::release_gate".into(),
+                    engine_version: env!("CARGO_PKG_VERSION").into(),
+                    method: "Deterministic DAG Provenance & Guard-Band Release Gate".into(),
+                },
+                dependencies: analysis_ids.iter().map(|s| EvidenceId::new(*s)).collect(),
+                uncertainty: UncertaintyBudget {
+                    expanded_uncertainty: None,
+                    unit: "composite".into(),
+                    coverage_factor_k: 2.0,
+                    sources: vec![
+                        "B-Rep chordal sag & ray coverage".into(),
+                        "DIN 6386 friction uncertainty".into(),
+                        "ISO 21940-11 inertia precision".into(),
+                        "Monte-Carlo 95% upper defect confidence bound".into(),
+                    ],
+                },
+                assumptions: vec![ModelAssumption {
+                    id: "ASM-RELEASE-PHYSICAL".into(),
+                    description: "Freigabe bezieht sich auf digitale Nachweiskette; reale Betriebsdaten muessen innerhalb der Hersteller-Drehzahl- und Kraftgrenzen liegen.".into(),
+                    conservative: true,
+                }],
+                validation: min_validation,
+                status: verdict_to_status(overall_verdict),
+                verdict: overall_verdict,
+                key_metrics: BTreeMap::from([(
+                    "limiting_factor_count".into(),
+                    limiting.len() as f64,
+                )]),
+                summary_de: if release_allowed {
+                    format!(
+                        "PASS: Alle 5 Evidenzknoten gueltig (n={:.0} rpm, dT={:+.1} K); physische Endabnahme vorbehalten.",
+                        scenario.operating_rpm.0, scenario.delta_temp_k.0
+                    )
+                } else {
+                    format!(
+                        "{:?}: {} Begrenzung(en) blockieren die digitale Freigabe.",
+                        overall_verdict,
+                        limiting.len()
+                    )
+                },
+            };
+            self.nodes.insert(NODE_RELEASE_GATE.to_string(), gate_rec);
+            self.overall_verdict = overall_verdict;
+            self.release_allowed = release_allowed;
+            self.limiting_factors = limiting;
+            self.documented_limitations = limitations;
+        }
+
+        self.recompute_certificate();
+
+        IncrementalRefreshReport {
+            changed_roots,
+            invalidated_ids,
+            reused_ids,
+            recomputed_ids,
+            overall_verdict: self.overall_verdict,
+            release_allowed: self.release_allowed,
+            graph_certificate_sha256: self.graph_certificate_sha256.clone(),
+        }
+    }
+
+    /// Computes a deterministic SHA-256 certificate hashing software version, model hash,
+    /// and every node's provenance (`id`, `input_hash`, `solver`, `validation`, `status`, `verdict`).
+    pub fn recompute_certificate(&mut self) {
+        let payload = serde_json::json!({
+            "hainbuch_version": env!("CARGO_PKG_VERSION"),
+            "part_name": &self.part_name,
+            "model_hash": &self.model_hash,
+            "overall_verdict": self.overall_verdict,
+            "release_allowed": self.release_allowed,
+            "nodes": self.nodes.values().map(|n| serde_json::json!({
+                "id": &n.id,
+                "input_hash": &n.input_hash,
+                "model_hash": &n.model_hash,
+                "solver": &n.solver,
+                "dependencies": &n.dependencies,
+                "validation": n.validation,
+                "status": n.status,
+                "verdict": n.verdict,
+            })).collect::<Vec<_>>(),
+        });
+        self.graph_certificate_sha256 = sha256_hex(payload.to_string().as_bytes());
+    }
+}
+
+fn compute_wall_thickness_evidence(
+    build: &RebuildOutput,
+    scenario: &EngineeringScenario,
+    input_hash: &ContentHash,
+    model_hash: &ContentHash,
+) -> (
+    EvidenceNodeRecord,
+    Option<EngineeringEvidence<WallThicknessReport>>,
+) {
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_REQUIREMENTS),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::wall_thickness::analyze_wall_thickness_with_brep".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        method:
+            "2-stage 3D DDA ray-cast + OCCT BRepExtrema/SolidClassifier analytical ligament check"
+                .into(),
+    };
+    let assumptions = vec![ModelAssumption {
+        id: "ASM-WT-COVERAGE".into(),
+        description: "Globales PASS nur bei >=99% Stichproben-, >=80% Flaechenabdeckung und positivem Unsicherheits-Guard-Band.".into(),
+        conservative: true,
+    }];
+    let Some(ref solid) = build.solid else {
+        let rec = EvidenceNodeRecord {
+            id: EvidenceId::new(NODE_WALL_THICKNESS),
+            input_hash: input_hash.clone(),
+            model_hash: model_hash.clone(),
+            solver,
+            dependencies: deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: None,
+                unit: "mm".into(),
+                coverage_factor_k: 2.0,
+                sources: vec!["Kein aktiver B-Rep-Koerper".into()],
+            },
+            assumptions,
+            validation: ValidationLevel::IndependentlyBenchmarked,
+            status: EvidenceStatus::NotVerified,
+            verdict: VerificationVerdict::NotVerified,
+            key_metrics: BTreeMap::new(),
+            summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
+        };
+        return (rec, None);
+    };
+
+    let wt = analyze_wall_thickness_with_brep(solid, &build.mesh, scenario.min_wall.0);
+    let verdict = match wt.status {
+        WallThicknessStatus::Pass => VerificationVerdict::Pass,
+        WallThicknessStatus::Fail => VerificationVerdict::Fail,
+        WallThicknessStatus::NotVerified => VerificationVerdict::NotVerified,
+    };
+    let status = verdict_to_status(verdict);
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Some(wt.uncertainty_mm),
+        unit: "mm".into(),
+        coverage_factor_k: 2.0,
+        sources: vec![
+            "Measured curved-face chordal sag".into(),
+            "OCCT BRepExtrema cylinder-ligament cross-check".into(),
+        ],
+    };
+    let metrics = BTreeMap::from([
+        ("min_thickness_mm".into(), wt.min_thickness_mm),
+        ("uncertainty_mm".into(), wt.uncertainty_mm),
+        ("area_coverage_pct".into(), wt.area_coverage_pct),
+        ("sampling_coverage_pct".into(), wt.sampling_coverage_pct),
+    ]);
+    let summary_de = wt.summary_de.clone();
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_WALL_THICKNESS),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::IndependentlyBenchmarked,
+        status,
+        verdict,
+        key_metrics: metrics,
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_WALL_THICKNESS),
+        result: wt,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::IndependentlyBenchmarked,
+        status,
+        verdict,
+        summary_de,
+    };
+    (rec, Some(art))
+}
+
+fn compute_balancing_evidence(
+    doc: &PartDocument,
+    build: &RebuildOutput,
+    scenario: &EngineeringScenario,
+    input_hash: &ContentHash,
+    model_hash: &ContentHash,
+) -> (
+    EvidenceNodeRecord,
+    Option<EngineeringEvidence<BalancingReport>>,
+) {
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+        EvidenceId::new(NODE_KINEMATICS),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::metrology::compute_balancing_report".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        method: "OCCT 3x3 inertia tensor + ISO 21940-11 2-plane static & couple balance".into(),
+    };
+    let assumptions = vec![ModelAssumption {
+        id: "ASM-BAL-RIGID".into(),
+        description: "Starrer Rotor nach ISO 21940-11 bei homogener Werkstoffdichte.".into(),
+        conservative: true,
+    }];
+    let Some(ref solid) = build.solid else {
+        let rec = EvidenceNodeRecord {
+            id: EvidenceId::new(NODE_BALANCING),
+            input_hash: input_hash.clone(),
+            model_hash: model_hash.clone(),
+            solver,
+            dependencies: deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: None,
+                unit: "mm/s".into(),
+                coverage_factor_k: 2.0,
+                sources: vec!["Kein aktiver B-Rep-Koerper".into()],
+            },
+            assumptions,
+            validation: ValidationLevel::IndependentlyBenchmarked,
+            status: EvidenceStatus::NotVerified,
+            verdict: VerificationVerdict::NotVerified,
+            key_metrics: BTreeMap::new(),
+            summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
+        };
+        return (rec, None);
+    };
+
+    let inertia = solid.inertia_tensor();
+    let target_grade = Iso1940Grade::G2_5;
+    let rep = compute_balancing_report(
+        &build.mass_props,
+        &inertia,
+        doc.material.density_g_cm3(),
+        scenario.spin_axis,
+        [0.0, 0.0, 0.0],
+        scenario.operating_rpm.0,
+        target_grade,
+        None,
+    );
+    let verdict = match rep.status {
+        MetrologyStatus::Pass => VerificationVerdict::Pass,
+        MetrologyStatus::Fail => VerificationVerdict::Fail,
+        MetrologyStatus::NotVerified => VerificationVerdict::NotVerified,
+    };
+    let status = verdict_to_status(verdict);
+    let g_unc_mm_s = (rep.numerical_uncertainty_um * 1e-3) * rep.omega_rad_s;
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Some(g_unc_mm_s),
+        unit: "mm/s".into(),
+        coverage_factor_k: 2.0,
+        sources: vec!["OCCT volume/inertia integration numerical tolerance".into()],
+    };
+    let metrics = BTreeMap::from([
+        ("mass_kg".into(), rep.mass_kg),
+        ("dynamic_g_value_mm_s".into(), rep.dynamic_g_value_mm_s),
+        ("g_limit_mm_s".into(), target_grade.max_mm_s()),
+        (
+            "numerical_uncertainty_um".into(),
+            rep.numerical_uncertainty_um,
+        ),
+    ]);
+    let summary_de = format!(
+        "{:?}: G_dyn={:.3} mm/s (Grenze {:.2} mm/s, Masse {:.3} kg)",
+        rep.status,
+        rep.dynamic_g_value_mm_s,
+        target_grade.max_mm_s(),
+        rep.mass_kg
+    );
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_BALANCING),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::IndependentlyBenchmarked,
+        status,
+        verdict,
+        key_metrics: metrics,
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_BALANCING),
+        result: rep,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::IndependentlyBenchmarked,
+        status,
+        verdict,
+        summary_de,
+    };
+    (rec, Some(art))
+}
+
+fn compute_rotordynamics_evidence(
+    doc: &PartDocument,
+    build: &RebuildOutput,
+    scenario: &EngineeringScenario,
+    input_hash: &ContentHash,
+    model_hash: &ContentHash,
+) -> (
+    EvidenceNodeRecord,
+    Option<EngineeringEvidence<CampbellReport>>,
+) {
+    let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
+        EvidenceId::new(NODE_MATERIAL),
+        EvidenceId::new(NODE_KINEMATICS),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::rotordynamics::compute_campbell_diagram".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        method: "4-DOF gyroscopic rigid-rotor eigenvalue quadratic + bidirectional crossing search"
+            .into(),
+    };
+    let assumptions = vec![ModelAssumption {
+        id: "ASM-ROTOR-4DOF".into(),
+        description:
+            "4-DOF-Kreiselmodell mit isotroper Lagersteifigkeit ohne innere Strukturdaempfung."
+                .into(),
+        conservative: false,
+    }];
+    let Some(ref solid) = build.solid else {
+        let rec = EvidenceNodeRecord {
+            id: EvidenceId::new(NODE_ROTORDYNAMICS),
+            input_hash: input_hash.clone(),
+            model_hash: model_hash.clone(),
+            solver,
+            dependencies: deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: None,
+                unit: "Hz".into(),
+                coverage_factor_k: 2.0,
+                sources: vec!["Kein aktiver B-Rep-Koerper".into()],
+            },
+            assumptions,
+            validation: ValidationLevel::IndependentlyBenchmarked,
+            status: EvidenceStatus::NotVerified,
+            verdict: VerificationVerdict::NotVerified,
+            key_metrics: BTreeMap::new(),
+            summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
+        };
+        return (rec, None);
+    };
+
+    let inertia = solid.inertia_tensor();
+    let max_rpm = scenario
+        .manufacturer_max_rpm
+        .map(|r| r.0)
+        .unwrap_or(scenario.operating_rpm.0 * 2.0)
+        .max(scenario.operating_rpm.0 * 2.0);
+    let camp_cfg = CampbellConfig {
+        spin_axis: scenario.spin_axis,
+        operating_rpm: scenario.operating_rpm.0,
+        max_rpm,
+        bearing_stiffness_n_mm: scenario.bearing_stiffness_n_mm,
+        overhang_mm: scenario.overhang.0,
+        ..Default::default()
+    };
+    let cb = compute_campbell_diagram(
+        &build.mass_props,
+        &inertia,
+        doc.material.density_g_cm3(),
+        &camp_cfg,
+    );
+    let verdict = match cb.status {
+        CampbellStatus::Pass => VerificationVerdict::Pass,
+        CampbellStatus::Fail => VerificationVerdict::Fail,
+        CampbellStatus::NotVerified => VerificationVerdict::NotVerified,
+    };
+    let status = verdict_to_status(verdict);
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Some(cb.operating_point.mode1_backward_hz * 0.05),
+        unit: "Hz".into(),
+        coverage_factor_k: 2.0,
+        sources: vec!["Bearing stiffness uncertainty (+/-10% k -> ~5% f_n)".into()],
+    };
+    let mut metrics = BTreeMap::from([
+        ("rotor_mass_kg".into(), cb.rotor_mass_kg),
+        ("mode1_bwd_hz".into(), cb.operating_point.mode1_backward_hz),
+        ("mode1_fwd_hz".into(), cb.operating_point.mode1_forward_hz),
+        (
+            "verified_clearance_pct".into(),
+            cb.verified_clearance_above_op_pct,
+        ),
+    ]);
+    if let Some(m) = cb.separation_margin_pct {
+        metrics.insert("separation_margin_pct".into(), m);
+    }
+    let summary_de = cb.summary_de.clone();
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_ROTORDYNAMICS),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::IndependentlyBenchmarked,
+        status,
+        verdict,
+        key_metrics: metrics,
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_ROTORDYNAMICS),
+        result: cb,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::IndependentlyBenchmarked,
+        status,
+        verdict,
+        summary_de,
+    };
+    (rec, Some(art))
+}
+
+fn compute_clamping_evidence(
+    doc: &PartDocument,
+    scenario: &EngineeringScenario,
+    input_hash: &ContentHash,
+    model_hash: &ContentHash,
+) -> (
+    EvidenceNodeRecord,
+    Option<EngineeringEvidence<ClampingAnalysisReport>>,
+) {
+    let deps = vec![
+        EvidenceId::new(NODE_MATERIAL),
+        EvidenceId::new(NODE_THERMAL),
+        EvidenceId::new(NODE_KINEMATICS),
+        EvidenceId::new(NODE_CLAMPING_LOADS),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::clamping::analyze_clamping_system".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        method:
+            "DIN 6386 wedge + centrifugal loss + Lamé thick-wall elasticity + operating envelope"
+                .into(),
+    };
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-CLAMP-FRIC".into(),
+            description: format!(
+                "Konservative Reibwert-Unsicherheit +/-{:.1}% im unteren Grenzsicherheitsfaktor beruecksichtigt.",
+                scenario.friction_uncertainty_pct
+            ),
+            conservative: true,
+        },
+        ModelAssumption {
+            id: "ASM-CLAMP-LAME".into(),
+            description: "Achsensymmetrische ebene Lamé-Pressung am zylindrischen Werkstueck.".into(),
+            conservative: false,
+        },
+    ];
+    let ccfg = ClampingSystemConfig {
+        axial_draw_force_n: scenario.axial_draw_force.0,
+        operating_rpm: scenario.operating_rpm.0,
+        manufacturer_max_rpm: scenario.manufacturer_max_rpm.map(|r| r.0),
+        max_rpm: scenario
+            .manufacturer_max_rpm
+            .map(|r| (r.0 * 1.25).max(scenario.operating_rpm.0 * 1.5))
+            .unwrap_or((scenario.operating_rpm.0 * 2.0).max(12_000.0)),
+        workpiece_od_mm: scenario.workpiece_od.0,
+        workpiece_id_mm: scenario.workpiece_id.0,
+        workpiece_friction_mu: scenario.workpiece_friction_mu,
+        friction_uncertainty_pct: scenario.friction_uncertainty_pct,
+        cutting_torque_nm: scenario.cutting_torque.0,
+        axial_cutting_force_n: scenario.axial_cutting_force.0,
+        delta_temp_c: scenario.delta_temp_k.0,
+        chuck_material: doc.material,
+        workpiece_material: scenario.workpiece_material,
+        ..Default::default()
+    };
+    match analyze_clamping_system(&ccfg) {
+        Ok(rep) => {
+            let verdict = match rep.verdict {
+                ClampingVerdict::Pass => VerificationVerdict::Pass,
+                ClampingVerdict::Fail => VerificationVerdict::Fail,
+                ClampingVerdict::NotVerified => VerificationVerdict::NotVerified,
+            };
+            let status = verdict_to_status(verdict);
+            let unc_force = (rep.operating_point.effective_radial_force_n
+                * (scenario.friction_uncertainty_pct / 100.0))
+                .abs();
+            let uncertainty = UncertaintyBudget {
+                expanded_uncertainty: Some(unc_force),
+                unit: "N".into(),
+                coverage_factor_k: 2.0,
+                sources: vec!["Wedge & workpiece friction variation".into()],
+            };
+            let mut metrics = BTreeMap::from([
+                (
+                    "radial_force_n".into(),
+                    rep.operating_point.effective_radial_force_n,
+                ),
+                (
+                    "grip_safety_factor".into(),
+                    rep.operating_point.grip_safety_factor,
+                ),
+                (
+                    "conservative_grip_safety_factor".into(),
+                    rep.operating_point.conservative_grip_safety_factor,
+                ),
+                (
+                    "crush_safety_factor".into(),
+                    rep.operating_point.crush_safety_factor,
+                ),
+                (
+                    "estimated_grip_limit_rpm".into(),
+                    rep.estimated_grip_limit_rpm,
+                ),
+            ]);
+            if let Some(max_env) = rep.operating_envelope.max_safe_envelope_rpm {
+                metrics.insert("max_safe_envelope_rpm".into(), max_env);
+            }
+            let summary_de = rep.summary_de.clone();
+            let rec = EvidenceNodeRecord {
+                id: EvidenceId::new(NODE_CLAMPING),
+                input_hash: input_hash.clone(),
+                model_hash: model_hash.clone(),
+                solver: solver.clone(),
+                dependencies: deps.clone(),
+                uncertainty: uncertainty.clone(),
+                assumptions: assumptions.clone(),
+                validation: ValidationLevel::IndependentlyBenchmarked,
+                status,
+                verdict,
+                key_metrics: metrics,
+                summary_de: summary_de.clone(),
+            };
+            let art = EngineeringEvidence {
+                id: EvidenceId::new(NODE_CLAMPING),
+                result: rep,
+                input_hash: input_hash.clone(),
+                model_hash: model_hash.clone(),
+                solver,
+                dependencies: deps,
+                uncertainty,
+                assumptions,
+                validation: ValidationLevel::IndependentlyBenchmarked,
+                status,
+                verdict,
+                summary_de,
+            };
+            (rec, Some(art))
+        }
+        Err(e) => {
+            let rec = EvidenceNodeRecord {
+                id: EvidenceId::new(NODE_CLAMPING),
+                input_hash: input_hash.clone(),
+                model_hash: model_hash.clone(),
+                solver,
+                dependencies: deps,
+                uncertainty: UncertaintyBudget {
+                    expanded_uncertainty: None,
+                    unit: "N".into(),
+                    coverage_factor_k: 2.0,
+                    sources: vec![e.clone()],
+                },
+                assumptions,
+                validation: ValidationLevel::IndependentlyBenchmarked,
+                status: EvidenceStatus::SolverError,
+                verdict: VerificationVerdict::SolverError,
+                key_metrics: BTreeMap::new(),
+                summary_de: format!("SolverError: {e}"),
+            };
+            (rec, None)
+        }
+    }
+}
+
+fn compute_monte_carlo_evidence(
+    doc: &PartDocument,
+    scenario: &EngineeringScenario,
+    input_hash: &ContentHash,
+    model_hash: &ContentHash,
+) -> (EvidenceNodeRecord, EngineeringEvidence<MonteCarlo3DReport>) {
+    let deps = vec![
+        EvidenceId::new(NODE_MATERIAL),
+        EvidenceId::new(NODE_THERMAL),
+        EvidenceId::new(NODE_KINEMATICS),
+        EvidenceId::new(NODE_REQUIREMENTS),
+    ];
+    let solver = SolverIdentity {
+        name: "hainbuch-core::metrology::run_3d_tolerance_monte_carlo".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        method:
+            "Deterministic PRNG 3D TIR vector stack-up + Wilson/one-sided 95% CI + ISO 22514-2 Cpk"
+                .into(),
+    };
+    let thermal_drift_um = (doc.material.thermal_expansion_per_k()
+        * scenario.workpiece_od.micrometers()
+        * 0.5
+        * scenario.delta_temp_k.0.abs()
+        * 0.35)
+        .max(0.5);
+    let mut mc_cfg = MonteCarlo3DConfig {
+        eval_overhang_mm: scenario.overhang.0,
+        target_max_tir_um: scenario.target_max_tir_um,
+        ..Default::default()
+    };
+    for src in &mut mc_cfg.sources {
+        if src.kind == Tolerance3DKind::ThermalDrift {
+            src.tol_3sigma_um = thermal_drift_um;
+        }
+    }
+    let mc = run_3d_tolerance_monte_carlo(&mc_cfg);
+    let verdict = match mc.status {
+        MetrologyStatus::Pass => VerificationVerdict::Pass,
+        MetrologyStatus::Fail => VerificationVerdict::Fail,
+        MetrologyStatus::NotVerified => VerificationVerdict::NotVerified,
+    };
+    let status = verdict_to_status(verdict);
+    let assumptions = vec![ModelAssumption {
+        id: "ASM-MC-INDEP".into(),
+        description: "Unabhaengige zentrierte Fertigungsverteilungen; 95%-Ausschuss-Obergrenze dokumentiert Nachweisgrenze bei N Stichproben.".into(),
+        conservative: true,
+    }];
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Some(mc.reject_ppm_upper_95),
+        unit: "ppm (95% upper bound)".into(),
+        coverage_factor_k: 1.96,
+        sources: vec![format!(
+            "Finite Monte-Carlo sample size N={}",
+            mc.sample_count
+        )],
+    };
+    let metrics = BTreeMap::from([
+        ("p9973_tir_um".into(), mc.p9973_tir_um),
+        ("cpk_quantile".into(), mc.cpk_quantile),
+        ("reject_ppm_upper_95".into(), mc.reject_ppm_upper_95),
+        ("coupled_thermal_drift_um".into(), thermal_drift_um),
+    ]);
+    let summary_de = mc.summary_de.clone();
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId::new(NODE_MONTE_CARLO),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel::AnalyticalEstimate,
+        status,
+        verdict,
+        key_metrics: metrics,
+        summary_de: summary_de.clone(),
+    };
+    let art = EngineeringEvidence {
+        id: EvidenceId::new(NODE_MONTE_CARLO),
+        result: mc,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver,
+        dependencies: deps,
+        uncertainty,
+        assumptions,
+        validation: ValidationLevel::AnalyticalEstimate,
+        status,
+        verdict,
+        summary_de,
+    };
+    (rec, art)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engineering::{Rpm, TemperatureDeltaK};
+    use crate::MaterialKind;
+
+    #[test]
+    fn evidence_graph_invalidates_only_dependent_nodes_and_reuses_unaffected_results() {
+        // 0. Asymmetric keyway flange MUST be caught by 2-plane balancing -> release_allowed == false!
+        let asym_doc = PartDocument::sample_hainbuch_flange();
+        let asym_build = asym_doc.rebuild(0.2);
+        let asym_graph = EngineeringEvidenceGraph::build(
+            &asym_doc,
+            &asym_build,
+            &EngineeringScenario::default(),
+        );
+        assert_eq!(
+            asym_graph.nodes[NODE_BALANCING].verdict,
+            VerificationVerdict::Fail,
+            "Asymmetric keyway flange must fail ISO 21940-11 G2.5 dynamic balance"
+        );
+        assert!(!asym_graph.release_allowed);
+
+        // 1. Balanced symmetric workholding chuck passes ALL 5 evidence nodes + release gate
+        let sym_params = crate::workholding::WorkholdingCandidateParams {
+            candidate_id: "SYM01".into(),
+            outer_diameter_mm: 96.0,
+            body_length_mm: 52.0,
+            bore_diameter_mm: 44.0,
+            wedge_angle_deg: 15.0,
+            axial_draw_force_kn: 42.0,
+            overhang_mm: 45.0,
+            bolt_circle_dia_mm: 70.0,
+            bolt_circle_hole_count: 6,
+            bolt_hole_dia_mm: 8.4,
+        };
+        let mut doc = crate::workholding::build_workholding_part_document(
+            &sym_params,
+            MaterialKind::AlloySteel42CrMo4,
+        );
+        let build = doc.rebuild(0.2);
+        let mut sc = EngineeringScenario::default();
+
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        assert_eq!(
+            graph.overall_verdict,
+            VerificationVerdict::Pass,
+            "Limiting: {:?}",
+            graph.limiting_factors
+        );
+        assert!(graph.release_allowed);
+        assert_eq!(graph.graph_certificate_sha256.len(), 64);
+        assert_eq!(graph.nodes.len(), 12); // 6 inputs + 5 analyses + 1 release gate
+        let cert_initial = graph.graph_certificate_sha256.clone();
+
+        // 2. Refresh with ZERO changes reuses EVERY analysis & gate node!
+        let r_noop = graph.refresh_incremental(&doc, &build, &sc);
+        assert!(r_noop.changed_roots.is_empty());
+        assert!(r_noop.recomputed_ids.is_empty());
+        assert_eq!(r_noop.reused_ids.len(), 6);
+        assert_eq!(graph.graph_certificate_sha256, cert_initial);
+
+        // 3. Change ONLY temperature (+15 K -> +45 K):
+        //    clamping, monte_carlo, release_gate recompute;
+        //    wall_thickness, balancing, rotordynamics MUST be reused!
+        sc.delta_temp_k = TemperatureDeltaK(45.0);
+        let r_temp = graph.refresh_incremental(&doc, &build, &sc);
+        assert_eq!(r_temp.changed_roots, vec![NODE_THERMAL.to_string()]);
+        assert!(r_temp.reused_ids.contains(&NODE_WALL_THICKNESS.to_string()));
+        assert!(r_temp.reused_ids.contains(&NODE_BALANCING.to_string()));
+        assert!(r_temp.reused_ids.contains(&NODE_ROTORDYNAMICS.to_string()));
+        assert!(r_temp.recomputed_ids.contains(&NODE_CLAMPING.to_string()));
+        assert!(r_temp
+            .recomputed_ids
+            .contains(&NODE_MONTE_CARLO.to_string()));
+        assert!(r_temp
+            .recomputed_ids
+            .contains(&NODE_RELEASE_GATE.to_string()));
+        assert_ne!(graph.graph_certificate_sha256, cert_initial);
+
+        // 4. Change ONLY material (Steel -> Aluminum6061):
+        //    pure-geometry wall_thickness MUST stay valid & reused!
+        doc.material = MaterialKind::Aluminum6061;
+        let r_mat = graph.refresh_incremental(&doc, &build, &sc);
+        assert_eq!(r_mat.changed_roots, vec![NODE_MATERIAL.to_string()]);
+        assert!(r_mat.reused_ids.contains(&NODE_WALL_THICKNESS.to_string()));
+        assert!(r_mat.recomputed_ids.contains(&NODE_BALANCING.to_string()));
+        assert!(r_mat
+            .recomputed_ids
+            .contains(&NODE_ROTORDYNAMICS.to_string()));
+        assert!(r_mat.recomputed_ids.contains(&NODE_CLAMPING.to_string()));
+
+        // 5. Explicit invalidation marks downstream nodes Stale and blocks release_allowed!
+        let stale = graph.invalidate_nodes(&[NODE_THERMAL]);
+        assert!(stale.contains(&NODE_CLAMPING.to_string()));
+        assert!(stale.contains(&NODE_RELEASE_GATE.to_string()));
+        assert!(!stale.contains(&NODE_WALL_THICKNESS.to_string()));
+        assert!(!graph.release_allowed);
+        assert_eq!(
+            graph.nodes[NODE_WALL_THICKNESS].status,
+            EvidenceStatus::Valid
+        );
+        assert_eq!(graph.nodes[NODE_CLAMPING].status, EvidenceStatus::Stale);
+
+        // 6. Exceeding manufacturer RPM blocks release_allowed even after full refresh
+        sc.operating_rpm = Rpm(9_500.0);
+        sc.manufacturer_max_rpm = Some(Rpm(8_000.0));
+        let r_fail = graph.refresh_incremental(&doc, &build, &sc);
+        assert_eq!(r_fail.overall_verdict, VerificationVerdict::Fail);
+        assert!(!r_fail.release_allowed);
+    }
+}

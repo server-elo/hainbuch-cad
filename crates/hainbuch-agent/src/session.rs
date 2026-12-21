@@ -8972,33 +8972,51 @@ impl AgentSession {
             };
         let report =
             hainbuch_core::verify::verify_part_engineering(&self.doc, &spec, self.deflection);
-        let coupled_envelope = match args.get("coupled_scenario") {
-            Some(sc_val) if !sc_val.is_null() => {
-                match serde_json::from_value::<hainbuch_core::engineering::EngineeringScenario>(
-                    sc_val.clone(),
-                ) {
-                    Ok(sc) => Some(
-                        hainbuch_core::engineering::evaluate_coupled_engineering_envelope(
-                            &self.doc,
-                            &self.last_build,
-                            &sc,
-                        ),
-                    ),
-                    Err(e) => {
-                        return ToolResult::err(
-                            format!("Invalid 'coupled_scenario': {e}"),
-                            json!({}),
-                        );
+        let parsed_scenario: Option<hainbuch_core::engineering::EngineeringScenario> =
+            match args.get("coupled_scenario") {
+                Some(sc_val) if !sc_val.is_null() => {
+                    match serde_json::from_value::<hainbuch_core::engineering::EngineeringScenario>(
+                        sc_val.clone(),
+                    ) {
+                        Ok(sc) => Some(sc),
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Invalid 'coupled_scenario': {e}"),
+                                json!({}),
+                            );
+                        }
                     }
                 }
-            }
-            _ => None,
+                _ => None,
+            };
+        let coupled_envelope = parsed_scenario.as_ref().map(|sc| {
+            hainbuch_core::engineering::evaluate_coupled_engineering_envelope(
+                &self.doc,
+                &self.last_build,
+                sc,
+            )
+        });
+        let build_evidence_graph = args
+            .get("build_evidence_graph")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let evidence_graph = if build_evidence_graph {
+            let sc = parsed_scenario.unwrap_or_default();
+            Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                &self.doc,
+                &self.last_build,
+                &sc,
+            ))
+        } else {
+            None
         };
         let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
+        let evidence_ok = evidence_graph.as_ref().is_none_or(|g| g.release_allowed);
         let passed = matches!(
             report.verdict,
             hainbuch_core::verify::CheckStatus::Pass | hainbuch_core::verify::CheckStatus::Warn
-        ) && coupled_ok;
+        ) && coupled_ok
+            && evidence_ok;
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
@@ -9006,6 +9024,12 @@ impl AgentSession {
                 obj.insert(
                     "coupled_envelope".into(),
                     serde_json::to_value(&ce).unwrap_or_default(),
+                );
+            }
+            if let Some(eg) = evidence_graph {
+                obj.insert(
+                    "evidence_graph".into(),
+                    serde_json::to_value(&eg).unwrap_or_default(),
                 );
             }
         }
@@ -10139,6 +10163,7 @@ impl AgentSession {
                 | "apply_tolerances"
                 | "add_kss_channels"
                 | "tune_parameters"
+                | "workholding_multifidelity"
         ) {
             return ToolResult::err(
                 format!("Unknown cad_optimize_part action '{action}'"),
@@ -10148,7 +10173,8 @@ impl AgentSession {
                         "auto_balance",
                         "apply_tolerances",
                         "add_kss_channels",
-                        "tune_parameters"
+                        "tune_parameters",
+                        "workholding_multifidelity"
                     ]
                 }),
             );
@@ -10214,6 +10240,85 @@ impl AgentSession {
                 }
             },
         };
+
+        if action == "workholding_multifidelity" {
+            let mut req = match args.get("workholding_requirements") {
+                Some(v) if !v.is_null() => match serde_json::from_value::<
+                    hainbuch_core::workholding::WorkholdingRequirements,
+                >(v.clone())
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Invalid 'workholding_requirements': {e}"),
+                            json!({ "action": "workholding_multifidelity" }),
+                        );
+                    }
+                },
+                _ => hainbuch_core::workholding::WorkholdingRequirements::default(),
+            };
+            if let Some(v) = args.get("operating_rpm").and_then(|v| v.as_f64()) {
+                req.operating_rpm = hainbuch_core::engineering::Rpm(v);
+            }
+            if let Some(v) = args.get("manufacturer_max_rpm").and_then(|v| v.as_f64()) {
+                req.manufacturer_max_rpm = hainbuch_core::engineering::Rpm(v);
+            }
+            if let Some(v) = args.get("max_runout_um").and_then(|v| v.as_f64()) {
+                req.max_runout_um = v;
+            }
+            if let Some(v) = args.get("min_clamping_force_kn").and_then(|v| v.as_f64()) {
+                req.min_clamping_force_kn = v;
+            }
+            if let Some(v) = args.get("min_wall_thickness_mm").and_then(|v| v.as_f64()) {
+                req.min_wall_thickness_mm = hainbuch_core::engineering::LengthMm(v);
+            }
+            if let Some(v) = args.get("max_mass_kg").and_then(|v| v.as_f64()) {
+                req.max_mass_kg = v;
+            }
+            if let Some(n) = args.get("max_brep_finalists").and_then(|v| v.as_u64()) {
+                req.max_brep_finalists = (n as usize).clamp(1, 6);
+            }
+            let report = match hainbuch_core::workholding::optimize_workholding_system(&req) {
+                Ok(r) => r,
+                Err(e) => {
+                    return ToolResult::err(
+                        format!("Multi-fidelity workholding optimization failed: {e}"),
+                        json!({ "action": "workholding_multifidelity" }),
+                    );
+                }
+            };
+            let commit_best = args
+                .get("commit_best_candidate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut committed = false;
+            if commit_best && !dry_run {
+                if let Some(best) = report.finalists.iter().find(|f| f.release_allowed) {
+                    let prev_doc = self.doc.clone();
+                    let new_doc = hainbuch_core::workholding::build_workholding_part_document(
+                        &best.params,
+                        req.chuck_material,
+                    );
+                    let new_build = new_doc.rebuild(self.deflection);
+                    if new_build.solid.is_some() {
+                        self.history.push(prev_doc);
+                        self.cache.clear();
+                        self.doc = new_doc;
+                        self.last_build = new_build;
+                        committed = true;
+                    }
+                }
+            }
+            let mut payload = serde_json::to_value(&report).unwrap_or_default();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), json!(report.stage3_verified_count > 0));
+                obj.insert("action".into(), json!("workholding_multifidelity"));
+                obj.insert("dry_run".into(), json!(dry_run));
+                obj.insert("committed".into(), json!(committed));
+                obj.insert("can_undo".into(), json!(self.history.can_undo()));
+            }
+            return ToolResult::ok(payload);
+        }
 
         if action == "snapshot" {
             return match capture_engineering_snapshot(&self.doc, rpm, axis, target_grade) {

@@ -779,6 +779,90 @@ impl HainbuchCadApp {
                     }
                 }
             }
+            OptimizeAction::RefreshEvidenceGraph => {
+                let build = self.ctrl.doc.rebuild(0.2);
+                let req = &self.workspaces.optimize.workholding_req;
+                let scenario = hainbuch_core::engineering::EngineeringScenario {
+                    operating_rpm: req.operating_rpm,
+                    manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
+                    delta_temp_k: req.delta_temp_k,
+                    cutting_torque: req.cutting_torque,
+                    workpiece_od: req.workpiece_od,
+                    workpiece_id: req.workpiece_id,
+                    workpiece_material: req.workpiece_material,
+                    workpiece_friction_mu: req.workpiece_friction_mu,
+                    friction_uncertainty_pct: req.friction_uncertainty_pct,
+                    min_wall: req.min_wall_thickness_mm,
+                    target_max_tir_um: req.max_runout_um,
+                    bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
+                    ..Default::default()
+                };
+                let graph = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                    &self.ctrl.doc,
+                    &build,
+                    &scenario,
+                );
+                self.status_toast = format!(
+                    "Evidence Graph: {:?} (Freigabe: {})",
+                    graph.overall_verdict,
+                    if graph.release_allowed {
+                        "JA"
+                    } else {
+                        "BLOCKIERT"
+                    }
+                );
+                self.workspaces.optimize.evidence_graph = Some(graph);
+                self.workspaces.optimize.last_error = None;
+            }
+            OptimizeAction::RunWorkholdingMultiFidelity => {
+                let req = self.workspaces.optimize.workholding_req.clone();
+                match hainbuch_core::workholding::optimize_workholding_system(&req) {
+                    Ok(rep) => {
+                        self.status_toast = rep.summary_de.clone();
+                        if let Some(best) = rep.finalists.first() {
+                            self.workspaces.optimize.evidence_graph =
+                                Some(best.evidence_graph.clone());
+                        }
+                        self.workspaces.optimize.workholding_report = Some(rep);
+                        self.workspaces.optimize.last_error = None;
+                    }
+                    Err(e) => {
+                        self.workspaces.optimize.last_error = Some(e.clone());
+                        self.status_toast = format!("Spannmittel-Optimierung Fehler: {e}");
+                    }
+                }
+            }
+            OptimizeAction::LoadBestWorkholdingCandidate => {
+                let winner = self
+                    .workspaces
+                    .optimize
+                    .workholding_report
+                    .as_ref()
+                    .and_then(|rep| {
+                        rep.finalists
+                            .iter()
+                            .find(|f| f.release_allowed)
+                            .map(|f| (f.params.clone(), rep.requirements.chuck_material))
+                    });
+                if let Some((params, mat)) = winner {
+                    let pre_snap = self.ctrl.doc.clone();
+                    self.ctrl.push_undo_snapshot_labeled(
+                        pre_snap,
+                        format!("Multi-Fidelity Spannfutter {}", params.candidate_id),
+                    );
+                    self.ctrl.doc =
+                        hainbuch_core::workholding::build_workholding_part_document(&params, mat);
+                    self.ctrl.rebuild();
+                    self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                    self.sync_pmi_from_part_to_drawing();
+                    self.workspaces.optimize.force_resync();
+                    self.refresh_optimize_snapshot();
+                    self.status_toast = format!(
+                        "Sieger-Spannfutter {} als 3D-Modell uebernommen",
+                        params.candidate_id
+                    );
+                }
+            }
         }
     }
 

@@ -154,11 +154,17 @@ pub struct EngineeringScenario {
     pub workpiece_id: LengthMm,
     pub workpiece_material: MaterialKind,
     pub workpiece_friction_mu: f64,
+    #[serde(default = "default_scenario_friction_uncertainty_pct")]
+    pub friction_uncertainty_pct: f64,
     pub min_wall: LengthMm,
     pub target_max_tir_um: f64,
     pub overhang: LengthMm,
     pub bearing_stiffness_n_mm: f64,
     pub spin_axis: BalancingAxis,
+}
+
+fn default_scenario_friction_uncertainty_pct() -> f64 {
+    15.0
 }
 
 impl Default for EngineeringScenario {
@@ -174,6 +180,7 @@ impl Default for EngineeringScenario {
             workpiece_id: LengthMm(0.0),
             workpiece_material: MaterialKind::AlloySteel42CrMo4,
             workpiece_friction_mu: 0.22,
+            friction_uncertainty_pct: default_scenario_friction_uncertainty_pct(),
             min_wall: LengthMm(2.0),
             target_max_tir_um: 18.0,
             overhang: LengthMm(55.0),
@@ -219,6 +226,7 @@ pub fn evaluate_coupled_engineering_envelope(
     ccfg.workpiece_id_mm = scenario.workpiece_id.0;
     ccfg.workpiece_material = scenario.workpiece_material;
     ccfg.workpiece_friction_mu = scenario.workpiece_friction_mu;
+    ccfg.friction_uncertainty_pct = scenario.friction_uncertainty_pct;
     ccfg.delta_temp_c = scenario.delta_temp_k.0;
     ccfg.operating_rpm = scenario.operating_rpm.0;
     ccfg.manufacturer_max_rpm = scenario.manufacturer_max_rpm.map(|r| r.0);

@@ -9,16 +9,89 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  release-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Tag, Cargo.toml & CHANGELOG.md Consistency
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          tag = os.environ["TAG_NAME"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          cargo = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'version\s*=\s*"([^"]+)"', cargo)
+          if not m or m.group(1) != ver:
+              sys.exit(f"ERROR: Tag {tag} does not match Cargo.toml version {m.group(1) if m else 'NONE'}")
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          if f"## [{tag}]" not in changelog:
+              sys.exit(f"ERROR: CHANGELOG.md is missing required heading '## [{tag}]'")
+          print(f"OK: Tag {tag}, Cargo.toml ({ver}), and CHANGELOG.md are synchronized.")
+          PY
+
+      - name: Install OpenCASCADE, GTK3, Gmsh & CalculiX
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libocct-data-exchange-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-modeling-data-dev \
+            libgtk-3-dev \
+            gmsh \
+            calculix-ccx
+
+      - name: Setup Rust stable (clippy & rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust Formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Strict Clippy Gate (-D warnings -D dead_code)
+        run: >-
+          cargo clippy --workspace --all-targets --
+          -D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code
+
+      - name: Documentation & 36-Tool MCP Catalog Gate
+        run: cargo test -p hainbuch-agent --test docs_consistency
+
+      - name: Independent Validation Lab, Geometry Corpus & Engineering Benchmarks Gate
+        env:
+          HAINBUCH_REQUIRE_GMSH: "1"
+        run: |
+          cargo test -p hainbuch-core --test independent_validation_lab
+          cargo test -p hainbuch-core --test geometry_regression_corpus
+          cargo test -p hainbuch-core --test engineering_benchmarks bench30_
+          cargo test -p hainbuch-core --test engineering_benchmarks bench31_
+          cargo test -p hainbuch-core --test engineering_benchmarks bench32_
+          cargo test -p hainbuch-core --test engineering_benchmarks bench33_
+
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install OpenCASCADE (OCCT), Gmsh & CalculiX via conda-forge
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: occt-env
           create-args: >-
@@ -291,7 +364,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "15.1.0"
+              $ver = "16.0.0"
             }
           }
 
@@ -336,7 +409,7 @@ jobs:
           Get-ChildItem dist\
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hainbuch-cad-windows-x64
           path: |
@@ -348,7 +421,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install OpenCASCADE, Gmsh & CalculiX via Homebrew
         run: |
@@ -420,7 +493,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.1.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "16.0.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -752,7 +825,7 @@ jobs:
           ls -lh dist/Hainbuch-CAD-macOS-arm64.dmg
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hainbuch-cad-macos-arm64
           path: dist/Hainbuch-CAD-macOS-arm64.dmg
@@ -762,7 +835,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install OpenCASCADE, GTK3, Gmsh, CalculiX & patchelf
         run: |
@@ -1122,7 +1195,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.1.0")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "16.0.0")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
@@ -1179,7 +1252,7 @@ jobs:
           ls -lh dist/Hainbuch-CAD-Linux-x86_64.deb
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hainbuch-cad-linux-x86_64
           path: |
@@ -1187,15 +1260,15 @@ jobs:
             dist/Hainbuch-CAD-Linux-x86_64.deb
 
   release:
-    needs: [build-windows, build-macos, build-linux]
+    needs: [release-gate, build-windows, build-macos, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all platform release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -1248,9 +1321,10 @@ jobs:
           PY
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: Hainbuch CAD ${{ github.ref_name }}
           body_path: release_notes.md
           files: release-assets/*
+          fail_on_unmatched_files: true

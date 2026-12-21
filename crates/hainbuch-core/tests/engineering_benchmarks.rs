@@ -4507,3 +4507,134 @@ fn bench32_v15_1_numerical_correctness_regression_suite() {
     );
     assert_eq!(coupled.overall_verdict, VerificationVerdict::Pass);
 }
+
+#[test]
+fn bench33_v16_engineering_evidence_graph_and_workholding_loop() {
+    use hainbuch_core::cam::{generate_cam_program, CamConfig};
+    use hainbuch_core::command_engine::{
+        execute_domain_command, CommandError, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::{
+        EngineeringScenario, LengthMm, Rpm, TemperatureDeltaK, VerificationVerdict,
+    };
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, EvidenceStatus, NODE_BALANCING, NODE_CLAMPING, NODE_MONTE_CARLO,
+        NODE_RELEASE_GATE, NODE_ROTORDYNAMICS, NODE_THERMAL, NODE_WALL_THICKNESS,
+    };
+    use hainbuch_core::metrology::{inspect_cmm_point_cloud, MetrologyStatus};
+    use hainbuch_core::workholding::{
+        build_workholding_part_document, optimize_workholding_system, WorkholdingRequirements,
+    };
+
+    // 1. Multi-Fidelity Precision Workholding Optimization (Design -> Predict -> Optimize)
+    let req = WorkholdingRequirements {
+        operating_rpm: Rpm(8_000.0),
+        manufacturer_max_rpm: Rpm(10_000.0),
+        max_runout_um: 14.0,
+        min_clamping_force_kn: 25.0,
+        min_wall_thickness_mm: LengthMm(2.5),
+        max_mass_kg: 4.5,
+        max_brep_finalists: 3,
+        ..Default::default()
+    };
+    let opt = optimize_workholding_system(&req).expect("workholding optimization must run");
+    assert!(opt.stage1_generated >= 100);
+    assert!(opt.stage1_passed_geometry > 0);
+    assert!(opt.stage2_passed_physics > 0);
+    assert!(
+        opt.stage3_verified_count >= 1,
+        "Expected verified workholding winner: {}",
+        opt.summary_de
+    );
+    let best = &opt.finalists[0];
+    assert!(best.release_allowed);
+    assert_eq!(best.overall_verdict, VerificationVerdict::Pass);
+    assert_eq!(best.evidence_graph.graph_certificate_sha256.len(), 64);
+
+    // 2. Build winning workholding 3D B-Rep & test Evidence Graph selective incremental refresh
+    let mut doc = build_workholding_part_document(&best.params, req.chuck_material);
+    let build0 = doc.rebuild(0.2);
+    let mut sc = EngineeringScenario {
+        operating_rpm: req.operating_rpm,
+        manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
+        delta_temp_k: req.delta_temp_k,
+        min_wall: req.min_wall_thickness_mm,
+        target_max_tir_um: req.max_runout_um,
+        ..Default::default()
+    };
+    let mut graph = EngineeringEvidenceGraph::build(&doc, &build0, &sc);
+    assert!(graph.release_allowed);
+    let cert0 = graph.graph_certificate_sha256.clone();
+
+    // Temperature shift invalidates ONLY clamping, monte_carlo & release_gate; geometry/rotor/balance REUSED!
+    sc.delta_temp_k = TemperatureDeltaK(45.0);
+    let ref_t = graph.refresh_incremental(&doc, &build0, &sc);
+    assert_eq!(ref_t.changed_roots, vec![NODE_THERMAL.to_string()]);
+    assert!(ref_t.reused_ids.contains(&NODE_WALL_THICKNESS.to_string()));
+    assert!(ref_t.reused_ids.contains(&NODE_BALANCING.to_string()));
+    assert!(ref_t.reused_ids.contains(&NODE_ROTORDYNAMICS.to_string()));
+    assert!(ref_t.recomputed_ids.contains(&NODE_CLAMPING.to_string()));
+    assert!(ref_t.recomputed_ids.contains(&NODE_MONTE_CARLO.to_string()));
+    assert!(ref_t
+        .recomputed_ids
+        .contains(&NODE_RELEASE_GATE.to_string()));
+    assert_ne!(graph.graph_certificate_sha256, cert0);
+
+    // Explicit invalidation blocks release until refreshed
+    let stale = graph.invalidate_nodes(&[NODE_THERMAL]);
+    assert!(stale.contains(&NODE_RELEASE_GATE.to_string()));
+    assert!(!graph.release_allowed);
+    assert_eq!(graph.nodes[NODE_CLAMPING].status, EvidenceStatus::Stale);
+
+    // 3. Unified Command Engine: dry-run, DAG rollback protection & valid commit
+    let base_sketch_id = doc.features[0].id;
+    let dag_err = execute_domain_command(
+        &mut doc,
+        &DomainCommand::DeleteFeature {
+            feature_id: base_sketch_id,
+        },
+        &CommandExecutionOptions::default(),
+    );
+    assert!(matches!(dag_err, Err(CommandError::DagViolation(_))));
+    let (receipt, build_after) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::SetPartName {
+            name: "Hainbuch_Validated_Chuck_V16".into(),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("valid rename via unified command engine");
+    assert!(receipt.committed);
+    assert!(build_after.solid.is_some());
+
+    // 4. Manufacture (CAM CNC G-code generation directly from verified workholding chuck)
+    let cam = generate_cam_program(
+        &doc,
+        &build_after.mesh,
+        &build_after.mass_props,
+        &CamConfig::default(),
+    );
+    assert!(!cam.gcode.is_empty());
+    assert!(cam.segments.len() >= 10);
+    assert!(cam.detected_holes.len() >= 6);
+    assert!(cam.safety.gouge_warnings.is_empty());
+
+    // 5. Inspect (Post-manufacture CMM point-cloud SO(3) Kabsch/ICP inspection vs nominal CAD)
+    let angle = 6.0_f64.to_radians();
+    let (ca, sa) = (angle.cos(), angle.sin());
+    let step = (build_after.mesh.positions.len() / 48).max(1);
+    let cmm_pts: Vec<[f64; 3]> = build_after
+        .mesh
+        .positions
+        .iter()
+        .step_by(step)
+        .take(48)
+        .map(|p| {
+            let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+            [ca * x + sa * z + 0.4, y - 0.25, -sa * x + ca * z + 0.15]
+        })
+        .collect();
+    let cmm = inspect_cmm_point_cloud(&build_after.mesh, &cmm_pts, 0.15, true, 30);
+    assert_eq!(cmm.status, MetrologyStatus::Pass);
+    assert!(cmm.rms_deviation_um < 50.0);
+}

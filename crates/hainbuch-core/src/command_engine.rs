@@ -1,0 +1,435 @@
+//! Unified Command & Transaction Engine.
+//!
+//! Provides a single authoritative domain command executor shared across Desktop (`hainbuch-app`),
+//! Web (`hainbuch-web`), CLI (`hainbuch-cli`), and AI/MCP (`hainbuch-mcp`) so that every client
+//! enforces identical input validation, DAG dependency checks, deterministic execution, dry-run
+//! evaluation, atomic rollback on error, and cryptographic provenance hashes.
+
+use crate::dag::DependencyGraph;
+use crate::document::PartDocument;
+use crate::eval::{RebuildOutput, Severity};
+use crate::evidence::ContentHash;
+use crate::{FeatureId, MaterialKind};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Structured domain error shared identically across Desktop, Web, CLI, and MCP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandError {
+    InvalidInput(String),
+    FeatureNotFound(FeatureId),
+    DagViolation(String),
+    RebuildFailed(Vec<String>),
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "Ungueltige Eingabe: {msg}"),
+            Self::FeatureNotFound(id) => write!(f, "Feature #{id} nicht gefunden"),
+            Self::DagViolation(msg) => write!(f, "DAG-Abhaengigkeitsverletzung: {msg}"),
+            Self::RebuildFailed(errs) => {
+                write!(
+                    f,
+                    "Modell-Neuberechnung fehlgeschlagen: {}",
+                    errs.join("; ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// Validated parametric domain commands executed atomically through [`execute_domain_command`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DomainCommand {
+    SetPartName {
+        name: String,
+    },
+    SetMaterial {
+        material: MaterialKind,
+    },
+    SetGlobalParameter {
+        name: String,
+        expression: String,
+        unit: String,
+        #[serde(default)]
+        description: String,
+    },
+    RenameFeature {
+        feature_id: FeatureId,
+        new_name: String,
+    },
+    SetFeatureSuppressed {
+        feature_id: FeatureId,
+        suppressed: bool,
+    },
+    MoveFeature {
+        feature_id: FeatureId,
+        target_index: usize,
+    },
+    DeleteFeature {
+        feature_id: FeatureId,
+    },
+    /// Atomic all-or-nothing batch of commands: if any step fails, the entire batch rolls back.
+    Batch {
+        commands: Vec<DomainCommand>,
+    },
+}
+
+/// Execution policy governing dry-run evaluation and transactional rollback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandExecutionOptions {
+    pub dry_run: bool,
+    pub auto_rollback_on_error: bool,
+    pub deflection_mm: f64,
+}
+
+impl Default for CommandExecutionOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            auto_rollback_on_error: true,
+            deflection_mm: 0.2,
+        }
+    }
+}
+
+/// Deterministic audit receipt returned after every command execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandReceipt {
+    pub committed: bool,
+    pub dry_run: bool,
+    pub rolled_back: bool,
+    pub command_summary: String,
+    pub before_doc_hash: ContentHash,
+    pub after_doc_hash: ContentHash,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
+fn validate_identifier(name: &str, label: &str) -> Result<(), CommandError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CommandError::InvalidInput(format!(
+            "{label} muss zwischen 1 und 128 Zeichen lang sein"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(CommandError::InvalidInput(format!(
+            "{label} enthaelt unzulaessige Steuerzeichen"
+        )));
+    }
+    Ok(())
+}
+
+fn apply_single_command(
+    doc: &mut PartDocument,
+    cmd: &DomainCommand,
+) -> Result<String, CommandError> {
+    match cmd {
+        DomainCommand::SetPartName { name } => {
+            validate_identifier(name, "Bauteilname")?;
+            doc.name = name.trim().to_string();
+            Ok(format!("Bauteil umbenannt in '{}'", doc.name))
+        }
+        DomainCommand::SetMaterial { material } => {
+            doc.material = *material;
+            Ok(format!("Werkstoff gesetzt auf {:?}", material))
+        }
+        DomainCommand::SetGlobalParameter {
+            name,
+            expression,
+            unit,
+            description,
+        } => {
+            validate_identifier(name, "Parametername")?;
+            let expr_trim = expression.trim();
+            if expr_trim.is_empty() {
+                return Err(CommandError::InvalidInput(
+                    "Parameter-Ausdruck darf nicht leer sein".into(),
+                ));
+            }
+            if expr_trim.eq_ignore_ascii_case("nan")
+                || expr_trim.eq_ignore_ascii_case("inf")
+                || expr_trim.eq_ignore_ascii_case("-inf")
+            {
+                return Err(CommandError::InvalidInput(format!(
+                    "Nicht-endlicher Parameter-Ausdruck '{expr_trim}' abgelehnt"
+                )));
+            }
+            doc.set_parameter(name.trim(), expr_trim, unit.trim(), description.trim());
+            // Validate parameter resolution immediately (catches syntax errors, cycles, NaN/Inf!)
+            let (resolved, param_errs) = crate::params::resolve_parameters(&doc.parameters);
+            if !param_errs.is_empty() {
+                let msg = param_errs
+                    .into_iter()
+                    .map(|(k, e)| format!("{k}: {e:?}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(CommandError::InvalidInput(format!(
+                    "Parameter-Auswertung fehlgeschlagen: {msg}"
+                )));
+            }
+            if let Some(&val) = resolved.get(name.trim()) {
+                if !val.is_finite() {
+                    return Err(CommandError::InvalidInput(format!(
+                        "Parameter '{}' liefert nicht-endlichen Wert",
+                        name.trim()
+                    )));
+                }
+            }
+            Ok(format!("Parameter '{}' = {}", name.trim(), expr_trim))
+        }
+        DomainCommand::RenameFeature {
+            feature_id,
+            new_name,
+        } => {
+            validate_identifier(new_name, "Feature-Name")?;
+            let node = doc
+                .features
+                .iter_mut()
+                .find(|f| f.id == *feature_id)
+                .ok_or(CommandError::FeatureNotFound(*feature_id))?;
+            node.name = new_name.trim().to_string();
+            Ok(format!(
+                "Feature #{feature_id} umbenannt in '{}'",
+                node.name
+            ))
+        }
+        DomainCommand::SetFeatureSuppressed {
+            feature_id,
+            suppressed,
+        } => {
+            if !doc.features.iter().any(|f| f.id == *feature_id) {
+                return Err(CommandError::FeatureNotFound(*feature_id));
+            }
+            if *suppressed {
+                let cascade = DependencyGraph::suppression_cascade(&doc.features, *feature_id);
+                for f in &mut doc.features {
+                    if f.id == *feature_id || cascade.contains(&f.id) {
+                        f.suppressed = true;
+                    }
+                }
+                Ok(format!(
+                    "Feature #{feature_id} (+ {} abhaengige Features) unterdrueckt",
+                    cascade.len()
+                ))
+            } else {
+                let dag = DependencyGraph::build(&doc.features);
+                let ancestors = dag.ancestors_of(*feature_id);
+                let suppressed_parent = doc
+                    .features
+                    .iter()
+                    .find(|f| ancestors.contains(&f.id) && f.suppressed);
+                if let Some(p) = suppressed_parent {
+                    return Err(CommandError::DagViolation(format!(
+                        "Feature #{feature_id} kann nicht aktiviert werden solange Eltern-Feature #{} ('{}') unterdrueckt ist",
+                        p.id, p.name
+                    )));
+                }
+                if let Some(f) = doc.features.iter_mut().find(|f| f.id == *feature_id) {
+                    f.suppressed = false;
+                }
+                Ok(format!("Feature #{feature_id} aktiviert"))
+            }
+        }
+        DomainCommand::MoveFeature {
+            feature_id,
+            target_index,
+        } => {
+            if !doc.features.iter().any(|f| f.id == *feature_id) {
+                return Err(CommandError::FeatureNotFound(*feature_id));
+            }
+            DependencyGraph::can_move(&doc.features, *feature_id, *target_index)
+                .map_err(CommandError::DagViolation)?;
+            let from_idx = doc
+                .features
+                .iter()
+                .position(|f| f.id == *feature_id)
+                .ok_or(CommandError::FeatureNotFound(*feature_id))?;
+            let node = doc.features.remove(from_idx);
+            doc.features.insert(*target_index, node);
+            Ok(format!(
+                "Feature #{feature_id} auf Position {target_index} verschoben"
+            ))
+        }
+        DomainCommand::DeleteFeature { feature_id } => {
+            if !doc.features.iter().any(|f| f.id == *feature_id) {
+                return Err(CommandError::FeatureNotFound(*feature_id));
+            }
+            DependencyGraph::can_delete(&doc.features, *feature_id).map_err(|deps| {
+                let msg = deps
+                    .into_iter()
+                    .map(|(fid, nm)| format!("#{fid} ('{nm}')"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                CommandError::DagViolation(format!(
+                    "Feature #{feature_id} hat noch abhaengige Kinder: {msg}"
+                ))
+            })?;
+            doc.features.retain(|f| f.id != *feature_id);
+            Ok(format!("Feature #{feature_id} geloescht"))
+        }
+        DomainCommand::Batch { commands } => {
+            if commands.is_empty() {
+                return Err(CommandError::InvalidInput("Leerer Batch-Befehl".into()));
+            }
+            let mut summaries = Vec::with_capacity(commands.len());
+            for sub in commands {
+                summaries.push(apply_single_command(doc, sub)?);
+            }
+            Ok(format!(
+                "Batch ({} Schritte): {}",
+                commands.len(),
+                summaries.join("; ")
+            ))
+        }
+    }
+}
+
+/// Executes a [`DomainCommand`] transactionally on `doc` with deterministic validation,
+/// rebuild verification, optional `dry_run`, and automatic atomic rollback on error.
+pub fn execute_domain_command(
+    doc: &mut PartDocument,
+    cmd: &DomainCommand,
+    opts: &CommandExecutionOptions,
+) -> Result<(CommandReceipt, RebuildOutput), CommandError> {
+    if !opts.deflection_mm.is_finite() || opts.deflection_mm <= 0.0 {
+        return Err(CommandError::InvalidInput(
+            "deflection_mm muss endlich und > 0 sein".into(),
+        ));
+    }
+
+    let before_doc_hash = ContentHash::from_json(doc);
+    let mut candidate = doc.clone();
+
+    let summary = apply_single_command(&mut candidate, cmd)?;
+    let build = candidate.rebuild(opts.deflection_mm);
+
+    let errors: Vec<String> = build
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("[{:?}] {}", d.code, d.message))
+        .collect();
+    let warning_count = build
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    let diagnostics: Vec<String> = build
+        .diagnostics
+        .iter()
+        .map(|d| format!("[{:?}/{:?}] {}", d.severity, d.code, d.message))
+        .collect();
+
+    if !errors.is_empty() && opts.auto_rollback_on_error {
+        return Err(CommandError::RebuildFailed(errors));
+    }
+
+    let after_doc_hash = ContentHash::from_json(&candidate);
+    let committed = !opts.dry_run;
+    if committed {
+        *doc = candidate;
+    }
+
+    let receipt = CommandReceipt {
+        committed,
+        dry_run: opts.dry_run,
+        rolled_back: false,
+        command_summary: summary,
+        before_doc_hash,
+        after_doc_hash,
+        error_count: errors.len(),
+        warning_count,
+        diagnostics,
+    };
+    Ok((receipt, build))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_command_engine_enforces_dry_run_dag_and_atomic_batch_rollback() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let orig_hash = ContentHash::from_json(&doc);
+        let orig_mat = doc.material;
+
+        // 1. Dry-run evaluates cleanly WITHOUT mutating doc
+        let (dry_receipt, _) = execute_domain_command(
+            &mut doc,
+            &DomainCommand::SetMaterial {
+                material: MaterialKind::TitaniumTi6Al4V,
+            },
+            &CommandExecutionOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .expect("dry-run material change should succeed");
+        assert!(dry_receipt.dry_run);
+        assert!(!dry_receipt.committed);
+        assert_eq!(doc.material, orig_mat);
+        assert_eq!(ContentHash::from_json(&doc), orig_hash);
+
+        // 2. Atomic batch rollback: valid step #1 + invalid DAG delete of base sketch #1 -> ZERO mutation!
+        let base_sketch_id = doc.features[0].id;
+        let batch_err = execute_domain_command(
+            &mut doc,
+            &DomainCommand::Batch {
+                commands: vec![
+                    DomainCommand::SetMaterial {
+                        material: MaterialKind::Aluminum6061,
+                    },
+                    DomainCommand::DeleteFeature {
+                        feature_id: base_sketch_id,
+                    },
+                ],
+            },
+            &CommandExecutionOptions::default(),
+        );
+        assert!(matches!(batch_err, Err(CommandError::DagViolation(_))));
+        assert_eq!(
+            doc.material, orig_mat,
+            "Failed batch step #2 MUST roll back step #1 atomically"
+        );
+        assert_eq!(ContentHash::from_json(&doc), orig_hash);
+
+        // 3. Invalid NaN parameter is rejected cleanly before mutating doc
+        let nan_err = execute_domain_command(
+            &mut doc,
+            &DomainCommand::SetGlobalParameter {
+                name: "Flansch_D".into(),
+                expression: "NaN".into(),
+                unit: "mm".into(),
+                description: String::new(),
+            },
+            &CommandExecutionOptions::default(),
+        );
+        assert!(matches!(nan_err, Err(CommandError::InvalidInput(_))));
+        assert_eq!(ContentHash::from_json(&doc), orig_hash);
+
+        // 4. Valid committed parameter update mutates doc and changes hash deterministically
+        let (ok_receipt, build) = execute_domain_command(
+            &mut doc,
+            &DomainCommand::SetGlobalParameter {
+                name: "Flansch_D".into(),
+                expression: "116".into(),
+                unit: "mm".into(),
+                description: "Verstaerkter Flansch".into(),
+            },
+            &CommandExecutionOptions::default(),
+        )
+        .expect("valid parameter edit should commit");
+        assert!(ok_receipt.committed);
+        assert_ne!(ok_receipt.before_doc_hash, ok_receipt.after_doc_hash);
+        assert!(build.solid.is_some());
+        assert!(build.mass_props.volume_mm3 > 0.0);
+    }
+}

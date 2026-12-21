@@ -5,6 +5,7 @@ pub mod cache;
 pub mod cam;
 pub mod cam_advanced;
 pub mod clamping;
+pub mod command_engine;
 pub mod dag;
 pub mod design_table;
 pub mod diff;
@@ -14,6 +15,7 @@ pub mod drawing;
 pub mod engineering;
 pub mod eval;
 pub(crate) mod eval_profiles;
+pub mod evidence;
 pub mod export_3mf;
 pub mod featureworks;
 pub mod fem;
@@ -42,6 +44,7 @@ pub mod toolbox;
 pub mod verify;
 pub mod wall_thickness;
 pub mod weldments;
+pub mod workholding;
 
 pub use document::{
     import_cad_file, BooleanOp, FeatureKind, FeatureNode, PartConfiguration, PartDocument,

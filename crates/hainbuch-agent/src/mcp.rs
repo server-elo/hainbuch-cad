@@ -1765,7 +1765,8 @@ pub fn tool_definitions() -> Value {
                     "fem_static": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or BottomY|TopY|LeftX|RightX|BackZ|FrontZ), load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
                     "fem_thermal": { "type": "object", "description": "{ cold_side? (bottom|top|left|right|back|front or PascalCase), hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
                     "fem_buckling": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or PascalCase), load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" },
-                    "coupled_scenario": { "type": "object", "description": "Optional unified EngineeringScenario JSON synchronizing RPM, manufacturer_max_rpm, delta_temp_k, draw force, cutting torque, min_wall, overhang, and target_max_tir_um across Clamping, B-Rep Wall Thickness, Campbell Rotordynamics, and 3D TIR Monte-Carlo" }
+                    "coupled_scenario": { "type": "object", "description": "Optional unified EngineeringScenario JSON synchronizing RPM, manufacturer_max_rpm, delta_temp_k, draw force, cutting torque, min_wall, overhang, and target_max_tir_um across Clamping, B-Rep Wall Thickness, Campbell Rotordynamics, and 3D TIR Monte-Carlo" },
+                    "build_evidence_graph": { "type": "boolean", "default": false, "description": "Build and attach the full EngineeringEvidenceGraph (SHA-256 per-node provenance, dependency DAG, ValidationLevel, UncertaintyBudget, ModelAssumptions, documented limitations & graph_certificate_sha256)" }
                 }
             }
         }),
@@ -1880,10 +1881,19 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["snapshot", "auto_balance", "apply_tolerances", "add_kss_channels", "tune_parameters"],
+                        "enum": ["snapshot", "auto_balance", "apply_tolerances", "add_kss_channels", "tune_parameters", "workholding_multifidelity"],
                         "default": "snapshot",
-                        "description": "'snapshot' (quantified multi-physics scorecard without mutation), 'auto_balance' (closed-loop ISO 1940-1 balancing hole insertion), 'apply_tolerances' (apply GreenLoosen/RedOverconstrained 360° scan findings to doc.pmi_gdt), 'add_kss_channels' (insert symmetric KSS circular flushing hole pattern), or 'tune_parameters' (update material and/or global parameters)"
+                        "description": "'snapshot' (quantified multi-physics scorecard without mutation), 'auto_balance' (closed-loop ISO 1940-1 balancing hole insertion), 'apply_tolerances' (apply GreenLoosen/RedOverconstrained 360° scan findings to doc.pmi_gdt), 'add_kss_channels' (insert symmetric KSS circular flushing hole pattern), 'tune_parameters' (update material and/or global parameters), or 'workholding_multifidelity' (3-stage multi-fidelity precision workholding screening + 3D B-Rep Engineering Evidence Graph verification)"
                     },
+                    "workholding_requirements": { "type": "object", "description": "Optional WorkholdingRequirements JSON for action='workholding_multifidelity'" },
+                    "commit_best_candidate": { "type": "boolean", "default": false, "description": "When true (and dry_run=false) in action='workholding_multifidelity', load the top Evidence-Graph-verified workholding chuck as the active PartDocument with Undo support" },
+                    "operating_rpm": { "type": "number", "description": "Target operating speed in RPM for action='workholding_multifidelity'" },
+                    "manufacturer_max_rpm": { "type": "number", "description": "Manufacturer nameplate max speed limit in RPM for action='workholding_multifidelity'" },
+                    "max_runout_um": { "type": "number", "description": "Maximum permissible TIR runout in um for action='workholding_multifidelity'" },
+                    "min_clamping_force_kn": { "type": "number", "description": "Minimum required radial clamping force in kN for action='workholding_multifidelity'" },
+                    "min_wall_thickness_mm": { "type": "number", "description": "Minimum permissible wall thickness in mm for action='workholding_multifidelity'" },
+                    "max_mass_kg": { "type": "number", "description": "Maximum permissible chuck body mass in kg for action='workholding_multifidelity'" },
+                    "max_brep_finalists": { "type": "integer", "default": 3, "minimum": 1, "maximum": 6, "description": "Number of top Pareto finalists promoted to Stage-3 3D OCCT B-Rep + Evidence Graph verification" },
                     "dry_run": { "type": "boolean", "default": false, "description": "Evaluate optimization and return exact Before/After engineering scorecard without mutating the active document" },
                     "auto_rollback_on_error": { "type": "boolean", "default": true, "description": "Automatically roll back document if rebuilt part produces CAD errors (default: true)" },
                     "rpm": { "type": "number", "default": 6000.0, "description": "Operating spindle speed in RPM for ISO 1940-1 balancing & KSS windage evaluation" },
@@ -4730,5 +4740,71 @@ DN140_Big,140,24,Aluminum6061
         );
         assert_eq!(r_fem["result"]["isError"], false);
         assert!(p_fem["steps"].as_array().unwrap().len() == 2);
+    }
+
+    #[test]
+    fn mcp_v16_evidence_graph_and_multifidelity_workholding_within_36_tools() {
+        let mut srv = McpServer::new(AgentSession::new_sample_flange());
+        let list = srv
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 36);
+
+        // 1. Multi-fidelity precision workholding optimization + commit top verified B-Rep chuck
+        let (r_opt, p_opt) = call_json(
+            &mut srv,
+            2,
+            "cad_optimize_part",
+            json!({
+                "action": "workholding_multifidelity",
+                "operating_rpm": 8000.0,
+                "manufacturer_max_rpm": 10000.0,
+                "min_clamping_force_kn": 25.0,
+                "max_mass_kg": 4.5,
+                "max_runout_um": 14.0,
+                "max_brep_finalists": 2,
+                "commit_best_candidate": true
+            }),
+        );
+        assert_eq!(r_opt["result"]["isError"], false);
+        assert_eq!(p_opt["ok"], true, "{p_opt}");
+        assert_eq!(p_opt["committed"], true);
+        assert!(p_opt["stage3_verified_count"].as_u64().unwrap() >= 1);
+
+        // 2. Verify committed winning workholding chuck with full Engineering Evidence Graph
+        let (r_ver, p_ver) = call_json(
+            &mut srv,
+            3,
+            "cad_verify_engineering",
+            json!({
+                "build_evidence_graph": true,
+                "coupled_scenario": {
+                    "operating_rpm": 8000.0,
+                    "manufacturer_max_rpm": 10000.0,
+                    "delta_temp_k": 20.0,
+                    "axial_draw_force": 44000.0,
+                    "cutting_torque": 100.0,
+                    "axial_cutting_force": 2000.0,
+                    "workpiece_od": 40.0,
+                    "workpiece_id": 20.0,
+                    "workpiece_material": "AlloySteel42CrMo4",
+                    "workpiece_friction_mu": 0.22,
+                    "min_wall": 2.5,
+                    "target_max_tir_um": 14.0,
+                    "overhang": 40.0,
+                    "bearing_stiffness_n_mm": 240000.0,
+                    "spin_axis": "Y"
+                }
+            }),
+        );
+        assert_eq!(r_ver["result"]["isError"], false);
+        assert_eq!(p_ver["evidence_graph"]["release_allowed"], true, "{p_ver}");
+        assert_eq!(
+            p_ver["evidence_graph"]["graph_certificate_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
     }
 }
