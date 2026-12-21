@@ -417,7 +417,7 @@ jobs:
             dist/Hainbuch-CAD-Portable-Win64.zip
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout repository

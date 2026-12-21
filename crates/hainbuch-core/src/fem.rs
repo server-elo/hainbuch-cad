@@ -1311,12 +1311,15 @@ impl PrivateTempDir {
         for _ in 0..16 {
             let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("{prefix}_{pid}_{seq}"));
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
             match builder.create(&dir) {
                 Ok(()) => {
                     #[cfg(unix)]

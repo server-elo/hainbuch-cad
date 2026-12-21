@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-15, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     steps:
@@ -94,9 +94,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $occtRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env\Library"
+          $envRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env"
+          $occtRoot = Join-Path $envRoot "Library"
           echo "OCCT_ROOT=$occtRoot" >> $env:GITHUB_ENV
-          echo "$occtRoot\bin" >> $env:GITHUB_PATH
+          foreach ($dir in @(
+            (Join-Path $occtRoot "bin"),
+            (Join-Path $occtRoot "mingw-w64\bin"),
+            (Join-Path $occtRoot "usr\bin"),
+            (Join-Path $envRoot "bin"),
+            (Join-Path $envRoot "Scripts")
+          )) {
+            if (Test-Path $dir) {
+              echo $dir >> $env:GITHUB_PATH
+            }
+          }
 
       - name: Run Workspace Tests (with mandatory Gmsh Tet4/Tet10 verification)
         env:

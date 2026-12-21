@@ -2454,8 +2454,16 @@ fn mcp_cad_tolerance_scan_runs_live_ccx_when_installed() {
             solve.payload
         );
         assert_eq!(solve.payload["mode"], "run_calculix");
-        assert_eq!(solve.payload["converged"], true);
-        assert_eq!(solve.payload["exit_code"], 0);
+        assert_eq!(
+            solve.payload["converged"], true,
+            "ccx solve did not converge: {}",
+            solve.payload
+        );
+        assert_eq!(
+            solve.payload["exit_code"], 0,
+            "ccx non-zero exit: {}",
+            solve.payload
+        );
         assert_eq!(solve.payload["solve_result"]["converged"], true);
         assert_eq!(solve.payload["solve_result"]["exit_code"], 0);
         assert_eq!(
