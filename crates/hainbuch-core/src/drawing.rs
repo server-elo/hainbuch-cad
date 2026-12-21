@@ -749,14 +749,14 @@ pub fn export_step_ap242_with_pmi(
 }
 
 /// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatumTag {
     pub letter: String,
     pub x_mm: f64,
     pub y_mm: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GdtCallout {
     pub symbol: GdtSymbol,
     pub tolerance_mm: f64,

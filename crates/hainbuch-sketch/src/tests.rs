@@ -2937,3 +2937,61 @@ fn ellipse_radius_validation_and_arc_slot_ellipse_spline_trim_extend() {
         assert!((sk.point_coords(p1).unwrap()[0] - 15.0).abs() < 1e-2);
     }
 }
+
+#[test]
+fn transactional_sketch_solver_preserves_geometry_on_inconsistent_and_rejects_zero_length_lines() {
+    // 1. Conflicting constraints MUST NOT corrupt point coordinates on solve() or solve_transactional()
+    let mut sk = Sketch2D::new();
+    let p0 = sk.add_point(0.0, 0.0, true);
+    let p1 = sk.add_point(17.5, 4.25, false);
+    sk.add_constraint(SketchConstraint::HorizontalDistance {
+        id: 1,
+        a: p0,
+        b: p1,
+        value: 20.0,
+    });
+    sk.add_constraint(SketchConstraint::HorizontalDistance {
+        id: 2,
+        a: p0,
+        b: p1,
+        value: 40.0,
+    });
+    let rep = sk.solve();
+    assert_eq!(rep.status, SolveStatus::Inconsistent);
+    let coords = sk.point_coords(p1).unwrap();
+    assert!(
+        (coords[0] - 17.5).abs() < 1e-12 && (coords[1] - 4.25).abs() < 1e-12,
+        "Inconsistent solve must NOT overwrite point coordinates (got {coords:?})"
+    );
+    assert!(sk.solve_transactional().is_err());
+
+    // 2. Zero-length line MUST NOT trivially satisfy Parallel constraint
+    let mut sk_zero = Sketch2D::new();
+    let a0 = sk_zero.add_point(0.0, 0.0, true);
+    let a1 = sk_zero.add_point(10.0, 0.0, true);
+    let b0 = sk_zero.add_point(5.0, 5.0, true);
+    let b1 = sk_zero.add_point(5.0, 5.0, false);
+    let la = sk_zero.add_line(a0, a1, false);
+    let lb = sk_zero.add_line(b0, b1, false);
+    sk_zero.add_constraint(SketchConstraint::Coincident {
+        id: 1,
+        a: b0,
+        b: b1,
+    });
+    sk_zero.add_constraint(SketchConstraint::Parallel {
+        id: 2,
+        line_a: la,
+        line_b: lb,
+    });
+    let rep_z = sk_zero.solve();
+    assert_eq!(
+        rep_z.status,
+        SolveStatus::Inconsistent,
+        "Zero-length line must NOT trivially pass Parallel: {rep_z:?}"
+    );
+
+    // 3. Sketch3D::add_spline enforces control-point DoS cap
+    let mut sk3 = crate::Sketch3D::new();
+    let huge: Vec<[f64; 3]> = (0..600).map(|i| [i as f64, 0.0, 0.0]).collect();
+    assert!(sk3.add_spline(&huge, false, false).is_err());
+}

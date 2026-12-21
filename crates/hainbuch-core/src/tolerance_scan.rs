@@ -840,6 +840,9 @@ fn extract_tol_params(specs: &[ToleranceParameterSpec]) -> TolParamBundle {
         non_func_pocket_mm: 0.05,
     };
     for s in specs {
+        if !s.current_tol.is_finite() || s.current_tol.abs() > 1.0e5 {
+            continue;
+        }
         let v = s.current_tol.abs();
         match s.category {
             ToleranceCategory::ConeAnglePairing => b.cone_angle_arcmin = v,
@@ -1339,6 +1342,12 @@ pub struct CalculixExportReport {
     /// Explicit simplification/export warnings documented alongside the generated `.inp` deck.
     #[serde(default)]
     pub export_warnings: Vec<String>,
+    /// Number of strictly verified opposing-normal `*CONTACT PAIR` interfaces emitted.
+    #[serde(default)]
+    pub contact_pairs_count: usize,
+    /// Explicit kinematic boundary-condition classification for each meshed body (`Fixed`, `ContactCoupled`, `StabilizedFallback`).
+    #[serde(default)]
+    pub body_bc_summary: Vec<String>,
 }
 
 /// Exterior triangular boundary face of a CalculiX `C3D4` tetrahedral element.
@@ -1914,7 +1923,7 @@ pub fn export_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v13.0.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v14.0.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
         work_doc.name
     );
     let _ = writeln!(
@@ -2086,11 +2095,18 @@ pub fn export_calculix_inp(
         file_size_bytes: inp.len(),
         omitted_components: Vec::new(),
         export_warnings: Vec::new(),
+        contact_pairs_count: 0,
+        body_bc_summary: vec![format!(
+            "Body 1 ({}): Fixed (N_SPINDLE_FIX, Einzelteil-Deck)",
+            work_doc.name
+        )],
     })
 }
 
 struct MeshedAssemblyBody {
     body_index: usize,
+    comp_id: u32,
+    is_fixed: bool,
     name: String,
     material: MaterialKind,
     node_offset: usize,
@@ -2101,6 +2117,196 @@ struct MeshedAssemblyBody {
     bmin: [f64; 3],
     bmax: [f64; 3],
     mesher_used: String,
+}
+
+struct DetectedContactPair {
+    master_body_idx: usize,
+    slave_body_idx: usize,
+    master_faces: Vec<Tet4SurfaceFace>,
+    slave_faces: Vec<Tet4SurfaceFace>,
+    adjust_mm: f64,
+    min_gap_mm: f64,
+}
+
+/// Computes the 2D planar bounding radius of a triangular `Tet4SurfaceFace` around its centroid.
+fn face_patch_radius_mm(nodes: &[[f64; 3]], face: &Tet4SurfaceFace) -> f64 {
+    face.node_indices
+        .iter()
+        .filter_map(|&ni| nodes.get(ni))
+        .map(|p| {
+            let dx = p[0] - face.centroid[0];
+            let dy = p[1] - face.centroid[1];
+            let dz = p[2] - face.centroid[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+/// Strict contact-interface detector requiring:
+/// 1) bounded AABB proximity (<= 6 mm),
+/// 2) strictly opposing outward normals (`dot(n_slave, n_master) <= -0.35`, rejecting side walls),
+/// 3) bounded normal gap (<= 5 mm), and
+/// 4) genuine projected 2D overlap on the master face plane.
+///
+/// Never fabricates contact from non-opposing faces via an unchecked fallback.
+fn find_strict_opposing_contact_pair(
+    master: &MeshedAssemblyBody,
+    master_body_idx: usize,
+    slave: &MeshedAssemblyBody,
+    slave_body_idx: usize,
+) -> Result<DetectedContactPair, String> {
+    // 1. AABB proximity pre-check
+    let mut aabb_gap_sq = 0.0_f64;
+    for k in 0..3 {
+        let g = (master.bmin[k] - slave.bmax[k])
+            .max(slave.bmin[k] - master.bmax[k])
+            .max(0.0);
+        aabb_gap_sq += g * g;
+    }
+    let aabb_gap = aabb_gap_sq.sqrt();
+    if aabb_gap > 6.0 {
+        return Err(format!(
+            "Körper {} ('{}') und Körper {} ('{}') sind {:.2} mm voneinander getrennt (> 6.0 mm)",
+            master.body_index, master.name, slave.body_index, slave.name, aabb_gap
+        ));
+    }
+
+    const MAX_NORMAL_DOT: f64 = -0.35;
+    const MAX_NORMAL_GAP_MM: f64 = 5.0;
+
+    let master_radii: Vec<f64> = master
+        .ext_faces
+        .iter()
+        .map(|f| face_patch_radius_mm(&master.nodes, f))
+        .collect();
+    let slave_radii: Vec<f64> = slave
+        .ext_faces
+        .iter()
+        .map(|f| face_patch_radius_mm(&slave.nodes, f))
+        .collect();
+
+    // (slave_idx, master_idx, dist3d, ndot, n_gap)
+    let mut scored: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    for (si, sf) in slave.ext_faces.iter().enumerate() {
+        let rs = slave_radii[si];
+        let mut best_m: Option<(usize, f64, f64, f64)> = None;
+        for (mi, mf) in master.ext_faces.iter().enumerate() {
+            let ndot = sf.outward_normal[0] * mf.outward_normal[0]
+                + sf.outward_normal[1] * mf.outward_normal[1]
+                + sf.outward_normal[2] * mf.outward_normal[2];
+            if !ndot.is_finite() || ndot > MAX_NORMAL_DOT {
+                continue;
+            }
+            let dx = sf.centroid[0] - mf.centroid[0];
+            let dy = sf.centroid[1] - mf.centroid[1];
+            let dz = sf.centroid[2] - mf.centroid[2];
+            let signed_n =
+                dx * mf.outward_normal[0] + dy * mf.outward_normal[1] + dz * mf.outward_normal[2];
+            let n_gap = signed_n.abs();
+            if !n_gap.is_finite() || n_gap > MAX_NORMAL_GAP_MM {
+                continue;
+            }
+            // Project slave centroid onto master face plane and verify tangential overlap
+            let tx = dx - signed_n * mf.outward_normal[0];
+            let ty = dy - signed_n * mf.outward_normal[1];
+            let tz = dz - signed_n * mf.outward_normal[2];
+            let tang_dist = (tx * tx + ty * ty + tz * tz).sqrt();
+            let overlap_limit = master_radii[mi] + rs + 2.5;
+            if tang_dist > overlap_limit {
+                continue;
+            }
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && best_m.is_none_or(|(_, bd2, _, _)| d2 < bd2) {
+                best_m = Some((mi, d2, ndot, n_gap));
+            }
+        }
+        if let Some((mi, d2, ndot, n_gap)) = best_m {
+            scored.push((si, mi, d2.sqrt(), ndot, n_gap));
+        }
+    }
+
+    if scored.is_empty() {
+        return Err(format!(
+            "Keine gegenüberliegenden überlappenden Kontaktflächen zwischen Körper {} ('{}') und Körper {} ('{}') gefunden (Normalen-Check dot <= {:.2}, Spalt <= {:.1} mm)",
+            master.body_index, master.name, slave.body_index, slave.name, MAX_NORMAL_DOT, MAX_NORMAL_GAP_MM
+        ));
+    }
+
+    scored.sort_by(|a, b| a.4.total_cmp(&b.4).then_with(|| a.2.total_cmp(&b.2)));
+    let min_n_gap = scored[0].4;
+    let d_min_3d = scored[0].2;
+    let gap_tol = (min_n_gap + 0.50).clamp(0.35, 1.50).min(MAX_NORMAL_GAP_MM);
+    let centroid_tol = (d_min_3d * 1.5 + 5.0).clamp(6.0, 20.0);
+
+    let mut master_used: HashSet<usize> = HashSet::new();
+    let mut slave_used: HashSet<usize> = HashSet::new();
+    let mut master_faces: Vec<Tet4SurfaceFace> = Vec::new();
+    let mut slave_faces: Vec<Tet4SurfaceFace> = Vec::new();
+
+    for &(si, mi, dist3d, _ndot, n_gap) in &scored {
+        if n_gap <= gap_tol && dist3d <= centroid_tol {
+            if slave_used.insert(si) {
+                slave_faces.push(slave.ext_faces[si]);
+            }
+            if master_used.insert(mi) {
+                master_faces.push(master.ext_faces[mi]);
+            }
+        }
+    }
+
+    if slave_faces.is_empty() || master_faces.is_empty() {
+        return Err(format!(
+            "Kontaktpatch zwischen Körper {} und Körper {} blieb nach Spaltfilterung ({:.2} mm) leer",
+            master.body_index, slave.body_index, gap_tol
+        ));
+    }
+
+    // Expand co-planar / co-conical master facets directly under the verified slave patch
+    // strictly enforcing opposing normals + bounded gap + tangential overlap.
+    let expand_tol_sq = centroid_tol.powi(2);
+    for (mi, mf) in master.ext_faces.iter().enumerate() {
+        if master_used.contains(&mi) {
+            continue;
+        }
+        let rm = master_radii[mi];
+        let near = slave_faces.iter().any(|sf| {
+            let ndot = mf.outward_normal[0] * sf.outward_normal[0]
+                + mf.outward_normal[1] * sf.outward_normal[1]
+                + mf.outward_normal[2] * sf.outward_normal[2];
+            if ndot > MAX_NORMAL_DOT {
+                return false;
+            }
+            let dx = sf.centroid[0] - mf.centroid[0];
+            let dy = sf.centroid[1] - mf.centroid[1];
+            let dz = sf.centroid[2] - mf.centroid[2];
+            let signed_n =
+                dx * mf.outward_normal[0] + dy * mf.outward_normal[1] + dz * mf.outward_normal[2];
+            let n_gap = signed_n.abs();
+            if n_gap > gap_tol || (dx * dx + dy * dy + dz * dz) > expand_tol_sq {
+                return false;
+            }
+            let tx = dx - signed_n * mf.outward_normal[0];
+            let ty = dy - signed_n * mf.outward_normal[1];
+            let tz = dz - signed_n * mf.outward_normal[2];
+            let tang_dist = (tx * tx + ty * ty + tz * tz).sqrt();
+            tang_dist <= rm + face_patch_radius_mm(&slave.nodes, sf) + 2.5
+        });
+        if near && master_used.insert(mi) {
+            master_faces.push(*mf);
+        }
+    }
+
+    // Base ADJUST on the true minimum interface gap (+ small closure margin) so curved cylindrical/
+    // conical surfaces are never snapped across >1 mm into artificial initial interpenetration.
+    let adjust_mm = (min_n_gap + 0.08).clamp(0.05, 0.75);
+    Ok(DetectedContactPair {
+        master_body_idx,
+        slave_body_idx,
+        master_faces,
+        slave_faces,
+        adjust_mm,
+        min_gap_mm: min_n_gap,
+    })
 }
 
 /// Exports a multi-body `AssemblyDocument` as a solver-valid 360° CalculiX `.inp` deck with
@@ -2136,9 +2342,14 @@ pub fn export_assembly_calculix_inp(
         ));
     }
 
-    // Match component materials from embedded parts when available
+    // Match component materials, IDs, and fixed/grounded flags from assembly components
     let mut part_materials: HashMap<String, MaterialKind> = HashMap::new();
+    let mut comp_meta_by_name: HashMap<String, (u32, bool)> = HashMap::new();
     for comp in &work_asm.components {
+        comp_meta_by_name.insert(comp.name.clone(), (comp.id, comp.fixed));
+        comp_meta_by_name
+            .entry(comp.part_number.clone())
+            .or_insert((comp.id, comp.fixed));
         if let ComponentSource::EmbeddedPart(part) = &comp.source {
             part_materials.insert(comp.name.clone(), part.material);
             part_materials.insert(comp.part_number.clone(), part.material);
@@ -2229,8 +2440,15 @@ pub fn export_assembly_calculix_inp(
         next_node_id += nodes.len();
         next_elem_id += tets.len();
 
+        let (comp_id, is_fixed) = comp_meta_by_name
+            .get(&cp.name)
+            .or_else(|| comp_meta_by_name.get(&cp.part_number))
+            .copied()
+            .unwrap_or(((b_slot + 1) as u32, b_slot == 0));
         bodies.push(MeshedAssemblyBody {
             body_index: b_slot + 1,
+            comp_id,
+            is_fixed,
             name: cp.name.clone(),
             material,
             node_offset,
@@ -2291,147 +2509,131 @@ pub fn export_assembly_calculix_inp(
     }
     let fixed_set: HashSet<usize> = n_spindle_fix.iter().copied().collect();
 
-    // Identify genuine 2-body contact interface between Body 1 (Master) and Body 2 (Slave)
-    let mut master_contact_faces: Vec<Tet4SurfaceFace> = Vec::new();
-    let mut slave_contact_faces: Vec<Tet4SurfaceFace> = Vec::new();
+    // Identify ALL genuine multi-body contact interfaces across assembly mates + adjacent bodies
+    // using strict opposing-normal & projected-overlap checks (ZERO unchecked fallback!).
+    let mut contact_pairs: Vec<DetectedContactPair> = Vec::new();
     let mut n_slave_draw: Vec<usize> = Vec::new();
     let mut n_slave_guide_xz: Vec<usize> = Vec::new();
     let mut n_aux_body_fix: Vec<usize> = Vec::new();
-    let mut contact_adjust_mm: f64 = 0.5;
+    let mut aux_contact_guide_nodes: Vec<usize> = Vec::new();
+    let mut body_bc_summary: Vec<String> = Vec::with_capacity(bodies.len());
 
     if bodies.len() >= 2 && cfg.include_contact_pair {
-        let master = &bodies[0];
-        let slave = &bodies[1];
-
-        // Score every slave exterior face against its closest opposing master exterior face
-        // using normal-plane gap distance so planar/conical mating faces are isolated cleanly
-        // without pulling in perpendicular side walls.
-        let mut slave_scored: Vec<(usize, usize, f64, f64, f64)> =
-            Vec::with_capacity(slave.ext_faces.len());
-        for (si, sf) in slave.ext_faces.iter().enumerate() {
-            let mut best_mi_opp: Option<(usize, f64, f64, f64)> = None;
-            let mut best_mi_any: Option<(usize, f64, f64, f64)> = None;
-            for (mi, mf) in master.ext_faces.iter().enumerate() {
-                let dx = sf.centroid[0] - mf.centroid[0];
-                let dy = sf.centroid[1] - mf.centroid[1];
-                let dz = sf.centroid[2] - mf.centroid[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                let ndot = sf.outward_normal[0] * mf.outward_normal[0]
-                    + sf.outward_normal[1] * mf.outward_normal[1]
-                    + sf.outward_normal[2] * mf.outward_normal[2];
-                // Signed normal gap from master plane to slave centroid along master outward normal
-                let n_gap = (dx * mf.outward_normal[0]
-                    + dy * mf.outward_normal[1]
-                    + dz * mf.outward_normal[2])
-                    .abs();
-                if best_mi_any.is_none_or(|(_, bd2, _, _)| d2 < bd2) {
-                    best_mi_any = Some((mi, d2, ndot, n_gap));
-                }
-                if ndot <= -0.5 && best_mi_opp.is_none_or(|(_, bd2, _, _)| d2 < bd2) {
-                    best_mi_opp = Some((mi, d2, ndot, n_gap));
-                }
-            }
-            if let Some((mi, d2, ndot, n_gap)) = best_mi_opp.or(best_mi_any) {
-                if d2.is_finite() {
-                    slave_scored.push((si, mi, d2.sqrt(), ndot, n_gap));
-                }
-            }
+        let mut comp_id_to_body_idx: HashMap<u32, usize> = HashMap::new();
+        for (bi, b) in bodies.iter().enumerate() {
+            comp_id_to_body_idx.insert(b.comp_id, bi);
         }
-        // Prefer smallest normal gap among opposing faces, breaking ties by 3D centroid distance
-        slave_scored.sort_by(|a, b| {
-            let a_opp = a.3 <= -0.5;
-            let b_opp = b.3 <= -0.5;
-            b_opp
-                .cmp(&a_opp)
-                .then_with(|| a.4.total_cmp(&b.4))
-                .then_with(|| a.2.total_cmp(&b.2))
-        });
 
-        if let Some(&(_, _, d_min_3d, best_ndot, min_n_gap)) = slave_scored.first() {
-            let gap_tol = (min_n_gap + 1.25).clamp(0.8, 3.0);
-            let centroid_tol = (d_min_3d * 1.6 + 6.0).clamp(8.0, 22.0);
-            let mut master_used: HashSet<usize> = HashSet::new();
-            let mut slave_used: HashSet<usize> = HashSet::new();
-            let mut selected_gaps: Vec<f64> = Vec::new();
-
-            if best_ndot <= -0.5 {
-                for &(si, mi, dist3d, ndot, n_gap) in &slave_scored {
-                    if ndot <= -0.5 && n_gap <= gap_tol && dist3d <= centroid_tol {
-                        if slave_used.insert(si) {
-                            slave_contact_faces.push(slave.ext_faces[si]);
-                            selected_gaps.push(n_gap);
-                        }
-                        if master_used.insert(mi) {
-                            master_contact_faces.push(master.ext_faces[mi]);
-                        }
-                    }
-                }
-            }
-            // Fallback pass: nearest faces if no opposing planar/conical patch matched
-            if slave_contact_faces.len() < 4 || master_contact_faces.len() < 4 {
-                let take_n = slave_scored.len().clamp(1, 16);
-                for &(si, mi, _, _, n_gap) in slave_scored.iter().take(take_n) {
-                    if slave_used.insert(si) {
-                        slave_contact_faces.push(slave.ext_faces[si]);
-                        selected_gaps.push(n_gap);
-                    }
-                    if master_used.insert(mi) {
-                        master_contact_faces.push(master.ext_faces[mi]);
-                    }
-                }
-            }
-            if !selected_gaps.is_empty() {
-                let max_gap = selected_gaps.iter().copied().fold(0.0_f64, f64::max);
-                contact_adjust_mm = (max_gap + 0.25).clamp(0.15, 2.5);
-            }
-            // Pull co-planar / co-conical master facets directly under the slave patch so every
-            // slave contact integration point projects cleanly onto the master surface.
-            // Check opposing normals locally per nearby slave face (so 360° cones/cylinders do not
-            // cancel out radial normals under global averaging).
-            if !slave_contact_faces.is_empty() {
-                let expand_tol_sq = centroid_tol.powi(2);
-                for (mi, mf) in master.ext_faces.iter().enumerate() {
-                    if master_used.contains(&mi) {
-                        continue;
-                    }
-                    let near = slave_contact_faces.iter().any(|sf| {
-                        let ndot = mf.outward_normal[0] * sf.outward_normal[0]
-                            + mf.outward_normal[1] * sf.outward_normal[1]
-                            + mf.outward_normal[2] * sf.outward_normal[2];
-                        if ndot > -0.5 {
-                            return false;
-                        }
-                        let dx = sf.centroid[0] - mf.centroid[0];
-                        let dy = sf.centroid[1] - mf.centroid[1];
-                        let dz = sf.centroid[2] - mf.centroid[2];
-                        let n_gap = (dx * mf.outward_normal[0]
-                            + dy * mf.outward_normal[1]
-                            + dz * mf.outward_normal[2])
-                            .abs();
-                        n_gap <= gap_tol && (dx * dx + dy * dy + dz * dz) <= expand_tol_sq
-                    });
-                    if near && master_used.insert(mi) {
-                        master_contact_faces.push(*mf);
+        // Build ordered unique candidate body pairs: mate-linked pairs first, then remaining pairs
+        let mut candidate_pairs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut seen_pair: HashSet<(usize, usize)> = HashSet::new();
+        for mate in &work_asm.mates {
+            if let (Some(&ia), Some(&ib)) = (
+                comp_id_to_body_idx.get(&mate.comp_a),
+                comp_id_to_body_idx.get(&mate.comp_b),
+            ) {
+                if ia != ib {
+                    let (lo, hi) = if ia < ib { (ia, ib) } else { (ib, ia) };
+                    if seen_pair.insert((lo, hi)) {
+                        candidate_pairs.push((lo, hi, true));
                     }
                 }
             }
         }
+        for i in 0..bodies.len() {
+            for j in (i + 1)..bodies.len() {
+                if seen_pair.insert((i, j)) {
+                    candidate_pairs.push((i, j, false));
+                }
+            }
+        }
 
-        // Collect all global node IDs on the slave contact surface so boundary guides NEVER
-        // overlap slave contact nodes (avoiding SPC/friction overconstraint in ccx!)
-        let mut slave_contact_nodes: HashSet<usize> = HashSet::new();
-        for sf in &slave_contact_faces {
+        for (i, j, from_mate) in candidate_pairs {
+            match find_strict_opposing_contact_pair(&bodies[i], i, &bodies[j], j) {
+                Ok(pair) => {
+                    contact_pairs.push(pair);
+                }
+                Err(reason) => {
+                    if from_mate {
+                        export_warnings.push(format!(
+                            "Mate-Verbindung zwischen Body {} und Body {} erzeugte keinen gültigen Kontaktpatch: {reason}",
+                            bodies[i].body_index, bodies[j].body_index
+                        ));
+                    }
+                }
+            }
+        }
+        if contact_pairs.is_empty() {
+            export_warnings.push(
+                "Kein gültiges gegenüberliegendes Kontaktpaar zwischen den Baugruppenkörpern gefunden — kein ungeprüfter Fallback erzeugt.".to_string(),
+            );
+        }
+    }
+
+    // Collect every global node ID participating in ANY slave contact surface so SPC/guides NEVER
+    // overconstrain active slave contact nodes in CalculiX.
+    let mut all_slave_contact_nodes: HashSet<usize> = HashSet::new();
+    let mut body1_master_contact_nodes: HashSet<usize> = HashSet::new();
+    for pair in &contact_pairs {
+        let sb = &bodies[pair.slave_body_idx];
+        for sf in &pair.slave_faces {
             for &ni in &sf.node_indices {
-                slave_contact_nodes.insert(slave.node_offset + ni + 1);
+                all_slave_contact_nodes.insert(sb.node_offset + ni + 1);
             }
         }
+        if pair.master_body_idx == 0 {
+            for mf in &pair.master_faces {
+                for &ni in &mf.node_indices {
+                    body1_master_contact_nodes.insert(bodies[0].node_offset + ni + 1);
+                }
+            }
+        }
+    }
 
-        // Axial draw nodes + radial centering guide on Body 2's TOP / non-contact draw end
+    // Determine kinematic connectivity via BFS from fixed bodies through verified *CONTACT PAIR edges
+    let mut grounded_or_coupled = vec![false; bodies.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (bi, b) in bodies.iter().enumerate() {
+        if bi == 0 || b.is_fixed {
+            grounded_or_coupled[bi] = true;
+            queue.push_back(bi);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        for pair in &contact_pairs {
+            let nbr = if pair.master_body_idx == cur {
+                Some(pair.slave_body_idx)
+            } else if pair.slave_body_idx == cur {
+                Some(pair.master_body_idx)
+            } else {
+                None
+            };
+            if let Some(nb) = nbr {
+                if !grounded_or_coupled[nb] {
+                    grounded_or_coupled[nb] = true;
+                    queue.push_back(nb);
+                }
+            }
+        }
+    }
+
+    body_bc_summary.push(format!(
+        "Body 1 ({}): Fixed (N_SPINDLE_FIX, {} Kontakte)",
+        bodies[0].name,
+        contact_pairs
+            .iter()
+            .filter(|p| p.master_body_idx == 0 || p.slave_body_idx == 0)
+            .count()
+    ));
+
+    // Primary slave Body 2 draw & radial centering guide (if present and contact-coupled)
+    if bodies.len() >= 2 {
+        let slave = &bodies[1];
         let s_dy = (slave.bmax[1] - slave.bmin[1]).max(1e-3);
         let s_tol = (s_dy * 0.14).max(0.5);
         for (i, p) in slave.nodes.iter().enumerate() {
             let gid = slave.node_offset + i + 1;
-            if slave_contact_nodes.contains(&gid) {
+            if all_slave_contact_nodes.contains(&gid) {
                 continue;
             }
             if p[1] >= slave.bmax[1] - s_tol {
@@ -2442,7 +2644,7 @@ pub fn export_assembly_calculix_inp(
         if n_slave_draw.is_empty() {
             if let Some(gid) = (slave.node_offset + 1..=slave.node_offset + slave.nodes.len())
                 .rev()
-                .find(|id| !slave_contact_nodes.contains(id))
+                .find(|id| !all_slave_contact_nodes.contains(id))
             {
                 n_slave_draw.push(gid);
                 n_slave_guide_xz.push(gid);
@@ -2450,21 +2652,132 @@ pub fn export_assembly_calculix_inp(
                 n_slave_draw.push(slave.node_offset + slave.nodes.len());
             }
         }
+        if slave.is_fixed {
+            let tol_b = (s_dy * 0.12).max(0.5);
+            for (i, p) in slave.nodes.iter().enumerate() {
+                let gid = slave.node_offset + i + 1;
+                if p[1] <= slave.bmin[1] + tol_b && !all_slave_contact_nodes.contains(&gid) {
+                    n_aux_body_fix.push(gid);
+                }
+            }
+            body_bc_summary.push(format!(
+                "Body 2 ({}): Fixed (Assembly-Fixierung)",
+                slave.name
+            ));
+        } else if grounded_or_coupled[1] {
+            body_bc_summary.push(format!(
+                "Body 2 ({}): ContactCoupled (DrawLoad + GuideXZ + AxialSpring)",
+                slave.name
+            ));
+        } else {
+            let tol_b = (s_dy * 0.12).max(0.5);
+            for (i, p) in slave.nodes.iter().enumerate() {
+                if p[1] <= slave.bmin[1] + tol_b {
+                    n_aux_body_fix.push(slave.node_offset + i + 1);
+                }
+            }
+            export_warnings.push(format!(
+                "Body 2 ('{}') ist über keinen gültigen Kontakt mit Body 1 verbunden — Hilfslagerung (N_AUX_BODY_FIX) gesetzt.",
+                slave.name
+            ));
+            body_bc_summary.push(format!(
+                "Body 2 ({}): StabilizedFallback (keine Kontaktverbindung)",
+                slave.name
+            ));
+        }
     }
 
-    // Stabilize any additional bodies (Body 3, Body 4) at their bottom support face
-    for b in bodies.iter().skip(2) {
+    // Additional bodies (Body 3, Body 4): distinguish Fixed, ContactCoupled (NOT grounded!), and StabilizedFallback
+    for (bi, b) in bodies.iter().enumerate().skip(2) {
         let dy_b = (b.bmax[1] - b.bmin[1]).max(1e-3);
         let tol_b = (dy_b * 0.12).max(0.5);
-        let mut added = 0usize;
-        for (i, p) in b.nodes.iter().enumerate() {
-            if p[1] <= b.bmin[1] + tol_b {
-                n_aux_body_fix.push(b.node_offset + i + 1);
-                added += 1;
+        if b.is_fixed {
+            let mut added = 0usize;
+            for (i, p) in b.nodes.iter().enumerate() {
+                let gid = b.node_offset + i + 1;
+                if p[1] <= b.bmin[1] + tol_b && !all_slave_contact_nodes.contains(&gid) {
+                    n_aux_body_fix.push(gid);
+                    added += 1;
+                }
             }
-        }
-        if added == 0 && !b.nodes.is_empty() {
-            n_aux_body_fix.push(b.node_offset + 1);
+            if added == 0 && !b.nodes.is_empty() {
+                n_aux_body_fix.push(b.node_offset + 1);
+            }
+            body_bc_summary.push(format!(
+                "Body {} ({}): Fixed (Assembly-Fixierung)",
+                b.body_index, b.name
+            ));
+        } else if grounded_or_coupled[bi] {
+            // Contact-coupled body: do NOT weld it to ground! Pick whichever axial end face
+            // (top vs bottom) has the MORE non-contact nodes so we always stabilize all 3 rigid-body
+            // rotations + XZ centering without overlapping any slave contact node (e.g. Schutzring
+            // contacts on its TOP face, so its BOTTOM face is the free remote end).
+            let top_free: Vec<usize> = b
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let gid = b.node_offset + i + 1;
+                    if !all_slave_contact_nodes.contains(&gid) && p[1] >= b.bmax[1] - tol_b {
+                        Some(gid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let bot_free: Vec<usize> = b
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let gid = b.node_offset + i + 1;
+                    if !all_slave_contact_nodes.contains(&gid) && p[1] <= b.bmin[1] + tol_b {
+                        Some(gid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let chosen = if bot_free.len() > top_free.len() {
+                bot_free
+            } else {
+                top_free
+            };
+            if chosen.len() >= 3 {
+                aux_contact_guide_nodes.extend(chosen);
+            } else {
+                // Fallback: collect all non-contact nodes on this body furthest from any contact node
+                let mut any_free: Vec<usize> = (0..b.nodes.len())
+                    .map(|i| b.node_offset + i + 1)
+                    .filter(|gid| !all_slave_contact_nodes.contains(gid))
+                    .collect();
+                any_free.truncate(12);
+                aux_contact_guide_nodes.extend(any_free);
+            }
+            body_bc_summary.push(format!(
+                "Body {} ({}): ContactCoupled (Kontaktkette zu gelagertem Körper, nicht am Boden fixiert)",
+                b.body_index, b.name
+            ));
+        } else {
+            let mut added = 0usize;
+            for (i, p) in b.nodes.iter().enumerate() {
+                let gid = b.node_offset + i + 1;
+                if p[1] <= b.bmin[1] + tol_b {
+                    n_aux_body_fix.push(gid);
+                    added += 1;
+                }
+            }
+            if added == 0 && !b.nodes.is_empty() {
+                n_aux_body_fix.push(b.node_offset + 1);
+            }
+            export_warnings.push(format!(
+                "Body {} ('{}') besitzt keinen gültigen Kontakt zu einem gelagerten Körper — mit Hilfslagerung (N_AUX_BODY_FIX) stabilisiert.",
+                b.body_index, b.name
+            ));
+            body_bc_summary.push(format!(
+                "Body {} ({}): StabilizedFallback (keine Kontaktverbindung)",
+                b.body_index, b.name
+            ));
         }
     }
 
@@ -2512,11 +2825,8 @@ pub fn export_assembly_calculix_inp(
 
     // 1D B31 pre-tensioned flange bolts anchored to Body 1 (strictly excluding fixed & contact nodes)
     let mut bolt_excluded_nodes = fixed_set.clone();
-    for mf in &master_contact_faces {
-        for &ni in &mf.node_indices {
-            bolt_excluded_nodes.insert(b1.node_offset + ni + 1);
-        }
-    }
+    bolt_excluded_nodes.extend(body1_master_contact_nodes.iter().copied());
+    bolt_excluded_nodes.extend(all_slave_contact_nodes.iter().copied());
     let bolt_specs: Vec<BoltPreloadSpec> = if cfg.include_bolt_pretension {
         if load_case.bolts.is_empty() {
             vec![BoltPreloadSpec::default()]
@@ -2542,25 +2852,31 @@ pub fn export_assembly_calculix_inp(
 
     let total_solid_nodes: usize = bodies.iter().map(|b| b.nodes.len()).sum();
     let total_solid_tets: usize = bodies.iter().map(|b| b.tets.len()).sum();
-    let has_contact = !master_contact_faces.is_empty() && !slave_contact_faces.is_empty();
+    let has_contact = !contact_pairs.is_empty();
+    let total_slave_faces: usize = contact_pairs.iter().map(|p| p.slave_faces.len()).sum();
+    let total_master_faces: usize = contact_pairs.iter().map(|p| p.master_faces.len()).sum();
 
     let mut inp = String::with_capacity(total_solid_nodes * 48 + total_solid_tets * 40 + 8192);
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v13.0.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v14.0.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
         asm.name
     );
     let _ = writeln!(
         inp,
-        "** Bodies: {} | Solid Nodes: {} | C3D4 Elements: {} | B31 Bolts: {} | Contact Faces: {}/{}",
+        "** Bodies: {} | Solid Nodes: {} | C3D4 Elements: {} | B31 Bolts: {} | Contact Pairs: {} (Faces {}/{})",
         bodies.len(),
         total_solid_nodes,
         total_solid_tets,
         bolts.len(),
-        slave_contact_faces.len(),
-        master_contact_faces.len()
+        contact_pairs.len(),
+        total_slave_faces,
+        total_master_faces
     );
+    for bc_line in &body_bc_summary {
+        let _ = writeln!(inp, "** BC: {bc_line}");
+    }
     for w in &export_warnings {
         let _ = writeln!(inp, "** WARNING: {w}");
     }
@@ -2646,20 +2962,15 @@ pub fn export_assembly_calculix_inp(
     if !n_slave_guide_xz.is_empty() {
         write_ccx_nset(&mut inp, "N_SLAVE_GUIDE", &n_slave_guide_xz);
     }
+    if !aux_contact_guide_nodes.is_empty() {
+        write_ccx_nset(&mut inp, "N_AUX_CONTACT_GUIDE", &aux_contact_guide_nodes);
+    }
     if !n_aux_body_fix.is_empty() {
         write_ccx_nset(&mut inp, "N_AUX_BODY_FIX", &n_aux_body_fix);
     }
 
-    // Genuine 2-body Surface-to-Surface Contact with TYPE=ELEMENT surfaces and 2-arg *FRICTION
+    // Genuine Multi-Body Surface-to-Surface Contact Pairs with strict opposing-normal TYPE=ELEMENT surfaces
     if has_contact {
-        let _ = writeln!(inp, "*SURFACE, TYPE=ELEMENT, NAME=SURF_MASTER_1");
-        for f in &master_contact_faces {
-            let _ = writeln!(inp, "{}, {}", f.elem_id, f.face_label);
-        }
-        let _ = writeln!(inp, "*SURFACE, TYPE=ELEMENT, NAME=SURF_SLAVE_2");
-        for f in &slave_contact_faces {
-            let _ = writeln!(inp, "{}, {}", f.elem_id, f.face_label);
-        }
         let _ = writeln!(inp, "*SURFACE INTERACTION, NAME=INT_CONE_CONTACT");
         let _ = writeln!(inp, "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR");
         let _ = writeln!(inp, "1.0E4");
@@ -2669,11 +2980,56 @@ pub fn export_assembly_calculix_inp(
             "{:.4}, 1.0E4",
             load_case.cone_friction_mu.clamp(0.01, 0.6)
         );
-        let _ = writeln!(
-            inp,
-            "*CONTACT PAIR, INTERACTION=INT_CONE_CONTACT, TYPE=SURFACE TO SURFACE, ADJUST={contact_adjust_mm:.3}"
-        );
-        let _ = writeln!(inp, "SURF_SLAVE_2, SURF_MASTER_1");
+        if contact_pairs.len() > 1 {
+            let _ = writeln!(inp, "*SURFACE INTERACTION, NAME=INT_AUX_CONTACT");
+            let _ = writeln!(inp, "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR");
+            let _ = writeln!(inp, "2.0E3");
+            let _ = writeln!(inp, "*FRICTION");
+            let _ = writeln!(
+                inp,
+                "{:.4}, 2.0E3",
+                load_case.cone_friction_mu.clamp(0.01, 0.6)
+            );
+        }
+        for (p_idx, pair) in contact_pairs.iter().enumerate() {
+            let (m_name, s_name, interaction) = if p_idx == 0 {
+                (
+                    "SURF_MASTER_1".to_string(),
+                    "SURF_SLAVE_2".to_string(),
+                    "INT_CONE_CONTACT",
+                )
+            } else {
+                (
+                    format!("SURF_MASTER_P{}", p_idx + 1),
+                    format!("SURF_SLAVE_P{}", p_idx + 1),
+                    "INT_AUX_CONTACT",
+                )
+            };
+            let _ = writeln!(
+                inp,
+                "** Contact Pair #{}: Body {} ('{}') <-> Body {} ('{}'), min_gap={:.3} mm",
+                p_idx + 1,
+                bodies[pair.master_body_idx].body_index,
+                bodies[pair.master_body_idx].name,
+                bodies[pair.slave_body_idx].body_index,
+                bodies[pair.slave_body_idx].name,
+                pair.min_gap_mm
+            );
+            let _ = writeln!(inp, "*SURFACE, TYPE=ELEMENT, NAME={m_name}");
+            for f in &pair.master_faces {
+                let _ = writeln!(inp, "{}, {}", f.elem_id, f.face_label);
+            }
+            let _ = writeln!(inp, "*SURFACE, TYPE=ELEMENT, NAME={s_name}");
+            for f in &pair.slave_faces {
+                let _ = writeln!(inp, "{}, {}", f.elem_id, f.face_label);
+            }
+            let _ = writeln!(
+                inp,
+                "*CONTACT PAIR, INTERACTION={interaction}, TYPE=SURFACE TO SURFACE, ADJUST={:.3}",
+                pair.adjust_mm
+            );
+            let _ = writeln!(inp, "{s_name}, {m_name}");
+        }
     }
 
     // Realistic axial draw-tube stiffness springs (`SPRING1` in DOF 2, ~25 kN/mm steel draw tube)
@@ -2691,6 +3047,22 @@ pub fn export_assembly_calculix_inp(
         let _ = writeln!(inp, "2");
         let _ = writeln!(inp, "{k_per_node:.4}");
     }
+    if has_contact && !aux_contact_guide_nodes.is_empty() {
+        let k_aux = (25_000.0 / (aux_contact_guide_nodes.len() as f64)).clamp(100.0, 5_000.0);
+        let _ = writeln!(
+            inp,
+            "** Axial contact-stabilization springs for contact-coupled auxiliary bodies (DOF 2)"
+        );
+        let _ = writeln!(inp, "*ELEMENT, TYPE=SPRING1, ELSET=E_AUX_CONTACT_STAB");
+        for &nid in &aux_contact_guide_nodes {
+            let eid = next_elem_id;
+            next_elem_id += 1;
+            let _ = writeln!(inp, "{eid}, {nid}");
+        }
+        let _ = writeln!(inp, "*SPRING, ELSET=E_AUX_CONTACT_STAB");
+        let _ = writeln!(inp, "2");
+        let _ = writeln!(inp, "{k_aux:.4}");
+    }
 
     // 1D B31 Pre-Tensioned Flange Bolts
     write_b31_bolts_section(&mut inp, &bolts, "MAT_BODY_1");
@@ -2704,6 +3076,10 @@ pub fn export_assembly_calculix_inp(
     if !n_slave_guide_xz.is_empty() {
         let _ = writeln!(inp, "N_SLAVE_GUIDE, 1, 1, 0.0");
         let _ = writeln!(inp, "N_SLAVE_GUIDE, 3, 3, 0.0");
+    }
+    if !aux_contact_guide_nodes.is_empty() {
+        let _ = writeln!(inp, "N_AUX_CONTACT_GUIDE, 1, 1, 0.0");
+        let _ = writeln!(inp, "N_AUX_CONTACT_GUIDE, 3, 3, 0.0");
     }
     if !n_aux_body_fix.is_empty() {
         let _ = writeln!(inp, "N_AUX_BODY_FIX, 1, 3, 0.0");
@@ -2823,6 +3199,8 @@ pub fn export_assembly_calculix_inp(
         file_size_bytes: inp.len(),
         omitted_components,
         export_warnings,
+        contact_pairs_count: contact_pairs.len(),
+        body_bc_summary,
     })
 }
 
@@ -4934,5 +5312,156 @@ mod tests {
             unk_errs.iter().any(|e| e.contains("FOO99")),
             "Unknown element type FOO99 must be rejected, got: {unk_errs:?}"
         );
+    }
+
+    #[test]
+    fn calculix_multibody_strict_contact_rejects_separated_bodies_and_couples_3body_stack() {
+        let make_block = |name: &str, w: f64, h: f64| -> PartDocument {
+            let mut d = PartDocument::empty(name);
+            let mut sk = hainbuch_sketch::Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, w, w, false);
+            let sid = d.push_feature(
+                "Sk",
+                FeatureKind::Sketch {
+                    plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            d.push_feature(
+                "Ext",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: sid,
+                    depth_mm: h,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            d
+        };
+
+        let cfg = CalculixExportConfig {
+            auto_defeature: false,
+            grid_resolution: 4,
+            include_bolt_pretension: false,
+            include_contact_pair: true,
+            include_centrifugal: false,
+            ..CalculixExportConfig::default()
+        };
+        let lc = ScanLoadCase::default();
+
+        // 1. Two bodies separated by 25 mm MUST produce ZERO fabricated contact pairs (no unsafe fallback!)
+        let mut sep_asm = AssemblyDocument::empty("SeparatedBodies");
+        sep_asm.add_part_component(
+            "Base",
+            "B1",
+            make_block("Base", 40.0, 20.0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        sep_asm.add_part_component(
+            "Detached",
+            "B2",
+            make_block("Detached", 30.0, 15.0),
+            [0.0, 45.0, 0.0], // 25 mm air gap above Base (y=20..45)
+            [0.0, 0.0, 0.0],
+            false,
+            [0.6, 0.7, 0.8],
+        );
+        let tmp_sep =
+            std::env::temp_dir().join(format!("hainbuch_ccx_sep_{}.inp", std::process::id()));
+        let rep_sep = export_assembly_calculix_inp(&sep_asm, &lc, &cfg, &tmp_sep)
+            .expect("export separated assembly");
+        let txt_sep = std::fs::read_to_string(&tmp_sep).unwrap();
+        let _ = std::fs::remove_file(&tmp_sep);
+        assert_eq!(
+            rep_sep.contact_pairs_count, 0,
+            "Separated bodies must produce ZERO contact pairs, got {}",
+            rep_sep.contact_pairs_count
+        );
+        assert!(
+            !txt_sep.contains("*CONTACT PAIR"),
+            "No *CONTACT PAIR card may be fabricated for separated bodies"
+        );
+        assert!(
+            !rep_sep.export_warnings.is_empty(),
+            "Missing contact must be transparently logged in export_warnings"
+        );
+        assert!(validate_calculix_inp(&txt_sep).is_empty());
+
+        // 2. Three stacked mating bodies MUST detect 2 strict opposing *CONTACT PAIRs
+        //    and classify Body 3 as ContactCoupled (NOT blindly grounded in N_AUX_BODY_FIX!)
+        let mut stack_asm = AssemblyDocument::empty("ThreeBodyStack");
+        stack_asm.add_part_component(
+            "BasePlate",
+            "B1",
+            make_block("BasePlate", 50.0, 20.0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        stack_asm.add_part_component(
+            "MidSpacer",
+            "B2",
+            make_block("MidSpacer", 42.0, 18.0),
+            [0.0, 20.0, 0.0], // touches BasePlate at y=20
+            [0.0, 0.0, 0.0],
+            false,
+            [0.6, 0.7, 0.8],
+        );
+        stack_asm.add_part_component(
+            "TopCap",
+            "B3",
+            make_block("TopCap", 34.0, 16.0),
+            [0.0, 38.0, 0.0], // touches MidSpacer at y=38
+            [0.0, 0.0, 0.0],
+            false,
+            [0.5, 0.8, 0.6],
+        );
+        let tmp_stack =
+            std::env::temp_dir().join(format!("hainbuch_ccx_3body_{}.inp", std::process::id()));
+        let rep_stack = export_assembly_calculix_inp(&stack_asm, &lc, &cfg, &tmp_stack)
+            .expect("export 3-body stack");
+        let txt_stack = std::fs::read_to_string(&tmp_stack).unwrap();
+        assert!(
+            rep_stack.contact_pairs_count >= 2,
+            "3-body stack must detect at least 2 strict contact pairs, got {} (warnings: {:?})",
+            rep_stack.contact_pairs_count,
+            rep_stack.export_warnings
+        );
+        assert!(
+            rep_stack
+                .body_bc_summary
+                .iter()
+                .any(|s| s.contains("Body 3") && s.contains("ContactCoupled")),
+            "Body 3 in contact chain must be ContactCoupled (not grounded): {:?}",
+            rep_stack.body_bc_summary
+        );
+        assert!(
+            !txt_stack.contains("N_AUX_BODY_FIX"),
+            "Contact-coupled Body 3 must NOT be welded to ground via N_AUX_BODY_FIX"
+        );
+        assert!(
+            validate_calculix_inp(&txt_stack).is_empty(),
+            "3-body deck validation errors: {:?}",
+            validate_calculix_inp(&txt_stack)
+        );
+        // If live ccx is installed, verify the 3-body multi-contact deck solves cleanly!
+        if find_calculix_binary().is_some() {
+            let solve = run_calculix_solver(&tmp_stack, 120).expect("run live ccx on 3-body stack");
+            assert!(
+                solve.converged && solve.exit_code == 0,
+                "3-body stack live ccx failed: exit={}, tail={}",
+                solve.exit_code,
+                solve.stdout_tail
+            );
+        }
+        let _ = std::fs::remove_file(&tmp_stack);
+        for ext in ["frd", "dat", "sta", "cvg", "12d", "rout"] {
+            let _ = std::fs::remove_file(tmp_stack.with_extension(ext));
+        }
     }
 }

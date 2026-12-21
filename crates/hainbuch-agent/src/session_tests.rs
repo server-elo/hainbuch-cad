@@ -2547,3 +2547,252 @@ fn regression_verify_lowercase_boundary_side_pmi_drawing_sync_and_measure_mode_s
     );
     assert!(bad_axis.is_error, "non-string balancing axis must error");
 }
+
+#[test]
+fn regression_mcp_strict_u32_validation_transactional_guards_and_sandbox_isolation() {
+    let base = PrivateTempDir::new("mcp_hardening_v14").expect("temp dir");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+
+    // 1. Strict u32 overflow rejection (4294967297 == (1u64 << 32) + 1 must NEVER truncate to 1)
+    let u32_overflow = 4_294_967_297_u64;
+    assert!(
+        sess.call_tool(
+            "cad_add_ref_plane",
+            &json!({ "mode": "parallel_to_face", "face_id": u32_overflow, "offset_mm": 5.0 }),
+        )
+        .is_error,
+        "cad_add_ref_plane must reject u32 overflow face_id"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_measure",
+            &json!({ "mode": "gdt_runout", "datum_axis_face_id": u32_overflow }),
+        )
+        .is_error,
+        "cad_measure(gdt_runout) must reject u32 overflow datum_axis_face_id"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_measure",
+            &json!({ "mode": "single_face", "face_a": u32_overflow }),
+        )
+        .is_error,
+        "cad_measure(single_face) must reject u32 overflow face_a"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_edit_feature",
+            &json!({ "feature_id": u32_overflow, "field": "depth_mm", "value": 10.0 }),
+        )
+        .is_error,
+        "cad_edit_feature must reject u32 overflow feature_id"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_add_feature",
+            &json!({ "type": "extrude_boss", "sketch_id": u32_overflow, "depth_mm": 10.0 }),
+        )
+        .is_error,
+        "cad_add_feature(extrude_boss) must reject u32 overflow sketch_id"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_add_feature",
+            &json!({ "type": "fillet", "edge_ids": [u32_overflow], "radius_mm": 1.0 }),
+        )
+        .is_error,
+        "cad_add_feature(fillet) must reject u32 overflow edge_ids"
+    );
+
+    // 2. Sketch geometry validation: reject non-positive dimensions on constrained_rect & polygon
+    assert!(
+        sess.call_tool(
+            "cad_add_sketch",
+            &json!({
+                "plane": "top",
+                "entities": [{ "type": "constrained_rect", "width": 0.0, "height": 20.0 }]
+            }),
+        )
+        .is_error,
+        "constrained_rect with width <= 0 must error"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_add_sketch",
+            &json!({
+                "plane": "top",
+                "entities": [{ "type": "polygon", "sides": 6, "radius": -5.0 }]
+            }),
+        )
+        .is_error,
+        "polygon with radius <= 0 must error"
+    );
+
+    // 3. cad_generate_drawing unsupported format must NOT clobber last_drawing
+    let ok_drw = sess.call_tool(
+        "cad_generate_drawing",
+        &json!({ "format": "svg", "output_path": "ok.svg" }),
+    );
+    assert!(!ok_drw.is_error, "svg drawing failed: {}", ok_drw.payload);
+    let ann_before = sess.call_tool(
+        "cad_drawing_annotate",
+        &json!({ "title": "Sentinel Drawing Title" }),
+    );
+    assert!(!ann_before.is_error);
+    let bad_drw = sess.call_tool(
+        "cad_generate_drawing",
+        &json!({ "format": "invalid_fmt", "output_path": "bad.xyz" }),
+    );
+    assert!(bad_drw.is_error, "unsupported drawing format must fail");
+    assert!(
+        sess.last_drawing
+            .as_ref()
+            .is_some_and(|d| d.title == "Sentinel Drawing Title"),
+        "failed cad_generate_drawing must not overwrite existing last_drawing"
+    );
+
+    // 4. cad_drawing_annotate rejects inverted broken_views, non-positive weld_symbols, empty datum_tags
+    assert!(
+        sess.call_tool(
+            "cad_drawing_annotate",
+            &json!({ "broken_views": [{ "start_mm": 50.0, "end_mm": 10.0, "gap_mm": 4.0 }] }),
+        )
+        .is_error,
+        "broken_views with start >= end must error"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_drawing_annotate",
+            &json!({ "weld_symbols": [{ "kind": "fillet", "size_mm": 0.0 }] }),
+        )
+        .is_error,
+        "weld_symbols with size_mm <= 0 must error"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_drawing_annotate",
+            &json!({ "datum_tags": [{ "letter": "   ", "x_mm": 10.0, "y_mm": 10.0 }] }),
+        )
+        .is_error,
+        "datum_tags with empty letter must error"
+    );
+
+    // 5. cad_motion_study rejects zero axis_dir
+    assert!(
+        sess.call_tool(
+            "cad_motion_study",
+            &json!({
+                "mode": "sample_chuck",
+                "axis_dir": [0.0, 0.0, 0.0],
+                "steps": 4
+            }),
+        )
+        .is_error,
+        "cad_motion_study must reject zero axis_dir"
+    );
+
+    // 6. cad_assembly_run rejects invalid physics / non-positive custom dims, and keeps lightweight cache private
+    assert!(
+        sess.call_tool(
+            "cad_assembly_run",
+            &json!({ "mode": "sample_chuck", "friction_mu": -0.5 }),
+        )
+        .is_error,
+        "cad_assembly_run must reject negative friction_mu"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_assembly_run",
+            &json!({
+                "mode": "custom",
+                "components": [{ "name": "BadBox", "source": "box", "size_mm": [-10.0, 10.0, 10.0] }]
+            }),
+        )
+        .is_error,
+        "custom assembly box with negative size_mm must error"
+    );
+    let lw_res = sess.call_tool(
+        "cad_assembly_run",
+        &json!({ "mode": "sample_chuck", "lightweight": true }),
+    );
+    assert!(
+        !lw_res.is_error,
+        "lightweight sandboxed assembly run failed: {}",
+        lw_res.payload
+    );
+    assert!(
+        sess.lightweight_cache_dir.is_some(),
+        "sandboxed lightweight assembly run must allocate private session temp cache instead of global home dir"
+    );
+
+    // 7. cad_tolerance_scan rejects > 64 custom_tolerances and uppercase/leading-dash run_calculix output_path
+    let too_many_tols: Vec<_> = (0..65)
+        .map(|i| {
+            json!({
+                "name": format!("T{i}"),
+                "category": "NonFunctionalPocket",
+                "current_tol_um": 50.0,
+                "loosen_candidate_um": 100.0,
+                "sensitivity": 0.1
+            })
+        })
+        .collect();
+    assert!(
+        sess.call_tool(
+            "cad_tolerance_scan",
+            &json!({ "mode": "scan", "custom_tolerances": too_many_tols }),
+        )
+        .is_error,
+        "cad_tolerance_scan must cap custom_tolerances at 64"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_tolerance_scan",
+            &json!({ "mode": "run_calculix", "output_path": "UPPER.INP", "grid_resolution": 4 }),
+        )
+        .is_error,
+        "cad_tolerance_scan(run_calculix) must reject uppercase .INP extension"
+    );
+    assert!(
+        sess.call_tool(
+            "cad_tolerance_scan",
+            &json!({ "mode": "run_calculix", "output_path": "-flag.inp", "grid_resolution": 4 }),
+        )
+        .is_error,
+        "cad_tolerance_scan(run_calculix) must reject leading-dash filename stem"
+    );
+
+    // 8. cad_design_table(activate) rolls back cleanly when activating a broken configuration
+    let mut broken_overrides = std::collections::HashMap::new();
+    broken_overrides.insert("Flansch_D".to_string(), "-999.0".to_string());
+    sess.doc
+        .configurations
+        .push(hainbuch_core::PartConfiguration {
+            name: "BrokenCfg".to_string(),
+            parameter_overrides: broken_overrides,
+            suppressed_features: Vec::new(),
+            material_override: None,
+        });
+    let doc_name_before = sess.doc.name.clone();
+    let active_before = sess.doc.active_configuration.clone();
+    let dt_act = sess.call_tool(
+        "cad_design_table",
+        &json!({ "action": "activate", "name": "BrokenCfg" }),
+    );
+    assert!(
+        dt_act.is_error,
+        "activating BrokenCfg with negative Flansch_D must fail cleanly"
+    );
+    assert_eq!(sess.doc.name, doc_name_before);
+    assert_eq!(
+        sess.doc.active_configuration, active_before,
+        "failed cad_design_table(activate) must roll back active_configuration"
+    );
+    assert!(
+        sess.last_build.solid.is_some(),
+        "failed cad_design_table(activate) must preserve last valid 3D solid"
+    );
+}

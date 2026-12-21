@@ -175,17 +175,17 @@ pub fn ui_optimize_lab(
                     ui.separator();
                     ui.label(format!("e: {:.1} um", snap.eccentricity_um));
                     ui.separator();
-                    let g_col =
-                        if snap.balancing_g_mm_s <= state.balance_cfg.target_grade.max_mm_s() {
-                            CAD_GREEN
-                        } else {
-                            HAINBUCH_RED
-                        };
+                    let eff_g = snap.balancing_g_mm_s.max(snap.dynamic_g_mm_s);
+                    let g_col = if eff_g <= state.balance_cfg.target_grade.max_mm_s() {
+                        CAD_GREEN
+                    } else {
+                        HAINBUCH_RED
+                    };
                     ui.colored_label(
                         g_col,
                         RichText::new(format!(
-                            "G: {:.2} mm/s ({})",
-                            snap.balancing_g_mm_s, snap.balancing_grade
+                            "G_stat: {:.2} / G_dyn: {:.2} mm/s ({})",
+                            snap.balancing_g_mm_s, snap.dynamic_g_mm_s, snap.balancing_grade
                         ))
                         .strong(),
                     );

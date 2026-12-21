@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v14.0.0] - 2026-12-21
+
+### Neu in v14.0.0 — Engineering Reliability: Gehärteter FEM-Kern, Transaktionaler Sketch-Solver, C++17 OCCT FFI-Sicherheit, GUM-Metrologie, All-Pair Multi-Body CalculiX, OpenFOAM-Konvergenztrennung & Gehärteter Optimizer/MCP
+- **3-State Metrologie, GUM-Messunsicherheit & ISO 21940-11 2-Ebenen-Wuchten (`crates/hainbuch-core/src/metrology.rs`, `verify.rs`)**:
+  - **Kombinierte GUM-Messunsicherheit pro Fläche & GD&T-Prüfung**: Kombiniert `f32`-Koordinatenquantisierung, direkt aus den Netzdreiecken gemessene Sehnenabweichung (`tessellation_sag_um`) und Methoden-/Abtastfehler per Wurzel-Quadratsumme; jede GD&T-Prüfung weist `measurement_uncertainty_um`, `tessellation_uncertainty_um`, `selected_face_type` und `selection_reason` aus.
+  - **Strikte Innen-/Außenmerkmal-Zuordnung (kein stiller Fallback)**: GD&T-Aufrufe mit semantischem Bohrungs-/Zapfen-Hinweis fallen niemals still auf den jeweils entgegengesetzten Flächentyp zurück, sondern liefern `MetrologyStatus::NotVerified`.
+  - **Durchgängiger `CheckStatus::NotVerified`-Status**: `verify.rs`, MCP (`cad_verify_engineering` setzt `ok: false` bei `NOT_VERIFIED`) und Desktop-UI bewahren `NOT_VERIFIED` als eigenständigen Prüfzustand statt Kollaps auf `FAIL`.
+  - **Analytisch referenzgetestetes 2-Ebenen-Wuchten**: Reine Momentenunwucht bei exakt `e = 0` (`G_stat = 0`) wird gegen geschlossene analytische Referenzlösung geprüft und korrekt als `FAIL` bewertet.
+- **FEM-Kern, Sparse-LDLT, Thermik & Nichtlineare Mechanik (`fem.rs`, `fem_direct.rs`, `fem_physics.rs`, `fem_nonlinear.rs`)**:
+  - Maßstabsinvariante `Tet4`/`Tet10`-Degenerationsprüfung, 4-Ecken-Minimal-Scaled-Jacobian, minimaler Diederwinkel, Invertierungszählung und `warnings` in `FemMeshQuality`.
+  - Komponentenweise 6×6-Gram-Eigenwert-Starrkörperprüfung (`verify_rigid_body_constraints`) über alle Mechanik-, Modal-, Beul-, Elastoplastizitäts-, Kontakt- und `NLGEOM`-Solver.
+  - Strenge Validierung thermischer Randbedingungen (keine stillschweigend verworfenen/überschriebenen BCs) + Erster-Hauptsatz-Wärmebilanzfehler (`heat_balance_error_rel`).
+  - Maßstabsrelative Sparse-LDLT-Pivots mit Residuenprüfung, Außenflächen-Kontaktpaarung, sowie invertierungssichere `NLGEOM`-Backtracking-Liniensuche mit adaptivem Sub-Stepping.
+- **Transaktionaler 2D/3D-Skizzensolver (`crates/hainbuch-sketch`)**:
+  - Komponentenweises transaktionales Rollback in `Sketch2D::solve()` sowie All-or-Nothing-API `Sketch2D::solve_transactional()` (fehlgeschlagene/widersprüchliche Läufe korrumpieren niemals gültige Skizzenkoordinaten).
+  - Ablehnung kollabierter Nulllängen-Linien, begrenzte Sattelpunkt-Ausweichschritte, rollbacksicheres `auto_repair()`, strikte `NaN`-Weitergabe in `Dual::div`/`Dual::sqrt` und Kontrollpunkt-Limit (`512`) in `Sketch3D`.
+- **C++17 OCCT FFI-Brücke & TNP-Historie (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-kernel/src/lib.rs`)**:
+  - Lückenlose C++-Exception-Übersetzung (`OCCT_FFI_CATCH_ALL`) über alle 69 `Result`-FFI-Einstiegspunkte, Null-`UniquePtr`-Schutz (`BrepSolid::from_raw`), volumenbasierte Orientierungsreparatur pro Solid, tiefe Kopien in `combine_compound` und `TopLoc_Location`-Transformationsschutz bei Flächenprojektionen.
+  - Vollständige TNP-Flächenhistorie über Fillet/Chamfer-Eckenblends, Shell-Splits, `MoveFace`/`SurfaceExtend` und No-Op-Identity-Pfade.
+- **All-Pair Multi-Body CalculiX `ccx`, OpenFOAM-Konvergenztrennung & 2-Ebenen-Optimizer (`tolerance_scan.rs`, `openfoam.rs`, `optimizer.rs`)**:
+  - **Strikte Kontaktflächen-Erkennung ohne ungeprüften Fallback**: Verlangt gegenüberliegende Normalen (`dot <= -0.35`), begrenzten Spalt und 2D-Überlappung; generiert `*CONTACT PAIR` für alle gepaarten Baugruppenkörper (live mit `ccx` auf 4-Körper-Futter mit 3 Kontaktpaaren bei 0 Warnungen gelöst) und dokumentiert jede Körper-Lagerung (`Fixed / ContactCoupled / StabilizedFallback`).
+  - **OpenFOAM 3-State Konvergenz (`OpenFoamConvergenceStatus`)**: Trennt Prozessabschluss (`completed`, `End`) strikt von numerischer Konvergenz (`converged` nur bei `SIMPLE solution converged` oder erfüllter `fvSolution` `residualControl`), inkl. Iterationszahl, finaler Residuen und Abbruchgrund.
+  - **Closed-Loop 2-Ebenen-Auswucht-Optimierer mit 3D-Wandstärkenprüfung**: Berücksichtigt `max(G_stat, G_dyn)`, sondiert lokale axiale Wandstärken bei abgesetzten Flanschen/Naben, nutzt direkten OCCT-Boolean-Schnitt im Suchloop und prüft exakte 3D-B-Rep-Mindestwandstärke + Wasserdichtigkeit vor Übernahme.
+- **Härtung aller 36 MCP-Tools & Desktop-Labs (`crates/hainbuch-agent`, `crates/hainbuch-app`)**:
+  - Strikte `u32`-Überlaufprüfung (kein stilles Trunkieren), DoS-Array-Limits, private Sandbox-Temp-Caches für Lightweight-Assemblies, Symlink-Ablehnung und atomares Rollback auf `cad_save`, `cad_generate_drawing`, `cad_design_table` und `cad_toolbox`.
+
 ## [v13.0.0] - 2026-12-20
 
 ### Neu in v13.0.0 — Getrenntes Engineering-Studio (4 fokussierte Labs ohne Ueberladung), Echter Multi-Body CalculiX (`ccx`) Kontakt-Solver & Bundling (Gmsh + CalculiX integriert), OpenFOAM CFD (KSS/Spaene/Windage) & Closed-Loop Bauteil-Optimierer

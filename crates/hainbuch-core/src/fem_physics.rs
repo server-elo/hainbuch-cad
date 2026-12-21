@@ -9,24 +9,39 @@
 //!    equivalent nodal load $f_{\text{th}} = \int B^T D \varepsilon_{\text{th}}\,dV$, Sparse $LDL^T$
 //!    displacement solve, and exact elastic stress recovery $\sigma = D (B u - \varepsilon_{\text{th}})$).
 
-use crate::fem_direct::{solve_sparse_ldlt_spd, SparseLdltFactor, SparseSymCsc};
+use crate::fem_direct::{
+    compute_tet4_quality_and_zz_error, solve_sparse_ldlt_spd, verify_rigid_body_constraints,
+    FemQualityReport, SparseLdltFactor, SparseSymCsc,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Computes `Tet4` signed volume `V` (in mm^3) and shape-function spatial gradients `dN/dx, dN/dy, dN/dz` (1/mm).
-/// Returns `None` for degenerate/inverted tetrahedra.
+/// Computes `Tet4` positive volume `V` (in mm^3) and shape-function spatial gradients
+/// `dN/dx, dN/dy, dN/dz` (1/mm) using a **scale-invariant** degeneracy test (`|det| > 1e-10 * l_rms^3`).
+/// Works identically for micro-parts (`< 0.1 mm`) and macro-structures while rejecting flat slivers.
 pub(crate) fn tet4_vol_and_grads(pts: [[f64; 3]; 4]) -> Option<(f64, [[f64; 3]; 4])> {
     let [p0, p1, p2, p3] = pts;
     let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
     let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+    let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+    let e13 = [p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2]];
+    let e23 = [p3[0] - p2[0], p3[1] - p2[1], p3[2] - p2[2]];
+
+    let norm2 = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let sum_l2 = norm2(e1) + norm2(e2) + norm2(e3) + norm2(e12) + norm2(e13) + norm2(e23);
+    let l_rms = (sum_l2 / 6.0).sqrt();
+    if !l_rms.is_finite() || l_rms <= 0.0 {
+        return None;
+    }
 
     // Jacobian columns are [e1, e2, e3]; det(J) = e1 . (e2 x e3)
     let c00 = e2[1] * e3[2] - e2[2] * e3[1];
     let c01 = e2[2] * e3[0] - e2[0] * e3[2];
     let c02 = e2[0] * e3[1] - e2[1] * e3[0];
     let det = e1[0] * c00 + e1[1] * c01 + e1[2] * c02;
-    if !det.is_finite() || det.abs() < 1e-12 {
+    let scale_floor = (1e-10 * l_rms * l_rms * l_rms).max(1e-300);
+    if !det.is_finite() || det.abs() <= scale_floor {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -52,13 +67,24 @@ pub(crate) fn tet4_vol_and_grads(pts: [[f64; 3]; 4]) -> Option<(f64, [[f64; 3]; 
     Some((vol, [g0, g1, g2, g3]))
 }
 
-fn tri_area_mm2(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> f64 {
+fn tri_area_checked_mm2(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Option<f64> {
     let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let c = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+    let e_max_sq = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+        .max(b[0] * b[0] + b[1] * b[1] + b[2] * b[2])
+        .max(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+    if !e_max_sq.is_finite() || e_max_sq <= 0.0 {
+        return None;
+    }
     let cx = a[1] * b[2] - a[2] * b[1];
     let cy = a[2] * b[0] - a[0] * b[2];
     let cz = a[0] * b[1] - a[1] * b[0];
-    0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
+    let two_area = (cx * cx + cy * cy + cz * cz).sqrt();
+    if !two_area.is_finite() || two_area <= 1e-10 * e_max_sq {
+        return None;
+    }
+    Some(0.5 * two_area)
 }
 
 // ============================================================================
@@ -115,6 +141,19 @@ pub struct ThermalAnalysisResult {
     pub max_heat_flux_w_m2: f64,
     pub relative_residual: f64,
     pub dof_count: usize,
+    #[serde(default)]
+    pub applied_dirichlet_nodes: usize,
+    #[serde(default)]
+    pub applied_convection_tris: usize,
+    #[serde(default)]
+    pub applied_heat_flux_tris: usize,
+    /// Global First-Law steady-state heat conservation error `|sum Q| / sum |Q|`.
+    #[serde(default)]
+    pub heat_balance_error_rel: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<FemQualityReport>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Solves 3D steady-state heat conduction `K_th * T = Q` on a `Tet4` mesh using Direct Sparse $LDL^T$.
@@ -139,6 +178,8 @@ pub fn solve_steady_state_thermal(
         return Err("Thermal mesh contains non-finite node coordinates".into());
     }
 
+    let mut warnings: Vec<String> = Vec::new();
+
     // Consistent mm-W-K units:
     // k [W/(m*K)] = k * 1e-3 [W/(mm*K)]
     // h [W/(m^2*K)] = h * 1e-6 [W/(mm^2*K)]
@@ -147,27 +188,163 @@ pub fn solve_steady_state_thermal(
     let k_mm = input.conductivity_w_mk * 1e-3;
     let q_dot_mm = input.internal_heat_w_m3 * 1e-9;
 
-    // Collect Dirichlet map first for exact symmetric elimination
+    // 1. Strictly validate ALL Dirichlet, convection, and heat-flux boundary conditions upfront
     let mut fixed_t: HashMap<usize, f64> = HashMap::new();
+    let mut dup_dirichlet = 0usize;
     for bc in &input.dirichlet_bcs {
-        if !bc.temperature_c.is_finite() {
-            return Err("Thermal Dirichlet temperature must be finite".into());
+        if !bc.temperature_c.is_finite() || bc.temperature_c < -273.15 {
+            return Err(format!(
+                "Thermal Dirichlet temperature ({}) must be finite and >= -273.15 C",
+                bc.temperature_c
+            ));
         }
         for &nid in &bc.node_indices {
-            if nid < n {
+            if nid >= n {
+                return Err(format!(
+                    "Thermal Dirichlet node index {nid} out of bounds (num_nodes={n})"
+                ));
+            }
+            if let Some(&prev) = fixed_t.get(&nid) {
+                if (prev - bc.temperature_c).abs() > 1e-6 {
+                    return Err(format!(
+                        "Conflicting thermal Dirichlet temperatures on node {nid}: {prev:.4} C vs {:.4} C",
+                        bc.temperature_c
+                    ));
+                }
+                dup_dirichlet += 1;
+            } else {
                 fixed_t.insert(nid, bc.temperature_c);
             }
         }
     }
-    let has_convection = input
-        .convection_bcs
-        .iter()
-        .any(|c| c.h_w_m2k > 0.0 && !c.surface_tris.is_empty());
-    if fixed_t.is_empty() && !has_convection {
+    if dup_dirichlet > 0 {
+        warnings.push(format!(
+            "{dup_dirichlet} identische doppelte Dirichlet-Temperaturbedingungen dedupliziert"
+        ));
+    }
+
+    let mut conv_nodes: HashSet<usize> = HashSet::new();
+    let mut applied_convection_tris = 0usize;
+    for conv in &input.convection_bcs {
+        if !conv.h_w_m2k.is_finite()
+            || conv.h_w_m2k < 0.0
+            || !conv.t_ambient_c.is_finite()
+            || conv.t_ambient_c < -273.15
+        {
+            return Err(
+                "Invalid thermal convection parameters (h >= 0, T_amb >= -273.15 C)".into(),
+            );
+        }
+        for &tri in &conv.surface_tris {
+            if tri.iter().any(|&id| id >= n) {
+                return Err(format!(
+                    "Thermal convection triangle {:?} references node index >= {n}",
+                    tri
+                ));
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                return Err(format!(
+                    "Thermal convection triangle {:?} contains duplicate vertices",
+                    tri
+                ));
+            }
+            if conv.h_w_m2k > 0.0
+                && tri_area_checked_mm2(
+                    input.nodes_mm[tri[0]],
+                    input.nodes_mm[tri[1]],
+                    input.nodes_mm[tri[2]],
+                )
+                .is_some()
+            {
+                applied_convection_tris += 1;
+                for &id in &tri {
+                    conv_nodes.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut applied_heat_flux_tris = 0usize;
+    for hf in &input.heat_flux_bcs {
+        if !hf.flux_w_m2.is_finite() {
+            return Err("Invalid thermal heat flux (must be finite)".into());
+        }
+        for &tri in &hf.surface_tris {
+            if tri.iter().any(|&id| id >= n) {
+                return Err(format!(
+                    "Thermal heat flux triangle {:?} references node index >= {n}",
+                    tri
+                ));
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                return Err(format!(
+                    "Thermal heat flux triangle {:?} contains duplicate vertices",
+                    tri
+                ));
+            }
+            if tri_area_checked_mm2(
+                input.nodes_mm[tri[0]],
+                input.nodes_mm[tri[1]],
+                input.nodes_mm[tri[2]],
+            )
+            .is_some()
+            {
+                applied_heat_flux_tris += 1;
+            }
+        }
+    }
+
+    if fixed_t.is_empty() && applied_convection_tris == 0 {
         return Err(
-            "Thermal problem is singular: specify at least one fixed temperature or convection BC"
+            "Thermal problem is singular: specify at least one fixed temperature or positive-area convection BC"
                 .into(),
         );
+    }
+
+    // Verify per-component thermal anchoring
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut active_node = vec![false; n];
+    for &tet in &input.tets {
+        if tet.iter().any(|&id| id >= n) {
+            return Err("Tet4 node index out of bounds".into());
+        }
+        for &id in &tet {
+            active_node[id] = true;
+        }
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                adj[tet[a]].push(tet[b]);
+                adj[tet[b]].push(tet[a]);
+            }
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut comp_id = 0usize;
+    for start in 0..n {
+        if !active_node[start] || visited[start] {
+            continue;
+        }
+        comp_id += 1;
+        visited[start] = true;
+        queue.push_back(start);
+        let mut anchored = false;
+        while let Some(u) = queue.pop_front() {
+            if fixed_t.contains_key(&u) || conv_nodes.contains(&u) {
+                anchored = true;
+            }
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        if !anchored {
+            return Err(format!(
+                "Thermal problem is singular on disconnected component #{comp_id}: no fixed temperature or convection BC on component"
+            ));
+        }
     }
 
     let mut raw_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(input.tets.len() * 10);
@@ -175,10 +352,8 @@ pub fn solve_steady_state_thermal(
 
     // Assemble Tet4 conduction stiffness and volumetric heat load
     let mut valid_elems = 0usize;
+    let mut q_gen_total_w = 0.0_f64;
     for &tet in &input.tets {
-        if tet.iter().any(|&id| id >= n) {
-            return Err("Tet4 node index out of bounds".into());
-        }
         let pts = [
             input.nodes_mm[tet[0]],
             input.nodes_mm[tet[1]],
@@ -186,7 +361,10 @@ pub fn solve_steady_state_thermal(
             input.nodes_mm[tet[3]],
         ];
         let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-            continue;
+            return Err(format!(
+                "Degenerate Tet4 element {:?} encountered in thermal FEM",
+                tet
+            ));
         };
         valid_elems += 1;
         for a in 0..4 {
@@ -201,6 +379,7 @@ pub fn solve_steady_state_thermal(
                 rhs[tet[a]] += q_dot_mm * vol * 0.25;
             }
         }
+        q_gen_total_w += q_dot_mm * vol;
     }
     if valid_elems == 0 {
         return Err("All Tet4 elements are degenerate".into());
@@ -208,25 +387,18 @@ pub fn solve_steady_state_thermal(
 
     // Assemble Robin convective surface triangles
     for conv in &input.convection_bcs {
-        if !conv.h_w_m2k.is_finite() || conv.h_w_m2k < 0.0 || !conv.t_ambient_c.is_finite() {
-            return Err("Invalid thermal convection parameters".into());
-        }
         let h_mm = conv.h_w_m2k * 1e-6;
         if h_mm == 0.0 {
             continue;
         }
         for &tri in &conv.surface_tris {
-            if tri.iter().any(|&id| id >= n) {
-                continue;
-            }
-            let area = tri_area_mm2(
+            let Some(area) = tri_area_checked_mm2(
                 input.nodes_mm[tri[0]],
                 input.nodes_mm[tri[1]],
                 input.nodes_mm[tri[2]],
-            );
-            if area <= 1e-12 {
+            ) else {
                 continue;
-            }
+            };
             let diag = h_mm * area / 6.0;
             let off = h_mm * area / 12.0;
             let load = h_mm * area * conv.t_ambient_c / 3.0;
@@ -241,26 +413,28 @@ pub fn solve_steady_state_thermal(
     }
 
     // Assemble Neumann surface heat flux triangles
+    let mut q_flux_total_w = 0.0_f64;
     for hf in &input.heat_flux_bcs {
-        if !hf.flux_w_m2.is_finite() {
-            return Err("Invalid thermal heat flux".into());
-        }
         let q_mm = hf.flux_w_m2 * 1e-6;
         for &tri in &hf.surface_tris {
-            if tri.iter().any(|&id| id >= n) {
-                continue;
-            }
-            let area = tri_area_mm2(
+            let Some(area) = tri_area_checked_mm2(
                 input.nodes_mm[tri[0]],
                 input.nodes_mm[tri[1]],
                 input.nodes_mm[tri[2]],
-            );
+            ) else {
+                continue;
+            };
             let load = q_mm * area / 3.0;
             for &nid in &tri {
                 rhs[nid] += load;
             }
+            q_flux_total_w += q_mm * area;
         }
     }
+
+    // Keep uneliminated matrix + rhs for exact Dirichlet heat-reaction & energy-balance verification
+    let k_raw = SparseSymCsc::try_from_triplets(n, &raw_triplets)?;
+    let rhs_raw = rhs.clone();
 
     // Exact symmetric Dirichlet elimination so fixed temperatures hold to machine precision
     let mut final_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(raw_triplets.len() + n);
@@ -283,8 +457,60 @@ pub fn solve_steady_state_thermal(
         rhs[nid] = t_val;
     }
 
-    let k_mat = SparseSymCsc::from_triplets(n, &final_triplets);
+    let k_mat = SparseSymCsc::try_from_triplets(n, &final_triplets)?;
     let (temps, rel_res, _nnz) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+    if !rel_res.is_finite() || rel_res > 1e-5 {
+        return Err(format!(
+            "Thermal FEM solver residual too large (rel_res={rel_res:.3e} > 1e-5)"
+        ));
+    }
+    if temps.iter().any(|t| !t.is_finite()) {
+        return Err("Thermal FEM produced non-finite temperatures".into());
+    }
+
+    // Global First-Law steady-state heat conservation check:
+    // At equilibrium K_raw * T = rhs_raw + R_dirichlet => sum_i (R_dirichlet)_i + Q_gen + Q_flux + Q_conv_net == 0
+    let kt_raw = k_raw.matvec(&temps);
+    let mut q_dir_in_w = 0.0_f64;
+    let mut q_dir_abs_w = 0.0_f64;
+    for &nid in fixed_t.keys() {
+        let r_i = kt_raw[nid] - rhs_raw[nid];
+        q_dir_in_w += r_i;
+        q_dir_abs_w += r_i.abs();
+    }
+    let mut q_conv_in_w = 0.0_f64;
+    let mut q_conv_abs_w = 0.0_f64;
+    for conv in &input.convection_bcs {
+        let h_mm = conv.h_w_m2k * 1e-6;
+        if h_mm == 0.0 {
+            continue;
+        }
+        for &tri in &conv.surface_tris {
+            if let Some(area) = tri_area_checked_mm2(
+                input.nodes_mm[tri[0]],
+                input.nodes_mm[tri[1]],
+                input.nodes_mm[tri[2]],
+            ) {
+                let t_avg = (temps[tri[0]] + temps[tri[1]] + temps[tri[2]]) / 3.0;
+                let dq = h_mm * area * (conv.t_ambient_c - t_avg);
+                q_conv_in_w += dq;
+                q_conv_abs_w += dq.abs();
+            }
+        }
+    }
+    let q_net_w = q_gen_total_w + q_flux_total_w + q_conv_in_w + q_dir_in_w;
+    let q_scale_w = q_gen_total_w.abs() + q_flux_total_w.abs() + q_conv_abs_w + q_dir_abs_w;
+    let heat_balance_error_rel = if q_scale_w > 1e-12 {
+        q_net_w.abs() / q_scale_w
+    } else {
+        0.0
+    };
+    if heat_balance_error_rel > 1e-3 {
+        warnings.push(format!(
+            "Wärmebilanz-Residuum erhöht: {:.3e} (Netto={q_net_w:.3e} W)",
+            heat_balance_error_rel
+        ));
+    }
 
     // Post-process element heat flux q = -k * grad(T) in W/m^2
     let mut min_t = f64::INFINITY;
@@ -324,6 +550,9 @@ pub fn solve_steady_state_thermal(
         }
     }
 
+    let quality = compute_tet4_quality_and_zz_error(&input.nodes_mm, &input.tets, &[]);
+    warnings.extend(quality.warnings.iter().cloned());
+
     Ok(ThermalAnalysisResult {
         temperatures_c: temps,
         min_temp_c: min_t,
@@ -332,6 +561,12 @@ pub fn solve_steady_state_thermal(
         max_heat_flux_w_m2: max_flux,
         relative_residual: rel_res,
         dof_count: n,
+        applied_dirichlet_nodes: fixed_t.len(),
+        applied_convection_tris,
+        applied_heat_flux_tris,
+        heat_balance_error_rel,
+        quality: Some(quality),
+        warnings,
     })
 }
 
@@ -374,6 +609,8 @@ pub struct BucklingAnalysisResult {
     pub pre_buckling_max_disp_mm: f64,
     pub modes: Vec<BucklingMode>,
     pub dof_count: usize,
+    #[serde(default)]
+    pub max_eigen_residual: f64,
 }
 
 pub(crate) fn isotropic_d_matrix(e_mpa: f64, nu: f64) -> [[f64; 6]; 6] {
@@ -422,10 +659,17 @@ pub fn solve_linear_buckling(
     if n_nodes < 4 || input.tets.is_empty() {
         return Err("Buckling FEM requires at least 4 nodes and 1 Tet4 element".into());
     }
+    if input
+        .nodes_mm
+        .iter()
+        .any(|p| p.iter().any(|v| !v.is_finite()))
+    {
+        return Err("Buckling mesh contains non-finite node coordinates".into());
+    }
     if !input.youngs_modulus_mpa.is_finite()
         || input.youngs_modulus_mpa <= 0.0
         || !input.poissons_ratio.is_finite()
-        || input.poissons_ratio <= 0.0
+        || input.poissons_ratio < 0.0
         || input.poissons_ratio >= 0.495
     {
         return Err("Invalid Young's modulus or Poisson's ratio for buckling analysis".into());
@@ -439,12 +683,16 @@ pub fn solve_linear_buckling(
 
     let mut fixed_dofs: HashSet<usize> = HashSet::new();
     for &nid in &input.fixed_nodes {
-        if nid < n_nodes {
-            fixed_dofs.insert(3 * nid);
-            fixed_dofs.insert(3 * nid + 1);
-            fixed_dofs.insert(3 * nid + 2);
+        if nid >= n_nodes {
+            return Err(format!(
+                "Buckling fixed node index {nid} out of bounds (num_nodes={n_nodes})"
+            ));
         }
+        fixed_dofs.insert(3 * nid);
+        fixed_dofs.insert(3 * nid + 1);
+        fixed_dofs.insert(3 * nid + 2);
     }
+    verify_rigid_body_constraints(&input.nodes_mm, &fixed_dofs, &input.tets)?;
 
     let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio);
     let mut k_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(input.tets.len() * 78);
@@ -526,24 +774,32 @@ pub fn solve_linear_buckling(
     let mut f_vec = vec![0.0_f64; n_dof];
     let mut f_norm_sq = 0.0_f64;
     for &(nid, f) in &input.nodal_forces_n {
-        if nid < n_nodes {
-            for (c, &fc) in f.iter().enumerate() {
-                let d = 3 * nid + c;
-                if !fixed_dofs.contains(&d) && fc.is_finite() {
-                    f_vec[d] += fc;
-                }
+        if nid >= n_nodes {
+            return Err(format!(
+                "Buckling force node index {nid} out of bounds (num_nodes={n_nodes})"
+            ));
+        }
+        for (c, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err(format!(
+                    "Non-finite buckling force component on node {nid} axis {c}"
+                ));
+            }
+            let d = 3 * nid + c;
+            if !fixed_dofs.contains(&d) {
+                f_vec[d] += fc;
             }
         }
     }
     for &v in &f_vec {
         f_norm_sq += v * v;
     }
-    if f_norm_sq < 1e-18 {
-        return Err("Net applied buckling load on free DOFs is zero".into());
+    if !f_norm_sq.is_finite() || f_norm_sq < 1e-18 {
+        return Err("Net applied buckling load on free DOFs is zero or non-finite".into());
     }
 
     // Step 1: Factorize K once via Sparse LDL^T & verify strict SPD before solving pre-buckling u_0
-    let k_mat = SparseSymCsc::from_triplets(n_dof, &k_triplets);
+    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &k_triplets)?;
     let factor = SparseLdltFactor::factorize(&k_mat)?;
     if !factor.is_spd() {
         return Err(
@@ -558,6 +814,21 @@ pub fn solve_linear_buckling(
     let du0 = factor.solve(&r0);
     for (u, du) in u0.iter_mut().zip(&du0) {
         *u += *du;
+    }
+    if u0.iter().any(|v| !v.is_finite()) {
+        return Err("Pre-buckling displacement vector contains non-finite values".into());
+    }
+    let ku0_chk = k_mat.matvec(&u0);
+    let res0_sq: f64 = f_vec
+        .iter()
+        .zip(&ku0_chk)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum();
+    let pre_rel_res = (res0_sq / f_norm_sq).sqrt();
+    if !pre_rel_res.is_finite() || pre_rel_res > 1e-4 {
+        return Err(format!(
+            "Pre-buckling linear solve failed tolerance (rel_res={pre_rel_res:.3e} > 1e-4)"
+        ));
     }
     let pre_max_disp = (0..n_nodes)
         .map(|i| {
@@ -622,7 +893,7 @@ pub fn solve_linear_buckling(
                 let gb = el.grads[b];
                 let kg_ab = el.vol * (gb[0] * sga[0] + gb[1] * sga[1] + gb[2] * sga[2]);
                 let neg_val = -kg_ab;
-                if neg_val.abs() < 1e-20 {
+                if !neg_val.is_finite() || neg_val == 0.0 {
                     continue;
                 }
                 for c in 0..3 {
@@ -635,16 +906,13 @@ pub fn solve_linear_buckling(
             }
         }
     }
-    let neg_kg = SparseSymCsc::from_triplets(n_dof, &neg_kg_triplets);
+    let neg_kg = SparseSymCsc::try_from_triplets(n_dof, &neg_kg_triplets)?;
 
     // Step 3: Extract largest positive eigenvalues mu of K^{-1} (-K_G) via a K-orthonormal
     // Lanczos / Krylov subspace + symmetric Jacobi Rayleigh-Ritz diagonalization.
-    // Unlike single-vector power iteration, Krylov Rayleigh-Ritz handles STRONGLY INDEFINITE
-    // (-K_G) (e.g. transverse bending or torsion where |mu_neg| >= mu_pos) cleanly and always
-    // finds the exact smallest positive compressive buckling load factor lambda_cr = 1 / mu_pos!
     let target_modes = input.num_modes.clamp(1, 6);
     let free_count = n_dof.saturating_sub(fixed_dofs.len());
-    let subspace_dim = free_count.min((target_modes * 6).max(24)).min(48);
+    let subspace_dim = free_count.min((target_modes * 8).max(32)).min(64);
 
     // Build K-orthonormal Krylov basis V = [v_0, v_1, ..., v_{m-1}] with KV = [K*v_0, ...]
     let mut basis_v: Vec<Vec<f64>> = Vec::with_capacity(subspace_dim);
@@ -822,7 +1090,8 @@ pub fn solve_linear_buckling(
     pos_eigs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut modes: Vec<BucklingMode> = Vec::new();
-    for (mu, eig_col) in pos_eigs {
+    let mut max_eigen_residual = 0.0_f64;
+    for (idx_cand, (mu, eig_col)) in pos_eigs.into_iter().enumerate() {
         if modes.len() >= target_modes {
             break;
         }
@@ -857,9 +1126,15 @@ pub fn solve_linear_buckling(
         } else {
             f64::INFINITY
         };
-        if !rel_eig_res.is_finite() || rel_eig_res > 0.25 {
+        if !rel_eig_res.is_finite() || rel_eig_res > 0.05 {
+            if idx_cand == 0 && modes.is_empty() {
+                return Err(format!(
+                    "Leading buckling eigenmode did not converge (rel_eig_res={rel_eig_res:.3e} > 5e-2)"
+                ));
+            }
             continue;
         }
+        max_eigen_residual = max_eigen_residual.max(rel_eig_res);
         let max_amp = phi
             .iter()
             .map(|x| x.abs())
@@ -888,6 +1163,7 @@ pub fn solve_linear_buckling(
         pre_buckling_max_disp_mm: pre_max_disp,
         modes,
         dof_count: n_dof,
+        max_eigen_residual,
     })
 }
 
@@ -937,6 +1213,8 @@ pub struct ThermoMechanicalResult {
     pub dof_count: usize,
     pub ref_temp_c: f64,
     pub alpha_per_k: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<FemQualityReport>,
 }
 
 /// Solves coupled 3D thermo-mechanical elasticity on a `Tet4` mesh:
@@ -957,10 +1235,16 @@ pub fn solve_coupled_thermomechanical(
     if !input.youngs_modulus_mpa.is_finite()
         || input.youngs_modulus_mpa <= 0.0
         || !input.poissons_ratio.is_finite()
-        || input.poissons_ratio <= 0.0
+        || input.poissons_ratio < 0.0
         || input.poissons_ratio >= 0.495
     {
         return Err("Invalid Young's modulus or Poisson's ratio for thermo-mechanical FEM".into());
+    }
+    if !input.yield_strength_mpa.is_finite() || input.yield_strength_mpa <= 0.0 {
+        return Err(
+            "Yield strength yield_strength_mpa must be finite and > 0 MPa for thermo-mechanical FEM"
+                .into(),
+        );
     }
     let n_nodes = input.thermal.nodes_mm.len();
     let n_dof = n_nodes * 3;
@@ -970,28 +1254,32 @@ pub fn solve_coupled_thermomechanical(
         );
     }
 
-    // 1. Solve 3D steady-state temperature field
-    let thermal = solve_steady_state_thermal(&input.thermal)?;
-
-    // 2. Collect fixed structural DOFs
+    // 1. Validate structural BCs and full 6-DOF rigid-body stability BEFORE solving
     let mut fixed_dof_set: HashSet<usize> = HashSet::new();
     for &nid in &input.fixed_nodes {
-        if nid < n_nodes {
-            fixed_dof_set.insert(3 * nid);
-            fixed_dof_set.insert(3 * nid + 1);
-            fixed_dof_set.insert(3 * nid + 2);
+        if nid >= n_nodes {
+            return Err(format!(
+                "Thermo-mechanical fixed node index {nid} out of bounds (num_nodes={n_nodes})"
+            ));
         }
+        fixed_dof_set.insert(3 * nid);
+        fixed_dof_set.insert(3 * nid + 1);
+        fixed_dof_set.insert(3 * nid + 2);
     }
     for &(nid, axis) in &input.fixed_dofs {
-        if nid < n_nodes && axis < 3 {
-            fixed_dof_set.insert(3 * nid + axis);
+        if nid >= n_nodes || axis >= 3 {
+            return Err(format!(
+                "Thermo-mechanical fixed DOF ({nid}, {axis}) out of bounds (num_nodes={n_nodes}, axis in 0..3)"
+            ));
         }
+        fixed_dof_set.insert(3 * nid + axis);
     }
-    if fixed_dof_set.len() < 6 {
-        return Err(
-            "Thermo-mechanical FEM requires at least 6 constrained DOFs to prevent rigid-body motion"
-                .into(),
-        );
+    verify_rigid_body_constraints(&input.thermal.nodes_mm, &fixed_dof_set, &input.thermal.tets)?;
+
+    // 2. Solve 3D steady-state temperature field
+    let thermal = solve_steady_state_thermal(&input.thermal)?;
+    if thermal.temperatures_c.len() != n_nodes {
+        return Err("Thermal temperature vector length mismatch".into());
     }
 
     let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio);
@@ -1017,7 +1305,10 @@ pub fn solve_coupled_thermomechanical(
             input.thermal.nodes_mm[tet[3]],
         ];
         let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-            continue;
+            return Err(format!(
+                "Degenerate Tet4 element {:?} encountered in thermo-mechanical FEM",
+                tet
+            ));
         };
         let b = tet4_b_matrix(&grads);
 
@@ -1091,14 +1382,22 @@ pub fn solve_coupled_thermomechanical(
         return Err("All Tet4 elements are degenerate in thermo-mechanical FEM".into());
     }
 
-    // Add optional external mechanical nodal loads
+    // Add optional external mechanical nodal loads (strict validation)
     for &(nid, force) in &input.nodal_forces_n {
-        if nid < n_nodes {
-            for (axis, &fc) in force.iter().enumerate() {
-                let d = 3 * nid + axis;
-                if !fixed_dof_set.contains(&d) && fc.is_finite() {
-                    f_vec[d] += fc;
-                }
+        if nid >= n_nodes {
+            return Err(format!(
+                "Thermo-mechanical nodal force index {nid} out of bounds (num_nodes={n_nodes})"
+            ));
+        }
+        for (axis, &fc) in force.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err(format!(
+                    "Non-finite mechanical force component on node {nid} axis {axis}"
+                ));
+            }
+            let d = 3 * nid + axis;
+            if !fixed_dof_set.contains(&d) {
+                f_vec[d] += fc;
             }
         }
     }
@@ -1106,14 +1405,25 @@ pub fn solve_coupled_thermomechanical(
         k_triplets.push((fd, fd, 1.0));
         f_vec[fd] = 0.0;
     }
+    if f_vec.iter().any(|v| !v.is_finite()) {
+        return Err("Thermo-mechanical load vector overflowed to non-finite value".into());
+    }
 
-    let k_mat = SparseSymCsc::from_triplets(n_dof, &k_triplets);
+    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &k_triplets)?;
     let (u_vec, rel_res, _nnz) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
+    if !rel_res.is_finite() || rel_res > 1e-5 {
+        return Err(format!(
+            "Thermo-mechanical linear solve exceeded residual tolerance (rel_res={rel_res:.3e} > 1e-5)"
+        ));
+    }
 
     let mut displacements_mm = Vec::with_capacity(n_nodes);
     let mut max_disp = 0.0_f64;
     for i in 0..n_nodes {
         let u = [u_vec[3 * i], u_vec[3 * i + 1], u_vec[3 * i + 2]];
+        if u.iter().any(|v| !v.is_finite()) {
+            return Err("Thermo-mechanical displacements contain non-finite values".into());
+        }
         let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
         max_disp = max_disp.max(mag);
         displacements_mm.push(u);
@@ -1166,16 +1476,21 @@ pub fn solve_coupled_thermomechanical(
                 + d20 * d20
                 + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])))
             .sqrt();
+        if !vm.is_finite() {
+            return Err("Thermo-mechanical von Mises stress is non-finite".into());
+        }
         max_vm = max_vm.max(vm);
         elem_stress_voigt.push(sig);
         elem_vm.push(vm);
     }
 
-    let min_sf = if max_vm > 1e-9 && input.yield_strength_mpa > 0.0 {
+    let min_sf = if max_vm > 1e-9 {
         (input.yield_strength_mpa / max_vm).min(999.0)
     } else {
         999.0
     };
+    let quality =
+        compute_tet4_quality_and_zz_error(&input.thermal.nodes_mm, &input.thermal.tets, &elem_vm);
 
     Ok(ThermoMechanicalResult {
         thermal,
@@ -1189,6 +1504,7 @@ pub fn solve_coupled_thermomechanical(
         dof_count: n_dof,
         ref_temp_c: input.ref_temp_c,
         alpha_per_k: input.alpha_per_k,
+        quality: Some(quality),
     })
 }
 
@@ -2065,5 +2381,214 @@ mod tests {
             num_load_steps: 2,
         });
         assert!(ep_nan.is_err(), "NaN tangent_modulus_mpa must be rejected");
+    }
+
+    #[test]
+    fn fem_reliability_scale_invariant_tet_quality_thermal_bc_rigid_body_and_high_freq_modal() {
+        // 1. Scale-invariant Tet4: micro 0.001 mm equilateral tet accepted; macro flat sliver rejected
+        let h = 1e-4_f64;
+        let micro_pts = [
+            [0.0, 0.0, 0.0],
+            [h, 0.0, 0.0],
+            [0.5 * h, 0.8660254 * h, 0.0],
+            [0.5 * h, 0.2886751 * h, 0.8164966 * h],
+        ];
+        assert!(
+            tet4_vol_and_grads(micro_pts).is_some(),
+            "Valid 0.0001 mm micro tet must NOT be dropped by an absolute 1e-12 cutoff"
+        );
+        let macro_sliver = [
+            [0.0, 0.0, 0.0],
+            [50.0, 0.0, 0.0],
+            [0.0, 50.0, 0.0],
+            [0.0, 0.0, 1e-11],
+        ];
+        assert!(
+            tet4_vol_and_grads(macro_sliver).is_none(),
+            "Flat 50x50x1e-11 mm macro sliver must be rejected"
+        );
+
+        // 2. All-4-vertex scaled Jacobian catches 100:1 needle tet; min dihedral catches flat cap tet
+        let needle = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 100.0],
+        ];
+        let q = compute_tet4_quality_and_zz_error(&needle, &[[0, 1, 2, 3]], &[100.0]);
+        assert!(
+            q.min_scaled_jacobian < 0.01 && q.max_aspect_ratio > 99.0 && !q.warnings.is_empty(),
+            "100:1 needle tet must fail quality check: {q:?}"
+        );
+        let flat_cap = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.3, 0.3, 0.01],
+        ];
+        let q_cap = compute_tet4_quality_and_zz_error(&flat_cap, &[[0, 1, 2, 3]], &[100.0]);
+        assert!(
+            q_cap.min_dihedral_deg < 3.0 && !q_cap.warnings.is_empty(),
+            "Flat cap tet must report tiny dihedral angle: {q_cap:?}"
+        );
+
+        // 3. Thermal FEM rejects OOB node indices and conflicting Dirichlet temperatures; verifies heat balance
+        let (nodes, tets) = make_box_tet4_mesh(10.0, 10.0, 10.0, 2, 2, 2);
+        let bot_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let top_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - 10.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let oob_th = solve_steady_state_thermal(&ThermalAnalysisInput {
+            nodes_mm: nodes.clone(),
+            tets: tets.clone(),
+            conductivity_w_mk: 42.0,
+            internal_heat_w_m3: 0.0,
+            dirichlet_bcs: vec![ThermalDirichletBc {
+                node_indices: vec![99999],
+                temperature_c: 20.0,
+            }],
+            convection_bcs: vec![],
+            heat_flux_bcs: vec![],
+        });
+        assert!(oob_th.is_err(), "OOB thermal Dirichlet node must error");
+
+        let conflict_th = solve_steady_state_thermal(&ThermalAnalysisInput {
+            nodes_mm: nodes.clone(),
+            tets: tets.clone(),
+            conductivity_w_mk: 42.0,
+            internal_heat_w_m3: 0.0,
+            dirichlet_bcs: vec![
+                ThermalDirichletBc {
+                    node_indices: vec![bot_nodes[0]],
+                    temperature_c: 20.0,
+                },
+                ThermalDirichletBc {
+                    node_indices: vec![bot_nodes[0]],
+                    temperature_c: 100.0,
+                },
+            ],
+            convection_bcs: vec![],
+            heat_flux_bcs: vec![],
+        });
+        assert!(
+            conflict_th.is_err(),
+            "Conflicting Dirichlet temperatures on same node must error"
+        );
+
+        let good_th = solve_steady_state_thermal(&ThermalAnalysisInput {
+            nodes_mm: nodes.clone(),
+            tets: tets.clone(),
+            conductivity_w_mk: 42.0,
+            internal_heat_w_m3: 5e5,
+            dirichlet_bcs: vec![
+                ThermalDirichletBc {
+                    node_indices: bot_nodes.clone(),
+                    temperature_c: 20.0,
+                },
+                ThermalDirichletBc {
+                    node_indices: top_nodes.clone(),
+                    temperature_c: 80.0,
+                },
+            ],
+            convection_bcs: vec![],
+            heat_flux_bcs: vec![],
+        })
+        .expect("valid thermal solve");
+        assert!(
+            good_th.heat_balance_error_rel < 1e-6,
+            "Global heat conservation error too large: {}",
+            good_th.heat_balance_error_rel
+        );
+        assert_eq!(
+            good_th.applied_dirichlet_nodes,
+            bot_nodes.len() + top_nodes.len()
+        );
+
+        // 4. Rigid-body stability check rejects 2 collinear clamped nodes (6 fixed DOFs, free rotation!)
+        // Find 2 distinct nodes along the same X line (y == 0, z == 0)
+        let collinear_2: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-9 && p[2].abs() < 1e-9)
+            .map(|(i, _)| i)
+            .take(2)
+            .collect();
+        assert_eq!(collinear_2.len(), 2);
+        let tm_collinear = solve_coupled_thermomechanical(&ThermoMechanicalInput {
+            thermal: ThermalAnalysisInput {
+                nodes_mm: nodes.clone(),
+                tets: tets.clone(),
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: vec![ThermalDirichletBc {
+                    node_indices: bot_nodes.clone(),
+                    temperature_c: 60.0,
+                }],
+                convection_bcs: vec![],
+                heat_flux_bcs: vec![],
+            },
+            ref_temp_c: 20.0,
+            alpha_per_k: 11.5e-6,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.3,
+            yield_strength_mpa: 650.0,
+            fixed_nodes: collinear_2,
+            fixed_dofs: vec![],
+            nodal_forces_n: vec![],
+        });
+        assert!(
+            tm_collinear.is_err(),
+            "Collinear 6-DOF support leaves rotation unconstrained and MUST fail"
+        );
+
+        // 5. Thermomechanical rejects invalid yield_strength_mpa = 0.0 instead of reporting SF=999
+        let tm_bad_yield = solve_coupled_thermomechanical(&ThermoMechanicalInput {
+            thermal: ThermalAnalysisInput {
+                nodes_mm: nodes.clone(),
+                tets: tets.clone(),
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: vec![ThermalDirichletBc {
+                    node_indices: bot_nodes.clone(),
+                    temperature_c: 60.0,
+                }],
+                convection_bcs: vec![],
+                heat_flux_bcs: vec![],
+            },
+            ref_temp_c: 20.0,
+            alpha_per_k: 11.5e-6,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.3,
+            yield_strength_mpa: 0.0,
+            fixed_nodes: bot_nodes,
+            fixed_dofs: vec![],
+            nodal_forces_n: vec![],
+        });
+        assert!(tm_bad_yield.is_err(), "yield_strength_mpa=0 must error");
+
+        // 6. High-frequency stiff system (f ~ 500 kHz, omega^4 ~ 1e26) does NOT collapse modal solver
+        // k = 1e10, m = 1e-3 => omega^2 = 1e13, f = sqrt(1e13)/(2*pi) ~ 503 kHz
+        let k_stiff = SparseSymCsc::try_from_triplets(2, &[(0, 0, 1.0e10), (1, 1, 4.0e10)])
+            .expect("stiff matrix");
+        let modes = crate::fem_direct::solve_modal_shift_invert_ldlt(&k_stiff, &[1e-3, 1e-3], 2)
+            .expect("high-frequency modal solve must not underflow");
+        assert_eq!(modes.len(), 2);
+        let expected_f1 = (1.0e13_f64).sqrt() / (2.0 * std::f64::consts::PI);
+        assert!(
+            ((modes[0].0 - expected_f1) / expected_f1).abs() < 1e-4,
+            "Expected f1={expected_f1:.1} Hz, got {:.1} Hz",
+            modes[0].0
+        );
+
+        // 7. SparseSymCsc::try_from_triplets rejects NaN entries
+        assert!(SparseSymCsc::try_from_triplets(2, &[(0, 0, f64::NAN)]).is_err());
     }
 }

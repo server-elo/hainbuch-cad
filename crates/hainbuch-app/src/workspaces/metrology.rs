@@ -743,7 +743,10 @@ fn draw_runout_and_gdt_tab(
                                                 RichText::new("NOT_VERIFIED").strong(),
                                             );
                                         } else {
-                                            ui.label(format!("{:.4}", chk.measured_mm));
+                                            ui.label(format!(
+                                                "{:.4} (+/-{:.1}um)",
+                                                chk.measured_mm, chk.measurement_uncertainty_um
+                                            ));
                                             ui.label(format!("{:.4}", chk.tolerance_mm));
                                             ui.colored_label(
                                                 if chk.margin_mm >= 0.0 {

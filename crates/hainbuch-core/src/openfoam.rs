@@ -1635,12 +1635,41 @@ pub fn find_openfoam_binary() -> Option<PathBuf> {
     None
 }
 
+/// Explicit solver convergence classification separating process completion from numerical convergence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OpenFoamConvergenceStatus {
+    /// Solver reached OpenFOAM `SIMPLE solution converged` or satisfied all `residualControl` criteria.
+    Converged,
+    /// Process completed cleanly (`exit_code == 0` and `End` marker), but numerical residuals did not converge.
+    NotConverged,
+    /// Process failed, aborted early, or produced no valid solver completion output.
+    #[default]
+    Failed,
+}
+
 /// Result of executing an exported OpenFOAM CFD case via `Allrun`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenFoamSolveResult {
     pub solver_binary: String,
     pub exit_code: i32,
+    /// Whether the OpenFOAM process exited cleanly (`exit_code == 0` with `End` or convergence marker).
+    /// Process completion alone does NOT imply numerical convergence.
+    #[serde(default)]
+    pub completed: bool,
+    /// True ONLY when numerical convergence criteria (`SIMPLE solution converged` or `residualControl`) were met.
     pub converged: bool,
+    #[serde(default)]
+    pub convergence_status: OpenFoamConvergenceStatus,
+    /// Number of SIMPLE outer iterations observed in solver stdout.
+    #[serde(default)]
+    pub iterations: usize,
+    /// Final outer-iteration initial residuals parsed per field (`p`, `Ux`, `Uy`, `Uz`, `k`, `omega`).
+    #[serde(default)]
+    pub final_residuals: std::collections::BTreeMap<String, f64>,
+    /// Explicit human-readable termination / convergence diagnosis.
+    #[serde(default)]
+    pub termination_reason: String,
     pub elapsed_s: f64,
     pub pressure_drop_bar: Option<f64>,
     pub drag_torque_nm: Option<f64>,
@@ -1768,9 +1797,8 @@ pub fn run_openfoam_case(
         .unwrap_or_default();
 
     let exit_code = status.code().unwrap_or(-1);
-    let converged = exit_code == 0
-        && (stdout_str.contains("SIMPLE solution converged")
-            || stdout_str.lines().any(|l| l.trim() == "End"));
+    let residual_targets = parse_openfoam_residual_targets(&case_dir.join("system/fvSolution"));
+    let log_analysis = parse_openfoam_solver_log(&stdout_str, exit_code, &residual_targets);
 
     let rho_inf = parse_rho_inf(&case_dir.join("system/controlDict")).unwrap_or(995.0);
     let p_in = parse_latest_surface_scalar(&case_dir.join("postProcessing/inletPressure"));
@@ -1784,13 +1812,254 @@ pub fn run_openfoam_case(
     Ok(OpenFoamSolveResult {
         solver_binary: solver_bin.to_string_lossy().to_string(),
         exit_code,
-        converged,
+        completed: log_analysis.completed,
+        converged: log_analysis.converged,
+        convergence_status: log_analysis.status,
+        iterations: log_analysis.iterations,
+        final_residuals: log_analysis.final_residuals,
+        termination_reason: log_analysis.termination_reason,
         elapsed_s,
         pressure_drop_bar,
         drag_torque_nm,
         stdout_tail: tail_lines(&stdout_str, 40),
         stderr_tail: tail_lines(&stderr_str, 40),
     })
+}
+
+struct OpenFoamLogAnalysis {
+    completed: bool,
+    converged: bool,
+    status: OpenFoamConvergenceStatus,
+    iterations: usize,
+    final_residuals: std::collections::BTreeMap<String, f64>,
+    termination_reason: String,
+}
+
+fn default_openfoam_residual_targets() -> std::collections::BTreeMap<String, f64> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in [
+        ("p", 1.0e-4),
+        ("Ux", 1.0e-4),
+        ("Uy", 1.0e-4),
+        ("Uz", 1.0e-4),
+        ("k", 1.0e-4),
+        ("omega", 1.0e-4),
+    ] {
+        map.insert(k.to_string(), v);
+    }
+    map
+}
+
+fn parse_openfoam_residual_targets(
+    fv_solution_path: &Path,
+) -> std::collections::BTreeMap<String, f64> {
+    let mut targets = default_openfoam_residual_targets();
+    let Ok(txt) = std::fs::read_to_string(fv_solution_path) else {
+        return targets;
+    };
+    let mut in_rc = false;
+    let mut brace_depth = 0usize;
+    for line in txt.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !in_rc {
+            if trimmed.starts_with("residualControl") {
+                in_rc = true;
+                if trimmed.contains('{') {
+                    brace_depth = 1;
+                }
+            }
+            continue;
+        }
+        if trimmed.contains('{') {
+            brace_depth += trimmed.matches('{').count();
+        }
+        if trimmed.contains('}') {
+            let closes = trimmed.matches('}').count();
+            if closes >= brace_depth {
+                break;
+            }
+            brace_depth -= closes;
+        }
+        let cleaned = trimmed.trim_end_matches(';').trim();
+        let parts: Vec<&str> = cleaned.split_whitespace().collect();
+        if parts.len() >= 2 {
+            if let Ok(val) = parts[1].parse::<f64>() {
+                if val.is_finite() && val > 0.0 {
+                    let key = parts[0].trim_matches('"');
+                    match key {
+                        "p" => {
+                            targets.insert("p".into(), val);
+                        }
+                        "U" => {
+                            targets.insert("Ux".into(), val);
+                            targets.insert("Uy".into(), val);
+                            targets.insert("Uz".into(), val);
+                        }
+                        "(k|omega)" | "k|omega" => {
+                            targets.insert("k".into(), val);
+                            targets.insert("omega".into(), val);
+                        }
+                        other => {
+                            targets.insert(other.into(), val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// Parses OpenFOAM `simpleFoam` / `foamRun` stdout to distinguish process completion (`End`)
+/// from genuine numerical convergence (`SIMPLE solution converged` or outer-iteration initial
+/// residuals below `fvSolution` `residualControl` thresholds).
+fn parse_openfoam_solver_log(
+    stdout: &str,
+    exit_code: i32,
+    residual_targets: &std::collections::BTreeMap<String, f64>,
+) -> OpenFoamLogAnalysis {
+    let mut iterations = 0usize;
+    let mut final_residuals: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    let mut saw_simple_converged = false;
+    let mut saw_end_marker = false;
+    let mut saw_fatal_error = false;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line == "End" {
+            saw_end_marker = true;
+        }
+        if line.contains("FOAM FATAL ERROR") || line.contains("FOAM FATAL IO ERROR") {
+            saw_fatal_error = true;
+        }
+        if line.contains("SIMPLE solution converged") {
+            saw_simple_converged = true;
+            if let Some(pos) = line.find(" in ") {
+                if let Some(num_tok) = line[pos + 4..].split_whitespace().next() {
+                    if let Ok(n) = num_tok.parse::<usize>() {
+                        iterations = iterations.max(n);
+                    }
+                }
+            }
+        }
+        if let Some(rest) = line.strip_prefix("Time = ") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(n) = tok.parse::<usize>() {
+                    iterations = iterations.max(n);
+                }
+            }
+        }
+        // Standard OpenFOAM linear solver line:
+        // "smoothSolver:  Solving for Ux, Initial residual = 0.00012, Final residual = 1.2e-06, No Iterations 3"
+        // In OpenFOAM simpleControl, `residualControl` checks the outer-iteration Initial residual.
+        if let Some(sf_pos) = line.find("Solving for ") {
+            let after_sf = &line[sf_pos + "Solving for ".len()..];
+            if let Some(comma_pos) = after_sf.find(',') {
+                let field = after_sf[..comma_pos].trim();
+                if let Some(ir_pos) = after_sf.find("Initial residual = ") {
+                    let after_ir = &after_sf[ir_pos + "Initial residual = ".len()..];
+                    let val_str = after_ir.split([',', ' ', '\t']).next().unwrap_or("");
+                    if let Ok(val) = val_str.parse::<f64>() {
+                        if val.is_finite() && val >= 0.0 && !field.is_empty() {
+                            final_residuals.insert(field.to_string(), val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if exit_code != 0 || saw_fatal_error {
+        return OpenFoamLogAnalysis {
+            completed: false,
+            converged: false,
+            status: OpenFoamConvergenceStatus::Failed,
+            iterations,
+            final_residuals,
+            termination_reason: if saw_fatal_error {
+                format!("OpenFOAM FATAL ERROR (exit code {exit_code})")
+            } else {
+                format!("OpenFOAM solver exited with non-zero code {exit_code}")
+            },
+        };
+    }
+
+    let completed = saw_simple_converged || saw_end_marker;
+    if !completed {
+        return OpenFoamLogAnalysis {
+            completed: false,
+            converged: false,
+            status: OpenFoamConvergenceStatus::Failed,
+            iterations,
+            final_residuals,
+            termination_reason: "Process exited 0 without OpenFOAM 'End' or convergence marker"
+                .to_string(),
+        };
+    }
+
+    if saw_simple_converged {
+        return OpenFoamLogAnalysis {
+            completed: true,
+            converged: true,
+            status: OpenFoamConvergenceStatus::Converged,
+            iterations,
+            final_residuals,
+            termination_reason: format!(
+                "SIMPLE solution converged in {iterations} iterations (residualControl satisfied)"
+            ),
+        };
+    }
+
+    // Reached 'End' (e.g. endTime) without explicit SIMPLE convergence banner:
+    // verify whether parsed primary residuals actually satisfy fvSolution residualControl.
+    let has_pressure = final_residuals.contains_key("p");
+    let has_velocity = final_residuals.contains_key("Ux")
+        || final_residuals.contains_key("Uy")
+        || final_residuals.contains_key("Uz");
+    let failing_fields: Vec<String> = final_residuals
+        .iter()
+        .filter_map(|(field, &val)| {
+            let limit = residual_targets.get(field).copied().unwrap_or(1.0e-4);
+            if val > limit {
+                Some(format!("{field}={val:.2e} > {limit:.1e}"))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if iterations > 0 && has_pressure && has_velocity && failing_fields.is_empty() {
+        OpenFoamLogAnalysis {
+            completed: true,
+            converged: true,
+            status: OpenFoamConvergenceStatus::Converged,
+            iterations,
+            final_residuals,
+            termination_reason: format!(
+                "Completed at iteration {iterations} with all tracked residuals below residualControl targets"
+            ),
+        }
+    } else {
+        let detail = if failing_fields.is_empty() {
+            "no verified pressure/velocity residual history below residualControl".to_string()
+        } else {
+            failing_fields.join(", ")
+        };
+        OpenFoamLogAnalysis {
+            completed: true,
+            converged: false,
+            status: OpenFoamConvergenceStatus::NotConverged,
+            iterations,
+            final_residuals,
+            termination_reason: format!(
+                "Completed at End ({iterations} iterations), NOT converged: {detail}"
+            ),
+        }
+    }
 }
 
 // ============================================================================
@@ -2360,5 +2629,71 @@ mod tests {
             "expected |Mpy+Mvy| = 0.055 Nm (not Fpy=999 N), got {torque}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn openfoam_solver_log_separates_completed_from_true_convergence() {
+        let targets = default_openfoam_residual_targets();
+
+        // 1. Reached 'End' at endTime=400 with high residuals -> completed=true, converged=false, NotConverged!
+        let unconverged_log = "\
+Time = 400
+smoothSolver:  Solving for Ux, Initial residual = 0.012, Final residual = 0.001, No Iterations 3
+smoothSolver:  Solving for Uy, Initial residual = 0.008, Final residual = 0.0005, No Iterations 3
+GAMG:  Solving for p, Initial residual = 0.045, Final residual = 0.002, No Iterations 8
+ExecutionTime = 12.5 s  ClockTime = 13 s
+
+End
+";
+        let r_unconv = parse_openfoam_solver_log(unconverged_log, 0, &targets);
+        assert!(r_unconv.completed, "process finished cleanly at End");
+        assert!(
+            !r_unconv.converged,
+            "End alone with high residuals MUST NOT report converged=true"
+        );
+        assert_eq!(r_unconv.status, OpenFoamConvergenceStatus::NotConverged);
+        assert_eq!(r_unconv.iterations, 400);
+        assert!((r_unconv.final_residuals["p"] - 0.045).abs() < 1e-9);
+        assert!(r_unconv.termination_reason.contains("NOT converged"));
+
+        // 2. Explicit SIMPLE convergence banner -> completed=true, converged=true, Converged
+        let converged_log = "\
+Time = 187
+smoothSolver:  Solving for Ux, Initial residual = 4.2e-05, Final residual = 3.1e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 8.5e-05, Final residual = 4.1e-06, No Iterations 5
+
+SIMPLE solution converged in 187 iterations
+
+End
+";
+        let r_conv = parse_openfoam_solver_log(converged_log, 0, &targets);
+        assert!(r_conv.completed);
+        assert!(r_conv.converged);
+        assert_eq!(r_conv.status, OpenFoamConvergenceStatus::Converged);
+        assert_eq!(r_conv.iterations, 187);
+
+        // 3. Reached End with ALL primary residuals strictly below residualControl -> Converged
+        let residual_ok_log = "\
+Time = 250
+smoothSolver:  Solving for Ux, Initial residual = 2.0e-05, Final residual = 1.0e-06, No Iterations 2
+smoothSolver:  Solving for Uy, Initial residual = 3.0e-05, Final residual = 1.0e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 5.0e-05, Final residual = 2.0e-06, No Iterations 4
+End
+";
+        let r_res_ok = parse_openfoam_solver_log(residual_ok_log, 0, &targets);
+        assert!(r_res_ok.completed && r_res_ok.converged);
+        assert_eq!(r_res_ok.status, OpenFoamConvergenceStatus::Converged);
+
+        // 4. Bare 'End' without any solver iterations/residuals -> completed=true, converged=false (NotConverged)
+        let bare_end = "End\n";
+        let r_bare = parse_openfoam_solver_log(bare_end, 0, &targets);
+        assert!(r_bare.completed && !r_bare.converged);
+        assert_eq!(r_bare.status, OpenFoamConvergenceStatus::NotConverged);
+
+        // 5. Non-zero exit code -> Failed
+        let r_fail =
+            parse_openfoam_solver_log("FOAM FATAL ERROR: floating point exception\n", 1, &targets);
+        assert!(!r_fail.completed && !r_fail.converged);
+        assert_eq!(r_fail.status, OpenFoamConvergenceStatus::Failed);
     }
 }

@@ -464,6 +464,11 @@ impl McpServer {
                     }
                 };
                 let skip_live_pull = matches!(tool_name, "cad_new_part" | "cad_open")
+                    || (tool_name == "cad_toolbox"
+                        && arguments
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|a| a.eq_ignore_ascii_case("create_part")))
                     || (matches!(tool_name, "cad_assembly_run" | "cad_motion_study")
                         && matches!(
                             arguments.get("mode").and_then(|v| v.as_str()),

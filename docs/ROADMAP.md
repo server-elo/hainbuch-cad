@@ -319,7 +319,7 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
 
 ---
 
-## Releases 11.1.0 – 13.0.0 – Engineering Studio Labs, Multi-Body CalculiX `ccx`, OpenFOAM CFD & Closed-Loop Bauteil-Optimierer *(Umgesetzt)*
+## Releases 11.1.0 – 14.0.0 – Engineering Studio Labs, Multi-Body CalculiX `ccx`, OpenFOAM CFD, Closed-Loop Optimierer & Engineering Reliability *(Umgesetzt)*
 
 - **Release 11.1.0 – 74-Bug Deep-Audit-Härtung, Lokaler Skizzen-Undo, Native 3D-PMI & Katalog-Referenzbaugruppe:**
   - Dedizierter 2D-Skizzen-Undo/Redo-Stack, Schnittansicht-Rückprojektion, native `.hcad`-PMI-Persistenz (`pmi_datums` / `pmi_gdt`), Smartphone-Touch-Web-CAD (`HAINBUCH_REMOTE_TOKEN`), und kataloggetreue `TOPlus mini Axzug Gr. 65 AP140`-Baugruppe (`Mat.-Nr. 10000747`).
@@ -327,3 +327,5 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
   - `BRepTools::Clean`-Re-Tessellierung, STL-Coplanar-Vereinigung, Wasserdichtigkeits-/Volumen-Audit, exakter OCCT-3×3-Trägheitstensor, ISO 1940-1 Wuchtgüte (`metrology.rs`), 3D-B-Rep-Rundlauf (`TIR`) & GD&T, ISO 2768-1/2 + 1D-Toleranzkette sowie 360°-„Angst-Toleranzen“-Scanner, Auto-Defeaturing & CalculiX-`.inp`-Export (`tolerance_scan.rs`, 34 MCP-Tools).
 - **Release 13.0.0 – Getrenntes Engineering-Studio (4 Labs), Echter Multi-Body CalculiX-Solver, OpenFOAM CFD & Closed-Loop Bauteil-Optimierer (36 MCP-Tools):**
   - 4 fokussierte Desktop-Studio-Labs (`Messlabor & Wuchten`, `CalculiX & 360°-Toleranz`, `OpenFOAM CFD (KSS)` und `Bauteil-Optimierer`), gebündeltes `Gmsh` + `CalculiX (ccx)` auf Windows/macOS/Linux, echter 2-Körper-Oberflächenkontakt mit 1D-`B31`-Schraubenvorspannung & `.frd`/`.dat`-Auswertung, KSS-Strahl-/Spaltleckage-/Windage-CFD + 15-Datei-OpenFOAM-Case-Export (`openfoam.rs`) sowie Undo-sicherer Closed-Loop-Optimierer (`optimizer.rs`, 36 MCP-Tools + `hainbuch-cli`).
+- **Release 14.0.0 – Engineering Reliability (FEM, Transaktionaler Sketch-Solver, OCCT FFI, GUM-Metrologie, All-Pair Multi-Body CalculiX & OpenFOAM-Konvergenz):**
+  - Durchgängiges `NotVerified` (Metrologie → `verify.rs` → MCP → UI), GUM-Messunsicherheit mit gemessener Sehnenabweichung & striktem Innen-/Außenmerkmal-Filter, analytisch verifiziertes 2-Ebenen-Auswuchten, maßstabsinvarianter FEM-Kern mit 6×6-Starrkörperprüfung & Wärmebilanz, transaktionaler Sketch-Solver (`solve_transactional`), 100 % C++-Exception-/Null-Pointer-/TNP-gesicherte OCCT-FFI-Brücke, All-Pair-Multi-Body-CalculiX-Kontakt ohne ungeprüften Fallback (4-Körper-Futter live mit 0 Warnungen gelöst), 3-State OpenFOAM-Konvergenzprüfung und strikte Eingabe-/Sandbox-Härtung aller 36 MCP-Tools.

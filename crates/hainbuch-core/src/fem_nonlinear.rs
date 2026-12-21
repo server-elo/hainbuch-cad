@@ -4,7 +4,9 @@
 //! 2. **Multi-Body Assembly Contact FEM** (`Bonded` and active-set `FrictionlessCompressionOnly`
 //!    penalty springs with optional bolt pretension clamping force).
 
-use crate::fem_direct::{solve_sparse_ldlt_spd, SparseLdltFactor, SparseSymCsc};
+use crate::fem_direct::{
+    solve_sparse_ldlt_spd, verify_rigid_body_constraints, SparseLdltFactor, SparseSymCsc,
+};
 use crate::fem_physics::{isotropic_d_matrix, tet4_b_matrix, tet4_vol_and_grads};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -105,7 +107,8 @@ fn j2_radial_return(
 
     let d_gamma = (q_tr - sigma_y_cur) / (3.0 * g_shear + h_hard);
     let eq_p_new = eq_p_prev + d_gamma;
-    let theta = (1.0 - (3.0 * g_shear * d_gamma) / q_tr).max(1e-6);
+    // Exact positive radial return factor: 1 - 3G*d_gamma/q_tr = (H + 3G*sigma_y/q_tr)/(3G + H) > 0
+    let theta = (1.0 - (3.0 * g_shear * d_gamma) / q_tr).max(0.0);
 
     let sig_new = [
         p_mean + theta * s_dev[0],
@@ -175,21 +178,36 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
     if n_nodes < 4 || input.tets.is_empty() {
         return Err("Elastoplastic FEM requires at least 4 nodes and 1 Tet4 element".into());
     }
+    if input
+        .nodes_mm
+        .iter()
+        .any(|p| p.iter().any(|v| !v.is_finite()))
+    {
+        return Err("Elastoplastic mesh contains non-finite node coordinates".into());
+    }
     if !input.youngs_modulus_mpa.is_finite()
         || input.youngs_modulus_mpa <= 0.0
         || !input.poissons_ratio.is_finite()
-        || input.poissons_ratio <= 0.0
+        || input.poissons_ratio < 0.0
         || input.poissons_ratio >= 0.495
         || !input.yield_strength_mpa.is_finite()
         || input.yield_strength_mpa <= 0.0
         || !input.tangent_modulus_mpa.is_finite()
         || input.tangent_modulus_mpa < 0.0
+        || input.tangent_modulus_mpa >= 0.99 * input.youngs_modulus_mpa
     {
-        return Err("Invalid elastic/yield/tangent parameters for elastoplastic FEM".into());
+        return Err(
+            "Invalid elastic/yield/tangent parameters for elastoplastic FEM (require 0 <= E_t < 0.99 * E)"
+                .into(),
+        );
     }
     let e_mpa = input.youngs_modulus_mpa;
     let nu = input.poissons_ratio;
-    let et_mpa = input.tangent_modulus_mpa.clamp(1e-3 * e_mpa, 0.98 * e_mpa);
+    let et_mpa = if input.tangent_modulus_mpa == 0.0 {
+        1e-4 * e_mpa
+    } else {
+        input.tangent_modulus_mpa
+    };
     let h_hard = (et_mpa * e_mpa) / (e_mpa - et_mpa);
     let k_bulk = e_mpa / (3.0 * (1.0 - 2.0 * nu));
     let g_shear = e_mpa / (2.0 * (1.0 + nu));
@@ -197,38 +215,50 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
 
     let mut fixed_dof_set: HashSet<usize> = HashSet::new();
     for &nid in &input.fixed_nodes {
-        if nid < n_nodes {
-            fixed_dof_set.insert(3 * nid);
-            fixed_dof_set.insert(3 * nid + 1);
-            fixed_dof_set.insert(3 * nid + 2);
+        if nid >= n_nodes {
+            return Err(format!(
+                "Elastoplastic fixed node index {nid} out of bounds (num_nodes={n_nodes})"
+            ));
         }
+        fixed_dof_set.insert(3 * nid);
+        fixed_dof_set.insert(3 * nid + 1);
+        fixed_dof_set.insert(3 * nid + 2);
     }
     for &(nid, axis) in &input.fixed_dofs {
-        if nid < n_nodes && axis < 3 {
-            fixed_dof_set.insert(3 * nid + axis);
+        if nid >= n_nodes || axis >= 3 {
+            return Err(format!(
+                "Elastoplastic fixed DOF ({nid}, {axis}) out of bounds (num_nodes={n_nodes})"
+            ));
         }
+        fixed_dof_set.insert(3 * nid + axis);
     }
-    if fixed_dof_set.len() < 6 {
-        return Err("Elastoplastic FEM requires at least 6 constrained DOFs".into());
-    }
+    verify_rigid_body_constraints(&input.nodes_mm, &fixed_dof_set, &input.tets)?;
 
     let mut f_ext_full = vec![0.0_f64; n_dof];
     let mut f_norm_sq = 0.0_f64;
     for &(nid, f) in &input.nodal_forces_n {
-        if nid < n_nodes {
-            for (c, &fc) in f.iter().enumerate() {
-                let d = 3 * nid + c;
-                if !fixed_dof_set.contains(&d) && fc.is_finite() {
-                    f_ext_full[d] += fc;
-                }
+        if nid >= n_nodes {
+            return Err(format!(
+                "Elastoplastic force node index {nid} out of bounds (num_nodes={n_nodes})"
+            ));
+        }
+        for (c, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err(format!(
+                    "Non-finite elastoplastic force component on node {nid} axis {c}"
+                ));
+            }
+            let d = 3 * nid + c;
+            if !fixed_dof_set.contains(&d) {
+                f_ext_full[d] += fc;
             }
         }
     }
     for &v in &f_ext_full {
         f_norm_sq += v * v;
     }
-    if f_norm_sq < 1e-24 {
-        return Err("Elastoplastic FEM requires non-zero free nodal forces".into());
+    if !f_norm_sq.is_finite() || f_norm_sq < 1e-24 {
+        return Err("Elastoplastic FEM requires finite non-zero free nodal forces".into());
     }
 
     struct EpElem {
@@ -250,7 +280,10 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
             input.nodes_mm[tet[3]],
         ];
         let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-            continue;
+            return Err(format!(
+                "Degenerate Tet4 element {:?} in elastoplastic FEM",
+                tet
+            ));
         };
         let b = tet4_b_matrix(&grads);
         let dofs = [
@@ -316,10 +349,13 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
     for &fd in &fixed_dof_set {
         k_el_triplets.push((fd, fd, 1.0));
     }
-    let k_el = SparseSymCsc::from_triplets(n_dof, &k_el_triplets);
-    let rcm_perm = k_el.rcm_permutation();
-    let k_el_perm = k_el.permute(&rcm_perm);
-    let k_el_factor = SparseLdltFactor::factorize(&k_el_perm)?;
+    let k_el = SparseSymCsc::try_from_triplets(n_dof, &k_el_triplets)?;
+    let k_el_factor = SparseLdltFactor::factorize(&k_el)?;
+    if !k_el_factor.is_spd() {
+        return Err(
+            "Elastic stiffness matrix is not SPD in elastoplastic FEM (check supports)".into(),
+        );
+    }
 
     let n_steps = input.num_load_steps.clamp(1, 20);
     let mut u_vec = vec![0.0_f64; n_dof];
@@ -332,12 +368,13 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
     for step in 1..=n_steps {
         let lam = (step as f64) / (n_steps as f64);
         let f_step_norm = (f_norm_sq.sqrt() * lam).max(1e-12);
+        let u_step_start = u_vec.clone();
         let mut step_eps_p = vec![[0.0_f64; 6]; elems.len()];
         let mut step_eq_p = vec![0.0_f64; elems.len()];
+        let mut step_vm = vec![0.0_f64; elems.len()];
         let mut step_converged = false;
 
-        for _nr in 0..14 {
-            total_iters += 1;
+        for nr in 0..16 {
             let mut f_int = vec![0.0_f64; n_dof];
             let mut any_plastic_this_iter = false;
             let mut elem_d_alg: Vec<Option<[[f64; 6]; 6]>> = vec![None; elems.len()];
@@ -367,7 +404,7 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
                 }
                 step_eps_p[ei] = ep_new;
                 step_eq_p[ei] = eq_new;
-                final_vm[ei] = vm;
+                step_vm[ei] = vm;
 
                 // Internal nodal force f_int += V * B^T * sig
                 for j in 0..12 {
@@ -392,23 +429,25 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
                 }
             }
             let rel_err = res_sq.sqrt() / f_step_norm;
-            if rel_err < 1e-5 {
+            if rel_err.is_finite() && rel_err < 1e-5 {
                 step_converged = true;
                 break;
             }
+            // Do not update u_vec on the final evaluation pass so step_vm/eps_p always match u_vec
+            if nr == 15 {
+                break;
+            }
+            total_iters += 1;
 
             let du = if !any_plastic_this_iter {
-                // Purely elastic tangent: reuse pre-factored RCM Sparse LDL^T
-                let mut r_perm = vec![0.0_f64; n_dof];
-                for (new_i, &old_i) in rcm_perm.iter().enumerate() {
-                    r_perm[new_i] = residual[old_i];
+                let mut d0 = k_el_factor.solve(&residual);
+                let kd = k_el.matvec(&d0);
+                let r1: Vec<f64> = residual.iter().zip(&kd).map(|(a, b)| a - b).collect();
+                let dd = k_el_factor.solve(&r1);
+                for (a, b) in d0.iter_mut().zip(&dd) {
+                    *a += *b;
                 }
-                let du_perm = k_el_factor.solve(&r_perm);
-                let mut du_out = vec![0.0_f64; n_dof];
-                for (new_i, &old_i) in rcm_perm.iter().enumerate() {
-                    du_out[old_i] = du_perm[new_i];
-                }
-                du_out
+                d0
             } else {
                 let mut kt_triplets: Vec<(usize, usize, f64)> =
                     Vec::with_capacity(elems.len() * 78 + fixed_dof_set.len());
@@ -446,21 +485,14 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
                 for &fd in &fixed_dof_set {
                     kt_triplets.push((fd, fd, 1.0));
                 }
-                let k_tan = SparseSymCsc::from_triplets(n_dof, &kt_triplets);
-                let k_tan_perm = k_tan.permute(&rcm_perm);
-                let k_tan_factor = SparseLdltFactor::factorize(&k_tan_perm)?;
-                let mut r_perm = vec![0.0_f64; n_dof];
-                for (new_i, &old_i) in rcm_perm.iter().enumerate() {
-                    r_perm[new_i] = residual[old_i];
-                }
-                let du_perm = k_tan_factor.solve(&r_perm);
-                let mut du_out = vec![0.0_f64; n_dof];
-                for (new_i, &old_i) in rcm_perm.iter().enumerate() {
-                    du_out[old_i] = du_perm[new_i];
-                }
-                du_out
+                let k_tan = SparseSymCsc::try_from_triplets(n_dof, &kt_triplets)?;
+                let (d_tan, _, _) = solve_sparse_ldlt_spd(&k_tan, &residual)?;
+                d_tan
             };
 
+            if du.iter().any(|v| !v.is_finite()) {
+                return Err("Elastoplastic Newton update produced non-finite values".into());
+            }
             for d in 0..n_dof {
                 if !fixed_dof_set.contains(&d) {
                     u_vec[d] += du[d];
@@ -468,18 +500,26 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
             }
         }
 
-        if !step_converged {
+        if step_converged {
+            // Commit converged plastic internal variables and stresses
+            for (ei, el) in elems.iter_mut().enumerate() {
+                el.eps_p = step_eps_p[ei];
+                el.eq_p = step_eq_p[ei];
+            }
+            final_vm = step_vm;
+        } else {
+            // Never commit unconverged plastic history into subsequent load steps
+            u_vec = u_step_start;
             all_converged = false;
-        }
-        // Commit plastic internal variables at end of load step
-        for (ei, el) in elems.iter_mut().enumerate() {
-            el.eps_p = step_eps_p[ei];
-            el.eq_p = step_eq_p[ei];
+            break;
         }
         let mut step_max_disp = 0.0_f64;
         for i in 0..n_nodes {
             let mag =
                 (u_vec[3 * i].powi(2) + u_vec[3 * i + 1].powi(2) + u_vec[3 * i + 2].powi(2)).sqrt();
+            if !mag.is_finite() {
+                return Err("Non-finite displacement in elastoplastic FEM".into());
+            }
             step_max_disp = step_max_disp.max(mag);
         }
         load_disp_curve.push((lam, step_max_disp));
@@ -614,6 +654,9 @@ pub fn solve_multibody_contact_fem(
     if !input.contact_tolerance_mm.is_finite() || input.contact_tolerance_mm <= 0.0 {
         return Err("Contact tolerance must be finite and positive".into());
     }
+    if !input.bolt_pretension_n.is_finite() || input.bolt_pretension_n < 0.0 {
+        return Err("Bolt pretension must be finite and >= 0 N".into());
+    }
     let nc = [
         input.contact_normal_a_to_b[0] / n_len,
         input.contact_normal_a_to_b[1] / n_len,
@@ -622,12 +665,21 @@ pub fn solve_multibody_contact_fem(
     let tol = input.contact_tolerance_mm.max(1e-3);
     let tol_sq = tol * tol;
 
-    // 1. Discover closest surface-node contact pairs within `contact_tolerance_mm`, recording initial signed gap g0
+    // 1. Discover closest EXTERIOR surface-node contact pairs within `contact_tolerance_mm`
+    //    (excludes interior volume nodes so bulk nodes never create phantom internal press-fit springs).
+    let surf_a = extract_body_exterior_surface(&input.body_a);
+    let surf_b = extract_body_exterior_surface(&input.body_b);
     let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
     for (ib, pb) in input.body_b.nodes_mm.iter().enumerate() {
+        if !surf_b.is_surface[ib] {
+            continue;
+        }
         let mut best_d2 = tol_sq;
         let mut best_ia: Option<usize> = None;
         for (ia, pa) in input.body_a.nodes_mm.iter().enumerate() {
+            if !surf_a.is_surface[ia] {
+                continue;
+            }
             let d2 = (pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2);
             if d2 <= best_d2 {
                 best_d2 = d2;
@@ -653,21 +705,30 @@ pub fn solve_multibody_contact_fem(
     let n_dof = total_nodes * 3;
     let mut fixed_dof_set: HashSet<usize> = HashSet::new();
     for &nid in &input.fixed_nodes_a {
-        if nid < na {
-            fixed_dof_set.insert(3 * nid);
-            fixed_dof_set.insert(3 * nid + 1);
-            fixed_dof_set.insert(3 * nid + 2);
+        if nid >= na {
+            return Err(format!(
+                "Contact Body A fixed node {nid} out of bounds (na={na})"
+            ));
         }
+        fixed_dof_set.insert(3 * nid);
+        fixed_dof_set.insert(3 * nid + 1);
+        fixed_dof_set.insert(3 * nid + 2);
     }
     for &(nid, axis) in &input.fixed_dofs_a {
-        if nid < na && axis < 3 {
-            fixed_dof_set.insert(3 * nid + axis);
+        if nid >= na || axis >= 3 {
+            return Err(format!(
+                "Contact Body A fixed DOF ({nid}, {axis}) out of bounds"
+            ));
         }
+        fixed_dof_set.insert(3 * nid + axis);
     }
     for &(nid, axis) in &input.fixed_dofs_b {
-        if nid < nb && axis < 3 {
-            fixed_dof_set.insert(3 * (na + nid) + axis);
+        if nid >= nb || axis >= 3 {
+            return Err(format!(
+                "Contact Body B fixed DOF ({nid}, {axis}) out of bounds"
+            ));
         }
+        fixed_dof_set.insert(3 * (na + nid) + axis);
     }
     if fixed_dof_set.len() < 6 {
         return Err("Multi-body contact FEM requires at least 6 constrained DOFs".into());
@@ -766,16 +827,27 @@ pub fn solve_multibody_contact_fem(
     for &fd in &fixed_dof_set {
         base_triplets.push((fd, fd, 1.0));
     }
+    if all_elems.is_empty() {
+        return Err("All Tet4 elements are degenerate in multi-body contact FEM".into());
+    }
 
     // 3. Build external load vector on Body B (+ optional bolt pretension clamping force)
     let mut f_vec = vec![0.0_f64; n_dof];
     for &(nid, f) in &input.nodal_forces_b_n {
-        if nid < nb {
-            for (axis, &fc) in f.iter().enumerate() {
-                let d = 3 * (na + nid) + axis;
-                if !fixed_dof_set.contains(&d) && fc.is_finite() {
-                    f_vec[d] += fc;
-                }
+        if nid >= nb {
+            return Err(format!(
+                "Contact Body B force node {nid} out of bounds (nb={nb})"
+            ));
+        }
+        for (axis, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err(format!(
+                    "Non-finite contact force on Body B node {nid} axis {axis}"
+                ));
+            }
+            let d = 3 * (na + nid) + axis;
+            if !fixed_dof_set.contains(&d) {
+                f_vec[d] += fc;
             }
         }
     }
@@ -892,7 +964,7 @@ pub fn solve_multibody_contact_fem(
             }
         }
 
-        let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
+        let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
         let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
         u_vec = u_sol;
 
@@ -900,6 +972,11 @@ pub fn solve_multibody_contact_fem(
             converged = true;
             break;
         }
+        // Snapshot the state used for this solve so post-processing stays consistent if loop hits max_as_iters
+        let solved_active = active.clone();
+        let solved_kt = kt_pair.clone();
+        let solved_sliding = sliding.clone();
+
         // Update compression-only active set + Coulomb stick/slip tangential secant stiffness
         let mut changed = false;
         let mu = match input.contact_mode {
@@ -914,7 +991,8 @@ pub fn solve_multibody_contact_fem(
             ];
             let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
             let g = g0 + du_n;
-            let should_be_active = if g0 > 1e-9 { g < 0.0 } else { g <= 1e-9 };
+            // Strict compression-only Signorini condition: no artificial tension adhesion (g < 0)
+            let should_be_active = g < 0.0;
             if should_be_active != active[pi] {
                 active[pi] = should_be_active;
                 changed = true;
@@ -957,6 +1035,12 @@ pub fn solve_multibody_contact_fem(
         if !changed {
             converged = true;
             break;
+        }
+        if _it + 1 == max_as_iters {
+            // Keep state consistent with u_vec when active set didn't converge
+            active = solved_active;
+            kt_pair = solved_kt;
+            sliding = solved_sliding;
         }
     }
 
@@ -1193,7 +1277,9 @@ fn extract_body_exterior_surface(body: &ContactBodyMesh) -> BodyExteriorSurface 
             e1[0] * e2[1] - e1[1] * e2[0],
         ];
         let len = (nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]).sqrt();
-        if !len.is_finite() || len <= 1e-12 {
+        let e_max_sq = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2])
+            .max(e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]);
+        if !len.is_finite() || !e_max_sq.is_finite() || e_max_sq <= 0.0 || len <= 1e-10 * e_max_sq {
             continue;
         }
         let to_opp = [po[0] - p0[0], po[1] - p0[1], po[2] - p0[2]];
@@ -1471,19 +1557,28 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
     let fix_off = node_offsets[input.fixed_body_index];
     let fix_n = input.bodies[input.fixed_body_index].nodes_mm.len();
     for &nid in &input.fixed_nodes {
-        if nid < fix_n {
-            fixed_dof_set.insert(3 * (fix_off + nid));
-            fixed_dof_set.insert(3 * (fix_off + nid) + 1);
-            fixed_dof_set.insert(3 * (fix_off + nid) + 2);
+        if nid >= fix_n {
+            return Err(format!(
+                "N-body contact fixed node {nid} out of bounds (fix_n={fix_n})"
+            ));
         }
+        fixed_dof_set.insert(3 * (fix_off + nid));
+        fixed_dof_set.insert(3 * (fix_off + nid) + 1);
+        fixed_dof_set.insert(3 * (fix_off + nid) + 2);
     }
     for &(bi, nid, axis) in &input.fixed_dofs {
-        if bi < n_bodies && nid < input.bodies[bi].nodes_mm.len() && axis < 3 {
-            fixed_dof_set.insert(3 * (node_offsets[bi] + nid) + axis);
+        if bi >= n_bodies || nid >= input.bodies[bi].nodes_mm.len() || axis >= 3 {
+            return Err(format!(
+                "N-body contact fixed DOF ({bi}, {nid}, {axis}) out of bounds"
+            ));
         }
+        fixed_dof_set.insert(3 * (node_offsets[bi] + nid) + axis);
     }
     if fixed_dof_set.len() < 6 {
         return Err("N-body contact FEM requires at least 6 constrained DOFs".into());
+    }
+    if !input.bolt_pretension_n.is_finite() || input.bolt_pretension_n < 0.0 {
+        return Err("N-body contact bolt_pretension_n must be finite and >= 0 N".into());
     }
 
     struct ElemInfo {
@@ -1565,18 +1660,29 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
     for &fd in &fixed_dof_set {
         base_triplets.push((fd, fd, 1.0));
     }
-    let k_elastic = SparseSymCsc::from_triplets(n_dof, &base_triplets);
+    if all_elems.is_empty() {
+        return Err("All Tet4 elements are degenerate in N-body contact FEM".into());
+    }
+    let k_elastic = SparseSymCsc::try_from_triplets(n_dof, &base_triplets)?;
 
     let mut f_vec = vec![0.0_f64; n_dof];
     let load_off = node_offsets[input.loaded_body_index];
     let load_n = input.bodies[input.loaded_body_index].nodes_mm.len();
     for &(nid, f) in &input.nodal_forces_n {
-        if nid < load_n {
-            for (axis, &fc) in f.iter().enumerate() {
-                let d = 3 * (load_off + nid) + axis;
-                if !fixed_dof_set.contains(&d) && fc.is_finite() {
-                    f_vec[d] += fc;
-                }
+        if nid >= load_n {
+            return Err(format!(
+                "N-body contact force node {nid} out of bounds (load_n={load_n})"
+            ));
+        }
+        for (axis, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err(format!(
+                    "Non-finite N-body contact force on node {nid} axis {axis}"
+                ));
+            }
+            let d = 3 * (load_off + nid) + axis;
+            if !fixed_dof_set.contains(&d) {
+                f_vec[d] += fc;
             }
         }
     }
@@ -1876,7 +1982,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 }
             }
 
-            let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
+            let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
             let (du, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
             let max_du = du
                 .iter()
@@ -1884,7 +1990,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 .filter(|(d, _)| !fixed_dof_set.contains(d))
                 .map(|(_, v)| v.abs())
                 .fold(0.0_f64, f64::max);
-            if max_du <= 1e-11 {
+            if max_du <= 1e-11 && r0 <= 1e-4 * f_ref {
                 converged = true;
                 break;
             }
@@ -2174,37 +2280,56 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
         return Err("Invalid elastic constants for NLGEOM FEM".into());
     }
     let n_dof = n_nodes * 3;
+    if input
+        .nodes_mm
+        .iter()
+        .any(|p| p.iter().any(|v| !v.is_finite()))
+    {
+        return Err("NLGEOM mesh contains non-finite node coordinates".into());
+    }
     let mut fixed_dof_set: HashSet<usize> = HashSet::new();
     for &nid in &input.fixed_nodes {
-        if nid < n_nodes {
-            fixed_dof_set.insert(3 * nid);
-            fixed_dof_set.insert(3 * nid + 1);
-            fixed_dof_set.insert(3 * nid + 2);
+        if nid >= n_nodes {
+            return Err(format!(
+                "NLGEOM fixed node {nid} out of bounds (num_nodes={n_nodes})"
+            ));
         }
+        fixed_dof_set.insert(3 * nid);
+        fixed_dof_set.insert(3 * nid + 1);
+        fixed_dof_set.insert(3 * nid + 2);
     }
     for &(nid, axis) in &input.fixed_dofs {
-        if nid < n_nodes && axis < 3 {
-            fixed_dof_set.insert(3 * nid + axis);
+        if nid >= n_nodes || axis >= 3 {
+            return Err(format!(
+                "NLGEOM fixed DOF ({nid}, {axis}) out of bounds (num_nodes={n_nodes})"
+            ));
         }
+        fixed_dof_set.insert(3 * nid + axis);
     }
-    if fixed_dof_set.len() < 6 {
-        return Err("NLGEOM FEM requires at least 6 constrained DOFs".into());
-    }
+    verify_rigid_body_constraints(&input.nodes_mm, &fixed_dof_set, &input.tets)?;
 
     let mut f_ext_full = vec![0.0_f64; n_dof];
     for &(nid, f) in &input.nodal_forces_n {
-        if nid < n_nodes {
-            for (axis, &fc) in f.iter().enumerate() {
-                let d = 3 * nid + axis;
-                if !fixed_dof_set.contains(&d) && fc.is_finite() {
-                    f_ext_full[d] += fc;
-                }
+        if nid >= n_nodes {
+            return Err(format!(
+                "NLGEOM force node {nid} out of bounds (num_nodes={n_nodes})"
+            ));
+        }
+        for (axis, &fc) in f.iter().enumerate() {
+            if !fc.is_finite() {
+                return Err(format!(
+                    "Non-finite NLGEOM force component on node {nid} axis {axis}"
+                ));
+            }
+            let d = 3 * nid + axis;
+            if !fixed_dof_set.contains(&d) {
+                f_ext_full[d] += fc;
             }
         }
     }
     let f_full_norm = f_ext_full.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if f_full_norm < 1e-12 {
-        return Err("NLGEOM FEM requires non-zero external load on free DOFs".into());
+    if !f_full_norm.is_finite() || f_full_norm < 1e-12 {
+        return Err("NLGEOM FEM requires finite non-zero external load on free DOFs".into());
     }
 
     let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio);
@@ -2224,23 +2349,24 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
             input.nodes_mm[tet[2]],
             input.nodes_mm[tet[3]],
         ];
-        if let Some((vol, grads)) = tet4_vol_and_grads(pts) {
-            let dofs = [
-                3 * tet[0],
-                3 * tet[0] + 1,
-                3 * tet[0] + 2,
-                3 * tet[1],
-                3 * tet[1] + 1,
-                3 * tet[1] + 2,
-                3 * tet[2],
-                3 * tet[2] + 1,
-                3 * tet[2] + 2,
-                3 * tet[3],
-                3 * tet[3] + 1,
-                3 * tet[3] + 2,
-            ];
-            elems.push(NlElem { dofs, vol, grads });
-        }
+        let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
+            return Err(format!("Degenerate Tet4 element {:?} in NLGEOM FEM", tet));
+        };
+        let dofs = [
+            3 * tet[0],
+            3 * tet[0] + 1,
+            3 * tet[0] + 2,
+            3 * tet[1],
+            3 * tet[1] + 1,
+            3 * tet[1] + 2,
+            3 * tet[2],
+            3 * tet[2] + 1,
+            3 * tet[2] + 2,
+            3 * tet[3],
+            3 * tet[3] + 1,
+            3 * tet[3] + 2,
+        ];
+        elems.push(NlElem { dofs, vol, grads });
     }
     if elems.is_empty() {
         return Err("All Tet4 elements in NLGEOM mesh are degenerate".into());
@@ -2402,13 +2528,25 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                         if ci == cj {
                             ke += g_ab[a][b];
                         }
-                        if i == j && diag_reg > 0.0 {
-                            ke += diag_reg;
-                        }
                         if ke.abs() > 0.0 {
                             let (lo, hi) = if di <= dj { (di, dj) } else { (dj, di) };
                             triplets.push((lo, hi, ke));
                         }
+                    }
+                }
+            }
+            // Apply optional diagonal regularization ONCE per free DOF scaled by max assembled diagonal
+            if diag_reg > 0.0 {
+                let mut max_d = 0.0_f64;
+                for &(r, c, v) in &triplets {
+                    if r == c {
+                        max_d = max_d.max(v.abs());
+                    }
+                }
+                let scaled_reg = (diag_reg * max_d).max(1e-6);
+                for d in 0..n_dof {
+                    if !fixed_dof_set.contains(&d) {
+                        triplets.push((d, d, scaled_reg));
                     }
                 }
             }
@@ -2417,7 +2555,7 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
             }
             Ok((
                 f_int,
-                SparseSymCsc::from_triplets(n_dof, &triplets),
+                SparseSymCsc::try_from_triplets(n_dof, &triplets)?,
                 cauchy_vm,
             ))
         };
@@ -2457,8 +2595,7 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
             let mut inversion_blocked = false;
             let mut last_inv_err: Option<String> = None;
 
-            for _iter in 0..18 {
-                total_iters += 1;
+            for iter in 0..19 {
                 let (f_int, k_t, vm) = assemble_tl(&u_sub, 0.0)?;
                 vm_sub = vm;
                 let mut rhs = vec![0.0_f64; n_dof];
@@ -2470,23 +2607,33 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                         r_norm_sq += r * r;
                     }
                 }
-                if r_norm_sq.sqrt() <= 1e-4 * target_norm {
+                let r0 = r_norm_sq.sqrt();
+                if r0.is_finite() && r0 <= 1e-4 * target_norm {
                     step_conv = true;
                     break;
                 }
+                if iter == 18 {
+                    break;
+                }
+                total_iters += 1;
                 let du = match solve_sparse_ldlt_spd(&k_t, &rhs) {
                     Ok((sol, _, _)) => sol,
                     Err(_) => {
-                        let reg = input.youngs_modulus_mpa * 1e-3;
-                        let (_, k_reg, _) = assemble_tl(&u_sub, reg)?;
-                        solve_sparse_ldlt_spd(&k_reg, &rhs)?.0
+                        // Scale-relative diagonal Levenberg-Marquardt regularization; on persistent indefiniteness
+                        // break out to trigger adaptive load sub-stepping instead of aborting immediately.
+                        let (_, k_reg, _) = assemble_tl(&u_sub, 1e-3)?;
+                        match solve_sparse_ldlt_spd(&k_reg, &rhs) {
+                            Ok((sol, _, _)) => sol,
+                            Err(e) => {
+                                last_inv_err = Some(e);
+                                break;
+                            }
+                        }
                     }
                 };
-                // Backtracking line search rejecting any step that causes det(F) <= 1e-4
-                let r0 = r_norm_sq.sqrt();
+                // Strict backtracking line search: reject element inversion AND reject residual blow-up
                 let mut alpha = 1.0_f64;
                 let mut accepted = false;
-                let mut fallback_valid: Option<(Vec<f64>, Vec<f64>)> = None;
                 for _ls in 0..12 {
                     let mut u_try = u_sub.clone();
                     for d in 0..n_dof {
@@ -2504,14 +2651,13 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                                 }
                             }
                             let r_try = r_try_sq.sqrt();
-                            if r_try.is_finite() {
-                                if r_try <= r0 * 1.02 || alpha <= (1.0 / 64.0) {
-                                    u_sub = u_try;
-                                    vm_sub = vm_try;
-                                    accepted = true;
-                                    break;
-                                }
-                                fallback_valid = Some((u_try, vm_try));
+                            if r_try.is_finite()
+                                && (r_try <= r0 * 1.02 || r_try <= 1e-4 * target_norm)
+                            {
+                                u_sub = u_try;
+                                vm_sub = vm_try;
+                                accepted = true;
+                                break;
                             }
                         }
                         Err(inv_err) => {
@@ -2521,13 +2667,10 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                     alpha *= 0.5;
                 }
                 if !accepted {
-                    if let Some((u_valid, vm_valid)) = fallback_valid {
-                        u_sub = u_valid;
-                        vm_sub = vm_valid;
-                    } else {
+                    if last_inv_err.is_some() {
                         inversion_blocked = true;
-                        break;
                     }
+                    break;
                 }
             }
 
@@ -2538,16 +2681,19 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                 d_lam = (d_lam * 1.5).min(lam_goal - lam_cur);
             } else if d_lam > min_d_lam * 1.01 {
                 d_lam *= 0.5;
-            } else if inversion_blocked {
+            } else if inversion_blocked || last_inv_err.is_some() {
                 return Err(last_inv_err.unwrap_or_else(|| {
                     "NLGEOM solver aborted: element inversion det(F) <= 1e-4 could not be prevented via backtracking line search".into()
                 }));
             } else {
-                u = u_sub;
-                final_vm = vm_sub;
-                lam_cur = lam;
+                // Do not silently advance with unconverged displacement state; stop sub-stepping honestly
                 all_converged = false;
+                break;
             }
+        }
+
+        if !all_converged {
+            break;
         }
 
         let mut step_max = 0.0_f64;

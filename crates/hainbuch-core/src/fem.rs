@@ -142,6 +142,8 @@ pub struct FemResult {
     pub elapsed_ms: f64,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<crate::fem_direct::FemQualityReport>,
 }
 
 /// Single natural vibration mode returned by [`run_modal_analysis`].
@@ -310,7 +312,12 @@ fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) ->
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
+        let denom_ab = d1 - d3;
+        let v = if denom_ab.abs() > 1e-30 {
+            (d1 / denom_ab).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let q = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
         let pq = sub(p, q);
         return dot(pq, pq);
@@ -323,20 +330,34 @@ fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) ->
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
+        let denom_ac = d2 - d6;
+        let w = if denom_ac.abs() > 1e-30 {
+            (d2 / denom_ac).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let q = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
         let pq = sub(p, q);
         return dot(pq, pq);
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let denom_bc = (d4 - d3) + (d5 - d6);
+        let w = if denom_bc.abs() > 1e-30 {
+            ((d4 - d3) / denom_bc).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let bc = sub(c, b);
         let q = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
         let pq = sub(p, q);
         return dot(pq, pq);
     }
-    let denom = 1.0 / (va + vb + vc);
+    let sum_bary = va + vb + vc;
+    if !sum_bary.is_finite() || sum_bary.abs() <= 1e-30 {
+        return dot(ap, ap).min(dot(bp, bp)).min(dot(cp, cp));
+    }
+    let denom = 1.0 / sum_bary;
     let v = vb * denom;
     let w = vc * denom;
     let q = [
@@ -633,33 +654,44 @@ pub(crate) fn solve_pcg_linear(
         return Err(0);
     }
 
+    // Validate CSR structure & finiteness for ALL matrix sizes (not just <= 3600)
+    for row in csr_cols {
+        for &(c, v) in row {
+            if c >= ndof || !v.is_finite() {
+                return Err(0);
+            }
+        }
+    }
+
     // Direct Sparse LDL^T SPD fast-path (RCM fill-in reordering + iterative refinement) for
-    // small/medium meshes (<= 3600 DOFs): rejects any non-finite matrix entry or indefinite pivot!
+    // small/medium meshes (<= 3600 DOFs): rejects any singular or indefinite pivot immediately!
     if ndof <= 3600 {
         let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
         for (r, row) in csr_cols.iter().enumerate() {
             for &(c, v) in row {
-                if !v.is_finite() {
-                    return Err(0);
-                }
                 if r <= c && v != 0.0 {
                     triplets.push((r, c, v));
                 }
             }
         }
-        let k_csc = crate::fem_direct::SparseSymCsc::from_triplets(ndof, &triplets);
+        let k_csc = match crate::fem_direct::SparseSymCsc::try_from_triplets(ndof, &triplets) {
+            Ok(m) => m,
+            Err(_) => return Err(0),
+        };
         match crate::fem_direct::solve_sparse_ldlt_spd(&k_csc, rhs) {
             Ok((u_direct, rel_res, _nnz)) => {
                 if rel_res.is_finite()
-                    && rel_res <= rel_tol.max(1e-8)
+                    && rel_res <= rel_tol
                     && u_direct.iter().all(|v| v.is_finite())
                 {
                     return Ok((u_direct, 1));
                 }
             }
-            Err(msg) if msg.contains("nicht positiv definit") => {
-                // Indefinite stiffness matrix (negative pivot): reject immediately rather than
-                // letting Jacobi-PCG attempt to solve an indefinite system.
+            Err(msg)
+                if msg.contains("nicht positiv definit")
+                    || msg.contains("Singulärer")
+                    || msg.contains("instabiler Pivot") =>
+            {
                 return Err(0);
             }
             Err(_) => {}
@@ -721,13 +753,32 @@ pub(crate) fn solve_pcg_linear(
             if !u.iter().all(|v| v.is_finite()) {
                 return Err(it);
             }
-            for v in &mut u {
-                *v *= rhs_norm;
+            let mut true_r_sq = 0.0_f64;
+            for i in 0..ndof {
+                let mut ku_i = 0.0;
+                for &(c, v) in &csr_cols[i] {
+                    ku_i += v * u[c];
+                }
+                let diff = rhs[i] * inv_rhs_norm - ku_i;
+                true_r_sq += diff * diff;
             }
-            if u.iter().all(|v| v.is_finite()) {
-                return Ok((u, it));
+            let true_rel = true_r_sq.sqrt();
+            if true_rel.is_finite() && true_rel <= rel_tol * 5.0 {
+                for v in &mut u {
+                    *v *= rhs_norm;
+                }
+                if u.iter().all(|v| v.is_finite()) {
+                    return Ok((u, it));
+                }
+                return Err(it);
             }
-            return Err(it);
+            for i in 0..ndof {
+                let mut ku_i = 0.0;
+                for &(c, v) in &csr_cols[i] {
+                    ku_i += v * u[c];
+                }
+                r[i] = rhs[i] * inv_rhs_norm - ku_i;
+            }
         }
         let mut rz_new = 0.0;
         for i in 0..ndof {
@@ -993,6 +1044,7 @@ fn fail_fem(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         errors: vec![error_msg.into()],
         warnings,
+        quality: None,
     }
 }
 
@@ -1234,8 +1286,27 @@ fn tet4_stiffness_and_b(pts: &[[f64; 3]; 4], dmat: &[[f64; 6]; 6]) -> Option<Tet
     ];
     let det6 = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
         + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    let norm2 = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let e12 = [
+        pts[2][0] - pts[1][0],
+        pts[2][1] - pts[1][1],
+        pts[2][2] - pts[1][2],
+    ];
+    let e13 = [
+        pts[3][0] - pts[1][0],
+        pts[3][1] - pts[1][1],
+        pts[3][2] - pts[1][2],
+    ];
+    let e23 = [
+        pts[3][0] - pts[2][0],
+        pts[3][1] - pts[2][1],
+        pts[3][2] - pts[2][2],
+    ];
+    let l_rms =
+        ((norm2(a) + norm2(b) + norm2(c) + norm2(e12) + norm2(e13) + norm2(e23)) / 6.0).sqrt();
+    let scale_floor = (1e-10 * l_rms * l_rms * l_rms).max(1e-300);
     let vol = det6.abs() / 6.0;
-    if !vol.is_finite() || vol < 1e-12 {
+    if !l_rms.is_finite() || l_rms <= 0.0 || !det6.is_finite() || det6.abs() <= scale_floor {
         return None;
     }
 
@@ -1698,9 +1769,11 @@ fn run_conformal_tet4_gmsh(
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
                 ) {
-                    let idx = node_coords.len();
-                    id_to_idx.insert(id, idx);
-                    node_coords.push([x, y, z]);
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        let idx = node_coords.len();
+                        id_to_idx.insert(id, idx);
+                        node_coords.push([x, y, z]);
+                    }
                 }
             }
         } else if section == "elems" {
@@ -1986,7 +2059,22 @@ fn run_conformal_tet4_gmsh(
             rhs[i] = 0.0;
             inv_diag[i] = 1.0;
         } else {
-            let diag = rows[i].get(&i).copied().unwrap_or(1.0).max(1e-9);
+            let diag = rows[i].get(&i).copied().unwrap_or(0.0);
+            if !diag.is_finite() || diag <= 0.0 {
+                return Ok(fail_fem(
+                    FemStatus::NotConverged,
+                    "Conformal Tet4 (Gmsh)",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    format!(
+                        "Ungültige Steifigkeitsdiagonale (diag={diag:.3e}) an Freiheitsgrad {i}."
+                    ),
+                    warnings,
+                ));
+            }
             inv_diag[i] = 1.0 / diag;
             let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
             entries.sort_unstable_by_key(|&(c, _)| c);
@@ -2030,10 +2118,12 @@ fn run_conformal_tet4_gmsh(
     // Volume-weighted 6-component stress-tensor averaging at nodes before computing Von-Mises
     let mut node_sig_sum = vec![[0.0_f64; 6]; num_nodes];
     let mut node_sig_w = vec![0.0_f64; num_nodes];
+    let mut elem_vm_vec = Vec::with_capacity(tets.len());
     let mut max_elem_vm = 0.0_f64;
     let mut reaction_force_n = [0.0_f64; 3];
     for (ti, tet) in tets.iter().enumerate() {
         let Some((bmat, vol)) = elem_b[ti] else {
+            elem_vm_vec.push(0.0);
             continue;
         };
         let mut ue = [0.0_f64; 12];
@@ -2072,6 +2162,7 @@ fn run_conformal_tet4_gmsh(
             }
         }
         let vm = von_mises_from_tensor(&sig);
+        elem_vm_vec.push(vm);
         if vm > max_elem_vm {
             max_elem_vm = vm;
         }
@@ -2134,6 +2225,16 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
+    if equilibrium_error_rel > 0.05 {
+        warnings.push(format!(
+            "Statisches Gleichgewicht weicht um {:.2}% ab (Reaktion vs. Last).",
+            equilibrium_error_rel * 100.0
+        ));
+    }
+    let quality =
+        crate::fem_direct::compute_tet4_quality_and_zz_error(&node_coords, &tets, &elem_vm_vec);
+    warnings.extend(quality.warnings.iter().cloned());
+
     let min_safety_factor =
         if max_vm.is_finite() && max_vm > 0.0 && sy_mpa.is_finite() && sy_mpa > 0.0 {
             (sy_mpa / max_vm).min(999.0)
@@ -2166,6 +2267,7 @@ fn run_conformal_tet4_gmsh(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         errors: Vec::new(),
         warnings,
+        quality: Some(quality),
     })
 }
 
@@ -2234,7 +2336,19 @@ fn tet10_stiffness_and_gp(
         let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
             - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
             + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
-        if !det.is_finite() || det.abs() < 1e-14 {
+        let j_frob = (jac[0][0] * jac[0][0]
+            + jac[0][1] * jac[0][1]
+            + jac[0][2] * jac[0][2]
+            + jac[1][0] * jac[1][0]
+            + jac[1][1] * jac[1][1]
+            + jac[1][2] * jac[1][2]
+            + jac[2][0] * jac[2][0]
+            + jac[2][1] * jac[2][1]
+            + jac[2][2] * jac[2][2])
+            .sqrt();
+        let j_scale = (j_frob / 3.0_f64.sqrt()).powi(3);
+        let det_floor = (1e-11 * j_scale).max(1e-300);
+        if !det.is_finite() || !j_scale.is_finite() || j_scale <= 0.0 || det.abs() <= det_floor {
             return None;
         }
         if g_idx == 0 {
@@ -2364,9 +2478,11 @@ fn run_conformal_tet10_gmsh(
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
                 ) {
-                    let idx = node_coords.len();
-                    id_to_idx.insert(id, idx);
-                    node_coords.push([x, y, z]);
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        let idx = node_coords.len();
+                        id_to_idx.insert(id, idx);
+                        node_coords.push([x, y, z]);
+                    }
                 }
             }
         } else if section == "elems" {
@@ -2713,7 +2829,20 @@ fn run_conformal_tet10_gmsh(
             rhs[i] = 0.0;
             inv_diag[i] = 1.0;
         } else {
-            let diag = rows[i].get(&i).copied().unwrap_or(1.0).max(1e-9);
+            let diag = rows[i].get(&i).copied().unwrap_or(0.0);
+            if !diag.is_finite() || diag <= 0.0 {
+                return Ok(fail_fem(
+                    FemStatus::NotConverged,
+                    "Conformal Tet10 (Gmsh)",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    format!("Ungültige Tet10-Steifigkeitsdiagonale (diag={diag:.3e}) an Freiheitsgrad {i}."),
+                    warnings,
+                ));
+            }
             inv_diag[i] = 1.0 / diag;
             let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
             entries.sort_unstable_by_key(|&(c, _)| c);
@@ -2893,6 +3022,17 @@ fn run_conformal_tet10_gmsh(
             0.0
         };
 
+    let corner_tets: Vec<[usize; 4]> = tets.iter().map(|t| [t[0], t[1], t[2], t[3]]).collect();
+    let quality =
+        crate::fem_direct::compute_tet4_quality_and_zz_error(&node_coords, &corner_tets, &[]);
+    warnings.extend(quality.warnings.iter().cloned());
+    if equilibrium_error_rel > 0.05 {
+        warnings.push(format!(
+            "Statisches Gleichgewicht (Tet10) weicht um {:.2}% ab.",
+            equilibrium_error_rel * 100.0
+        ));
+    }
+
     Ok(FemResult {
         status: FemStatus::Valid,
         mesher_used: format!(
@@ -2918,6 +3058,7 @@ fn run_conformal_tet10_gmsh(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         errors: Vec::new(),
         warnings,
+        quality: Some(quality),
     })
 }
 
@@ -3486,25 +3627,31 @@ pub fn run_fem_analysis(
     }
 
     // Convert sparse rows to compact CSR vectors & extract Jacobi preconditioner
+    let mut elim_dof = vec![false; ndof];
+    for i in 0..ndof {
+        if fixed_dof[i] || rows[i].is_empty() {
+            elim_dof[i] = true;
+        } else {
+            let diag = rows[i].get(&i).copied().unwrap_or(0.0);
+            if !diag.is_finite() || diag <= 1e-12 {
+                elim_dof[i] = true;
+            }
+        }
+    }
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     for i in 0..ndof {
-        if fixed_dof[i] || rows[i].is_empty() {
+        if elim_dof[i] {
             csr_cols.push(vec![(i, 1.0)]);
             rhs[i] = 0.0;
             inv_diag[i] = 1.0;
         } else {
-            let diag = rows[i].get(&i).copied().unwrap_or(0.0);
-            if !diag.is_finite() || diag <= 1e-12 {
-                csr_cols.push(vec![(i, 1.0)]);
-                rhs[i] = 0.0;
-                inv_diag[i] = 1.0;
-            } else {
-                inv_diag[i] = 1.0 / diag;
-                let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
-                entries.sort_unstable_by_key(|&(c, _)| c);
-                csr_cols.push(entries);
-            }
+            let diag = rows[i].get(&i).copied().unwrap_or(1.0);
+            inv_diag[i] = 1.0 / diag;
+            let mut entries: Vec<(usize, f64)> =
+                rows[i].drain().filter(|&(c, _)| !elim_dof[c]).collect();
+            entries.sort_unstable_by_key(|&(c, _)| c);
+            csr_cols.push(entries);
         }
     }
 
@@ -3743,6 +3890,7 @@ pub fn run_fem_analysis(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         errors: Vec::new(),
         warnings,
+        quality: None,
     }
 }
 
@@ -4061,19 +4209,32 @@ fn finalize_modal_csr(
     fixed_dof: &[bool],
     mass_diag: &mut [f64],
 ) -> ModalCsrMatrix {
+    let mut elim_dof = vec![false; ndof];
+    for i in 0..ndof {
+        let diag = rows[i].get(&i).copied().unwrap_or(0.0);
+        if fixed_dof[i]
+            || rows[i].is_empty()
+            || !mass_diag[i].is_finite()
+            || mass_diag[i] <= 1e-24
+            || !diag.is_finite()
+            || diag <= 0.0
+        {
+            elim_dof[i] = true;
+            mass_diag[i] = 0.0;
+        }
+    }
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     let mut free_dofs = Vec::new();
     for i in 0..ndof {
-        if fixed_dof[i] || rows[i].is_empty() || !mass_diag[i].is_finite() || mass_diag[i] <= 1e-24
-        {
+        if elim_dof[i] {
             csr_cols.push(vec![(i, 1.0)]);
             inv_diag[i] = 1.0;
-            mass_diag[i] = 0.0;
         } else {
-            let diag = rows[i].get(&i).copied().unwrap_or(1.0).max(1e-9);
+            let diag = rows[i].get(&i).copied().unwrap_or(1.0);
             inv_diag[i] = 1.0 / diag;
-            let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
+            let mut entries: Vec<(usize, f64)> =
+                rows[i].drain().filter(|&(c, _)| !elim_dof[c]).collect();
             entries.sort_unstable_by_key(|&(c, _)| c);
             csr_cols.push(entries);
             free_dofs.push(i);
@@ -4133,9 +4294,11 @@ fn assemble_modal_tet10(
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
                 ) {
-                    let idx = node_coords.len();
-                    id_to_idx.insert(id, idx);
-                    node_coords.push([x, y, z]);
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        let idx = node_coords.len();
+                        id_to_idx.insert(id, idx);
+                        node_coords.push([x, y, z]);
+                    }
                 }
             }
         } else if section == "elems" {
@@ -4404,9 +4567,11 @@ fn assemble_modal_tet4(
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
                 ) {
-                    let idx = node_coords.len();
-                    id_to_idx.insert(id, idx);
-                    node_coords.push([x, y, z]);
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        let idx = node_coords.len();
+                        id_to_idx.insert(id, idx);
+                        node_coords.push([x, y, z]);
+                    }
                 }
             }
         } else if section == "elems" {
@@ -5053,8 +5218,44 @@ pub fn run_modal_analysis(
     }
 
     let k = k_req.min(n_free);
-    let q = (k + 4).min(2 * k).min(n_free);
+    let q = (k + 6).min(2 * k + 4).min(n_free);
     let warnings = asm.warnings;
+
+    let cached_ldlt: Option<(
+        crate::fem_direct::SparseSymCsc,
+        crate::fem_direct::SparseLdltFactor,
+    )> = if ndof <= 3600 {
+        let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
+        let mut ok_triplets = true;
+        for (r, row) in asm.csr_cols.iter().enumerate() {
+            for &(c, v) in row {
+                if !v.is_finite() || c >= ndof {
+                    ok_triplets = false;
+                    break;
+                }
+                if r <= c && v != 0.0 {
+                    triplets.push((r, c, v));
+                }
+            }
+            if !ok_triplets {
+                break;
+            }
+        }
+        if ok_triplets {
+            crate::fem_direct::SparseSymCsc::try_from_triplets(ndof, &triplets)
+                .ok()
+                .and_then(|k_csc| {
+                    crate::fem_direct::SparseLdltFactor::factorize(&k_csc)
+                        .ok()
+                        .filter(|f| f.is_spd())
+                        .map(|f| (k_csc, f))
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let m_dot = |a: &[f64], b: &[f64]| -> f64 {
         let mut s = 0.0;
@@ -5215,15 +5416,37 @@ pub fn run_modal_analysis(
             for &i in &asm.free_dofs {
                 rhs[i] = asm.mass_diag[i] * v[i];
             }
-            let Some(y) = solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters)
-            else {
-                return fail_modal(
-                    FemStatus::NotConverged,
-                    asm.mesher_used,
-                    t0,
-                    warnings,
-                    "PCG-Loesung waehrend der Modalanalyse (K y = M v) fehlgeschlagen.",
-                );
+            let y = if let Some((ref k_csc, ref factor)) = cached_ldlt {
+                let mut sol = factor.solve(&rhs);
+                let ku = k_csc.matvec(&sol);
+                let r1: Vec<f64> = rhs.iter().zip(&ku).map(|(a, b)| a - b).collect();
+                let d1 = factor.solve(&r1);
+                for (a, b) in sol.iter_mut().zip(&d1) {
+                    *a += *b;
+                }
+                if sol.iter().any(|x| !x.is_finite()) {
+                    return fail_modal(
+                        FemStatus::NotConverged,
+                        asm.mesher_used,
+                        t0,
+                        warnings,
+                        "LDL^T-Loesung waehrend der Modalanalyse (K y = M v) ergab NaN/Inf.",
+                    );
+                }
+                sol
+            } else {
+                let Some(y) =
+                    solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters)
+                else {
+                    return fail_modal(
+                        FemStatus::NotConverged,
+                        asm.mesher_used,
+                        t0,
+                        warnings,
+                        "PCG-Loesung waehrend der Modalanalyse (K y = M v) fehlgeschlagen.",
+                    );
+                };
+                y
             };
             y_vecs.push(y);
         }
@@ -5287,10 +5510,16 @@ pub fn run_modal_analysis(
 
         // Check relative eigenvalue convergence on the lowest `k` modes
         let mut max_rel_change = 0.0_f64;
+        let mut all_positive = true;
         for j in 0..k {
-            let lam = lambdas[j].max(0.0);
+            let lam = lambdas[j];
+            if !lam.is_finite() || lam <= 0.0 {
+                all_positive = false;
+                max_rel_change = f64::INFINITY;
+                continue;
+            }
             let prev = prev_lambdas[j];
-            if prev.is_finite() {
+            if prev.is_finite() && prev > 0.0 {
                 let rel = (lam - prev).abs() / lam.max(1e-12);
                 max_rel_change = max_rel_change.max(rel);
             } else {
@@ -5299,7 +5528,7 @@ pub fn run_modal_analysis(
             prev_lambdas[j] = lam;
         }
         final_lambdas = lambdas;
-        if iter >= 2 && max_rel_change < 1e-4 {
+        if all_positive && iter >= 2 && max_rel_change < 1e-4 {
             converged = true;
             break;
         }
@@ -5452,17 +5681,9 @@ pub(crate) fn build_conformal_tet4_for_multiphysics(
                                 id_to_idx.get(&c),
                                 id_to_idx.get(&d),
                             ) {
-                                let p0 = raw_nodes[ia];
-                                let p1 = raw_nodes[ib];
-                                let p2 = raw_nodes[ic];
-                                let p3 = raw_nodes[id_];
-                                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                                let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
-                                let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
-                                    + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
-                                    + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
-                                if det.is_finite() && det.abs() >= 1e-12 {
+                                let pts =
+                                    [raw_nodes[ia], raw_nodes[ib], raw_nodes[ic], raw_nodes[id_]];
+                                if crate::fem_physics::tet4_vol_and_grads(pts).is_some() {
                                     raw_tets.push([ia, ib, ic, id_]);
                                 }
                             }
@@ -5622,10 +5843,11 @@ pub fn run_buckling_analysis(
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Buckling force_n components must all be finite".into());
     }
-    let force_mag =
-        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
-    if force_mag < 1e-12 {
-        return Err("Buckling force_n magnitude must be non-zero".into());
+    let force_mag = config.force_n[0]
+        .hypot(config.force_n[1])
+        .hypot(config.force_n[2]);
+    if !force_mag.is_finite() || force_mag < 1e-12 || force_mag > 1e12 {
+        return Err("Buckling force_n magnitude must be finite, non-zero, and <= 1e12 N".into());
     }
 
     let (nodes, tets, clmax) =
@@ -5738,8 +5960,12 @@ pub fn run_thermomechanical_analysis(
         );
     }
 
-    let force_mag =
-        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
+    let force_mag = config.force_n[0]
+        .hypot(config.force_n[1])
+        .hypot(config.force_n[2]);
+    if !force_mag.is_finite() || force_mag > 1e12 {
+        return Err("Thermo-mechanical force_n magnitude must be finite and <= 1e12 N".into());
+    }
     let nodal_forces_n = if force_mag > 1e-12 {
         let inv_n = 1.0 / (hot_load_nodes.len() as f64);
         hot_load_nodes
@@ -5803,13 +6029,19 @@ pub fn run_elastoplastic_analysis(
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Elastoplastic force_n components must all be finite".into());
     }
-    let force_mag =
-        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
-    if force_mag < 1e-12 {
-        return Err("Elastoplastic force_n magnitude must be non-zero".into());
+    let force_mag = config.force_n[0]
+        .hypot(config.force_n[1])
+        .hypot(config.force_n[2]);
+    if !force_mag.is_finite() || force_mag < 1e-12 || force_mag > 1e12 {
+        return Err(
+            "Elastoplastic force_n magnitude must be finite, non-zero, and <= 1e12 N".into(),
+        );
     }
-    if !tangent_modulus_mpa.is_finite() || tangent_modulus_mpa <= 0.0 {
-        return Err("tangent_modulus_mpa must be finite and > 0".into());
+    if !tangent_modulus_mpa.is_finite()
+        || tangent_modulus_mpa < 0.0
+        || tangent_modulus_mpa >= 0.99 * config.material.youngs_modulus_mpa()
+    {
+        return Err("tangent_modulus_mpa must be finite and in [0, 0.99 * E)".into());
     }
 
     let (nodes, tets, clmax) =
@@ -5884,6 +6116,15 @@ pub fn run_multibody_contact_analysis(
 ) -> Result<crate::fem_physics::MultiBodyContactResult, String> {
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Multi-body contact force_n components must all be finite".into());
+    }
+    let force_mag = config.force_n[0]
+        .hypot(config.force_n[1])
+        .hypot(config.force_n[2]);
+    if !force_mag.is_finite() || force_mag > 1e12 {
+        return Err("Multi-body contact force_n magnitude must be finite and <= 1e12 N".into());
+    }
+    if !contact_tolerance_mm.is_finite() || contact_tolerance_mm <= 0.0 {
+        return Err("contact_tolerance_mm must be finite and > 0".into());
     }
     if !bolt_pretension_n.is_finite() || bolt_pretension_n < 0.0 {
         return Err("bolt_pretension_n must be finite and >= 0".into());
@@ -5965,10 +6206,11 @@ pub fn run_nlgeom_analysis(
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("NLGEOM force_n components must all be finite".into());
     }
-    let force_mag =
-        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
-    if force_mag < 1e-12 {
-        return Err("NLGEOM force_n magnitude must be non-zero".into());
+    let force_mag = config.force_n[0]
+        .hypot(config.force_n[1])
+        .hypot(config.force_n[2]);
+    if !force_mag.is_finite() || force_mag < 1e-12 || force_mag > 1e12 {
+        return Err("NLGEOM force_n magnitude must be finite, non-zero, and <= 1e12 N".into());
     }
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
@@ -6040,6 +6282,18 @@ pub fn run_nbody_assembly_contact_analysis(
     }
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("N-body contact force_n components must all be finite".into());
+    }
+    let force_mag = config.force_n[0]
+        .hypot(config.force_n[1])
+        .hypot(config.force_n[2]);
+    if !force_mag.is_finite() || force_mag > 1e12 {
+        return Err("N-body contact force_n magnitude must be finite and <= 1e12 N".into());
+    }
+    if !contact_tolerance_mm.is_finite() || contact_tolerance_mm <= 0.0 {
+        return Err("contact_tolerance_mm must be finite and > 0".into());
+    }
+    if !bolt_pretension_n.is_finite() || bolt_pretension_n < 0.0 {
+        return Err("bolt_pretension_n must be finite and >= 0".into());
     }
 
     let mut bodies = Vec::with_capacity(n_parts);

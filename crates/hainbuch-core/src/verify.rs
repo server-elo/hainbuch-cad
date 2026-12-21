@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static VERIFY_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CheckStatus {
     Pass,
     Warn,
+    NotVerified,
     Fail,
 }
 
@@ -227,6 +228,8 @@ pub struct EngineeringVerificationReport {
     pub verdict: CheckStatus,
     pub passed_count: usize,
     pub warn_count: usize,
+    #[serde(default)]
+    pub not_verified_count: usize,
     pub failed_count: usize,
     pub model_fingerprint_sha256: String,
     pub volume_mm3: f64,
@@ -519,10 +522,10 @@ pub fn verify_part_engineering(
             checks.push(VerificationCheckResult {
                 category: "Balancing".into(),
                 name: format!("ISO 1940-1 Rotor Balance ({} @ {:.0} rpm)", target_grade.label(), rpm),
-                status: if bal.passed {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
+                status: match bal.status {
+                    crate::metrology::MetrologyStatus::Pass => CheckStatus::Pass,
+                    crate::metrology::MetrologyStatus::NotVerified => CheckStatus::NotVerified,
+                    crate::metrology::MetrologyStatus::Fail => CheckStatus::Fail,
                 },
                 actual: format!(
                     "G={:.3} mm/s (G_dyn={:.3}, {}), e={:.2} +/- {:.2} um, U={:.2} g*mm",
@@ -561,10 +564,10 @@ pub fn verify_part_engineering(
             checks.push(VerificationCheckResult {
                 category: "Balancing".into(),
                 name: "ISO 1940-1 Rotor Balance".into(),
-                status: CheckStatus::Fail,
+                status: CheckStatus::NotVerified,
                 actual: format!("rpm={rpm}"),
                 expected: "finite rpm > 0".into(),
-                margin: "invalid input".into(),
+                margin: "NOT_VERIFIED".into(),
                 detail: "spec.balancing_rpm must be finite and strictly positive".into(),
             });
         }
@@ -609,10 +612,10 @@ pub fn verify_part_engineering(
                         item.note.as_str()
                     }
                 ),
-                status: if item.passed {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
+                status: match item.status {
+                    crate::metrology::MetrologyStatus::Pass => CheckStatus::Pass,
+                    crate::metrology::MetrologyStatus::NotVerified => CheckStatus::NotVerified,
+                    crate::metrology::MetrologyStatus::Fail => CheckStatus::Fail,
                 },
                 actual: if item.status == crate::metrology::MetrologyStatus::NotVerified {
                     "NOT_VERIFIED (no measurable B-Rep face)".to_string()
@@ -1480,12 +1483,18 @@ fn finalize_report(
         .iter()
         .filter(|c| c.status == CheckStatus::Warn)
         .count();
+    let not_verified_count = checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::NotVerified)
+        .count();
     let failed_count = checks
         .iter()
         .filter(|c| c.status == CheckStatus::Fail)
         .count();
     let verdict = if failed_count > 0 {
         CheckStatus::Fail
+    } else if not_verified_count > 0 {
+        CheckStatus::NotVerified
     } else if warn_count > 0 {
         CheckStatus::Warn
     } else {
@@ -1496,6 +1505,7 @@ fn finalize_report(
         verdict,
         passed_count,
         warn_count,
+        not_verified_count,
         failed_count,
         model_fingerprint_sha256: fingerprint,
         volume_mm3,
@@ -2399,6 +2409,53 @@ mod tests {
                 .any(|c| c.category == "GD&T" && c.status == CheckStatus::Fail),
             "{:?}",
             ecc_rep.checks
+        );
+
+        // 3. Unverifiable GD&T (bore hint on solid shaft with NO bore) and invalid rpm = 0
+        //    must propagate CheckStatus::NotVerified all the way to report.verdict!
+        let mut nv_doc = PartDocument::empty("SolidShaftNoBore");
+        let mut sk_nv = hainbuch_sketch::Sketch2D::new();
+        sk_nv.add_circle(0.0, 0.0, 30.0, false);
+        let s_nv = nv_doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_nv,
+            },
+        );
+        nv_doc.push_feature(
+            "Shaft",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s_nv,
+                depth_mm: 50.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        nv_doc.pmi_gdt.push(crate::drawing::GdtCallout {
+            symbol: crate::drawing::GdtSymbol::Runout,
+            tolerance_mm: 0.02,
+            datum: "A".into(),
+            note: "Zentralbohrung Ø20".into(),
+        });
+        let nv_spec = EngineeringSpec {
+            balancing_rpm: Some(0.0),
+            verify_pmi_gdt: true,
+            ..EngineeringSpec::default()
+        };
+        let nv_rep = verify_part_engineering(&nv_doc, &nv_spec, 0.15);
+        assert_eq!(
+            nv_rep.verdict,
+            CheckStatus::NotVerified,
+            "Unverifiable checks without hard failures must yield CheckStatus::NotVerified: {:?}",
+            nv_rep.checks
+        );
+        assert!(nv_rep.not_verified_count >= 2);
+        assert_eq!(nv_rep.failed_count, 0);
+        assert_eq!(
+            serde_json::to_value(nv_rep.verdict).unwrap(),
+            serde_json::json!("NOT_VERIFIED")
         );
     }
 }

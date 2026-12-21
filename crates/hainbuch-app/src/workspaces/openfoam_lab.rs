@@ -672,25 +672,32 @@ pub fn ui_openfoam_lab(
                 }
                 if let Some(ref solve) = state.last_solve_result {
                     ui.add_space(6.0);
-                    let col = if solve.converged {
-                        CAD_GREEN
-                    } else {
-                        HAINBUCH_RED
+                    let (status_lbl, col) = match solve.convergence_status {
+                        hainbuch_core::openfoam::OpenFoamConvergenceStatus::Converged => {
+                            ("KONVERGIERT (OK)", CAD_GREEN)
+                        }
+                        hainbuch_core::openfoam::OpenFoamConvergenceStatus::NotConverged => {
+                            ("BEENDET, NICHT KONVERGIERT (WARN)", CAD_AMBER)
+                        }
+                        hainbuch_core::openfoam::OpenFoamConvergenceStatus::Failed => {
+                            ("FEHLGESCHLAGEN (FAIL)", HAINBUCH_RED)
+                        }
                     };
                     ui.colored_label(
                         col,
                         RichText::new(format!(
-                            "Live-CFD: {} | Exit {} | {:.1} s",
-                            if solve.converged {
-                                "KONVERGIERT (OK)"
-                            } else {
-                                "NICHT KONVERGIERT (FAIL)"
-                            },
-                            solve.exit_code,
-                            solve.elapsed_s
+                            "Live-CFD: {status_lbl} | Iter {} | Exit {} | {:.1} s",
+                            solve.iterations, solve.exit_code, solve.elapsed_s
                         ))
                         .strong(),
                     );
+                    if !solve.termination_reason.is_empty() {
+                        ui.label(
+                            RichText::new(sanitize_ui_text(&solve.termination_reason))
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                    }
                     if let Some(dp) = solve.pressure_drop_bar {
                         ui.label(format!("Simulierter Druckverlust: {dp:.3} bar"));
                     }

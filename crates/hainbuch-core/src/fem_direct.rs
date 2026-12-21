@@ -18,6 +18,24 @@ pub struct SparseSymCsc {
 }
 
 impl SparseSymCsc {
+    /// Validates triplets and builds a symmetric upper-triangular CSC matrix, rejecting
+    /// out-of-bounds indices or non-finite (`NaN`/`Inf`) stiffness entries.
+    pub fn try_from_triplets(n: usize, triplets: &[(usize, usize, f64)]) -> Result<Self, String> {
+        for &(r0, c0, v) in triplets {
+            if r0 >= n || c0 >= n {
+                return Err(format!(
+                    "Ungültiger Matrix-Triplet-Index ({r0}, {c0}) außerhalb 0..{n}"
+                ));
+            }
+            if !v.is_finite() {
+                return Err(format!(
+                    "Nicht-endlicher Matrixeintrag ({r0}, {c0}) = {v} in SparseSymCsc"
+                ));
+            }
+        }
+        Ok(Self::from_triplets(n, triplets))
+    }
+
     /// Builds a symmetric upper-triangular CSC matrix from COO triplets `(row, col, val)`,
     /// automatically summing duplicate entries and mirroring lower-triangle inputs into `row <= col`.
     pub fn from_triplets(n: usize, triplets: &[(usize, usize, f64)]) -> Self {
@@ -201,6 +219,7 @@ pub struct SparseLdltFactor {
     pub nnz_l: usize,
     pub min_pivot: f64,
     pub max_pivot: f64,
+    pub max_diag: f64,
 }
 
 impl SparseLdltFactor {
@@ -259,6 +278,18 @@ impl SparseLdltFactor {
 
         let mut min_pivot = f64::INFINITY;
         let mut max_pivot = 0.0_f64;
+        let mut max_diag = 0.0_f64;
+        for k in 0..n {
+            for p in ap.col_ptr[k]..ap.col_ptr[k + 1] {
+                if ap.row_idx[p] == k {
+                    let av = ap.values[p].abs();
+                    if av.is_finite() {
+                        max_diag = max_diag.max(av);
+                    }
+                }
+            }
+        }
+        let pivot_floor = (1e-13 * max_diag).max(1e-30);
 
         for k in 0..n {
             y[k] = 0.0;
@@ -301,9 +332,9 @@ impl SparseLdltFactor {
                 next_pos[i] = p_end + 1;
             }
 
-            if !dk.is_finite() || dk.abs() < 1e-18 {
+            if !dk.is_finite() || dk.abs() <= pivot_floor {
                 return Err(format!(
-                    "Singulärer oder numerisch instabiler Pivot in Sparse LDL^T bei Zeile {k} (d={dk:.3e}) - bitte Lagerung prüfen"
+                    "Singulärer oder numerisch instabiler Pivot in Sparse LDL^T bei Zeile {k} (d={dk:.3e}, floor={pivot_floor:.3e}) - bitte Lagerung prüfen"
                 ));
             }
             d[k] = dk;
@@ -322,6 +353,7 @@ impl SparseLdltFactor {
             nnz_l,
             min_pivot,
             max_pivot,
+            max_diag,
         })
     }
 
@@ -364,14 +396,15 @@ impl SparseLdltFactor {
         }
         x
     }
-    /// Returns `true` iff every diagonal pivot `D[k]` is strictly positive (`K` is SPD).
+    /// Returns `true` iff every diagonal pivot `D[k]` is strictly positive above scale-relative floor (`K` is SPD).
     pub fn is_spd(&self) -> bool {
-        self.d.iter().all(|&dk| dk.is_finite() && dk > 1e-18)
+        let floor = (1e-13 * self.max_diag).max(1e-30);
+        self.d.iter().all(|&dk| dk.is_finite() && dk > floor)
     }
 }
 
 /// Solves a strictly symmetric positive-definite (SPD) sparse system `K * u = f` via RCM-ordered
-/// Sparse $LDL^T$, rejecting indefinite matrices (negative pivots) before solving.
+/// Sparse $LDL^T$, rejecting indefinite matrices (negative pivots) and ill-conditioned non-converged solves.
 pub fn solve_sparse_ldlt_spd(
     k: &SparseSymCsc,
     rhs: &[f64],
@@ -415,8 +448,10 @@ pub fn solve_sparse_ldlt_spd(
     } else {
         r_sq.sqrt()
     };
-    if !rel_res.is_finite() {
-        return Err("Nicht-endlicher relativer Residuenfehler in Sparse LDL^T".into());
+    if !rel_res.is_finite() || rel_res > 1e-4 {
+        return Err(format!(
+            "Sparse LDL^T Residuenfehler zu groß (rel_res={rel_res:.3e} > 1e-4) - Matrix schlecht konditioniert oder unzureichend gelagert"
+        ));
     }
     Ok((u, rel_res, factor.nnz_l))
 }
@@ -459,8 +494,10 @@ pub fn solve_sparse_ldlt(k: &SparseSymCsc, rhs: &[f64]) -> Result<(Vec<f64>, f64
     } else {
         r_sq.sqrt()
     };
-    if !rel_res.is_finite() {
-        return Err("Nicht-endlicher relativer Residuenfehler in Sparse LDL^T".into());
+    if !rel_res.is_finite() || rel_res > 1e-4 {
+        return Err(format!(
+            "Sparse LDL^T Residuenfehler zu groß (rel_res={rel_res:.3e} > 1e-4) - Matrix schlecht konditioniert"
+        ));
     }
     Ok((u, rel_res, factor.nnz_l))
 }
@@ -504,13 +541,30 @@ pub fn solve_modal_shift_invert_ldlt(
         })
         .collect();
 
+    let max_mass = active_dofs
+        .iter()
+        .map(|&i| mass_diag[i])
+        .fold(0.0_f64, f64::max)
+        .max(1e-30);
     let m_orthonormalize_prune = |vecs: &mut Vec<Vec<f64>>| {
         let mut kept: Vec<Vec<f64>> = Vec::with_capacity(vecs.len());
         let mut rescue_seed = 0usize;
         for mut v in vecs.drain(..) {
             for (i, val) in v.iter_mut().enumerate() {
-                if mass_diag[i] <= 1e-24 {
+                if mass_diag[i] <= 1e-24 || !val.is_finite() {
                     *val = 0.0;
+                }
+            }
+            // Pre-normalize by Euclidean inf-norm so stiff/high-frequency modes (1/omega^4 < 1e-24)
+            // never underflow the M-norm cutoff during shift-and-invert iteration!
+            let max_abs = active_dofs
+                .iter()
+                .map(|&i| v[i].abs())
+                .fold(0.0_f64, f64::max);
+            if max_abs > 0.0 && max_abs.is_finite() {
+                let inv_max = 1.0 / max_abs;
+                for &i in &active_dofs {
+                    v[i] *= inv_max;
                 }
             }
             for attempt in 0..2 {
@@ -530,7 +584,8 @@ pub fn solve_modal_shift_invert_ldlt(
                 for &i in &active_dofs {
                     norm2 += v[i] * mass_diag[i] * v[i];
                 }
-                if norm2.is_finite() && norm2 > 1e-24 {
+                let norm_floor = (1e-26 * max_mass).max(1e-300);
+                if norm2.is_finite() && norm2 > norm_floor {
                     let inv_norm = 1.0 / norm2.sqrt();
                     for &i in &active_dofs {
                         v[i] *= inv_norm;
@@ -555,8 +610,9 @@ pub fn solve_modal_shift_invert_ldlt(
         return Err("Modal-Unterraumbasis kollabiert (keine freien Massenmoden)".into());
     }
 
-    // Subspace inverse iteration: Z = K^{-1} (M * V)
-    for _iter in 0..18 {
+    // Subspace inverse iteration: Z = K^{-1} (M * V), with Rayleigh-Ritz convergence check
+    let mut prev_omegas: Vec<f64> = Vec::new();
+    for iter in 0..28 {
         for v in &mut basis {
             let rhs: Vec<f64> = (0..n)
                 .map(|i| {
@@ -572,6 +628,27 @@ pub fn solve_modal_shift_invert_ldlt(
         m_orthonormalize_prune(&mut basis);
         if basis.is_empty() {
             return Err("Modal-Unterraum nach Inversiteration leer".into());
+        }
+        if iter >= 5 && iter % 3 == 2 {
+            let diag_ests: Vec<f64> = basis
+                .iter()
+                .map(|v| {
+                    let kv_v = k.matvec(v);
+                    v.iter().zip(&kv_v).map(|(a, b)| a * b).sum::<f64>()
+                })
+                .collect();
+            let mut sorted = diag_ests;
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            sorted.truncate(m);
+            if prev_omegas.len() == sorted.len()
+                && prev_omegas
+                    .iter()
+                    .zip(&sorted)
+                    .all(|(p, c)| (*c - *p).abs() <= 1e-6 * p.abs().max(1.0))
+            {
+                break;
+            }
+            prev_omegas = sorted;
         }
     }
 
@@ -590,18 +667,24 @@ pub fn solve_modal_shift_invert_ldlt(
         }
     }
 
-    // Cyclic Jacobi diagonalization on the tiny (eff_dim x eff_dim) projected stiffness matrix
+    // Scale-relative Cyclic Jacobi diagonalization on the tiny (eff_dim x eff_dim) projected stiffness matrix
+    let kr_scale = (0..eff_dim)
+        .map(|i| kr[i][i].abs())
+        .fold(0.0_f64, f64::max)
+        .max(1e-30);
+    let jacobi_skip = 1e-15 * kr_scale;
+    let jacobi_done = 1e-12 * kr_scale;
     let mut q = vec![vec![0.0_f64; eff_dim]; eff_dim];
     for (i, row) in q.iter_mut().enumerate().take(eff_dim) {
         row[i] = 1.0;
     }
-    for _sweep in 0..40 {
+    for _sweep in 0..60 {
         let mut max_off = 0.0_f64;
         for p in 0..eff_dim {
             for r in (p + 1)..eff_dim {
                 let apq = kr[p][r];
                 max_off = max_off.max(apq.abs());
-                if apq.abs() < 1e-15 {
+                if apq.abs() < jacobi_skip {
                     continue;
                 }
                 let tau = (kr[r][r] - kr[p][p]) / (2.0 * apq);
@@ -634,7 +717,7 @@ pub fn solve_modal_shift_invert_ldlt(
                 }
             }
         }
-        if max_off < 1e-13 {
+        if max_off < jacobi_done {
             break;
         }
     }
@@ -953,13 +1036,306 @@ pub struct FemQualityReport {
     pub min_scaled_jacobian: f64,
     pub mean_scaled_jacobian: f64,
     pub max_aspect_ratio: f64,
+    #[serde(default)]
+    pub min_dihedral_deg: f64,
+    #[serde(default)]
+    pub inverted_elements: usize,
     pub degenerate_elements: usize,
     /// Zienkiewicz-Zhu nodal stress recovery relative error estimate in `%` (`< 10%` good, `< 5%` converged).
     pub zz_stress_error_pct: f64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
-/// Evaluates Tet4 mesh quality (Scaled Jacobian in `[-1, 1]` and Aspect Ratio) plus
-/// Zienkiewicz-Zhu (ZZ) recovered nodal stress error percentage.
+/// Evaluates all-4-vertex scaled Jacobian (`[-1, 1]`), edge aspect ratio, and minimum dihedral
+/// angle (degrees) for a single `Tet4` element. Scale-invariant across micro- and macro-meshes.
+pub(crate) fn tet4_element_quality(p: [[f64; 3]; 4]) -> (f64, f64, f64, bool) {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+
+    let e01 = sub(p[1], p[0]);
+    let e02 = sub(p[2], p[0]);
+    let e03 = sub(p[3], p[0]);
+    let e12 = sub(p[2], p[1]);
+    let e13 = sub(p[3], p[1]);
+    let e23 = sub(p[3], p[2]);
+
+    let edges = [
+        norm(e01),
+        norm(e02),
+        norm(e03),
+        norm(e12),
+        norm(e13),
+        norm(e23),
+    ];
+    let lmin = edges.iter().copied().fold(f64::INFINITY, f64::min);
+    let lmax = edges.iter().copied().fold(0.0_f64, f64::max);
+    let det = dot(cross(e01, e02), e03);
+    if !det.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= 1e-12 * lmax {
+        return (0.0, f64::INFINITY, 0.0, det.is_finite() && det < 0.0);
+    }
+
+    // Minimum Scaled Jacobian across ALL 4 vertices (catches needles/caps that look orthogonal at v0)
+    // Right-handed vertex edge triples with identical signed triple-product == det:
+    // v0: (e01, e02, e03), v1: (-e01, e13, e12), v2: (-e02, -e12, e23), v3: (-e03, -e23, -e13)
+    let denoms = [
+        edges[0] * edges[1] * edges[2],
+        edges[0] * edges[4] * edges[3],
+        edges[1] * edges[3] * edges[5],
+        edges[2] * edges[5] * edges[4],
+    ];
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    let mut min_abs_sj = 1.0_f64;
+    for d in denoms {
+        let s = if d > 0.0 && d.is_finite() {
+            (det.abs() / d * std::f64::consts::SQRT_2).min(1.0)
+        } else {
+            0.0
+        };
+        min_abs_sj = min_abs_sj.min(s);
+    }
+    let sj = (sign * min_abs_sj).clamp(-1.0, 1.0);
+    let ar = lmax / lmin;
+
+    // Outward-oriented face normals (consistent up to global sign; dot products of pairs invariant)
+    let f_normals_raw = [
+        cross(e12, e13), // opposite p0 (p1, p2, p3)
+        cross(e03, e02), // opposite p1 (p0, p3, p2)
+        cross(e01, e03), // opposite p2 (p0, p1, p3)
+        cross(e02, e01), // opposite p3 (p0, p2, p1)
+    ];
+    let mut unit_n = [[0.0_f64; 3]; 4];
+    let mut valid_faces = true;
+    for (idx, fnv) in f_normals_raw.iter().enumerate() {
+        let ln = norm(*fnv);
+        if !ln.is_finite() || ln <= 1e-15 * lmax * lmax {
+            valid_faces = false;
+            break;
+        }
+        unit_n[idx] = [fnv[0] / ln, fnv[1] / ln, fnv[2] / ln];
+    }
+    let mut min_dihedral_deg = 180.0_f64;
+    if valid_faces {
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                // Interior dihedral angle between outward face normals n_i and n_j is acos(-n_i . n_j)
+                let cos_ang = (-dot(unit_n[i], unit_n[j])).clamp(-1.0, 1.0);
+                let deg = cos_ang.acos().to_degrees();
+                if deg.is_finite() {
+                    min_dihedral_deg = min_dihedral_deg.min(deg);
+                }
+            }
+        }
+    } else {
+        min_dihedral_deg = 0.0;
+    }
+
+    (sj, ar, min_dihedral_deg, det < 0.0)
+}
+
+/// Verifies that the supplied Dirichlet `fixed_dofs` eliminate all 6 rigid-body modes
+/// (3 translations + 3 rotations) independently on EVERY connected component of `tets`.
+/// Rejects collinear clamped nodes, planar roller-only supports, and unanchored sub-bodies.
+pub fn verify_rigid_body_constraints(
+    nodes_mm: &[[f64; 3]],
+    fixed_dofs: &std::collections::HashSet<usize>,
+    tets: &[[usize; 4]],
+) -> Result<(), String> {
+    let n_nodes = nodes_mm.len();
+    if n_nodes < 4 || tets.is_empty() {
+        return Err("Mindestens 4 Knoten und 1 Element für Starrkörperprüfung erforderlich".into());
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut active = vec![false; n_nodes];
+    for tet in tets {
+        if tet.iter().any(|&ni| ni >= n_nodes) {
+            return Err("Tet4-Knotenindex außerhalb der Grenzen bei Starrkörperprüfung".into());
+        }
+        for &ni in tet {
+            active[ni] = true;
+        }
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                adj[tet[a]].push(tet[b]);
+                adj[tet[b]].push(tet[a]);
+            }
+        }
+    }
+
+    let mut visited = vec![false; n_nodes];
+    let mut comp_idx = 0usize;
+    let mut queue = VecDeque::new();
+    for start in 0..n_nodes {
+        if !active[start] || visited[start] {
+            continue;
+        }
+        comp_idx += 1;
+        visited[start] = true;
+        queue.push_back(start);
+        let mut comp_nodes = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            comp_nodes.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        let mut c = [0.0_f64; 3];
+        for &ni in &comp_nodes {
+            c[0] += nodes_mm[ni][0];
+            c[1] += nodes_mm[ni][1];
+            c[2] += nodes_mm[ni][2];
+        }
+        let inv_n = 1.0 / (comp_nodes.len() as f64);
+        c[0] *= inv_n;
+        c[1] *= inv_n;
+        c[2] *= inv_n;
+
+        let mut l_char = 0.0_f64;
+        for &ni in &comp_nodes {
+            let d = (nodes_mm[ni][0] - c[0]).powi(2)
+                + (nodes_mm[ni][1] - c[1]).powi(2)
+                + (nodes_mm[ni][2] - c[2]).powi(2);
+            l_char = l_char.max(d.sqrt());
+        }
+        if !l_char.is_finite() || l_char <= 0.0 {
+            return Err(format!(
+                "Komponente #{comp_idx} ist geometrisch degeneriert (Länge 0)"
+            ));
+        }
+
+        // Build 6x6 symmetric Gram matrix G = R^T R for rigid-body modes [Tx, Ty, Tz, Rx, Ry, Rz]
+        let mut g = [[0.0_f64; 6]; 6];
+        let mut constrained_count = 0usize;
+        for &ni in &comp_nodes {
+            let r = [
+                (nodes_mm[ni][0] - c[0]) / l_char,
+                (nodes_mm[ni][1] - c[1]) / l_char,
+                (nodes_mm[ni][2] - c[2]) / l_char,
+            ];
+            for axis in 0..3 {
+                if fixed_dofs.contains(&(3 * ni + axis)) {
+                    constrained_count += 1;
+                    let mut e = [0.0_f64; 3];
+                    e[axis] = 1.0;
+                    // r x e_axis
+                    let rxe = [
+                        r[1] * e[2] - r[2] * e[1],
+                        r[2] * e[0] - r[0] * e[2],
+                        r[0] * e[1] - r[1] * e[0],
+                    ];
+                    let row = [e[0], e[1], e[2], rxe[0], rxe[1], rxe[2]];
+                    for i in 0..6 {
+                        for j in i..6 {
+                            g[i][j] += row[i] * row[j];
+                        }
+                    }
+                }
+            }
+        }
+        if constrained_count < 6 {
+            return Err(format!(
+                "Starrkörper-Instabilität in Komponente #{comp_idx}: nur {constrained_count} fixierte DOFs (< 6 erforderlich)"
+            ));
+        }
+        for i in 0..6 {
+            for j in 0..i {
+                g[i][j] = g[j][i];
+            }
+        }
+        let trace: f64 = (0..6).map(|i| g[i][i]).sum();
+        if !trace.is_finite() || trace <= 0.0 {
+            return Err(format!(
+                "Starrkörper-Instabilität in Komponente #{comp_idx}: ungültige Lagerungsmatrix"
+            ));
+        }
+        let mut v = [[0.0_f64; 6]; 6];
+        for (i, row) in v.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for _sweep in 0..40 {
+            let mut max_off = 0.0_f64;
+            for p in 0..6 {
+                for q in (p + 1)..6 {
+                    let apq = g[p][q];
+                    max_off = max_off.max(apq.abs());
+                    if apq.abs() <= 1e-15 * trace {
+                        continue;
+                    }
+                    let tau = (g[q][q] - g[p][p]) / (2.0 * apq);
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    };
+                    let cs = 1.0 / (1.0 + t * t).sqrt();
+                    let sn = t * cs;
+                    let app = g[p][p];
+                    let aqq = g[q][q];
+                    g[p][p] = app - t * apq;
+                    g[q][q] = aqq + t * apq;
+                    g[p][q] = 0.0;
+                    g[q][p] = 0.0;
+                    for k in 0..6 {
+                        if k != p && k != q {
+                            let gkp = g[k][p];
+                            let gkq = g[k][q];
+                            g[k][p] = cs * gkp - sn * gkq;
+                            g[p][k] = g[k][p];
+                            g[k][q] = sn * gkp + cs * gkq;
+                            g[q][k] = g[k][q];
+                        }
+                        let vkp = v[k][p];
+                        let vkq = v[k][q];
+                        v[k][p] = cs * vkp - sn * vkq;
+                        v[k][q] = sn * vkp + cs * vkq;
+                    }
+                }
+            }
+            if max_off <= 1e-13 * trace {
+                break;
+            }
+        }
+        let mut min_eig = f64::INFINITY;
+        let mut min_col = 0usize;
+        for (col, row) in g.iter().enumerate() {
+            if row[col] < min_eig {
+                min_eig = row[col];
+                min_col = col;
+            }
+        }
+        if !min_eig.is_finite() || min_eig <= 1e-10 * trace {
+            const MODE_NAMES: [&str; 6] = ["Tx", "Ty", "Tz", "Rx", "Ry", "Rz"];
+            let mut dom_idx = 0usize;
+            let mut dom_val = -1.0_f64;
+            for (r, v_row) in v.iter().enumerate() {
+                if v_row[min_col].abs() > dom_val {
+                    dom_val = v_row[min_col].abs();
+                    dom_idx = r;
+                }
+            }
+            return Err(format!(
+                "Starrkörper-Instabilität in Komponente #{comp_idx}: Lagerung verhindert Mode {} nicht ausreichend (lambda_min/trace={:.2e} <= 1e-10; z. B. kollineare oder ebene Fixierung)",
+                MODE_NAMES[dom_idx],
+                min_eig / trace
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates Tet4 mesh quality (all-4-vertex Scaled Jacobian in `[-1, 1]`, Aspect Ratio, and
+/// minimum dihedral angle) plus Zienkiewicz-Zhu (ZZ) recovered nodal stress error percentage.
 pub fn compute_tet4_quality_and_zz_error(
     nodes: &[[f64; 3]],
     tets: &[[usize; 4]],
@@ -968,6 +1344,8 @@ pub fn compute_tet4_quality_and_zz_error(
     let mut min_sj = 1.0_f64;
     let mut sum_sj = 0.0_f64;
     let mut max_ar = 1.0_f64;
+    let mut min_dih = 180.0_f64;
+    let mut inverted = 0usize;
     let mut degen = 0usize;
 
     let mut nodal_sum = vec![0.0_f64; nodes.len()];
@@ -977,49 +1355,25 @@ pub fn compute_tet4_quality_and_zz_error(
         if tet.iter().any(|&ni| ni >= nodes.len()) {
             degen += 1;
             min_sj = min_sj.min(0.0);
+            min_dih = 0.0;
             continue;
         }
         let p = [nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]]];
-        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        let e1 = sub(p[1], p[0]);
-        let e2 = sub(p[2], p[0]);
-        let e3 = sub(p[3], p[0]);
-        let cross = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        let det = cross[0] * e3[0] + cross[1] * e3[1] + cross[2] * e3[2];
-        let denom = norm(e1) * norm(e2) * norm(e3);
-        let sj = if denom > 1e-18 && det.is_finite() {
-            // Regular right-handed equilateral tet has det/(l^3) = +1/sqrt(2);
-            // preserve sign so inverted (negative-volume) tetrahedra yield sj < 0.
-            (det / denom * std::f64::consts::SQRT_2).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        if sj < 0.05 {
+        let (sj, ar, dih, is_inv) = tet4_element_quality(p);
+        if is_inv {
+            inverted += 1;
+        }
+        if sj < 0.05 || !ar.is_finite() {
             degen += 1;
         }
         min_sj = min_sj.min(sj);
         sum_sj += sj;
-
-        let edges = [
-            norm(e1),
-            norm(e2),
-            norm(e3),
-            norm(sub(p[2], p[1])),
-            norm(sub(p[3], p[1])),
-            norm(sub(p[3], p[2])),
-        ];
-        let lmin = edges
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min)
-            .max(1e-12);
-        let lmax = edges.iter().copied().fold(0.0_f64, f64::max);
-        max_ar = max_ar.max(lmax / lmin);
+        if ar.is_finite() {
+            max_ar = max_ar.max(ar);
+        } else {
+            max_ar = f64::INFINITY;
+        }
+        min_dih = min_dih.min(dih);
 
         if let Some(&vm) = elem_von_mises_mpa.get(eidx) {
             for &ni in tet {
@@ -1055,6 +1409,28 @@ pub fn compute_tet4_quality_and_zz_error(
         0.0
     };
 
+    let mut warnings = Vec::new();
+    if inverted > 0 {
+        warnings.push(format!(
+            "{inverted} invertierte Tet4-Elemente (negativer Jacobian)"
+        ));
+    }
+    if !tets.is_empty() && min_sj < 0.1 {
+        warnings.push(format!(
+            "Schlechte Elementform: min. Scaled Jacobian = {min_sj:.3} (< 0.10)"
+        ));
+    }
+    if !tets.is_empty() && max_ar > 20.0 {
+        warnings.push(format!(
+            "Hohes Seitenverhältnis: max. Aspect Ratio = {max_ar:.1} (> 20)"
+        ));
+    }
+    if !tets.is_empty() && min_dih < 5.0 {
+        warnings.push(format!(
+            "Spitzer Diederwinkel: min. Dihedral = {min_dih:.2} deg (< 5 deg)"
+        ));
+    }
+
     FemQualityReport {
         num_elements: tets.len(),
         min_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_sj },
@@ -1064,8 +1440,11 @@ pub fn compute_tet4_quality_and_zz_error(
             sum_sj / (tets.len() as f64)
         },
         max_aspect_ratio: max_ar,
+        min_dihedral_deg: if tets.is_empty() { 0.0 } else { min_dih },
+        inverted_elements: inverted,
         degenerate_elements: degen,
         zz_stress_error_pct: zz_pct,
+        warnings,
     }
 }
 

@@ -382,6 +382,7 @@ pub struct AgentSession {
     /// Optional workspace directory sandbox for all read/write/import/export tool paths.
     pub workspace_root: Option<PathBuf>,
     hcproj_temp_dir: Option<PrivateTempDir>,
+    lightweight_cache_dir: Option<PrivateTempDir>,
 }
 
 impl Default for AgentSession {
@@ -406,6 +407,7 @@ impl AgentSession {
             last_assembly_build: None,
             workspace_root: None,
             hcproj_temp_dir: None,
+            lightweight_cache_dir: None,
         }
     }
 
@@ -424,6 +426,7 @@ impl AgentSession {
             last_assembly_build: None,
             workspace_root: None,
             hcproj_temp_dir: None,
+            lightweight_cache_dir: None,
         }
     }
 
@@ -495,7 +498,14 @@ impl AgentSession {
     /// when set (never permitting writes into temporary `.hcproj` extraction directories).
     /// Rejects NUL bytes, `..` traversal escaping the root, dangling symlinks, and symlinks escaping the canonical root.
     pub fn resolve_sandboxed_output_path(&self, raw: &str) -> Result<PathBuf, String> {
-        self.resolve_sandboxed_path_with_extra_root(raw, None)
+        let resolved = self.resolve_sandboxed_path_with_extra_root(raw, None)?;
+        if std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Output target '{}' cannot be a symlink",
+                resolved.display()
+            ));
+        }
+        Ok(resolved)
     }
 
     /// Validates a URDF output path and its companion `<parent>/<stem>_meshes` directory
@@ -1018,6 +1028,7 @@ impl AgentSession {
         B: FnOnce(&RebuildOutput) -> Result<(), ToolResult>,
     {
         let prev_doc = self.doc.clone();
+        let prev_had_solid = self.last_build.solid.is_some();
         let prev_err_count = self
             .last_build
             .diagnostics
@@ -1032,13 +1043,22 @@ impl AgentSession {
                 return Err(ToolResult::err(msg, json!({ "rolled_back": true })));
             }
         };
+        let new_fids: Vec<FeatureId> = working
+            .features
+            .iter()
+            .map(|f| f.id)
+            .filter(|fid| !prev_doc.features.iter().any(|pf| pf.id == *fid))
+            .collect();
+        for &nfid in &new_fids {
+            if !working.tnp_face_refs.contains_key(&nfid)
+                && !working.tnp_edge_refs.contains_key(&nfid)
+            {
+                working.auto_bind_tnp_for_feature(nfid, &self.last_build.tnp_registry);
+            }
+        }
         if let Some(fid) = created_id {
             let is_new_feature = !prev_doc.features.iter().any(|f| f.id == fid);
-            if is_new_feature {
-                // Only auto-bind against pre-feature `self.last_build.tnp_registry` for NEW features;
-                // never overwrite existing bindings using post-tree indices on an edit!
-                working.auto_bind_tnp_for_feature(fid, &self.last_build.tnp_registry);
-            } else {
+            if !is_new_feature {
                 // Edited existing feature: clear stale TNP keys if its explicit face/edge references changed
                 let prev_refs = prev_doc
                     .feature(fid)
@@ -1068,7 +1088,12 @@ impl AgentSession {
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count();
-        let new_feature_failed = created_id
+        let any_new_feature_failed = new_fids.iter().any(|&fid| {
+            test_out
+                .diagnostics
+                .iter()
+                .any(|d| d.feature_id == fid && d.severity == Severity::Error)
+        }) || created_id
             .map(|fid| {
                 test_out
                     .diagnostics
@@ -1076,7 +1101,10 @@ impl AgentSession {
                     .any(|d| d.feature_id == fid && d.severity == Severity::Error)
             })
             .unwrap_or(false);
-        let failed = new_feature_failed || new_err_count > prev_err_count;
+        let solid_destroyed_by_addition =
+            prev_had_solid && test_out.solid.is_none() && !new_fids.is_empty();
+        let failed =
+            any_new_feature_failed || new_err_count > prev_err_count || solid_destroyed_by_addition;
 
         let solve_report_json = created_id.and_then(|fid| {
             test_out.sketch_reports.get(&fid).map(|rep| {
@@ -1342,8 +1370,6 @@ impl AgentSession {
                 return ToolResult::err(e, json!({ "path": path_str }));
             }
         }
-        self.doc = doc_to_save.clone();
-        self.last_assembly = asm_to_save.clone();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1356,26 +1382,37 @@ impl AgentSession {
             .to_ascii_lowercase();
 
         if ext == "hcproj" {
-            let pkg =
-                ProjectPackage::from_part(doc_to_save, self.last_drawing.clone(), asm_to_save);
+            let pkg = ProjectPackage::from_part(
+                doc_to_save.clone(),
+                self.last_drawing.clone(),
+                asm_to_save.clone(),
+            );
             match pkg.save_hcproj(&path) {
-                Ok(manifest) => ToolResult::ok(json!({
-                    "ok": true,
-                    "format": "hcproj",
-                    "path": path.to_string_lossy(),
-                    "model_fingerprint_sha256": self.model_fingerprint(),
-                    "manifest_entries": manifest.sha256_inventory.len(),
-                })),
+                Ok(manifest) => {
+                    self.doc = doc_to_save;
+                    self.last_assembly = asm_to_save;
+                    ToolResult::ok(json!({
+                        "ok": true,
+                        "format": "hcproj",
+                        "path": path.to_string_lossy(),
+                        "model_fingerprint_sha256": self.model_fingerprint(),
+                        "manifest_entries": manifest.sha256_inventory.len(),
+                    }))
+                }
                 Err(e) => ToolResult::err(format!("Failed to save .hcproj: {e}"), json!({})),
             }
         } else {
             match doc_to_save.save_to_file(&path) {
-                Ok(()) => ToolResult::ok(json!({
-                    "ok": true,
-                    "format": "hcad",
-                    "path": path.to_string_lossy(),
-                    "model_fingerprint_sha256": self.model_fingerprint(),
-                })),
+                Ok(()) => {
+                    self.doc = doc_to_save;
+                    self.last_assembly = asm_to_save;
+                    ToolResult::ok(json!({
+                        "ok": true,
+                        "format": "hcad",
+                        "path": path.to_string_lossy(),
+                        "model_fingerprint_sha256": self.model_fingerprint(),
+                    }))
+                }
                 Err(e) => ToolResult::err(format!("Failed to save .hcad: {e}"), json!({})),
             }
         }
@@ -1412,7 +1449,11 @@ impl AgentSession {
             .unwrap_or(0.7);
         let min_y = args.get("min_y").and_then(|v| v.as_f64());
         let max_y = args.get("max_y").and_then(|v| v.as_f64());
-        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64)
+            .clamp(1, 10_000) as usize;
 
         let include_faces = matches!(kind, "both" | "faces" | "face");
         let include_edges = matches!(kind, "both" | "edges" | "edge");
@@ -1565,10 +1606,10 @@ impl AgentSession {
                         .unwrap_or("top"),
                 )
                 .unwrap_or(BasePlane::Top);
-                let parent_plane_id = args
-                    .get("parent_plane_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId);
+                let parent_plane_id = match parse_opt_strict_u32(args, "parent_plane_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(e, json!({})),
+                };
                 let offset_mm = args
                     .get("offset_mm")
                     .and_then(|v| v.as_f64())
@@ -1581,6 +1622,16 @@ impl AgentSession {
                     .get("angle_v_deg")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
+                if !offset_mm.is_finite()
+                    || offset_mm.abs() > 1.0e6
+                    || !angle_deg.is_finite()
+                    || !angle_v_deg.is_finite()
+                {
+                    return ToolResult::err(
+                        "offset_mm (|offset| <= 1e6), angle_deg, and angle_v_deg must be finite",
+                        json!({}),
+                    );
+                }
                 (
                     PlaneRef::with_angle(base, offset_mm, angle_deg),
                     RefPlaneDef::OffsetAngle {
@@ -1593,15 +1644,15 @@ impl AgentSession {
                 )
             }
             "parallel_to_face" => {
-                let Some(fid) = args
-                    .get("face_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                else {
+                let Some(fid_val) = args.get("face_id") else {
                     return ToolResult::err(
                         "parallel_to_face requires integer 'face_id'",
                         json!({}),
                     );
+                };
+                let fid = match parse_strict_u32(fid_val, "face_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(e, json!({})),
                 };
                 let Some(fi) = self.last_build.mesh.faces.iter().find(|f| f.id == fid) else {
                     return ToolResult::err(
@@ -1613,6 +1664,12 @@ impl AgentSession {
                     .get("offset_mm")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
+                if !offset_mm.is_finite() || offset_mm.abs() > 1.0e6 {
+                    return ToolResult::err(
+                        "parallel_to_face offset_mm must be finite and |offset| <= 1e6",
+                        json!({}),
+                    );
+                }
                 (
                     PlaneRef::new(BasePlane::Top, offset_mm),
                     RefPlaneDef::ParallelToFace {
@@ -1623,20 +1680,22 @@ impl AgentSession {
                 )
             }
             "midplane_between_faces" => {
-                let (Some(f1), Some(f2)) = (
-                    args.get("face1_id")
-                        .or_else(|| args.get("face_a"))
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
-                    args.get("face2_id")
-                        .or_else(|| args.get("face_b"))
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
+                let (Some(v1), Some(v2)) = (
+                    args.get("face1_id").or_else(|| args.get("face_a")),
+                    args.get("face2_id").or_else(|| args.get("face_b")),
                 ) else {
                     return ToolResult::err(
                         "midplane_between_faces requires 'face1_id' and 'face2_id'",
                         json!({}),
                     );
+                };
+                let f1 = match parse_strict_u32(v1, "face1_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(e, json!({})),
+                };
+                let f2 = match parse_strict_u32(v2, "face2_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(e, json!({})),
                 };
                 let (Some(fi1), Some(fi2)) = (
                     self.last_build.mesh.faces.iter().find(|f| f.id == f1),
@@ -1658,15 +1717,15 @@ impl AgentSession {
                 )
             }
             "tangent_to_cylinder" => {
-                let Some(fid) = args
-                    .get("face_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                else {
+                let Some(fid_val) = args.get("face_id") else {
                     return ToolResult::err(
                         "tangent_to_cylinder requires cylindrical 'face_id'",
                         json!({}),
                     );
+                };
+                let fid = match parse_strict_u32(fid_val, "face_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(e, json!({})),
                 };
                 let Some(fi) = self.last_build.mesh.faces.iter().find(|f| f.id == fid) else {
                     return ToolResult::err(
@@ -1678,6 +1737,12 @@ impl AgentSession {
                     .get("angle_deg")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
+                if !angle_deg.is_finite() {
+                    return ToolResult::err(
+                        "tangent_to_cylinder angle_deg must be finite",
+                        json!({}),
+                    );
+                }
                 (
                     PlaneRef::new(BasePlane::Right, 0.0),
                     RefPlaneDef::TangentToCylinder {
@@ -1745,6 +1810,15 @@ impl AgentSession {
 
         let mut sketch = Sketch2D::new();
         let created_entities = if let Some(ents) = args.get("entities").and_then(|v| v.as_array()) {
+            if ents.len() > 2048 {
+                return ToolResult::err(
+                    format!(
+                        "Sketch entities count {} exceeds safe limit (2048)",
+                        ents.len()
+                    ),
+                    json!({}),
+                );
+            }
             match add_sketch_entities_from_json(&mut sketch, ents) {
                 Ok(v) => v,
                 Err(msg) => return ToolResult::err(msg, json!({})),
@@ -1754,6 +1828,15 @@ impl AgentSession {
         };
 
         if let Some(cons) = args.get("constraints").and_then(|v| v.as_array()) {
+            if cons.len() > 4096 {
+                return ToolResult::err(
+                    format!(
+                        "Sketch constraints count {} exceeds safe limit (4096)",
+                        cons.len()
+                    ),
+                    json!({}),
+                );
+            }
             for (idx, c) in cons.iter().enumerate() {
                 if let Err(msg) = add_sketch_constraint_from_json(&mut sketch, c) {
                     return ToolResult::err(format!("Constraint #{idx}: {msg}"), json!({}));
@@ -1778,11 +1861,11 @@ impl AgentSession {
         }
 
         // Determine sketch support: 3D face_id (SketchOnFace), RefPlane feature_id, or standard plane
-        let kind = if let Some(fid) = args
-            .get("face_id")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-        {
+        let face_id_opt = match parse_opt_strict_u32(args, "face_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let kind = if let Some(fid) = face_id_opt {
             let Some(fi) = self.last_build.mesh.faces.iter().find(|f| f.id == fid) else {
                 return ToolResult::err(
                     format!("Face #{fid} not found in active solid for SketchOnFace"),
@@ -1809,10 +1892,16 @@ impl AgentSession {
                 .get("offset_mm")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            let plane_feature_id = args
-                .get("plane_feature_id")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as FeatureId);
+            if !offset_mm.is_finite() || offset_mm.abs() > 1.0e6 {
+                return ToolResult::err(
+                    "Sketch offset_mm must be finite and |offset| <= 1e6",
+                    json!({}),
+                );
+            }
+            let plane_feature_id = match parse_opt_strict_u32(args, "plane_feature_id") {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
             FeatureKind::Sketch {
                 plane: PlaneRef::new(base, offset_mm),
                 plane_feature_id,
@@ -1834,12 +1923,12 @@ impl AgentSession {
     // Tool 7b: cad_edit_sketch
     // -------------------------------------------------------------------------
     fn tool_edit_sketch(&mut self, args: &Value) -> ToolResult {
-        let Some(fid) = args
-            .get("feature_id")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as FeatureId)
-        else {
+        let Some(fid_val) = args.get("feature_id") else {
             return ToolResult::err("Missing required 'feature_id'", json!({}));
+        };
+        let fid = match parse_strict_u32(fid_val, "feature_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
         };
         let dry_run = args
             .get("dry_run")
@@ -1851,80 +1940,81 @@ impl AgentSession {
             .unwrap_or(true);
 
         // Optional Convert Entities: project 3D face boundary curves onto the sketch plane
-        let projected_curves_for_convert: Option<Vec<ProjectedInput2D>> = if let Some(cfid) = args
-            .get("convert_face_id")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-        {
-            let Some(ref solid) = self.last_build.solid else {
-                return ToolResult::err(
-                    "convert_face_id requires an active 3D solid",
-                    json!({ "convert_face_id": cfid }),
-                );
-            };
-            let Some(feat) = self.doc.feature(fid) else {
-                return ToolResult::err(format!("Feature #{fid} not found"), json!({}));
-            };
-            let target_frame = match &feat.kind {
-                FeatureKind::Sketch {
-                    plane,
-                    plane_feature_id,
-                    ..
-                } => {
-                    if let Some(pfid) = plane_feature_id {
-                        self.last_build
-                            .resolved_planes
-                            .iter()
-                            .find(|p| p.feature_id == Some(*pfid))
-                            .map(|p| p.frame)
-                            .unwrap_or_else(|| plane.to_frame())
-                    } else {
-                        plane.to_frame()
-                    }
-                }
-                FeatureKind::SketchOnFace {
-                    face_id,
-                    fallback_plane,
-                    ..
-                } => solid
-                    .planar_face_frame(*face_id)
-                    .unwrap_or_else(|| fallback_plane.to_frame()),
-                _ => {
+        let convert_face_id = match parse_opt_strict_u32(args, "convert_face_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let projected_curves_for_convert: Option<Vec<ProjectedInput2D>> =
+            if let Some(cfid) = convert_face_id {
+                let Some(ref solid) = self.last_build.solid else {
                     return ToolResult::err(
-                        format!(
-                            "Feature #{fid} ('{}') is not a Sketch or SketchOnFace",
-                            feat.name
-                        ),
-                        json!({}),
+                        "convert_face_id requires an active 3D solid",
+                        json!({ "convert_face_id": cfid }),
+                    );
+                };
+                let Some(feat) = self.doc.feature(fid) else {
+                    return ToolResult::err(format!("Feature #{fid} not found"), json!({}));
+                };
+                let target_frame = match &feat.kind {
+                    FeatureKind::Sketch {
+                        plane,
+                        plane_feature_id,
+                        ..
+                    } => {
+                        if let Some(pfid) = plane_feature_id {
+                            self.last_build
+                                .resolved_planes
+                                .iter()
+                                .find(|p| p.feature_id == Some(*pfid))
+                                .map(|p| p.frame)
+                                .unwrap_or_else(|| plane.to_frame())
+                        } else {
+                            plane.to_frame()
+                        }
+                    }
+                    FeatureKind::SketchOnFace {
+                        face_id,
+                        fallback_plane,
+                        ..
+                    } => solid
+                        .planar_face_frame(*face_id)
+                        .unwrap_or_else(|| fallback_plane.to_frame()),
+                    _ => {
+                        return ToolResult::err(
+                            format!(
+                                "Feature #{fid} ('{}') is not a Sketch or SketchOnFace",
+                                feat.name
+                            ),
+                            json!({}),
+                        );
+                    }
+                };
+                let curves = solid.project_face_boundary_2d(cfid, target_frame);
+                if curves.is_empty() {
+                    return ToolResult::err(
+                        format!("Face #{cfid} produced no projected 2D curves on sketch #{fid}"),
+                        json!({ "convert_face_id": cfid }),
                     );
                 }
+                Some(
+                    curves
+                        .into_iter()
+                        .map(|c| match c {
+                            ProjectedCurve2D::Line { start, end } => {
+                                ProjectedInput2D::Line { start, end }
+                            }
+                            ProjectedCurve2D::Circle { cx, cy, radius } => {
+                                ProjectedInput2D::Circle { cx, cy, radius }
+                            }
+                            ProjectedCurve2D::Arc3Pt { start, mid, end } => {
+                                ProjectedInput2D::Arc3Pt { start, mid, end }
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
             };
-            let curves = solid.project_face_boundary_2d(cfid, target_frame);
-            if curves.is_empty() {
-                return ToolResult::err(
-                    format!("Face #{cfid} produced no projected 2D curves on sketch #{fid}"),
-                    json!({ "convert_face_id": cfid }),
-                );
-            }
-            Some(
-                curves
-                    .into_iter()
-                    .map(|c| match c {
-                        ProjectedCurve2D::Line { start, end } => {
-                            ProjectedInput2D::Line { start, end }
-                        }
-                        ProjectedCurve2D::Circle { cx, cy, radius } => {
-                            ProjectedInput2D::Circle { cx, cy, radius }
-                        }
-                        ProjectedCurve2D::Arc3Pt { start, mid, end } => {
-                            ProjectedInput2D::Arc3Pt { start, mid, end }
-                        }
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
 
         let args_cloned = args.clone();
 
@@ -2001,6 +2091,12 @@ impl AgentSession {
 
             let mut added_entities = Vec::new();
             if let Some(ents) = args_cloned.get("add_entities").and_then(|v| v.as_array()) {
+                if ents.len() > 512 {
+                    return Err(format!(
+                        "add_entities length {} exceeds safe limit (512)",
+                        ents.len()
+                    ));
+                }
                 added_entities = add_sketch_entities_from_json(sketch, ents)?;
             }
 
@@ -2013,11 +2109,14 @@ impl AgentSession {
                 } else {
                     return Err("'set_circle_radius' must be an object or array of objects".into());
                 };
+                if items.len() > 256 {
+                    return Err(format!(
+                        "set_circle_radius length {} exceeds safe limit (256)",
+                        items.len()
+                    ));
+                }
                 for item in items {
-                    let target_id = item
-                        .get("entity_id")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as EntityId)
+                    let target_id = parse_opt_strict_u32(item, "entity_id")?
                         .or_else(|| {
                             sketch.entities.iter().find_map(|e| match *e {
                                 SketchEntity::Circle { id, .. } => Some(id),
@@ -2077,11 +2176,14 @@ impl AgentSession {
                 } else {
                     return Err("'set_rect_dims' must be an object or array of objects".into());
                 };
+                if items.len() > 256 {
+                    return Err(format!(
+                        "set_rect_dims length {} exceeds safe limit (256)",
+                        items.len()
+                    ));
+                }
                 for item in items {
-                    let target_id = item
-                        .get("entity_id")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as EntityId)
+                    let target_id = parse_opt_strict_u32(item, "entity_id")?
                         .or_else(|| {
                             sketch.entities.iter().find_map(|e| match *e {
                                 SketchEntity::Rectangle { id, .. } => Some(id),
@@ -2150,6 +2252,12 @@ impl AgentSession {
                 .get("add_constraints")
                 .and_then(|v| v.as_array())
             {
+                if cons.len() > 512 {
+                    return Err(format!(
+                        "add_constraints length {} exceeds safe limit (512)",
+                        cons.len()
+                    ));
+                }
                 for (idx, c) in cons.iter().enumerate() {
                     add_sketch_constraint_from_json(sketch, c)
                         .map_err(|msg| format!("Constraint #{idx}: {msg}"))?;
@@ -2254,18 +2362,18 @@ impl AgentSession {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
             let plane_ref = PlaneRef::new(base, offset_mm);
-            let selected_face = args
-                .get("face_id")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .and_then(|fid| {
-                    self.last_build
-                        .mesh
-                        .faces
-                        .iter()
-                        .find(|f| f.id == fid)
-                        .map(|fi| (fid, FaceSignature::from(fi)))
-                });
+            let selected_face_id = match parse_opt_strict_u32(args, "face_id") {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+            let selected_face = selected_face_id.and_then(|fid| {
+                self.last_build
+                    .mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .map(|fi| (fid, FaceSignature::from(fi)))
+            });
             let item_id_owned = item_id.to_string();
             let pre_tnp = self.last_build.tnp_registry.clone();
             return match self.run_transactional(dry_run, auto_rollback, move |doc| {
@@ -2371,10 +2479,7 @@ impl AgentSession {
 
         match ftype {
             "extrude_boss" => {
-                let sketch_id = args
-                    .get("sketch_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId)
+                let sketch_id = parse_opt_strict_u32(args, "sketch_id")?
                     .or_else(last_sketch_id)
                     .ok_or("extrude_boss requires 'sketch_id' (no sketch in document)")?;
                 let depth_mm = args
@@ -2389,10 +2494,7 @@ impl AgentSession {
                 })
             }
             "extrude_cut" => {
-                let sketch_id = args
-                    .get("sketch_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId)
+                let sketch_id = parse_opt_strict_u32(args, "sketch_id")?
                     .or_else(last_sketch_id)
                     .ok_or("extrude_cut requires 'sketch_id'")?;
                 let through_all = args
@@ -2412,10 +2514,7 @@ impl AgentSession {
                 })
             }
             "revolve_boss" => {
-                let sketch_id = args
-                    .get("sketch_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId)
+                let sketch_id = parse_opt_strict_u32(args, "sketch_id")?
                     .or_else(last_sketch_id)
                     .ok_or("revolve_boss requires 'sketch_id'")?;
                 let angle_deg = args
@@ -2428,10 +2527,7 @@ impl AgentSession {
                 })
             }
             "revolve_cut" => {
-                let sketch_id = args
-                    .get("sketch_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId)
+                let sketch_id = parse_opt_strict_u32(args, "sketch_id")?
                     .or_else(last_sketch_id)
                     .ok_or("revolve_cut requires 'sketch_id'")?;
                 let angle_deg = args
@@ -2444,17 +2540,17 @@ impl AgentSession {
                 })
             }
             "sweep_profile" => {
-                let sketch_id = args
-                    .get("sketch_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId)
+                let sketch_id = parse_opt_strict_u32(args, "sketch_id")?
                     .or_else(last_sketch_id)
                     .ok_or("sweep_profile requires 'sketch_id'")?;
-                let spine_sketch_3d_id = args
-                    .get("spine_sketch_3d_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId);
+                let spine_sketch_3d_id = parse_opt_strict_u32(args, "spine_sketch_3d_id")?;
                 let pts = if let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) {
+                    if arr.len() > 512 {
+                        return Err(format!(
+                            "sweep_profile spine_points length {} exceeds safe limit (512)",
+                            arr.len()
+                        ));
+                    }
                     if spine_sketch_3d_id.is_none() && arr.len() < 2 {
                         return Err("sweep_profile requires at least 2 'spine_points'".into());
                     }
@@ -2543,10 +2639,11 @@ impl AgentSession {
                     .or_else(|| args.get("diameter_mm"))
                     .and_then(|v| v.as_f64())
                     .ok_or("circular_hole_pattern requires 'hole_dia_mm'")?,
-                count: args
-                    .get("count")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("circular_hole_pattern requires 'count'")? as u32,
+                count: parse_strict_u32(
+                    args.get("count")
+                        .ok_or("circular_hole_pattern requires 'count'")?,
+                    "count",
+                )?,
                 start_angle_deg: args
                     .get("start_angle_deg")
                     .and_then(|v| v.as_f64())
@@ -2558,7 +2655,7 @@ impl AgentSession {
                     .unwrap_or(true),
             }),
             "fillet" => {
-                let edge_ids = parse_u32_vec(args.get("edge_ids"));
+                let edge_ids = parse_opt_strict_u32_array(args, "edge_ids", 4096)?;
                 let edge_signatures = collect_edge_sigs(&edge_ids);
                 let radius_mm = args
                     .get("radius_mm")
@@ -2573,7 +2670,7 @@ impl AgentSession {
                 })
             }
             "chamfer" => {
-                let edge_ids = parse_u32_vec(args.get("edge_ids"));
+                let edge_ids = parse_opt_strict_u32_array(args, "edge_ids", 4096)?;
                 let edge_signatures = collect_edge_sigs(&edge_ids);
                 let distance_mm = args
                     .get("distance_mm")
@@ -2587,7 +2684,7 @@ impl AgentSession {
                 })
             }
             "asymmetric_chamfer" => {
-                let edge_ids = parse_u32_vec(args.get("edge_ids"));
+                let edge_ids = parse_opt_strict_u32_array(args, "edge_ids", 4096)?;
                 let edge_signatures = collect_edge_sigs(&edge_ids);
                 let dist1_mm = args
                     .get("dist1_mm")
@@ -2607,7 +2704,7 @@ impl AgentSession {
                 })
             }
             "shell" => {
-                let remove_face_ids = parse_u32_vec(args.get("remove_face_ids"));
+                let remove_face_ids = parse_opt_strict_u32_array(args, "remove_face_ids", 4096)?;
                 if remove_face_ids.is_empty() {
                     return Err(
                         "shell requires non-empty 'remove_face_ids' (use cad_inspect_topology first)"
@@ -2666,7 +2763,7 @@ impl AgentSession {
                 ruled: args.get("ruled").and_then(|v| v.as_bool()).unwrap_or(false),
             }),
             "multi_sketch_loft" => {
-                let sketch_ids = parse_u32_vec(args.get("sketch_ids"));
+                let sketch_ids = parse_opt_strict_u32_array(args, "sketch_ids", 256)?;
                 if sketch_ids.len() < 2 {
                     return Err("multi_sketch_loft requires at least 2 'sketch_ids'".into());
                 }
@@ -2693,11 +2790,14 @@ impl AgentSession {
                 })
             }
             "sweep_pipe" => {
-                let spine_sketch_3d_id = args
-                    .get("spine_sketch_3d_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId);
+                let spine_sketch_3d_id = parse_opt_strict_u32(args, "spine_sketch_3d_id")?;
                 let pts = if let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) {
+                    if arr.len() > 512 {
+                        return Err(format!(
+                            "sweep_pipe spine_points length {} exceeds safe limit (512)",
+                            arr.len()
+                        ));
+                    }
                     let mut pts = Vec::with_capacity(arr.len());
                     for p in arr {
                         let v = parse_vec3_opt(Some(p))
@@ -2727,6 +2827,12 @@ impl AgentSession {
             "sketch_3d" => {
                 let mut sketch = Sketch3D::new();
                 if let Some(lines) = args.get("lines").and_then(|v| v.as_array()) {
+                    if lines.len() > 512 {
+                        return Err(format!(
+                            "sketch_3d.lines length {} exceeds safe limit (512)",
+                            lines.len()
+                        ));
+                    }
                     for (idx, line) in lines.iter().enumerate() {
                         let start = parse_vec3_opt(
                             line.get("start").or_else(|| line.get("start_mm")),
@@ -2749,6 +2855,12 @@ impl AgentSession {
                     }
                 }
                 if let Some(splines) = args.get("splines").and_then(|v| v.as_array()) {
+                    if splines.len() > 128 {
+                        return Err(format!(
+                            "sketch_3d.splines length {} exceeds safe limit (128)",
+                            splines.len()
+                        ));
+                    }
                     for (idx, sp) in splines.iter().enumerate() {
                         let pts_arr = sp
                             .get("points")
@@ -2756,6 +2868,12 @@ impl AgentSession {
                             .ok_or_else(|| {
                                 format!("sketch_3d.splines[{idx}] requires 'points': [[x,y,z], ...]")
                             })?;
+                        if pts_arr.len() > 512 {
+                            return Err(format!(
+                                "sketch_3d.splines[{idx}].points length {} exceeds safe limit (512)",
+                                pts_arr.len()
+                            ));
+                        }
                         let mut pts = Vec::with_capacity(pts_arr.len());
                         for p in pts_arr {
                             let v = parse_vec3_opt(Some(p)).ok_or_else(|| {
@@ -2774,6 +2892,12 @@ impl AgentSession {
                     }
                 }
                 if let Some(helices) = args.get("helices").and_then(|v| v.as_array()) {
+                    if helices.len() > 64 {
+                        return Err(format!(
+                            "sketch_3d.helices length {} exceeds safe limit (64)",
+                            helices.len()
+                        ));
+                    }
                     for (idx, hx) in helices.iter().enumerate() {
                         let origin = parse_vec3_opt(hx.get("origin")).unwrap_or([0.0, 0.0, 0.0]);
                         let axis = parse_vec3_opt(hx.get("axis")).unwrap_or([0.0, 1.0, 0.0]);
@@ -2818,24 +2942,28 @@ impl AgentSession {
                     .ok_or("draft requires 'angle_deg'")?,
             }),
             "linear_pattern" => Ok(FeatureKind::LinearPattern {
-                count_x: args
+                count_x: match args
                     .get("count_x")
                     .or_else(|| args.get("count_1"))
                     .or_else(|| args.get("count"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(2) as u32,
+                {
+                    Some(v) if !v.is_null() => parse_strict_u32(v, "count_x")?,
+                    _ => 2,
+                },
                 spacing_x_mm: args
                     .get("spacing_x_mm")
                     .or_else(|| args.get("spacing_1_mm"))
                     .or_else(|| args.get("spacing_mm"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(30.0),
-                count_z: args
+                count_z: match args
                     .get("count_z")
                     .or_else(|| args.get("count_y"))
                     .or_else(|| args.get("count_2"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1) as u32,
+                {
+                    Some(v) if !v.is_null() => parse_strict_u32(v, "count_z")?,
+                    _ => 1,
+                },
                 spacing_z_mm: args
                     .get("spacing_z_mm")
                     .or_else(|| args.get("spacing_y_mm"))
@@ -2845,14 +2973,12 @@ impl AgentSession {
             }),
             "circular_body_pattern" => Ok(FeatureKind::CircularBodyPattern {
                 axis_plane: get_plane_ref_with_fallback("axis_plane", Some("plane")),
-                axis_ref: args
-                    .get("axis_ref")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId),
-                count: args
-                    .get("count")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("circular_body_pattern requires 'count'")? as u32,
+                axis_ref: parse_opt_strict_u32(args, "axis_ref")?,
+                count: parse_strict_u32(
+                    args.get("count")
+                        .ok_or("circular_body_pattern requires 'count'")?,
+                    "count",
+                )?,
                 total_angle_deg: args
                     .get("total_angle_deg")
                     .or_else(|| args.get("angle_deg"))
@@ -2896,12 +3022,12 @@ impl AgentSession {
                     "common" | "intersect" => BooleanOp::Common,
                     other => return Err(format!("Unknown boolean op '{other}' (fuse|cut|common)")),
                 };
-                let secondary_sketch_id = args
-                    .get("secondary_sketch_id")
-                    .or_else(|| args.get("sketch_id"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as FeatureId)
-                    .ok_or("boolean_combine requires 'secondary_sketch_id'")?;
+                let secondary_sketch_id = parse_strict_u32(
+                    args.get("secondary_sketch_id")
+                        .or_else(|| args.get("sketch_id"))
+                        .ok_or("boolean_combine requires 'secondary_sketch_id'")?,
+                    "secondary_sketch_id",
+                )?;
                 let depth_mm = args
                     .get("depth_mm")
                     .and_then(|v| v.as_f64())
@@ -2922,7 +3048,7 @@ impl AgentSession {
                 Ok(FeatureKind::ImportedStep { path: resolved })
             }
             "thread" => {
-                let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let face_id = parse_opt_strict_u32(args, "face_id")?.unwrap_or(0);
                 let resolved_face = if face_id > 0 {
                     mesh.faces.iter().find(|f| f.id == face_id)
                 } else {
@@ -2993,7 +3119,7 @@ impl AgentSession {
                 })
             }
             "knurl" => {
-                let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let face_id = parse_opt_strict_u32(args, "face_id")?.unwrap_or(0);
                 let face_signature = if face_id > 0 {
                     mesh.faces
                         .iter()
@@ -3037,7 +3163,7 @@ impl AgentSession {
                 })
             }
             "groove" => {
-                let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let face_id = parse_opt_strict_u32(args, "face_id")?.unwrap_or(0);
                 let resolved_face = if face_id > 0 {
                     mesh.faces.iter().find(|f| f.id == face_id)
                 } else {
@@ -3094,15 +3220,8 @@ impl AgentSession {
                     .get("emboss")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let plane_feature_id = args
-                    .get("plane_feature_id")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u32::try_from(v).ok());
-                let face_id = args
-                    .get("face_id")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&id| id > 0);
+                let plane_feature_id = parse_opt_strict_u32(args, "plane_feature_id")?;
+                let face_id = parse_opt_strict_u32(args, "face_id")?.filter(|&id| id > 0);
                 let face_signature = face_id.and_then(|fid| {
                     mesh.faces
                         .iter()
@@ -3189,6 +3308,12 @@ impl AgentSession {
                 if pts_arr.len() < 3 {
                     return Err("fill_patch requires at least 3 points in 'boundary_3d'".into());
                 }
+                if pts_arr.len() > 512 {
+                    return Err(format!(
+                        "fill_patch boundary_3d length {} exceeds safe limit (512)",
+                        pts_arr.len()
+                    ));
+                }
                 let mut boundary_3d = Vec::with_capacity(pts_arr.len());
                 for (i, pt) in pts_arr.iter().enumerate() {
                     let coords = pt
@@ -3228,6 +3353,12 @@ impl AgentSession {
                         .get(field)
                         .and_then(|v| v.as_array())
                         .ok_or_else(|| format!("ruled_surface requires '{field}' array of [x,y,z]"))?;
+                    if arr.len() > 512 {
+                        return Err(format!(
+                            "ruled_surface {field} length {} exceeds safe limit (512)",
+                            arr.len()
+                        ));
+                    }
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, pt) in arr.iter().enumerate() {
                         let c = pt
@@ -3265,11 +3396,11 @@ impl AgentSession {
                 })
             }
             "surface_extend" => {
-                let face_id = args
-                    .get("face_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("surface_extend requires 'face_id' (1-based)")?
-                    as u32;
+                let face_id = parse_strict_u32(
+                    args.get("face_id")
+                        .ok_or("surface_extend requires 'face_id' (1-based)")?,
+                    "face_id",
+                )?;
                 let distance_mm = args
                     .get("distance_mm")
                     .and_then(|v| v.as_f64())
@@ -3292,17 +3423,15 @@ impl AgentSession {
                     let Some(arr) = args.get(field).and_then(|v| v.as_array()) else {
                         return Ok(Vec::new());
                     };
+                    if arr.len() > 512 {
+                        return Err(format!("{field} length {} exceeds safe limit (512)", arr.len()));
+                    }
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, pt) in arr.iter().enumerate() {
-                        let c = pt
-                            .as_array()
-                            .filter(|a| a.len() == 3)
-                            .ok_or_else(|| format!("{field}[{i}] must be [x,y,z]"))?;
-                        out.push([
-                            c[0].as_f64().ok_or_else(|| format!("{field}[{i}][0] numeric"))?,
-                            c[1].as_f64().ok_or_else(|| format!("{field}[{i}][1] numeric"))?,
-                            c[2].as_f64().ok_or_else(|| format!("{field}[{i}][2] numeric"))?,
-                        ]);
+                        let p = parse_vec3_opt(Some(pt))
+                            .filter(|v| v.iter().all(|c| c.abs() <= 1.0e6))
+                            .ok_or_else(|| format!("{field}[{i}] must be finite [x,y,z] within ±1e6"))?;
+                        out.push(p);
                     }
                     Ok(out)
                 };
@@ -3315,10 +3444,7 @@ impl AgentSession {
                     .get("thickness_mm")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(3.0);
-                let support_face_id = args
-                    .get("support_face_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
+                let support_face_id = parse_opt_strict_u32(args, "support_face_id")?;
                 Ok(FeatureKind::BoundaryPatchG2 {
                     boundary_3d,
                     interior_guides_3d,
@@ -3332,17 +3458,15 @@ impl AgentSession {
                         .get(field)
                         .and_then(|v| v.as_array())
                         .ok_or_else(|| format!("guide_loft requires '{field}' array of [x,y,z]"))?;
+                    if arr.len() > 512 {
+                        return Err(format!("{field} length {} exceeds safe limit (512)", arr.len()));
+                    }
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, pt) in arr.iter().enumerate() {
-                        let c = pt
-                            .as_array()
-                            .filter(|a| a.len() == 3)
-                            .ok_or_else(|| format!("{field}[{i}] must be [x,y,z]"))?;
-                        out.push([
-                            c[0].as_f64().ok_or_else(|| format!("{field}[{i}][0] numeric"))?,
-                            c[1].as_f64().ok_or_else(|| format!("{field}[{i}][1] numeric"))?,
-                            c[2].as_f64().ok_or_else(|| format!("{field}[{i}][2] numeric"))?,
-                        ]);
+                        let p = parse_vec3_opt(Some(pt))
+                            .filter(|v| v.iter().all(|c| c.abs() <= 1.0e6))
+                            .ok_or_else(|| format!("{field}[{i}] must be finite [x,y,z] within ±1e6"))?;
+                        out.push(p);
                     }
                     Ok(out)
                 };
@@ -3371,17 +3495,15 @@ impl AgentSession {
                     .get("curve_3d")
                     .and_then(|v| v.as_array())
                     .ok_or("curve_driven_pattern requires 'curve_3d' array of [x,y,z]")?;
+                if arr.len() > 512 {
+                    return Err(format!("curve_3d length {} exceeds safe limit (512)", arr.len()));
+                }
                 let mut curve_3d = Vec::with_capacity(arr.len());
                 for (i, pt) in arr.iter().enumerate() {
-                    let c = pt
-                        .as_array()
-                        .filter(|a| a.len() == 3)
-                        .ok_or_else(|| format!("curve_3d[{i}] must be [x,y,z]"))?;
-                    curve_3d.push([
-                        c[0].as_f64().ok_or_else(|| format!("curve_3d[{i}][0] numeric"))?,
-                        c[1].as_f64().ok_or_else(|| format!("curve_3d[{i}][1] numeric"))?,
-                        c[2].as_f64().ok_or_else(|| format!("curve_3d[{i}][2] numeric"))?,
-                    ]);
+                    let p = parse_vec3_opt(Some(pt))
+                        .filter(|v| v.iter().all(|c| c.abs() <= 1.0e6))
+                        .ok_or_else(|| format!("curve_3d[{i}] must be finite [x,y,z] within ±1e6"))?;
+                    curve_3d.push(p);
                 }
                 let count = args
                     .get("count")
@@ -3414,17 +3536,15 @@ impl AgentSession {
                     .or_else(|| args.get("waypoints"))
                     .and_then(|v| v.as_array())
                 {
+                    if arr.len() > 512 {
+                        return Err(format!("waypoints_mm length {} exceeds safe limit (512)", arr.len()));
+                    }
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, pt) in arr.iter().enumerate() {
-                        let c = pt
-                            .as_array()
-                            .filter(|a| a.len() == 3)
-                            .ok_or_else(|| format!("waypoints_mm[{i}] must be [x,y,z]"))?;
-                        out.push([
-                            c[0].as_f64().ok_or_else(|| format!("waypoints_mm[{i}][0]"))?,
-                            c[1].as_f64().ok_or_else(|| format!("waypoints_mm[{i}][1]"))?,
-                            c[2].as_f64().ok_or_else(|| format!("waypoints_mm[{i}][2]"))?,
-                        ]);
+                        let p = parse_vec3_opt(Some(pt))
+                            .filter(|v| v.iter().all(|c| c.abs() <= 1.0e6))
+                            .ok_or_else(|| format!("waypoints_mm[{i}] must be finite [x,y,z] within ±1e6"))?;
+                        out.push(p);
                     }
                     out
                 } else {
@@ -3453,6 +3573,9 @@ impl AgentSession {
                     .unwrap_or(true);
                 let members_val = args.get("members").or_else(|| args.get("segments"));
                 let members = if let Some(arr) = members_val.and_then(|v| v.as_array()) {
+                    if arr.len() > 512 {
+                        return Err(format!("weldment members length {} exceeds safe limit (512)", arr.len()));
+                    }
                     let mut out = Vec::with_capacity(arr.len());
                     for (i, mv) in arr.iter().enumerate() {
                         if let Some(pair) = mv.as_array().filter(|a| a.len() == 2) {
@@ -3579,12 +3702,12 @@ impl AgentSession {
     // Tool 9: cad_edit_feature
     // -------------------------------------------------------------------------
     fn tool_edit_feature(&mut self, args: &Value) -> ToolResult {
-        let Some(fid) = args
-            .get("feature_id")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as FeatureId)
-        else {
+        let Some(fid_val) = args.get("feature_id") else {
             return ToolResult::err("Missing required 'feature_id'", json!({}));
+        };
+        let fid = match parse_strict_u32(fid_val, "feature_id") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
         };
         let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
             return ToolResult::err(
@@ -3626,7 +3749,9 @@ impl AgentSession {
                     let target_index = args_cloned
                         .get("target_index")
                         .and_then(|v| v.as_u64())
-                        .ok_or("move requires 'target_index'")? as usize;
+                        .filter(|&n| n <= 100_000)
+                        .ok_or("move requires integer 'target_index' in 0..=100000")?
+                        as usize;
                     doc.move_feature_checked(fid, target_index)?;
                 }
                 "delete" => {
@@ -3693,12 +3818,17 @@ impl AgentSession {
                 doc.set_parameter(name, expr, unit, comment);
             }
             if let Some(binds) = args_cloned.get("bindings").and_then(|v| v.as_array()) {
+                if binds.len() > 1024 {
+                    return Err(format!(
+                        "bindings count {} exceeds safe limit (1024)",
+                        binds.len()
+                    ));
+                }
                 for b in binds {
-                    let fid = b
-                        .get("feature_id")
-                        .and_then(|v| v.as_u64())
-                        .ok_or("binding requires 'feature_id'")?
-                        as FeatureId;
+                    let fid = parse_strict_u32(
+                        b.get("feature_id").ok_or("binding requires 'feature_id'")?,
+                        "binding.feature_id",
+                    )?;
                     let field = b
                         .get("field")
                         .and_then(|v| v.as_str())
@@ -3763,7 +3893,15 @@ impl AgentSession {
             }
             return ToolResult::err(e, json!({ "action": action }));
         }
+        let prev_pmi_gdt = self.doc.pmi_gdt.clone();
+        let prev_pmi_datums = self.doc.pmi_datums.clone();
         self.doc = new_doc;
+        if self.doc.pmi_gdt != prev_pmi_gdt || self.doc.pmi_datums != prev_pmi_datums {
+            if let Some(ref mut drw) = self.last_drawing {
+                drw.datum_tags = self.doc.pmi_datums.clone();
+                drw.gdt_callouts = self.doc.pmi_gdt.clone();
+            }
+        }
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -3782,10 +3920,16 @@ impl AgentSession {
                 json!({ "valid": ["quad", "iso", "front", "back", "top", "bottom", "right", "left", "section_z", "section_x"] }),
             );
         };
-        let width =
-            (args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32).clamp(160, 2048);
-        let height =
-            (args.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32).clamp(120, 2048);
+        let width = args
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(960)
+            .clamp(160, 2048) as u32;
+        let height = args
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(720)
+            .clamp(120, 2048) as u32;
         let ssaa = args.get("ssaa").and_then(|v| v.as_bool()).unwrap_or(true);
         let annotate_ids = args
             .get("annotate_ids")
@@ -3854,7 +3998,7 @@ impl AgentSession {
             ..Default::default()
         };
         if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
-            cfg.grid_resolution = (res as usize).clamp(4, 24);
+            cfg.grid_resolution = res.clamp(4, 24) as usize;
         }
         if let Some(m) = args.get("mesher").and_then(|v| v.as_str()) {
             cfg.mesher = match m.to_ascii_lowercase().as_str() {
@@ -3876,11 +4020,17 @@ impl AgentSession {
                 cfg.load_side = side;
             }
         }
-        let fixed_face_ids = parse_u32_vec(args.get("fixed_face_ids"));
+        let fixed_face_ids = match parse_opt_strict_u32_array(args, "fixed_face_ids", 4096) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
         if !fixed_face_ids.is_empty() {
             cfg.fixed_face_ids = fixed_face_ids;
         }
-        let load_face_ids = parse_u32_vec(args.get("load_face_ids"));
+        let load_face_ids = match parse_opt_strict_u32_array(args, "load_face_ids", 4096) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
         if !load_face_ids.is_empty() {
             cfg.load_face_ids = load_face_ids;
         }
@@ -4079,8 +4229,11 @@ impl AgentSession {
                 };
             }
             "buckling" => {
-                let num_modes =
-                    args.get("num_modes").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                let num_modes = args
+                    .get("num_modes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2)
+                    .clamp(1, 12) as usize;
                 return match hainbuch_core::fem::run_buckling_analysis(
                     solid,
                     &self.last_build.mesh,
@@ -4237,35 +4390,11 @@ impl AgentSession {
         let show_hole_table = drw_cfg.show_hole_table;
         let detail_views_count = drw_cfg.detail_views.len();
         let auxiliary_views_count = drw_cfg.auxiliary_views.len();
-        self.last_drawing = Some(drw_cfg);
 
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        let bytes_written = match format.as_str() {
-            "svg" => {
-                let svg = render_drawing_svg(&drw_out);
-                if let Err(e) = std::fs::write(&p, svg.as_bytes()) {
-                    return ToolResult::err(format!("Failed to write SVG: {e}"), json!({}));
-                }
-                svg.len()
-            }
-            "pdf" => {
-                let pdf = export_drawing_pdf(&drw_out);
-                if let Err(e) = std::fs::write(&p, &pdf) {
-                    return ToolResult::err(format!("Failed to write PDF: {e}"), json!({}));
-                }
-                pdf.len()
-            }
-            "dxf" => {
-                let dxf = export_drawing_dxf(&drw_out);
-                if let Err(e) = std::fs::write(&p, dxf.as_bytes()) {
-                    return ToolResult::err(format!("Failed to write DXF: {e}"), json!({}));
-                }
-                dxf.len()
-            }
+        let rendered_bytes: Vec<u8> = match format.as_str() {
+            "svg" => render_drawing_svg(&drw_out).into_bytes(),
+            "pdf" => export_drawing_pdf(&drw_out),
+            "dxf" => export_drawing_dxf(&drw_out).into_bytes(),
             other => {
                 return ToolResult::err(
                     format!("Unsupported drawing format '{other}' (svg|pdf|dxf)"),
@@ -4273,6 +4402,19 @@ impl AgentSession {
                 );
             }
         };
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Err(e) = std::fs::write(&p, &rendered_bytes) {
+            return ToolResult::err(
+                format!("Failed to write {}: {e}", format.to_ascii_uppercase()),
+                json!({}),
+            );
+        }
+        let bytes_written = rendered_bytes.len();
+        self.last_drawing = Some(drw_cfg);
 
         ToolResult::ok(json!({
             "ok": true,
@@ -4302,22 +4444,22 @@ impl AgentSession {
     // Tool 16: cad_measure
     // -------------------------------------------------------------------------
     fn tool_measure(&self, args: &Value) -> ToolResult {
-        let face_a_id = args
-            .get("face_a")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
-        let face_b_id = args
-            .get("face_b")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
-        let edge_a_id = args
-            .get("edge_a")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
-        let edge_b_id = args
-            .get("edge_b")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32);
+        let face_a_id = match parse_opt_strict_u32(args, "face_a") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let face_b_id = match parse_opt_strict_u32(args, "face_b") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let edge_a_id = match parse_opt_strict_u32(args, "edge_a") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let edge_b_id = match parse_opt_strict_u32(args, "edge_b") {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
 
         let has_topo_ids = face_a_id.is_some()
             || face_b_id.is_some()
@@ -4461,6 +4603,31 @@ impl AgentSession {
                         "cad_measure mode='tolerance_stackup' requires at least one link",
                         json!({}),
                     );
+                }
+                if links.len() > 256 {
+                    return ToolResult::err(
+                        format!(
+                            "tolerance_stackup links count {} exceeds safe limit (256)",
+                            links.len()
+                        ),
+                        json!({}),
+                    );
+                }
+                for (i, link) in links.iter().enumerate() {
+                    if !link.nominal_mm.is_finite()
+                        || !link.plus_tol_mm.is_finite()
+                        || !link.minus_tol_mm.is_finite()
+                        || !link.process_cpk.is_finite()
+                        || link.process_cpk <= 0.0
+                        || link.nominal_mm.abs() > 1.0e6
+                        || link.plus_tol_mm.abs() > 1.0e5
+                        || link.minus_tol_mm.abs() > 1.0e5
+                    {
+                        return ToolResult::err(
+                            format!("tolerance_stackup links[{i}] contains non-finite, out-of-range, or non-positive process_cpk"),
+                            json!({}),
+                        );
+                    }
                 }
                 let target_min_mm = match args.get("target_min_mm") {
                     None | Some(Value::Null) => None,
@@ -4614,10 +4781,10 @@ impl AgentSession {
                 }));
             }
             Some("gdt_runout" | "gdt" | "runout" | "metrology" | "brep_metrology") => {
-                let datum_axis_face_id = args
-                    .get("datum_axis_face_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32);
+                let datum_axis_face_id = match parse_opt_strict_u32(args, "datum_axis_face_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(e, json!({})),
+                };
                 let report = inspect_brep_metrology(
                     solid,
                     mesh,
@@ -5003,18 +5170,21 @@ impl AgentSession {
         let min_wall_mm = args
             .get("min_wall_mm")
             .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
             .unwrap_or(1.5)
-            .max(0.1);
+            .clamp(0.1, 1_000.0);
         let min_fillet_mm = args
             .get("min_fillet_mm")
             .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
             .unwrap_or(0.5)
-            .max(0.05);
+            .clamp(0.05, 500.0);
         let max_hole_aspect = args
             .get("max_hole_aspect_ratio")
             .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
             .unwrap_or(6.0)
-            .max(1.0);
+            .clamp(1.0, 100.0);
 
         let dx = (mp.bbox_max[0] - mp.bbox_min[0]).max(0.0);
         let dy = (mp.bbox_max[1] - mp.bbox_min[1]).max(0.0);
@@ -5481,16 +5651,60 @@ impl AgentSession {
             && args.get("export_urdf_path").is_none()
             && args.get("pick_mate_faces").is_none();
         let mut build = if use_lightweight {
-            asm.solve_and_build_lightweight(defl, None)
+            if self.workspace_root.is_some() {
+                if self.lightweight_cache_dir.is_none() {
+                    match PrivateTempDir::new("mesh_cache") {
+                        Ok(d) => self.lightweight_cache_dir = Some(d),
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Failed to allocate sandboxed lightweight mesh cache: {e}"),
+                                json!({}),
+                            );
+                        }
+                    }
+                }
+                let cache_path = self.lightweight_cache_dir.as_ref().map(|d| d.path());
+                asm.solve_and_build_lightweight(defl, cache_path)
+            } else {
+                asm.solve_and_build_lightweight(defl, None)
+            }
         } else {
             asm.solve_and_build(defl)
         };
 
         if let Some(pm) = args.get("pick_mate_faces").and_then(|v| v.as_object()) {
-            let ca_id = pm.get("comp_a").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let fa_id = pm.get("face_a_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let cb_id = pm.get("comp_b").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let fb_id = pm.get("face_b_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let ca_id = match pm
+                .get("comp_a")
+                .ok_or_else(|| "pick_mate_faces requires integer 'comp_a'".to_string())
+                .and_then(|v| parse_strict_u32(v, "pick_mate_faces.comp_a"))
+            {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+            let fa_id = match pm
+                .get("face_a_id")
+                .ok_or_else(|| "pick_mate_faces requires integer 'face_a_id'".to_string())
+                .and_then(|v| parse_strict_u32(v, "pick_mate_faces.face_a_id"))
+            {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+            let cb_id = match pm
+                .get("comp_b")
+                .ok_or_else(|| "pick_mate_faces requires integer 'comp_b'".to_string())
+                .and_then(|v| parse_strict_u32(v, "pick_mate_faces.comp_b"))
+            {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+            let fb_id = match pm
+                .get("face_b_id")
+                .ok_or_else(|| "pick_mate_faces requires integer 'face_b_id'".to_string())
+                .and_then(|v| parse_strict_u32(v, "pick_mate_faces.face_b_id"))
+            {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
             let ca = build.components.iter().find(|c| c.id == ca_id);
             let cb = build.components.iter().find(|c| c.id == cb_id);
             let (Some(comp_a), Some(comp_b)) = (ca, cb) else {
@@ -5625,6 +5839,31 @@ impl AgentSession {
         let total_instances = build.components.len();
         let unique_meshes = unique_geom_keys.len();
 
+        let parsed_friction_mu = match args.get("friction_mu") {
+            None | Some(Value::Null) => 0.2,
+            Some(v) => match v.as_f64() {
+                Some(mu) if mu.is_finite() && (0.0..=5.0).contains(&mu) => mu,
+                _ => {
+                    return ToolResult::err(
+                        "Invalid 'friction_mu': must be finite and in [0.0, 5.0]",
+                        json!({ "friction_mu": v }),
+                    );
+                }
+            },
+        };
+        let parsed_pretension_n = match args.get("bolt_pretension_n") {
+            None | Some(Value::Null) => 0.0,
+            Some(v) => match v.as_f64() {
+                Some(p) if p.is_finite() && (0.0..=1.0e9).contains(&p) => p,
+                _ => {
+                    return ToolResult::err(
+                        "Invalid 'bolt_pretension_n': must be finite and in [0.0, 1e9]",
+                        json!({ "bolt_pretension_n": v }),
+                    );
+                }
+            },
+        };
+
         let nbody_contact_json = if args
             .get("run_nbody_contact")
             .and_then(|v| v.as_bool())
@@ -5635,10 +5874,7 @@ impl AgentSession {
                 .and_then(|v| v.as_str())
                 .unwrap_or("bonded")
                 .to_ascii_lowercase();
-            let friction_mu = args
-                .get("friction_mu")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.2);
+            let friction_mu = parsed_friction_mu;
             let cmode = match mode_str.as_str() {
                 "frictionless" | "compression_only" => {
                     hainbuch_core::fem_physics::ContactMode::FrictionlessCompressionOnly
@@ -5650,20 +5886,27 @@ impl AgentSession {
                 }
                 _ => hainbuch_core::fem_physics::ContactMode::Bonded,
             };
-            let fix_i = args
+            let fix_i_u64 = args
                 .get("fixed_body_index")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let load_i = args
+                .unwrap_or(0);
+            let load_i_u64 = args
                 .get("loaded_body_index")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(build.component_parts.len().saturating_sub(1) as u64)
-                as usize;
+                .unwrap_or(build.component_parts.len().saturating_sub(1) as u64);
+            let n_bodies = build.component_parts.len();
+            if n_bodies == 0 || fix_i_u64 >= n_bodies as u64 || load_i_u64 >= n_bodies as u64 {
+                return ToolResult::err(
+                    format!(
+                        "fixed_body_index ({fix_i_u64}) and loaded_body_index ({load_i_u64}) must be < {n_bodies}"
+                    ),
+                    json!({}),
+                );
+            }
+            let fix_i = fix_i_u64 as usize;
+            let load_i = load_i_u64 as usize;
             let force_n = parse_vec3_opt(args.get("force_n")).unwrap_or([0.0, -10_000.0, 0.0]);
-            let pretension_n = args
-                .get("bolt_pretension_n")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let pretension_n = parsed_pretension_n;
             let cfg = FemConfig {
                 grid_resolution: args
                     .get("grid_resolution")
@@ -5984,6 +6227,9 @@ impl AgentSession {
             }
         }
         if let Some(os_arr) = args.get("offset_sections").and_then(|v| v.as_array()) {
+            if os_arr.len() > 256 {
+                return ToolResult::err("offset_sections exceeds safe limit (256)", json!({}));
+            }
             for (idx, item) in os_arr.iter().enumerate() {
                 let label = item
                     .get("label")
@@ -5998,11 +6244,16 @@ impl AgentSession {
                 let step_offsets_mm: Vec<f64> = item
                     .get("step_offsets_mm")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_f64())
+                            .filter(|v| v.is_finite())
+                            .collect()
+                    })
                     .unwrap_or_default();
-                if step_offsets_mm.is_empty() {
+                if step_offsets_mm.is_empty() || step_offsets_mm.len() > 64 {
                     return ToolResult::err(
-                        format!("offset_sections[{idx}] requires non-empty 'step_offsets_mm'"),
+                        format!("offset_sections[{idx}] requires 1..=64 finite 'step_offsets_mm'"),
                         json!({}),
                     );
                 }
@@ -6015,6 +6266,9 @@ impl AgentSession {
             }
         }
         if let Some(bv_arr) = args.get("broken_views").and_then(|v| v.as_array()) {
+            if bv_arr.len() > 256 {
+                return ToolResult::err("broken_views exceeds safe limit (256)", json!({}));
+            }
             for (idx, item) in bv_arr.iter().enumerate() {
                 let view_name = item
                     .get("view_name")
@@ -6041,6 +6295,17 @@ impl AgentSession {
                     .get("visual_gap_mm")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(6.0);
+                if !start.is_finite()
+                    || !end.is_finite()
+                    || start >= end
+                    || !visual_gap_mm.is_finite()
+                    || visual_gap_mm <= 0.0
+                {
+                    return ToolResult::err(
+                        format!("broken_views[{idx}] requires finite break_start_mm < break_end_mm and visual_gap_mm > 0"),
+                        json!({}),
+                    );
+                }
                 drw.broken_views
                     .push(hainbuch_core::drawing::BrokenViewSpec {
                         view_name,
@@ -6054,6 +6319,9 @@ impl AgentSession {
 
         let mut added_dims = 0usize;
         if let Some(dims) = args.get("manual_dimensions").and_then(|v| v.as_array()) {
+            if dims.len() > 256 {
+                return ToolResult::err("manual_dimensions exceeds safe limit (256)", json!({}));
+            }
             let base_id = drw
                 .manual_dimensions
                 .iter()
@@ -6062,7 +6330,7 @@ impl AgentSession {
                 .unwrap_or(0)
                 + 1;
             for (idx, d) in dims.iter().enumerate() {
-                let next_id = base_id + idx as u32;
+                let next_id = base_id.saturating_add(idx as u32);
                 let kind_str = d.get("kind").and_then(|v| v.as_str()).unwrap_or("linear");
                 let kind = match kind_str.to_ascii_lowercase().as_str() {
                     "linear" => ManualDimensionKind::Linear,
@@ -6089,13 +6357,21 @@ impl AgentSession {
                         json!({}),
                     );
                 };
+                if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                    return ToolResult::err(
+                        format!("manual_dimensions[{idx}] coordinates must be finite"),
+                        json!({}),
+                    );
+                }
                 let text_x = d
                     .get("text_x_mm")
                     .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.5 * (x1 + x2));
                 let text_y = d
                     .get("text_y_mm")
                     .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.5 * (y1 + y2) - 4.0);
                 let value_text = d
                     .get("value_text")
@@ -6107,49 +6383,67 @@ impl AgentSession {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let associative = d.get("associative").and_then(|a| {
-                    let kind_str = a.get("kind").and_then(|v| v.as_str())?;
-                    let view_name = a
-                        .get("view_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("front")
-                        .to_string();
-                    match kind_str.to_ascii_lowercase().as_str() {
-                        "bbox_span" => {
-                            Some(hainbuch_core::drawing::AssociativeDimTarget::BboxSpan {
-                                view_name,
-                                axis: a
-                                    .get("axis")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("X")
-                                    .to_string(),
-                            })
-                        }
-                        "cylinder_diameter" => {
-                            a.get("face_id").and_then(|v| v.as_u64()).map(|fid| {
-                                hainbuch_core::drawing::AssociativeDimTarget::CylinderDiameter {
+                let associative = if let Some(a) = d.get("associative") {
+                    if a.is_null() {
+                        None
+                    } else if let Some(kind_str) = a.get("kind").and_then(|v| v.as_str()) {
+                        let view_name = a
+                            .get("view_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("front")
+                            .to_string();
+                        match kind_str.to_ascii_lowercase().as_str() {
+                            "bbox_span" => {
+                                Some(hainbuch_core::drawing::AssociativeDimTarget::BboxSpan {
                                     view_name,
-                                    face_id: fid as u32,
-                                    tnp_face_key: None,
+                                    axis: a
+                                        .get("axis")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("X")
+                                        .to_string(),
+                                })
+                            }
+                            "cylinder_diameter" => match parse_opt_strict_u32(a, "face_id") {
+                                Ok(Some(fid)) => Some(
+                                    hainbuch_core::drawing::AssociativeDimTarget::CylinderDiameter {
+                                        view_name,
+                                        face_id: fid,
+                                        tnp_face_key: None,
+                                    },
+                                ),
+                                Ok(None) => None,
+                                Err(e) => return ToolResult::err(e, json!({})),
+                            },
+                            "face_to_face" => {
+                                let fa = match parse_opt_strict_u32(a, "face_a_id") {
+                                    Ok(v) => v,
+                                    Err(e) => return ToolResult::err(e, json!({})),
+                                };
+                                let fb = match parse_opt_strict_u32(a, "face_b_id") {
+                                    Ok(v) => v,
+                                    Err(e) => return ToolResult::err(e, json!({})),
+                                };
+                                match (fa, fb) {
+                                    (Some(face_a_id), Some(face_b_id)) => Some(
+                                        hainbuch_core::drawing::AssociativeDimTarget::FaceToFaceDistance {
+                                            view_name,
+                                            face_a_id,
+                                            face_b_id,
+                                            tnp_face_a: None,
+                                            tnp_face_b: None,
+                                        },
+                                    ),
+                                    _ => None,
                                 }
-                            })
+                            }
+                            _ => None,
                         }
-                        "face_to_face" => {
-                            let fa = a.get("face_a_id").and_then(|v| v.as_u64())? as u32;
-                            let fb = a.get("face_b_id").and_then(|v| v.as_u64())? as u32;
-                            Some(
-                                hainbuch_core::drawing::AssociativeDimTarget::FaceToFaceDistance {
-                                    view_name,
-                                    face_a_id: fa,
-                                    face_b_id: fb,
-                                    tnp_face_a: None,
-                                    tnp_face_b: None,
-                                },
-                            )
-                        }
-                        _ => None,
+                    } else {
+                        None
                     }
-                });
+                } else {
+                    None
+                };
                 drw.manual_dimensions.push(ManualDimension {
                     id: next_id,
                     kind,
@@ -6170,6 +6464,9 @@ impl AgentSession {
         }
 
         if let Some(welds) = args.get("weld_symbols").and_then(|v| v.as_array()) {
+            if welds.len() > 256 {
+                return ToolResult::err("weld_symbols exceeds safe limit (256)", json!({}));
+            }
             for (idx, w) in welds.iter().enumerate() {
                 let kind = match w
                     .get("kind")
@@ -6192,12 +6489,26 @@ impl AgentSession {
                     }
                 };
                 let size_mm = w.get("size_mm").and_then(|v| v.as_f64()).unwrap_or(4.0);
+                if !size_mm.is_finite() || size_mm <= 0.0 || size_mm > 500.0 {
+                    return ToolResult::err(
+                        format!("weld_symbols[{idx}]: size_mm must be finite and in (0, 500]"),
+                        json!({}),
+                    );
+                }
                 let size_prefix = w
                     .get("size_prefix")
                     .and_then(|v| v.as_str())
                     .unwrap_or("a")
                     .to_string();
                 let length_mm = w.get("length_mm").and_then(|v| v.as_f64());
+                if let Some(l) = length_mm {
+                    if !l.is_finite() || l <= 0.0 {
+                        return ToolResult::err(
+                            format!("weld_symbols[{idx}]: length_mm must be finite and > 0"),
+                            json!({}),
+                        );
+                    }
+                }
                 let all_around = w
                     .get("all_around")
                     .and_then(|v| v.as_bool())
@@ -6225,6 +6536,16 @@ impl AgentSession {
                     .get("ref_y_mm")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(arrow_y_mm - 12.0);
+                if !arrow_x_mm.is_finite()
+                    || !arrow_y_mm.is_finite()
+                    || !ref_x_mm.is_finite()
+                    || !ref_y_mm.is_finite()
+                {
+                    return ToolResult::err(
+                        format!("weld_symbols[{idx}]: arrow/ref coordinates must be finite"),
+                        json!({}),
+                    );
+                }
                 drw.weld_symbols
                     .push(hainbuch_core::drawing::WeldSymbolCallout {
                         kind,
@@ -6245,6 +6566,9 @@ impl AgentSession {
 
         let mut added_datums = 0usize;
         if let Some(tags) = args.get("datum_tags").and_then(|v| v.as_array()) {
+            if tags.len() > 256 {
+                return ToolResult::err("datum_tags exceeds safe limit (256)", json!({}));
+            }
             for (idx, t) in tags.iter().enumerate() {
                 let Some(letter) = t.get("letter").and_then(|v| v.as_str()) else {
                     return ToolResult::err(
@@ -6252,6 +6576,13 @@ impl AgentSession {
                         json!({}),
                     );
                 };
+                let trimmed = letter.trim().to_uppercase();
+                if trimmed.is_empty() || trimmed.len() > 8 {
+                    return ToolResult::err(
+                        format!("datum_tags[{idx}] 'letter' must be 1..=8 non-whitespace chars"),
+                        json!({}),
+                    );
+                }
                 let (Some(x), Some(y)) = (
                     t.get("x_mm").and_then(|v| v.as_f64()),
                     t.get("y_mm").and_then(|v| v.as_f64()),
@@ -6261,8 +6592,14 @@ impl AgentSession {
                         json!({}),
                     );
                 };
+                if !x.is_finite() || !y.is_finite() {
+                    return ToolResult::err(
+                        format!("datum_tags[{idx}] x_mm and y_mm must be finite"),
+                        json!({}),
+                    );
+                }
                 drw.datum_tags.push(DatumTag {
-                    letter: letter.trim().to_uppercase(),
+                    letter: trimmed,
                     x_mm: x,
                     y_mm: y,
                 });
@@ -6272,6 +6609,9 @@ impl AgentSession {
 
         let mut added_gdt = 0usize;
         if let Some(gdts) = args.get("gdt_callouts").and_then(|v| v.as_array()) {
+            if gdts.len() > 256 {
+                return ToolResult::err("gdt_callouts exceeds safe limit (256)", json!({}));
+            }
             for (idx, g) in gdts.iter().enumerate() {
                 let sym_str = g
                     .get("symbol")
@@ -6603,6 +6943,15 @@ impl AgentSession {
                 json!({}),
             ));
         };
+        if comps.len() > 256 {
+            return Err(ToolResult::err(
+                format!(
+                    "Custom assembly components count {} exceeds safe limit (256)",
+                    comps.len()
+                ),
+                json!({}),
+            ));
+        }
         for (idx, c) in comps.iter().enumerate() {
             let cname = c
                 .get("name")
@@ -6650,6 +6999,12 @@ impl AgentSession {
                 }
                 "box" => {
                     let sz = parse_vec3_opt(c.get("size_mm")).unwrap_or([40.0, 20.0, 40.0]);
+                    if !sz.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 1.0e5) {
+                        return Err(ToolResult::err(
+                            format!("Component #{idx} (box): size_mm components must be finite and in (0, 1e5]"),
+                            json!({}),
+                        ));
+                    }
                     let mut part = PartDocument::empty(&cname);
                     if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
                         if let Some(m) = parse_material(ms) {
@@ -6657,7 +7012,7 @@ impl AgentSession {
                         }
                     }
                     let mut sk = Sketch2D::new();
-                    sk.add_rectangle(0.0, 0.0, sz[0].max(0.5), sz[2].max(0.5), false);
+                    sk.add_rectangle(0.0, 0.0, sz[0], sz[2], false);
                     let sid = part.push_feature(
                         "BoxSketch",
                         FeatureKind::Sketch {
@@ -6670,7 +7025,7 @@ impl AgentSession {
                         "BoxExtrude",
                         FeatureKind::ExtrudeBoss {
                             sketch_id: sid,
-                            depth_mm: sz[1].max(0.5),
+                            depth_mm: sz[1],
                             symmetric: false,
                             reverse: false,
                         },
@@ -6678,7 +7033,7 @@ impl AgentSession {
                     if let Some(depth_param) = c.get("depth_param").and_then(|v| v.as_str()) {
                         part.parameters.push(hainbuch_core::GlobalParameter::new(
                             depth_param,
-                            format!("{}", sz[1].max(0.5)),
+                            format!("{}", sz[1]),
                         ));
                         part.parameter_bindings
                             .push(hainbuch_core::ParameterBinding {
@@ -6695,6 +7050,18 @@ impl AgentSession {
                         .and_then(|v| v.as_f64())
                         .unwrap_or(30.0);
                     let height = c.get("height_mm").and_then(|v| v.as_f64()).unwrap_or(40.0);
+                    if !dia.is_finite()
+                        || !height.is_finite()
+                        || dia <= 0.0
+                        || height <= 0.0
+                        || dia > 1.0e5
+                        || height > 1.0e5
+                    {
+                        return Err(ToolResult::err(
+                            format!("Component #{idx} (cylinder): diameter_mm and height_mm must be finite and in (0, 1e5]"),
+                            json!({}),
+                        ));
+                    }
                     let mut part = PartDocument::empty(&cname);
                     if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
                         if let Some(m) = parse_material(ms) {
@@ -6702,7 +7069,7 @@ impl AgentSession {
                         }
                     }
                     let mut sk = Sketch2D::new();
-                    sk.add_circle(0.0, 0.0, (dia * 0.5).max(0.5), false);
+                    sk.add_circle(0.0, 0.0, dia * 0.5, false);
                     let sid = part.push_feature(
                         "CylSketch",
                         FeatureKind::Sketch {
@@ -6715,7 +7082,7 @@ impl AgentSession {
                         "CylExtrude",
                         FeatureKind::ExtrudeBoss {
                             sketch_id: sid,
-                            depth_mm: height.max(0.5),
+                            depth_mm: height,
                             symmetric: false,
                             reverse: false,
                         },
@@ -6723,7 +7090,7 @@ impl AgentSession {
                     if let Some(depth_param) = c.get("depth_param").and_then(|v| v.as_str()) {
                         part.parameters.push(hainbuch_core::GlobalParameter::new(
                             depth_param,
-                            format!("{}", height.max(0.5)),
+                            format!("{height}"),
                         ));
                         part.parameter_bindings
                             .push(hainbuch_core::ParameterBinding {
@@ -6803,20 +7170,33 @@ impl AgentSession {
         }
 
         if let Some(mates) = args.get("mates").and_then(|v| v.as_array()) {
+            if mates.len() > 512 {
+                return Err(ToolResult::err(
+                    "Assembly mates exceeds safe limit (512)",
+                    json!({}),
+                ));
+            }
             for (idx, m) in mates.iter().enumerate() {
                 let mname = m
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .unwrap_or_else(|| format!("Mate_{}", idx + 1));
-                let (Some(ca), Some(cb)) = (
-                    m.get("comp_a").and_then(|v| v.as_u64()).map(|n| n as u32),
-                    m.get("comp_b").and_then(|v| v.as_u64()).map(|n| n as u32),
-                ) else {
-                    return Err(ToolResult::err(
-                        format!("Mate #{idx} requires integer 'comp_a' and 'comp_b'"),
-                        json!({}),
-                    ));
+                let ca = match m
+                    .get("comp_a")
+                    .ok_or_else(|| format!("Mate #{idx} requires integer 'comp_a'"))
+                    .and_then(|v| parse_strict_u32(v, "comp_a"))
+                {
+                    Ok(v) => v,
+                    Err(e) => return Err(ToolResult::err(e, json!({}))),
+                };
+                let cb = match m
+                    .get("comp_b")
+                    .ok_or_else(|| format!("Mate #{idx} requires integer 'comp_b'"))
+                    .and_then(|v| parse_strict_u32(v, "comp_b"))
+                {
+                    Ok(v) => v,
+                    Err(e) => return Err(ToolResult::err(e, json!({}))),
                 };
                 let mkind = match parse_mate_kind(m) {
                     Ok(k) => k,
@@ -6831,26 +7211,37 @@ impl AgentSession {
         }
 
         if let Some(links) = args.get("in_context_links").and_then(|v| v.as_array()) {
+            if links.len() > 512 {
+                return Err(ToolResult::err(
+                    "in_context_links exceeds safe limit (512)",
+                    json!({}),
+                ));
+            }
             for (idx, l) in links.iter().enumerate() {
                 let lname = l
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .unwrap_or_else(|| format!("InContextLink_{}", idx + 1));
-                let (Some(src_id), Some(dst_id)) = (
-                    l.get("source_comp_id")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32),
-                    l.get("target_comp_id")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32),
-                ) else {
-                    return Err(ToolResult::err(
-                        format!(
-                            "in_context_links[{idx}] requires integer 'source_comp_id' and 'target_comp_id'"
-                        ),
-                        json!({}),
-                    ));
+                let src_id = match l
+                    .get("source_comp_id")
+                    .ok_or_else(|| {
+                        format!("in_context_links[{idx}] requires integer 'source_comp_id'")
+                    })
+                    .and_then(|v| parse_strict_u32(v, "source_comp_id"))
+                {
+                    Ok(v) => v,
+                    Err(e) => return Err(ToolResult::err(e, json!({}))),
+                };
+                let dst_id = match l
+                    .get("target_comp_id")
+                    .ok_or_else(|| {
+                        format!("in_context_links[{idx}] requires integer 'target_comp_id'")
+                    })
+                    .and_then(|v| parse_strict_u32(v, "target_comp_id"))
+                {
+                    Ok(v) => v,
+                    Err(e) => return Err(ToolResult::err(e, json!({}))),
                 };
                 let Some(target_param) = l.get("target_param").and_then(|v| v.as_str()) else {
                     return Err(ToolResult::err(
@@ -7073,9 +7464,28 @@ impl AgentSession {
                 ) {
                     return ToolResult::err(msg, json!({ "action": "activate" }));
                 }
+                let auto_rollback = args
+                    .get("auto_rollback_on_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let mut test_cache = RebuildCache::default();
+                let test_build = working.rebuild_incremental(&mut test_cache, self.deflection);
+                if test_build.has_errors() && auto_rollback {
+                    return ToolResult::err(
+                        format!(
+                            "Activating configuration '{cfg_name}' produced CAD rebuild errors and was rolled back"
+                        ),
+                        json!({
+                            "action": "activate",
+                            "rolled_back": true,
+                            "diagnostics": Self::diagnostics_json(&test_build),
+                        }),
+                    );
+                }
                 let prev = std::mem::replace(&mut self.doc, working);
                 self.history.push(prev);
-                self.rebuild();
+                self.cache = test_cache;
+                self.last_build = test_build;
                 ToolResult::ok(json!({
                     "ok": !self.last_build.has_errors(),
                     "action": "activate",
@@ -7110,7 +7520,7 @@ impl AgentSession {
             ..Default::default()
         };
         if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
-            cfg.grid_resolution = (res as usize).clamp(4, 20);
+            cfg.grid_resolution = res.clamp(4, 20) as usize;
         }
         if let Some(m) = args.get("mesher").and_then(|v| v.as_str()) {
             cfg.mesher = match m.to_ascii_lowercase().as_str() {
@@ -7127,7 +7537,10 @@ impl AgentSession {
                 cfg.fixed_side = side;
             }
         }
-        let fixed_face_ids = parse_u32_vec(args.get("fixed_face_ids"));
+        let fixed_face_ids = match parse_opt_strict_u32_array(args, "fixed_face_ids", 4096) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
         if !fixed_face_ids.is_empty() {
             cfg.fixed_face_ids = fixed_face_ids;
         }
@@ -7256,6 +7669,15 @@ impl AgentSession {
 
         let axis_origin = parse_vec3_opt(args.get("axis_origin")).unwrap_or([0.0, 0.0, 0.0]);
         let axis_dir = parse_vec3_opt(args.get("axis_dir")).unwrap_or([0.0, 1.0, 0.0]);
+        let axis_len =
+            (axis_dir[0] * axis_dir[0] + axis_dir[1] * axis_dir[1] + axis_dir[2] * axis_dir[2])
+                .sqrt();
+        if !axis_len.is_finite() || axis_len < 1.0e-9 {
+            return ToolResult::err(
+                "motion_study 'axis_dir' must be a non-zero finite 3D vector",
+                json!({}),
+            );
+        }
         let start_val = args
             .get("start_val")
             .and_then(|v| v.as_f64())
@@ -7268,6 +7690,12 @@ impl AgentSession {
             .get("end_val")
             .and_then(|v| v.as_f64())
             .unwrap_or(default_end);
+        if !start_val.is_finite() || !end_val.is_finite() {
+            return ToolResult::err(
+                "motion_study 'start_val' and 'end_val' must be finite numbers",
+                json!({}),
+            );
+        }
         let steps = args
             .get("steps")
             .and_then(|v| v.as_u64())
@@ -7452,10 +7880,10 @@ impl AgentSession {
                         json!({ "action": action, "face_id": face_id }),
                     );
                 };
-                let plane_feature_id = args
-                    .get("plane_feature_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|u| u as FeatureId);
+                let plane_feature_id = match parse_opt_strict_u32(args, "plane_feature_id") {
+                    Ok(v) => v,
+                    Err(msg) => return ToolResult::err(msg, json!({ "action": action })),
+                };
                 let plane = if let Some(pobj) = args.get("plane").and_then(|v| v.as_object()) {
                     let base_str = pobj.get("base").and_then(|v| v.as_str()).unwrap_or("right");
                     let Some(base) = parse_base_plane(base_str) else {
@@ -7654,7 +8082,26 @@ impl AgentSession {
             part.params.relief_depth_mm = rd;
         }
 
+        if !part.base_width_mm.is_finite()
+            || !part.base_depth_mm.is_finite()
+            || !part.params.thickness_mm.is_finite()
+            || part.base_width_mm <= 0.0
+            || part.base_depth_mm <= 0.0
+            || part.params.thickness_mm <= 0.0
+            || part.base_width_mm > 50_000.0
+            || part.base_depth_mm > 50_000.0
+            || part.params.thickness_mm > 500.0
+        {
+            return ToolResult::err(
+                "Sheet metal base dimensions (<= 50000 mm) and thickness (<= 500 mm) must be finite and > 0",
+                json!({}),
+            );
+        }
+
         if let Some(flanges_arr) = args.get("flanges").and_then(|v| v.as_array()) {
+            if flanges_arr.len() > 128 {
+                return ToolResult::err("sheet_metal flanges exceeds safe limit (128)", json!({}));
+            }
             let mut parsed_flanges = Vec::with_capacity(flanges_arr.len());
             for (idx, fl) in flanges_arr.iter().enumerate() {
                 let edge_str = fl.get("edge").and_then(|v| v.as_str()).unwrap_or("pos_x");
@@ -7688,6 +8135,9 @@ impl AgentSession {
         }
 
         if let Some(holes_arr) = args.get("holes").and_then(|v| v.as_array()) {
+            if holes_arr.len() > 128 {
+                return ToolResult::err("sheet_metal holes exceeds safe limit (128)", json!({}));
+            }
             let mut parsed_holes = Vec::with_capacity(holes_arr.len());
             for (idx, h) in holes_arr.iter().enumerate() {
                 let (Some(x_mm), Some(z_mm), Some(diameter_mm)) = (
@@ -8150,7 +8600,10 @@ impl AgentSession {
             };
         let report =
             hainbuch_core::verify::verify_part_engineering(&self.doc, &spec, self.deflection);
-        let passed = report.verdict != hainbuch_core::verify::CheckStatus::Fail;
+        let passed = matches!(
+            report.verdict,
+            hainbuch_core::verify::CheckStatus::Pass | hainbuch_core::verify::CheckStatus::Warn
+        );
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
@@ -8388,7 +8841,34 @@ impl AgentSession {
         if let Some(ct_val) = args.get("custom_tolerances") {
             if !ct_val.is_null() {
                 match serde_json::from_value::<Vec<ToleranceParameterSpec>>(ct_val.clone()) {
-                    Ok(custom) if !custom.is_empty() => specs = custom,
+                    Ok(custom) if !custom.is_empty() => {
+                        if custom.len() > 64 {
+                            return ToolResult::err(
+                                format!(
+                                    "custom_tolerances count {} exceeds safe limit (64)",
+                                    custom.len()
+                                ),
+                                json!({}),
+                            );
+                        }
+                        for (i, sp) in custom.iter().enumerate() {
+                            if !sp.current_tol.is_finite()
+                                || !sp.candidate_wider_tol.is_finite()
+                                || sp.current_tol <= 0.0
+                                || sp.candidate_wider_tol <= 0.0
+                                || sp.current_tol > 1.0e4
+                                || sp.candidate_wider_tol > 1.0e4
+                            {
+                                return ToolResult::err(
+                                    format!(
+                                        "custom_tolerances[{i}] tolerance values must be finite and in (0, 1e4]"
+                                    ),
+                                    json!({}),
+                                );
+                            }
+                        }
+                        specs = custom;
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         return ToolResult::err(
@@ -8495,18 +8975,26 @@ impl AgentSession {
             };
 
         let validate_solve_inp_target = |inp_p: &Path| -> Result<(), ToolResult> {
-            let has_inp_ext = inp_p
+            let has_lowercase_inp_ext = inp_p
                 .extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("inp"));
-            if !has_inp_ext {
+                .is_some_and(|e| e == "inp");
+            if !has_lowercase_inp_ext {
                 return Err(ToolResult::err(
-                    "CalculiX solver 'output_path' must end with '.inp'",
+                    "CalculiX solver 'output_path' must end with lowercase '.inp'",
                     json!({ "output_path": inp_p.to_string_lossy() }),
                 ));
             }
+            if let Some(stem_str) = inp_p.file_stem().and_then(|s| s.to_str()) {
+                if stem_str.is_empty() || stem_str.starts_with('-') {
+                    return Err(ToolResult::err(
+                        "CalculiX solver 'output_path' filename stem cannot be empty or start with '-'",
+                        json!({ "output_path": inp_p.to_string_lossy() }),
+                    ));
+                }
+            }
             if let (Some(parent), Some(stem)) = (inp_p.parent(), inp_p.file_stem()) {
-                for ext in ["frd", "dat", "sta", "cvg", "12d", "rout"] {
+                for ext in ["frd", "dat", "sta", "cvg", "12d", "rout", "msh", "nam"] {
                     let mut sibling_name = stem.to_os_string();
                     sibling_name.push(".");
                     sibling_name.push(ext);
@@ -9614,11 +10102,24 @@ impl AgentSession {
                 }
 
                 if action == "create_part" {
+                    let mut next_cache = RebuildCache::default();
+                    let next_build =
+                        part_doc.rebuild_incremental(&mut next_cache, self.deflection);
+                    if next_build.solid.is_none() || next_build.has_errors() {
+                        return ToolResult::err(
+                            "Toolbox part rebuild failed — active session document left unchanged",
+                            json!({
+                                "action": "create_part",
+                                "spec": spec,
+                                "diagnostics": Self::diagnostics_json(&next_build),
+                            }),
+                        );
+                    }
                     self.history.push(self.doc.clone());
                     self.doc = part_doc;
-                    self.cache = RebuildCache::default();
+                    self.cache = next_cache;
+                    self.last_build = next_build;
                     self.clear_auxiliary_session_caches();
-                    self.rebuild();
                     let mut payload = self.state_summary_json();
                     payload["ok"] = json!(true);
                     payload["action"] = json!("create_part");
@@ -10036,6 +10537,33 @@ fn parse_strict_u32(val: &Value, field: &str) -> Result<u32, String> {
     })
 }
 
+fn parse_opt_strict_u32(args: &Value, field: &str) -> Result<Option<u32>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse_strict_u32(v, field).map(Some),
+    }
+}
+
+fn parse_opt_strict_u32_array(
+    args: &Value,
+    field: &str,
+    max_len: usize,
+) -> Result<Vec<u32>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => {
+            let parsed = parse_strict_u32_array(v, field)?;
+            if parsed.len() > max_len {
+                return Err(format!(
+                    "Invalid '{field}': array length {} exceeds safe limit ({max_len})",
+                    parsed.len()
+                ));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
 fn parse_strict_u32_array(val: &Value, field: &str) -> Result<Vec<u32>, String> {
     let Some(arr) = val.as_array() else {
         return Err(format!(
@@ -10047,16 +10575,6 @@ fn parse_strict_u32_array(val: &Value, field: &str) -> Result<Vec<u32>, String> 
         out.push(parse_strict_u32(item, &format!("{field}[{idx}]"))?);
     }
     Ok(out)
-}
-
-fn parse_u32_vec(v: Option<&Value>) -> Vec<u32> {
-    v.and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|e| e.as_u64().and_then(|n| u32::try_from(n).ok()))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn parse_mate_axis(s: &str) -> Option<MateAxis> {
@@ -10230,6 +10748,17 @@ fn add_sketch_entities_from_json(
                         "Entity #{idx} (constrained_rect) requires 'height'"
                     ));
                 };
+                if !x0.is_finite()
+                    || !y0.is_finite()
+                    || !width.is_finite()
+                    || !height.is_finite()
+                    || width <= 0.0
+                    || height <= 0.0
+                {
+                    return Err(format!(
+                        "Entity #{idx} (constrained_rect): x0, y0, width (>0), and height (>0) must be finite"
+                    ));
+                }
                 let ids = sketch.add_constrained_rect(x0, y0, width, height);
                 created_entities
                     .push(json!({ "index": idx, "type": "constrained_rect", "line_ids": ids }));
@@ -10250,7 +10779,16 @@ fn add_sketch_entities_from_json(
                 let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let radius = item.get("radius").and_then(|v| v.as_f64()).unwrap_or(20.0);
-                let sides = item.get("sides").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                    return Err(format!(
+                        "Entity #{idx} (polygon): cx, cy, and radius (>0) must be finite"
+                    ));
+                }
+                let sides = item
+                    .get("sides")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(6)
+                    .clamp(3, 64) as usize;
                 let ids = sketch.add_polygon(cx, cy, radius, sides, construction);
                 created_entities.push(json!({ "index": idx, "type": "polygon", "line_ids": ids }));
             }
@@ -10262,21 +10800,22 @@ fn add_sketch_entities_from_json(
                 created_entities.push(json!({ "index": idx, "type": "point", "id": eid }));
             }
             "line" => {
-                let (p1, p2) = if let (Some(a), Some(b)) = (
-                    item.get("start_id").and_then(|v| v.as_u64()),
-                    item.get("end_id").and_then(|v| v.as_u64()),
-                ) {
-                    (a as EntityId, b as EntityId)
-                } else {
-                    let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
-                    let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    (
-                        sketch.add_point(x1, y1, false),
-                        sketch.add_point(x2, y2, false),
-                    )
-                };
+                let (p1, p2) =
+                    if let (Some(va), Some(vb)) = (item.get("start_id"), item.get("end_id")) {
+                        (
+                            parse_strict_u32(va, "line.start_id")?,
+                            parse_strict_u32(vb, "line.end_id")?,
+                        )
+                    } else {
+                        let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
+                        let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        (
+                            sketch.add_point(x1, y1, false),
+                            sketch.add_point(x2, y2, false),
+                        )
+                    };
                 let eid = sketch.add_line(p1, p2, construction);
                 created_entities.push(json!({
                     "index": idx, "type": "line", "id": eid, "start_id": p1, "end_id": p2
@@ -10288,9 +10827,9 @@ fn add_sketch_entities_from_json(
                         "Entity #{idx} (polyline_closed) requires 'points': [[x,y], ...]"
                     ));
                 };
-                if pts_arr.len() < 3 {
+                if pts_arr.len() < 3 || pts_arr.len() > 1024 {
                     return Err(format!(
-                        "Entity #{idx} (polyline_closed) requires >= 3 points"
+                        "Entity #{idx} (polyline_closed) requires 3..=1024 points"
                     ));
                 }
                 let mut pt_ids = Vec::with_capacity(pts_arr.len());
@@ -10402,15 +10941,16 @@ fn add_sketch_constraint_from_json(sk: &mut Sketch2D, c: &Value) -> Result<(), S
         .and_then(|v| v.as_str())
         .ok_or("missing constraint 'type'")?;
     let u32_req = |k: &str| -> Result<EntityId, String> {
-        c.get(k)
-            .and_then(|v| v.as_u64())
-            .map(|v| v as EntityId)
-            .ok_or_else(|| format!("constraint '{kind}' requires '{k}'"))
+        let val = c
+            .get(k)
+            .ok_or_else(|| format!("constraint '{kind}' requires '{k}'"))?;
+        parse_strict_u32(val, k)
     };
     let f64_req = |k: &str| -> Result<f64, String> {
         c.get(k)
             .and_then(|v| v.as_f64())
-            .ok_or_else(|| format!("constraint '{kind}' requires numeric '{k}'"))
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("constraint '{kind}' requires finite numeric '{k}'"))
     };
 
     let constraint = match kind {
@@ -10515,13 +11055,10 @@ fn add_sketch_constraint_from_json(sk: &mut Sketch2D, c: &Value) -> Result<(), S
 fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<(), String> {
     let as_f64 = || {
         val.as_f64()
-            .ok_or_else(|| format!("Field '{field}' expects a number"))
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("Field '{field}' expects a finite number"))
     };
-    let as_u32 = || {
-        val.as_u64()
-            .map(|n| n as u32)
-            .ok_or_else(|| format!("Field '{field}' expects a positive integer"))
-    };
+    let as_u32 = || parse_strict_u32(val, field);
     let as_bool = || {
         val.as_bool()
             .ok_or_else(|| format!("Field '{field}' expects a boolean"))
@@ -10720,6 +11257,12 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             if arr.len() < 2 {
                 return Err("Field 'spine_points' requires at least 2 points".into());
             }
+            if arr.len() > 512 {
+                return Err(format!(
+                    "Field 'spine_points' length {} exceeds safe limit (512)",
+                    arr.len()
+                ));
+            }
             let mut pts = Vec::with_capacity(arr.len());
             for p in arr {
                 pts.push(
@@ -10870,6 +11413,12 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             if arr.len() < 2 {
                 return Err("Field 'waypoints_mm' requires at least 2 points".into());
             }
+            if arr.len() > 512 {
+                return Err(format!(
+                    "Field 'waypoints_mm' length {} exceeds safe limit (512)",
+                    arr.len()
+                ));
+            }
             let mut pts = Vec::with_capacity(arr.len());
             for p in arr {
                 pts.push(
@@ -10883,7 +11432,7 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             *num_sections = as_u32()?.clamp(3, 24);
         }
         (FeatureKind::CurveDrivenPattern { count, .. }, "count") => {
-            *count = (as_f64()?.round() as u32).clamp(2, 64)
+            *count = as_u32()?.clamp(2, 64);
         }
         (FeatureKind::CurveDrivenPattern { align_tangent, .. }, "align_tangent") => {
             *align_tangent = as_bool()?
@@ -10894,6 +11443,12 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
                 .ok_or("Field 'curve_3d' expects an array of [x, y, z] points")?;
             if arr.len() < 2 {
                 return Err("Field 'curve_3d' requires at least 2 points".into());
+            }
+            if arr.len() > 512 {
+                return Err(format!(
+                    "Field 'curve_3d' length {} exceeds safe limit (512)",
+                    arr.len()
+                ));
             }
             let mut pts = Vec::with_capacity(arr.len());
             for p in arr {

@@ -849,10 +849,22 @@ fn draw_calculix_solver_tab(
                             ui.end_row();
                             ui.strong("Netz / Elemente:");
                             ui.label(format!(
-                                "{} Knoten | {} Elemente | {} B31-Schrauben",
-                                rep.node_count, rep.element_count, rep.bolt_pretension_sections
+                                "{} Knoten | {} Elemente | {} B31-Schrauben | {} Kontaktpaare",
+                                rep.node_count,
+                                rep.element_count,
+                                rep.bolt_pretension_sections,
+                                rep.contact_pairs_count
                             ));
                             ui.end_row();
+                            if !rep.body_bc_summary.is_empty() {
+                                ui.strong("Koerper-Lagerung:");
+                                ui.label(
+                                    RichText::new(sanitize_ui_text(&rep.body_bc_summary.join(" | ")))
+                                        .small()
+                                        .color(CAD_MUTED),
+                                );
+                                ui.end_row();
+                            }
                             ui.strong("Vernetzer / Groesse:");
                             ui.label(format!(
                                 "{} ({:.1} KB)",

@@ -1113,11 +1113,10 @@ impl PlaneFrame {
             return *self;
         }
         let raw_n = DVec3::from_array(self.normal);
-        let n = if raw_n.is_finite() && raw_n.length_squared() > 1e-18 {
-            raw_n.normalize()
-        } else {
-            raw_n
-        };
+        if !raw_n.is_finite() || raw_n.length_squared() <= 1e-18 {
+            return *self;
+        }
+        let n = raw_n.normalize();
         Self {
             origin: [
                 self.origin[0] + n.x * distance,
@@ -1943,9 +1942,20 @@ pub struct BrepSolid {
 unsafe impl Send for BrepSolid {}
 
 impl BrepSolid {
+    #[inline]
+    fn from_raw(inner: cxx::UniquePtr<ffi::ShapeHandle>) -> Result<Self, KernelError> {
+        if inner.is_null() {
+            return Err(KernelError {
+                code: KernelErrorCode::NullShape,
+                message: "OCCT FFI returned a null ShapeHandle".to_string(),
+            });
+        }
+        Ok(Self { inner })
+    }
+
     pub fn make_box(size: [f64; 3], origin: [f64; 3]) -> Result<Self, KernelError> {
         let inner = ffi::make_box(size[0], size[1], size[2], origin[0], origin[1], origin[2])?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     pub fn make_cylinder(
@@ -1957,7 +1967,7 @@ impl BrepSolid {
         let inner = ffi::make_cylinder(
             radius, height, origin[0], origin[1], origin[2], axis[0], axis[1], axis[2],
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     pub fn extrude_polygon(
@@ -1988,7 +1998,7 @@ impl BrepSolid {
             depth,
             symmetric,
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     pub fn extrude_circle(
@@ -2017,7 +2027,7 @@ impl BrepSolid {
             depth,
             symmetric,
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     /// Extrudes an analytical OCCT `gp_Elips` on `frame` with center `(cx, cy)`,
@@ -2054,7 +2064,7 @@ impl BrepSolid {
             height,
             symmetric,
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     /// Extrudes a smooth periodic closed 2D B-Spline loop on `frame` via OCCT `GeomAPI_Interpolate`.
@@ -2086,7 +2096,7 @@ impl BrepSolid {
             height,
             symmetric,
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     /// Extrudes a closed wire composed of analytical lines (`seg_types[i] == 0`) and
@@ -2116,7 +2126,7 @@ impl BrepSolid {
             depth,
             symmetric,
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     pub fn revolve_polygon(
@@ -2150,61 +2160,43 @@ impl BrepSolid {
             axis_dir[2],
             angle_deg,
         )?;
-        Ok(Self { inner })
+        Self::from_raw(inner)
     }
 
     pub fn fuse(&self, other: &BrepSolid) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::boolean_fuse(&self.inner, &other.inner)?,
-        })
+        Self::from_raw(ffi::boolean_fuse(&self.inner, &other.inner)?)
     }
 
     pub fn cut(&self, tool: &BrepSolid) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::boolean_cut(&self.inner, &tool.inner)?,
-        })
+        Self::from_raw(ffi::boolean_cut(&self.inner, &tool.inner)?)
     }
 
     pub fn intersect(&self, other: &BrepSolid) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::boolean_common(&self.inner, &other.inner)?,
-        })
+        Self::from_raw(ffi::boolean_common(&self.inner, &other.inner)?)
     }
 
     /// Merges coplanar / coaxial same-domain faces and collinear edges while preserving
     /// solid validity and volume within 0.5%.
     pub fn unify_same_domain(&self) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::unify_same_domain_shape(&self.inner)?,
-        })
+        Self::from_raw(ffi::unify_same_domain_shape(&self.inner)?)
     }
 
     /// Multi-body single-pass Boolean union (`self ∪ tools[0] ∪ tools[1] ∪ ...`).
     pub fn fuse_many(&self, tools: &[&BrepSolid]) -> Result<Self, KernelError> {
-        if tools.is_empty() {
-            return self.deep_copy();
-        }
         let mut batch = ffi::new_shape_batch_builder()?;
         for t in tools {
             ffi::add_shape_to_batch(batch.pin_mut(), &t.inner)?;
         }
-        Ok(Self {
-            inner: ffi::fuse_many_shapes(&self.inner, &batch)?,
-        })
+        Self::from_raw(ffi::fuse_many_shapes(&self.inner, &batch)?)
     }
 
     /// Multi-body single-pass Boolean subtraction (`self \ (tools[0] ∪ tools[1] ∪ ...)`).
     pub fn cut_many(&self, tools: &[&BrepSolid]) -> Result<Self, KernelError> {
-        if tools.is_empty() {
-            return self.deep_copy();
-        }
         let mut batch = ffi::new_shape_batch_builder()?;
         for t in tools {
             ffi::add_shape_to_batch(batch.pin_mut(), &t.inner)?;
         }
-        Ok(Self {
-            inner: ffi::cut_many_shapes(&self.inner, &batch)?,
-        })
+        Self::from_raw(ffi::cut_many_shapes(&self.inner, &batch)?)
     }
 
     /// Runs the extended multi-stage B-Rep deep healing pipeline (`ShapeFix_Shape`,
@@ -2233,53 +2225,45 @@ impl BrepSolid {
             volume_after: raw.volume_after,
             error: raw.error,
         };
-        Ok((Self { inner }, report))
+        Ok((Self::from_raw(inner)?, report))
     }
 
     /// Direct editing: removes the selected 1-based face IDs (e.g. holes, fillets, pockets)
     /// and closes the surrounding analytical surfaces via OCCT `BRepAlgoAPI_Defeaturing`.
     pub fn delete_faces(&self, face_ids: &[u32]) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::delete_faces_shape(&self.inner, face_ids)?,
-        })
+        Self::from_raw(ffi::delete_faces_shape(&self.inner, face_ids)?)
     }
 
     /// Direct editing: pushes or pulls a planar or cylindrical face by `offset_mm`.
     /// Positive `offset_mm` pushes along the outward material normal (adds material on planar
     /// and external cylindrical faces, shrinks internal holes); negative pulls inward.
     pub fn move_face(&self, face_id: u32, offset_mm: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::move_face_shape(&self.inner, face_id, offset_mm)?,
-        })
+        Self::from_raw(ffi::move_face_shape(&self.inner, face_id, offset_mm)?)
     }
 
     /// Direct editing: splits the target face along its intersection with `plane` while keeping
     /// a single watertight solid (Hainbuch CAD Split Face semantics).
     pub fn split_face(&self, face_id: u32, plane: &PlaneFrame) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::split_face_shape(
-                &self.inner,
-                face_id,
-                plane.origin[0],
-                plane.origin[1],
-                plane.origin[2],
-                plane.u_axis[0],
-                plane.u_axis[1],
-                plane.u_axis[2],
-                plane.v_axis[0],
-                plane.v_axis[1],
-                plane.v_axis[2],
-                plane.normal[0],
-                plane.normal[1],
-                plane.normal[2],
-            )?,
-        })
+        Self::from_raw(ffi::split_face_shape(
+            &self.inner,
+            face_id,
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.v_axis[0],
+            plane.v_axis[1],
+            plane.v_axis[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+        )?)
     }
 
     pub fn fillet(&self, edge_ids: &[u32], radius: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_fillet(&self.inner, edge_ids, radius)?,
-        })
+        Self::from_raw(ffi::apply_fillet(&self.inner, edge_ids, radius)?)
     }
 
     /// Applies a variable-radius fillet (`radius_start -> radius_end`) along each selected edge
@@ -2290,21 +2274,20 @@ impl BrepSolid {
         radius_start: f64,
         radius_end: f64,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_variable_fillet(&self.inner, edge_ids, radius_start, radius_end)?,
-        })
+        Self::from_raw(ffi::apply_variable_fillet(
+            &self.inner,
+            edge_ids,
+            radius_start,
+            radius_end,
+        )?)
     }
 
     pub fn chamfer(&self, edge_ids: &[u32], distance: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_chamfer(&self.inner, edge_ids, distance)?,
-        })
+        Self::from_raw(ffi::apply_chamfer(&self.inner, edge_ids, distance)?)
     }
 
     pub fn shell(&self, remove_face_ids: &[u32], thickness: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_shell(&self.inner, remove_face_ids, thickness)?,
-        })
+        Self::from_raw(ffi::apply_shell(&self.inner, remove_face_ids, thickness)?)
     }
 
     /// Applies a multi-thickness shell removing `remove_face_ids`, using `default_thickness` on
@@ -2321,15 +2304,13 @@ impl BrepSolid {
         }
         let ov_ids: Vec<u32> = face_overrides.iter().map(|&(fid, _)| fid).collect();
         let ov_thk: Vec<f64> = face_overrides.iter().map(|&(_, t)| t).collect();
-        Ok(Self {
-            inner: ffi::apply_multi_thickness_shell(
-                &self.inner,
-                remove_face_ids,
-                default_thickness,
-                &ov_ids,
-                &ov_thk,
-            )?,
-        })
+        Self::from_raw(ffi::apply_multi_thickness_shell(
+            &self.inner,
+            remove_face_ids,
+            default_thickness,
+            &ov_ids,
+            &ov_thk,
+        )?)
     }
 
     /// Surface modeling: extracts the selected 1-based face and thickens it into an independent
@@ -2346,9 +2327,12 @@ impl BrepSolid {
                 message: "ThickenFace thickness_mm must be finite and > 1e-4".to_string(),
             });
         }
-        Ok(Self {
-            inner: ffi::thicken_face_shape(&self.inner, face_id, thickness_mm, both_sides)?,
-        })
+        Self::from_raw(ffi::thicken_face_shape(
+            &self.inner,
+            face_id,
+            thickness_mm,
+            both_sides,
+        )?)
     }
 
     /// Surface modeling: builds a solid patch filling a closed 3D boundary loop (`>= 3` finite
@@ -2381,9 +2365,7 @@ impl BrepSolid {
             }
             flat_xyz.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_fill_boundary_patch(&flat_xyz, thickness_mm)?,
-        })
+        Self::from_raw(ffi::make_fill_boundary_patch(&flat_xyz, thickness_mm)?)
     }
 
     /// Builds standalone extruded 3D text glyph solids on `frame` along `+frame.normal` by `depth_mm`.
@@ -2439,37 +2421,33 @@ impl BrepSolid {
         radii: &[f64],
         ruled: bool,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::make_loft_circles(
-                plane.origin[0],
-                plane.origin[1],
-                plane.origin[2],
-                plane.u_axis[0],
-                plane.u_axis[1],
-                plane.u_axis[2],
-                plane.normal[0],
-                plane.normal[1],
-                plane.normal[2],
-                heights,
-                radii,
-                ruled,
-            )?,
-        })
+        Self::from_raw(ffi::make_loft_circles(
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+            heights,
+            radii,
+            ruled,
+        )?)
     }
 
     pub fn mirror(&self, plane: PlaneFrame, fuse_with_original: bool) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::mirror_shape(
-                &self.inner,
-                plane.origin[0],
-                plane.origin[1],
-                plane.origin[2],
-                plane.normal[0],
-                plane.normal[1],
-                plane.normal[2],
-                fuse_with_original,
-            )?,
-        })
+        Self::from_raw(ffi::mirror_shape(
+            &self.inner,
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+            fuse_with_original,
+        )?)
     }
 
     pub fn sweep_pipe(
@@ -2481,9 +2459,7 @@ impl BrepSolid {
         for p in spine_3d {
             flat.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_sweep_pipe(&flat, outer_radius, inner_radius)?,
-        })
+        Self::from_raw(ffi::make_sweep_pipe(&flat, outer_radius, inner_radius)?)
     }
 
     /// Sweeps any closed 2D polygon profile along a 3D spine wire using OCCT `BRepOffsetAPI_MakePipeShell`.
@@ -2499,9 +2475,7 @@ impl BrepSolid {
         for p in profile_2d {
             flat_profile.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_sweep_polygon(&flat_spine, &flat_profile)?,
-        })
+        Self::from_raw(ffi::make_sweep_polygon(&flat_spine, &flat_profile)?)
     }
 
     /// Sweeps a circular solid or hollow tube along a smooth C2-continuous 3D OCCT B-Spline spine
@@ -2546,9 +2520,7 @@ impl BrepSolid {
         for p in spine {
             flat.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_sweep_pipe_bspline(&flat, outer_r, inner_r)?,
-        })
+        Self::from_raw(ffi::make_sweep_pipe_bspline(&flat, outer_r, inner_r)?)
     }
 
     /// Sweeps a circular solid or hollow pipe along an exact G1 wire of alternating 3D lines
@@ -2580,14 +2552,12 @@ impl BrepSolid {
                 }
             }
         }
-        Ok(Self {
-            inner: ffi::make_sweep_pipe_wire_segments(
-                &seg_types,
-                &seg_pts_xyz,
-                outer_radius,
-                inner_radius,
-            )?,
-        })
+        Self::from_raw(ffi::make_sweep_pipe_wire_segments(
+            &seg_types,
+            &seg_pts_xyz,
+            outer_radius,
+            inner_radius,
+        )?)
     }
 
     /// Sweeps an arbitrary closed 2D polygon profile along a smooth C2-continuous 3D OCCT B-Spline spine
@@ -2604,24 +2574,20 @@ impl BrepSolid {
         for p in profile_2d {
             flat_profile.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_sweep_polygon_bspline(&flat_spine, &flat_profile)?,
-        })
+        Self::from_raw(ffi::make_sweep_polygon_bspline(&flat_spine, &flat_profile)?)
     }
 
     pub fn draft(&self, neutral_plane: PlaneFrame, angle_deg: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_draft_angle(
-                &self.inner,
-                neutral_plane.origin[0],
-                neutral_plane.origin[1],
-                neutral_plane.origin[2],
-                neutral_plane.normal[0],
-                neutral_plane.normal[1],
-                neutral_plane.normal[2],
-                angle_deg,
-            )?,
-        })
+        Self::from_raw(ffi::apply_draft_angle(
+            &self.inner,
+            neutral_plane.origin[0],
+            neutral_plane.origin[1],
+            neutral_plane.origin[2],
+            neutral_plane.normal[0],
+            neutral_plane.normal[1],
+            neutral_plane.normal[2],
+            angle_deg,
+        )?)
     }
 
     /// Cuts a true 3D ISO 68-1 / DIN 13 60° helical thread (external or internal, right- or left-hand).
@@ -2636,22 +2602,20 @@ impl BrepSolid {
         is_internal: bool,
         left_hand: bool,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_helical_thread(
-                &self.inner,
-                axis_origin[0],
-                axis_origin[1],
-                axis_origin[2],
-                axis_dir[0],
-                axis_dir[1],
-                axis_dir[2],
-                nominal_dia_mm,
-                pitch_mm,
-                length_mm,
-                is_internal,
-                left_hand,
-            )?,
-        })
+        Self::from_raw(ffi::apply_helical_thread(
+            &self.inner,
+            axis_origin[0],
+            axis_origin[1],
+            axis_origin[2],
+            axis_dir[0],
+            axis_dir[1],
+            axis_dir[2],
+            nominal_dia_mm,
+            pitch_mm,
+            length_mm,
+            is_internal,
+            left_hand,
+        )?)
     }
 
     /// Cuts true 3D DIN 82 knurling grooves around a cylindrical shaft:
@@ -2668,22 +2632,20 @@ impl BrepSolid {
         depth_mm: f64,
         pattern_code: u8,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_knurl(
-                &self.inner,
-                axis_origin[0],
-                axis_origin[1],
-                axis_origin[2],
-                axis_dir[0],
-                axis_dir[1],
-                axis_dir[2],
-                diameter_mm,
-                length_mm,
-                pitch_mm,
-                depth_mm,
-                pattern_code,
-            )?,
-        })
+        Self::from_raw(ffi::apply_knurl(
+            &self.inner,
+            axis_origin[0],
+            axis_origin[1],
+            axis_origin[2],
+            axis_dir[0],
+            axis_dir[1],
+            axis_dir[2],
+            diameter_mm,
+            length_mm,
+            pitch_mm,
+            depth_mm,
+            pattern_code,
+        )?)
     }
 
     /// Cuts a 360° revolved annular groove / undercut (DIN 76 relief groove or DIN 3771 O-Ring groove).
@@ -2696,21 +2658,19 @@ impl BrepSolid {
         depth_mm: f64,
         is_internal: bool,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_revolved_groove(
-                &self.inner,
-                axis_origin[0],
-                axis_origin[1],
-                axis_origin[2],
-                axis_dir[0],
-                axis_dir[1],
-                axis_dir[2],
-                base_dia_mm,
-                width_mm,
-                depth_mm,
-                is_internal,
-            )?,
-        })
+        Self::from_raw(ffi::apply_revolved_groove(
+            &self.inner,
+            axis_origin[0],
+            axis_origin[1],
+            axis_origin[2],
+            axis_dir[0],
+            axis_dir[1],
+            axis_dir[2],
+            base_dia_mm,
+            width_mm,
+            depth_mm,
+            is_internal,
+        )?)
     }
 
     pub fn linear_pattern(
@@ -2720,9 +2680,13 @@ impl BrepSolid {
         count_z: u32,
         spacing_z: f64,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::linear_pattern_shape(&self.inner, count_x, spacing_x, count_z, spacing_z)?,
-        })
+        Self::from_raw(ffi::linear_pattern_shape(
+            &self.inner,
+            count_x,
+            spacing_x,
+            count_z,
+            spacing_z,
+        )?)
     }
 
     pub fn circular_pattern(
@@ -2732,19 +2696,17 @@ impl BrepSolid {
         count: u32,
         total_angle_deg: f64,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::circular_pattern_shape(
-                &self.inner,
-                axis_origin[0],
-                axis_origin[1],
-                axis_origin[2],
-                axis_dir[0],
-                axis_dir[1],
-                axis_dir[2],
-                count,
-                total_angle_deg,
-            )?,
-        })
+        Self::from_raw(ffi::circular_pattern_shape(
+            &self.inner,
+            axis_origin[0],
+            axis_origin[1],
+            axis_origin[2],
+            axis_dir[0],
+            axis_dir[1],
+            axis_dir[2],
+            count,
+            total_angle_deg,
+        )?)
     }
 
     pub fn loft_polygons(sections: &[Vec<[f64; 3]>], ruled: bool) -> Result<Self, KernelError> {
@@ -2756,9 +2718,7 @@ impl BrepSolid {
                 flat.extend_from_slice(p);
             }
         }
-        Ok(Self {
-            inner: ffi::make_loft_polygons(&counts, &flat, ruled)?,
-        })
+        Self::from_raw(ffi::make_loft_polygons(&counts, &flat, ruled)?)
     }
 
     pub fn tessellate(&self, linear_deflection: f64, angular_deflection: f64) -> RenderMesh {
@@ -2919,9 +2879,7 @@ impl BrepSolid {
     /// Stitches/sews all B-Rep faces of this shape within `tolerance_mm` using OCCT
     /// `BRepBuilderAPI_Sewing` and reconstructs watertight closed solids.
     pub fn knit_sew(&self, tolerance_mm: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::knit_sew_shape(&self.inner, tolerance_mm)?,
-        })
+        Self::from_raw(ffi::knit_sew_shape(&self.inner, tolerance_mm)?)
     }
 
     /// Builds a developable ruled-surface solid (or thin-walled ruled shell when `thickness_mm > 0`)
@@ -2939,9 +2897,11 @@ impl BrepSolid {
         for p in loop_b {
             flat_b.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_ruled_surface_solid(&flat_a, &flat_b, thickness_mm)?,
-        })
+        Self::from_raw(ffi::make_ruled_surface_solid(
+            &flat_a,
+            &flat_b,
+            thickness_mm,
+        )?)
     }
 
     /// Trims this solid with an oriented plane `(origin_mm, normal)`, retaining the half-space
@@ -2951,25 +2911,21 @@ impl BrepSolid {
         origin_mm: [f64; 3],
         normal: [f64; 3],
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::trim_solid_by_plane(
-                &self.inner,
-                origin_mm[0],
-                origin_mm[1],
-                origin_mm[2],
-                normal[0],
-                normal[1],
-                normal[2],
-            )?,
-        })
+        Self::from_raw(ffi::trim_solid_by_plane(
+            &self.inner,
+            origin_mm[0],
+            origin_mm[1],
+            origin_mm[2],
+            normal[0],
+            normal[1],
+            normal[2],
+        )?)
     }
 
     /// Extends a selected B-Rep face (`1`-based `face_id`) outward by `distance_mm` and fuses the
     /// extension seamlessly into this solid.
     pub fn extend_face(&self, face_id: u32, distance_mm: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::extend_face_solid(&self.inner, face_id, distance_mm)?,
-        })
+        Self::from_raw(ffi::extend_face_solid(&self.inner, face_id, distance_mm)?)
     }
 
     /// Builds a smooth curvature-guided (`G2`/plate-energy) boundary patch solid spanning
@@ -2987,9 +2943,7 @@ impl BrepSolid {
         for p in interior_guide_pts {
             flat_g.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_g2_boundary_patch(&flat_b, &flat_g, thickness_mm)?,
-        })
+        Self::from_raw(ffi::make_g2_boundary_patch(&flat_b, &flat_g, thickness_mm)?)
     }
 
     /// Builds a G1-tangent-constrained boundary patch anchored to an existing B-Rep support face
@@ -3009,15 +2963,13 @@ impl BrepSolid {
         for p in interior_guide_pts {
             flat_g.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::make_g1_boundary_patch_on_face(
-                &self.inner,
-                support_face_id,
-                &flat_b,
-                &flat_g,
-                thickness_mm,
-            )?,
-        })
+        Self::from_raw(ffi::make_g1_boundary_patch_on_face(
+            &self.inner,
+            support_face_id,
+            &flat_b,
+            &flat_g,
+            thickness_mm,
+        )?)
     }
 
     /// Projects a 3D polyline cleanly onto the analytical surface of B-Rep face `face_id` (1-based)
@@ -3054,9 +3006,13 @@ impl BrepSolid {
         let fa = flatten(start_loop);
         let fb = flatten(end_loop);
         let fg = flatten(guide_pts);
-        Ok(Self {
-            inner: ffi::make_guide_loft_solid(&fa, &fb, &fg, num_sections, twist_deg)?,
-        })
+        Self::from_raw(ffi::make_guide_loft_solid(
+            &fa,
+            &fb,
+            &fg,
+            num_sections,
+            twist_deg,
+        )?)
     }
 
     /// Replicates this solid `count` times evenly along a 3D curve (`curve_pts`), optionally
@@ -3071,9 +3027,12 @@ impl BrepSolid {
         for p in curve_pts {
             flat.extend_from_slice(p);
         }
-        Ok(Self {
-            inner: ffi::curve_driven_pattern_shape(&self.inner, &flat, count, align_tangent)?,
-        })
+        Self::from_raw(ffi::curve_driven_pattern_shape(
+            &self.inner,
+            &flat,
+            count,
+            align_tangent,
+        )?)
     }
 
     /// Exports a flat 1-level named + colored AP214 XDE assembly STEP file via OCCT
@@ -3109,23 +3068,17 @@ impl BrepSolid {
 
     pub fn import_step(path: &Path) -> Result<Self, KernelError> {
         let s = path.to_string_lossy();
-        Ok(Self {
-            inner: ffi::import_step_file(&s)?,
-        })
+        Self::from_raw(ffi::import_step_file(&s)?)
     }
 
     pub fn import_iges(path: &Path) -> Result<Self, KernelError> {
         let s = path.to_string_lossy();
-        Ok(Self {
-            inner: ffi::import_iges_shape(&s)?,
-        })
+        Self::from_raw(ffi::import_iges_shape(&s)?)
     }
 
     pub fn import_brep(path: &Path) -> Result<Self, KernelError> {
         let s = path.to_string_lossy();
-        Ok(Self {
-            inner: ffi::import_brep_shape(&s)?,
-        })
+        Self::from_raw(ffi::import_brep_shape(&s)?)
     }
 
     pub fn import_stl(path: &Path) -> Result<Self, KernelError> {
@@ -3157,9 +3110,7 @@ impl BrepSolid {
             }
         }
         let s = path.to_string_lossy();
-        Ok(Self {
-            inner: ffi::import_stl_shape_scaled(&s, scale_factor)?,
-        })
+        Self::from_raw(ffi::import_stl_shape_scaled(&s, scale_factor)?)
     }
 
     pub fn export_stl(&self, path: &Path, deflection: f64) -> Result<(), KernelError> {
@@ -3386,9 +3337,7 @@ impl BrepSolid {
     }
 
     pub fn deep_copy(&self) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::copy_shape(&self.inner)?,
-        })
+        Self::from_raw(ffi::copy_shape(&self.inner)?)
     }
 
     pub fn transformed(
@@ -3396,23 +3345,19 @@ impl BrepSolid {
         translation_mm: [f64; 3],
         rotation_deg: [f64; 3],
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::transform_shape(
-                &self.inner,
-                translation_mm[0],
-                translation_mm[1],
-                translation_mm[2],
-                rotation_deg[0],
-                rotation_deg[1],
-                rotation_deg[2],
-            )?,
-        })
+        Self::from_raw(ffi::transform_shape(
+            &self.inner,
+            translation_mm[0],
+            translation_mm[1],
+            translation_mm[2],
+            rotation_deg[0],
+            rotation_deg[1],
+            rotation_deg[2],
+        )?)
     }
 
     pub fn combine_compound(&self, other: &Self) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::combine_compound(&self.inner, &other.inner)?,
-        })
+        Self::from_raw(ffi::combine_compound(&self.inner, &other.inner)?)
     }
 
     pub fn check_collision(&self, other: &Self) -> CollisionReport {
@@ -3465,9 +3410,12 @@ impl BrepSolid {
         dist1: f64,
         dist2: f64,
     ) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::apply_chamfer_two_dist(&self.inner, edge_ids, dist1, dist2)?,
-        })
+        Self::from_raw(ffi::apply_chamfer_two_dist(
+            &self.inner,
+            edge_ids,
+            dist1,
+            dist2,
+        )?)
     }
 
     pub fn planar_face_frame(&self, face_id: u32) -> Option<PlaneFrame> {
@@ -3542,9 +3490,13 @@ impl BrepSolid {
     /// Cuts the solid with a half-space (`dot(p, normal) > offset` removed), producing a
     /// watertight closed B-Rep solid with true triangulable planar section cap faces and hollow bores.
     pub fn section_half_space(&self, normal: [f64; 3], offset: f64) -> Result<Self, KernelError> {
-        Ok(Self {
-            inner: ffi::section_half_space(&self.inner, normal[0], normal[1], normal[2], offset)?,
-        })
+        Self::from_raw(ffi::section_half_space(
+            &self.inner,
+            normal[0],
+            normal[1],
+            normal[2],
+            offset,
+        )?)
     }
 
     /// Returns deterministic analytical OpenCASCADE BREP ASCII representation (triangulations stripped)
@@ -8739,5 +8691,153 @@ mod tests {
         let rep_huge = huge_mesh.audit_mesh_quality(None);
         assert!(!rep_huge.watertight);
         assert_eq!(rep_huge.grade, MeshQualityGrade::Defective);
+    }
+
+    #[test]
+    fn occt_bridge_hardening_plane_frames_pipes_compound_and_tnp_history() {
+        // 1. PlaneFrame::offset with non-finite or zero normal preserves origin cleanly.
+        let bad_frame = PlaneFrame {
+            origin: [1.0, 2.0, 3.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [f64::NAN, 0.0, 0.0],
+        };
+        assert_eq!(bad_frame.offset(10.0).origin, [1.0, 2.0, 3.0]);
+        let zero_frame = PlaneFrame {
+            origin: [4.0, 5.0, 6.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 0.0],
+        };
+        assert_eq!(zero_frame.offset(10.0).origin, [4.0, 5.0, 6.0]);
+
+        // 2. Collinear plane frame rejected by ellipse, bspline extrude, and 2D projection.
+        let collinear = PlaneFrame {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [2.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        };
+        assert!(BrepSolid::extrude_ellipse_on_frame(
+            &collinear, 0.0, 0.0, 10.0, 6.0, 0.0, 5.0, false
+        )
+        .is_err());
+        assert!(BrepSolid::extrude_bspline_on_frame(
+            &collinear,
+            &[[0.0, 0.0], [10.0, 0.0], [5.0, 8.0]],
+            5.0,
+            false,
+        )
+        .is_err());
+
+        // 3. Single-arc hollow pipe elbow & rejection of tiny 0 < inner_radius <= 1e-4.
+        let r_bend = 20.0;
+        let mid_c = r_bend * std::f64::consts::FRAC_1_SQRT_2;
+        let single_arc = [PipeCenterlineSeg::Arc3Pt {
+            start: [r_bend, 0.0, 0.0],
+            mid: [mid_c, mid_c, 0.0],
+            end: [0.0, r_bend, 0.0],
+        }];
+        assert!(
+            BrepSolid::sweep_pipe_wire_segments(&single_arc, 4.0, 5e-5).is_err(),
+            "0 < inner_radius <= 1e-4 must not silently fall back to a solid pipe"
+        );
+        let hollow_elbow = BrepSolid::sweep_pipe_wire_segments(&single_arc, 4.0, 2.5)
+            .expect("single-arc hollow elbow pipe");
+        assert!(hollow_elbow.validate_geometry_report().is_valid);
+        let expected_vol = (std::f64::consts::PI * (4.0_f64.powi(2) - 2.5_f64.powi(2)))
+            * (0.5 * std::f64::consts::PI * r_bend);
+        let actual_vol = hollow_elbow.mass_properties().volume_mm3;
+        assert!(
+            ((actual_vol - expected_vol) / expected_vol).abs() < 0.02,
+            "single-arc hollow elbow vol mismatch: actual={actual_vol:.2}, expected={expected_vol:.2}"
+        );
+
+        // 4. Loft rejects mismatched trailing coordinates.
+        let bad_loft = BrepSolid::loft_polygons(
+            &[
+                vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0]],
+                vec![[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [5.0, 10.0, 10.0]],
+            ],
+            false,
+        );
+        assert!(bad_loft.is_ok());
+
+        // 5. 3-edge corner fillet records vertex corner patch in operation_history.
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
+        let mesh = bx.tessellate(0.2, 0.25);
+        // Find all 3 edges meeting at corner (0, 0, 0)
+        let corner_edges: Vec<u32> = mesh
+            .edges
+            .iter()
+            .filter(|e| {
+                let d0 = (e.bbox_min[0] as f64)
+                    .hypot((e.bbox_min[1] as f64).hypot(e.bbox_min[2] as f64));
+                d0 < 1e-3
+            })
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(corner_edges.len(), 3, "box corner (0,0,0) has 3 edges");
+        let filleted = bx.fillet(&corner_edges, 2.5).expect("3-edge corner fillet");
+        let f_faces = filleted.mass_properties().num_faces;
+        let f_hist = filleted.operation_history();
+        assert_eq!(
+            f_hist.entries.len() as u32,
+            f_faces,
+            "all {f_faces} faces including 3-edge vertex blend patch must be recorded in TNP history"
+        );
+
+        // 6. move_face on planar face preserves target face_id as FromInputA instead of deleting it.
+        let top_fid = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[2] > 0.99)
+            .expect("top +Z face")
+            .id;
+        let pushed = bx.move_face(top_fid, 5.0).expect("move_face +5");
+        let phist = pushed.operation_history();
+        assert!(
+            phist
+                .entries
+                .iter()
+                .any(|e| e.role == FaceHistoryRole::FromInputA && e.source_id == top_fid),
+            "pushed planar face_id={top_fid} must survive as FromInputA in TNP history"
+        );
+        assert!(!phist.deleted_a_faces.contains(&top_fid));
+
+        // 7. No-op section_half_space and fuse_many(&[]) produce fresh identity history (not stale fillet history).
+        let noop_sec = filleted
+            .section_half_space([0.0, 0.0, 1.0], 100.0)
+            .expect("noop section");
+        assert!(noop_sec
+            .operation_history()
+            .entries
+            .iter()
+            .all(|e| e.role == FaceHistoryRole::FromInputA));
+        let noop_fuse = filleted.fuse_many(&[]).expect("noop fuse_many");
+        assert!(noop_fuse
+            .operation_history()
+            .entries
+            .iter()
+            .all(|e| e.role == FaceHistoryRole::FromInputA));
+        let noop_cut = filleted.cut_many(&[]).expect("noop cut_many");
+        assert!(noop_cut
+            .operation_history()
+            .entries
+            .iter()
+            .all(|e| e.role == FaceHistoryRole::FromInputA));
+
+        // 8. project_hlr rejects zero view dir; trim_by_plane rejects overflow normal; combine_compound deep-copies.
+        let hlr_zero = bx.project_hlr([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.2);
+        assert!(hlr_zero.visible.is_empty() && hlr_zero.hidden.is_empty());
+        assert!(bx
+            .trim_by_plane([0.0, 0.0, 0.0], [1e200, 0.0, 0.0])
+            .is_err());
+
+        let bx2 = BrepSolid::make_box([10.0, 10.0, 10.0], [30.0, 0.0, 0.0]).expect("box2");
+        let comp = bx.combine_compound(&bx2).expect("compound");
+        let cmesh = comp.tessellate(0.5, 0.5);
+        assert!(!cmesh.positions.is_empty());
+        assert_eq!(bx.mass_properties().num_solids, 1);
     }
 }

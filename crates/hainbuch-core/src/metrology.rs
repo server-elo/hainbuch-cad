@@ -493,6 +493,12 @@ pub struct FaceMetrologyEntry {
     pub parallelism_um: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axial_span_mm: Option<f64>,
+    /// Measured triangle chordal tessellation sag for this face in `µm` (`0.0` for planes).
+    #[serde(default)]
+    pub tessellation_sag_um: f64,
+    /// Combined per-face metrology uncertainty (`µm`, GUM RSS of quantization + tessellation + method).
+    #[serde(default)]
+    pub uncertainty_um: f64,
 }
 
 /// Audit verdict for a single ISO 1101 PMI GD&T feature control frame against measured B-Rep geometry.
@@ -508,8 +514,17 @@ pub struct GdtVerificationItem {
     pub passed: bool,
     #[serde(default)]
     pub measurement_uncertainty_um: f64,
+    /// Tessellation chordal sag contribution to this measurement's uncertainty in `µm`.
+    #[serde(default)]
+    pub tessellation_uncertainty_um: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id: Option<u32>,
+    /// Semantic type of the selected B-Rep face (e.g. `"Innenzylinder (Bohrung)"`, `"Ebene"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_face_type: Option<String>,
+    /// Explicit rule that matched (or failed to match) the B-Rep face for auditability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
     pub note: String,
     pub detail_de: String,
 }
@@ -546,11 +561,14 @@ pub fn inspect_brep_metrology(
     datum_axis_face_id: Option<u32>,
 ) -> BrepMetrologyReport {
     let owned_mesh;
+    let fallback_deflection_um;
     let work_mesh = if !mesh.faces.is_empty() && !mesh.positions.is_empty() {
+        fallback_deflection_um = 0.0_f64;
         mesh
     } else {
-        // High-resolution metrology fallback (10 µm chordal, 4.6 deg angular)
-        owned_mesh = solid.tessellate(0.01, 0.08);
+        // High-resolution metrology fallback (5 µm chordal, 2.9 deg angular)
+        owned_mesh = solid.tessellate(0.005, 0.05);
+        fallback_deflection_um = 5.0_f64;
         &owned_mesh
     };
 
@@ -570,7 +588,50 @@ pub fn inspect_brep_metrology(
             face_verts.entry(fid).or_default().push(p64);
         }
     }
-    let base_uncertainty_um = (max_coord_mm * f64::from(f32::EPSILON) * 2.0 * 1000.0).max(0.2);
+    let quant_uncertainty_um = (max_coord_mm * f64::from(f32::EPSILON) * 2.0 * 1000.0).max(0.2);
+
+    // Compute per-face maximum triangle edge length perpendicular to each curved face's axis
+    // so actual tessellation chordal sag `s = R - sqrt(R^2 - (c/2)^2)` is measured directly from
+    // the mesh rather than guessing or ignoring tessellation discretization error.
+    let mut face_axis_map: HashMap<u32, [f64; 3]> = HashMap::with_capacity(work_mesh.faces.len());
+    for f in &work_mesh.faces {
+        if let Some(d) = unit_dir_or_none(f32_to_f64_3(f.normal)) {
+            face_axis_map.insert(f.id, d);
+        }
+    }
+    let mut face_max_perp_chord_mm: HashMap<u32, f64> = HashMap::new();
+    for tri in work_mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue;
+        }
+        let f0 = work_mesh.vert_face_ids[i0];
+        if work_mesh.vert_face_ids[i1] != f0 || work_mesh.vert_face_ids[i2] != f0 {
+            continue;
+        }
+        let Some(&ax) = face_axis_map.get(&f0) else {
+            continue;
+        };
+        let pts_t = [
+            f32_to_f64_3(work_mesh.positions[i0]),
+            f32_to_f64_3(work_mesh.positions[i1]),
+            f32_to_f64_3(work_mesh.positions[i2]),
+        ];
+        let mut max_c = 0.0_f64;
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let e = sub3(pts_t[b], pts_t[a]);
+            let proj = dot3(e, ax);
+            let e_perp = sub3(e, scale3(ax, proj));
+            let c = norm3(e_perp);
+            if c.is_finite() && c > max_c {
+                max_c = c;
+            }
+        }
+        let entry_c = face_max_perp_chord_mm.entry(f0).or_insert(0.0);
+        if max_c > *entry_c {
+            *entry_c = max_c;
+        }
+    }
 
     // 1. Select primary datum axis A (strict explicit face ID when supplied; otherwise largest-area cylinder/cone)
     let datum_face_opt: Option<&FaceInfo> = match datum_axis_face_id {
@@ -676,6 +737,8 @@ pub fn inspect_brep_metrology(
             perpendicularity_um: None,
             parallelism_um: None,
             axial_span_mm: None,
+            tessellation_sag_um: 0.0,
+            uncertainty_um: quant_uncertainty_um,
         };
 
         match kind {
@@ -697,6 +760,10 @@ pub fn inspect_brep_metrology(
                     }
                     let flat_um = projection_range_mm(pts, c, n_face) * 1000.0;
                     entry.flatness_um = Some(flat_um);
+                    let method_um =
+                        entry.axial_span_mm.unwrap_or(0.0) * f64::from(f32::EPSILON) * 1000.0;
+                    entry.tessellation_sag_um = 0.0;
+                    entry.uncertainty_um = quant_uncertainty_um.hypot(method_um);
                     if flat_um > max_flatness_um {
                         max_flatness_um = flat_um;
                     }
@@ -727,6 +794,18 @@ pub fn inspect_brep_metrology(
                 let ax_orig = f32_to_f64_3(face.axis_origin);
                 let r_nom = face.radius_mm;
                 entry.radius_mm = Some(r_nom);
+                let chord_mm = face_max_perp_chord_mm.get(&face.id).copied().unwrap_or(0.0);
+                let sag_um = compute_curved_chord_sag_um(r_nom, chord_mm, fallback_deflection_um);
+                let sparse_um: f64 = if pts.len() < 12 {
+                    2.0
+                } else if pts.len() < 24 {
+                    0.5
+                } else {
+                    0.0
+                };
+                entry.tessellation_sag_um = sag_um;
+                entry.uncertainty_um =
+                    (quant_uncertainty_um.powi(2) + sag_um.powi(2) + sparse_um.powi(2)).sqrt();
 
                 let tilt_deg = dot3(ax_dir, datum_axis_dir)
                     .abs()
@@ -776,6 +855,19 @@ pub fn inspect_brep_metrology(
                 let ax_dir = unit_dir_or_none(f32_to_f64_3(face.normal)).unwrap_or(datum_axis_dir);
                 let fit = fit_cone_axis(pts, ax_dir, f32_to_f64_3(face.centroid));
                 entry.radius_mm = Some(fit.mean_radius);
+                let chord_mm = face_max_perp_chord_mm.get(&face.id).copied().unwrap_or(0.0);
+                let sag_um =
+                    compute_curved_chord_sag_um(fit.mean_radius, chord_mm, fallback_deflection_um);
+                let sparse_um: f64 = if pts.len() < 12 {
+                    2.5
+                } else if pts.len() < 24 {
+                    1.0
+                } else {
+                    0.5
+                };
+                entry.tessellation_sag_um = sag_um;
+                entry.uncertainty_um =
+                    (quant_uncertainty_um.powi(2) + sag_um.powi(2) + sparse_um.powi(2)).sqrt();
 
                 let tilt_deg = dot3(ax_dir, datum_axis_dir)
                     .abs()
@@ -842,12 +934,23 @@ pub fn inspect_brep_metrology(
             datum_axis_dir,
             datum_radius_mm,
             &datum_letters,
-            base_uncertainty_um,
+            quant_uncertainty_um,
         );
         gdt_checks.push(check);
     }
 
     let overall_passed = gdt_checks.iter().all(|c| c.status == MetrologyStatus::Pass);
+    let report_uncertainty_um = if !gdt_checks.is_empty() {
+        gdt_checks
+            .iter()
+            .map(|c| c.measurement_uncertainty_um)
+            .fold(quant_uncertainty_um, f64::max)
+    } else {
+        entries
+            .iter()
+            .map(|e| e.uncertainty_um)
+            .fold(quant_uncertainty_um, f64::max)
+    };
 
     BrepMetrologyReport {
         datum_axis_face_id: datum_axis_face_id_out,
@@ -860,9 +963,31 @@ pub fn inspect_brep_metrology(
         max_axial_runout_um,
         max_flatness_um,
         max_concentricity_um,
-        measurement_uncertainty_um: base_uncertainty_um,
+        measurement_uncertainty_um: report_uncertainty_um,
         overall_passed,
     }
+}
+
+/// Computes actual geometric chordal sag `s = R - sqrt(R^2 - (c/2)^2)` in `µm` from the
+/// face's largest transverse mesh edge chord `c` and surface radius `R`.
+fn compute_curved_chord_sag_um(
+    radius_mm: f64,
+    max_perp_chord_mm: f64,
+    fallback_floor_um: f64,
+) -> f64 {
+    if !radius_mm.is_finite() || radius_mm <= 1e-6 {
+        return fallback_floor_um;
+    }
+    if !max_perp_chord_mm.is_finite() || max_perp_chord_mm <= 1e-9 {
+        return fallback_floor_um;
+    }
+    let half_c = 0.5 * max_perp_chord_mm;
+    let sag_mm = if half_c >= radius_mm {
+        radius_mm
+    } else {
+        radius_mm - (radius_mm * radius_mm - half_c * half_c).sqrt()
+    };
+    (sag_mm * 1000.0).max(fallback_floor_um)
 }
 
 /// Filters out perpendicular cross-holes and off-axis bolt-circle hole/countersink patterns when
@@ -911,13 +1036,28 @@ fn evaluate_gdt_callout(
         || note_lower.contains("nut");
     let wants_internal = note_lower.contains("bohrung")
         || note_lower.contains("bore")
+        || note_lower.contains("hole")
         || note_lower.contains("innen")
+        || note_lower.contains("internal")
         || note_lower.contains("zentral");
     let wants_external = note_lower.contains("zapfen")
         || note_lower.contains("welle")
+        || note_lower.contains("shaft")
         || note_lower.contains("aussen")
         || note_lower.contains("außen")
+        || note_lower.contains("external")
         || note_lower.contains("outer");
+    let strict_internal_only = wants_internal && !wants_external;
+    let strict_external_only = wants_external && !wants_internal;
+    let matches_internal_external = |fi: &FaceInfo| -> bool {
+        if strict_internal_only && !fi.is_internal {
+            return false;
+        }
+        if strict_external_only && fi.is_internal {
+            return false;
+        }
+        true
+    };
 
     let pick_metric = |e: &FaceMetrologyEntry| -> Option<f64> {
         match callout.symbol {
@@ -967,20 +1107,31 @@ fn evaluate_gdt_callout(
     );
 
     // 1. Explicit #face_id match (strict: never silently fall through to another face)
+    let mut selection_reason: Option<String> = None;
     let mut selected: Option<(&FaceMetrologyEntry, f64)> = explicit_face_id.and_then(|fid| {
         entries
             .iter()
             .find(|e| e.face_id == fid)
             .and_then(|e| pick_metric(e).map(|m| (e, m)))
     });
+    if selected.is_some() {
+        selection_reason = Some(format!(
+            "Explizite Face-ID #{}",
+            explicit_face_id.unwrap_or(0)
+        ));
+    }
 
-    // 2. Diameter hint match for cylindrical/conical symbols
+    // 2. Diameter hint match for cylindrical/conical symbols (respecting strict internal/external hint)
     if explicit_face_id.is_none() && selected.is_none() && !is_planar_symbol {
         if let Some(target_dia) = dia_hint {
             let tol = (target_dia * 0.05).max(2.0);
             selected = entries
                 .iter()
                 .filter_map(|e| {
+                    let fi = face_info_map.get(&e.face_id)?;
+                    if !matches_internal_external(fi) {
+                        return None;
+                    }
                     let r = e.radius_mm?;
                     let err = (2.0 * r - target_dia).abs();
                     if err <= tol {
@@ -994,6 +1145,15 @@ fn evaluate_gdt_callout(
                         .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
                 })
                 .map(|(e, m, _)| (e, m));
+            if selected.is_some() {
+                selection_reason = Some(if strict_internal_only {
+                    format!("Durchmesser-Hinweis Ø{target_dia:.1} mm + Innenmerkmal-Filter")
+                } else if strict_external_only {
+                    format!("Durchmesser-Hinweis Ø{target_dia:.1} mm + Außenmerkmal-Filter")
+                } else {
+                    format!("Durchmesser-Hinweis Ø{target_dia:.1} mm")
+                });
+            }
         }
     }
 
@@ -1020,6 +1180,13 @@ fn evaluate_gdt_callout(
                         .then_with(|| b.0.area_mm2.total_cmp(&a.0.area_mm2))
                 })
                 .map(|(e, m, _)| (e, m));
+            if selected.is_some() {
+                const AX_LBL: [&str; 3] = ["X", "Y", "Z"];
+                selection_reason = Some(format!(
+                    "Koordinaten-Hinweis {}={coord_val:.1} mm",
+                    AX_LBL[axis_idx]
+                ));
+            }
         }
     }
 
@@ -1060,11 +1227,20 @@ fn evaluate_gdt_callout(
                         .min_by(|a, b| a.2.total_cmp(&b.2))
                         .map(|(e, m, _)| (e, m))
                 };
+                if selected.is_some() {
+                    selection_reason = Some(if wants_max {
+                        "Lage-Hinweis (Stirn-/Anschlagfläche)".to_string()
+                    } else {
+                        "Lage-Hinweis (Spindel-/Basisfläche)".to_string()
+                    });
+                }
             }
         }
     }
 
     // 5. General worst-case functional face selection for the requested GD&T symbol
+    // Strictly preserves explicit internal/external semantic hints — NEVER silently falls back
+    // from an internal bore hint to an external shaft face (returns NotVerified instead).
     if explicit_face_id.is_none() && selected.is_none() {
         let mut functional: Vec<(&FaceMetrologyEntry, f64)> = entries
             .iter()
@@ -1083,39 +1259,13 @@ fn evaluate_gdt_callout(
                     ) {
                         return None;
                     }
-                    if wants_internal && !wants_external && !fi.is_internal {
-                        return None;
-                    }
-                    if wants_external && !wants_internal && fi.is_internal {
+                    if !matches_internal_external(fi) {
                         return None;
                     }
                 }
                 Some((e, m))
             })
             .collect();
-
-        // Fallback if internal/external hint matched nothing: retry without internal/external filter
-        if functional.is_empty() && !is_planar_symbol && (wants_internal || wants_external) {
-            functional = entries
-                .iter()
-                .filter_map(|e| {
-                    let m = pick_metric(e)?;
-                    let fi = face_info_map.get(&e.face_id)?;
-                    let tilt = e.axis_tilt_deg.unwrap_or(0.0);
-                    let ecc_mm = e.axis_eccentricity_um.unwrap_or(0.0) * 1e-3;
-                    if !is_functional_coaxial_candidate(
-                        fi,
-                        e.radius_mm.unwrap_or(fi.radius_mm),
-                        tilt,
-                        ecc_mm,
-                        datum_radius_mm,
-                    ) {
-                        return None;
-                    }
-                    Some((e, m))
-                })
-                .collect();
-        }
 
         // For relative datum checks (Runout / Concentricity), prefer non-datum functional faces
         // when at least one exists so eccentric features are never masked by datum A itself.
@@ -1133,126 +1283,233 @@ fn evaluate_gdt_callout(
         }
 
         selected = functional.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+        if selected.is_some() {
+            selection_reason = Some(if strict_internal_only {
+                "Funktionale Worst-Case-Innenfläche".to_string()
+            } else if strict_external_only {
+                "Funktionale Worst-Case-Außenfläche".to_string()
+            } else {
+                "Funktionale Worst-Case-Fläche".to_string()
+            });
+        }
     }
 
-    let (face_id, measured_mm, margin_mm, status, passed, meas_uncertainty_um, detail_de) =
-        match selected {
-            Some((entry, measured_um)) => {
-                let meas_mm = measured_um * 1e-3;
-                let tol_valid = callout.tolerance_mm.is_finite() && callout.tolerance_mm > 0.0;
-                let vert_count = face_verts.get(&entry.face_id).map(|v| v.len()).unwrap_or(0);
-                let sparse_penalty_um = if matches!(
-                    entry.surface_kind,
-                    SurfaceKind::Cylinder | SurfaceKind::Cone
-                ) {
-                    if vert_count < 12 {
-                        2.0
-                    } else if vert_count < 24 {
-                        0.5
-                    } else {
-                        0.0
-                    }
+    let (
+        face_id,
+        measured_mm,
+        margin_mm,
+        status,
+        passed,
+        meas_uncertainty_um,
+        tess_uncertainty_um,
+        selected_face_type,
+        final_selection_reason,
+        detail_de,
+    ) = match selected {
+        Some((entry, measured_um)) => {
+            let meas_mm = measured_um * 1e-3;
+            let tol_valid = callout.tolerance_mm.is_finite() && callout.tolerance_mm > 0.0;
+            let fi_opt = face_info_map.get(&entry.face_id).copied();
+            let face_type_label = surface_feature_label_de(
+                entry.surface_kind,
+                fi_opt.map(|fi| fi.is_internal).unwrap_or(false),
+            );
+            let vert_count = face_verts.get(&entry.face_id).map(|v| v.len()).unwrap_or(0);
+            // Combine three ISO GUM uncertainty sources in quadrature:
+            //   1) coordinate / f32 kernel quantization (`base_uncertainty_um`),
+            //   2) mesh tessellation chordal sag (`tess_um`, 0 for exact analytic cylinder axis checks & planes),
+            //   3) method / sampling approximation error (`method_um`: sparse sampling, cone fit, angular span).
+            let uses_analytic_cylinder_axis_only = entry.surface_kind == SurfaceKind::Cylinder
+                && matches!(
+                    callout.symbol,
+                    GdtSymbol::Concentricity | GdtSymbol::Position | GdtSymbol::Angularity
+                );
+            let tess_um =
+                if uses_analytic_cylinder_axis_only || entry.surface_kind == SurfaceKind::Plane {
+                    0.0
+                } else {
+                    entry.tessellation_sag_um
+                };
+            let method_um = if entry.surface_kind == SurfaceKind::Plane {
+                entry.axial_span_mm.unwrap_or(0.0) * f64::from(f32::EPSILON) * 1000.0
+            } else if uses_analytic_cylinder_axis_only {
+                let span_err =
+                    entry.axial_span_mm.unwrap_or(0.0) * f64::from(f32::EPSILON) * 1000.0;
+                base_uncertainty_um + span_err
+            } else {
+                let sparse_um = if vert_count < 12 {
+                    2.0
+                } else if vert_count < 24 {
+                    0.5
                 } else {
                     0.0
                 };
-                let unc_um = base_uncertainty_um + sparse_penalty_um;
-                if !tol_valid || !meas_mm.is_finite() {
-                    (
-                        Some(entry.face_id),
-                        if meas_mm.is_finite() { meas_mm } else { 0.0 },
-                        0.0,
-                        MetrologyStatus::NotVerified,
-                        false,
-                        unc_um,
-                        format!(
-                            "NOT_VERIFIED: Ungueltige Toleranz ({:.4} mm) oder Messwert auf Flaeche #{}",
-                            callout.tolerance_mm, entry.face_id
-                        ),
+                let cone_fit_um = if entry.surface_kind == SurfaceKind::Cone {
+                    0.5
+                } else {
+                    0.0
+                };
+                sparse_um + cone_fit_um
+            };
+            let unc_um = (base_uncertainty_um.powi(2) + tess_um.powi(2) + method_um.powi(2)).sqrt();
+
+            if !tol_valid || !meas_mm.is_finite() {
+                (
+                    Some(entry.face_id),
+                    if meas_mm.is_finite() { meas_mm } else { 0.0 },
+                    0.0,
+                    MetrologyStatus::NotVerified,
+                    false,
+                    unc_um,
+                    tess_um,
+                    Some(face_type_label),
+                    selection_reason.clone(),
+                    format!(
+                        "NOT_VERIFIED: Ungueltige Toleranz ({:.4} mm) oder Messwert auf Flaeche #{}",
+                        callout.tolerance_mm, entry.face_id
+                    ),
+                )
+            } else {
+                let margin = callout.tolerance_mm - meas_mm;
+                let ok = meas_mm <= callout.tolerance_mm + 1e-6;
+                let st = if ok {
+                    MetrologyStatus::Pass
+                } else {
+                    MetrologyStatus::Fail
+                };
+                let dia_str = entry
+                    .radius_mm
+                    .map(|r| format!(" Ø{:.1} mm", 2.0 * r))
+                    .unwrap_or_default();
+                let datum_ctx = if callout.datum.is_empty() {
+                    String::new()
+                } else if datum_letters.is_empty() {
+                    format!(" [Bezug {}]", callout.datum)
+                } else {
+                    format!(
+                        " [Bezug {}; PMI-Bezüge: {}]",
+                        callout.datum,
+                        datum_letters.join(",")
+                    )
+                };
+                let cmp = if ok { "<=" } else { ">" };
+                let unc_warn = if unc_um > 0.5 * callout.tolerance_mm * 1000.0 {
+                    format!(
+                        " [Hinweis: Messunsicherheit ±{unc_um:.1} µm (Tessellierung {tess_um:.1} µm) > 50% Toleranz]"
                     )
                 } else {
-                    let margin = callout.tolerance_mm - meas_mm;
-                    let ok = meas_mm <= callout.tolerance_mm + 1e-6;
-                    let st = if ok {
-                        MetrologyStatus::Pass
-                    } else {
-                        MetrologyStatus::Fail
-                    };
-                    let kind_de = surface_kind_de(entry.surface_kind);
-                    let dia_str = entry
-                        .radius_mm
-                        .map(|r| format!(" Ø{:.1} mm", 2.0 * r))
-                        .unwrap_or_default();
-                    let datum_ctx = if callout.datum.is_empty() {
-                        String::new()
-                    } else if datum_letters.is_empty() {
-                        format!(" [Bezug {}]", callout.datum)
-                    } else {
-                        format!(
-                            " [Bezug {}; PMI-Bezüge: {}]",
-                            callout.datum,
-                            datum_letters.join(",")
-                        )
-                    };
-                    let cmp = if ok { "<=" } else { ">" };
-                    let detail = format!(
-                        "Fläche #{} ({}{}){}: {} gemessen {:.4} mm ({:.1} ± {:.1} µm) {} Tol. {:.4} mm (Reserve {:+.4} mm)",
-                        entry.face_id,
-                        kind_de,
-                        dia_str,
-                        datum_ctx,
-                        callout.symbol.label_de(),
-                        meas_mm,
-                        measured_um,
-                        unc_um,
-                        cmp,
-                        callout.tolerance_mm,
-                        margin
-                    );
-                    (Some(entry.face_id), meas_mm, margin, st, ok, unc_um, detail)
-                }
+                    String::new()
+                };
+                let sel_note = selection_reason
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                let detail = format!(
+                    "Fläche #{} ({}{}){}{}: {} gemessen {:.4} mm ({:.1} ± {:.1} µm, Tess. {:.1} µm) {} Tol. {:.4} mm (Reserve {:+.4} mm){}",
+                    entry.face_id,
+                    face_type_label,
+                    dia_str,
+                    datum_ctx,
+                    sel_note,
+                    callout.symbol.label_de(),
+                    meas_mm,
+                    measured_um,
+                    unc_um,
+                    tess_um,
+                    cmp,
+                    callout.tolerance_mm,
+                    margin,
+                    unc_warn
+                );
+                (
+                    Some(entry.face_id),
+                    meas_mm,
+                    margin,
+                    st,
+                    ok,
+                    unc_um,
+                    tess_um,
+                    Some(face_type_label),
+                    selection_reason.clone(),
+                    detail,
+                )
             }
-            None => {
-                let reason = if let Some(fid) = explicit_face_id {
+        }
+        None => {
+            let (reason, sel_fail_reason) = if let Some(fid) = explicit_face_id {
+                (
                     format!(
                         "NOT_VERIFIED: Explizite Fläche #{fid} nicht vorhanden oder nicht für {} ({}) messbar",
                         callout.symbol.label_de(),
                         callout.note
-                    )
-                } else if callout.symbol == GdtSymbol::Position
-                    && (!has_datum || is_non_coaxial_position_note)
-                {
+                    ),
+                    format!("Explizite Face-ID #{fid} nicht gefunden/messbar"),
+                )
+            } else if callout.symbol == GdtSymbol::Position
+                && (!has_datum || is_non_coaxial_position_note)
+            {
+                (
                     format!(
                         "NOT_VERIFIED: ISO 1101 Position ({}) erfordert theoretisch genaue Maße (TED) und Bezugssystem",
                         callout.note
-                    )
-                } else if callout.symbol == GdtSymbol::Angularity && !has_datum {
+                    ),
+                    "Fehlende TED-Referenzmaße oder Bezugssystem".to_string(),
+                )
+            } else if callout.symbol == GdtSymbol::Angularity && !has_datum {
+                (
                     format!(
                         "NOT_VERIFIED: ISO 1101 Neigung ({}) erfordert einen gültigen Bezug (Datum)",
                         callout.note
-                    )
-                } else {
+                    ),
+                    "Fehlender Bezug (Datum)".to_string(),
+                )
+            } else if !is_planar_symbol && strict_internal_only {
+                (
+                    format!(
+                        "NOT_VERIFIED: Keine passende Innenfläche (Bohrung) für {} ({}) gefunden — kein ungeprüfter Fallback auf Außenflächen",
+                        callout.symbol.label_de(),
+                        callout.note
+                    ),
+                    "Kein passendes Innenmerkmal (Bohrung) im B-Rep".to_string(),
+                )
+            } else if !is_planar_symbol && strict_external_only {
+                (
+                    format!(
+                        "NOT_VERIFIED: Keine passende Außenfläche (Zapfen/Welle) für {} ({}) gefunden — kein ungeprüfter Fallback auf Innenflächen",
+                        callout.symbol.label_de(),
+                        callout.note
+                    ),
+                    "Kein passendes Außenmerkmal (Zapfen/Welle) im B-Rep".to_string(),
+                )
+            } else {
+                (
                     format!(
                         "NOT_VERIFIED: Keine passende B-Rep-Fläche für {} ({}) gefunden",
                         callout.symbol.label_de(),
                         callout.note
-                    )
-                };
-                let neg_margin = if callout.tolerance_mm.is_finite() {
-                    -callout.tolerance_mm.abs()
-                } else {
-                    0.0
-                };
-                (
-                    None,
-                    0.0,
-                    neg_margin,
-                    MetrologyStatus::NotVerified,
-                    false,
-                    base_uncertainty_um,
-                    reason,
+                    ),
+                    "Keine passende B-Rep-Fläche gefunden".to_string(),
                 )
-            }
-        };
+            };
+            let neg_margin = if callout.tolerance_mm.is_finite() {
+                -callout.tolerance_mm.abs()
+            } else {
+                0.0
+            };
+            (
+                None,
+                0.0,
+                neg_margin,
+                MetrologyStatus::NotVerified,
+                false,
+                base_uncertainty_um,
+                0.0,
+                None,
+                Some(sel_fail_reason),
+                reason,
+            )
+        }
+    };
 
     GdtVerificationItem {
         symbol: callout.symbol,
@@ -1263,21 +1520,36 @@ fn evaluate_gdt_callout(
         status,
         passed,
         measurement_uncertainty_um: meas_uncertainty_um,
+        tessellation_uncertainty_um: tess_uncertainty_um,
         face_id,
+        selected_face_type,
+        selection_reason: final_selection_reason,
         note: callout.note.clone(),
         detail_de,
     }
 }
 
-fn surface_kind_de(kind: SurfaceKind) -> &'static str {
+fn surface_feature_label_de(kind: SurfaceKind, is_internal: bool) -> String {
     match kind {
-        SurfaceKind::Plane => "Ebene",
-        SurfaceKind::Cylinder => "Zylinder",
-        SurfaceKind::Cone => "Kegel",
-        SurfaceKind::Sphere => "Kugel",
-        SurfaceKind::Torus => "Torus",
-        SurfaceKind::BSpline => "Freiformfläche",
-        SurfaceKind::Other => "Fläche",
+        SurfaceKind::Plane => "Ebene".to_string(),
+        SurfaceKind::Cylinder => {
+            if is_internal {
+                "Innenzylinder (Bohrung)".to_string()
+            } else {
+                "Außenzylinder (Zapfen)".to_string()
+            }
+        }
+        SurfaceKind::Cone => {
+            if is_internal {
+                "Innenkegel".to_string()
+            } else {
+                "Außenkegel".to_string()
+            }
+        }
+        SurfaceKind::Sphere => "Kugel".to_string(),
+        SurfaceKind::Torus => "Torus".to_string(),
+        SurfaceKind::BSpline => "Freiformfläche".to_string(),
+        SurfaceKind::Other => "Fläche".to_string(),
     }
 }
 
@@ -1969,12 +2241,16 @@ pub fn compute_tolerance_stackup(
         let mid_shift = 0.5 * (lo + hi);
         let half_band = 0.5 * (hi - lo);
         let cpk_i = if link.process_cpk.is_finite() && link.process_cpk > 0.0 {
-            link.process_cpk
+            link.process_cpk.clamp(0.05, 100.0)
         } else {
             1.0
         };
         let sigma_i = half_band / (3.0 * cpk_i);
-        let var_i = sigma_i * sigma_i;
+        let var_i = if sigma_i.is_finite() && sigma_i <= 1.0e150 {
+            sigma_i * sigma_i
+        } else {
+            0.0
+        };
 
         nominal_mm += s * nom;
         mean_shift_mm += s * mid_shift;
@@ -1992,7 +2268,25 @@ pub fn compute_tolerance_stackup(
     let mean_mm = nominal_mm + mean_shift_mm;
     let worst_case_min_mm = mean_mm - wc_half;
     let worst_case_max_mm = mean_mm + wc_half;
-    let rss_sigma_mm = total_var.sqrt();
+    let rss_sigma_mm = if total_var.is_finite() && total_var >= 0.0 {
+        total_var.sqrt()
+    } else {
+        // Scaled fallback if sum of squares overflowed f64::MAX
+        let max_s = raw
+            .iter()
+            .map(|r| r.half_band_mm / 3.0)
+            .fold(0.0_f64, f64::max);
+        if max_s > 0.0 && max_s.is_finite() {
+            max_s
+                * raw
+                    .iter()
+                    .map(|r| (r.half_band_mm / (3.0 * max_s)).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+        } else {
+            0.0
+        }
+    };
     let rss_3sigma_half_band_mm = 3.0 * rss_sigma_mm;
     let rss_min_mm = mean_mm - rss_3sigma_half_band_mm;
     let rss_max_mm = mean_mm + rss_3sigma_half_band_mm;
@@ -2662,5 +2956,144 @@ mod tests {
         }
         assert!(!rep.overall_passed);
         assert!(rep.measurement_uncertainty_um >= 0.2);
+    }
+
+    #[test]
+    fn gdt_internal_bore_hint_never_falls_back_to_external_shaft_and_uncertainty_tracks_chord_sag()
+    {
+        // Solid cylinder with NO internal bore at all (only an external OD Ø80 mm)
+        let shaft =
+            BrepSolid::make_cylinder(40.0, 80.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("shaft");
+        let fine_mesh = shaft.tessellate(0.005, 0.05);
+        let coarse_mesh = shaft.tessellate(0.20, 0.40);
+
+        let callouts = vec![
+            // Internal bore hint on a solid shaft MUST return NotVerified (never match external OD!)
+            GdtCallout {
+                symbol: GdtSymbol::Runout,
+                tolerance_mm: 0.02,
+                datum: "A".into(),
+                note: "Zentralbohrung Ø80 H7".into(),
+            },
+            // External shaft hint matches the external cylinder cleanly
+            GdtCallout {
+                symbol: GdtSymbol::Runout,
+                tolerance_mm: 0.02,
+                datum: "A".into(),
+                note: "Zapfen Ø80 g6".into(),
+            },
+        ];
+
+        let rep_fine = inspect_brep_metrology(&shaft, &fine_mesh, &[], &callouts, None);
+        let rep_coarse = inspect_brep_metrology(&shaft, &coarse_mesh, &[], &callouts, None);
+
+        // 1. Strict internal/external enforcement
+        assert_eq!(
+            rep_fine.gdt_checks[0].status,
+            MetrologyStatus::NotVerified,
+            "Internal bore callout on solid shaft must NEVER fall back to external OD: {:?}",
+            rep_fine.gdt_checks[0]
+        );
+        assert!(!rep_fine.gdt_checks[0].passed);
+        assert!(rep_fine.gdt_checks[0].face_id.is_none());
+
+        assert_eq!(rep_fine.gdt_checks[1].status, MetrologyStatus::Pass);
+        assert_eq!(
+            rep_fine.gdt_checks[1].selected_face_type.as_deref(),
+            Some("Außenzylinder (Zapfen)")
+        );
+        assert!(rep_fine.gdt_checks[1].selection_reason.is_some());
+
+        // 2. Per-measurement GUM uncertainty genuinely tracks actual tessellation chordal sag
+        let unc_fine = rep_fine.gdt_checks[1].measurement_uncertainty_um;
+        let unc_coarse = rep_coarse.gdt_checks[1].measurement_uncertainty_um;
+        let sag_fine = rep_fine.gdt_checks[1].tessellation_uncertainty_um;
+        let sag_coarse = rep_coarse.gdt_checks[1].tessellation_uncertainty_um;
+        assert!(
+            sag_coarse > sag_fine * 5.0 && sag_coarse > 20.0,
+            "Coarse mesh chordal sag ({sag_coarse:.2} um) must reflect discretization vs fine ({sag_fine:.2} um)"
+        );
+        assert!(
+            unc_coarse > unc_fine * 5.0,
+            "Combined measurement uncertainty must grow with coarse tessellation: coarse={unc_coarse:.2} vs fine={unc_fine:.2}"
+        );
+
+        // 3. Analytical pure-couple reference (exact zero static eccentricity e = 0, exact I_xy != 0)
+        // Two opposite point-like unbalances: +50 g at (+20 mm, +40 mm) and +50 g at (-20 mm, -40 mm)
+        // -> U_stat = 0, Couple C = -I_xy = 2 * 50 g * 20 mm * 40 mm = 80,000 g*mm^2 = 80 kg*mm^2
+        // Total rotor mass M = 10 kg (vol = 10e6 / 7.85 mm^3), L = 80 mm (planes at y = ±40 mm -> z_sep = 80 mm)
+        let density = 7.85_f64;
+        let mass_kg = 10.0_f64;
+        let vol_mm3 = mass_kg * 1.0e6 / density;
+        let mp_ref = hainbuch_kernel::MassProperties {
+            volume_mm3: vol_mm3,
+            surface_area_mm2: 50_000.0,
+            center_of_mass: [0.0, 0.0, 0.0],
+            bbox_min: [-50.0, -40.0, -50.0],
+            bbox_max: [50.0, 40.0, 50.0],
+            num_solids: 1,
+            num_faces: 3,
+            num_edges: 2,
+        };
+        // InertiaTensor stores geometric volume moments (mm^5); mass_inertia_kg_mm2 multiplies by density * 1e-6
+        let c_kg_mm2 = 80.0_f64;
+        let ixy_geom_mm5 = -c_kg_mm2 / (density * 1.0e-6);
+        let inertia_ref = hainbuch_kernel::InertiaTensor {
+            ixx_mm5: 15_000.0 / (density * 1.0e-6),
+            iyy_mm5: 12_500.0 / (density * 1.0e-6),
+            izz_mm5: 15_000.0 / (density * 1.0e-6),
+            ixy_mm5: ixy_geom_mm5,
+            ixz_mm5: 0.0,
+            iyz_mm5: 0.0,
+            i1_mm5: 12_500.0 / (density * 1.0e-6),
+            i2_mm5: 15_000.0 / (density * 1.0e-6),
+            i3_mm5: 15_000.0 / (density * 1.0e-6),
+            p1_dir: [0.0, 1.0, 0.0],
+            p2_dir: [1.0, 0.0, 0.0],
+            p3_dir: [0.0, 0.0, 1.0],
+            valid: true,
+        };
+        let rpm = 6_000.0_f64;
+        let omega = 2.0 * std::f64::consts::PI * rpm / 60.0;
+        let bal = compute_balancing_report(
+            &mp_ref,
+            &inertia_ref,
+            density,
+            BalancingAxis::Y,
+            [0.0, 0.0, 0.0],
+            rpm,
+            Iso1940Grade::G2_5,
+            Some(40.0),
+        );
+        assert!(
+            bal.eccentricity_um < 1e-9 && bal.g_value_mm_s < 1e-9,
+            "Pure couple must have exactly zero static unbalance: e={}, G_stat={}",
+            bal.eccentricity_um,
+            bal.g_value_mm_s
+        );
+        assert!(
+            (bal.couple_unbalance_g_mm2 - 80_000.0).abs() < 1e-3,
+            "Exact analytical couple C=80,000 g*mm^2, got {}",
+            bal.couple_unbalance_g_mm2
+        );
+        // Plane separation is 0.70 * 80 mm = 56 mm; expected plane unbalance U_p = C / 56 = 1428.57 g*mm
+        // Expected dynamic G = (2 * U_p / M_g) * omega = (2 * 1428.57 / 10000) * 628.3185 = 179.52 mm/s
+        let expected_u_p = 80_000.0 / (0.70 * 80.0);
+        let expected_m_corr_g = expected_u_p / 40.0;
+        let expected_g_dyn = (2.0 * expected_u_p / (mass_kg * 1000.0)) * omega;
+        assert!(
+            (bal.dynamic_g_value_mm_s - expected_g_dyn).abs() / expected_g_dyn < 1e-3,
+            "Analytical G_dyn={expected_g_dyn:.3}, got {:.3}",
+            bal.dynamic_g_value_mm_s
+        );
+        assert!(
+            (bal.plane1_correction_mass_g - expected_m_corr_g).abs() < 0.05
+                && (bal.plane2_correction_mass_g - expected_m_corr_g).abs() < 0.05,
+            "Exact 2-plane correction mass={expected_m_corr_g:.3} g, got P1={:.3}, P2={:.3}",
+            bal.plane1_correction_mass_g,
+            bal.plane2_correction_mass_g
+        );
+        assert_eq!(bal.status, MetrologyStatus::Fail);
+        assert!(!bal.passed);
     }
 }

@@ -109,7 +109,10 @@ impl Mul for Dual {
 impl Div for Dual {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        if !rhs.v.is_finite() || rhs.v.abs() < 1e-15 {
+        if !self.v.is_finite() || !rhs.v.is_finite() {
+            return Self::cst(f64::NAN);
+        }
+        if rhs.v.abs() < 1e-15 {
             return Self::cst(0.0);
         }
         let inv = 1.0 / rhs.v;
@@ -141,7 +144,10 @@ impl Real for Dual {
         self.v
     }
     fn sqrt(self) -> Self {
-        if !self.v.is_finite() || self.v <= 0.0 {
+        if !self.v.is_finite() {
+            return Self::cst(f64::NAN);
+        }
+        if self.v <= 0.0 {
             return Self::cst(0.0);
         }
         let r = self.v.sqrt();

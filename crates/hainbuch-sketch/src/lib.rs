@@ -3697,43 +3697,6 @@ impl Sketch2D {
 
         let mut compiled = Vec::with_capacity(self.constraints.len() + self.entities.len());
 
-        // Implicit rigid-arc invariants: every Arc automatically enforces
-        // |start - center|^2 - |end - center|^2 = 0 so arcs never drift off-radius during solving.
-        for ent in &self.entities {
-            if let SketchEntity::Arc {
-                center, start, end, ..
-            } = ent
-            {
-                if let (Some(pc), Some(ps), Some(pe)) =
-                    (resolve_pt(*center), resolve_pt(*start), resolve_pt(*end))
-                {
-                    let kind = CC::ArcEqualRadius {
-                        center: pc,
-                        start: ps,
-                        end: pe,
-                    };
-                    let locals = collect_cc_locals(&kind);
-                    let emit = if !locals.is_empty() {
-                        locals.len() <= NV
-                    } else if let (PSlot::Fixed(c), PSlot::Fixed(s), PSlot::Fixed(e)) = (pc, ps, pe)
-                    {
-                        let r_s = ((s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2) + 1e-18).sqrt();
-                        let r_e = ((e[0] - c[0]).powi(2) + (e[1] - c[1]).powi(2) + 1e-18).sqrt();
-                        (r_s - r_e).abs() > 1e-6
-                    } else {
-                        false
-                    };
-                    if emit {
-                        compiled.push(Compiled {
-                            id: None,
-                            kind,
-                            locals,
-                        });
-                    }
-                }
-            }
-        }
-
         for c in &self.constraints {
             let cid = c.id();
             let kind_opt = match *c {
@@ -3958,6 +3921,43 @@ impl Sketch2D {
             }
         }
 
+        // Push implicit rigid-arc invariants AFTER explicit user constraints so sequential
+        // redundancy detection blames the implicit equation instead of user Distance constraints.
+        for ent in &self.entities {
+            if let SketchEntity::Arc {
+                center, start, end, ..
+            } = ent
+            {
+                if let (Some(pc), Some(ps), Some(pe)) =
+                    (resolve_pt(*center), resolve_pt(*start), resolve_pt(*end))
+                {
+                    let kind = CC::ArcEqualRadius {
+                        center: pc,
+                        start: ps,
+                        end: pe,
+                    };
+                    let locals = collect_cc_locals(&kind);
+                    let emit = if !locals.is_empty() {
+                        locals.len() <= NV
+                    } else if let (PSlot::Fixed(c), PSlot::Fixed(s), PSlot::Fixed(e)) = (pc, ps, pe)
+                    {
+                        let r_s = ((s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2) + 1e-18).sqrt();
+                        let r_e = ((e[0] - c[0]).powi(2) + (e[1] - c[1]).powi(2) + 1e-18).sqrt();
+                        (r_s - r_e).abs() > 1e-6
+                    } else {
+                        false
+                    };
+                    if emit {
+                        compiled.push(Compiled {
+                            id: None,
+                            kind,
+                            locals,
+                        });
+                    }
+                }
+            }
+        }
+
         System {
             x0,
             compiled,
@@ -3999,9 +3999,46 @@ impl Sketch2D {
         let mut non_finite_constraints: Vec<ConstraintId> = Vec::new();
         let mut has_non_finite_input = false;
         let mut has_invalid_non_primitive = false;
+        let mut seen_ent_ids: HashSet<EntityId> = HashSet::with_capacity(self.entities.len());
+        let mut point_ids_set: HashSet<EntityId> = HashSet::new();
+        for ent in &self.entities {
+            if !seen_ent_ids.insert(ent.id()) {
+                has_invalid_non_primitive = true;
+                non_finite_entities.insert(ent.id());
+            }
+            if let SketchEntity::Point { id, .. } = ent {
+                point_ids_set.insert(*id);
+            }
+        }
 
         for ent in &self.entities {
             match ent {
+                SketchEntity::Line { id, start, end, .. } => {
+                    if start == end
+                        || !point_ids_set.contains(start)
+                        || !point_ids_set.contains(end)
+                    {
+                        has_invalid_non_primitive = true;
+                        non_finite_entities.insert(*id);
+                    }
+                }
+                SketchEntity::Arc {
+                    id,
+                    center,
+                    start,
+                    end,
+                    ..
+                } => {
+                    if center == start
+                        || center == end
+                        || !point_ids_set.contains(center)
+                        || !point_ids_set.contains(start)
+                        || !point_ids_set.contains(end)
+                    {
+                        has_invalid_non_primitive = true;
+                        non_finite_entities.insert(*id);
+                    }
+                }
                 SketchEntity::Point { id, x, y, .. } => {
                     if !x.is_finite() || !y.is_finite() {
                         has_non_finite_input = true;
@@ -4087,7 +4124,6 @@ impl Sketch2D {
                         invalid_primitives.insert(*id);
                     }
                 }
-                _ => {}
             }
         }
         for c in &self.constraints {
@@ -4511,7 +4547,15 @@ impl Sketch2D {
                                 x_vec[g] = saved_best[k];
                             }
                             for &(g, delta) in &nudge_deltas {
-                                x_vec[g] += sign * delta;
+                                let mut cand = x_vec[g] + sign * delta;
+                                if let Some(min_v) = var_min[g] {
+                                    if cand < min_v {
+                                        cand = min_v;
+                                    }
+                                }
+                                if cand.is_finite() {
+                                    x_vec[g] = cand.clamp(-MAX_SKETCH_DIM_MM, MAX_SKETCH_DIM_MM);
+                                }
                             }
                             let mut x_try_best: Vec<f64> = vars.iter().map(|&g| x_vec[g]).collect();
                             let (mut r_sub, _) = sys.residuals_subset(&x_vec, c_indices);
@@ -4604,7 +4648,17 @@ impl Sketch2D {
                                 }
                             }
                             let sub_cost: f64 = r_sub.iter().map(|v| v * v).sum();
-                            if sub_cost.is_finite() && sub_cost < cost_cur {
+                            let sub_max = max_abs_residual(&r_sub);
+                            let cur_max = max_abs_residual(&r_comp);
+                            let improved = match (sub_max, cur_max) {
+                                (Some(sm), Some(cm)) => {
+                                    sub_cost.is_finite()
+                                        && (sm < cm - 1e-9
+                                            || (sm <= cm + 1e-9 && sub_cost < cost_cur))
+                                }
+                                _ => false,
+                            };
+                            if improved {
                                 x_best_comp = x_try_best;
                                 cost_cur = sub_cost;
                                 r_comp = r_sub;
@@ -4701,8 +4755,49 @@ impl Sketch2D {
                 }
             }
 
+            // Guard against degenerate zero-length lines trivially satisfying Parallel / Perpendicular /
+            // Symmetric / Angle constraints with residual 0.0.
+            let eval_slot = |slot: &PSlot| -> [f64; 2] {
+                match *slot {
+                    PSlot::Fixed(v) => v,
+                    PSlot::Var(i) => [x_vec[i], x_vec[i + 1]],
+                }
+            };
+            let seg_degenerate = |a: &PSlot, b: &PSlot| -> bool {
+                let pa = eval_slot(a);
+                let pb = eval_slot(b);
+                (pb[0] - pa[0]).hypot(pb[1] - pa[1]) < 1e-7
+            };
+            let mut comp_degen_line = false;
+            for &c_idx in c_indices {
+                let c_item = &sys.compiled[c_idx];
+                let bad = match &c_item.kind {
+                    CC::Parallel { p0, p1, q0, q1 }
+                    | CC::Perpendicular { p0, p1, q0, q1 }
+                    | CC::Angle { p0, p1, q0, q1, .. } => {
+                        seg_degenerate(p0, p1) || seg_degenerate(q0, q1)
+                    }
+                    CC::Symmetric { q0, q1, .. } => seg_degenerate(q0, q1),
+                    CC::TangentLineCircle { p0, p1, .. } => seg_degenerate(p0, p1),
+                    _ => false,
+                };
+                if bad {
+                    comp_degen_line = true;
+                    if let Some(cid) = c_item.id {
+                        if !conflicting_constraints.contains(&cid) {
+                            conflicting_constraints.push(cid);
+                        }
+                    }
+                }
+            }
+            if comp_degen_line {
+                max_res = max_res.max(1.0);
+            }
+
             let comp_status = if comp_non_finite {
                 SolveStatus::NotConverged
+            } else if comp_degen_line {
+                SolveStatus::Inconsistent
             } else if comp_max_res > tol {
                 if comp_redundant > 0 {
                     SolveStatus::Inconsistent
@@ -4716,6 +4811,17 @@ impl Sketch2D {
             } else {
                 SolveStatus::UnderDefined
             };
+            // Transactional per-component rollback: NEVER leave a failed/inconsistent component
+            // with corrupted intermediate or nudged coordinates! Healthy disjoint components still commit.
+            if matches!(
+                comp_status,
+                SolveStatus::Inconsistent | SolveStatus::NotConverged
+            ) || has_other_validation_err
+            {
+                for (k, &g) in vars.iter().enumerate() {
+                    x_vec[g] = x_comp_init[k];
+                }
+            }
             for &g in vars {
                 var_status[g] = comp_status;
             }
@@ -4748,13 +4854,28 @@ impl Sketch2D {
             }
         }
 
-        // Write solved finite, in-bounds coordinates and radii back to entities.
-        if n > 0 {
+        // Transactional write-back: ONLY write solved coordinates for variables belonging to
+        // converged components (never mutate geometry of Inconsistent/NotConverged components or
+        // sketches with structural validation errors).
+        let is_committable_var = |idx: usize| -> bool {
+            idx < var_status.len()
+                && matches!(
+                    var_status[idx],
+                    SolveStatus::FullyDefined
+                        | SolveStatus::UnderDefined
+                        | SolveStatus::OverDefined
+                )
+        };
+        if n > 0 && !any_non_finite_residual && !has_other_validation_err {
             for ent in &mut self.entities {
                 match ent {
                     SketchEntity::Point { id, x, y, .. } => {
                         if let Some(&idx) = sys.var_map_pt.get(id) {
-                            if is_valid_coord(x_vec[idx]) && is_valid_coord(x_vec[idx + 1]) {
+                            if is_committable_var(idx)
+                                && is_committable_var(idx + 1)
+                                && is_valid_coord(x_vec[idx])
+                                && is_valid_coord(x_vec[idx + 1])
+                            {
                                 *x = x_vec[idx];
                                 *y = x_vec[idx + 1];
                             }
@@ -4762,17 +4883,26 @@ impl Sketch2D {
                     }
                     SketchEntity::Circle { id, radius, .. } => {
                         if let Some(&idx) = sys.var_map_rad.get(id) {
-                            if x_vec[idx].is_finite() && x_vec[idx] <= MAX_SKETCH_DIM_MM {
+                            if is_committable_var(idx)
+                                && x_vec[idx].is_finite()
+                                && x_vec[idx] <= MAX_SKETCH_DIM_MM
+                            {
                                 *radius = x_vec[idx].clamp(0.05, MAX_SKETCH_DIM_MM);
                             }
                         }
                     }
                     SketchEntity::Ellipse { id, rx, ry, .. } => {
                         if let Some(&(rx_idx, ry_idx)) = sys.var_map_ellipse.get(id) {
-                            if x_vec[rx_idx].is_finite() && x_vec[rx_idx] <= MAX_SKETCH_DIM_MM {
+                            if is_committable_var(rx_idx)
+                                && x_vec[rx_idx].is_finite()
+                                && x_vec[rx_idx] <= MAX_SKETCH_DIM_MM
+                            {
                                 *rx = x_vec[rx_idx].clamp(1e-3, MAX_SKETCH_DIM_MM);
                             }
-                            if x_vec[ry_idx].is_finite() && x_vec[ry_idx] <= MAX_SKETCH_DIM_MM {
+                            if is_committable_var(ry_idx)
+                                && x_vec[ry_idx].is_finite()
+                                && x_vec[ry_idx] <= MAX_SKETCH_DIM_MM
+                            {
                                 *ry = x_vec[ry_idx].clamp(1e-3, MAX_SKETCH_DIM_MM);
                             }
                         }
@@ -5100,14 +5230,42 @@ impl Sketch2D {
         suggestions
     }
 
+    /// All-or-nothing transactional sketch solve: evaluates on a clone and commits to `self`
+    /// ONLY if the entire sketch converges cleanly with zero conflicts and finite residual <= 1e-6.
+    /// Otherwise leaves `self` completely untouched and returns `Err(report)` with full diagnostics.
+    pub fn solve_transactional(&mut self) -> Result<SolveReport, Box<SolveReport>> {
+        let mut candidate = self.clone();
+        let report = candidate.solve();
+        let ok = matches!(
+            report.status,
+            SolveStatus::FullyDefined | SolveStatus::UnderDefined | SolveStatus::OverDefined
+        ) && report.max_residual.is_finite()
+            && report.max_residual <= 1e-6
+            && report.conflicting_constraints.is_empty();
+        if ok {
+            *self = candidate;
+            Ok(report)
+        } else {
+            Err(Box::new(report))
+        }
+    }
+
     /// Applies the top-ranked SketchXpert repair suggestion in place (removing the suggested
     /// constraints and re-solving `self`) and returns the applied suggestion.
+    /// Never mutates `self` if the repair does not strictly improve solver health.
     pub fn auto_repair(&mut self) -> Option<SketchRepairSuggestion> {
+        let mut base_clone = self.clone();
+        let base_report = base_clone.solve();
         let mut best = self.suggest_repairs(1).into_iter().next()?;
+        let mut trial = self.clone();
         for &cid in &best.remove_constraint_ids {
-            self.remove_constraint(cid);
+            trial.remove_constraint(cid);
         }
-        let report = self.solve();
+        let report = trial.solve();
+        if !is_strictly_better_report(&report, &base_report) {
+            return None;
+        }
+        *self = trial;
         best.resulting_status = report.status;
         best.resulting_dof = report.degrees_of_freedom;
         best.resulting_max_residual = report.max_residual;

@@ -165,6 +165,15 @@ static std::string occt_err_msg(const Standard_Failure& ex) {
     return (msg && msg[0] != '\0') ? std::string(msg) : std::string("OCCT exception");
 }
 
+#define OCCT_FFI_CATCH_ALL(code_prefix, op_label) \
+    catch (const Standard_Failure& ex) { \
+        throw std::runtime_error(std::string(code_prefix "|OCCT " op_label " error: ") + occt_err_msg(ex)); \
+    } catch (const std::exception&) { \
+        throw; \
+    } catch (...) { \
+        throw std::runtime_error(std::string(code_prefix "|Unknown C++ exception in " op_label)); \
+    }
+
 static constexpr double MAX_CAD_DIM = 1e6;
 
 // Guard OpenCASCADE modeling algorithms (BOPAlgo / ChFi3d / BRepOffsetAPI) against
@@ -322,8 +331,14 @@ static std::unique_ptr<ShapeHandle> finalize_solid(
         }
 
         int num_solids = 0;
+        int neg_solids = 0;
         for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) {
             num_solids++;
+            GProp_GProps sp;
+            BRepGProp::VolumeProperties(exp.Current(), sp);
+            if (std::isfinite(sp.Mass()) && sp.Mass() < -1e-6) {
+                neg_solids++;
+            }
         }
         if (num_solids == 0) {
             throw std::runtime_error(std::string("E_NO_SOLID|") + op + ": kein Volumenkörper");
@@ -331,34 +346,72 @@ static std::unique_ptr<ShapeHandle> finalize_solid(
 
         GProp_GProps vprops;
         BRepGProp::VolumeProperties(s, vprops);
-        if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
-            // Fix inverted (negative-volume) orientation, e.g. after mirror/reflection transforms.
-            Handle(ShapeFix_Shape) fix_orient = new ShapeFix_Shape(s);
-            fix_orient->Perform();
-            TopoDS_Shape fixed = fix_orient->Shape();
-            if (!fixed.IsNull()) {
-                GProp_GProps fprops;
-                BRepGProp::VolumeProperties(fixed, fprops);
-                if (std::isfinite(fprops.Mass()) && fprops.Mass() > 1e-6) {
-                    s = fixed;
-                    vprops = fprops;
-                    if (!fix_orient->Context().IsNull()) {
-                        Handle(BRepTools_History) h2 = fix_orient->Context()->History();
-                        if (!h2.IsNull()) {
-                            if (fix_hist.IsNull()) {
-                                fix_hist = h2;
-                            } else {
-                                Handle(BRepTools_History) merged = new BRepTools_History();
-                                merged->Merge(fix_hist);
-                                merged->Merge(h2);
-                                fix_hist = merged;
+        if (neg_solids > 0) {
+            if (num_solids == 1) {
+                // Fix inverted (negative-volume) orientation on a single solid, e.g. after mirror transforms.
+                Handle(ShapeFix_Shape) fix_orient = new ShapeFix_Shape(s);
+                fix_orient->Perform();
+                TopoDS_Shape fixed = fix_orient->Shape();
+                if (!fixed.IsNull() && BRepCheck_Analyzer(fixed).IsValid()) {
+                    GProp_GProps fprops;
+                    BRepGProp::VolumeProperties(fixed, fprops);
+                    if (std::isfinite(fprops.Mass()) && fprops.Mass() > 1e-6) {
+                        s = fixed;
+                        vprops = fprops;
+                        if (!fix_orient->Context().IsNull()) {
+                            Handle(BRepTools_History) h2 = fix_orient->Context()->History();
+                            if (!h2.IsNull()) {
+                                if (fix_hist.IsNull()) {
+                                    fix_hist = h2;
+                                } else {
+                                    Handle(BRepTools_History) merged = new BRepTools_History();
+                                    merged->Merge(fix_hist);
+                                    merged->Merge(h2);
+                                    fix_hist = merged;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
-                s.Reverse();
+                if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
+                    s.Reverse();
+                    BRepGProp::VolumeProperties(s, vprops);
+                    if (!BRepCheck_Analyzer(s).IsValid()) {
+                        throw std::runtime_error(
+                            std::string("E_INVALID_SHAPE|") + op + ": Orientierungskorrektur erzeugte ungültige B-Rep-Geometrie");
+                    }
+                }
+            } else {
+                // Compound with multiple solids: re-orient ONLY the inverted solids individually
+                // so positively-oriented sibling solids are never flipped inside-out.
+                BRep_Builder builder;
+                TopoDS_Compound comp;
+                builder.MakeCompound(comp);
+                for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) {
+                    TopoDS_Shape sol = exp.Current();
+                    GProp_GProps sp;
+                    BRepGProp::VolumeProperties(sol, sp);
+                    if (std::isfinite(sp.Mass()) && sp.Mass() < -1e-6) {
+                        Handle(ShapeFix_Shape) fix_sol = new ShapeFix_Shape(sol);
+                        fix_sol->Perform();
+                        TopoDS_Shape fixed_sol = fix_sol->Shape();
+                        GProp_GProps fsp;
+                        if (!fixed_sol.IsNull() && BRepCheck_Analyzer(fixed_sol).IsValid()) {
+                            BRepGProp::VolumeProperties(fixed_sol, fsp);
+                        }
+                        if (!fixed_sol.IsNull() && std::isfinite(fsp.Mass()) && fsp.Mass() > 1e-6) {
+                            sol = fixed_sol;
+                        } else {
+                            sol.Reverse();
+                        }
+                    }
+                    builder.Add(comp, sol);
+                }
+                if (!BRepCheck_Analyzer(comp).IsValid()) {
+                    throw std::runtime_error(
+                        std::string("E_INVALID_SHAPE|") + op + ": ungültige Compound-Orientierung (BRepCheck)");
+                }
+                s = comp;
                 BRepGProp::VolumeProperties(s, vprops);
             }
         }
@@ -372,6 +425,11 @@ static std::unique_ptr<ShapeHandle> finalize_solid(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|") + op + " finalize_solid error: " + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|") + op + " finalize_solid unknown C++ exception");
     }
 }
 
@@ -489,6 +547,10 @@ std::unique_ptr<ShapeHandle> make_box(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeBox error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_box");
     }
 }
 
@@ -539,6 +601,10 @@ std::unique_ptr<ShapeHandle> make_cylinder(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeCylinder error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_cylinder");
     }
 }
 
@@ -600,6 +666,10 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudePolygon error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in extrude_polygon");
     }
 }
 
@@ -647,6 +717,10 @@ std::unique_ptr<ShapeHandle> extrude_circle(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeCircle error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in extrude_circle");
     }
 }
 
@@ -661,22 +735,18 @@ std::unique_ptr<ShapeHandle> make_extrude_ellipse_on_frame(
     double height,
     bool symmetric) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    gp_Vec u_vec, v_vec, n_vec;
     if (!is_valid_pos(rx, 1e-3) || !is_valid_pos(ry, 1e-3) ||
         !std::isfinite(height) || std::abs(height) < 1e-4 || std::abs(height) > MAX_CAD_DIM ||
         !is_valid_coord(cx) || !is_valid_coord(cy) || !std::isfinite(rot_rad) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
-        !is_valid_dir(nx, ny, nz) || !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz)) {
+        !normalize_plane_frame(ux, uy, uz, vx, vy, vz, nx, ny, nz, u_vec, v_vec, n_vec)) {
         throw std::runtime_error(
             "E_INVALID_INPUT|Ellipse radii (>1e-3), height (|height|>=1e-4), center, rotation, or plane frame is invalid");
     }
 
     try {
-        gp_Dir n_dir(nx, ny, nz);
-        gp_Dir u_dir(ux, uy, uz);
-        gp_Dir v_dir(vx, vy, vz);
-        gp_Vec n_vec(n_dir);
-        gp_Vec u_vec(u_dir);
-        gp_Vec v_vec(v_dir);
+        gp_Dir n_dir(n_vec);
 
         double shift = symmetric ? -0.5 * height : 0.0;
         gp_Pnt center(
@@ -724,6 +794,10 @@ std::unique_ptr<ShapeHandle> make_extrude_ellipse_on_frame(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeEllipse error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_extrude_ellipse_on_frame");
     }
 }
 
@@ -739,9 +813,10 @@ std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
     if (flat_xy.size() < 6 || (flat_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Closed B-Spline requires at least 3 2D points");
     }
+    gp_Vec u_vec, v_vec, n_vec;
     if (!std::isfinite(height) || std::abs(height) < 1e-4 || std::abs(height) > MAX_CAD_DIM ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
-        !is_valid_dir(nx, ny, nz) || !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz)) {
+        !normalize_plane_frame(ux, uy, uz, vx, vy, vz, nx, ny, nz, u_vec, v_vec, n_vec)) {
         throw std::runtime_error("E_INVALID_INPUT|B-Spline extrude height (|height|>=1e-4) or plane frame is invalid");
     }
     for (size_t i = 0; i < flat_xy.size(); ++i) {
@@ -751,12 +826,7 @@ std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
     }
 
     try {
-        gp_Dir n_dir(nx, ny, nz);
-        gp_Dir u_dir(ux, uy, uz);
-        gp_Dir v_dir(vx, vy, vz);
-        gp_Vec n_vec(n_dir);
-        gp_Vec u_vec(u_dir);
-        gp_Vec v_vec(v_dir);
+        gp_Dir n_dir(n_vec);
 
         double shift = symmetric ? -0.5 * height : 0.0;
         gp_Pnt base_origin(
@@ -872,6 +942,10 @@ std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeBSpline error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_extrude_bspline_on_frame");
     }
 }
 
@@ -981,6 +1055,10 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeWire error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in extrude_wire_segments");
     }
 }
 
@@ -1024,6 +1102,9 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
                 oz + x * u_vec.Z() + y * v_vec.Z()));
         }
         poly.Close();
+        if (!poly.IsDone() || poly.Wire().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePolygon for revolve failed");
+        }
         BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
         if (!mk_face.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace for revolve failed");
@@ -1042,6 +1123,10 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvePolygon error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in revolve_polygon");
     }
 }
 
@@ -1155,12 +1240,14 @@ static void attach_brep_tools_history(
                 continue;
             }
             const TopTools_ListOfShape& mods = hist->Modified(f);
+            bool mapped = false;
             if (!mods.IsEmpty()) {
                 uint32_t split_idx = 0;
                 for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
                     int oid = out_faces.FindIndex(it.Value());
                     if (oid >= 1) {
                         out.face_history.push_back({static_cast<uint32_t>(oid), role_code, src_id, split_idx++});
+                        mapped = true;
                     }
                 }
             } else {
@@ -1168,6 +1255,7 @@ static void attach_brep_tools_history(
                 int oid = out_faces.FindIndex(f);
                 if (oid >= 1) {
                     out.face_history.push_back({static_cast<uint32_t>(oid), role_code, src_id, 0});
+                    mapped = true;
                 } else {
                     const TopTools_ListOfShape& gens = hist->Generated(f);
                     uint32_t split_idx = 0;
@@ -1175,14 +1263,164 @@ static void attach_brep_tools_history(
                         int gid = out_faces.FindIndex(it.Value());
                         if (gid >= 1) {
                             out.face_history.push_back({static_cast<uint32_t>(gid), role_code, src_id, split_idx++});
+                            mapped = true;
                         }
                     }
                 }
+            }
+            if (!mapped) {
+                del_vec.push_back(src_id);
             }
         }
     };
     trace_input(in_a, 7, out.deleted_a_faces);
     trace_input(in_b, 8, out.deleted_b_faces);
+}
+
+static void remap_shifted_face_history(
+    ShapeHandle& res,
+    uint32_t target_face_id,
+    const TopoDS_Face& orig_face) {
+    if (res.shape.IsNull() || orig_face.IsNull() || target_face_id == 0) {
+        return;
+    }
+    // If target_face_id already survived as FromInputA (role 7), leave existing mapping intact.
+    for (const auto& h : res.face_history) {
+        if (h.role == 7 && h.source_id == target_face_id) {
+            return;
+        }
+    }
+    BRepAdaptor_Surface orig_surf(orig_face, Standard_True);
+    const GeomAbs_SurfaceType orig_type = orig_surf.GetType();
+    gp_Dir orig_dir(0.0, 0.0, 1.0);
+    gp_Pnt orig_loc(0.0, 0.0, 0.0);
+    if (orig_type == GeomAbs_Plane) {
+        orig_dir = planar_face_outward_normal(orig_face, orig_surf);
+    } else if (orig_type == GeomAbs_Cylinder) {
+        gp_Cylinder cyl = orig_surf.Cylinder();
+        orig_dir = cyl.Axis().Direction();
+        orig_loc = cyl.Location();
+    } else {
+        return;
+    }
+
+    TopTools_IndexedMapOfShape out_faces;
+    TopExp::MapShapes(res.shape, TopAbs_FACE, out_faces);
+    uint32_t remapped_splits = 0;
+    for (auto& h : res.face_history) {
+        if (h.role != 8 || h.out_face_id < 1 || h.out_face_id > static_cast<uint32_t>(out_faces.Extent())) {
+            continue;
+        }
+        const TopoDS_Face& cand = TopoDS::Face(out_faces(static_cast<int>(h.out_face_id)));
+        BRepAdaptor_Surface csurf(cand, Standard_True);
+        if (csurf.GetType() != orig_type) {
+            continue;
+        }
+        bool matched = false;
+        if (orig_type == GeomAbs_Plane) {
+            gp_Dir cn = planar_face_outward_normal(cand, csurf);
+            matched = (cn.Dot(orig_dir) > 0.99);
+        } else if (orig_type == GeomAbs_Cylinder) {
+            gp_Cylinder ccyl = csurf.Cylinder();
+            gp_Dir cax = ccyl.Axis().Direction();
+            if (std::abs(cax.Dot(orig_dir)) > 0.99) {
+                gp_Vec rel(orig_loc, ccyl.Location());
+                gp_Vec ax_v(orig_dir);
+                gp_Vec perp = rel - ax_v * rel.Dot(ax_v);
+                matched = (perp.Magnitude() <= 1e-2);
+            }
+        }
+        if (matched) {
+            h.role = 7;
+            h.source_id = target_face_id;
+            h.split_index = remapped_splits++;
+        }
+    }
+    if (remapped_splits > 0) {
+        res.deleted_a_faces.erase(
+            std::remove(res.deleted_a_faces.begin(), res.deleted_a_faces.end(), target_face_id),
+            res.deleted_a_faces.end());
+    }
+}
+
+template <typename MakeOp>
+static void attach_fillet_chamfer_history(
+    ShapeHandle& res,
+    const TopoDS_Shape& in_shape,
+    MakeOp& mk,
+    const TopTools_IndexedMapOfShape& edge_map,
+    uint8_t gen_role,
+    const Handle(BRepTools_History)& fix_hist) {
+    TopTools_IndexedMapOfShape in_faces, out_faces, vert_map;
+    TopExp::MapShapes(in_shape, TopAbs_FACE, in_faces);
+    TopExp::MapShapes(res.shape, TopAbs_FACE, out_faces);
+    TopExp::MapShapes(in_shape, TopAbs_VERTEX, vert_map);
+    std::vector<bool> recorded(static_cast<size_t>(out_faces.Extent()) + 1, false);
+
+    for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
+        const TopoDS_Shape& f = in_faces(fi);
+        if (mk.IsDeleted(f)) {
+            res.deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+            continue;
+        }
+        uint32_t split_idx = 0;
+        const TopTools_ListOfShape& mods = mk.Modified(f);
+        if (!mods.IsEmpty()) {
+            for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                std::vector<uint32_t> fids;
+                collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+                for (uint32_t oid : fids) {
+                    if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                        recorded[oid] = true;
+                        res.face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                    }
+                }
+            }
+        } else {
+            std::vector<uint32_t> fids;
+            collect_resolved_face_ids(f, out_faces, fix_hist, fids);
+            for (uint32_t oid : fids) {
+                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                    recorded[oid] = true;
+                    res.face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                }
+            }
+        }
+        if (split_idx == 0) {
+            res.deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+        }
+    }
+    for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
+        const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
+        uint32_t split_idx = 0;
+        for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+            std::vector<uint32_t> fids;
+            collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+            for (uint32_t oid : fids) {
+                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                    recorded[oid] = true;
+                    res.face_history.push_back({oid, gen_role, static_cast<uint32_t>(ei), split_idx++});
+                }
+            }
+        }
+    }
+    // Capture 3+-edge vertex corner blends/chamfer patches generated from vertices.
+    const uint32_t edge_base = static_cast<uint32_t>(edge_map.Extent());
+    for (int vi = 1; vi <= vert_map.Extent(); ++vi) {
+        const TopTools_ListOfShape& gens = mk.Generated(vert_map(vi));
+        uint32_t split_idx = 0;
+        for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+            std::vector<uint32_t> fids;
+            collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+            for (uint32_t oid : fids) {
+                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                    recorded[oid] = true;
+                    res.face_history.push_back(
+                        {oid, gen_role, edge_base + static_cast<uint32_t>(vi), split_idx++});
+                }
+            }
+        }
+    }
 }
 
 static TopoDS_Shape unify_same_domain_guarded(
@@ -1567,7 +1805,7 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
             return try_stage(a, b, fuzzy);
         } catch (const Standard_Failure& ex) {
             last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
-        } catch (const std::runtime_error& ex) {
+        } catch (const std::exception& ex) {
             last_error = ex.what();
         }
     }
@@ -1581,7 +1819,7 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
         return try_stage(fixed_a, fixed_b, 5e-4, &a, &b, pre_hist);
     } catch (const Standard_Failure& ex) {
         last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
-    } catch (const std::runtime_error& ex) {
+    } catch (const std::exception& ex) {
         last_error = ex.what();
     }
 
@@ -1600,7 +1838,9 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
     }
     if (tool_list.IsEmpty()) {
-        return finalize_solid(base, op_name);
+        auto res = finalize_solid(base, op_name);
+        attach_identity_history(*res);
+        return res;
     }
 
     auto try_batch_stage = [&](const TopoDS_Shape& lhs,
@@ -1649,7 +1889,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
             return try_batch_stage(base, tool_list, fuzzy);
         } catch (const Standard_Failure& ex) {
             last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
-        } catch (const std::runtime_error& ex) {
+        } catch (const std::exception& ex) {
             last_error = ex.what();
         }
     }
@@ -1679,7 +1919,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         return try_batch_stage(fixed_base, fixed_tools, 5e-4, &base, &tool_list, pre_hist);
     } catch (const Standard_Failure& ex) {
         last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
-    } catch (const std::runtime_error& ex) {
+    } catch (const std::exception& ex) {
         last_error = ex.what();
     }
 
@@ -1691,18 +1931,26 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
-    return run_boolean_with_healing<BRepAlgoAPI_Fuse>(a.shape, b.shape, "BooleanFuse");
+    try {
+        return run_boolean_with_healing<BRepAlgoAPI_Fuse>(a.shape, b.shape, "BooleanFuse");
+    } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanFuse")
 }
 
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
-    return run_boolean_with_healing<BRepAlgoAPI_Cut>(a.shape, b.shape, "BooleanCut");
+    try {
+        return run_boolean_with_healing<BRepAlgoAPI_Cut>(a.shape, b.shape, "BooleanCut");
+    } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanCut")
 }
 
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
-    return run_boolean_with_healing<BRepAlgoAPI_Common>(a.shape, b.shape, "BooleanCommon");
+    try {
+        return run_boolean_with_healing<BRepAlgoAPI_Common>(a.shape, b.shape, "BooleanCommon");
+    } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanCommon")
 }
+
+static uint32_t count_subshapes(const TopoDS_Shape& s, TopAbs_ShapeEnum kind);
 
 std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
@@ -1725,13 +1973,18 @@ std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
                 combined->Merge(fix_hist);
             }
             attach_brep_tools_history(*res, shape.shape, TopoDS_Shape(), combined);
-            if (res->face_history.empty()) {
+            if (res->face_history.empty() &&
+                count_subshapes(shape.shape, TopAbs_FACE) == count_subshapes(res->shape, TopAbs_FACE)) {
                 attach_identity_history(*res);
             }
         }
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT UnifySameDomain error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in unify_same_domain_shape");
     }
 }
 
@@ -1742,6 +1995,10 @@ std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT ShapeBatchBuilder init error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in new_shape_batch_builder");
     }
 }
 
@@ -1754,6 +2011,10 @@ void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT add_shape_to_batch error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in add_shape_to_batch");
     }
 }
 
@@ -1766,6 +2027,10 @@ std::unique_ptr<ShapeHandle> fuse_many_shapes(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_BOOLEAN_FAILED|OCCT BooleanFuseMany error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_BOOLEAN_FAILED|Unknown C++ exception in fuse_many_shapes");
     }
 }
 
@@ -1778,6 +2043,10 @@ std::unique_ptr<ShapeHandle> cut_many_shapes(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_BOOLEAN_FAILED|OCCT BooleanCutMany error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_BOOLEAN_FAILED|Unknown C++ exception in cut_many_shapes");
     }
 }
 
@@ -1892,11 +2161,14 @@ std::unique_ptr<ShapeHandle> deep_heal_shape(
         return finalized;
     } catch (const Standard_Failure& ex) {
         std::string msg = std::string("OCCT DeepHeal error: ") + occt_err_msg(ex);
-        report.error = rust::String(msg);
+        report.error = rust::String::lossy(msg);
         throw std::runtime_error("E_OPERATION_FAILED|" + msg);
-    } catch (const std::runtime_error& ex) {
-        report.error = rust::String(ex.what());
+    } catch (const std::exception& ex) {
+        report.error = rust::String::lossy(ex.what());
         throw;
+    } catch (...) {
+        report.error = rust::String("Unknown C++ exception in DeepHeal");
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in DeepHeal");
     }
 }
 
@@ -1948,6 +2220,10 @@ std::unique_ptr<ShapeHandle> delete_faces_shape(
             df.Shape(), "DeleteFaces", &shape.shape, nullptr, df.History());
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT DeleteFaces error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in delete_faces_shape");
     }
 }
 
@@ -2092,11 +2368,11 @@ std::unique_ptr<ShapeHandle> move_face_shape(
                 prism_solid.Reverse();
             }
 
-            if (offset_mm > 0.0) {
-                return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, prism_solid, "MoveFacePlanarPush");
-            } else {
-                return run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, prism_solid, "MoveFacePlanarPull");
-            }
+            auto res = (offset_mm > 0.0)
+                ? run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, prism_solid, "MoveFacePlanarPush")
+                : run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, prism_solid, "MoveFacePlanarPull");
+            remap_shifted_face_history(*res, face_id, face);
+            return res;
         } else if (surf.GetType() == GeomAbs_Cylinder) {
             gp_Cylinder cyl = surf.Cylinder();
             double r_old = cyl.Radius();
@@ -2337,7 +2613,7 @@ std::unique_ptr<ShapeHandle> move_face_shape(
                         }
                         return res;
                     } catch (const Standard_Failure&) {
-                    } catch (const std::runtime_error&) {
+                    } catch (const std::exception&) {
                     }
                 }
 
@@ -2390,6 +2666,7 @@ std::unique_ptr<ShapeHandle> move_face_shape(
                             ? (v_after > v_before + 1e-4)
                             : (v_after < v_before - 1e-4);
                         if (vol_ok) {
+                            remap_shifted_face_history(*cand, face_id, face);
                             return cand;
                         }
                     } catch (...) {
@@ -2406,7 +2683,9 @@ std::unique_ptr<ShapeHandle> move_face_shape(
                 double r_out = is_internal ? (r_old + eps_rad) : r_new;
                 TopoDS_Shape sleeve = build_axial_annular_solid(
                     axis_loc, axis_dir, x_dir, y_dir, r_in, r_out, z_min, z_max, umin, umax);
-                return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, sleeve, "MoveFaceCylPush");
+                auto res = run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, sleeve, "MoveFaceCylPush");
+                remap_shifted_face_history(*res, face_id, face);
+                return res;
             } else {
                 // Removing material (CUT): always cut an annular sleeve (never a full cylinder from 0..R_new)
                 // so coaxial inner pins/bosses inside an expanded bore are never destroyed.
@@ -2426,11 +2705,15 @@ std::unique_ptr<ShapeHandle> move_face_shape(
 
                 try {
                     TopoDS_Shape cutter_exact = build_cyl_cutter(0.0);
-                    return run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, cutter_exact, "MoveFaceCylPull");
-                } catch (const std::runtime_error&) {
+                    auto res = run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, cutter_exact, "MoveFaceCylPull");
+                    remap_shifted_face_history(*res, face_id, face);
+                    return res;
+                } catch (const std::exception&) {
                     double eps_z = std::min(1e-3, height * 0.1);
                     TopoDS_Shape cutter_marg = build_cyl_cutter(eps_z);
-                    return run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, cutter_marg, "MoveFaceCylPull");
+                    auto res = run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, cutter_marg, "MoveFaceCylPull");
+                    remap_shifted_face_history(*res, face_id, face);
+                    return res;
                 }
             }
         } else {
@@ -2438,6 +2721,10 @@ std::unique_ptr<ShapeHandle> move_face_shape(
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MoveFace error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in move_face_shape");
     }
 }
 
@@ -2687,6 +2974,10 @@ std::unique_ptr<ShapeHandle> split_face_shape(
             "E_OPERATION_FAILED|SplitFace could not produce a valid watertight split solid");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SplitFace error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in split_face_shape");
     }
 }
 
@@ -2759,51 +3050,14 @@ std::unique_ptr<ShapeHandle> apply_fillet(
         }
         Handle(BRepTools_History) fix_hist;
         auto res = finalize_solid(mk.Shape(), "Fillet", &fix_hist);
-        {
-            TopTools_IndexedMapOfShape in_faces;
-            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
-            TopTools_IndexedMapOfShape out_faces;
-            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
-            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
-                const TopoDS_Shape& f = in_faces(fi);
-                if (mk.IsDeleted(f)) {
-                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
-                    continue;
-                }
-                const TopTools_ListOfShape& mods = mk.Modified(f);
-                if (!mods.IsEmpty()) {
-                    uint32_t split_idx = 0;
-                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
-                        std::vector<uint32_t> fids;
-                        collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                        for (uint32_t oid : fids) {
-                            res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                        }
-                    }
-                } else {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(f, out_faces, fix_hist, fids);
-                    uint32_t split_idx = 0;
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                    }
-                }
-            }
-            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
-                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
-                uint32_t split_idx = 0;
-                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 4, static_cast<uint32_t>(ei), split_idx++});
-                    }
-                }
-            }
-        }
+        attach_fillet_chamfer_history(*res, shape.shape, mk, edge_map, 4, fix_hist);
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Fillet error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_fillet");
     }
 }
 
@@ -2872,51 +3126,14 @@ std::unique_ptr<ShapeHandle> apply_variable_fillet(
         }
         Handle(BRepTools_History) fix_hist;
         auto res = finalize_solid(mk.Shape(), "VariableFillet", &fix_hist);
-        {
-            TopTools_IndexedMapOfShape in_faces;
-            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
-            TopTools_IndexedMapOfShape out_faces;
-            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
-            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
-                const TopoDS_Shape& f = in_faces(fi);
-                if (mk.IsDeleted(f)) {
-                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
-                    continue;
-                }
-                const TopTools_ListOfShape& mods = mk.Modified(f);
-                if (!mods.IsEmpty()) {
-                    uint32_t split_idx = 0;
-                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
-                        std::vector<uint32_t> fids;
-                        collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                        for (uint32_t oid : fids) {
-                            res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                        }
-                    }
-                } else {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(f, out_faces, fix_hist, fids);
-                    uint32_t split_idx = 0;
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                    }
-                }
-            }
-            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
-                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
-                uint32_t split_idx = 0;
-                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 4, static_cast<uint32_t>(ei), split_idx++});
-                    }
-                }
-            }
-        }
+        attach_fillet_chamfer_history(*res, shape.shape, mk, edge_map, 4, fix_hist);
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT VariableFillet error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_variable_fillet");
     }
 }
 
@@ -2980,51 +3197,14 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
         }
         Handle(BRepTools_History) fix_hist;
         auto res = finalize_solid(mk.Shape(), "Chamfer", &fix_hist);
-        {
-            TopTools_IndexedMapOfShape in_faces;
-            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
-            TopTools_IndexedMapOfShape out_faces;
-            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
-            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
-                const TopoDS_Shape& f = in_faces(fi);
-                if (mk.IsDeleted(f)) {
-                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
-                    continue;
-                }
-                const TopTools_ListOfShape& mods = mk.Modified(f);
-                if (!mods.IsEmpty()) {
-                    uint32_t split_idx = 0;
-                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
-                        std::vector<uint32_t> fids;
-                        collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                        for (uint32_t oid : fids) {
-                            res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                        }
-                    }
-                } else {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(f, out_faces, fix_hist, fids);
-                    uint32_t split_idx = 0;
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                    }
-                }
-            }
-            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
-                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
-                uint32_t split_idx = 0;
-                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 5, static_cast<uint32_t>(ei), split_idx++});
-                    }
-                }
-            }
-        }
+        attach_fillet_chamfer_history(*res, shape.shape, mk, edge_map, 5, fix_hist);
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Chamfer error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_chamfer");
     }
 }
 
@@ -3076,28 +3256,34 @@ std::unique_ptr<ShapeHandle> apply_shell(
         {
             TopTools_IndexedMapOfShape out_faces;
             TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+            std::vector<bool> recorded(static_cast<size_t>(out_faces.Extent()) + 1, false);
             for (int fi = 1; fi <= face_map.Extent(); ++fi) {
                 const TopoDS_Shape& f = face_map(fi);
                 if (mk.IsDeleted(f)) {
                     res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
                     continue;
                 }
+                uint32_t split_idx = 0;
                 const TopTools_ListOfShape& mods = mk.Modified(f);
                 if (!mods.IsEmpty()) {
-                    uint32_t split_idx = 0;
                     for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
                         std::vector<uint32_t> fids;
                         collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
                         for (uint32_t oid : fids) {
-                            res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                            if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                                recorded[oid] = true;
+                                res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                            }
                         }
                     }
                 } else {
                     std::vector<uint32_t> fids;
                     collect_resolved_face_ids(f, out_faces, fix_hist, fids);
-                    uint32_t split_idx = 0;
                     for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                        if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                            recorded[oid] = true;
+                            res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                        }
                     }
                 }
                 const TopTools_ListOfShape& gens = mk.Generated(f);
@@ -3106,7 +3292,33 @@ std::unique_ptr<ShapeHandle> apply_shell(
                     std::vector<uint32_t> fids;
                     collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
                     for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 6, static_cast<uint32_t>(fi), g_split++});
+                        if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                            recorded[oid] = true;
+                            res->face_history.push_back({oid, 6, static_cast<uint32_t>(fi), g_split++});
+                        }
+                    }
+                }
+                if (split_idx == 0 && g_split == 0) {
+                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                }
+            }
+            // Capture rim/wall-thickness faces generated from boundary edges of removed opening faces.
+            for (uint32_t fid : remove_face_ids) {
+                if (fid < 1 || fid > n_faces) continue;
+                uint32_t rim_split = 0;
+                for (TopExp_Explorer eexp(face_map(static_cast<int>(fid)), TopAbs_EDGE);
+                     eexp.More();
+                     eexp.Next()) {
+                    const TopTools_ListOfShape& egens = mk.Generated(eexp.Current());
+                    for (TopTools_ListOfShape::Iterator it(egens); it.More(); it.Next()) {
+                        std::vector<uint32_t> fids;
+                        collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+                        for (uint32_t oid : fids) {
+                            if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                                recorded[oid] = true;
+                                res->face_history.push_back({oid, 6, fid, rim_split++});
+                            }
+                        }
                     }
                 }
             }
@@ -3114,6 +3326,10 @@ std::unique_ptr<ShapeHandle> apply_shell(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Shell error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_shell");
     }
 }
 
@@ -3245,28 +3461,34 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                 {
                     TopTools_IndexedMapOfShape out_faces;
                     TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+                    std::vector<bool> recorded(static_cast<size_t>(out_faces.Extent()) + 1, false);
                     for (int fi = 1; fi <= face_map.Extent(); ++fi) {
                         const TopoDS_Shape& f = face_map(fi);
                         if (mk.IsDeleted(f)) {
                             res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
                             continue;
                         }
+                        uint32_t split_idx = 0;
                         const TopTools_ListOfShape& mods = mk.Modified(f);
                         if (!mods.IsEmpty()) {
-                            uint32_t split_idx = 0;
                             for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
                                 std::vector<uint32_t> fids;
                                 collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
                                 for (uint32_t oid : fids) {
-                                    res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                                    if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                                        recorded[oid] = true;
+                                        res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                                    }
                                 }
                             }
                         } else {
                             std::vector<uint32_t> fids;
                             collect_resolved_face_ids(f, out_faces, fix_hist, fids);
-                            uint32_t split_idx = 0;
                             for (uint32_t oid : fids) {
-                                res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                                    recorded[oid] = true;
+                                    res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
+                                }
                             }
                         }
                         const TopTools_ListOfShape& gens = mk.Generated(f);
@@ -3275,13 +3497,37 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                             std::vector<uint32_t> fids;
                             collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
                             for (uint32_t oid : fids) {
-                                res->face_history.push_back({oid, 6, static_cast<uint32_t>(fi), g_split++});
+                                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                                    recorded[oid] = true;
+                                    res->face_history.push_back({oid, 6, static_cast<uint32_t>(fi), g_split++});
+                                }
+                            }
+                        }
+                        if (split_idx == 0 && g_split == 0) {
+                            res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                        }
+                    }
+                    for (uint32_t fid : unique_removed) {
+                        uint32_t rim_split = 0;
+                        for (TopExp_Explorer eexp(face_map(static_cast<int>(fid)), TopAbs_EDGE);
+                             eexp.More();
+                             eexp.Next()) {
+                            const TopTools_ListOfShape& egens = mk.Generated(eexp.Current());
+                            for (TopTools_ListOfShape::Iterator it(egens); it.More(); it.Next()) {
+                                std::vector<uint32_t> fids;
+                                collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+                                for (uint32_t oid : fids) {
+                                    if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                                        recorded[oid] = true;
+                                        res->face_history.push_back({oid, 6, fid, rim_split++});
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 break;
-            } catch (const std::runtime_error& e) {
+            } catch (const std::exception& e) {
                 std::string msg = e.what();
                 if (msg.rfind("E_INVALID_INPUT|", 0) == 0) {
                     throw;
@@ -3403,11 +3649,11 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                                     .Translated(-uvec * span)
                                     .Translated(-vvec * span);
                                 gp_Ax2 ax2(box_org, in_dir, gp_Dir(uvec));
-                                TopoDS_Shape wide_box =
-                                    BRepPrimAPI_MakeBox(ax2, 2.0 * span, 2.0 * span, thick + 0.5)
-                                        .Shape();
-                                return run_boolean_with_healing<BRepAlgoAPI_Common>(
-                                    shape.shape, wide_box, "MultiShellSlabCommon");
+                                BRepPrimAPI_MakeBox mk_wide_box(ax2, 2.0 * span, 2.0 * span, thick + 0.5);
+                                if (mk_wide_box.IsDone() && !mk_wide_box.Shape().IsNull()) {
+                                    return run_boolean_with_healing<BRepAlgoAPI_Common>(
+                                        shape.shape, mk_wide_box.Shape(), "MultiShellSlabCommon");
+                                }
                             } catch (...) {
                             }
                         }
@@ -3418,8 +3664,12 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                             throw std::runtime_error(
                                 "E_OPERATION_FAILED|MultiShell fallback planar prism failed");
                         }
+                        TopoDS_Shape prism_solid = prism.Shape();
+                        if (shape_volume(prism_solid) < 0.0) {
+                            prism_solid.Reverse();
+                        }
                         return run_boolean_with_healing<BRepAlgoAPI_Common>(
-                            shape.shape, prism.Shape(), "MultiShellPrismCommon");
+                            shape.shape, prism_solid, "MultiShellPrismCommon");
                     }
 
                     auto curved_slab = thicken_curved_face_one_side(base_face, -thick);
@@ -3449,9 +3699,11 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                     }
 
                     next_sh.face_history.clear();
+                    std::map<std::pair<uint8_t, uint32_t>, uint32_t> split_counts;
                     for (uint32_t ofid = 1; ofid < next_prov.size(); ++ofid) {
                         FaceProv fp = has_prov[ofid] ? next_prov[ofid] : FaceProv{6, ov_fid};
-                        next_sh.face_history.push_back({ofid, fp.role, fp.source_id, 0});
+                        uint32_t& split_idx = split_counts[{fp.role, fp.source_id}];
+                        next_sh.face_history.push_back({ofid, fp.role, fp.source_id, split_idx++});
                     }
                     cur_prov = std::move(next_prov);
                 };
@@ -3507,7 +3759,7 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                 shell_acc->deleted_a_faces = base_deleted_a;
                 shell_acc->deleted_b_faces.clear();
                 res = std::move(shell_acc);
-            } catch (const std::runtime_error& e) {
+            } catch (const std::exception& e) {
                 last_err = e.what();
                 res.reset();
             } catch (const Standard_Failure& ex) {
@@ -3525,6 +3777,10 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MultiShell error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_multi_thickness_shell");
     }
 }
 
@@ -3567,7 +3823,7 @@ static std::unique_ptr<ShapeHandle> thicken_curved_face_one_side(
         }
     } catch (const Standard_Failure& ex) {
         last_err = occt_err_msg(ex);
-    } catch (const std::runtime_error& ex) {
+    } catch (const std::exception& ex) {
         last_err = ex.what();
     }
 
@@ -3583,7 +3839,7 @@ static std::unique_ptr<ShapeHandle> thicken_curved_face_one_side(
         if (last_err.empty()) {
             last_err = occt_err_msg(ex);
         }
-    } catch (const std::runtime_error& ex) {
+    } catch (const std::exception& ex) {
         if (last_err.empty()) {
             last_err = ex.what();
         }
@@ -3703,7 +3959,7 @@ std::unique_ptr<ShapeHandle> thicken_face_shape(
         if (offset_single_face_shape(base_face, -0.5 * thickness_mm, shifted_face)) {
             try {
                 return thicken_curved_face_one_side(shifted_face, thickness_mm);
-            } catch (const std::runtime_error&) {
+            } catch (const std::exception&) {
             }
         }
         // Fallback: thicken both half-sides independently and fuse.
@@ -3714,6 +3970,10 @@ std::unique_ptr<ShapeHandle> thicken_face_shape(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT ThickenFace error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in thicken_face_shape");
     }
 }
 
@@ -3910,6 +4170,10 @@ std::unique_ptr<ShapeHandle> make_fill_boundary_patch(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT FillBoundaryPatch error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_fill_boundary_patch");
     }
 }
 
@@ -4138,6 +4402,10 @@ std::unique_ptr<ShapeHandle> knit_sew_shape(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT SurfaceKnit error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in knit_sew_shape");
     }
 }
 
@@ -4227,6 +4495,10 @@ std::unique_ptr<ShapeHandle> make_ruled_surface_solid(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT RuledSurface error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_ruled_surface_solid");
     }
 }
 
@@ -4239,13 +4511,10 @@ std::unique_ptr<ShapeHandle> trim_solid_by_plane(
         throw std::runtime_error("E_NULL_SHAPE|SurfaceTrim: Quellgeometrie ist leer");
     }
     if (!is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
-        !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
-        throw std::runtime_error("E_INVALID_INPUT|SurfaceTrim plane parameters must be finite");
+        !is_valid_dir(nx, ny, nz)) {
+        throw std::runtime_error("E_INVALID_INPUT|SurfaceTrim plane parameters must be finite and normal non-zero");
     }
     double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (nlen < 1e-9) {
-        throw std::runtime_error("E_INVALID_INPUT|SurfaceTrim plane normal cannot be zero");
-    }
     try {
         gp_Dir keep_dir(nx / nlen, ny / nlen, nz / nlen);
         gp_Dir cut_dir(-nx / nlen, -ny / nlen, -nz / nlen);
@@ -4293,6 +4562,10 @@ std::unique_ptr<ShapeHandle> trim_solid_by_plane(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT SurfaceTrim error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in trim_solid_by_plane");
     }
 }
 
@@ -4360,16 +4633,29 @@ std::unique_ptr<ShapeHandle> extend_face_solid(
         double overlap = std::min(0.01, distance_mm * 0.1);
         gp_Trsf shift;
         shift.SetTranslation(ext_dir * (-overlap));
-        TopoDS_Shape shifted_face = BRepBuilderAPI_Transform(face, shift, Standard_True).Shape();
-        BRepPrimAPI_MakePrism prism(shifted_face, ext_dir * (distance_mm + overlap), Standard_True);
+        BRepBuilderAPI_Transform xf(face, shift, Standard_True);
+        if (!xf.IsDone() || xf.Shape().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|SurfaceExtend face shift transform failed");
+        }
+        BRepPrimAPI_MakePrism prism(xf.Shape(), ext_dir * (distance_mm + overlap), Standard_True);
         prism.Build();
         if (!prism.IsDone() || prism.Shape().IsNull()) {
             throw std::runtime_error("E_OPERATION_FAILED|SurfaceExtend MakePrism failed");
         }
-        return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, prism.Shape(), "SurfaceExtend");
+        TopoDS_Shape prism_solid = prism.Shape();
+        if (shape_volume(prism_solid) < 0.0) {
+            prism_solid.Reverse();
+        }
+        auto res = run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, prism_solid, "SurfaceExtend");
+        remap_shifted_face_history(*res, face_id, face);
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT SurfaceExtend error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in extend_face_solid");
     }
 }
 
@@ -4517,7 +4803,31 @@ std::unique_ptr<ShapeHandle> make_g2_boundary_patch(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT BoundaryPatchG2 error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_g2_boundary_patch");
     }
+}
+
+static TopoDS_Face bake_face_location_to_identity(const TopoDS_Face& raw_face) {
+    if (raw_face.IsNull()) {
+        return raw_face;
+    }
+    const TopLoc_Location loc = raw_face.Location();
+    if (loc.IsIdentity()) {
+        BRepBuilderAPI_Copy cp(raw_face, Standard_True, Standard_False);
+        if (cp.IsDone() && !cp.Shape().IsNull() && cp.Shape().ShapeType() == TopAbs_FACE) {
+            return TopoDS::Face(cp.Shape());
+        }
+        return raw_face;
+    }
+    TopoDS_Face unlocated = TopoDS::Face(raw_face.Located(TopLoc_Location()));
+    BRepBuilderAPI_Transform bake(unlocated, loc.Transformation(), Standard_True);
+    if (bake.IsDone() && !bake.Shape().IsNull() && bake.Shape().ShapeType() == TopAbs_FACE) {
+        return TopoDS::Face(bake.Shape());
+    }
+    return raw_face;
 }
 
 std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
@@ -4546,16 +4856,18 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
                 "E_INVALID_INPUT|BoundaryPatchG1 support_face_id out of range");
         }
         TopoDS_Face raw_support = TopoDS::Face(face_map.FindKey(static_cast<int>(support_face_id)));
-        // Bake TopLoc_Location into a clean identity-located copy so `BRep_Tool::Surface` and
+        // Bake TopLoc_Location into world-space geometry so `BRep_Tool::Surface` and
         // `BRep_Tool::CurveOnSurface` share the exact same underlying `Geom_Surface` handle.
-        BRepBuilderAPI_Transform bake_loc(raw_support, gp_Trsf(), Standard_True);
-        TopoDS_Face support_face_clean =
-            (bake_loc.IsDone() && !bake_loc.Shape().IsNull() &&
-             bake_loc.Shape().ShapeType() == TopAbs_FACE)
-                ? TopoDS::Face(bake_loc.Shape())
-                : raw_support;
+        TopoDS_Face support_face_clean = bake_face_location_to_identity(raw_support);
         TopLoc_Location surf_loc;
         Handle(Geom_Surface) surf = BRep_Tool::Surface(support_face_clean, surf_loc);
+        if (!surf.IsNull() && !surf_loc.IsIdentity()) {
+            Handle(Geom_Surface) xf_surf =
+                Handle(Geom_Surface)::DownCast(surf->Transformed(surf_loc.Transformation()));
+            if (!xf_surf.IsNull()) {
+                surf = xf_surf;
+            }
+        }
         if (surf.IsNull()) {
             throw std::runtime_error("E_OPERATION_FAILED|BoundaryPatchG1 support face has null surface");
         }
@@ -4825,21 +5137,26 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
         const double overlap = std::min(0.015, thickness_mm * 0.05);
         gp_Trsf shift_in;
         shift_in.SetTranslation(mean_n * (-overlap));
-        TopoDS_Shape shifted_patch =
-            BRepBuilderAPI_Transform(patch_face, shift_in, Standard_True).Shape();
-        BRepPrimAPI_MakePrism prism(
-            shifted_patch, mean_n * (thickness_mm + overlap), Standard_True);
-        prism.Build();
-        if (prism.IsDone() && !prism.Shape().IsNull()) {
-            try {
-                return finalize_solid(prism.Shape(), "BoundaryPatchG1");
-            } catch (...) {
+        BRepBuilderAPI_Transform xf_patch(patch_face, shift_in, Standard_True);
+        if (xf_patch.IsDone() && !xf_patch.Shape().IsNull()) {
+            BRepPrimAPI_MakePrism prism(
+                xf_patch.Shape(), mean_n * (thickness_mm + overlap), Standard_True);
+            prism.Build();
+            if (prism.IsDone() && !prism.Shape().IsNull()) {
+                try {
+                    return finalize_solid(prism.Shape(), "BoundaryPatchG1");
+                } catch (...) {
+                }
             }
         }
         return thicken_curved_face_one_side(patch_face, thickness_mm);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT BoundaryPatchG1 error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_g1_boundary_patch_on_face");
     }
 }
 
@@ -4863,14 +5180,16 @@ rust::Vec<double> project_curve_on_face_3d(
                 "E_INVALID_INPUT|ProjectCurveOnFace face_id out of range");
         }
         TopoDS_Face raw_face = TopoDS::Face(face_map.FindKey(static_cast<int>(face_id)));
-        BRepBuilderAPI_Transform bake_loc(raw_face, gp_Trsf(), Standard_True);
-        TopoDS_Face face =
-            (bake_loc.IsDone() && !bake_loc.Shape().IsNull() &&
-             bake_loc.Shape().ShapeType() == TopAbs_FACE)
-                ? TopoDS::Face(bake_loc.Shape())
-                : raw_face;
+        TopoDS_Face face = bake_face_location_to_identity(raw_face);
         TopLoc_Location surf_loc;
         Handle(Geom_Surface) surf = BRep_Tool::Surface(face, surf_loc);
+        if (!surf.IsNull() && !surf_loc.IsIdentity()) {
+            Handle(Geom_Surface) xf_surf =
+                Handle(Geom_Surface)::DownCast(surf->Transformed(surf_loc.Transformation()));
+            if (!xf_surf.IsNull()) {
+                surf = xf_surf;
+            }
+        }
         if (surf.IsNull()) {
             throw std::runtime_error("E_OPERATION_FAILED|ProjectCurveOnFace: null face surface");
         }
@@ -4995,6 +5314,10 @@ rust::Vec<double> project_curve_on_face_3d(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT ProjectCurveOnFace error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in project_curve_on_face_3d");
     }
 }
 
@@ -5447,6 +5770,10 @@ std::unique_ptr<ShapeHandle> make_guide_loft_solid(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT GuideLoft error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_guide_loft_solid");
     }
 }
 
@@ -5620,6 +5947,10 @@ std::unique_ptr<ShapeHandle> curve_driven_pattern_shape(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT CurveDrivenPattern error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in curve_driven_pattern_shape");
     }
 }
 
@@ -5671,6 +6002,10 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Loft error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_loft_circles");
     }
 }
 
@@ -5872,6 +6207,10 @@ std::unique_ptr<ShapeHandle> mirror_shape(
         return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, mirrored, "MirrorFuse");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Mirror error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in mirror_shape");
     }
 }
 
@@ -6034,6 +6373,10 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
         return finalize_solid(result, "SweepPipe");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Sweep error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_sweep_pipe");
     }
 }
 
@@ -6160,6 +6503,10 @@ std::unique_ptr<ShapeHandle> make_sweep_polygon(
         return finalize_solid(pipe.Shape(), "SweepPolygon");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SweepPolygon error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_sweep_polygon");
     }
 }
 
@@ -6364,6 +6711,9 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
         if (!sweep_profile_wire_pipeshell(spine.wire, outer_wire, true, result)) {
             return make_sweep_pipe(flat_xyz, outer_r, inner_r);
         }
+        if (shape_volume(result) < 0.0) {
+            result.Reverse();
+        }
 
         if (inner_r > 0.0) {
             bool hollow_ok = false;
@@ -6373,6 +6723,9 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
                 TopoDS_Shape inner_solid;
                 if (!sweep_profile_wire_pipeshell(in_wire, inner_prof, true, inner_solid)) {
                     return false;
+                }
+                if (shape_volume(inner_solid) < 0.0) {
+                    inner_solid.Reverse();
                 }
                 TopoDS_Shape cut_res;
                 if (run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
@@ -6413,6 +6766,10 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT SweepPipeBSpline error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_sweep_pipe_bspline");
     }
 }
 
@@ -6431,7 +6788,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
         throw std::runtime_error(
             "E_INVALID_INPUT|SweepPipeWireSegments outer_radius must be finite and positive");
     }
-    if (inner_radius > 1e-4 && (inner_radius <= 1e-3 || inner_radius >= outer_radius - 1e-3)) {
+    if (inner_radius > 0.0 && (inner_radius <= 1e-3 || inner_radius >= outer_radius - 1e-3)) {
         throw std::runtime_error(
             "E_INVALID_INPUT|Hollow SweepPipeWireSegments inner_radius must be > 1e-3 and < outer_radius - 1e-3");
     }
@@ -6600,8 +6957,11 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
             throw std::runtime_error(
                 "E_OPERATION_FAILED|OCCT SweepPipeWireSegments MakePipeShell failed (check elbow radius vs outer_radius)");
         }
+        if (shape_volume(outer_solid) < 0.0) {
+            outer_solid.Reverse();
+        }
 
-        if (inner_radius <= 1e-4) {
+        if (inner_radius <= 0.0) {
             return finalize_solid(outer_solid, "SweepPipeWireSegments");
         }
 
@@ -6614,6 +6974,9 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
             TopoDS_Shape inner_solid;
             if (!sweep_pipe_shell_wire(in_w, inner_prof, inner_solid)) {
                 return false;
+            }
+            if (shape_volume(inner_solid) < 0.0) {
+                inner_solid.Reverse();
             }
             try {
                 auto cut_handle = run_boolean_with_healing<BRepAlgoAPI_Cut>(
@@ -6631,8 +6994,14 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
             const gp_Pnt end_ext = last_end.Translated(last_tan * ext);
             try {
                 BRepBuilderAPI_MakeWire mk_ext;
-                if (segs.size() == 1 && segs[0].kind == 0) {
-                    mk_ext.Add(BRepBuilderAPI_MakeEdge(start_ext, end_ext));
+                if (segs.size() == 1) {
+                    if (segs[0].kind == 0) {
+                        mk_ext.Add(BRepBuilderAPI_MakeEdge(start_ext, end_ext));
+                    } else {
+                        mk_ext.Add(BRepBuilderAPI_MakeEdge(start_ext, first_start));
+                        mk_ext.Add(segs[0].edge);
+                        mk_ext.Add(BRepBuilderAPI_MakeEdge(last_end, end_ext));
+                    }
                 } else {
                     if (segs.front().kind == 0) {
                         mk_ext.Add(BRepBuilderAPI_MakeEdge(start_ext, segs.front().p1));
@@ -6643,13 +7012,11 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
                     for (size_t i = 1; i + 1 < segs.size(); ++i) {
                         mk_ext.Add(segs[i].edge);
                     }
-                    if (segs.size() >= 2) {
-                        if (segs.back().kind == 0) {
-                            mk_ext.Add(BRepBuilderAPI_MakeEdge(segs.back().p0, end_ext));
-                        } else {
-                            mk_ext.Add(segs.back().edge);
-                            mk_ext.Add(BRepBuilderAPI_MakeEdge(last_end, end_ext));
-                        }
+                    if (segs.back().kind == 0) {
+                        mk_ext.Add(BRepBuilderAPI_MakeEdge(segs.back().p0, end_ext));
+                    } else {
+                        mk_ext.Add(segs.back().edge);
+                        mk_ext.Add(BRepBuilderAPI_MakeEdge(last_end, end_ext));
                     }
                 }
                 if (mk_ext.IsDone() && !mk_ext.Wire().IsNull()) {
@@ -6673,6 +7040,10 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT SweepPipeWireSegments error: ") +
             occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_sweep_pipe_wire_segments");
     }
 }
 
@@ -6764,6 +7135,10 @@ std::unique_ptr<ShapeHandle> make_sweep_polygon_bspline(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT SweepPolygonBSpline error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_sweep_polygon_bspline");
     }
 }
 
@@ -6781,12 +7156,12 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
         !is_valid_dir(dx, dy, dz)) {
         throw std::runtime_error("E_INVALID_INPUT|Draft angle or neutral plane is invalid");
     }
-    if (std::abs(angle_deg) < 0.05) {
-        auto res = finalize_solid(shape.shape, "Draft");
-        attach_identity_history(*res);
-        return res;
-    }
     try {
+        if (std::abs(angle_deg) < 0.05) {
+            auto res = finalize_solid(shape.shape, "Draft");
+            attach_identity_history(*res);
+            return res;
+        }
         gp_Dir pull_dir(dx, dy, dz);
         gp_Pln neutral_plane(gp_Pnt(ox, oy, oz), pull_dir);
         double rad = angle_deg * M_PI / 180.0;
@@ -6837,6 +7212,10 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Draft error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_draft_angle");
     }
 }
 
@@ -6909,7 +7288,7 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
             }
         } catch (const Standard_Failure&) {
             // Fall back to strict sequential fuse below
-        } catch (const std::runtime_error&) {
+        } catch (const std::exception&) {
             // Fall back to strict sequential fuse below
         }
 
@@ -6942,6 +7321,10 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
             acc, "LinearPattern", &shape.shape, nullptr, seq_hist, &tool_list);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT LinearPattern error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in linear_pattern_shape");
     }
 }
 
@@ -7013,7 +7396,7 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
             }
         } catch (const Standard_Failure&) {
             // Fall back to strict sequential fuse below
-        } catch (const std::runtime_error&) {
+        } catch (const std::exception&) {
             // Fall back to strict sequential fuse below
         }
 
@@ -7046,6 +7429,10 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
             acc, "CircularPattern", &shape.shape, nullptr, seq_hist, &tool_list);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT CircularPattern error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in circular_pattern_shape");
     }
 }
 
@@ -7105,6 +7492,10 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
             section_wires.push_back(w);
             offset += c;
         }
+        if (offset != total_pts) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Loft section point counts do not match total coordinate count");
+        }
         loft.Build();
         if (!loft.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Multi-profile Loft failed");
@@ -7115,6 +7506,10 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Multi-Loft error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in make_loft_polygons");
     }
 }
 
@@ -7135,6 +7530,10 @@ std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape) {
         return copy;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Copy error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in copy_shape");
     }
 }
 
@@ -7247,19 +7646,28 @@ TessellationResult tessellate_shape(
 
                 double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
                 BRepTools::UVBounds(face, umin, umax, vmin, vmax);
-                double umid = 0.5 * (umin + umax);
-                double vmid = 0.5 * (vmin + vmax);
-                gp_Pnt pt_mid;
-                gp_Vec du, dv;
-                surf.D1(umid, vmid, pt_mid, du, dv);
-                gp_Vec n_surf = du.Crossed(dv);
-                if (face.Orientation() == TopAbs_REVERSED) {
-                    n_surf.Reverse();
-                }
-                gp_Vec rel(axis_loc, pt_mid);
-                gp_Vec radial = rel - ax_vec * rel.Dot(ax_vec);
-                if (n_surf.Magnitude() > 1e-12 && radial.Magnitude() > 1e-12) {
-                    fmeta.is_internal = (n_surf.Dot(radial) < 0.0);
+                if (std::isfinite(umin) && std::isfinite(umax) &&
+                    std::isfinite(vmin) && std::isfinite(vmax)) {
+                    double umid = 0.5 * (umin + umax);
+                    double vmid = 0.5 * (vmin + vmax);
+                    try {
+                        gp_Pnt pt_mid;
+                        gp_Vec du, dv;
+                        surf.D1(umid, vmid, pt_mid, du, dv);
+                        gp_Vec n_surf = du.Crossed(dv);
+                        if (face.Orientation() == TopAbs_REVERSED) {
+                            n_surf.Reverse();
+                        }
+                        gp_Vec rel(axis_loc, pt_mid);
+                        gp_Vec radial = rel - ax_vec * rel.Dot(ax_vec);
+                        double n_mag = n_surf.Magnitude();
+                        double r_mag = radial.Magnitude();
+                        if (std::isfinite(n_mag) && n_mag > 1e-12 &&
+                            std::isfinite(r_mag) && r_mag > 1e-12) {
+                            fmeta.is_internal = (n_surf.Dot(radial) < 0.0);
+                        }
+                    } catch (const Standard_Failure&) {
+                    }
                 }
             } else if (surf.GetType() == GeomAbs_Cone) {
                 gp_Dir dir = surf.Cone().Axis().Direction();
@@ -7292,6 +7700,9 @@ TessellationResult tessellate_shape(
 
             for (int n = 1; n <= nb_nodes; ++n) {
                 gp_Pnt p = tri->Node(n).Transformed(trsf);
+                if (!std::isfinite(p.X()) || !std::isfinite(p.Y()) || !std::isfinite(p.Z())) {
+                    p = gp_Pnt(0.0, 0.0, 0.0);
+                }
                 face_pts.push_back(p);
                 out.positions.push_back(static_cast<float>(p.X()));
                 out.positions.push_back(static_cast<float>(p.Y()));
@@ -7300,13 +7711,20 @@ TessellationResult tessellate_shape(
                 gp_Vec norm(0.0, 0.0, 1.0);
                 bool valid_norm = false;
                 if (has_uv) {
-                    gp_Pnt2d uv = tri->UVNode(n);
-                    gp_Pnt dummy_p;
-                    gprop_face.Normal(uv.X(), uv.Y(), dummy_p, norm);
-                    double mag = norm.Magnitude();
-                    if (std::isfinite(mag) && mag > 1e-12) {
-                        norm /= mag;
-                        valid_norm = true;
+                    try {
+                        gp_Pnt2d uv = tri->UVNode(n);
+                        if (std::isfinite(uv.X()) && std::isfinite(uv.Y())) {
+                            gp_Pnt dummy_p;
+                            gprop_face.Normal(uv.X(), uv.Y(), dummy_p, norm);
+                            double mag = norm.Magnitude();
+                            if (std::isfinite(mag) && mag > 1e-12 &&
+                                std::isfinite(norm.X()) && std::isfinite(norm.Y()) && std::isfinite(norm.Z())) {
+                                norm /= mag;
+                                valid_norm = true;
+                            }
+                        }
+                    } catch (const Standard_Failure&) {
+                        valid_norm = false;
                     }
                 }
                 if (!valid_norm && fmeta.is_planar) {
@@ -8046,6 +8464,10 @@ static void export_step_file_with_schema(
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STEP export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in export_step_file_with_schema");
     }
 }
 
@@ -8299,6 +8721,10 @@ void export_step_ap242_semantic_pmi_file(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_IO|OCCT STEP AP242 PMI export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in export_step_ap242_semantic_pmi_file");
     }
 }
 
@@ -8311,6 +8737,10 @@ std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembl
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT AssemblyStepBuilder init error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in new_assembly_step_builder");
     }
 }
 
@@ -8338,6 +8768,10 @@ void add_assembly_step_part(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT add_assembly_step_part error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in add_assembly_step_part");
     }
 }
 
@@ -8457,6 +8891,10 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT XDE STEP assembly export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in write_assembly_step_builder");
     }
 }
 
@@ -8479,6 +8917,10 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
         return finalize_solid(s, "ImportStep");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STEP import error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in import_step_file");
     }
 }
 
@@ -8560,6 +9002,10 @@ std::unique_ptr<ShapeHandle> import_iges_shape(rust::Str path) {
         return finalize_solid(s, "ImportIges");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT IGES import error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in import_iges_shape");
     }
 }
 
@@ -8576,6 +9022,10 @@ std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path) {
         return finalize_solid(s, "ImportBrep");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT BREP import error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in import_brep_shape");
     }
 }
 
@@ -8754,6 +9204,10 @@ std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scal
         return std::make_unique<ShapeHandle>(result);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STL import error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in import_stl_shape_scaled");
     }
 }
 
@@ -8792,6 +9246,10 @@ void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STL export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in export_stl_file");
     }
 }
 
@@ -8812,6 +9270,10 @@ void export_iges_file(const ShapeHandle& shape, rust::Str path) {
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT IGES export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in export_iges_file");
     }
 }
 
@@ -8827,6 +9289,10 @@ void export_brep_file(const ShapeHandle& shape, rust::Str path) {
         }
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT BREP export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in export_brep_file");
     }
 }
 
@@ -8839,6 +9305,9 @@ rust::String export_brep_ascii(const ShapeHandle& shape) {
         // Deep-copy & strip transient display triangulations so the analytical B-Rep serialization
         // depends strictly on exact geometry & topology, independent of tessellation deflection.
         BRepBuilderAPI_Copy copier(shape.shape, true, false);
+        if (!copier.IsDone() || copier.Shape().IsNull()) {
+            throw std::runtime_error("E_IO|OCCT BREP ASCII copy failed");
+        }
         TopoDS_Shape clean = copier.Shape();
         BRepTools::Clean(clean);
         std::ostringstream oss;
@@ -8846,6 +9315,10 @@ rust::String export_brep_ascii(const ShapeHandle& shape) {
         return rust::String(oss.str());
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT BREP ASCII export error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_IO|Unknown C++ exception in export_brep_ascii");
     }
 }
 
@@ -8909,6 +9382,10 @@ std::unique_ptr<ShapeHandle> transform_shape(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Transform error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in transform_shape");
     }
 }
 
@@ -8916,16 +9393,29 @@ std::unique_ptr<ShapeHandle> combine_compound(
     const ShapeHandle& a,
     const ShapeHandle& b) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (a.shape.IsNull() && b.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|CombineCompound: beide Quellgeometrien sind leer");
+    }
     try {
         BRep_Builder builder;
         TopoDS_Compound comp;
         builder.MakeCompound(comp);
-        append_flattened(builder, comp, a.shape);
-        append_flattened(builder, comp, b.shape);
+        if (!a.shape.IsNull()) {
+            BRepBuilderAPI_Copy cp_a(a.shape, Standard_True, Standard_False);
+            if (!cp_a.IsDone() || cp_a.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT CombineCompound deep copy of A failed");
+            }
+            append_flattened(builder, comp, cp_a.Shape());
+        }
+        if (!b.shape.IsNull()) {
+            BRepBuilderAPI_Copy cp_b(b.shape, Standard_True, Standard_False);
+            if (!cp_b.IsDone() || cp_b.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT CombineCompound deep copy of B failed");
+            }
+            append_flattened(builder, comp, cp_b.Shape());
+        }
         return std::make_unique<ShapeHandle>(comp);
-    } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT CombineCompound error: ") + occt_err_msg(ex));
-    }
+    } OCCT_FFI_CATCH_ALL("E_OPERATION_FAILED", "CombineCompound")
 }
 
 CollisionResult check_collision(
@@ -9050,19 +9540,17 @@ HlrProjectionResult project_hlr_view(
         std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
         HlrProjectionResult out{};
         if (shape.shape.IsNull() ||
-            !std::isfinite(dir_x) || !std::isfinite(dir_y) || !std::isfinite(dir_z) ||
+            !is_valid_dir(dir_x, dir_y, dir_z) ||
             !std::isfinite(up_x) || !std::isfinite(up_y) || !std::isfinite(up_z) ||
             !std::isfinite(deflection) || !(deflection > 0.0)) {
             return out;
         }
         gp_Vec vdir(dir_x, dir_y, dir_z);
-        if (!(vdir.Magnitude() >= 1e-9)) {
-            vdir = gp_Vec(0, 0, 1);
-        }
         gp_Dir zdir(vdir);
         gp_Vec upv(up_x, up_y, up_z);
         gp_Vec xvec = upv.Crossed(gp_Vec(zdir));
-        if (!(xvec.Magnitude() >= 1e-9)) {
+        double xmag = xvec.Magnitude();
+        if (!std::isfinite(xmag) || !(xmag >= 1e-9)) {
             gp_Vec alt = std::abs(zdir.Y()) < 0.9 ? gp_Vec(0, 1, 0) : gp_Vec(1, 0, 0);
             xvec = alt.Crossed(gp_Vec(zdir));
         }
@@ -9120,10 +9608,14 @@ rust::Vec<uint8_t> classify_points_in_solid(
                     out.push_back(0);
                     continue;
                 }
-                gp_Pnt p(px, py, pz);
-                classifier.Perform(p, 1e-4);
-                TopAbs_State st = classifier.State();
-                out.push_back((st == TopAbs_IN || st == TopAbs_ON) ? 1 : 0);
+                try {
+                    gp_Pnt p(px, py, pz);
+                    classifier.Perform(p, 1e-4);
+                    TopAbs_State st = classifier.State();
+                    out.push_back((st == TopAbs_IN || st == TopAbs_ON) ? 1 : 0);
+                } catch (...) {
+                    out.push_back(0);
+                }
             }
             return out;
         } catch (...) {
@@ -9203,51 +9695,14 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
         }
         Handle(BRepTools_History) fix_hist;
         auto res = finalize_solid(mk.Shape(), "apply_chamfer_two_dist", &fix_hist);
-        {
-            TopTools_IndexedMapOfShape in_faces;
-            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
-            TopTools_IndexedMapOfShape out_faces;
-            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
-            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
-                const TopoDS_Shape& f = in_faces(fi);
-                if (mk.IsDeleted(f)) {
-                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
-                    continue;
-                }
-                const TopTools_ListOfShape& mods = mk.Modified(f);
-                if (!mods.IsEmpty()) {
-                    uint32_t split_idx = 0;
-                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
-                        std::vector<uint32_t> fids;
-                        collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                        for (uint32_t oid : fids) {
-                            res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                        }
-                    }
-                } else {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(f, out_faces, fix_hist, fids);
-                    uint32_t split_idx = 0;
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 7, static_cast<uint32_t>(fi), split_idx++});
-                    }
-                }
-            }
-            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
-                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
-                uint32_t split_idx = 0;
-                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
-                    std::vector<uint32_t> fids;
-                    collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
-                    for (uint32_t oid : fids) {
-                        res->face_history.push_back({oid, 5, static_cast<uint32_t>(ei), split_idx++});
-                    }
-                }
-            }
-        }
+        attach_fillet_chamfer_history(*res, shape.shape, mk, edge_map, 5, fix_hist);
         return res;
     } catch (const Standard_Failure& e) {
         throw std::runtime_error(std::string("E_OP_FAILED|") + occt_err_msg(e));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OP_FAILED|Unknown C++ exception in apply_chamfer_two_dist");
     }
 }
 
@@ -9649,7 +10104,9 @@ std::unique_ptr<ShapeHandle> section_half_space(
             }
         }
         if (max_dot <= scaled_offset + 1e-4) {
-            return copy_shape(shape);
+            auto res = copy_shape(shape);
+            attach_identity_history(*res);
+            return res;
         }
         if (min_dot >= scaled_offset - 1e-4) {
             throw std::runtime_error("E_NO_SOLID|Schnittebene liegt hinter gesamtem Koerper");
@@ -9701,6 +10158,10 @@ std::unique_ptr<ShapeHandle> section_half_space(
         return res;
     } catch (const Standard_Failure& e) {
         throw std::runtime_error(std::string("E_OP_FAILED|") + occt_err_msg(e));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OP_FAILED|Unknown C++ exception in section_half_space");
     }
 }
 
@@ -9896,6 +10357,10 @@ std::unique_ptr<ShapeHandle> apply_helical_thread(
         return finalize_solid(cut_shape, "HelicalThread");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT HelicalThread error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_helical_thread");
     }
 }
 
@@ -10112,6 +10577,10 @@ std::unique_ptr<ShapeHandle> apply_knurl(
         return finalize_solid(result, "Knurl");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Knurl error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_knurl");
     }
 }
 
@@ -10201,6 +10670,10 @@ std::unique_ptr<ShapeHandle> apply_revolved_groove(
         return finalize_solid(cut_shape, "RevolvedGroove");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvedGroove error: ") + occt_err_msg(ex));
+    } catch (const std::exception&) {
+        throw;
+    } catch (...) {
+        throw std::runtime_error("E_OPERATION_FAILED|Unknown C++ exception in apply_revolved_groove");
     }
 }
 
@@ -10211,18 +10684,15 @@ static rust::Vec<ProjectedCurveFfi> project_edge_list_to_plane(
     double vx, double vy, double vz,
     double nx, double ny, double nz) {
     rust::Vec<ProjectedCurveFfi> out;
+    gp_Vec u_vec, v_vec, n_vec;
     if (edges.empty() ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
-        !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz) || !is_valid_dir(nx, ny, nz)) {
+        !normalize_plane_frame(ux, uy, uz, vx, vy, vz, nx, ny, nz, u_vec, v_vec, n_vec)) {
         return out;
     }
 
     gp_Pnt origin(ox, oy, oz);
-    gp_Vec u_vec(ux, uy, uz);
-    gp_Vec v_vec(vx, vy, vz);
-    u_vec.Normalize();
-    v_vec.Normalize();
-    gp_Dir n_dir(nx, ny, nz);
+    gp_Dir n_dir(n_vec);
 
     auto proj2d = [&](const gp_Pnt& p) -> std::pair<double, double> {
         gp_Vec d(origin, p);
@@ -10577,7 +11047,14 @@ GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape) {
         } catch (const Standard_Failure& ex) {
             out.is_valid = false;
             try {
-                out.issues.push_back(rust::String("OCCT geometry audit exception: " + occt_err_msg(ex)));
+                out.issues.push_back(rust::String::lossy("OCCT geometry audit exception: " + occt_err_msg(ex)));
+            } catch (...) {
+            }
+            return out;
+        } catch (const std::exception& ex) {
+            out.is_valid = false;
+            try {
+                out.issues.push_back(rust::String::lossy(std::string("Geometry audit error: ") + ex.what()));
             } catch (...) {
             }
             return out;

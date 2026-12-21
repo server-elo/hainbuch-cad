@@ -95,6 +95,13 @@ impl Sketch3D {
                 points.len()
             ));
         }
+        const MAX_SPLINE_3D_CONTROL_POINTS: usize = 512;
+        if points.len() > MAX_SPLINE_3D_CONTROL_POINTS {
+            return Err(format!(
+                "Spline3D exceeds maximum control points ({} > {MAX_SPLINE_3D_CONTROL_POINTS})",
+                points.len()
+            ));
+        }
         for (i, &p) in points.iter().enumerate() {
             if !is_valid_xyz(p) {
                 return Err(format!(
