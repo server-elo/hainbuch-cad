@@ -2001,6 +2001,119 @@ fn handle_client_with_timeout_and_token(
                 );
             }
         },
+        ("POST", "/api/command") => {
+            #[derive(Deserialize)]
+            struct ApiCommandRequest {
+                command: hainbuch_core::command_engine::DomainCommand,
+                #[serde(default)]
+                dry_run: bool,
+                #[serde(default = "default_true_bool")]
+                auto_rollback_on_error: bool,
+            }
+            fn default_true_bool() -> bool {
+                true
+            }
+            match serde_json::from_slice::<ApiCommandRequest>(&body) {
+                Ok(req) => {
+                    let (seq, sec, mut doc_copy, mut cache) = {
+                        let mut guard = lock_state(&state);
+                        guard.request_seq += 1;
+                        let seq = guard.request_seq;
+                        let sec = guard.section;
+                        let doc_copy = guard.doc.clone();
+                        let cache = std::mem::take(&mut guard.cache);
+                        (seq, sec, doc_copy, cache)
+                    };
+                    let opts = hainbuch_core::command_engine::CommandExecutionOptions {
+                        dry_run: req.dry_run,
+                        auto_rollback_on_error: req.auto_rollback_on_error,
+                        deflection_mm: 0.18,
+                    };
+                    match hainbuch_core::command_engine::execute_domain_command_with_cache(
+                        &mut doc_copy,
+                        &mut cache,
+                        &req.command,
+                        &opts,
+                    ) {
+                        Ok((receipt, rebuilt)) => {
+                            if receipt.dry_run {
+                                let mut guard = lock_state(&state);
+                                if guard.cache.is_empty() {
+                                    guard.cache = cache;
+                                }
+                                let payload = serde_json::json!({
+                                    "ok": true,
+                                    "receipt": receipt,
+                                });
+                                let json =
+                                    serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                                send_response(
+                                    &mut stream,
+                                    co,
+                                    "200 OK",
+                                    "application/json",
+                                    cookie_extra,
+                                    &json,
+                                );
+                            } else {
+                                let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+                                let state_val: serde_json::Value = {
+                                    let mut guard = lock_state(&state);
+                                    if seq > guard.doc_revision {
+                                        guard.doc_revision = seq;
+                                        guard.doc = doc_copy;
+                                        guard.last_build = rebuilt;
+                                        guard.cache = cache;
+                                        guard.section_mesh = sec_mesh;
+                                        guard.last_drawing = None;
+                                        guard.last_cam = None;
+                                    }
+                                    serde_json::from_slice(&serialize_state(&guard))
+                                        .unwrap_or_default()
+                                };
+                                let payload = serde_json::json!({
+                                    "ok": true,
+                                    "receipt": receipt,
+                                    "state": state_val,
+                                });
+                                let json =
+                                    serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                                send_response(
+                                    &mut stream,
+                                    co,
+                                    "200 OK",
+                                    "application/json",
+                                    cookie_extra,
+                                    &json,
+                                );
+                            }
+                        }
+                        Err(cmd_err) => {
+                            let mut guard = lock_state(&state);
+                            if guard.cache.is_empty() {
+                                guard.cache = cache;
+                            }
+                            json_error(
+                                &mut stream,
+                                co,
+                                "400 Bad Request",
+                                "command_error",
+                                &cmd_err.to_string(),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "400 Bad Request",
+                        "invalid_command",
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
             Ok(mut new_doc) => {
                 if let Err(msg) = validate_part_dos_caps(&new_doc) {
@@ -4095,5 +4208,64 @@ mod tests {
         assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
         let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("error json");
         assert_eq!(v["code"], "limit_exceeded");
+    }
+
+    #[test]
+    fn http_post_api_command_executes_validates_dry_run_and_rolls_back() {
+        let st = shared_test_state();
+        let orig_mat = { lock_state(&st).doc.material };
+
+        // 1. Dry-run evaluates cleanly without modifying server state
+        let dry_body =
+            br#"{"command":{"type":"set_material","material":"TitaniumTi6Al4V"},"dry_run":true}"#;
+        let dry_resp = send_http(
+            &st,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            dry_body,
+        );
+        assert_eq!(dry_resp.status_line, "HTTP/1.1 200 OK");
+        let dry_v: serde_json::Value = serde_json::from_slice(&dry_resp.body).expect("dry json");
+        assert_eq!(dry_v["ok"], true);
+        assert_eq!(dry_v["receipt"]["dry_run"], true);
+        assert_eq!(dry_v["receipt"]["committed"], false);
+        assert_eq!(lock_state(&st).doc.material, orig_mat);
+
+        // 2. Invalid command (empty parameter expression / missing feature) -> 400 command_error
+        let bad_body = br#"{"command":{"type":"delete_feature","feature_id":999999}}"#;
+        let bad_resp = send_http(
+            &st,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            bad_body,
+        );
+        assert_eq!(bad_resp.status_line, "HTTP/1.1 400 Bad Request");
+        let bad_v: serde_json::Value = serde_json::from_slice(&bad_resp.body).expect("bad json");
+        assert_eq!(bad_v["code"], "command_error");
+
+        // 3. Committed atomic Batch updates material + parameter cleanly on live ServerState
+        let commit_body = br#"{"command":{"type":"batch","commands":[{"type":"set_material","material":"Aluminum6061"},{"type":"set_global_parameter","name":"Web_P1","expression":"12.5","unit":"mm"}]}}"#;
+        let ok_resp = send_http(
+            &st,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            commit_body,
+        );
+        assert_eq!(ok_resp.status_line, "HTTP/1.1 200 OK");
+        let ok_v: serde_json::Value = serde_json::from_slice(&ok_resp.body).expect("ok json");
+        assert_eq!(ok_v["ok"], true);
+        assert_eq!(ok_v["receipt"]["committed"], true);
+        assert_eq!(
+            lock_state(&st).doc.material,
+            hainbuch_core::MaterialKind::Aluminum6061
+        );
+        assert!(lock_state(&st)
+            .doc
+            .parameters
+            .iter()
+            .any(|p| p.name == "Web_P1"));
     }
 }

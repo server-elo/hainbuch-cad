@@ -3139,6 +3139,35 @@ pub struct CmmPointDeviation {
     pub face_id: u32,
 }
 
+/// ISO 5459 Datum Reference Frame for deterministic datum-constrained CMM alignment:
+/// Primary Datum A (plane) locks 3 DOF (axial shift + 2 tilts); Secondary Datum B (axis)
+/// locks the 2 lateral translations without masking coaxial runout or concentricity errors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CmmDatumFrame {
+    /// Nominal primary Datum A plane origin (mm) and outward unit normal.
+    pub nominal_plane_origin_mm: [f64; 3],
+    pub nominal_plane_normal: [f64; 3],
+    /// Nominal secondary Datum B axis origin (mm) and unit direction.
+    pub nominal_axis_origin_mm: [f64; 3],
+    pub nominal_axis_dir: [f64; 3],
+    /// Measured CMM points probed on primary Datum A plane (>= 3 non-collinear points).
+    pub measured_plane_points_mm: Vec<[f64; 3]>,
+    /// Measured CMM points probed on secondary Datum B cylinder/pilot (>= 3 points).
+    pub measured_axis_points_mm: Vec<[f64; 3]>,
+}
+
+/// Alignment strategy applied before computing signed CMM surface profile deviations.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum CmmAlignmentMode {
+    /// Keep measured cloud in nominal coordinate frame (zero rigid-body adjustment).
+    FixedNominal,
+    /// Unconstrained 6-DOF Chen-Medioni Point-to-Plane + Kabsch ICP best-fit.
+    #[default]
+    BestFitIcp,
+    /// Strict ISO 5459 Primary Datum A (plane) + Secondary Datum B (axis) alignment.
+    DatumPlaneAndAxis(CmmDatumFrame),
+}
+
 /// Complete CMM / 3D-scan point-cloud vs. nominal CAD inspection report (ISO 1101 surface profile).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmmInspectionReport {
@@ -3146,11 +3175,19 @@ pub struct CmmInspectionReport {
     pub passed: bool,
     pub point_count: usize,
     pub aligned_best_fit: bool,
+    #[serde(default)]
+    pub alignment_mode: String,
     pub icp_iterations: usize,
     pub aligned_translation_mm: [f64; 3],
     pub aligned_rotation_deg: f64,
     /// ISO 1101 bilateral surface profile tolerance width `T` (`± T/2`) in mm.
     pub profile_tolerance_mm: f64,
+    /// Expanded CMM + CAD measurement uncertainty `U (k=2)` in micrometers used for ISO 14253-1 guard-banding.
+    #[serde(default)]
+    pub probe_uncertainty_um: f64,
+    /// ISO 14253-1 decision zone accounting for `probe_uncertainty_um` guard band.
+    #[serde(default)]
+    pub decision_zone: Iso14253Zone,
     pub rms_deviation_um: f64,
     pub mean_signed_deviation_um: f64,
     pub max_positive_um: f64,
@@ -3555,8 +3592,391 @@ fn point_to_plane_step(
     Some((rot, trans))
 }
 
+struct CmmTri {
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    centroid: [f64; 3],
+    normal: [f64; 3],
+    face_id: u32,
+}
+
+struct CmmBvhNode {
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    /// Leaf when `count > 0` (`tris[left_or_start..left_or_start + count]`);
+    /// internal node when `count == 0` (children `left_or_start` and `right`).
+    left_or_start: usize,
+    right: usize,
+    count: usize,
+}
+
+/// Exact 3D AABB Bounding Volume Hierarchy accelerating point-to-triangle CMM queries
+/// from `O(N_pts * N_tris)` to `O(N_pts * log N_tris)` with bit-exact nearest distance.
+struct CmmTriBvh {
+    tris: Vec<CmmTri>,
+    nodes: Vec<CmmBvhNode>,
+}
+
+#[inline]
+fn aabb_dist_sq(p: [f64; 3], bmin: [f64; 3], bmax: [f64; 3]) -> f64 {
+    let dx = if p[0] < bmin[0] {
+        bmin[0] - p[0]
+    } else if p[0] > bmax[0] {
+        p[0] - bmax[0]
+    } else {
+        0.0
+    };
+    let dy = if p[1] < bmin[1] {
+        bmin[1] - p[1]
+    } else if p[1] > bmax[1] {
+        p[1] - bmax[1]
+    } else {
+        0.0
+    };
+    let dz = if p[2] < bmin[2] {
+        bmin[2] - p[2]
+    } else if p[2] > bmax[2] {
+        p[2] - bmax[2]
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy + dz * dz
+}
+
+impl CmmTriBvh {
+    fn build(mut tris: Vec<CmmTri>) -> Self {
+        let cap = (tris.len() / 2).max(1);
+        let mut nodes = Vec::with_capacity(cap);
+        let len = tris.len();
+        Self::build_node(&mut tris, &mut nodes, 0, len);
+        Self { tris, nodes }
+    }
+
+    fn build_node(
+        tris: &mut [CmmTri],
+        nodes: &mut Vec<CmmBvhNode>,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        for t in &tris[start..end] {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(t.bmin[k]);
+                bmax[k] = bmax[k].max(t.bmax[k]);
+                cmin[k] = cmin[k].min(t.centroid[k]);
+                cmax[k] = cmax[k].max(t.centroid[k]);
+            }
+        }
+        let count = end - start;
+        let node_idx = nodes.len();
+        nodes.push(CmmBvhNode {
+            bmin,
+            bmax,
+            left_or_start: start,
+            right: 0,
+            count,
+        });
+        if count <= 8 {
+            return node_idx;
+        }
+        let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0
+        } else if ext[1] >= ext[2] {
+            1
+        } else {
+            2
+        };
+        if ext[axis] <= 1e-12 {
+            return node_idx;
+        }
+        let mid = count / 2;
+        tris[start..end]
+            .select_nth_unstable_by(mid, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
+        let left = Self::build_node(tris, nodes, start, start + mid);
+        let right = Self::build_node(tris, nodes, start + mid, end);
+        nodes[node_idx].left_or_start = left;
+        nodes[node_idx].right = right;
+        nodes[node_idx].count = 0;
+        node_idx
+    }
+
+    /// Returns `(closest_cad_mm, outward_normal, signed_distance_mm, face_id)` using exact
+    /// best-first AABB pruning (zero heap allocation per query).
+    fn closest_query(&self, p: [f64; 3]) -> ([f64; 3], [f64; 3], f64, u32) {
+        let mut best_d2 = f64::INFINITY;
+        let mut best_q = self.tris[0].v0;
+        let mut best_n = self.tris[0].normal;
+        let mut best_fid = self.tris[0].face_id;
+
+        let mut stack = [0usize; 96];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp]];
+            if aabb_dist_sq(p, node.bmin, node.bmax) >= best_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left_or_start;
+                for tri in &self.tris[start..start + node.count] {
+                    if aabb_dist_sq(p, tri.bmin, tri.bmax) >= best_d2 {
+                        continue;
+                    }
+                    let q = closest_point_on_triangle(p, tri.v0, tri.v1, tri.v2);
+                    let diff = sub3(p, q);
+                    let d2 = dot3(diff, diff);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_q = q;
+                        best_n = tri.normal;
+                        best_fid = tri.face_id;
+                    }
+                }
+            } else {
+                let left = node.left_or_start;
+                let right = node.right;
+                let dl = aabb_dist_sq(p, self.nodes[left].bmin, self.nodes[left].bmax);
+                let dr = aabb_dist_sq(p, self.nodes[right].bmin, self.nodes[right].bmax);
+                // Push farther child first so the closer child is popped and tightened first
+                if dl <= dr {
+                    if dr < best_d2 && sp < stack.len() {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                    if dl < best_d2 && sp < stack.len() {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                } else {
+                    if dl < best_d2 && sp < stack.len() {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                    if dr < best_d2 && sp < stack.len() {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+
+        let dist = if best_d2 <= 1e-24 {
+            0.0
+        } else {
+            best_d2.sqrt()
+        };
+        let sign = if dot3(sub3(p, best_q), best_n) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        (best_q, best_n, sign * dist, best_fid)
+    }
+}
+
+/// Solves a 3x3 linear system `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for (row, rvals) in a.iter().enumerate().skip(col + 1) {
+            if rvals[col].abs() > max_abs {
+                max_abs = rvals[col].abs();
+                pivot = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let f = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..3 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 3];
+    for row in (0..3).rev() {
+        let mut s = b[row];
+        for k in (row + 1)..3 {
+            s -= a[row][k] * x[k];
+        }
+        x[row] = s / a[row][row];
+    }
+    if x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+/// Kasa least-squares 2D circle center fit (recovers true cylinder axis even from a partial arc),
+/// falling back gracefully to centroid when points lie directly on the axis (zero radius).
+fn fit_2d_circle_center(pts_uv: &[[f64; 2]]) -> [f64; 2] {
+    let n = pts_uv.len();
+    if n == 0 {
+        return [0.0, 0.0];
+    }
+    let inv_n = 1.0 / (n as f64);
+    let mut mean = [0.0_f64; 2];
+    for p in pts_uv {
+        mean[0] += p[0];
+        mean[1] += p[1];
+    }
+    mean[0] *= inv_n;
+    mean[1] *= inv_n;
+    if n < 3 {
+        return mean;
+    }
+
+    // Solve centered Kasa system: 2*u*cx + 2*v*cy + c0 = u^2 + v^2
+    let mut ata = [[0.0_f64; 3]; 3];
+    let mut atb = [0.0_f64; 3];
+    for p in pts_uv {
+        let u = p[0] - mean[0];
+        let v = p[1] - mean[1];
+        let row = [2.0 * u, 2.0 * v, 1.0];
+        let rhs = u * u + v * v;
+        for r in 0..3 {
+            atb[r] += row[r] * rhs;
+            for c in 0..3 {
+                ata[r][c] += row[r] * row[c];
+            }
+        }
+    }
+    if let Some(sol) = solve_3x3(ata, atb) {
+        let cx = mean[0] + sol[0];
+        let cy = mean[1] + sol[1];
+        if cx.is_finite() && cy.is_finite() {
+            return [cx, cy];
+        }
+    }
+    mean
+}
+
+/// Computes the strict ISO 5459 Primary Datum A (plane) + Secondary Datum B (axis) rigid
+/// transformation `(R, t)` locking 5 DOF directly to functional datums.
+fn compute_datum_plane_axis_transform(
+    datum: &CmmDatumFrame,
+) -> Result<([[f64; 3]; 3], [f64; 3]), String> {
+    if datum.measured_plane_points_mm.len() < 3 {
+        return Err(
+            "Datum A (Primaerebene) benoetigt mindestens 3 nicht-kollineare Punkte.".into(),
+        );
+    }
+    if datum.measured_axis_points_mm.len() < 3 {
+        return Err("Datum B (Sekundaerachse/Bohrung) benoetigt mindestens 3 Messpunkte.".into());
+    }
+    let all_finite = datum
+        .nominal_plane_origin_mm
+        .iter()
+        .chain(datum.nominal_plane_normal.iter())
+        .chain(datum.nominal_axis_origin_mm.iter())
+        .chain(datum.nominal_axis_dir.iter())
+        .chain(datum.measured_plane_points_mm.iter().flatten())
+        .chain(datum.measured_axis_points_mm.iter().flatten())
+        .all(|v| v.is_finite());
+    if !all_finite {
+        return Err("Datum-Referenzrahmen enthaelt nicht-endliche Koordinaten (NaN/Inf).".into());
+    }
+    let Some(n_nom) = unit_dir_or_none(datum.nominal_plane_normal) else {
+        return Err("Nominaler Datum-A-Normalenvektor ist null.".into());
+    };
+    let Some(a_nom) = unit_dir_or_none(datum.nominal_axis_dir) else {
+        return Err("Nominaler Datum-B-Richtungsvektor ist null.".into());
+    };
+
+    // 1. Best-fit primary Datum A plane normal via covariance eigendecomposition
+    let inv_na = 1.0 / (datum.measured_plane_points_mm.len() as f64);
+    let mut c_a = [0.0_f64; 3];
+    for p in &datum.measured_plane_points_mm {
+        c_a[0] += p[0];
+        c_a[1] += p[1];
+        c_a[2] += p[2];
+    }
+    c_a = scale3(c_a, inv_na);
+    let mut cov = [[0.0_f64; 3]; 3];
+    for p in &datum.measured_plane_points_mm {
+        let d = sub3(*p, c_a);
+        for r in 0..3 {
+            for c in 0..3 {
+                cov[r][c] += d[r] * d[c];
+            }
+        }
+    }
+    let (evals, evecs) = sym_3x3_jacobi_eigen(cov);
+    if evals[1] < 1e-8 {
+        return Err("Gemessene Datum-A-Punkte sind kollinear — keine Ebene bestimmbar.".into());
+    }
+    let mut n_meas = [evecs[0][2], evecs[1][2], evecs[2][2]];
+    if dot3(n_meas, n_nom) < 0.0 {
+        n_meas = [-n_meas[0], -n_meas[1], -n_meas[2]];
+    }
+
+    // 2. Exact SO(3) rotation R_A aligning measured Datum A normal -> nominal Datum A normal
+    let cos_th = dot3(n_meas, n_nom).clamp(-1.0, 1.0);
+    let cross_n = cross3(n_meas, n_nom);
+    let sin_th = norm3(cross_n);
+    let rot = if sin_th > 1e-12 {
+        let angle = sin_th.atan2(cos_th);
+        let axis = scale3(cross_n, 1.0 / sin_th);
+        rodrigues_mat3(scale3(axis, angle))
+    } else if cos_th < 0.0 {
+        let (perp, _) = orthonormal_basis_perp(n_meas);
+        rodrigues_mat3(scale3(perp, PI))
+    } else {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    };
+
+    // 3. Project rotated Datum B points perpendicular to nominal Datum B axis & fit circle center
+    let (u_b, v_b) = orthonormal_basis_perp(a_nom);
+    let mut pts_uv = Vec::with_capacity(datum.measured_axis_points_mm.len());
+    let mut mean_along_a = 0.0_f64;
+    for p in &datum.measured_axis_points_mm {
+        let rp = mat3_mul_vec(&rot, *p);
+        pts_uv.push([dot3(rp, u_b), dot3(rp, v_b)]);
+        mean_along_a += dot3(rp, a_nom);
+    }
+    mean_along_a /= datum.measured_axis_points_mm.len() as f64;
+    let [cu, cv] = fit_2d_circle_center(&pts_uv);
+    let rot_axis_center = [
+        mean_along_a * a_nom[0] + cu * u_b[0] + cv * v_b[0],
+        mean_along_a * a_nom[1] + cu * u_b[1] + cv * v_b[1],
+        mean_along_a * a_nom[2] + cu * u_b[2] + cv * v_b[2],
+    ];
+
+    // 4. Combine Datum A axial translation (along n_nom) and Datum B lateral translation (perp n_nom)
+    let rot_c_a = mat3_mul_vec(&rot, c_a);
+    let dt_para = dot3(sub3(datum.nominal_plane_origin_mm, rot_c_a), n_nom);
+    let diff_b = sub3(datum.nominal_axis_origin_mm, rot_axis_center);
+    let diff_b_perp = sub3(diff_b, scale3(n_nom, dot3(diff_b, n_nom)));
+    let trans = [
+        diff_b_perp[0] + dt_para * n_nom[0],
+        diff_b_perp[1] + dt_para * n_nom[1],
+        diff_b_perp[2] + dt_para * n_nom[2],
+    ];
+    Ok((rot, trans))
+}
+
 /// Compares real CMM or 3D-scanner point-cloud measurements against a nominal CAD `RenderMesh`
-/// using exact point-to-triangle signed surface deviation and optional Kabsch ICP best-fit alignment.
+/// using BVH-accelerated exact point-to-triangle signed surface deviation and optional Kabsch ICP
+/// best-fit alignment.
 pub fn inspect_cmm_point_cloud(
     mesh: &RenderMesh,
     measured_points_mm: &[[f64; 3]],
@@ -3564,11 +3984,45 @@ pub fn inspect_cmm_point_cloud(
     align_best_fit: bool,
     max_icp_iters: usize,
 ) -> CmmInspectionReport {
+    let mode = if align_best_fit {
+        CmmAlignmentMode::BestFitIcp
+    } else {
+        CmmAlignmentMode::FixedNominal
+    };
+    inspect_cmm_point_cloud_with_options(
+        mesh,
+        measured_points_mm,
+        profile_tolerance_mm,
+        &mode,
+        max_icp_iters,
+        0.0,
+    )
+}
+
+/// Extended CMM / 3D-scan point-cloud inspection supporting:
+/// - exact 3D AABB BVH acceleration (`O(N_pts * log N_tris)`),
+/// - ISO 5459 Datum A (plane) + Datum B (axis) constrained alignment or 6-DOF Kabsch/Point-to-Plane ICP,
+/// - ISO 14253-1 GUM measurement uncertainty guard-banding (`probe_uncertainty_um`, `k = 2`).
+pub fn inspect_cmm_point_cloud_with_options(
+    mesh: &RenderMesh,
+    measured_points_mm: &[[f64; 3]],
+    profile_tolerance_mm: f64,
+    alignment: &CmmAlignmentMode,
+    max_icp_iters: usize,
+    probe_uncertainty_um: f64,
+) -> CmmInspectionReport {
+    let align_best_fit = matches!(alignment, CmmAlignmentMode::BestFitIcp);
+    let mode_label = match alignment {
+        CmmAlignmentMode::FixedNominal => "Datum-Fix",
+        CmmAlignmentMode::BestFitIcp => "Kabsch-ICP",
+        CmmAlignmentMode::DatumPlaneAndAxis(_) => "ISO5459-Datum-AB",
+    };
     let not_verified = |msg: String| CmmInspectionReport {
         status: MetrologyStatus::NotVerified,
         passed: false,
         point_count: measured_points_mm.len(),
         aligned_best_fit: align_best_fit,
+        alignment_mode: mode_label.into(),
         icp_iterations: 0,
         aligned_translation_mm: [0.0; 3],
         aligned_rotation_deg: 0.0,
@@ -3577,6 +4031,12 @@ pub fn inspect_cmm_point_cloud(
         } else {
             0.0
         },
+        probe_uncertainty_um: if probe_uncertainty_um.is_finite() && probe_uncertainty_um >= 0.0 {
+            probe_uncertainty_um
+        } else {
+            0.0
+        },
+        decision_zone: Iso14253Zone::NotApplicable,
         rms_deviation_um: 0.0,
         mean_signed_deviation_um: 0.0,
         max_positive_um: 0.0,
@@ -3607,18 +4067,14 @@ pub fn inspect_cmm_point_cloud(
             "Ungueltige Flaechenprofiltoleranz profile_tolerance_mm (muss > 0 sein).".into(),
         );
     }
+    if !probe_uncertainty_um.is_finite() || probe_uncertainty_um < 0.0 {
+        return not_verified(
+            "Ungueltige CMM-Messunsicherheit probe_uncertainty_um (muss endlich und >= 0 sein)."
+                .into(),
+        );
+    }
     if mesh.positions.len() < 3 || mesh.indices.len() < 3 {
         return not_verified("CAD-Sollnetz ist leer.".into());
-    }
-
-    struct CmmTri {
-        v0: [f64; 3],
-        v1: [f64; 3],
-        v2: [f64; 3],
-        bmin: [f64; 3],
-        bmax: [f64; 3],
-        normal: [f64; 3],
-        face_id: u32,
     }
 
     let n_verts = mesh.positions.len();
@@ -3650,6 +4106,11 @@ pub fn inspect_cmm_point_cloud(
             v0[1].max(v1[1]).max(v2[1]),
             v0[2].max(v1[2]).max(v2[2]),
         ];
+        let centroid = [
+            (v0[0] + v1[0] + v2[0]) / 3.0,
+            (v0[1] + v1[1] + v2[1]) / 3.0,
+            (v0[2] + v1[2] + v2[2]) / 3.0,
+        ];
         let face_id = mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
         tris.push(CmmTri {
             v0,
@@ -3657,6 +4118,7 @@ pub fn inspect_cmm_point_cloud(
             v2,
             bmin,
             bmax,
+            centroid,
             normal,
             face_id,
         });
@@ -3665,94 +4127,78 @@ pub fn inspect_cmm_point_cloud(
         return not_verified("Keine gueltigen Dreiecke im CAD-Sollnetz.".into());
     }
 
-    let closest_cad_query = |p: [f64; 3]| -> ([f64; 3], [f64; 3], f64, u32) {
-        let mut best_d2 = f64::INFINITY;
-        let mut best_q = tris[0].v0;
-        let mut best_n = tris[0].normal;
-        let mut best_fid = tris[0].face_id;
-        for tri in &tris {
-            // Fast AABB lower-bound rejection
-            let dx = if p[0] < tri.bmin[0] {
-                tri.bmin[0] - p[0]
-            } else if p[0] > tri.bmax[0] {
-                p[0] - tri.bmax[0]
-            } else {
-                0.0
-            };
-            let dy = if p[1] < tri.bmin[1] {
-                tri.bmin[1] - p[1]
-            } else if p[1] > tri.bmax[1] {
-                p[1] - tri.bmax[1]
-            } else {
-                0.0
-            };
-            let dz = if p[2] < tri.bmin[2] {
-                tri.bmin[2] - p[2]
-            } else if p[2] > tri.bmax[2] {
-                p[2] - tri.bmax[2]
-            } else {
-                0.0
-            };
-            if dx * dx + dy * dy + dz * dz >= best_d2 {
-                continue;
-            }
-            let q = closest_point_on_triangle(p, tri.v0, tri.v1, tri.v2);
-            let diff = sub3(p, q);
-            let d2 = dot3(diff, diff);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_q = q;
-                best_n = tri.normal;
-                best_fid = tri.face_id;
-            }
-        }
-        let dist = best_d2.sqrt();
-        let sign = if dot3(sub3(p, best_q), best_n) >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
-        (best_q, best_n, sign * dist, best_fid)
-    };
+    let bvh = CmmTriBvh::build(tris);
+    let closest_cad_query =
+        |p: [f64; 3]| -> ([f64; 3], [f64; 3], f64, u32) { bvh.closest_query(p) };
 
     let mut cur_pts: Vec<[f64; 3]> = measured_points_mm.to_vec();
     let mut total_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mut total_trans = [0.0_f64; 3];
     let mut icp_iterations = 0usize;
 
-    if align_best_fit {
-        let max_iters = max_icp_iters.clamp(1, 50);
-        let eval_rms = |pts: &[[f64; 3]]| -> f64 {
-            let sum_sq: f64 = pts
-                .iter()
-                .map(|&p| {
-                    let (_, _, sdist, _) = closest_cad_query(p);
-                    sdist * sdist
-                })
-                .sum();
-            (sum_sq / pts.len() as f64).sqrt()
-        };
-        let mut cur_rms = eval_rms(&cur_pts);
-        for iter in 0..max_iters {
-            if cur_rms < 1e-7 {
-                break;
+    match alignment {
+        CmmAlignmentMode::FixedNominal => {}
+        CmmAlignmentMode::DatumPlaneAndAxis(datum) => {
+            let (dr, dt) = match compute_datum_plane_axis_transform(datum) {
+                Ok(rt) => rt,
+                Err(err) => return not_verified(err),
+            };
+            for p in &mut cur_pts {
+                let rp = mat3_mul_vec(&dr, *p);
+                *p = [rp[0] + dt[0], rp[1] + dt[1], rp[2] + dt[2]];
             }
-            let mut closest_targets = Vec::with_capacity(cur_pts.len());
-            let mut closest_normals = Vec::with_capacity(cur_pts.len());
-            for &p in &cur_pts {
-                let (q, nrm, _, _) = closest_cad_query(p);
-                closest_targets.push(q);
-                closest_normals.push(nrm);
-            }
+            total_rot = dr;
+            total_trans = dt;
+        }
+        CmmAlignmentMode::BestFitIcp => {
+            let max_iters = max_icp_iters.clamp(1, 50);
+            let eval_rms = |pts: &[[f64; 3]]| -> f64 {
+                let sum_sq: f64 = pts
+                    .iter()
+                    .map(|&p| {
+                        let (_, _, sdist, _) = closest_cad_query(p);
+                        sdist * sdist
+                    })
+                    .sum();
+                (sum_sq / pts.len() as f64).sqrt()
+            };
+            let mut cur_rms = eval_rms(&cur_pts);
+            for iter in 0..max_iters {
+                if cur_rms < 1e-7 {
+                    break;
+                }
+                let mut closest_targets = Vec::with_capacity(cur_pts.len());
+                let mut closest_normals = Vec::with_capacity(cur_pts.len());
+                for &p in &cur_pts {
+                    let (q, nrm, _, _) = closest_cad_query(p);
+                    closest_targets.push(q);
+                    closest_normals.push(nrm);
+                }
 
-            // Try quadratic-convergence Point-to-Plane Gauss-Newton first; fall back to Kabsch
-            // point-to-point if a step doesn't decrease RMS (e.g. under-constrained planar patch).
-            type IcpStep = ([[f64; 3]; 3], [f64; 3], Vec<[f64; 3]>, f64);
-            let mut accepted: Option<IcpStep> = None;
-            for damp in [1e-6, 1e-3, 1e-1] {
-                if let Some((dr, dt)) =
-                    point_to_plane_step(&cur_pts, &closest_targets, &closest_normals, damp)
-                {
+                // Try quadratic-convergence Point-to-Plane Gauss-Newton first; fall back to Kabsch
+                // point-to-point if a step doesn't decrease RMS (e.g. under-constrained planar patch).
+                type IcpStep = ([[f64; 3]; 3], [f64; 3], Vec<[f64; 3]>, f64);
+                let mut accepted: Option<IcpStep> = None;
+                for damp in [1e-6, 1e-3, 1e-1] {
+                    if let Some((dr, dt)) =
+                        point_to_plane_step(&cur_pts, &closest_targets, &closest_normals, damp)
+                    {
+                        let cand: Vec<[f64; 3]> = cur_pts
+                            .iter()
+                            .map(|&p| {
+                                let rp = mat3_mul_vec(&dr, p);
+                                [rp[0] + dt[0], rp[1] + dt[1], rp[2] + dt[2]]
+                            })
+                            .collect();
+                        let cand_rms = eval_rms(&cand);
+                        if cand_rms + 1e-10 < cur_rms {
+                            accepted = Some((dr, dt, cand, cand_rms));
+                            break;
+                        }
+                    }
+                }
+                if accepted.is_none() {
+                    let (dr, dt) = kabsch_rigid_transform(&cur_pts, &closest_targets);
                     let cand: Vec<[f64; 3]> = cur_pts
                         .iter()
                         .map(|&p| {
@@ -3763,37 +4209,22 @@ pub fn inspect_cmm_point_cloud(
                     let cand_rms = eval_rms(&cand);
                     if cand_rms + 1e-10 < cur_rms {
                         accepted = Some((dr, dt, cand, cand_rms));
-                        break;
                     }
                 }
-            }
-            if accepted.is_none() {
-                let (dr, dt) = kabsch_rigid_transform(&cur_pts, &closest_targets);
-                let cand: Vec<[f64; 3]> = cur_pts
-                    .iter()
-                    .map(|&p| {
-                        let rp = mat3_mul_vec(&dr, p);
-                        [rp[0] + dt[0], rp[1] + dt[1], rp[2] + dt[2]]
-                    })
-                    .collect();
-                let cand_rms = eval_rms(&cand);
-                if cand_rms + 1e-10 < cur_rms {
-                    accepted = Some((dr, dt, cand, cand_rms));
-                }
-            }
 
-            let Some((dr, dt, next_pts, next_rms)) = accepted else {
-                break;
-            };
-            cur_pts = next_pts;
-            total_rot = mat3_mul(&dr, &total_rot);
-            let rt = mat3_mul_vec(&dr, total_trans);
-            total_trans = [rt[0] + dt[0], rt[1] + dt[1], rt[2] + dt[2]];
-            icp_iterations = iter + 1;
-            let improvement = cur_rms - next_rms;
-            cur_rms = next_rms;
-            if improvement < 1e-7 || cur_rms < 1e-7 {
-                break;
+                let Some((dr, dt, next_pts, next_rms)) = accepted else {
+                    break;
+                };
+                cur_pts = next_pts;
+                total_rot = mat3_mul(&dr, &total_rot);
+                let rt = mat3_mul_vec(&dr, total_trans);
+                total_trans = [rt[0] + dt[0], rt[1] + dt[1], rt[2] + dt[2]];
+                icp_iterations = iter + 1;
+                let improvement = cur_rms - next_rms;
+                cur_rms = next_rms;
+                if improvement < 1e-7 || cur_rms < 1e-7 {
+                    break;
+                }
             }
         }
     }
@@ -3852,38 +4283,66 @@ pub fn inspect_cmm_point_cloud(
     let trace = (total_rot[0][0] + total_rot[1][1] + total_rot[2][2] - 1.0) * 0.5;
     let aligned_rotation_deg = trace.clamp(-1.0, 1.0).acos().to_degrees();
 
-    let passed = out_of_tolerance_count == 0;
-    let status = if passed {
-        MetrologyStatus::Pass
+    // ISO 14253-1 GUM decision rule with expanded probe uncertainty U (k=2)
+    let decision_zone = if max_abs_deviation_um + probe_uncertainty_um <= half_tol_um + 1e-6 {
+        Iso14253Zone::Conformance
+    } else if max_abs_deviation_um - probe_uncertainty_um > half_tol_um + 1e-6 {
+        Iso14253Zone::NonConformance
     } else {
-        MetrologyStatus::Fail
+        Iso14253Zone::Indeterminate
+    };
+
+    let (status, passed) = match decision_zone {
+        Iso14253Zone::Conformance => (MetrologyStatus::Pass, true),
+        Iso14253Zone::NonConformance => (MetrologyStatus::Fail, false),
+        Iso14253Zone::Indeterminate | Iso14253Zone::NotApplicable => {
+            (MetrologyStatus::NotVerified, false)
+        }
     };
 
     let mut warnings = Vec::new();
-    if !passed {
-        warnings.push(format!(
-            "ISO 1101 Flaechenprofiltoleranz {:.3} mm (±{:.1} um) ueberschritten: {} von {} Punkten ausserhalb (Max={:.1} um, Uebermass=+{:.1} um, Untermass={:.1} um).",
-            profile_tolerance_mm,
-            half_tol_um,
-            out_of_tolerance_count,
-            n_pts,
-            max_abs_deviation_um,
-            max_positive_um,
-            max_negative_um,
-        ));
+    match decision_zone {
+        Iso14253Zone::NonConformance => {
+            warnings.push(format!(
+                "ISO 1101 Flaechenprofiltoleranz {:.3} mm (±{:.1} um) ueberschritten: {} von {} Punkten ausserhalb (Max={:.1} um, Uebermass=+{:.1} um, Untermass={:.1} um, U={:.2} um).",
+                profile_tolerance_mm,
+                half_tol_um,
+                out_of_tolerance_count,
+                n_pts,
+                max_abs_deviation_um,
+                max_positive_um,
+                max_negative_um,
+                probe_uncertainty_um,
+            ));
+        }
+        Iso14253Zone::Indeterminate => {
+            warnings.push(format!(
+                "ISO 14253-1 Unsicherheits-Schutzband (NOT_VERIFIED): Max={:.2} um ± U={:.2} um ueberlappt Profilgrenze ±{:.1} um — Konformitaet nicht eindeutig nachweisbar.",
+                max_abs_deviation_um,
+                probe_uncertainty_um,
+                half_tol_um,
+            ));
+        }
+        Iso14253Zone::Conformance | Iso14253Zone::NotApplicable => {}
     }
 
+    let mode_summary = match alignment {
+        CmmAlignmentMode::BestFitIcp => format!("Kabsch-ICP {icp_iterations} Iter"),
+        CmmAlignmentMode::FixedNominal => "Datum-Fix".into(),
+        CmmAlignmentMode::DatumPlaneAndAxis(_) => "ISO 5459 Datum A+B".into(),
+    };
+    let status_tag = match status {
+        MetrologyStatus::Pass => "PASS",
+        MetrologyStatus::Fail => "FAIL",
+        MetrologyStatus::NotVerified => "NOT_VERIFIED",
+    };
+
     let summary_de = format!(
-        "{}: CMM Soll-Ist ({n_pts} Pkt, {}): RMS={:.2} um, Max={:.2} um (Soll ±{:.1} um), {:.1}% i.O. (Rot={:.2}°, Versatz=[{:.2}, {:.2}, {:.2}] mm).",
-        if passed { "PASS" } else { "FAIL" },
-        if align_best_fit {
-            format!("Kabsch-ICP {icp_iterations} Iter")
-        } else {
-            "Datum-Fix".into()
-        },
+        "{status_tag}: CMM Soll-Ist ({n_pts} Pkt, {mode_summary}): RMS={:.2} um, Max={:.2} um (Soll ±{:.1} um, U={:.2} um), {:.1}% i.O. (Rot={:.2}°, Versatz=[{:.2}, {:.2}, {:.2}] mm).",
         rms_deviation_um,
         max_abs_deviation_um,
         half_tol_um,
+        probe_uncertainty_um,
         within_tolerance_pct,
         aligned_rotation_deg,
         total_trans[0],
@@ -3896,10 +4355,13 @@ pub fn inspect_cmm_point_cloud(
         passed,
         point_count: n_pts,
         aligned_best_fit: align_best_fit,
+        alignment_mode: mode_label.into(),
         icp_iterations,
         aligned_translation_mm: total_trans,
         aligned_rotation_deg,
         profile_tolerance_mm,
+        probe_uncertainty_um,
+        decision_zone,
         rms_deviation_um,
         mean_signed_deviation_um,
         max_positive_um,
@@ -4675,5 +5137,186 @@ mod tests {
         assert!(!rep_dent.passed);
         assert_eq!(rep_dent.out_of_tolerance_count, 1);
         assert!((rep_dent.max_positive_um - 120.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn cmm_bvh_datum_alignment_and_iso14253_guard_band() {
+        // Dense curved cylinder (R=30 mm, H=50 mm along Y) -> verify BVH exactness,
+        // ISO 5459 Datum A+B alignment vs best-fit masking, and ISO 14253-1 guard band.
+        let cyl = BrepSolid::make_cylinder(30.0, 50.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("make cylinder");
+        let mesh = cyl.tessellate(0.002, 0.03);
+        let tri_count = mesh.indices.len() / 3;
+        assert!(
+            tri_count > 400,
+            "dense curved mesh expected, got {tri_count}"
+        );
+
+        // 0. Bit-exactness audit: BVH nearest-triangle distance MUST match brute-force O(N_tris)
+        //    to < 1e-12 mm across interior, exterior, and near-edge query points.
+        let mut tris = Vec::with_capacity(tri_count);
+        for t in 0..tri_count {
+            let i0 = mesh.indices[t * 3] as usize;
+            let i1 = mesh.indices[t * 3 + 1] as usize;
+            let i2 = mesh.indices[t * 3 + 2] as usize;
+            let v0 = mesh.positions[i0].map(f64::from);
+            let v1 = mesh.positions[i1].map(f64::from);
+            let v2 = mesh.positions[i2].map(f64::from);
+            let Some(normal) = unit_dir_or_none(cross3(sub3(v1, v0), sub3(v2, v0))) else {
+                continue;
+            };
+            tris.push(CmmTri {
+                v0,
+                v1,
+                v2,
+                bmin: [
+                    v0[0].min(v1[0]).min(v2[0]),
+                    v0[1].min(v1[1]).min(v2[1]),
+                    v0[2].min(v1[2]).min(v2[2]),
+                ],
+                bmax: [
+                    v0[0].max(v1[0]).max(v2[0]),
+                    v0[1].max(v1[1]).max(v2[1]),
+                    v0[2].max(v1[2]).max(v2[2]),
+                ],
+                centroid: [
+                    (v0[0] + v1[0] + v2[0]) / 3.0,
+                    (v0[1] + v1[1] + v2[1]) / 3.0,
+                    (v0[2] + v1[2] + v2[2]) / 3.0,
+                ],
+                normal,
+                face_id: mesh.vert_face_ids.get(i0).copied().unwrap_or(0),
+            });
+        }
+        let brute_probes = [
+            [30.05, 25.0, 0.0],
+            [-29.97, 12.0, 5.0],
+            [15.0, 50.03, -10.0],
+            [0.0, -0.02, 18.0],
+            [21.2, 37.5, 21.3],
+        ];
+        let mut expected_dists = Vec::new();
+        for &p in &brute_probes {
+            let mut best_d2 = f64::INFINITY;
+            for tri in &tris {
+                let q = closest_point_on_triangle(p, tri.v0, tri.v1, tri.v2);
+                let d = sub3(p, q);
+                best_d2 = best_d2.min(dot3(d, d));
+            }
+            expected_dists.push(best_d2.sqrt());
+        }
+        let bvh = CmmTriBvh::build(tris);
+        for (&p, &exp_d) in brute_probes.iter().zip(expected_dists.iter()) {
+            let (_, _, sdist, _) = bvh.closest_query(p);
+            assert!(
+                (sdist.abs() - exp_d).abs() < 1e-12,
+                "BVH distance {:.12} != brute force {:.12} at {:?}",
+                sdist.abs(),
+                exp_d,
+                p
+            );
+        }
+
+        // Rigid shift (+1.2, -0.8, +0.5) mm + 3 deg tilt around Z applied to ALL measured points,
+        // PLUS a genuine +40 um radial eccentricity ONLY on the upper inspected ring (y=35 mm).
+        let th = 3.0_f64.to_radians();
+        let (ct, st) = (th.cos(), th.sin());
+        let xform = |p: [f64; 3]| -> [f64; 3] {
+            [
+                ct * p[0] - st * p[1] + 1.2,
+                st * p[0] + ct * p[1] - 0.8,
+                p[2] + 0.5,
+            ]
+        };
+
+        let mut datum_a_pts = Vec::new();
+        let mut datum_b_pts = Vec::new();
+        let mut inspected_pts = Vec::new();
+        for i in 0..16 {
+            let a = 2.0 * PI * (i as f64) / 16.0;
+            datum_a_pts.push(xform([22.0 * a.cos(), 0.0, 22.0 * a.sin()]));
+            datum_b_pts.push(xform([30.0 * a.cos(), 10.0, 30.0 * a.sin()]));
+            // Upper ring is eccentric by +0.040 mm (+40 um) in +X relative to Datum B!
+            inspected_pts.push(xform([30.0 * a.cos() + 0.040, 35.0, 30.0 * a.sin()]));
+        }
+
+        // 1. ISO 5459 Datum A+B locks strictly to end face (y=0) + pilot ring (y=10)
+        //    -> MUST expose the full ~40 um eccentricity error!
+        let datum = CmmDatumFrame {
+            nominal_plane_origin_mm: [0.0, 0.0, 0.0],
+            nominal_plane_normal: [0.0, -1.0, 0.0],
+            nominal_axis_origin_mm: [0.0, 0.0, 0.0],
+            nominal_axis_dir: [0.0, 1.0, 0.0],
+            measured_plane_points_mm: datum_a_pts,
+            measured_axis_points_mm: datum_b_pts,
+        };
+        let rep_datum = inspect_cmm_point_cloud_with_options(
+            &mesh,
+            &inspected_pts,
+            0.05, // ±25 um bilateral profile tolerance
+            &CmmAlignmentMode::DatumPlaneAndAxis(datum),
+            1,
+            2.0,
+        );
+        assert_eq!(rep_datum.status, MetrologyStatus::Fail, "{:?}", rep_datum);
+        assert_eq!(rep_datum.decision_zone, Iso14253Zone::NonConformance);
+        assert!(
+            (rep_datum.max_abs_deviation_um - 40.0).abs() < 3.0,
+            "Datum A+B must expose full 40 um eccentricity, got {:.2} um",
+            rep_datum.max_abs_deviation_um
+        );
+        assert!((rep_datum.aligned_rotation_deg - 3.0).abs() < 0.05);
+
+        // Compare against unconstrained 6-DOF Best-Fit ICP on the same upper ring:
+        // Best-Fit shifts the ring back onto the cylinder axis, masking the 40 um runout!
+        let rep_icp = inspect_cmm_point_cloud_with_options(
+            &mesh,
+            &inspected_pts,
+            0.05,
+            &CmmAlignmentMode::BestFitIcp,
+            25,
+            2.0,
+        );
+        assert!(
+            rep_icp.max_abs_deviation_um < rep_datum.max_abs_deviation_um * 0.4,
+            "Expected Best-Fit ICP ({:.2} um) to mask runout that Datum A+B ({:.2} um) catches",
+            rep_icp.max_abs_deviation_um,
+            rep_datum.max_abs_deviation_um
+        );
+
+        // 2. ISO 14253-1 GUM guard-band check on a planar box with a 23 um bump on a ±25 um tolerance:
+        //    with U = 4.0 um, 23 + 4 = 27 > 25 -> Indeterminate / NotVerified (never false Pass!).
+        let cad_box = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
+        let box_mesh = cad_box.tessellate(0.2, 0.3);
+        let marginal_pts = vec![
+            [10.0, 20.023, 10.0], // +23.0 um inside ±25 um nominal, inside ±4 um guard band!
+            [30.0, 20.000, 10.0],
+            [20.0, 0.000, 10.0],
+            [40.0, 10.000, 10.0],
+        ];
+        let rep_guard = inspect_cmm_point_cloud_with_options(
+            &box_mesh,
+            &marginal_pts,
+            0.05, // ±25.0 um
+            &CmmAlignmentMode::FixedNominal,
+            1,
+            4.0,
+        );
+        assert_eq!(rep_guard.decision_zone, Iso14253Zone::Indeterminate);
+        assert_eq!(rep_guard.status, MetrologyStatus::NotVerified);
+        assert!(!rep_guard.passed);
+
+        // With tighter probe U = 1.0 um, 23 + 1 = 24 <= 25 -> Conformance / Pass!
+        let rep_tight_u = inspect_cmm_point_cloud_with_options(
+            &box_mesh,
+            &marginal_pts,
+            0.05,
+            &CmmAlignmentMode::FixedNominal,
+            1,
+            1.0,
+        );
+        assert_eq!(rep_tight_u.decision_zone, Iso14253Zone::Conformance);
+        assert_eq!(rep_tight_u.status, MetrologyStatus::Pass);
+        assert!(rep_tight_u.passed);
     }
 }

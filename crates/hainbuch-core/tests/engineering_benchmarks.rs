@@ -4638,3 +4638,245 @@ fn bench33_v16_engineering_evidence_graph_and_workholding_loop() {
     assert_eq!(cmm.status, MetrologyStatus::Pass);
     assert!(cmm.rms_deviation_um < 50.0);
 }
+
+#[test]
+fn bench34_v17_engineering_excellence_refinement() {
+    use hainbuch_core::clamping::{
+        analyze_clamping_system, calibrate_clamping_from_measurements, ClampingSystemConfig,
+    };
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandError, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::EngineeringScenario;
+    use hainbuch_core::eval::RebuildCache;
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, ValidationPolicy, NODE_BALANCING, NODE_CLAMPING, NODE_MONTE_CARLO,
+    };
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud_with_options, CmmAlignmentMode, CmmDatumFrame, Iso14253Zone,
+        MetrologyStatus,
+    };
+    use hainbuch_core::openfoam::{compute_kss_windage_analysis_strict, OpenFoamConfig};
+    use hainbuch_core::rotordynamics::{compute_campbell_diagram, CampbellConfig};
+    use hainbuch_core::workholding::{
+        build_workholding_part_document, optimize_workholding_system, WorkholdingRequirements,
+    };
+    use hainbuch_core::MaterialKind;
+    use hainbuch_kernel::BrepSolid;
+    use hainbuch_sketch::{Sketch2D, SketchConstraint};
+    use std::f64::consts::PI;
+
+    // 1. Uncertainty-aware robust workholding optimizer
+    let req = WorkholdingRequirements::default();
+    let opt = optimize_workholding_system(&req).expect("v17 robust workholding optimizer");
+    assert!(opt.stage3_verified_count >= 1);
+    let best = &opt.finalists[0];
+    assert!(best.release_allowed);
+    assert!(best.worst_case_grip_sf >= 1.25);
+    assert!(best.worst_case_grip_sf <= best.conservative_grip_sf + 1e-6);
+    assert!(best.robustness_margin >= 0.0);
+
+    // Build real 3D OCCT chuck solid for downstream verification
+    let mut doc = build_workholding_part_document(&best.params, req.chuck_material);
+    let mut cache = RebuildCache::default();
+    let build = doc.rebuild_incremental(&mut cache, 0.2);
+    let solid = build.solid.as_ref().expect("chuck solid");
+
+    // 2. Damped & anisotropic 4-DOF rotordynamics + 1X synchronous orbit response
+    let rotor_cfg = CampbellConfig {
+        bearing_damping_ratio: 0.05,
+        bearing_anisotropy_ratio: 0.64,
+        residual_unbalance_g_mm: 15.0,
+        operating_rpm: 6_000.0,
+        max_rpm: 15_000.0,
+        ..Default::default()
+    };
+    let inertia = solid.inertia_tensor();
+    let camp = compute_campbell_diagram(
+        &build.mass_props,
+        &inertia,
+        doc.material.density_g_cm3(),
+        &rotor_cfg,
+    );
+    assert!((camp.amplification_factor_q.unwrap() - 10.0).abs() < 1e-9);
+    let expected_fd = camp.operating_point.mode1_forward_hz * (1.0 - 0.05_f64 * 0.05).sqrt();
+    assert!((camp.damped_mode1_forward_hz - expected_fd).abs() < 1e-6);
+    assert!(
+        (camp.anisotropic_minor_static_mode1_hz.unwrap() / camp.static_mode1_hz - 0.80).abs()
+            < 1e-6
+    );
+    assert!(
+        camp.synchronous_orbit_amplitude_um > 0.0
+            && camp.synchronous_orbit_amplitude_um.is_finite()
+    );
+
+    // 3. Clamping contact series stiffness & DIN 6386 shop-floor curve calibration
+    let gt_cfg = ClampingSystemConfig {
+        cone_friction_mu: 0.140,
+        segment_mass_kg: 0.38,
+        ..Default::default()
+    };
+    let gt_rep = analyze_clamping_system(&gt_cfg).expect("ground-truth clamping");
+    assert!(gt_rep.series_radial_stiffness_n_mm > 0.0);
+    assert!(gt_rep.operating_point.chuck_radial_expansion_um >= 0.0);
+    let meas_curve: Vec<(f64, f64)> = [0.0, 2_000.0, 4_000.0, 6_000.0, 8_000.0]
+        .into_iter()
+        .map(|rpm| {
+            let mut c = gt_cfg.clone();
+            c.operating_rpm = rpm;
+            let r = analyze_clamping_system(&c).unwrap();
+            (rpm, r.operating_point.effective_radial_force_n)
+        })
+        .collect();
+    let cal = calibrate_clamping_from_measurements(&ClampingSystemConfig::default(), &meas_curve)
+        .expect("DIN 6386 calibration");
+    assert!((cal.calibrated_cone_friction_mu - 0.140).abs() < 1e-4);
+    assert!((cal.calibrated_config.segment_mass_kg - 0.38).abs() < 1e-4);
+    assert!(cal.rms_fit_error_n < 1e-2 && cal.r_squared > 0.999_999);
+
+    // 4. BVH CMM + ISO 5459 Datum A+B alignment + ISO 14253-1 guard band
+    let cyl = BrepSolid::make_cylinder(30.0, 50.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let cyl_mesh = cyl.tessellate(0.002, 0.03);
+    let th = 3.0_f64.to_radians();
+    let (ct, st) = (th.cos(), th.sin());
+    let xf = |p: [f64; 3]| {
+        [
+            ct * p[0] - st * p[1] + 0.8,
+            st * p[0] + ct * p[1] - 0.5,
+            p[2] + 0.3,
+        ]
+    };
+    let (mut da, mut db, mut ring) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..16 {
+        let a = 2.0 * PI * (i as f64) / 16.0;
+        da.push(xf([22.0 * a.cos(), 0.0, 22.0 * a.sin()]));
+        db.push(xf([30.0 * a.cos(), 10.0, 30.0 * a.sin()]));
+        ring.push(xf([30.0 * a.cos() + 0.040, 35.0, 30.0 * a.sin()]));
+    }
+    let datum_rep = inspect_cmm_point_cloud_with_options(
+        &cyl_mesh,
+        &ring,
+        0.05,
+        &CmmAlignmentMode::DatumPlaneAndAxis(CmmDatumFrame {
+            nominal_plane_origin_mm: [0.0, 0.0, 0.0],
+            nominal_plane_normal: [0.0, -1.0, 0.0],
+            nominal_axis_origin_mm: [0.0, 0.0, 0.0],
+            nominal_axis_dir: [0.0, 1.0, 0.0],
+            measured_plane_points_mm: da,
+            measured_axis_points_mm: db,
+        }),
+        1,
+        2.0,
+    );
+    assert_eq!(datum_rep.status, MetrologyStatus::Fail);
+    assert_eq!(datum_rep.decision_zone, Iso14253Zone::NonConformance);
+    assert!((datum_rep.max_abs_deviation_um - 40.0).abs() < 3.0);
+
+    // 5. Evidence Graph policy enforcement, physical sign-off & tamper detection
+    let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &EngineeringScenario::default());
+    assert!(graph.verify_certificate_integrity());
+    assert!(
+        !graph
+            .evaluate_policy(&ValidationPolicy::safety_critical_production())
+            .compliant
+    );
+    graph
+        .record_physical_validation(
+            NODE_CLAMPING,
+            "DIN6386-BENCH34",
+            Some(80.0),
+            Some("N"),
+            true,
+        )
+        .unwrap();
+    graph
+        .record_physical_validation(
+            NODE_BALANCING,
+            "ISO21940-BENCH34",
+            Some(0.04),
+            Some("mm/s"),
+            true,
+        )
+        .unwrap();
+    graph
+        .record_physical_validation(NODE_MONTE_CARLO, "CMM-BENCH34", Some(0.6), Some("um"), true)
+        .unwrap();
+    assert!(
+        graph
+            .evaluate_policy(&ValidationPolicy::safety_critical_production())
+            .compliant
+    );
+    let mut tampered = graph.clone();
+    tampered.release_allowed = false;
+    assert!(!tampered.verify_certificate_integrity());
+
+    // 6. Sketch Minimal Unsatisfiable Subset (MUS) localization
+    let mut sk = Sketch2D::new();
+    let p0 = sk.add_point(0.0, 0.0, true);
+    let p1 = sk.add_point(30.0, 0.0, false);
+    let _l0 = sk.add_line(p0, p1, false);
+    sk.add_constraint(SketchConstraint::Horizontal {
+        id: 0,
+        a: p0,
+        b: p1,
+    });
+    let mut prev = sk.add_point(0.0, 15.0, true);
+    for k in 0..5 {
+        let cur = sk.add_point((k + 1) as f64 * 10.0, 15.0, false);
+        let _s = sk.add_line(prev, cur, false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: prev,
+            b: cur,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: prev,
+            b: cur,
+            value: 10.0,
+        });
+        prev = cur;
+    }
+    let bad_a = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: p0,
+        b: p1,
+        value: 30.0,
+    });
+    let bad_b = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: p0,
+        b: p1,
+        value: 55.0,
+    });
+    assert_eq!(sk.find_minimal_conflict_core(), vec![bad_a, bad_b]);
+
+    // 7. OpenFOAM analytical hydraulic energy balance closure
+    let cfd = compute_kss_windage_analysis_strict(&OpenFoamConfig::default()).unwrap();
+    assert!(cfd.conservation_passed && cfd.energy_balance_error_rel < 1e-9);
+
+    // 8. Unified Command Engine warm-cache execution & DAG protection
+    let base_sketch_id = doc.features[0].id;
+    assert!(matches!(
+        execute_domain_command_with_cache(
+            &mut doc,
+            &mut cache,
+            &DomainCommand::DeleteFeature {
+                feature_id: base_sketch_id,
+            },
+            &CommandExecutionOptions::default(),
+        ),
+        Err(CommandError::DagViolation(_))
+    ));
+    let (rec, _) = execute_domain_command_with_cache(
+        &mut doc,
+        &mut cache,
+        &DomainCommand::SetMaterial {
+            material: MaterialKind::TitaniumTi6Al4V,
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("warm-cache material switch");
+    assert!(rec.committed);
+    assert_eq!(doc.material, MaterialKind::TitaniumTi6Al4V);
+}

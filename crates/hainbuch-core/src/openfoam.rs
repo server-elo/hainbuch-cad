@@ -501,6 +501,12 @@ pub struct OpenFoamQuickResult {
     /// Total consistent hydraulic balance `friction + entrance + exit_jet_dynamic == supply_pressure_bar`.
     #[serde(default)]
     pub total_loss_balance_bar: f64,
+    /// Relative energy-balance closure error `|total_loss_balance_bar - supply_pressure_bar| / supply_pressure_bar`.
+    #[serde(default)]
+    pub energy_balance_error_rel: f64,
+    /// `true` iff hydraulic energy balance closes within `1e-4` relative tolerance and all physical rates are finite.
+    #[serde(default)]
+    pub conservation_passed: bool,
     pub gap_leakage_ml_min: f64,
     pub chip_ingress_risk: bool,
     pub windage_power_loss_w: f64,
@@ -724,6 +730,15 @@ fn compute_kss_windage_from_validated(
     let outlet_pressure_bar = (supply_pressure_bar - pressure_drop_bar).max(0.0);
     let total_loss_balance_bar =
         friction_loss_bar + entrance_loss_bar + exit_jet_dynamic_pressure_bar;
+    let energy_balance_error_rel = if supply_pressure_bar > 1e-9 && bore_count > 0 {
+        (total_loss_balance_bar - supply_pressure_bar).abs() / supply_pressure_bar
+    } else {
+        0.0
+    };
+    let conservation_passed = energy_balance_error_rel.is_finite()
+        && energy_balance_error_rel <= 1.0e-4
+        && total_flow_l_min.is_finite()
+        && jet_velocity_m_s.is_finite();
 
     // 2. Exact annular Poiseuille gap leakage: Q_leak = (π * D_seal * h³ * Δp) / (12 * μ * L_seal)
     // Strictly obeys the cubic h³ law (3x gap -> exactly 27x leakage).
@@ -849,6 +864,8 @@ fn compute_kss_windage_from_validated(
         entrance_loss_bar,
         exit_jet_dynamic_pressure_bar,
         total_loss_balance_bar,
+        energy_balance_error_rel,
+        conservation_passed,
         gap_leakage_ml_min,
         chip_ingress_risk,
         windage_power_loss_w,
@@ -1923,6 +1940,12 @@ pub struct OpenFoamSolveResult {
     /// Final outer-iteration initial residuals parsed per field (`p`, `Ux`, `Uy`, `Uz`, `k`, `omega`).
     #[serde(default)]
     pub final_residuals: std::collections::BTreeMap<String, f64>,
+    /// Final parsed OpenFOAM cumulative continuity error (`time step continuity errors : ... cumulative = ...`).
+    #[serde(default)]
+    pub final_continuity_error: Option<f64>,
+    /// `true` when mass-continuity error is bounded (`|cumulative| <= 1e-2`) or not reported.
+    #[serde(default)]
+    pub continuity_ok: bool,
     /// Explicit human-readable termination / convergence diagnosis.
     #[serde(default)]
     pub termination_reason: String,
@@ -2098,6 +2121,8 @@ pub fn run_openfoam_case_with_context(
         convergence_status: log_analysis.status,
         iterations: log_analysis.iterations,
         final_residuals: log_analysis.final_residuals,
+        final_continuity_error: log_analysis.final_continuity_error,
+        continuity_ok: log_analysis.continuity_ok,
         termination_reason: log_analysis.termination_reason,
         elapsed_s,
         pressure_drop_bar,
@@ -2113,6 +2138,8 @@ struct OpenFoamLogAnalysis {
     status: OpenFoamConvergenceStatus,
     iterations: usize,
     final_residuals: std::collections::BTreeMap<String, f64>,
+    final_continuity_error: Option<f64>,
+    continuity_ok: bool,
     termination_reason: String,
 }
 
@@ -2205,6 +2232,8 @@ fn parse_openfoam_solver_log(
     let mut iterations = 0usize;
     let mut final_residuals: std::collections::BTreeMap<String, f64> =
         std::collections::BTreeMap::new();
+    let mut final_continuity_error: Option<f64> = None;
+    let mut continuity_non_finite = false;
     let mut saw_simple_converged = false;
     let mut saw_end_marker = false;
     let mut saw_fatal_error = false;
@@ -2234,6 +2263,28 @@ fn parse_openfoam_solver_log(
                 }
             }
         }
+        // Standard OpenFOAM mass conservation diagnostic:
+        // "time step continuity errors : sum local = 1.2e-06, global = -3.4e-08, cumulative = 5.6e-05"
+        if line.contains("continuity errors") {
+            if let Some(pos) = line.find("cumulative = ") {
+                let after = &line[pos + "cumulative = ".len()..];
+                let tok = after.split([',', ' ', '\t']).next().unwrap_or("");
+                if let Ok(val) = tok.parse::<f64>() {
+                    if val.is_finite() {
+                        final_continuity_error = Some(val);
+                    } else {
+                        continuity_non_finite = true;
+                        final_continuity_error = Some(val);
+                    }
+                } else if tok.eq_ignore_ascii_case("nan")
+                    || tok.eq_ignore_ascii_case("inf")
+                    || tok.eq_ignore_ascii_case("-inf")
+                {
+                    continuity_non_finite = true;
+                    final_continuity_error = Some(f64::NAN);
+                }
+            }
+        }
         // Standard OpenFOAM linear solver line:
         // "smoothSolver:  Solving for Ux, Initial residual = 0.00012, Final residual = 1.2e-06, No Iterations 3"
         // In OpenFOAM simpleControl, `residualControl` checks the outer-iteration Initial residual.
@@ -2254,6 +2305,11 @@ fn parse_openfoam_solver_log(
         }
     }
 
+    const MAX_CUMULATIVE_CONTINUITY_ERR: f64 = 1.0e-2;
+    let continuity_ok = !continuity_non_finite
+        && final_continuity_error
+            .is_none_or(|c| c.is_finite() && c.abs() <= MAX_CUMULATIVE_CONTINUITY_ERR);
+
     if exit_code != 0 || saw_fatal_error {
         return OpenFoamLogAnalysis {
             completed: false,
@@ -2261,6 +2317,8 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::Failed,
             iterations,
             final_residuals,
+            final_continuity_error,
+            continuity_ok,
             termination_reason: if saw_fatal_error {
                 format!("OpenFOAM FATAL ERROR (exit code {exit_code})")
             } else {
@@ -2277,8 +2335,26 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::Failed,
             iterations,
             final_residuals,
+            final_continuity_error,
+            continuity_ok,
             termination_reason: "Process exited 0 without OpenFOAM 'End' or convergence marker"
                 .to_string(),
+        };
+    }
+
+    if !continuity_ok {
+        return OpenFoamLogAnalysis {
+            completed: true,
+            converged: false,
+            status: OpenFoamConvergenceStatus::NotConverged,
+            iterations,
+            final_residuals,
+            final_continuity_error,
+            continuity_ok: false,
+            termination_reason: format!(
+                "Mass conservation violation at iteration {iterations}: cumulative continuity error {:?} exceeds limit {:.1e}",
+                final_continuity_error, MAX_CUMULATIVE_CONTINUITY_ERR
+            ),
         };
     }
 
@@ -2289,8 +2365,10 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::Converged,
             iterations,
             final_residuals,
+            final_continuity_error,
+            continuity_ok,
             termination_reason: format!(
-                "SIMPLE solution converged in {iterations} iterations (residualControl satisfied)"
+                "SIMPLE solution converged in {iterations} iterations (residualControl + mass continuity satisfied)"
             ),
         };
     }
@@ -2321,6 +2399,8 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::Converged,
             iterations,
             final_residuals,
+            final_continuity_error,
+            continuity_ok,
             termination_reason: format!(
                 "Completed at iteration {iterations} with all {} residualControl fields below targets",
                 residual_targets.len()
@@ -2351,6 +2431,8 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::NotConverged,
             iterations,
             final_residuals,
+            final_continuity_error,
+            continuity_ok,
             termination_reason: format!(
                 "Completed at End ({iterations} iterations), NOT converged: {detail}"
             ),
@@ -2997,6 +3079,34 @@ End
             parse_openfoam_solver_log("FOAM FATAL ERROR: floating point exception\n", 1, &targets);
         assert!(!r_fail.completed && !r_fail.converged);
         assert_eq!(r_fail.status, OpenFoamConvergenceStatus::Failed);
+
+        // 6. Exploding cumulative mass continuity error MUST block Converged even with SIMPLE banner!
+        let bad_continuity_log = "\
+Time = 120
+smoothSolver:  Solving for Ux, Initial residual = 2.0e-05, Final residual = 1.0e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 5.0e-05, Final residual = 2.0e-06, No Iterations 4
+time step continuity errors : sum local = 0.08, global = 0.02, cumulative = 1.45e+01
+SIMPLE solution converged in 120 iterations
+End
+";
+        let r_bad_mass = parse_openfoam_solver_log(bad_continuity_log, 0, &targets);
+        assert!(r_bad_mass.completed);
+        assert!(!r_bad_mass.converged);
+        assert!(!r_bad_mass.continuity_ok);
+        assert_eq!(r_bad_mass.status, OpenFoamConvergenceStatus::NotConverged);
+        assert!((r_bad_mass.final_continuity_error.unwrap() - 14.5).abs() < 1e-6);
+        assert!(r_bad_mass.termination_reason.contains("Mass conservation"));
+
+        // 7. Bounded cumulative continuity error (<= 1e-2) passes cleanly
+        let good_continuity_log = "\
+Time = 140
+time step continuity errors : sum local = 1.2e-07, global = -2.0e-09, cumulative = 3.4e-05
+SIMPLE solution converged in 140 iterations
+End
+";
+        let r_good_mass = parse_openfoam_solver_log(good_continuity_log, 0, &targets);
+        assert!(r_good_mass.converged && r_good_mass.continuity_ok);
+        assert!((r_good_mass.final_continuity_error.unwrap() - 3.4e-5).abs() < 1e-9);
     }
 
     #[test]
@@ -3029,5 +3139,11 @@ End
             .expect("valid default config");
         assert!(!good.used_fallback_defaults);
         assert!(good.input_warnings.is_empty());
+        assert!(good.conservation_passed);
+        assert!(
+            good.energy_balance_error_rel < 1e-9,
+            "Analytical hydraulic balance must close tightly, got {:.3e}",
+            good.energy_balance_error_rel
+        );
     }
 }

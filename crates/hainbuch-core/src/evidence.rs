@@ -161,6 +161,97 @@ pub struct IncrementalRefreshReport {
     pub graph_certificate_sha256: String,
 }
 
+/// Governance policy defining minimum evidentiary rigor, staleness rules, and uncertainty caps
+/// required to approve an [`EngineeringEvidenceGraph`] for a specific release stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidationPolicy {
+    pub name: String,
+    /// Minimum required [`ValidationLevel`] across every analysis node.
+    pub min_validation_level: ValidationLevel,
+    /// Optional stricter per-node validation requirements (e.g. physical test rig for clamping/balancing).
+    #[serde(default)]
+    pub per_node_min_level: BTreeMap<String, ValidationLevel>,
+    /// Require every analysis node to hold `EvidenceStatus::Valid` and `VerificationVerdict::Pass`.
+    pub require_all_pass: bool,
+    /// Reject any graph containing `EvidenceStatus::Stale` nodes.
+    pub forbid_stale: bool,
+    /// Require cryptographic SHA-256 certificate verification to succeed (tamper detection).
+    pub require_valid_certificate: bool,
+    /// Optional per-node maximum allowed expanded uncertainty (in each node's native unit).
+    #[serde(default)]
+    pub max_node_uncertainty: BTreeMap<String, f64>,
+}
+
+impl ValidationPolicy {
+    /// Early-stage digital screening: analytical estimates allowed, but all checks must pass and be fresh.
+    pub fn concept_design() -> Self {
+        Self {
+            name: "concept_design".into(),
+            min_validation_level: ValidationLevel::AnalyticalEstimate,
+            per_node_min_level: BTreeMap::new(),
+            require_all_pass: true,
+            forbid_stale: true,
+            require_valid_certificate: true,
+            max_node_uncertainty: BTreeMap::new(),
+        }
+    }
+
+    /// Industrial digital-twin release: every analysis node must be at least `IndependentlyBenchmarked`.
+    pub fn industrial_release() -> Self {
+        Self {
+            name: "industrial_release".into(),
+            min_validation_level: ValidationLevel::IndependentlyBenchmarked,
+            per_node_min_level: BTreeMap::new(),
+            require_all_pass: true,
+            forbid_stale: true,
+            require_valid_certificate: true,
+            max_node_uncertainty: BTreeMap::new(),
+        }
+    }
+
+    /// Safety-critical production workholding sign-off: requires `PhysicallyValidated` test-rig
+    /// evidence on clamping force (DIN 6386) and dynamic balancing (ISO 21940-11).
+    pub fn safety_critical_production() -> Self {
+        Self {
+            name: "safety_critical_production".into(),
+            min_validation_level: ValidationLevel::IndependentlyBenchmarked,
+            per_node_min_level: BTreeMap::from([
+                (
+                    NODE_CLAMPING.to_string(),
+                    ValidationLevel::PhysicallyValidated,
+                ),
+                (
+                    NODE_BALANCING.to_string(),
+                    ValidationLevel::PhysicallyValidated,
+                ),
+            ]),
+            require_all_pass: true,
+            forbid_stale: true,
+            require_valid_certificate: true,
+            max_node_uncertainty: BTreeMap::new(),
+        }
+    }
+}
+
+/// One concrete rule violation found when auditing an [`EngineeringEvidenceGraph`] against a [`ValidationPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyViolation {
+    pub node_id: String,
+    pub code: String,
+    pub message_de: String,
+}
+
+/// Result of evaluating an [`EngineeringEvidenceGraph`] against a [`ValidationPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyEvaluationReport {
+    pub policy_name: String,
+    pub compliant: bool,
+    pub certificate_intact: bool,
+    pub lowest_validation_level: ValidationLevel,
+    pub violations: Vec<PolicyViolation>,
+    pub summary_de: String,
+}
+
 /// Cached typed payloads held alongside the provenance DAG so incremental refreshes avoid
 /// redundant OCCT ray-casting, balancing, Campbell, clamping, or Monte-Carlo runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -678,9 +769,8 @@ impl EngineeringEvidenceGraph {
         }
     }
 
-    /// Computes a deterministic SHA-256 certificate hashing software version, model hash,
-    /// and every node's provenance (`id`, `input_hash`, `solver`, `validation`, `status`, `verdict`).
-    pub fn recompute_certificate(&mut self) {
+    /// Computes the canonical SHA-256 certificate payload without mutating `self`.
+    fn compute_certificate_sha256(&self) -> String {
         let payload = serde_json::json!({
             "hainbuch_version": env!("CARGO_PKG_VERSION"),
             "part_name": &self.part_name,
@@ -693,12 +783,275 @@ impl EngineeringEvidenceGraph {
                 "model_hash": &n.model_hash,
                 "solver": &n.solver,
                 "dependencies": &n.dependencies,
+                "expanded_uncertainty": n.uncertainty.expanded_uncertainty,
                 "validation": n.validation,
                 "status": n.status,
                 "verdict": n.verdict,
             })).collect::<Vec<_>>(),
         });
-        self.graph_certificate_sha256 = sha256_hex(payload.to_string().as_bytes());
+        sha256_hex(payload.to_string().as_bytes())
+    }
+
+    /// Computes and stores a deterministic SHA-256 certificate hashing software version, model hash,
+    /// and every node's provenance (`id`, `input_hash`, `solver`, `uncertainty`, `validation`, `status`, `verdict`).
+    pub fn recompute_certificate(&mut self) {
+        self.graph_certificate_sha256 = self.compute_certificate_sha256();
+    }
+
+    /// Verifies that `graph_certificate_sha256` matches the canonical hash of all graph nodes
+    /// and verdicts — detects any post-hoc tampering with status, verdict, validation level, or hashes.
+    pub fn verify_certificate_integrity(&self) -> bool {
+        self.graph_certificate_sha256.len() == 64
+            && self.graph_certificate_sha256 == self.compute_certificate_sha256()
+    }
+
+    /// Records calibrated physical test-rig evidence (e.g. DIN 6386 clamping force gauge,
+    /// ISO 21940-11 balancing machine protocol, or Zeiss CMM certificate) onto an existing
+    /// analysis node, upgrading it to [`ValidationLevel::PhysicallyValidated`] and resealing
+    /// the cryptographic release gate. Any subsequent upstream design change automatically
+    /// invalidates this node back to software-only validation on refresh.
+    pub fn record_physical_validation(
+        &mut self,
+        node_id: &str,
+        test_report_ref: &str,
+        measured_uncertainty: Option<f64>,
+        unit: Option<&str>,
+        passed_physical_test: bool,
+    ) -> Result<(), String> {
+        let report_ref = test_report_ref.trim();
+        if report_ref.is_empty() {
+            return Err("Pruefberichts-Referenz (test_report_ref) darf nicht leer sein.".into());
+        }
+        if node_id == NODE_RELEASE_GATE || node_id.starts_with("input.") {
+            return Err(format!(
+                "Physische Validierung darf nur auf Analyseknoten aufgezeichnet werden (nicht '{node_id}')."
+            ));
+        }
+        if let Some(u) = measured_uncertainty {
+            if !u.is_finite() || u < 0.0 {
+                return Err("Gemessene Unsicherheit muss endlich und >= 0 sein.".into());
+            }
+        }
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return Err(format!("Evidenzknoten '{node_id}' nicht gefunden."));
+        };
+        if node.status == EvidenceStatus::Stale {
+            return Err(format!(
+                "Evidenzknoten '{node_id}' ist veraltet (Stale) — vor physischer Freigabe neu berechnen."
+            ));
+        }
+
+        node.validation = ValidationLevel::PhysicallyValidated;
+        if let Some(u) = measured_uncertainty {
+            node.uncertainty.expanded_uncertainty = Some(u);
+        }
+        if let Some(u_str) = unit {
+            if !u_str.trim().is_empty() {
+                node.uncertainty.unit = u_str.trim().to_string();
+            }
+        }
+        node.uncertainty
+            .sources
+            .push(format!("Physical test report: {report_ref}"));
+        node.assumptions.push(ModelAssumption {
+            id: format!("PHYS-{}", report_ref.replace(' ', "_")),
+            description: format!(
+                "Physische Pruefstand-Validierung aufgezeichnet ({report_ref}, Ergebnis={}).",
+                if passed_physical_test { "PASS" } else { "FAIL" }
+            ),
+            conservative: true,
+        });
+        node.verdict = if passed_physical_test {
+            VerificationVerdict::Pass
+        } else {
+            VerificationVerdict::Fail
+        };
+        node.status = verdict_to_status(node.verdict);
+        node.summary_de = format!(
+            "{} (Physisch validiert: {report_ref}) — {}",
+            if passed_physical_test { "PASS" } else { "FAIL" },
+            node.summary_de
+        );
+
+        // Recompute release gate aggregate state from all 5 analysis nodes
+        let analysis_ids = [
+            NODE_WALL_THICKNESS,
+            NODE_BALANCING,
+            NODE_ROTORDYNAMICS,
+            NODE_CLAMPING,
+            NODE_MONTE_CARLO,
+        ];
+        let mut limiting = Vec::new();
+        let mut verdicts = Vec::new();
+        let mut min_validation = ValidationLevel::PhysicallyValidated;
+        for aid in &analysis_ids {
+            if let Some(n) = self.nodes.get(*aid) {
+                verdicts.push(n.verdict);
+                if n.validation < min_validation {
+                    min_validation = n.validation;
+                }
+                if n.verdict != VerificationVerdict::Pass || n.status != EvidenceStatus::Valid {
+                    limiting.push(format!("{}: {}", n.id.0, n.summary_de));
+                }
+            } else {
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(format!("{aid}: fehlender Evidenzknoten"));
+            }
+        }
+        let overall_verdict = if verdicts.contains(&VerificationVerdict::SolverError) {
+            VerificationVerdict::SolverError
+        } else if verdicts.contains(&VerificationVerdict::Fail) {
+            VerificationVerdict::Fail
+        } else if verdicts.contains(&VerificationVerdict::NotVerified) {
+            VerificationVerdict::NotVerified
+        } else {
+            VerificationVerdict::Pass
+        };
+        let release_allowed = overall_verdict == VerificationVerdict::Pass
+            && analysis_ids.iter().all(|aid| {
+                self.nodes
+                    .get(*aid)
+                    .is_some_and(|n| n.status == EvidenceStatus::Valid)
+            });
+
+        self.overall_verdict = overall_verdict;
+        self.release_allowed = release_allowed;
+        self.limiting_factors = limiting;
+        if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
+            gate.validation = min_validation;
+            gate.verdict = overall_verdict;
+            gate.status = verdict_to_status(overall_verdict);
+            gate.key_metrics.insert(
+                "limiting_factor_count".into(),
+                self.limiting_factors.len() as f64,
+            );
+        }
+        self.recompute_certificate();
+        Ok(())
+    }
+
+    /// Audits this Evidence Graph against a strict [`ValidationPolicy`] — checking
+    /// certificate integrity, staleness, pass status, per-node validation rigor, and
+    /// expanded uncertainty caps.
+    pub fn evaluate_policy(&self, policy: &ValidationPolicy) -> PolicyEvaluationReport {
+        let mut violations = Vec::new();
+        let certificate_intact = self.verify_certificate_integrity();
+        if policy.require_valid_certificate && !certificate_intact {
+            violations.push(PolicyViolation {
+                node_id: NODE_RELEASE_GATE.into(),
+                code: "CERTIFICATE_TAMPERED".into(),
+                message_de: "SHA-256-Evidenzzertifikat stimmt nicht mit dem aktuellen Graph-Zustand ueberein (Manipulation oder unversiegelte Aenderung).".into(),
+            });
+        }
+
+        let analysis_ids = [
+            NODE_WALL_THICKNESS,
+            NODE_BALANCING,
+            NODE_ROTORDYNAMICS,
+            NODE_CLAMPING,
+            NODE_MONTE_CARLO,
+        ];
+        let mut lowest_level = ValidationLevel::PhysicallyValidated;
+
+        for aid in &analysis_ids {
+            let Some(node) = self.nodes.get(*aid) else {
+                lowest_level = ValidationLevel::AnalyticalEstimate;
+                violations.push(PolicyViolation {
+                    node_id: (*aid).to_string(),
+                    code: "MISSING_NODE".into(),
+                    message_de: format!("Pflicht-Evidenzknoten '{aid}' fehlt im Nachweisgraph."),
+                });
+                continue;
+            };
+            if node.validation < lowest_level {
+                lowest_level = node.validation;
+            }
+            if policy.forbid_stale && node.status == EvidenceStatus::Stale {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "STALE_EVIDENCE".into(),
+                    message_de: format!(
+                        "Knoten '{}' ist veraltet (Stale) — Neuberechnung nach Parameteraenderung erforderlich.",
+                        node.id.0
+                    ),
+                });
+            }
+            if policy.require_all_pass
+                && (node.verdict != VerificationVerdict::Pass
+                    || node.status != EvidenceStatus::Valid)
+            {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "VERDICT_NOT_PASS".into(),
+                    message_de: format!(
+                        "Knoten '{}' hat Status {:?} / Verdict {:?} (PASS erforderlich).",
+                        node.id.0, node.status, node.verdict
+                    ),
+                });
+            }
+            let required_level = policy
+                .per_node_min_level
+                .get(*aid)
+                .copied()
+                .map(|per_node| per_node.max(policy.min_validation_level))
+                .unwrap_or(policy.min_validation_level);
+            if node.validation < required_level {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "VALIDATION_LEVEL_TOO_LOW".into(),
+                    message_de: format!(
+                        "Knoten '{}' erreicht nur {:?}, Policy '{}' verlangt mindestens {:?}.",
+                        node.id.0, node.validation, policy.name, required_level
+                    ),
+                });
+            }
+            if let Some(&max_u) = policy.max_node_uncertainty.get(*aid) {
+                match node.uncertainty.expanded_uncertainty {
+                    Some(u) if u.is_finite() && u <= max_u => {}
+                    Some(u) => violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "UNCERTAINTY_EXCEEDED".into(),
+                        message_de: format!(
+                            "Knoten '{}': Unsicherheit {:.4} {} ueberschreitet Policy-Limit {:.4} {}.",
+                            node.id.0, u, node.uncertainty.unit, max_u, node.uncertainty.unit
+                        ),
+                    }),
+                    None => violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "UNCERTAINTY_MISSING".into(),
+                        message_de: format!(
+                            "Knoten '{}' weist keine quantifizierte Mess-/Modellunsicherheit aus.",
+                            node.id.0
+                        ),
+                    }),
+                }
+            }
+        }
+
+        let compliant = violations.is_empty();
+        let summary_de = if compliant {
+            format!(
+                "POLICY PASS '{}': Alle 5 Evidenzknoten erfuellen Freigabestufe {:?}, Zertifikat integer.",
+                policy.name, lowest_level
+            )
+        } else {
+            format!(
+                "POLICY BLOCKED '{}': {} Verstoss/Verstoesse (niedrigste Stufe: {:?}, Zertifikat={}).",
+                policy.name,
+                violations.len(),
+                lowest_level,
+                if certificate_intact { "OK" } else { "TAMPERED" }
+            )
+        };
+
+        PolicyEvaluationReport {
+            policy_name: policy.name.clone(),
+            compliant,
+            certificate_intact,
+            lowest_validation_level: lowest_level,
+            violations,
+            summary_de,
+        }
     }
 }
 
@@ -1409,5 +1762,114 @@ mod tests {
         let r_fail = graph.refresh_incremental(&doc, &build, &sc);
         assert_eq!(r_fail.overall_verdict, VerificationVerdict::Fail);
         assert!(!r_fail.release_allowed);
+    }
+
+    #[test]
+    fn evidence_graph_enforces_validation_policies_physical_signoff_and_tamper_detection() {
+        let sym_params = crate::workholding::WorkholdingCandidateParams {
+            candidate_id: "POL01".into(),
+            outer_diameter_mm: 96.0,
+            body_length_mm: 52.0,
+            bore_diameter_mm: 44.0,
+            wedge_angle_deg: 15.0,
+            axial_draw_force_kn: 42.0,
+            overhang_mm: 45.0,
+            bolt_circle_dia_mm: 70.0,
+            bolt_circle_hole_count: 6,
+            bolt_hole_dia_mm: 8.4,
+        };
+        let doc = crate::workholding::build_workholding_part_document(
+            &sym_params,
+            MaterialKind::AlloySteel42CrMo4,
+        );
+        let build = doc.rebuild(0.2);
+        let mut sc = EngineeringScenario::default();
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+
+        assert!(graph.verify_certificate_integrity());
+
+        // 1. Concept-design policy passes on fresh software-verified design
+        let concept = graph.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(concept.compliant, "{:?}", concept.violations);
+
+        // 2. Safety-critical production policy MUST block software-only evidence!
+        let prod_before = graph.evaluate_policy(&ValidationPolicy::safety_critical_production());
+        assert!(!prod_before.compliant);
+        assert!(prod_before
+            .violations
+            .iter()
+            .any(|v| v.node_id == NODE_CLAMPING && v.code == "VALIDATION_LEVEL_TOO_LOW"));
+        assert!(prod_before
+            .violations
+            .iter()
+            .any(|v| v.node_id == NODE_BALANCING && v.code == "VALIDATION_LEVEL_TOO_LOW"));
+
+        // 3. Recording physical test-rig protocols upgrades clamping, balancing, and Monte-Carlo
+        graph
+            .record_physical_validation(
+                NODE_CLAMPING,
+                "DIN6386-RIG-2026-041",
+                Some(120.0),
+                Some("N"),
+                true,
+            )
+            .expect("record clamping physical validation");
+        graph
+            .record_physical_validation(
+                NODE_BALANCING,
+                "SCHENCK-ISO21940-2026-041",
+                Some(0.05),
+                Some("mm/s"),
+                true,
+            )
+            .expect("record balancing physical validation");
+        graph
+            .record_physical_validation(
+                NODE_MONTE_CARLO,
+                "ZEISS-CMM-LOT-2026-041",
+                Some(0.8),
+                Some("um"),
+                true,
+            )
+            .expect("record cmm physical validation");
+        assert!(graph.verify_certificate_integrity());
+        let prod_after = graph.evaluate_policy(&ValidationPolicy::safety_critical_production());
+        assert!(
+            prod_after.compliant,
+            "Safety-critical production policy must pass after physical test sign-off: {:?}",
+            prod_after.violations
+        );
+
+        // 4. Changing thermal load MUST invalidate clamping back to software-only validation
+        //    so stale physical sign-off never silently carries over to a modified condition!
+        sc.delta_temp_k = TemperatureDeltaK(50.0);
+        let _ = graph.refresh_incremental(&doc, &build, &sc);
+        assert_eq!(
+            graph.nodes[NODE_BALANCING].validation,
+            ValidationLevel::PhysicallyValidated,
+            "Unaffected balancing physical validation must stay valid"
+        );
+        assert_ne!(
+            graph.nodes[NODE_CLAMPING].validation,
+            ValidationLevel::PhysicallyValidated,
+            "Affected clamping node must lose physical validation after thermal change"
+        );
+        assert!(
+            !graph
+                .evaluate_policy(&ValidationPolicy::safety_critical_production())
+                .compliant
+        );
+
+        // 5. Post-hoc tampering with a node verdict or release flag MUST trip certificate integrity!
+        let mut tampered = graph.clone();
+        tampered.release_allowed = !tampered.release_allowed;
+        assert!(!tampered.verify_certificate_integrity());
+        let tampered_eval = tampered.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(!tampered_eval.compliant);
+        assert!(!tampered_eval.certificate_intact);
+        assert!(tampered_eval
+            .violations
+            .iter()
+            .any(|v| v.code == "CERTIFICATE_TAMPERED"));
     }
 }

@@ -260,19 +260,48 @@ impl DocumentController {
         self.push_undo_labeled("Modell-Aenderung");
     }
 
-    /// Deletes a feature with DAG validation, pushing an Undo snapshot ONLY when deletion succeeds.
-    pub fn delete_feature_checked_with_undo(&mut self, feat_id: FeatureId) -> Result<(), String> {
+    /// Executes a validated [`hainbuch_core::command_engine::DomainCommand`] through the unified
+    /// Command Engine (shared identically with Web, CLI, and MCP), pushing an Undo snapshot and
+    /// applying the incremental rebuild ONLY when committed and state actually changed.
+    pub fn apply_domain_command(
+        &mut self,
+        cmd: &hainbuch_core::command_engine::DomainCommand,
+        opts: &hainbuch_core::command_engine::CommandExecutionOptions,
+    ) -> Result<
+        hainbuch_core::command_engine::CommandReceipt,
+        hainbuch_core::command_engine::CommandError,
+    > {
         let pre_snapshot = self.doc.clone();
-        match self.doc.delete_feature_checked(feat_id) {
-            Ok(()) => {
-                self.push_undo_snapshot_labeled(
-                    pre_snapshot,
-                    format!("Feature #{feat_id} loeschen"),
-                );
-                Ok(())
-            }
-            Err(msg) => Err(msg),
+        let (receipt, out) = hainbuch_core::command_engine::execute_domain_command_with_cache(
+            &mut self.doc,
+            &mut self.rebuild_cache,
+            cmd,
+            opts,
+        )?;
+        if receipt.committed && receipt.before_doc_hash != receipt.after_doc_hash {
+            self.push_undo_snapshot_labeled(pre_snapshot, receipt.command_summary.clone());
+            self.apply_rebuild_output(out);
+            self.mark_autosave_dirty();
         }
+        Ok(receipt)
+    }
+
+    /// Deletes a feature with DAG validation through the unified Command Engine, pushing an Undo
+    /// snapshot ONLY when deletion succeeds.
+    pub fn delete_feature_checked_with_undo(&mut self, feat_id: FeatureId) -> Result<(), String> {
+        let opts = hainbuch_core::command_engine::CommandExecutionOptions {
+            dry_run: false,
+            auto_rollback_on_error: true,
+            deflection_mm: self.mesh_quality_preset.deflection_mm(),
+        };
+        self.apply_domain_command(
+            &hainbuch_core::command_engine::DomainCommand::DeleteFeature {
+                feature_id: feat_id,
+            },
+            &opts,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }
 
     /// Deletes one or more features (in reverse FeatureManager order so selected children are deleted
@@ -517,11 +546,7 @@ impl DocumentController {
         }
     }
 
-    pub fn rebuild_no_autosave(&mut self) {
-        let deflection = self.mesh_quality_preset.deflection_mm();
-        let out = self
-            .doc
-            .rebuild_incremental(&mut self.rebuild_cache, deflection);
+    fn apply_rebuild_output(&mut self, out: hainbuch_core::eval::RebuildOutput) {
         self.solid = out.solid;
         self.mesh = Arc::new(out.mesh);
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
@@ -546,6 +571,14 @@ impl DocumentController {
         self.dag = out.dag;
         self.tnp_registry = out.tnp_registry;
         self.rebuild_ms = out.elapsed_ms;
+    }
+
+    pub fn rebuild_no_autosave(&mut self) {
+        let deflection = self.mesh_quality_preset.deflection_mm();
+        let out = self
+            .doc
+            .rebuild_incremental(&mut self.rebuild_cache, deflection);
+        self.apply_rebuild_output(out);
     }
 
     /// Switches live tessellation quality, re-tessellating the active B-Rep solid via
@@ -944,5 +977,55 @@ mod tests {
             .expect("mesh quality audit must refresh on preset switch");
         assert_eq!(mq_fine.triangle_count, tris_fine);
         assert!(mq_fine.watertight);
+    }
+
+    #[test]
+    fn desktop_apply_domain_command_supports_dry_run_undo_and_dag_validation() {
+        use hainbuch_core::command_engine::{CommandExecutionOptions, DomainCommand};
+        use hainbuch_core::MaterialKind;
+
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let orig_mat = ctrl.doc.material;
+
+        // 1. Dry-run evaluates without mutating doc or pushing Undo
+        let dry_receipt = ctrl
+            .apply_domain_command(
+                &DomainCommand::SetMaterial {
+                    material: MaterialKind::TitaniumTi6Al4V,
+                },
+                &CommandExecutionOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .expect("dry-run command should succeed");
+        assert!(dry_receipt.dry_run && !dry_receipt.committed);
+        assert_eq!(ctrl.doc.material, orig_mat);
+        assert!(!ctrl.undo.can_undo());
+
+        // 2. Committed Batch updates material + parameter in ONE atomic Undo step
+        let commit_receipt = ctrl
+            .apply_domain_command(
+                &DomainCommand::Batch {
+                    commands: vec![
+                        DomainCommand::SetMaterial {
+                            material: MaterialKind::TitaniumTi6Al4V,
+                        },
+                        DomainCommand::SetGlobalParameter {
+                            name: "Wall_V17".into(),
+                            expression: "6.5".into(),
+                            unit: "mm".into(),
+                            description: "Target wall".into(),
+                        },
+                    ],
+                },
+                &CommandExecutionOptions::default(),
+            )
+            .expect("batch command should commit");
+        assert!(commit_receipt.committed);
+        assert_eq!(ctrl.doc.material, MaterialKind::TitaniumTi6Al4V);
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.material, orig_mat);
     }
 }

@@ -37,6 +37,12 @@ fn default_overhang_mm() -> f64 {
 fn default_min_separation_margin_pct() -> f64 {
     20.0
 }
+fn default_bearing_damping_ratio() -> f64 {
+    0.04 // Typical precision angular-contact spindle bearing viscous damping ratio zeta
+}
+fn default_bearing_anisotropy_ratio() -> f64 {
+    1.0 // 1.0 = isotropic; < 1.0 = orthotropic bearing housing k_minor / k_major
+}
 
 /// Configuration for speed-dependent gyroscopic Campbell diagram analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +73,15 @@ pub struct CampbellConfig {
     /// Minimum required speed separation margin from critical speeds at `operating_rpm` in `%` (typically `20%`).
     #[serde(default = "default_min_separation_margin_pct")]
     pub min_separation_margin_pct: f64,
+    /// Modal viscous bearing damping ratio `zeta` in `[0.0, 0.7)` (default `0.04`).
+    #[serde(default = "default_bearing_damping_ratio")]
+    pub bearing_damping_ratio: f64,
+    /// Orthotropic bearing stiffness ratio `k_minor / k_major` in `[0.2, 1.0]` (`1.0` = isotropic).
+    #[serde(default = "default_bearing_anisotropy_ratio")]
+    pub bearing_anisotropy_ratio: f64,
+    /// Optional residual static unbalance `U = m * e` in `g·mm` for synchronous 1X orbit response prediction.
+    #[serde(default)]
+    pub residual_unbalance_g_mm: f64,
 }
 
 impl Default for CampbellConfig {
@@ -81,6 +96,9 @@ impl Default for CampbellConfig {
             overhang_mm: default_overhang_mm(),
             harmonic_order: 0,
             min_separation_margin_pct: default_min_separation_margin_pct(),
+            bearing_damping_ratio: default_bearing_damping_ratio(),
+            bearing_anisotropy_ratio: default_bearing_anisotropy_ratio(),
+            residual_unbalance_g_mm: 0.0,
         }
     }
 }
@@ -148,6 +166,24 @@ pub struct CampbellReport {
     #[serde(default)]
     pub verified_clearance_above_op_pct: f64,
     pub min_separation_margin_pct: f64,
+    /// Modal damping ratio `zeta` applied to the bearing support model.
+    #[serde(default)]
+    pub bearing_damping_ratio: f64,
+    /// Exact logarithmic decrement `delta = 2*pi*zeta / sqrt(1 - zeta^2)`.
+    #[serde(default)]
+    pub logarithmic_decrement: f64,
+    /// Resonance amplification factor `Q = 1 / (2*zeta)` (API 610 stability metric; `None` if undamped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amplification_factor_q: Option<f64>,
+    /// Damped 1st forward natural frequency `f_d = f_n * sqrt(1 - zeta^2)` at `operating_rpm` in Hz.
+    #[serde(default)]
+    pub damped_mode1_forward_hz: f64,
+    /// Minor-axis Mode 1 frequency at `0 rpm` when `bearing_anisotropy_ratio < 1.0` (else `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropic_minor_static_mode1_hz: Option<f64>,
+    /// Predicted synchronous 1X unbalance radial orbit amplitude at `operating_rpm` in `µm`.
+    #[serde(default)]
+    pub synchronous_orbit_amplitude_um: f64,
     pub critical_speeds: Vec<CriticalSpeedCrossing>,
     pub speed_points: Vec<CampbellSpeedPoint>,
     pub warnings: Vec<String>,
@@ -407,6 +443,12 @@ pub fn compute_campbell_diagram(
         search_max_rpm: 0.0,
         verified_clearance_above_op_pct: 0.0,
         min_separation_margin_pct: cfg.min_separation_margin_pct,
+        bearing_damping_ratio: 0.0,
+        logarithmic_decrement: 0.0,
+        amplification_factor_q: None,
+        damped_mode1_forward_hz: 0.0,
+        anisotropic_minor_static_mode1_hz: None,
+        synchronous_orbit_amplitude_um: 0.0,
         critical_speeds: Vec::new(),
         speed_points: Vec::new(),
         warnings: vec![msg.clone()],
@@ -445,6 +487,29 @@ pub fn compute_campbell_diagram(
     if !cfg.min_separation_margin_pct.is_finite() || cfg.min_separation_margin_pct < 0.0 {
         return invalid(
             "Ungueltiger Sicherheitsabstand: min_separation_margin_pct muss >= 0% sein.".into(),
+        );
+    }
+    if !cfg.bearing_damping_ratio.is_finite()
+        || cfg.bearing_damping_ratio < 0.0
+        || cfg.bearing_damping_ratio >= 0.7
+    {
+        return invalid(
+            "Ungueltiges Lager-Daempfungsmass: bearing_damping_ratio muss in [0.0, 0.7) liegen."
+                .into(),
+        );
+    }
+    if !cfg.bearing_anisotropy_ratio.is_finite()
+        || cfg.bearing_anisotropy_ratio < 0.2
+        || cfg.bearing_anisotropy_ratio > 1.0
+    {
+        return invalid(
+            "Ungueltiges Lager-Anisotropieverhaeltnis: bearing_anisotropy_ratio muss in [0.2, 1.0] liegen."
+                .into(),
+        );
+    }
+    if !cfg.residual_unbalance_g_mm.is_finite() || cfg.residual_unbalance_g_mm < 0.0 {
+        return invalid(
+            "Ungueltige Restunwucht: residual_unbalance_g_mm muss endlich und >= 0 sein.".into(),
         );
     }
 
@@ -501,55 +566,104 @@ pub fn compute_campbell_diagram(
     ];
 
     let mut critical_speeds: Vec<CriticalSpeedCrossing> = Vec::new();
-    for &order in &orders {
-        let ord_f = f64::from(order);
-        for &(mode_num, whirl, sign, getter) in &branches {
-            // 1. Exact closed-form analytical roots from A*(Omega^2)^2 - B*(Omega^2) + C = 0
-            let mut cand_rpms: Vec<f64> = rotor
-                .analytical_critical_rpms(order, sign)
-                .into_iter()
-                .filter(|&r| r <= search_max_rpm)
-                .collect();
-            // 2. Bidirectional adaptive scan (+->-, -->+, and tangential touches) as cross-check
-            let scanned = find_bidirectional_crossings(
-                |rpm| getter(&rotor.eval_point(rpm)) - ord_f * rpm / 60.0,
-                0.0,
-                search_max_rpm,
-                320,
-            );
-            cand_rpms.extend(scanned);
-            cand_rpms.sort_by(|a, b| a.total_cmp(b));
+    let mut active_rotors: Vec<RotorSi> = vec![rotor];
+    let anisotropic_minor_static_mode1_hz = if cfg.bearing_anisotropy_ratio < 0.999 {
+        let k_minor = k_r * cfg.bearing_anisotropy_ratio;
+        let k_theta_minor = 0.5 * k_minor * span_m * span_m;
+        let r_minor = RotorSi {
+            m: rotor_mass_kg,
+            ip: ip_kg_m2,
+            it: it_kg_m2,
+            k11: k_minor,
+            k12: -k_minor * overhang_m,
+            k22: k_minor * overhang_m * overhang_m + k_theta_minor,
+        };
+        let minor_pt0 = r_minor.eval_point(0.0);
+        active_rotors.push(r_minor);
+        Some(minor_pt0.mode1_forward_hz)
+    } else {
+        None
+    };
 
-            // Deduplicate and verify exact frequency residual on THIS specific whirl branch!
-            let mut accepted_rpms: Vec<f64> = Vec::new();
-            for crit_rpm in cand_rpms {
-                if crit_rpm <= 0.0 || crit_rpm > search_max_rpm {
-                    continue;
-                }
-                if accepted_rpms.iter().any(|&r| (r - crit_rpm).abs() < 0.25) {
-                    continue;
-                }
-                let pt = rotor.eval_point(crit_rpm);
-                let branch_hz = getter(&pt);
-                let exc_hz = ord_f * crit_rpm / 60.0;
-                let res_tol = (exc_hz * 1e-3).max(0.05);
-                if (branch_hz - exc_hz).abs() <= res_tol {
-                    accepted_rpms.push(crit_rpm);
-                    let sep_pct =
-                        ((crit_rpm - cfg.operating_rpm).abs() / cfg.operating_rpm) * 100.0;
-                    critical_speeds.push(CriticalSpeedCrossing {
-                        mode_number: mode_num,
-                        whirl,
-                        excitation_order: order,
-                        critical_rpm: crit_rpm,
-                        frequency_hz: exc_hz,
-                        separation_from_operating_pct: sep_pct,
-                    });
+    for active_rotor in &active_rotors {
+        for &order in &orders {
+            let ord_f = f64::from(order);
+            for &(mode_num, whirl, sign, getter) in &branches {
+                // 1. Exact closed-form analytical roots from A*(Omega^2)^2 - B*(Omega^2) + C = 0
+                let mut cand_rpms: Vec<f64> = active_rotor
+                    .analytical_critical_rpms(order, sign)
+                    .into_iter()
+                    .filter(|&r| r <= search_max_rpm)
+                    .collect();
+                // 2. Bidirectional adaptive scan (+->-, -->+, and tangential touches) as cross-check
+                let scanned = find_bidirectional_crossings(
+                    |rpm| getter(&active_rotor.eval_point(rpm)) - ord_f * rpm / 60.0,
+                    0.0,
+                    search_max_rpm,
+                    320,
+                );
+                cand_rpms.extend(scanned);
+                cand_rpms.sort_by(|a, b| a.total_cmp(b));
+
+                // Deduplicate and verify exact frequency residual on THIS specific whirl branch!
+                for crit_rpm in cand_rpms {
+                    if crit_rpm <= 0.0 || crit_rpm > search_max_rpm {
+                        continue;
+                    }
+                    if critical_speeds.iter().any(|c| {
+                        c.mode_number == mode_num
+                            && c.whirl == whirl
+                            && c.excitation_order == order
+                            && (c.critical_rpm - crit_rpm).abs() < 0.5
+                    }) {
+                        continue;
+                    }
+                    let pt = active_rotor.eval_point(crit_rpm);
+                    let branch_hz = getter(&pt);
+                    let exc_hz = ord_f * crit_rpm / 60.0;
+                    let res_tol = (exc_hz * 1e-3).max(0.05);
+                    if (branch_hz - exc_hz).abs() <= res_tol {
+                        let sep_pct =
+                            ((crit_rpm - cfg.operating_rpm).abs() / cfg.operating_rpm) * 100.0;
+                        critical_speeds.push(CriticalSpeedCrossing {
+                            mode_number: mode_num,
+                            whirl,
+                            excitation_order: order,
+                            critical_rpm: crit_rpm,
+                            frequency_hz: exc_hz,
+                            separation_from_operating_pct: sep_pct,
+                        });
+                    }
                 }
             }
         }
     }
     critical_speeds.sort_by(|a, b| a.critical_rpm.total_cmp(&b.critical_rpm));
+
+    // Exact modal damping & synchronous 1X unbalance orbit response at operating_rpm
+    let zeta = cfg.bearing_damping_ratio;
+    let damp_root = (1.0 - zeta * zeta).max(1e-6).sqrt();
+    let logarithmic_decrement = (2.0 * PI * zeta) / damp_root;
+    let amplification_factor_q = (zeta > 1e-9).then_some(1.0 / (2.0 * zeta));
+    let damped_mode1_forward_hz = operating_point.mode1_forward_hz * damp_root;
+    let synchronous_orbit_amplitude_um = if cfg.residual_unbalance_g_mm > 0.0 {
+        // Use the most compliant stiffness axis (minor if anisotropic) for conservative orbit prediction
+        let f_ref_hz = anisotropic_minor_static_mode1_hz
+            .map(|f_min| f_min.min(operating_point.mode1_forward_hz))
+            .unwrap_or(operating_point.mode1_forward_hz)
+            .max(1e-6);
+        let r_freq = operating_point.sync_1x_hz / f_ref_hz;
+        let omega_op = 2.0 * PI * cfg.operating_rpm / 60.0;
+        let u_kg_m = cfg.residual_unbalance_g_mm * 1.0e-6; // g*mm -> kg*m
+        let k_eff_n_m = rotor_mass_kg * (2.0 * PI * f_ref_hz).powi(2);
+        let dyn_denom = ((1.0 - r_freq * r_freq).powi(2) + (2.0 * zeta * r_freq).powi(2))
+            .sqrt()
+            .max(1e-6);
+        let amp_m = (u_kg_m * omega_op * omega_op) / (k_eff_n_m * dyn_denom);
+        amp_m * 1.0e6 // m -> um
+    } else {
+        0.0
+    };
 
     let first_1x_forward_critical_rpm = critical_speeds
         .iter()
@@ -640,6 +754,12 @@ pub fn compute_campbell_diagram(
         search_max_rpm,
         verified_clearance_above_op_pct,
         min_separation_margin_pct: cfg.min_separation_margin_pct,
+        bearing_damping_ratio: zeta,
+        logarithmic_decrement,
+        amplification_factor_q,
+        damped_mode1_forward_hz,
+        anisotropic_minor_static_mode1_hz,
+        synchronous_orbit_amplitude_um,
         critical_speeds,
         speed_points,
         warnings,
@@ -756,10 +876,37 @@ mod tests {
         );
 
         // 6. Invalid RPM returns NotVerified (never Pass!)
-        let mut cfg_bad = cfg_coupled;
+        let mut cfg_bad = cfg_coupled.clone();
         cfg_bad.operating_rpm = -100.0;
         let rep_bad = compute_campbell_diagram(&mp, &inertia, density, &cfg_bad);
         assert_eq!(rep_bad.status, CampbellStatus::NotVerified);
         assert!(!rep_bad.passed);
+
+        // 7. V17 Damped & Anisotropic bearing model: exact sqrt(1-zeta^2), Q=1/(2*zeta), and sqrt(alpha_k) split
+        let mut cfg_aniso = cfg_coupled;
+        cfg_aniso.bearing_damping_ratio = 0.05;
+        cfg_aniso.bearing_anisotropy_ratio = 0.64; // sqrt(0.64) == 0.80 exact frequency ratio!
+        cfg_aniso.residual_unbalance_g_mm = 15.0;
+        let rep_aniso = compute_campbell_diagram(&mp, &inertia, density, &cfg_aniso);
+        assert!((rep_aniso.amplification_factor_q.unwrap() - 10.0).abs() < 1e-9);
+        assert!(
+            (rep_aniso.damped_mode1_forward_hz
+                - rep_aniso.operating_point.mode1_forward_hz * (1.0 - 0.05_f64.powi(2)).sqrt())
+            .abs()
+                < 1e-6
+        );
+        let f_minor = rep_aniso
+            .anisotropic_minor_static_mode1_hz
+            .expect("anisotropic minor static mode1");
+        assert!(
+            ((f_minor / rep_aniso.static_mode1_hz) - 0.80).abs() < 1e-4,
+            "Anisotropic stiffness ratio 0.64 must yield exact 0.80x static mode1 frequency: got {:.4}",
+            f_minor / rep_aniso.static_mode1_hz
+        );
+        assert!(rep_aniso.synchronous_orbit_amplitude_um > 0.0);
+        assert!(
+            rep_aniso.critical_speeds.len() > rep.critical_speeds.len(),
+            "Anisotropic bearing must reveal additional minor-axis split critical speeds"
+        );
     }
 }

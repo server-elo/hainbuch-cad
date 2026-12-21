@@ -2995,3 +2995,69 @@ fn transactional_sketch_solver_preserves_geometry_on_inconsistent_and_rejects_ze
     let huge: Vec<[f64; 3]> = (0..600).map(|i| [i as f64, 0.0, 0.0]).collect();
     assert!(sk3.add_spline(&huge, false, false).is_err());
 }
+
+#[test]
+fn minimal_conflict_core_isolates_exact_contradictory_pair_in_large_sketch() {
+    // Build a multi-segment healthy sketch (12 healthy constraints across 3 independent rectangles/segments)
+    // PLUS ONE pair of contradictory dimensions (cid 900: length = 40 vs cid 901: length = 65).
+    // MUS MUST strip all 12 healthy constraints and return ONLY [900, 901]!
+    let mut sk = Sketch2D::new();
+
+    // Segment 1 (target of the contradictory length pair)
+    let a0 = sk.add_point(0.0, 0.0, true);
+    let a1 = sk.add_point(40.0, 0.0, false);
+    let _l_a = sk.add_line(a0, a1, false);
+    sk.add_constraint(SketchConstraint::Horizontal {
+        id: 1,
+        a: a0,
+        b: a1,
+    });
+
+    // Healthy independent fully-constrained chain (constraints 2..13)
+    let mut prev_p = sk.add_point(0.0, 20.0, true);
+    let mut next_cid = 2u32;
+    for k in 0..6 {
+        let cur_p = sk.add_point((k + 1) as f64 * 15.0, 20.0, false);
+        let _seg = sk.add_line(prev_p, cur_p, false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: next_cid,
+            a: prev_p,
+            b: cur_p,
+        });
+        next_cid += 1;
+        sk.add_constraint(SketchConstraint::Distance {
+            id: next_cid,
+            a: prev_p,
+            b: cur_p,
+            value: 15.0,
+        });
+        next_cid += 1;
+        prev_p = cur_p;
+    }
+
+    // Consistent baseline -> MUS must be empty!
+    let mut ok_clone = sk.clone();
+    assert_eq!(ok_clone.solve().status, SolveStatus::UnderDefined);
+    assert!(sk.find_minimal_conflict_core().is_empty());
+
+    // Inject two mutually contradictory length dimensions on l_a
+    let cid_a = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: a0,
+        b: a1,
+        value: 40.0,
+    });
+    let cid_b = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: a0,
+        b: a1,
+        value: 65.0,
+    });
+
+    let mus = sk.find_minimal_conflict_core();
+    assert_eq!(
+        mus,
+        vec![cid_a, cid_b],
+        "MUS must pinpoint ONLY the exact 2 contradictory constraints [{cid_a}, {cid_b}], got {mus:?}"
+    );
+}

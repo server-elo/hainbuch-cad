@@ -5230,6 +5230,69 @@ impl Sketch2D {
         suggestions
     }
 
+    /// Computes an irreducible Minimal Unsatisfiable Subset (MUS) of conflicting constraints
+    /// via deletion-based conflict minimization: strips every constraint whose removal leaves
+    /// the sketch inconsistent, returning ONLY the minimal set of mutually contradictory
+    /// constraints (e.g. the exact 2–3 dimensions fighting each other inside a 40-constraint
+    /// sketch). Returns an empty `Vec` if the sketch is consistent.
+    pub fn find_minimal_conflict_core(&self) -> Vec<ConstraintId> {
+        if self.constraints.is_empty() {
+            return Vec::new();
+        }
+        let is_inconsistent = |rep: &SolveReport| -> bool {
+            matches!(
+                rep.status,
+                SolveStatus::Inconsistent | SolveStatus::NotConverged
+            ) || !rep.max_residual.is_finite()
+                || rep.max_residual > 1e-5
+                || !rep.conflicting_constraints.is_empty()
+        };
+
+        let mut base = self.clone();
+        let base_report = base.solve();
+        if !is_inconsistent(&base_report) {
+            return Vec::new();
+        }
+
+        // Order deletion attempts with non-conflicting constraints FIRST so healthy geometry
+        // constraints are stripped immediately, leaving the minimal contradictory core intact.
+        let mut try_order: Vec<ConstraintId> = Vec::with_capacity(self.constraints.len());
+        for c in &self.constraints {
+            if !base_report.conflicting_constraints.contains(&c.id()) {
+                try_order.push(c.id());
+            }
+        }
+        for c in &self.constraints {
+            if base_report.conflicting_constraints.contains(&c.id()) {
+                try_order.push(c.id());
+            }
+        }
+
+        let mut reduced = self.clone();
+
+        const MAX_MUS_PROBES: usize = 128;
+        let mut probes = 0usize;
+        for cid in try_order {
+            if probes >= MAX_MUS_PROBES {
+                break;
+            }
+            let mut trial = reduced.clone();
+            if !trial.remove_constraint(cid) {
+                continue;
+            }
+            probes += 1;
+            let rep = trial.solve();
+            if is_inconsistent(&rep) {
+                // Still inconsistent without `cid` -> `cid` is NOT needed for this conflict core.
+                reduced.remove_constraint(cid);
+            }
+        }
+
+        let mut core: Vec<ConstraintId> = reduced.constraints.iter().map(|c| c.id()).collect();
+        core.sort_unstable();
+        core
+    }
+
     /// All-or-nothing transactional sketch solve: evaluates on a clone and commits to `self`
     /// ONLY if the entire sketch converges cleanly with zero conflicts and finite residual <= 1e-6.
     /// Otherwise leaves `self` completely untouched and returns `Err(report)` with full diagnostics.

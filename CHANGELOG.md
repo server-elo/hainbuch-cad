@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.0.0] - 2026-12-21
+
+### Neu in v17.0.0 — Engineering Excellence & Deep Refinement (`bench34`, unverändert 36 MCP-Tools)
+- **Rotordynamik — Gedämpfte & Anisotrope Lagerung + Synchrone 1X-Orbit-Amplitude (`crates/hainbuch-core/src/rotordynamics.rs`, MCP `cad_modal_analysis`)**:
+  - Erweitert `CampbellConfig` (abwärtskompatibel über `#[serde(default)]`) um Lehrsches Dämpfungsmaß `bearing_damping_ratio`, Lager-Anisotropieverhältnis `bearing_anisotropy_ratio` (`k_minor / k_major`) und Restunwucht `residual_unbalance_g_mm`.
+  - Berechnet das exakte logarithmische Dekrement $\delta = 2\pi\zeta / \sqrt{1-\zeta^2}$, die Resonanzüberhöhung $Q = 1/(2\zeta)$, gedämpfte Eigenfrequenzen $f_d = f_n\sqrt{1-\zeta^2}$, aufgespaltene Nebenachsen-Resonanzen (`anisotropic_minor_static_mode1_hz`, inkl. kritischer Drehzahlen auf der weicheren Lagerachse) sowie die synchrone 1X-Orbit-Amplitude am Betriebspunkt (`synchronous_orbit_amplitude_um`).
+- **Spannkraft-Engine — Kontakt-Reihensteifigkeit, Futter-Aufweitung & DIN-6386-Messkurven-Kalibrierung (`crates/hainbuch-core/src/clamping.rs`, MCP `cad_tolerance_scan mode="clamping_curve"`)**:
+  - Ergänzt radiale Futter-Aufweitung (`chuck_radial_expansion_um`), Werkstück- und kombinierte Kontakt-Reihensteifigkeit (`workpiece_radial_stiffness_n_mm`, `series_radial_stiffness_n_mm`).
+  - Neue exakte Kleinste-Quadrate-Kalibrierung `calibrate_clamping_from_measurements(base_cfg, measured_rpm_force_n)` invertiert reale Prüfstandsmessungen (`F_r(n)`) über $F_r = F_0 - K_{\text{cf}}\omega^2$ zurück auf effektiven Kegel-Reibwert `calibrated_cone_friction_mu`, `calibrated_k_cf_n_s2` und `calibrated_config.segment_mass_kg` inkl. RMS-Fehler und Bestimmtheitsmaß $R^2$.
+- **Metrologie — 3D-AABB-BVH-Beschleunigung, ISO-5459-Bezugsausrichtung (Datum A+B) & ISO-14253-1-GUM-Guard-Band (`crates/hainbuch-core/src/metrology.rs`, MCP `cad_measure mode="cmm_compare"`)**:
+  - Ersetzt die lineare Dreieckssuche in der CMM-Punktwolkenprüfung durch eine exakte, allokationsfreie 3D-AABB-BVH (`CmmTriBvh`, bit-exakt `< 1e-12 mm` gegenüber Brute-Force bei logarithmischer Komplexität $O(N_{\text{pts}}\log N_{\text{tris}})$).
+  - Neue ISO-5459-Bezugsausrichtung `CmmAlignmentMode::DatumPlaneAndAxis(CmmDatumFrame)` (Primärbezug A Ebene + Sekundärbezug B Bohrungs-/Pilotachse per Kåsa-Kreisausgleich) sperrt 5 Freiheitsgrade streng auf Funktionsbezüge und deckt echten Rundlauf/Exzentrizität auf, den freies 6-DOF-Best-Fit-ICP maskieren würde.
+  - Vollständige ISO-14253-1-GUM-Entscheidungsregel (`probe_uncertainty_um`, `decision_zone: Iso14253Zone`) markiert Grenzfälle im Unsicherheits-Schutzband als `Indeterminate` / `NotVerified` statt falschem `Pass`.
+- **Engineering Evidence Graph — Freigabe-Policies, Manipulationsschutz & Physische Prüfstand-Validierung (`crates/hainbuch-core/src/evidence.rs`, MCP `cad_verify_engineering`)**:
+  - Neue `ValidationPolicy` (Presets `concept_design()`, `industrial_release()`, `safety_critical_production()`), `evaluate_policy(&policy) -> PolicyEvaluationReport`, kryptografische Integritätsprüfung `verify_certificate_integrity(&self) -> bool` (erkennt nachträgliche Änderungen an Status, Verdict, Unsicherheit oder `release_allowed`) sowie `record_physical_validation(...)` zum rückverfolgbaren Hochstufen einzelner Knoten auf `ValidationLevel::PhysicallyValidated` (bei Designänderungen automatisch re-invalidiert).
+- **Skizzierer — Minimal Unsatisfiable Subset (MUS) Konfliktlokalisierung (`crates/hainbuch-sketch/src/lib.rs`)**:
+  - Neue Methode `Sketch2D::find_minimal_conflict_core()` isoliert per deletionsbasierter Minimierung exakt die minimale widersprüchliche Zwangsbedingungsgruppe (z. B. genau 2 widersprüchliche Maße innerhalb großer Skizzen).
+- **OpenFOAM CFD — Kontinuitätsfehler- & Energiebilanz-Prüfung (`crates/hainbuch-core/src/openfoam.rs`)**:
+  - Parst `time step continuity errors : ... cumulative = ...` im Solver-Log (`final_continuity_error`, `continuity_ok`) und sperrt `Converged` strikt bei divergierendem Massenbilanzfehler (`|cumulative| > 1e-2` oder nicht-endlich), selbst wenn `SIMPLE solution converged` im Log steht; analytische KSS-Bilanz ergänzt explizite `energy_balance_error_rel` & `conservation_passed`.
+- **Spannmittel-Optimierer — Unsicherheits-robuste Eckpunkt-Auswahl (`crates/hainbuch-core/src/workholding.rs`)**:
+  - Bewertet Stage-2- und Stage-3-Kandidaten zusätzlich am gestörten Worst-Case-Betriebspunkt (`-5 %` Zugkraft-Druckabfall, `+10 K` Spindel-Temperaturspitze, untere Reibwertgrenze, `-0,15 mm` Fertigungsaufmaß) und integriert `worst_case_grip_sf` & `robustness_margin` direkt in die Pareto-Bewertung.
+- **Unified Command Engine über alle Clients (`crates/hainbuch-core/src/command_engine.rs`, `hainbuch-app`, `hainbuch-web`, `hainbuch-agent`)**:
+  - Warm-Cache-Ausführung `execute_domain_command_with_cache` jetzt einheitlich angebunden in Desktop (`DocumentController::apply_domain_command` + `delete_feature_checked_with_undo`), Web (`POST /api/command` mit CSRF/CORS/Dry-Run/Rollback-Schutz) und MCP (`cad_edit_feature` `rename|move|delete` mit deterministischem `command_receipt`), bei strikt unveränderten **36 MCP-Tools** und vollständigem Regressions-Benchmark `bench34_v17_engineering_excellence_refinement`.
+
+---
+
 ## [v16.0.0] - 2026-12-21
 
 ### Neu in v16.0.0 — Engineering Trust: Engineering Evidence Graph, Unabhängiges Validierungslabor, Geometrie-Regressionskorpus, Unified Command Engine, Multi-Fidelity Spannmittel-Optimierung & Gehärtete CI/Release-Gates (`bench33`)

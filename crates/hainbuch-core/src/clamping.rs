@@ -202,6 +202,9 @@ pub struct ClampingSpeedPoint {
     pub transmittable_axial_force_n: f64,
     pub workpiece_outer_collapse_um: f64,
     pub workpiece_bore_collapse_um: f64,
+    /// Radial elastic expansion of the chuck body under radial clamping load (`F_r / k_chuck`) in `µm`.
+    #[serde(default)]
+    pub chuck_radial_expansion_um: f64,
     pub workpiece_max_hoop_stress_mpa: f64,
     pub workpiece_von_mises_mpa: f64,
     pub grip_safety_factor: f64,
@@ -248,6 +251,12 @@ pub struct ClampingAnalysisReport {
     pub wedge_efficiency_pct: f64,
     pub is_self_locking: bool,
     pub static_radial_force_n: f64,
+    /// Workpiece radial outer-wall stiffness `k_wp = 1 / C_wp` from Lamé elasticity in `N/mm`.
+    #[serde(default)]
+    pub workpiece_radial_stiffness_n_mm: f64,
+    /// Coupled chuck + workpiece series radial stiffness `k_eff = (k_chuck * k_wp) / (k_chuck + k_wp)` in `N/mm`.
+    #[serde(default)]
+    pub series_radial_stiffness_n_mm: f64,
     pub thermal_radial_shift_n: f64,
     pub thermal_radial_interference_um: f64,
     pub operating_point: ClampingSpeedPoint,
@@ -453,6 +462,8 @@ pub fn analyze_clamping_system(
     // p_o = F_r / (2*pi*b*L), |u_r(b)| = (p_o * b / E) * lame_outer_factor = F_r * lame_outer_factor / (2*pi*L*E)
     let c_wp_mm_per_n = lame_outer_factor / (2.0 * PI * cfg.clamping_length_mm * e_wp);
     let c_chuck_mm_per_n = 1.0 / cfg.chuck_radial_stiffness_n_mm;
+    let workpiece_radial_stiffness_n_mm = 1.0 / c_wp_mm_per_n.max(1e-12);
+    let series_radial_stiffness_n_mm = 1.0 / (c_wp_mm_per_n + c_chuck_mm_per_n).max(1e-12);
 
     // 3. Differential thermal expansion shift
     let alpha_wp = cfg.workpiece_material.thermal_expansion_per_k();
@@ -555,6 +566,7 @@ pub fn analyze_clamping_system(
             transmittable_axial_force_n,
             workpiece_outer_collapse_um: outer_collapse_mm * 1_000.0,
             workpiece_bore_collapse_um: bore_collapse_mm * 1_000.0,
+            chuck_radial_expansion_um: effective_radial_force_n * c_chuck_mm_per_n * 1_000.0,
             workpiece_max_hoop_stress_mpa: max_hoop_stress_mpa,
             workpiece_von_mises_mpa: von_mises_mpa,
             grip_safety_factor,
@@ -733,6 +745,8 @@ pub fn analyze_clamping_system(
         wedge_efficiency_pct,
         is_self_locking,
         static_radial_force_n,
+        workpiece_radial_stiffness_n_mm,
+        series_radial_stiffness_n_mm,
         thermal_radial_shift_n,
         thermal_radial_interference_um,
         operating_point,
@@ -749,6 +763,138 @@ pub fn analyze_clamping_system(
         clamping_force_loss_at_op_pct,
         speed_curve,
         warnings,
+        summary_de,
+    })
+}
+
+/// Result of calibrating the analytical clamping model against physical DIN 6386 clamping-force
+/// gauge measurements `(rpm_i, measured_radial_force_n_i)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClampingCalibrationReport {
+    pub sample_count: usize,
+    pub calibrated_static_radial_force_n: f64,
+    pub calibrated_cone_friction_mu: f64,
+    pub calibrated_k_cf_n_s2: f64,
+    pub rms_fit_error_n: f64,
+    pub max_fit_error_pct: f64,
+    pub r_squared: f64,
+    pub calibrated_config: ClampingSystemConfig,
+    pub summary_de: String,
+}
+
+/// Calibrates `cone_friction_mu` (and dynamic centrifugal coefficient `k_cf` / `segment_mass_kg`
+/// when `>= 2` distinct speeds are provided) directly from measured shop-floor clamping-force
+/// gauge readings `[(rpm, radial_force_n)]` via exact linear least-squares on `F_r = F_0 - K_cf * omega^2`.
+pub fn calibrate_clamping_from_measurements(
+    base_cfg: &ClampingSystemConfig,
+    measured_rpm_force_n: &[(f64, f64)],
+) -> Result<ClampingCalibrationReport, String> {
+    if measured_rpm_force_n.is_empty() {
+        return Err("Mindestens ein Messpunkt (rpm, radial_force_n) erforderlich.".into());
+    }
+    for &(rpm, force_n) in measured_rpm_force_n {
+        if !rpm.is_finite() || rpm < 0.0 || !force_n.is_finite() || force_n <= 0.0 {
+            return Err(
+                "Alle Messpunkte muessen endliche Drehzahl >= 0 rpm und Spannkraft > 0 N besitzen."
+                    .into(),
+            );
+        }
+    }
+    let effective_axial_n = (base_cfg.axial_draw_force_n - base_cfg.collet_return_force_n).max(0.0);
+    if effective_axial_n <= 1e-6 {
+        return Err(
+            "Effektive Zugkraft (axial_draw_force_n - collet_return_force_n) muss > 0 sein.".into(),
+        );
+    }
+
+    // Regress y = F_r against x = omega^2: y = a - b * x (where a = F_0, b = K_cf)
+    let pts: Vec<(f64, f64)> = measured_rpm_force_n
+        .iter()
+        .map(|&(rpm, f)| {
+            let omega = 2.0 * PI * rpm / 60.0;
+            (omega * omega, f)
+        })
+        .collect();
+    let n = pts.len() as f64;
+    let mean_x = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let mean_y = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+
+    let default_k_cf = (base_cfg.segment_count as f64)
+        * base_cfg.segment_mass_kg
+        * (base_cfg.segment_cg_radius_mm * 1.0e-3);
+    let (f0_fit, k_cf_fit) = if pts.len() >= 2 && sxx > 1e-6 {
+        let k_cf = (-sxy / sxx).max(0.0);
+        let f0 = (mean_y + k_cf * mean_x).max(1.0);
+        (f0, k_cf)
+    } else {
+        let f0 = (mean_y + default_k_cf * mean_x).max(1.0);
+        (f0, default_k_cf)
+    };
+
+    // Invert static wedge relation: ratio = F_0 / F_ax_eff = 1/tan(alpha + rho_c) - mu_guide
+    let ratio = f0_fit / effective_axial_n;
+    let inv_tan = ratio + base_cfg.guide_friction_mu;
+    if inv_tan <= 1e-6 {
+        return Err(
+            "Kalibrierte Spannkraft ist nicht mit Keilgeometrie und Fuehrungsreibung vereinbar."
+                .into(),
+        );
+    }
+    let alpha_rad = base_cfg.cone_half_angle_deg.to_radians();
+    let rho_cone = (1.0 / inv_tan).atan() - alpha_rad;
+    let mu_cone_cal = rho_cone.tan().clamp(0.0, 1.2);
+
+    // Evaluate fit residuals and R^2
+    let mut ss_res = 0.0_f64;
+    let mut ss_tot = 0.0_f64;
+    let mut max_err_pct = 0.0_f64;
+    for &(x, y) in &pts {
+        let y_hat = (f0_fit - k_cf_fit * x).max(0.0);
+        let err = (y - y_hat).abs();
+        ss_res += err * err;
+        ss_tot += (y - mean_y).powi(2);
+        max_err_pct = max_err_pct.max((err / y.max(1e-6)) * 100.0);
+    }
+    let rms_fit_error_n = (ss_res / n).sqrt();
+    let r_squared = if ss_tot > 1e-9 {
+        (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let mut calibrated_config = base_cfg.clone();
+    calibrated_config.cone_friction_mu = mu_cone_cal;
+    if pts.len() >= 2
+        && sxx > 1e-6
+        && base_cfg.segment_count > 0
+        && base_cfg.segment_cg_radius_mm > 1e-3
+    {
+        calibrated_config.segment_mass_kg =
+            k_cf_fit / ((base_cfg.segment_count as f64) * (base_cfg.segment_cg_radius_mm * 1.0e-3));
+    }
+
+    let summary_de = format!(
+        "Kalibriert aus {} Messpunkten: mu_Kegel={:.4}, F_r(0)={:.1} kN, K_cf={:.4} N*s^2, RMS={:.1} N (max {:.2}%, R^2={:.4}).",
+        pts.len(),
+        mu_cone_cal,
+        f0_fit / 1_000.0,
+        k_cf_fit,
+        rms_fit_error_n,
+        max_err_pct,
+        r_squared,
+    );
+
+    Ok(ClampingCalibrationReport {
+        sample_count: pts.len(),
+        calibrated_static_radial_force_n: f0_fit,
+        calibrated_cone_friction_mu: mu_cone_cal,
+        calibrated_k_cf_n_s2: k_cf_fit,
+        rms_fit_error_n,
+        max_fit_error_pct: max_err_pct,
+        r_squared,
+        calibrated_config,
         summary_de,
     })
 }
@@ -830,5 +976,48 @@ mod tests {
         bad.workpiece_id_mm = 0.0;
         bad.axial_draw_force_n = f64::NAN;
         assert!(analyze_clamping_system(&bad).is_err());
+
+        // 4. V17 Measured clamping-force curve calibration recovers exact ground-truth mu_cone & K_cf
+        let true_cfg = ClampingSystemConfig {
+            axial_draw_force_n: 42_000.0,
+            cone_half_angle_deg: 15.0,
+            cone_friction_mu: 0.145,
+            guide_friction_mu: 0.08,
+            segment_count: 3,
+            segment_mass_kg: 0.42,
+            segment_cg_radius_mm: 38.0,
+            delta_temp_c: 0.0,
+            ..ClampingSystemConfig::default()
+        };
+        let true_rep = analyze_clamping_system(&true_cfg).expect("ground truth");
+        assert!(true_rep.series_radial_stiffness_n_mm > 0.0);
+        assert!(true_rep.series_radial_stiffness_n_mm < true_rep.workpiece_radial_stiffness_n_mm);
+        assert!(true_rep.operating_point.chuck_radial_expansion_um > 0.0);
+
+        let samples: Vec<(f64, f64)> = [0.0, 3_000.0, 6_000.0, 9_000.0]
+            .into_iter()
+            .map(|rpm| {
+                let mut c = true_cfg.clone();
+                c.operating_rpm = rpm;
+                let r = analyze_clamping_system(&c).unwrap();
+                (rpm, r.operating_point.effective_radial_force_n)
+            })
+            .collect();
+        let mut uncalibrated = true_cfg.clone();
+        uncalibrated.cone_friction_mu = 0.09; // wrong initial guess
+        uncalibrated.segment_mass_kg = 0.25; // wrong initial guess
+        let cal = calibrate_clamping_from_measurements(&uncalibrated, &samples)
+            .expect("calibration must converge");
+        assert!(
+            (cal.calibrated_cone_friction_mu - 0.145).abs() < 1e-4,
+            "Calibrated mu_cone mismatch: {:.5} vs 0.145",
+            cal.calibrated_cone_friction_mu
+        );
+        assert!(
+            (cal.calibrated_config.segment_mass_kg - 0.42).abs() < 1e-4,
+            "Calibrated segment mass mismatch: {:.5} vs 0.42",
+            cal.calibrated_config.segment_mass_kg
+        );
+        assert!(cal.rms_fit_error_n < 1e-3 && cal.r_squared > 0.999999);
     }
 }

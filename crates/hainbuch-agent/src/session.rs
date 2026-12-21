@@ -3721,6 +3721,89 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        // Route rename/move/delete directly through the unified hainbuch_core::command_engine
+        // (shared identically with Desktop & Web /api/command) for consistent validation & receipts.
+        if matches!(action, "rename" | "move" | "delete") {
+            let cmd = match action {
+                "rename" => {
+                    let Some(new_name) = args.get("name").and_then(|v| v.as_str()) else {
+                        return ToolResult::err(
+                            "rename requires 'name'",
+                            json!({ "rolled_back": true }),
+                        );
+                    };
+                    hainbuch_core::command_engine::DomainCommand::RenameFeature {
+                        feature_id: fid,
+                        new_name: new_name.to_string(),
+                    }
+                }
+                "move" => {
+                    let Some(target_index) = args
+                        .get("target_index")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n <= 100_000)
+                        .map(|n| n as usize)
+                    else {
+                        return ToolResult::err(
+                            "move requires integer 'target_index' in 0..=100000",
+                            json!({ "rolled_back": true }),
+                        );
+                    };
+                    hainbuch_core::command_engine::DomainCommand::MoveFeature {
+                        feature_id: fid,
+                        target_index,
+                    }
+                }
+                _ => {
+                    hainbuch_core::command_engine::DomainCommand::DeleteFeature { feature_id: fid }
+                }
+            };
+            let prev_doc = self.doc.clone();
+            let opts = hainbuch_core::command_engine::CommandExecutionOptions {
+                dry_run,
+                auto_rollback_on_error: auto_rollback,
+                deflection_mm: self.deflection,
+            };
+            let mut dry_cache = RebuildCache::default();
+            let cache_ref = if dry_run {
+                &mut dry_cache
+            } else {
+                &mut self.cache
+            };
+            return match hainbuch_core::command_engine::execute_domain_command_with_cache(
+                &mut self.doc,
+                cache_ref,
+                &cmd,
+                &opts,
+            ) {
+                Ok((receipt, build_out)) => {
+                    let mass_props_json = Self::mass_props_json(&build_out);
+                    let diagnostics_json = Self::diagnostics_json(&build_out);
+                    if receipt.committed {
+                        self.history.push(prev_doc);
+                        self.last_build = build_out;
+                    }
+                    ToolResult::ok(json!({
+                        "ok": receipt.error_count == 0,
+                        "dry_run": receipt.dry_run,
+                        "committed": receipt.committed,
+                        "feature_id": Some(fid),
+                        "extra": {
+                            "action": action,
+                            "cascaded_feature_ids": Vec::<FeatureId>::new(),
+                        },
+                        "command_receipt": receipt,
+                        "mass_properties": mass_props_json,
+                        "diagnostics": diagnostics_json,
+                    }))
+                }
+                Err(cmd_err) => {
+                    self.cache.clear();
+                    ToolResult::err(cmd_err.to_string(), json!({ "rolled_back": true }))
+                }
+            };
+        }
+
         let args_cloned = args.clone();
         let action_str = action.to_string();
 
@@ -5001,12 +5084,36 @@ impl AgentSession {
                     .get("max_icp_iters")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(25) as usize;
-                let rep = hainbuch_core::metrology::inspect_cmm_point_cloud(
+                let probe_uncertainty_um = args
+                    .get("probe_uncertainty_um")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let alignment_mode = match args.get("datum_frame") {
+                    Some(df_val) if !df_val.is_null() => {
+                        match serde_json::from_value::<hainbuch_core::metrology::CmmDatumFrame>(
+                            df_val.clone(),
+                        ) {
+                            Ok(df) => {
+                                hainbuch_core::metrology::CmmAlignmentMode::DatumPlaneAndAxis(df)
+                            }
+                            Err(e) => {
+                                return ToolResult::err(
+                                    format!("Invalid 'datum_frame': {e}"),
+                                    json!({}),
+                                );
+                            }
+                        }
+                    }
+                    _ if align_best_fit => hainbuch_core::metrology::CmmAlignmentMode::BestFitIcp,
+                    _ => hainbuch_core::metrology::CmmAlignmentMode::FixedNominal,
+                };
+                let rep = hainbuch_core::metrology::inspect_cmm_point_cloud_with_options(
                     mesh,
                     &pts,
                     profile_tol_mm,
-                    align_best_fit,
+                    &alignment_mode,
                     max_icp_iters,
+                    probe_uncertainty_um,
                 );
                 let mut payload = serde_json::to_value(&rep).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
@@ -7890,6 +7997,18 @@ impl AgentSession {
             {
                 ccfg.min_separation_margin_pct = v;
             }
+            if let Some(v) = args.get("bearing_damping_ratio").and_then(|v| v.as_f64()) {
+                ccfg.bearing_damping_ratio = v;
+            }
+            if let Some(v) = args
+                .get("bearing_anisotropy_ratio")
+                .and_then(|v| v.as_f64())
+            {
+                ccfg.bearing_anisotropy_ratio = v;
+            }
+            if let Some(v) = args.get("residual_unbalance_g_mm").and_then(|v| v.as_f64()) {
+                ccfg.residual_unbalance_g_mm = v;
+            }
             let inertia = solid.inertia_tensor();
             Some(hainbuch_core::rotordynamics::compute_campbell_diagram(
                 &self.last_build.mass_props,
@@ -9010,13 +9129,41 @@ impl AgentSession {
         } else {
             None
         };
+        let validation_policy_name = args
+            .get("validation_policy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let policy_evaluation = match (&evidence_graph, validation_policy_name.as_deref()) {
+            (Some(eg), Some("concept_design")) => Some(
+                eg.evaluate_policy(&hainbuch_core::evidence::ValidationPolicy::concept_design()),
+            ),
+            (Some(eg), Some("industrial_release")) => {
+                Some(eg.evaluate_policy(
+                    &hainbuch_core::evidence::ValidationPolicy::industrial_release(),
+                ))
+            }
+            (Some(eg), Some("safety_critical_production")) => Some(eg.evaluate_policy(
+                &hainbuch_core::evidence::ValidationPolicy::safety_critical_production(),
+            )),
+            (Some(_), Some(other)) => {
+                return ToolResult::err(
+                    format!(
+                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production)"
+                    ),
+                    json!({}),
+                );
+            }
+            _ => None,
+        };
         let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
         let evidence_ok = evidence_graph.as_ref().is_none_or(|g| g.release_allowed);
+        let policy_ok = policy_evaluation.as_ref().is_none_or(|p| p.compliant);
         let passed = matches!(
             report.verdict,
             hainbuch_core::verify::CheckStatus::Pass | hainbuch_core::verify::CheckStatus::Warn
         ) && coupled_ok
-            && evidence_ok;
+            && evidence_ok
+            && policy_ok;
         let mut payload = serde_json::to_value(&report).unwrap_or_default();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ok".into(), json!(passed));
@@ -9030,6 +9177,12 @@ impl AgentSession {
                 obj.insert(
                     "evidence_graph".into(),
                     serde_json::to_value(&eg).unwrap_or_default(),
+                );
+            }
+            if let Some(pe) = policy_evaluation {
+                obj.insert(
+                    "policy_evaluation".into(),
+                    serde_json::to_value(&pe).unwrap_or_default(),
                 );
             }
         }
@@ -9136,12 +9289,42 @@ impl AgentSession {
             {
                 ccfg.friction_uncertainty_pct = v;
             }
+            let calibration_report = match args.get("measured_rpm_force_n") {
+                Some(arr_val) if !arr_val.is_null() => {
+                    let pts: Vec<(f64, f64)> = match serde_json::from_value(arr_val.clone()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Invalid 'measured_rpm_force_n' (expected [[rpm, force_n], ...]): {e}"),
+                                json!({ "mode": "clamping_curve" }),
+                            );
+                        }
+                    };
+                    match hainbuch_core::clamping::calibrate_clamping_from_measurements(&ccfg, &pts)
+                    {
+                        Ok(cal) => {
+                            ccfg = cal.calibrated_config.clone();
+                            Some(cal)
+                        }
+                        Err(e) => {
+                            return ToolResult::err(e, json!({ "mode": "clamping_curve" }));
+                        }
+                    }
+                }
+                _ => None,
+            };
             return match hainbuch_core::clamping::analyze_clamping_system(&ccfg) {
                 Ok(rep) => {
                     let mut payload = serde_json::to_value(&rep).unwrap_or_default();
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("ok".into(), json!(true));
                         obj.insert("mode".into(), json!("clamping_curve"));
+                        if let Some(cal) = calibration_report {
+                            obj.insert(
+                                "calibration".into(),
+                                serde_json::to_value(&cal).unwrap_or_default(),
+                            );
+                        }
                     }
                     ToolResult::ok(payload)
                 }

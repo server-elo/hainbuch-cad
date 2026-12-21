@@ -7,7 +7,7 @@
 
 use crate::dag::DependencyGraph;
 use crate::document::PartDocument;
-use crate::eval::{RebuildOutput, Severity};
+use crate::eval::{RebuildCache, RebuildOutput, Severity};
 use crate::evidence::ContentHash;
 use crate::{FeatureId, MaterialKind};
 use serde::{Deserialize, Serialize};
@@ -291,10 +291,12 @@ fn apply_single_command(
     }
 }
 
-/// Executes a [`DomainCommand`] transactionally on `doc` with deterministic validation,
-/// rebuild verification, optional `dry_run`, and automatic atomic rollback on error.
-pub fn execute_domain_command(
+/// Executes a [`DomainCommand`] transactionally on `doc` using a reusable incremental
+/// [`RebuildCache`] for warm-rebuild speed, with deterministic validation, optional `dry_run`,
+/// and automatic atomic rollback on error.
+pub fn execute_domain_command_with_cache(
     doc: &mut PartDocument,
+    cache: &mut RebuildCache,
     cmd: &DomainCommand,
     opts: &CommandExecutionOptions,
 ) -> Result<(CommandReceipt, RebuildOutput), CommandError> {
@@ -308,7 +310,7 @@ pub fn execute_domain_command(
     let mut candidate = doc.clone();
 
     let summary = apply_single_command(&mut candidate, cmd)?;
-    let build = candidate.rebuild(opts.deflection_mm);
+    let build = candidate.rebuild_incremental(cache, opts.deflection_mm);
 
     let errors: Vec<String> = build
         .diagnostics
@@ -349,6 +351,17 @@ pub fn execute_domain_command(
         diagnostics,
     };
     Ok((receipt, build))
+}
+
+/// Executes a [`DomainCommand`] transactionally on `doc` with deterministic validation,
+/// rebuild verification, optional `dry_run`, and automatic atomic rollback on error.
+pub fn execute_domain_command(
+    doc: &mut PartDocument,
+    cmd: &DomainCommand,
+    opts: &CommandExecutionOptions,
+) -> Result<(CommandReceipt, RebuildOutput), CommandError> {
+    let mut cache = RebuildCache::default();
+    execute_domain_command_with_cache(doc, &mut cache, cmd, opts)
 }
 
 #[cfg(test)]
