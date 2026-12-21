@@ -767,24 +767,66 @@ pub fn analyze_clamping_system(
     })
 }
 
+/// Explicit calibration quality & physical-validity classification for measured clamping curves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CalibrationStatus {
+    /// Full calibration (`>= 2` distinct speeds): both cone friction `mu` and centrifugal `K_cf`
+    /// identified and reproduced cleanly by the physical clamping model.
+    Full,
+    /// Partial calibration (single speed): static cone friction `mu` identified while `K_cf`
+    /// stays at the base configuration assumption.
+    Partial,
+    /// Insufficient valid measurement points to fit the model.
+    #[default]
+    InsufficientData,
+    /// Measurements violate physical clamping laws (e.g. force rising with RPM, implied negative
+    /// friction above frictionless wedge limit, or clamped physical model fails to fit data).
+    PhysicallyInvalid,
+}
+
 /// Result of calibrating the analytical clamping model against physical DIN 6386 clamping-force
 /// gauge measurements `(rpm_i, measured_radial_force_n_i)`.
+///
+/// Fit residuals (`rms_fit_error_n`, `max_fit_error_pct`, `r_squared`) are ALWAYS computed by
+/// re-evaluating the returned `calibrated_config` through [`analyze_clamping_system`], never from
+/// an unclamped linear proxy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClampingCalibrationReport {
+    #[serde(default)]
+    pub status: CalibrationStatus,
+    #[serde(default)]
+    pub accepted: bool,
     pub sample_count: usize,
+    #[serde(default)]
+    pub distinct_speed_count: usize,
     pub calibrated_static_radial_force_n: f64,
     pub calibrated_cone_friction_mu: f64,
+    /// Estimated 1-sigma parameter uncertainty on `calibrated_cone_friction_mu` (`None` if `dof <= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mu_uncertainty: Option<f64>,
     pub calibrated_k_cf_n_s2: f64,
+    /// Estimated 1-sigma parameter uncertainty on `calibrated_k_cf_n_s2` (`None` if `dof <= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_cf_uncertainty: Option<f64>,
+    /// True RMS error (N) between measured forces and actual [`analyze_clamping_system`] predictions.
     pub rms_fit_error_n: f64,
+    /// True max relative error (%) between measured forces and actual [`analyze_clamping_system`] predictions.
     pub max_fit_error_pct: f64,
-    pub r_squared: f64,
+    /// Coefficient of determination `R^2` against actual physical model predictions (`None` when
+    /// measured forces have zero variance — never fabricated as `1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_squared: Option<f64>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub calibrated_config: ClampingSystemConfig,
     pub summary_de: String,
 }
 
 /// Calibrates `cone_friction_mu` (and dynamic centrifugal coefficient `k_cf` / `segment_mass_kg`
 /// when `>= 2` distinct speeds are provided) directly from measured shop-floor clamping-force
-/// gauge readings `[(rpm, radial_force_n)]` via exact linear least-squares on `F_r = F_0 - K_cf * omega^2`.
+/// gauge readings `[(rpm, radial_force_n)]` via linear least-squares on `F_r = F_0 - K_cf * omega^2`,
+/// followed by mandatory re-evaluation of the returned physical [`ClampingSystemConfig`] through
+/// [`analyze_clamping_system`].
 pub fn calibrate_clamping_from_measurements(
     base_cfg: &ClampingSystemConfig,
     measured_rpm_force_n: &[(f64, f64)],
@@ -807,67 +849,101 @@ pub fn calibrate_clamping_from_measurements(
         );
     }
 
-    // Regress y = F_r against x = omega^2: y = a - b * x (where a = F_0, b = K_cf)
-    let pts: Vec<(f64, f64)> = measured_rpm_force_n
+    // Account for deterministic thermal interference shift from base_cfg so static wedge inversion
+    // matches `analyze_clamping_system` even when `delta_temp_c != 0`.
+    let base_thermal_shift_n = analyze_clamping_system(base_cfg)
+        .map(|r| r.thermal_radial_shift_n)
+        .unwrap_or(0.0);
+
+    // Count distinct speed stations (tolerance 1e-3 rpm)
+    let mut distinct_rpms: Vec<f64> = Vec::new();
+    for &(rpm, _) in measured_rpm_force_n {
+        if !distinct_rpms.iter().any(|&r| (r - rpm).abs() <= 1e-3) {
+            distinct_rpms.push(rpm);
+        }
+    }
+    let distinct_speed_count = distinct_rpms.len();
+
+    // Regress y = F_r against x = omega^2: y = a - b * x (where a = F_0_total, b = K_cf)
+    let pts: Vec<(f64, f64, f64)> = measured_rpm_force_n
         .iter()
         .map(|&(rpm, f)| {
             let omega = 2.0 * PI * rpm / 60.0;
-            (omega * omega, f)
+            (rpm, omega * omega, f)
         })
         .collect();
     let n = pts.len() as f64;
-    let mean_x = pts.iter().map(|p| p.0).sum::<f64>() / n;
-    let mean_y = pts.iter().map(|p| p.1).sum::<f64>() / n;
-    let sxx: f64 = pts.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
-    let sxy: f64 = pts.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+    let mean_x = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let mean_y = pts.iter().map(|p| p.2).sum::<f64>() / n;
+    let sxx: f64 = pts.iter().map(|p| (p.1 - mean_x).powi(2)).sum();
+    let sxy: f64 = pts.iter().map(|p| (p.1 - mean_x) * (p.2 - mean_y)).sum();
 
     let default_k_cf = (base_cfg.segment_count as f64)
         * base_cfg.segment_mass_kg
         * (base_cfg.segment_cg_radius_mm * 1.0e-3);
-    let (f0_fit, k_cf_fit) = if pts.len() >= 2 && sxx > 1e-6 {
-        let k_cf = (-sxy / sxx).max(0.0);
-        let f0 = (mean_y + k_cf * mean_x).max(1.0);
-        (f0, k_cf)
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut physically_invalid = false;
+
+    let (f0_total_fit, k_cf_fit) = if distinct_speed_count >= 2 && sxx > 1e-6 {
+        let raw_k_cf = -sxy / sxx;
+        if !raw_k_cf.is_finite() || raw_k_cf < -1e-6 {
+            physically_invalid = true;
+            warnings.push(format!(
+                "Physikalisch unzulaessige Kraftkurve: Spannkraft steigt ueber Drehzahl (K_cf_roh={raw_k_cf:.5} N*s^2 < 0)."
+            ));
+            let k_cf_clamped = 0.0;
+            (mean_y.max(1.0), k_cf_clamped)
+        } else {
+            let k_cf = raw_k_cf.max(0.0);
+            let f0 = (mean_y + k_cf * mean_x).max(1.0);
+            (f0, k_cf)
+        }
     } else {
+        warnings.push(
+            "Teilkalibrierung (nur 1 Drehzahlstufe): Fliehkraftkoeffizient K_cf bleibt auf Basis-Konfiguration (mindestens 2 Drehzahlen fuer Vollkalibrierung erforderlich)."
+                .into(),
+        );
         let f0 = (mean_y + default_k_cf * mean_x).max(1.0);
         (f0, default_k_cf)
     };
 
-    // Invert static wedge relation: ratio = F_0 / F_ax_eff = 1/tan(alpha + rho_c) - mu_guide
-    let ratio = f0_fit / effective_axial_n;
+    // Invert static wedge relation after removing thermal interference shift:
+    // F_0_wedge / F_ax_eff = 1/tan(alpha + rho_c) - mu_guide
+    let f0_wedge_fit = f0_total_fit - base_thermal_shift_n;
+    let ratio = f0_wedge_fit / effective_axial_n;
     let inv_tan = ratio + base_cfg.guide_friction_mu;
-    if inv_tan <= 1e-6 {
-        return Err(
-            "Kalibrierte Spannkraft ist nicht mit Keilgeometrie und Fuehrungsreibung vereinbar."
+    let alpha_rad = base_cfg.cone_half_angle_deg.to_radians();
+    let mu_cone_cal = if !inv_tan.is_finite() || inv_tan <= 1e-6 {
+        physically_invalid = true;
+        warnings.push(
+            "Implizierte statische Spannkraft ist nicht mit Keilwinkel und Fuehrungsreibung vereinbar."
                 .into(),
         );
-    }
-    let alpha_rad = base_cfg.cone_half_angle_deg.to_radians();
-    let rho_cone = (1.0 / inv_tan).atan() - alpha_rad;
-    let mu_cone_cal = rho_cone.tan().clamp(0.0, 1.2);
-
-    // Evaluate fit residuals and R^2
-    let mut ss_res = 0.0_f64;
-    let mut ss_tot = 0.0_f64;
-    let mut max_err_pct = 0.0_f64;
-    for &(x, y) in &pts {
-        let y_hat = (f0_fit - k_cf_fit * x).max(0.0);
-        let err = (y - y_hat).abs();
-        ss_res += err * err;
-        ss_tot += (y - mean_y).powi(2);
-        max_err_pct = max_err_pct.max((err / y.max(1e-6)) * 100.0);
-    }
-    let rms_fit_error_n = (ss_res / n).sqrt();
-    let r_squared = if ss_tot > 1e-9 {
-        (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
+        1.2
     } else {
-        1.0
+        let rho_cone = (1.0 / inv_tan).atan() - alpha_rad;
+        let raw_mu = rho_cone.tan();
+        if !raw_mu.is_finite() || raw_mu < -1e-4 || raw_mu > 1.2 {
+            physically_invalid = true;
+            warnings.push(format!(
+                "Implizierter Kegel-Reibwert mu_roh={raw_mu:.4} ausserhalb physikalischer Grenzen [0.0, 1.2] (auf gueltigen Bereich begrenzt)."
+            ));
+        }
+        if raw_mu.is_finite() {
+            raw_mu.clamp(0.0, 1.2)
+        } else {
+            1.2
+        }
     };
 
+    // Construct physical calibrated_config and RE-EVALUATE EVERY measured RPM through the REAL
+    // `analyze_clamping_system()` model so fit residuals & R^2 ALWAYS reflect true physical output!
     let mut calibrated_config = base_cfg.clone();
     calibrated_config.cone_friction_mu = mu_cone_cal;
-    if pts.len() >= 2
+    if distinct_speed_count >= 2
         && sxx > 1e-6
+        && !physically_invalid
         && base_cfg.segment_count > 0
         && base_cfg.segment_cg_radius_mm > 1e-3
     {
@@ -875,25 +951,122 @@ pub fn calibrate_clamping_from_measurements(
             k_cf_fit / ((base_cfg.segment_count as f64) * (base_cfg.segment_cg_radius_mm * 1.0e-3));
     }
 
+    let mut ss_res_actual = 0.0_f64;
+    let mut ss_tot = 0.0_f64;
+    let mut max_err_pct = 0.0_f64;
+    let mut actual_static_force_n = f0_total_fit;
+    let mut actual_k_cf_n_s2 = k_cf_fit;
+
+    // Query static (0 rpm) physical model once for accurate reported static radial force & k_cf
+    {
+        let mut c0 = calibrated_config.clone();
+        c0.operating_rpm = 0.0;
+        c0.max_rpm = c0.max_rpm.max(1_000.0);
+        if let Ok(r0) = analyze_clamping_system(&c0) {
+            actual_static_force_n = r0.operating_point.effective_radial_force_n;
+            actual_k_cf_n_s2 = (calibrated_config.segment_count as f64)
+                * calibrated_config.segment_mass_kg
+                * (calibrated_config.segment_cg_radius_mm * 1.0e-3);
+        }
+    }
+
+    for &(rpm, _x, y_meas) in &pts {
+        let mut eval_cfg = calibrated_config.clone();
+        eval_cfg.operating_rpm = rpm;
+        eval_cfg.max_rpm = eval_cfg.max_rpm.max(rpm).max(100.0);
+        let y_hat_actual = match analyze_clamping_system(&eval_cfg) {
+            Ok(rep) => rep.operating_point.effective_radial_force_n,
+            Err(e) => {
+                physically_invalid = true;
+                warnings.push(format!(
+                    "Physikalische Nachpruefung bei {rpm:.0} rpm fehlgeschlagen: {e}"
+                ));
+                0.0
+            }
+        };
+        let err = (y_meas - y_hat_actual).abs();
+        ss_res_actual += err * err;
+        ss_tot += (y_meas - mean_y).powi(2);
+        max_err_pct = max_err_pct.max((err / y_meas.max(1e-6)) * 100.0);
+    }
+
+    let rms_fit_error_n = (ss_res_actual / n).sqrt();
+    // Do NOT fabricate R^2 = 1.0 when measured values are constant (zero variance -> None),
+    // and do NOT hide negative R^2 when a clamped physical model fails to reproduce measurements!
+    let r_squared = if ss_tot > 1e-9 {
+        Some(1.0 - ss_res_actual / ss_tot)
+    } else {
+        None
+    };
+
+    // Propagate 1-sigma parameter uncertainties when residual degrees of freedom > 0
+    let (mu_uncertainty, k_cf_uncertainty) = if pts.len() >= 3 && sxx > 1e-6 && inv_tan > 1e-6 {
+        let dof = (pts.len() - 2) as f64;
+        let sigma2 = ss_res_actual / dof;
+        let se_k_cf = (sigma2 / sxx).sqrt();
+        let se_f0 = (sigma2 * (1.0 / n + (mean_x * mean_x) / sxx)).sqrt();
+        // Exact analytical derivative |d(mu)/d(F_0)| = (1 + mu^2) / ((1 + inv_tan^2) * F_ax_eff)
+        let dmu_df0 =
+            (1.0 + mu_cone_cal * mu_cone_cal) / ((1.0 + inv_tan * inv_tan) * effective_axial_n);
+        let se_mu = (dmu_df0 * se_f0).abs();
+        (
+            se_mu.is_finite().then_some(se_mu),
+            se_k_cf.is_finite().then_some(se_k_cf),
+        )
+    } else {
+        (None, None)
+    };
+
+    if max_err_pct > 20.0 && !physically_invalid {
+        physically_invalid = true;
+        warnings.push(format!(
+            "Abweichung zwischen physikalischem Modell und Messwerten zu gross (Max={max_err_pct:.1}% > 20%)."
+        ));
+    }
+
+    let (status, accepted) = if physically_invalid {
+        (CalibrationStatus::PhysicallyInvalid, false)
+    } else if distinct_speed_count < 2 {
+        (CalibrationStatus::Partial, true)
+    } else {
+        (CalibrationStatus::Full, true)
+    };
+
+    let status_lbl = match status {
+        CalibrationStatus::Full => "VOLLKALIBRIERT",
+        CalibrationStatus::Partial => "TEILKALIBRIERT",
+        CalibrationStatus::InsufficientData => "UNZUREICHENDE DATEN",
+        CalibrationStatus::PhysicallyInvalid => "PHYSIKALISCH UNZULAESSIG",
+    };
+    let r2_txt = match r_squared {
+        Some(r2) => format!("{r2:.4}"),
+        None => "n/a".into(),
+    };
     let summary_de = format!(
-        "Kalibriert aus {} Messpunkten: mu_Kegel={:.4}, F_r(0)={:.1} kN, K_cf={:.4} N*s^2, RMS={:.1} N (max {:.2}%, R^2={:.4}).",
+        "{status_lbl} ({} Pkt, {} Drehzahlen): mu_Kegel={:.4}, F_r(0)={:.1} kN, K_cf={:.4} N*s^2, Modell-RMS={:.1} N (max {:.2}%, R^2={r2_txt}).",
         pts.len(),
+        distinct_speed_count,
         mu_cone_cal,
-        f0_fit / 1_000.0,
-        k_cf_fit,
+        actual_static_force_n / 1_000.0,
+        actual_k_cf_n_s2,
         rms_fit_error_n,
         max_err_pct,
-        r_squared,
     );
 
     Ok(ClampingCalibrationReport {
+        status,
+        accepted,
         sample_count: pts.len(),
-        calibrated_static_radial_force_n: f0_fit,
+        distinct_speed_count,
+        calibrated_static_radial_force_n: actual_static_force_n,
         calibrated_cone_friction_mu: mu_cone_cal,
-        calibrated_k_cf_n_s2: k_cf_fit,
+        mu_uncertainty,
+        calibrated_k_cf_n_s2: actual_k_cf_n_s2,
+        k_cf_uncertainty,
         rms_fit_error_n,
         max_fit_error_pct: max_err_pct,
         r_squared,
+        warnings,
         calibrated_config,
         summary_de,
     })
@@ -977,37 +1150,42 @@ mod tests {
         bad.axial_draw_force_n = f64::NAN;
         assert!(analyze_clamping_system(&bad).is_err());
 
-        // 4. V17 Measured clamping-force curve calibration recovers exact ground-truth mu_cone & K_cf
-        let true_cfg = ClampingSystemConfig {
+        // 4. V17.1 Independent hand-computed DIN 6386 clamping-force calibration (NOT circular!)
+        //    Ground truth from closed-form textbook physics:
+        //    F_ax_eff = 42_000 - 1_500 = 40_500 N, alpha = 15 deg, mu_cone = 0.145, mu_guide = 0.08
+        //    F_0 = 40_500 * (1 / tan(15 deg + atan(0.145)) - 0.08)
+        //    K_cf = 3 * 0.42 kg * 0.038 m = 0.04788 kg*m
+        let base_cfg = ClampingSystemConfig {
             axial_draw_force_n: 42_000.0,
+            collet_return_force_n: 1_500.0,
             cone_half_angle_deg: 15.0,
-            cone_friction_mu: 0.145,
+            cone_friction_mu: 0.09, // intentionally wrong initial guess
             guide_friction_mu: 0.08,
             segment_count: 3,
-            segment_mass_kg: 0.42,
+            segment_mass_kg: 0.25, // intentionally wrong initial guess
             segment_cg_radius_mm: 38.0,
             delta_temp_c: 0.0,
             ..ClampingSystemConfig::default()
         };
-        let true_rep = analyze_clamping_system(&true_cfg).expect("ground truth");
+        let true_rep = analyze_clamping_system(&base_cfg).expect("base stiffness");
         assert!(true_rep.series_radial_stiffness_n_mm > 0.0);
         assert!(true_rep.series_radial_stiffness_n_mm < true_rep.workpiece_radial_stiffness_n_mm);
         assert!(true_rep.operating_point.chuck_radial_expansion_um > 0.0);
 
+        let f_ax_eff_gt = 42_000.0 - 1_500.0;
+        let f0_gt = f_ax_eff_gt * (1.0 / (15.0_f64.to_radians() + 0.145_f64.atan()).tan() - 0.08);
+        let k_cf_gt = 3.0 * 0.42 * 0.038;
         let samples: Vec<(f64, f64)> = [0.0, 3_000.0, 6_000.0, 9_000.0]
             .into_iter()
             .map(|rpm| {
-                let mut c = true_cfg.clone();
-                c.operating_rpm = rpm;
-                let r = analyze_clamping_system(&c).unwrap();
-                (rpm, r.operating_point.effective_radial_force_n)
+                let w = 2.0 * PI * rpm / 60.0;
+                (rpm, f0_gt - k_cf_gt * w * w)
             })
             .collect();
-        let mut uncalibrated = true_cfg.clone();
-        uncalibrated.cone_friction_mu = 0.09; // wrong initial guess
-        uncalibrated.segment_mass_kg = 0.25; // wrong initial guess
-        let cal = calibrate_clamping_from_measurements(&uncalibrated, &samples)
-            .expect("calibration must converge");
+        let cal = calibrate_clamping_from_measurements(&base_cfg, &samples)
+            .expect("calibration must succeed");
+        assert_eq!(cal.status, CalibrationStatus::Full);
+        assert!(cal.accepted);
         assert!(
             (cal.calibrated_cone_friction_mu - 0.145).abs() < 1e-4,
             "Calibrated mu_cone mismatch: {:.5} vs 0.145",
@@ -1018,6 +1196,43 @@ mod tests {
             "Calibrated segment mass mismatch: {:.5} vs 0.42",
             cal.calibrated_config.segment_mass_kg
         );
-        assert!(cal.rms_fit_error_n < 1e-3 && cal.r_squared > 0.999999);
+        assert!(cal.rms_fit_error_n < 1e-3);
+        assert!(cal.r_squared.unwrap() > 0.999_999);
+        assert!(cal.mu_uncertainty.is_some() && cal.k_cf_uncertainty.is_some());
+
+        // 4b. Single-point measurement MUST return Partial (never Full!) and R^2 = None (never 1.0!)
+        let single_cal = calibrate_clamping_from_measurements(&base_cfg, &[(0.0, f0_gt)])
+            .expect("single point returns Partial");
+        assert_eq!(single_cal.status, CalibrationStatus::Partial);
+        assert!(single_cal.accepted);
+        assert!(single_cal.r_squared.is_none());
+
+        // 4c. Physically impossible rising clamping force curve MUST return PhysicallyInvalid!
+        let rising_cal = calibrate_clamping_from_measurements(
+            &base_cfg,
+            &[(0.0, 80_000.0), (6_000.0, 95_000.0)],
+        )
+        .expect("returns PhysicallyInvalid report");
+        assert_eq!(rising_cal.status, CalibrationStatus::PhysicallyInvalid);
+        assert!(!rising_cal.accepted);
+
+        // 4d. Clamped frictionless-limit exceedance MUST expose true physical RMS discrepancy
+        //     (NEVER report 0 N RMS from unclamped linear regression!)
+        let impossible_high_f = 40_500.0 * (1.0 / 15.0_f64.to_radians().tan()) * 1.30;
+        let clamped_cal = calibrate_clamping_from_measurements(
+            &base_cfg,
+            &[
+                (0.0, impossible_high_f),
+                (4_000.0, impossible_high_f - 8_000.0),
+            ],
+        )
+        .expect("returns PhysicallyInvalid report");
+        assert_eq!(clamped_cal.status, CalibrationStatus::PhysicallyInvalid);
+        assert!(!clamped_cal.accepted);
+        assert!(
+            clamped_cal.rms_fit_error_n > 10_000.0,
+            "Physical re-evaluation MUST expose > 10 kN mismatch when mu is clamped, got {:.1} N",
+            clamped_cal.rms_fit_error_n
+        );
     }
 }

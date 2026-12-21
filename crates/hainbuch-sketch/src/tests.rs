@@ -3060,4 +3060,16 @@ fn minimal_conflict_core_isolates_exact_contradictory_pair_in_large_sketch() {
         vec![cid_a, cid_b],
         "MUS must pinpoint ONLY the exact 2 contradictory constraints [{cid_a}, {cid_b}], got {mus:?}"
     );
+    assert_eq!(
+        sk.analyze_conflicts(),
+        ConflictAnalysis::VerifiedMinimalCore(vec![cid_a, cid_b]),
+        "Full budget must certify VerifiedMinimalCore"
+    );
+
+    // FIX-07: Exhausting the probe budget MUST report BudgetExceeded (NEVER falsely certify minimality!)
+    let budgeted = sk.analyze_conflicts_with_budget(2);
+    assert!(
+        matches!(budgeted, ConflictAnalysis::BudgetExceeded(ref ids) if ids.len() > 2),
+        "Truncated probe budget must return ConflictAnalysis::BudgetExceeded, got {budgeted:?}"
+    );
 }

@@ -9133,16 +9133,14 @@ impl AgentSession {
             .get("validation_policy")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase());
-        let policy_evaluation = match (&evidence_graph, validation_policy_name.as_deref()) {
+        let release_decision = match (&evidence_graph, validation_policy_name.as_deref()) {
             (Some(eg), Some("concept_design")) => Some(
-                eg.evaluate_policy(&hainbuch_core::evidence::ValidationPolicy::concept_design()),
+                eg.evaluate_release(&hainbuch_core::evidence::ValidationPolicy::concept_design()),
             ),
-            (Some(eg), Some("industrial_release")) => {
-                Some(eg.evaluate_policy(
-                    &hainbuch_core::evidence::ValidationPolicy::industrial_release(),
-                ))
-            }
-            (Some(eg), Some("safety_critical_production")) => Some(eg.evaluate_policy(
+            (Some(eg), Some("industrial_release")) => Some(eg.evaluate_release(
+                &hainbuch_core::evidence::ValidationPolicy::industrial_release(),
+            )),
+            (Some(eg), Some("safety_critical_production")) => Some(eg.evaluate_release(
                 &hainbuch_core::evidence::ValidationPolicy::safety_critical_production(),
             )),
             (Some(_), Some(other)) => {
@@ -9157,7 +9155,7 @@ impl AgentSession {
         };
         let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
         let evidence_ok = evidence_graph.as_ref().is_none_or(|g| g.release_allowed);
-        let policy_ok = policy_evaluation.as_ref().is_none_or(|p| p.compliant);
+        let policy_ok = release_decision.as_ref().is_none_or(|d| d.release_allowed);
         let passed = matches!(
             report.verdict,
             hainbuch_core::verify::CheckStatus::Pass | hainbuch_core::verify::CheckStatus::Warn
@@ -9179,10 +9177,14 @@ impl AgentSession {
                     serde_json::to_value(&eg).unwrap_or_default(),
                 );
             }
-            if let Some(pe) = policy_evaluation {
+            if let Some(rd) = release_decision {
                 obj.insert(
                     "policy_evaluation".into(),
-                    serde_json::to_value(&pe).unwrap_or_default(),
+                    serde_json::to_value(&rd.policy_report).unwrap_or_default(),
+                );
+                obj.insert(
+                    "release_decision".into(),
+                    serde_json::to_value(&rd).unwrap_or_default(),
                 );
             }
         }
@@ -9303,7 +9305,9 @@ impl AgentSession {
                     match hainbuch_core::clamping::calibrate_clamping_from_measurements(&ccfg, &pts)
                     {
                         Ok(cal) => {
-                            ccfg = cal.calibrated_config.clone();
+                            if cal.accepted {
+                                ccfg = cal.calibrated_config.clone();
+                            }
                             Some(cal)
                         }
                         Err(e) => {
@@ -9315,9 +9319,10 @@ impl AgentSession {
             };
             return match hainbuch_core::clamping::analyze_clamping_system(&ccfg) {
                 Ok(rep) => {
+                    let cal_ok = calibration_report.as_ref().is_none_or(|c| c.accepted);
                     let mut payload = serde_json::to_value(&rep).unwrap_or_default();
                     if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("ok".into(), json!(true));
+                        obj.insert("ok".into(), json!(cal_ok));
                         obj.insert("mode".into(), json!("clamping_curve"));
                         if let Some(cal) = calibration_report {
                             obj.insert(

@@ -4705,10 +4705,10 @@ fn bench34_v17_engineering_excellence_refinement() {
         (camp.anisotropic_minor_static_mode1_hz.unwrap() / camp.static_mode1_hz - 0.80).abs()
             < 1e-6
     );
-    assert!(
-        camp.synchronous_orbit_amplitude_um > 0.0
-            && camp.synchronous_orbit_amplitude_um.is_finite()
-    );
+    let orbit_maj = camp
+        .synchronous_orbit_amplitude_um
+        .expect("damped coupled elliptical orbit");
+    assert!(orbit_maj > 0.0 && orbit_maj.is_finite());
 
     // 3. Clamping contact series stiffness & DIN 6386 shop-floor curve calibration
     let gt_cfg = ClampingSystemConfig {
@@ -4732,7 +4732,7 @@ fn bench34_v17_engineering_excellence_refinement() {
         .expect("DIN 6386 calibration");
     assert!((cal.calibrated_cone_friction_mu - 0.140).abs() < 1e-4);
     assert!((cal.calibrated_config.segment_mass_kg - 0.38).abs() < 1e-4);
-    assert!(cal.rms_fit_error_n < 1e-2 && cal.r_squared > 0.999_999);
+    assert!(cal.rms_fit_error_n < 1e-2 && cal.r_squared.unwrap() > 0.999_999);
 
     // 4. BVH CMM + ISO 5459 Datum A+B alignment + ISO 14253-1 guard band
     let cyl = BrepSolid::make_cylinder(30.0, 50.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
@@ -4879,4 +4879,224 @@ fn bench34_v17_engineering_excellence_refinement() {
     .expect("warm-cache material switch");
     assert!(rec.committed);
     assert_eq!(doc.material, MaterialKind::TitaniumTi6Al4V);
+}
+
+#[test]
+fn bench35_v17_1_numerical_integrity_and_correctness_audit() {
+    use hainbuch_core::clamping::{
+        calibrate_clamping_from_measurements, CalibrationStatus, ClampingSystemConfig,
+    };
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::{EngineeringScenario, TemperatureDeltaK, VerificationVerdict};
+    use hainbuch_core::eval::RebuildCache;
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, EvidenceStatus, ValidationPolicy, NODE_BALANCING, NODE_CLAMPING,
+    };
+    use hainbuch_core::rotordynamics::{compute_campbell_diagram, CampbellConfig, CampbellStatus};
+    use hainbuch_core::workholding::{
+        build_workholding_part_document, optimize_workholding_system, WorkholdingRequirements,
+    };
+    use hainbuch_core::{MaterialKind, PartDocument};
+    use hainbuch_kernel::BrepSolid;
+    use hainbuch_sketch::{ConflictAnalysis, Sketch2D, SketchConstraint};
+
+    // 1. Physically impossible rising clamping curve -> PhysicallyInvalid (NEVER accepted!)
+    let base_clamp = ClampingSystemConfig {
+        axial_draw_force_n: 42_000.0,
+        collet_return_force_n: 1_500.0,
+        cone_half_angle_deg: 15.0,
+        guide_friction_mu: 0.08,
+        delta_temp_c: 0.0,
+        ..Default::default()
+    };
+    let rising =
+        calibrate_clamping_from_measurements(&base_clamp, &[(0.0, 80_000.0), (6_000.0, 92_000.0)])
+            .expect("returns structured PhysicallyInvalid report");
+    assert_eq!(rising.status, CalibrationStatus::PhysicallyInvalid);
+    assert!(!rising.accepted);
+
+    // 2. Single calibration point -> Partial (NEVER Full) & R^2 == None (NEVER fabricated 1.0)
+    let f0_hand = 40_500.0 * (1.0 / (15.0_f64.to_radians() + 0.14_f64.atan()).tan() - 0.08);
+    let single = calibrate_clamping_from_measurements(&base_clamp, &[(0.0, f0_hand)])
+        .expect("single-point partial calibration");
+    assert_eq!(single.status, CalibrationStatus::Partial);
+    assert!(single.r_squared.is_none());
+
+    // 3. Clamped frictionless-limit exceedance -> actual physical RMS > 10 kN (not linear 0 N!)
+    let over_limit = 40_500.0 / 15.0_f64.to_radians().tan() * 1.25;
+    let clamped = calibrate_clamping_from_measurements(
+        &base_clamp,
+        &[(0.0, over_limit), (4_000.0, over_limit - 5_000.0)],
+    )
+    .expect("clamped calibration");
+    assert_eq!(clamped.status, CalibrationStatus::PhysicallyInvalid);
+    assert!(!clamped.accepted && clamped.rms_fit_error_n > 10_000.0);
+
+    // 4. Undamped exact coupled anisotropic resonance -> Singular state (orbit == None, NEVER fake finite!)
+    let rotor = BrepSolid::make_cylinder(60.0, 80.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let mp = rotor.mass_properties();
+    let inertia = rotor.inertia_tensor();
+    let aniso_cfg = CampbellConfig {
+        operating_rpm: 15_000.0,
+        max_rpm: 40_000.0,
+        bearing_stiffness_n_mm: 18_000.0,
+        bearing_span_mm: 70.0,
+        overhang_mm: 65.0,
+        bearing_damping_ratio: 0.05,
+        bearing_anisotropy_ratio: 0.64,
+        residual_unbalance_g_mm: 15.0,
+        ..Default::default()
+    };
+    let damped_rep = compute_campbell_diagram(&mp, &inertia, 7.85, &aniso_cfg);
+    let crit_1x = damped_rep
+        .critical_speeds
+        .iter()
+        .find(|c| c.excitation_order == 1)
+        .expect("coupled 1X critical speed");
+    let mut sing_cfg = aniso_cfg.clone();
+    sing_cfg.bearing_damping_ratio = 0.0;
+    sing_cfg.operating_rpm = crit_1x.critical_rpm;
+    let sing_rep = compute_campbell_diagram(&mp, &inertia, 7.85, &sing_cfg);
+    assert!(sing_rep.orbit_singular_resonance);
+    assert!(sing_rep.synchronous_orbit_amplitude_um.is_none());
+    assert_eq!(sing_rep.status, CampbellStatus::Fail);
+
+    // 5. Sketch MUS probe-budget exhaustion -> BudgetExceeded (minimality NOT falsely claimed!)
+    let mut sk = Sketch2D::new();
+    let a0 = sk.add_point(0.0, 0.0, true);
+    let a1 = sk.add_point(30.0, 0.0, false);
+    let _l0 = sk.add_line(a0, a1, false);
+    sk.add_constraint(SketchConstraint::Horizontal {
+        id: 0,
+        a: a0,
+        b: a1,
+    });
+    let mut prev = sk.add_point(0.0, 20.0, true);
+    for k in 0..6 {
+        let cur = sk.add_point((k + 1) as f64 * 12.0, 20.0, false);
+        let _s = sk.add_line(prev, cur, false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: prev,
+            b: cur,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: prev,
+            b: cur,
+            value: 12.0,
+        });
+        prev = cur;
+    }
+    let ca = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: a0,
+        b: a1,
+        value: 30.0,
+    });
+    let cb = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: a0,
+        b: a1,
+        value: 50.0,
+    });
+    assert_eq!(
+        sk.analyze_conflicts(),
+        ConflictAnalysis::VerifiedMinimalCore(vec![ca, cb])
+    );
+    assert!(matches!(
+        sk.analyze_conflicts_with_budget(2),
+        ConflictAnalysis::BudgetExceeded(_)
+    ));
+
+    // 6. Negative thermal delta (-15 K) detected as governing worst-case for Al6061 in Steel + True Pareto front
+    let al_req = WorkholdingRequirements {
+        workpiece_material: MaterialKind::Aluminum6061,
+        chuck_material: MaterialKind::AlloySteel42CrMo4,
+        delta_temp_k: TemperatureDeltaK(0.0),
+        max_brep_finalists: 3,
+        ..Default::default()
+    };
+    let al_opt = optimize_workholding_system(&al_req).expect("al-in-steel optimization");
+    assert!(al_opt.stage3_verified_count >= 1);
+    assert!(al_opt.finalists[0].worst_case_corner_label.contains("-15K"));
+    assert!(al_opt.finalists[0].is_pareto_optimal && !al_opt.pareto_frontier_ids.is_empty());
+
+    // 7. Evidence Graph: Positive physical report MUST preserve underlying SolverError + HMAC catches forged re-hash
+    let chuck_doc = build_workholding_part_document(
+        &al_opt.finalists[0].params,
+        MaterialKind::AlloySteel42CrMo4,
+    );
+    let chuck_build = chuck_doc.rebuild(0.2);
+    let mut graph =
+        EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &EngineeringScenario::default());
+    let key = b"hainbuch-audit-hmac-secret-2026!";
+    graph.sign_certificate_hmac("AUDIT-2026", key).unwrap();
+    assert!(graph.verify_certificate_signature(key));
+
+    // Tamper a physical report / metric AND recompute unkeyed SHA-256 -> HMAC MUST reject forgery!
+    let mut forged = graph.clone();
+    forged
+        .nodes
+        .get_mut(NODE_BALANCING)
+        .unwrap()
+        .key_metrics
+        .insert("dynamic_g_value_mm_s".into(), 0.0001);
+    assert!(!forged.verify_certificate_integrity());
+    forged.recompute_certificate();
+    assert!(!forged.verify_certificate_signature(key));
+
+    // Inject SolverError on clamping, then attach positive physical report -> SolverError MUST remain!
+    let mut err_graph = graph.clone();
+    {
+        let n = err_graph.nodes.get_mut(NODE_CLAMPING).unwrap();
+        n.solver_verdict = VerificationVerdict::SolverError;
+        n.verdict = VerificationVerdict::SolverError;
+        n.status = EvidenceStatus::SolverError;
+    }
+    err_graph.recompute_certificate();
+    err_graph
+        .record_physical_validation(NODE_CLAMPING, "RIG-OVERRIDE", Some(40.0), Some("N"), true)
+        .unwrap();
+    assert_eq!(
+        err_graph.nodes[NODE_CLAMPING].solver_verdict,
+        VerificationVerdict::SolverError
+    );
+    let dec = err_graph.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(!dec.release_allowed && dec.verdict == VerificationVerdict::SolverError);
+
+    // 8. Command Engine warm-cache transactional isolation across dry-run & error rollback
+    let mut cmd_doc = PartDocument::sample_hainbuch_flange();
+    let mut warm_cache = RebuildCache::default();
+    let b0 = cmd_doc.rebuild_incremental(&mut warm_cache, 0.2);
+    let cache_len0 = warm_cache.len();
+    let _ = execute_domain_command_with_cache(
+        &mut cmd_doc,
+        &mut warm_cache,
+        &DomainCommand::SetMaterial {
+            material: MaterialKind::Aluminum6061,
+        },
+        &CommandExecutionOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(warm_cache.len(), cache_len0);
+    assert!(execute_domain_command_with_cache(
+        &mut cmd_doc,
+        &mut warm_cache,
+        &DomainCommand::SetGlobalParameter {
+            name: "Bad".into(),
+            expression: "NaN".into(),
+            unit: "mm".into(),
+            description: String::new(),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .is_err());
+    let b1 = cmd_doc.rebuild_incremental(&mut warm_cache, 0.2);
+    assert!((b1.mass_props.volume_mm3 - b0.mass_props.volume_mm3).abs() < 1e-6);
 }

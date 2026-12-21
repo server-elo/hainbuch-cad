@@ -852,8 +852,8 @@ pub fn is_valid_iso_date(s: &str) -> bool {
     d <= max_d
 }
 
-/// Pure FIPS 180-4 SHA-256 digest returned as lowercase 64-char hex string.
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Pure FIPS 180-4 SHA-256 digest returned as raw 32 bytes.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -927,11 +927,45 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
+    let mut digest = [0u8; 32];
+    for (idx, word) in h.iter().enumerate() {
+        digest[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Pure FIPS 180-4 SHA-256 digest returned as lowercase 64-char hex string.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
     let mut out = String::with_capacity(64);
-    for v in h {
-        let _ = write!(out, "{v:08x}");
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Pure RFC 2104 HMAC-SHA256 returned as lowercase 64-char hex MAC for signed engineering certificates.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut block_key = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        block_key[..32].copy_from_slice(&hashed);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &block_key {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    for &b in &block_key {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    sha256_hex(&outer)
 }
 
 fn current_system_actor() -> String {

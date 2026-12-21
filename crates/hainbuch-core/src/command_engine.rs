@@ -310,7 +310,25 @@ pub fn execute_domain_command_with_cache(
     let mut candidate = doc.clone();
 
     let summary = apply_single_command(&mut candidate, cmd)?;
-    let build = candidate.rebuild_incremental(cache, opts.deflection_mm);
+
+    // FIX-11 Transactional cache isolation:
+    // - `dry_run`: ALWAYS evaluates on an isolated scratch cache -> ZERO caller cache mutations!
+    // - committed / failed: record existing chain hashes beforehand; if auto-rollback triggers,
+    //   evict every entry added during the failed candidate rebuild so caller cache stays pure.
+    let (build, pre_cache_hashes) = if opts.dry_run {
+        let mut scratch_cache = RebuildCache::default();
+        (
+            candidate.rebuild_incremental(&mut scratch_cache, opts.deflection_mm),
+            None,
+        )
+    } else {
+        let existing: std::collections::HashSet<u64> =
+            cache.entries.iter().map(|e| e.chain_hash).collect();
+        (
+            candidate.rebuild_incremental(cache, opts.deflection_mm),
+            Some(existing),
+        )
+    };
 
     let errors: Vec<String> = build
         .diagnostics
@@ -330,6 +348,9 @@ pub fn execute_domain_command_with_cache(
         .collect();
 
     if !errors.is_empty() && opts.auto_rollback_on_error {
+        if let Some(pre) = pre_cache_hashes {
+            cache.entries.retain(|e| pre.contains(&e.chain_hash));
+        }
         return Err(CommandError::RebuildFailed(errors));
     }
 
@@ -444,5 +465,57 @@ mod tests {
         assert_ne!(ok_receipt.before_doc_hash, ok_receipt.after_doc_hash);
         assert!(build.solid.is_some());
         assert!(build.mass_props.volume_mm3 > 0.0);
+    }
+
+    #[test]
+    fn command_engine_isolates_warm_cache_across_dry_run_rollback_and_undo_revisions() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let mut cache = RebuildCache::default();
+        let base_build = doc.rebuild_incremental(&mut cache, 0.2);
+        let base_vol = base_build.mass_props.volume_mm3;
+        let base_cache_len = cache.len();
+        assert!(base_cache_len > 0);
+
+        // 1. Dry-run MUST leave BOTH document AND warm cache completely untouched!
+        let (dry_rec, _) = execute_domain_command_with_cache(
+            &mut doc,
+            &mut cache,
+            &DomainCommand::SetMaterial {
+                material: MaterialKind::TitaniumTi6Al4V,
+            },
+            &CommandExecutionOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .expect("dry-run succeeds");
+        assert!(dry_rec.dry_run && !dry_rec.committed);
+        assert_eq!(
+            cache.len(),
+            base_cache_len,
+            "Dry-run must produce zero side effects on caller RebuildCache"
+        );
+
+        // 2. Failed command (invalid parameter expression) MUST NOT mutate doc or warm cache!
+        let pre_hash = ContentHash::from_json(&doc);
+        let bad_param = execute_domain_command_with_cache(
+            &mut doc,
+            &mut cache,
+            &DomainCommand::SetGlobalParameter {
+                name: "BadExpr".into(),
+                expression: "1 / (".into(),
+                unit: "mm".into(),
+                description: "Broken syntax".into(),
+            },
+            &CommandExecutionOptions::default(),
+        );
+        assert!(bad_param.is_err());
+        assert_eq!(ContentHash::from_json(&doc), pre_hash);
+        assert_eq!(cache.len(), base_cache_len);
+
+        // 3. Subsequent warm rebuild must remain bit-exact & reuse cached features
+        let after_build = doc.rebuild_incremental(&mut cache, 0.2);
+        assert!((after_build.mass_props.volume_mm3 - base_vol).abs() < 1e-6);
+        assert!(after_build.reused_features > 0);
     }
 }

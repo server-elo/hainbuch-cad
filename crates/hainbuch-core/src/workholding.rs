@@ -103,15 +103,24 @@ pub struct WorkholdingCandidateParams {
 pub struct WorkholdingFinalist {
     pub rank: usize,
     pub params: WorkholdingCandidateParams,
-    /// Composite Pareto optimality score in `0..=100` (higher is better).
+    /// Weighted multi-objective composite score in `0..=100` (higher is better; NOT sole Pareto dominance).
     pub pareto_score: f64,
+    /// True non-dominated Pareto optimality across `(min mass, max worst-case grip SF, min TIR, max wall)`.
+    #[serde(default)]
+    pub is_pareto_optimal: bool,
     pub exact_mass_kg: f64,
     pub radial_clamping_force_kn: f64,
     pub conservative_grip_sf: f64,
-    /// Worst-case grip safety factor under simultaneous perturbed corner
-    /// (-5% draw pressure droop, +10 K spindle warm-up spike, worst-case friction drop).
+    /// True multi-corner worst-case grip safety factor RE-EVALUATED on the final Stage-3 model across
+    /// BOTH positive (`+10 K`) AND negative (`-15 K`) thermal extremes + `-5%` draw droop + friction lower bound.
     #[serde(default)]
     pub worst_case_grip_sf: f64,
+    /// True multi-corner worst-case crush safety factor across thermal + `+5%` draw surge corners.
+    #[serde(default)]
+    pub worst_case_crush_sf: f64,
+    /// Identifies which physical perturbation corner governed the worst-case safety margin.
+    #[serde(default)]
+    pub worst_case_corner_label: String,
     /// Surplus worst-case grip margin above the 1.25 minimum robust threshold.
     #[serde(default)]
     pub robustness_margin: f64,
@@ -134,9 +143,62 @@ pub struct WorkholdingOptimizationReport {
     pub stage3_verified_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_candidate_id: Option<String>,
+    /// Candidate IDs lying on the true non-dominated 4-objective Pareto frontier.
+    #[serde(default)]
+    pub pareto_frontier_ids: Vec<String>,
     pub finalists: Vec<WorkholdingFinalist>,
     pub documented_limitations: Vec<String>,
     pub summary_de: String,
+}
+
+/// Multi-corner perturbed operating envelope evaluation covering BOTH hot (`+10 K`) AND cold
+/// (`-15 K`) thermal shifts (critical when workpiece CTE > chuck CTE, e.g. aluminum in steel!),
+/// hydraulic draw droop (`-5%`), and draw pressure surge (`+5%` for thin-walled crush).
+struct MultiCornerWorstCase {
+    min_grip_sf: f64,
+    min_crush_sf: f64,
+    all_windows_valid: bool,
+    governing_corner: String,
+}
+
+fn evaluate_multicorner_worst_case(
+    base_cfg: &ClampingSystemConfig,
+) -> Option<MultiCornerWorstCase> {
+    let corners: [(&str, f64, f64); 4] = [
+        ("+10K Spindelspitze / -5% Zugkraft", 0.95, 10.0),
+        ("-15K KSS-Abkuehlung / -5% Zugkraft", 0.95, -15.0),
+        ("+10K Spindelspitze / +5% Druckspitze", 1.05, 10.0),
+        ("-15K KSS-Abkuehlung / +5% Druckspitze", 1.05, -15.0),
+    ];
+    let mut min_grip_sf = f64::INFINITY;
+    let mut min_crush_sf = f64::INFINITY;
+    let mut all_windows_valid = true;
+    let mut governing_corner = String::new();
+
+    for (label, draw_scale, dt_shift) in corners {
+        let mut cfg = base_cfg.clone();
+        cfg.axial_draw_force_n *= draw_scale;
+        cfg.delta_temp_c += dt_shift;
+        let rep = analyze_clamping_system(&cfg).ok()?;
+        if !rep.operating_envelope.has_valid_window {
+            all_windows_valid = false;
+        }
+        let gsf = rep.operating_point.conservative_grip_safety_factor;
+        let csf = rep.operating_point.crush_safety_factor;
+        if gsf < min_grip_sf {
+            min_grip_sf = gsf;
+            governing_corner = label.to_string();
+        }
+        if csf < min_crush_sf {
+            min_crush_sf = csf;
+        }
+    }
+    Some(MultiCornerWorstCase {
+        min_grip_sf,
+        min_crush_sf,
+        all_windows_valid,
+        governing_corner,
+    })
 }
 
 /// Constructs a real parametric 3D OCCT [`PartDocument`] for a precision workholding chuck body
@@ -279,6 +341,7 @@ pub fn optimize_workholding_system(
             stage3_brep_evaluated: 0,
             stage3_verified_count: 0,
             best_candidate_id: None,
+            pareto_frontier_ids: Vec::new(),
             finalists: Vec::new(),
             documented_limitations: limitations,
             summary_de: format!(
@@ -350,11 +413,10 @@ pub fn optimize_workholding_system(
     }
     let stage1_passed_geometry = stage1_survivors.len();
 
-    // Stage 2: Uncertainty-aware analytical multi-physics screening (nominal + worst-case corner)
+    // Stage 2: Uncertainty-aware analytical multi-physics screening (nominal + 4-corner worst case)
     struct Stage2Candidate {
         params: WorkholdingCandidateParams,
         score: f64,
-        worst_case_grip_sf: f64,
     }
     let mut stage2_ranked: Vec<Stage2Candidate> = Vec::new();
     for (params, est_mass_kg, min_lig) in stage1_survivors {
@@ -385,29 +447,23 @@ pub fn optimize_workholding_system(
             continue;
         }
 
-        // Uncertainty-aware worst-case perturbed corner:
-        // -5% hydraulic actuator pressure droop, +10 K spindle warm-up spike,
-        // +0.15 mm worst-case wall machining allowance, conservative friction lower bound.
-        let mut wc_cfg = ccfg.clone();
-        wc_cfg.axial_draw_force_n *= 0.95;
-        wc_cfg.delta_temp_c += 10.0;
-        let Ok(wc_rep) = analyze_clamping_system(&wc_cfg) else {
+        // FIX-06: Multi-corner worst-case screening across BOTH +10 K hot AND -15 K cold thermal shifts
+        // + draw droop (-5%) + draw surge (+5%) + -0.15 mm worst-case wall machining allowance.
+        let Some(wc) = evaluate_multicorner_worst_case(&ccfg) else {
             continue;
         };
-        let wc_grip_sf = wc_rep.operating_point.conservative_grip_safety_factor;
         let worst_wall_mm = min_lig - 0.15;
-        if !wc_rep.operating_envelope.has_valid_window
-            || wc_grip_sf < 1.25
+        if !wc.all_windows_valid
+            || wc.min_grip_sf < 1.25
+            || wc.min_crush_sf < 1.25
             || worst_wall_mm < req.min_wall_thickness_mm.0
         {
             continue;
         }
 
-        // Uncertainty-aware multi-objective Pareto score (0..100):
-        // light mass (30) + robust worst-case safety margin (20) + clamping reserve (20)
-        // + nominal SF (10) + wall allowance (10) + compact overhang (10).
+        // Uncertainty-aware multi-objective composite score (0..100)
         let mass_term = (1.0 - (est_mass_kg / req.max_mass_kg).clamp(0.0, 1.0)) * 30.0;
-        let robust_term = ((wc_grip_sf - 1.25).clamp(0.0, 2.5) / 2.5) * 20.0;
+        let robust_term = ((wc.min_grip_sf - 1.25).clamp(0.0, 2.5) / 2.5) * 20.0;
         let force_term =
             ((radial_kn / req.min_clamping_force_kn - 1.0).clamp(0.0, 1.5) / 1.5) * 20.0;
         let sf_term =
@@ -418,11 +474,7 @@ pub fn optimize_workholding_system(
         let compact_term = (1.0 - ((params.overhang_mm - 30.0) / 60.0).clamp(0.0, 1.0)) * 10.0;
         let score = (mass_term + robust_term + force_term + sf_term + wall_term + compact_term)
             .clamp(0.0, 100.0);
-        stage2_ranked.push(Stage2Candidate {
-            params,
-            score,
-            worst_case_grip_sf: wc_grip_sf,
-        });
+        stage2_ranked.push(Stage2Candidate { params, score });
     }
     stage2_ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
     let stage2_passed_physics = stage2_ranked.len();
@@ -511,16 +563,57 @@ pub fn optimize_workholding_system(
             graph.recompute_certificate();
         }
 
-        let worst_case_grip_sf = cand.worst_case_grip_sf.min(cons_grip_sf);
+        // FIX-06: RE-EVALUATE multi-corner worst case directly on the FINAL Stage-3 model & B-Rep wall!
+        // Never blindly reuse Stage-2 screening approximations on final verified candidates.
+        let stage3_clamping_cfg = ClampingSystemConfig {
+            axial_draw_force_n: cand.params.axial_draw_force_kn * 1_000.0,
+            cone_half_angle_deg: cand.params.wedge_angle_deg,
+            operating_rpm: req.operating_rpm.0,
+            manufacturer_max_rpm: Some(req.manufacturer_max_rpm.0),
+            max_rpm: (req.manufacturer_max_rpm.0 * 1.25).max(req.operating_rpm.0 * 1.5),
+            workpiece_od_mm: req.workpiece_od.0,
+            workpiece_id_mm: req.workpiece_id.0,
+            workpiece_friction_mu: req.workpiece_friction_mu,
+            friction_uncertainty_pct: req.friction_uncertainty_pct,
+            cutting_torque_nm: req.cutting_torque.0,
+            axial_cutting_force_n: scenario.axial_cutting_force.0,
+            delta_temp_c: req.delta_temp_k.0,
+            chuck_material: req.chuck_material,
+            workpiece_material: req.workpiece_material,
+            ..Default::default()
+        };
+        let (worst_case_grip_sf, worst_case_crush_sf, worst_case_corner_label, wc_ok) =
+            match evaluate_multicorner_worst_case(&stage3_clamping_cfg) {
+                Some(wc) => (
+                    wc.min_grip_sf.min(cons_grip_sf),
+                    wc.min_crush_sf.min(crush_sf),
+                    wc.governing_corner,
+                    wc.all_windows_valid && wc.min_grip_sf >= 1.25 && wc.min_crush_sf >= 1.25,
+                ),
+                None => (0.0, 0.0, "Stage-3 Worst-Case-Fehler".into(), false),
+            };
+        let exact_worst_wall_mm = min_wall_mm - 0.15;
+        if !wc_ok || exact_worst_wall_mm < req.min_wall_thickness_mm.0 {
+            graph.release_allowed = false;
+            graph.overall_verdict = VerificationVerdict::Fail;
+            graph.limiting_factors.push(format!(
+                "Stage-3 Worst-Case ({worst_case_corner_label}): S_grip_min={worst_case_grip_sf:.2}, S_crush_min={worst_case_crush_sf:.2}, t_min_wc={exact_worst_wall_mm:.2} mm"
+            ));
+            graph.recompute_certificate();
+        }
+
         let robustness_margin = (worst_case_grip_sf - 1.25).max(0.0);
         finalists.push(WorkholdingFinalist {
             rank: 0,
             params: cand.params,
             pareto_score: cand.score,
+            is_pareto_optimal: false,
             exact_mass_kg,
             radial_clamping_force_kn: radial_kn,
             conservative_grip_sf: cons_grip_sf,
             worst_case_grip_sf,
+            worst_case_crush_sf,
+            worst_case_corner_label,
             robustness_margin,
             crush_sf,
             min_wall_thickness_mm: min_wall_mm,
@@ -531,15 +624,48 @@ pub fn optimize_workholding_system(
         });
     }
 
-    // Rank verified finalists first, then by composite Pareto score descending
+    // FIX-10: Compute TRUE non-dominated 4-objective Pareto frontier across verified finalists:
+    // (1) minimize exact_mass_kg, (2) maximize worst_case_grip_sf,
+    // (3) minimize p9973_tir_um, (4) maximize min_wall_thickness_mm.
+    let n_fin = finalists.len();
+    for i in 0..n_fin {
+        if !finalists[i].release_allowed {
+            continue;
+        }
+        let a = &finalists[i];
+        let dominated = (0..n_fin).any(|j| {
+            if i == j || !finalists[j].release_allowed {
+                return false;
+            }
+            let b = &finalists[j];
+            let no_worse = b.exact_mass_kg <= a.exact_mass_kg + 1e-6
+                && b.worst_case_grip_sf >= a.worst_case_grip_sf - 1e-6
+                && b.p9973_tir_um <= a.p9973_tir_um + 1e-6
+                && b.min_wall_thickness_mm >= a.min_wall_thickness_mm - 1e-6;
+            let strictly_better = b.exact_mass_kg < a.exact_mass_kg - 1e-6
+                || b.worst_case_grip_sf > a.worst_case_grip_sf + 1e-6
+                || b.p9973_tir_um < a.p9973_tir_um - 1e-6
+                || b.min_wall_thickness_mm > a.min_wall_thickness_mm + 1e-6;
+            no_worse && strictly_better
+        });
+        finalists[i].is_pareto_optimal = !dominated;
+    }
+
+    // Rank verified Pareto-optimal finalists first, then by composite score descending
     finalists.sort_by(|a, b| {
         b.release_allowed
             .cmp(&a.release_allowed)
+            .then_with(|| b.is_pareto_optimal.cmp(&a.is_pareto_optimal))
             .then_with(|| b.pareto_score.total_cmp(&a.pareto_score))
     });
     for (idx, f) in finalists.iter_mut().enumerate() {
         f.rank = idx + 1;
     }
+    let pareto_frontier_ids: Vec<String> = finalists
+        .iter()
+        .filter(|f| f.is_pareto_optimal)
+        .map(|f| f.params.candidate_id.clone())
+        .collect();
 
     let stage3_brep_evaluated = finalists.len();
     let stage3_verified_count = finalists.iter().filter(|f| f.release_allowed).count();
@@ -578,6 +704,7 @@ pub fn optimize_workholding_system(
         stage3_brep_evaluated,
         stage3_verified_count,
         best_candidate_id,
+        pareto_frontier_ids,
         finalists,
         documented_limitations: limitations,
         summary_de,
@@ -614,7 +741,29 @@ mod tests {
             best.conservative_grip_sf
         );
         assert!(best.robustness_margin >= 0.0);
+        assert!(best.is_pareto_optimal);
+        assert!(!rep.pareto_frontier_ids.is_empty());
         assert_eq!(best.evidence_graph.graph_certificate_sha256.len(), 64);
+
+        // FIX-06 Regression: Aluminum workpiece in Steel chuck -> NEGATIVE thermal delta (-15 K)
+        // causes Al to shrink faster than steel, losing clamping force! Multi-corner worst case
+        // MUST identify the negative `-15K` corner as governing (NOT only `+10K`)!
+        let al_req = WorkholdingRequirements {
+            workpiece_material: MaterialKind::Aluminum6061,
+            chuck_material: MaterialKind::AlloySteel42CrMo4,
+            delta_temp_k: TemperatureDeltaK(0.0),
+            max_brep_finalists: 2,
+            ..WorkholdingRequirements::default()
+        };
+        let al_rep = optimize_workholding_system(&al_req).expect("al-in-steel optimization");
+        assert!(al_rep.stage3_verified_count >= 1);
+        assert!(
+            al_rep.finalists[0]
+                .worst_case_corner_label
+                .contains("-15K"),
+            "For Al6061 workpiece in Steel chuck, negative thermal shift (-15K) must govern worst-case grip, got '{}'",
+            al_rep.finalists[0].worst_case_corner_label
+        );
 
         // Operating RPM above manufacturer limit MUST reject immediately with 0 verified candidates!
         let mut unsafe_req = req;

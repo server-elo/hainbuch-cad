@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.1.0] - 2026-12-22
+
+### Neu in v17.1.0 — Numerical Integrity & Engineering Correctness (`FIX-01` bis `FIX-12`, `bench35`, unverändert 36 MCP-Tools)
+- **FIX-01 & FIX-09 — Spannkraft-Kalibrierung mit physikalischer Re-Evaluation & Parameter-Unsicherheit (`crates/hainbuch-core/src/clamping.rs`, MCP `cad_tolerance_scan`)**:
+  - Bewertet die zurückgegebene `calibrated_config` nach jeder Regression zwingend durch das reale physikalische Modell `analyze_clamping_system()` an jeder Messdrehzahl neu — RMS-Fehler, Maximalabweichung und `r_squared: Option<f64>` (bei konstanten Messreihen ehrlich `None` statt `1.0`) spiegeln stets das tatsächliche physikalische Modell wider.
+  - Explizite Klassifikation `CalibrationStatus::{Full, Partial, InsufficientData, PhysicallyInvalid}` + `accepted: bool`: Einzelpunktmessungen liefern `Partial`, steigende Kraftkurven (`K_cf < 0`) oder Reibwerte jenseits physikalischer Grenzen `[0, 1.2]` liefern `PhysicallyInvalid` (`accepted == false`), und ab 3 Messpunkten werden die 1-Sigma-Parameterunsicherheiten `mu_uncertainty` & `k_cf_uncertainty` analytisch propagiert (verifiziert gegen unabhängige, handberechnete DIN-6386-Referenzdaten).
+- **FIX-02 — Strikte CFD-Massenbilanzprüfung ohne False-PASS bei fehlenden Daten (`crates/hainbuch-core/src/openfoam.rs`, OpenFOAM-Lab UI)**:
+  - Neuer Status `ConservationStatus::{Verified, Violated, Missing, Invalid}` sowie `OpenFoamConvergenceStatus::NotVerified`: parst sowohl lokale (`sum local`) als auch kumulative (`cumulative`) OpenFOAM-Kontinuitätsfehler. Fehlende Kontinuitätsdaten liefern streng `ConservationStatus::Missing` / `NotVerified` (`converged == false`, `continuity_ok == false`), und hohe lokale Fehler trotz kompensierter kumulativer Summe werden als `Violated` abgefangen.
+- **FIX-05 & FIX-08 — Vollständig gekoppelte anisotrope 4-DOF-Rotordynamik & explizite Resonanz-Singularität (`crates/hainbuch-core/src/rotordynamics.rs`)**:
+  - Ersetzt die getrennte Zwei-Rotor-Näherung durch die exakte gekoppelte 4-DOF-Charakteristik $\det(K - \omega^2 M + i\omega\Omega G) = 0$ (dimensionskonsistent skaliertes Rolle-Quartik-Verfahren für Eigenfrequenzen und gekoppelte kritische Drehzahlen) sowie die exakte komplexe 4-DOF-Frequenzantwort $[K - \Omega^2 M + i\Omega(C + \Omega G)]\hat q = F_{\text{unb}}$ mit elliptischer Haupt-/Nebenachse (`synchronous_orbit_amplitude_um: Option<f64>`, `synchronous_orbit_minor_um`, `synchronous_orbit_backward_whirl`).
+  - Ungedämpfte exakte Resonanzen werden über `orbit_singular_resonance = true` & `synchronous_orbit_amplitude_um = None` explizit als singulär gemeldet (keine künstliche Nenner-Klemmung `max(1e-6)` mehr).
+- **FIX-03, FIX-04 & FIX-12 — Getrennte physische Nachweise, vollständige Zertifikats-Hashes, HMAC-SHA256-Signatur & einheitliche Freigabepolicy (`crates/hainbuch-core/src/evidence.rs`, `drawing.rs`, MCP `cad_verify_engineering`)**:
+  - Unveränderliches `solver_verdict` und separates `PhysicalValidationRecord` pro Evidenzknoten: ein positiver Prüfbericht überschreibt niemals einen zugrunde liegenden `SolverError` oder `Fail`.
+  - Vollständiger kanonischer Zertifikatspayload (`key_metrics`, `assumptions`, `uncertainty`, `solver_verdict`, `physical_validation`, `limiting_factors`, `documented_limitations`) plus kryptografische RFC-2104-HMAC-SHA256-Signierung (`sign_certificate_hmac` / `verify_certificate_signature`) und einheitlicher Freigabe-Auswerter `evaluate_release(&policy) -> ReleaseDecision`.
+- **FIX-07 — Typisierte Skizzen-Konfliktdiagnose (`crates/hainbuch-sketch/src/lib.rs`)**:
+  - Neuer Rückgabetyp `ConflictAnalysis::{Consistent, VerifiedMinimalCore, SuspectedConflict, BudgetExceeded, NumericalFailure}` (`Sketch2D::analyze_conflicts` & `analyze_conflicts_with_budget`): trennt numerische Nichtkonvergenz (`NotConverged` -> `SuspectedConflict`) und erschöpfte Probe-Budgets (`BudgetExceeded`) strikt von mathematisch bewiesenen minimalen Konfliktkernen (`VerifiedMinimalCore`).
+- **FIX-06 & FIX-10 — 4-Eckpunkt-Worst-Case am finalen B-Rep-Modell & echte 4-Ziel-Pareto-Front (`crates/hainbuch-core/src/workholding.rs`)**:
+  - Prüft in Stage 2 UND erneut am finalen Stage-3-B-Rep-Modell alle 4 physikalischen Störecken (`+10 K` Spindelspitze & `-15 K` KSS-Abkühlung × `-5 %` Zugkraftabfall & `+5 %` Druckspitze inkl. Erkennung negativer Temperaturkritikalität bei Aluminium-in-Stahl) und berechnet die echte nicht-dominierte 4-Ziel-Pareto-Front (`is_pareto_optimal`, `pareto_frontier_ids`).
+- **FIX-11 — Transaktionale Warm-Cache-Isolation & 10-Punkte-Regressions-Benchmark (`crates/hainbuch-core/src/command_engine.rs`, `bench35`)**:
+  - `execute_domain_command_with_cache` isoliert den Aufrufer-`RebuildCache` vollständig bei `dry_run` (Scratch-Cache) und entfernt bei Auto-Rollback sämtliche während eines fehlgeschlagenen Kandidatenlaufs erzeugten Cache-Einträge. Vollständig abgesichert durch `bench35_v17_1_numerical_integrity_and_correctness_audit` (inkl. Aufnahme ins CI-`release-gate`).
+
+---
+
 ## [v17.0.0] - 2026-12-21
 
 ### Neu in v17.0.0 — Engineering Excellence & Deep Refinement (`bench34`, unverändert 36 MCP-Tools)

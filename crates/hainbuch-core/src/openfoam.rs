@@ -1908,17 +1908,37 @@ pub fn find_openfoam_binary() -> Option<PathBuf> {
     None
 }
 
-/// Explicit solver convergence classification separating process completion from numerical convergence.
+/// Explicit solver convergence classification separating process completion, missing conservation
+/// evidence, and true numerical convergence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OpenFoamConvergenceStatus {
-    /// Solver reached OpenFOAM `SIMPLE solution converged` or satisfied all `residualControl` criteria.
+    /// Solver satisfied all `residualControl` criteria AND verified bounded mass continuity.
     Converged,
-    /// Process completed cleanly (`exit_code == 0` and `End` marker), but numerical residuals did not converge.
+    /// Process completed cleanly (`exit_code == 0` and `End` marker), but numerical residuals or
+    /// mass continuity violated convergence criteria.
     NotConverged,
+    /// Residuals met targets, but mass-conservation diagnostics (`time step continuity errors`)
+    /// were missing from solver output — NEVER treated as a verified `Converged` PASS.
+    NotVerified,
     /// Process failed, aborted early, or produced no valid solver completion output.
     #[default]
     Failed,
+}
+
+/// Explicit mass-conservation verification status parsed from OpenFOAM continuity diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConservationStatus {
+    /// Both local and cumulative continuity errors were parsed, finite, and within limits.
+    Verified,
+    /// Parsed local or cumulative continuity error exceeded acceptable mass-conservation limits.
+    Violated,
+    /// Solver log contained no continuity-error diagnostics (mass conservation unproven).
+    #[default]
+    Missing,
+    /// Parsed continuity diagnostic was non-finite (NaN / Inf).
+    Invalid,
 }
 
 /// Result of executing an exported OpenFOAM CFD case via `Allrun`.
@@ -1940,10 +1960,16 @@ pub struct OpenFoamSolveResult {
     /// Final outer-iteration initial residuals parsed per field (`p`, `Ux`, `Uy`, `Uz`, `k`, `omega`).
     #[serde(default)]
     pub final_residuals: std::collections::BTreeMap<String, f64>,
+    /// Final parsed OpenFOAM local continuity error (`sum local = ...`).
+    #[serde(default)]
+    pub final_local_continuity_error: Option<f64>,
     /// Final parsed OpenFOAM cumulative continuity error (`time step continuity errors : ... cumulative = ...`).
     #[serde(default)]
     pub final_continuity_error: Option<f64>,
-    /// `true` when mass-continuity error is bounded (`|cumulative| <= 1e-2`) or not reported.
+    /// Explicit mass-conservation status (`Verified` | `Violated` | `Missing` | `Invalid`).
+    #[serde(default)]
+    pub conservation_status: ConservationStatus,
+    /// `true` ONLY when `conservation_status == ConservationStatus::Verified` (missing data is `false`).
     #[serde(default)]
     pub continuity_ok: bool,
     /// Explicit human-readable termination / convergence diagnosis.
@@ -2121,7 +2147,9 @@ pub fn run_openfoam_case_with_context(
         convergence_status: log_analysis.status,
         iterations: log_analysis.iterations,
         final_residuals: log_analysis.final_residuals,
+        final_local_continuity_error: log_analysis.final_local_continuity_error,
         final_continuity_error: log_analysis.final_continuity_error,
+        conservation_status: log_analysis.conservation_status,
         continuity_ok: log_analysis.continuity_ok,
         termination_reason: log_analysis.termination_reason,
         elapsed_s,
@@ -2138,7 +2166,9 @@ struct OpenFoamLogAnalysis {
     status: OpenFoamConvergenceStatus,
     iterations: usize,
     final_residuals: std::collections::BTreeMap<String, f64>,
+    final_local_continuity_error: Option<f64>,
     final_continuity_error: Option<f64>,
+    conservation_status: ConservationStatus,
     continuity_ok: bool,
     termination_reason: String,
 }
@@ -2232,6 +2262,7 @@ fn parse_openfoam_solver_log(
     let mut iterations = 0usize;
     let mut final_residuals: std::collections::BTreeMap<String, f64> =
         std::collections::BTreeMap::new();
+    let mut final_local_continuity_error: Option<f64> = None;
     let mut final_continuity_error: Option<f64> = None;
     let mut continuity_non_finite = false;
     let mut saw_simple_converged = false;
@@ -2266,22 +2297,31 @@ fn parse_openfoam_solver_log(
         // Standard OpenFOAM mass conservation diagnostic:
         // "time step continuity errors : sum local = 1.2e-06, global = -3.4e-08, cumulative = 5.6e-05"
         if line.contains("continuity errors") {
-            if let Some(pos) = line.find("cumulative = ") {
-                let after = &line[pos + "cumulative = ".len()..];
+            let parse_metric = |key: &str| -> Option<(f64, bool)> {
+                let pos = line.find(key)?;
+                let after = &line[pos + key.len()..];
                 let tok = after.split([',', ' ', '\t']).next().unwrap_or("");
                 if let Ok(val) = tok.parse::<f64>() {
-                    if val.is_finite() {
-                        final_continuity_error = Some(val);
-                    } else {
-                        continuity_non_finite = true;
-                        final_continuity_error = Some(val);
-                    }
+                    Some((val, !val.is_finite()))
                 } else if tok.eq_ignore_ascii_case("nan")
                     || tok.eq_ignore_ascii_case("inf")
                     || tok.eq_ignore_ascii_case("-inf")
                 {
+                    Some((f64::NAN, true))
+                } else {
+                    None
+                }
+            };
+            if let Some((val, bad)) = parse_metric("sum local = ") {
+                final_local_continuity_error = Some(val);
+                if bad {
                     continuity_non_finite = true;
-                    final_continuity_error = Some(f64::NAN);
+                }
+            }
+            if let Some((val, bad)) = parse_metric("cumulative = ") {
+                final_continuity_error = Some(val);
+                if bad {
+                    continuity_non_finite = true;
                 }
             }
         }
@@ -2305,10 +2345,24 @@ fn parse_openfoam_solver_log(
         }
     }
 
+    const MAX_LOCAL_CONTINUITY_ERR: f64 = 1.0e-3;
     const MAX_CUMULATIVE_CONTINUITY_ERR: f64 = 1.0e-2;
-    let continuity_ok = !continuity_non_finite
-        && final_continuity_error
-            .is_none_or(|c| c.is_finite() && c.abs() <= MAX_CUMULATIVE_CONTINUITY_ERR);
+    let conservation_status = if continuity_non_finite {
+        ConservationStatus::Invalid
+    } else if final_continuity_error.is_none() && final_local_continuity_error.is_none() {
+        ConservationStatus::Missing
+    } else {
+        let local_bad = final_local_continuity_error
+            .is_some_and(|v| !v.is_finite() || v.abs() > MAX_LOCAL_CONTINUITY_ERR);
+        let cum_bad = final_continuity_error
+            .is_some_and(|v| !v.is_finite() || v.abs() > MAX_CUMULATIVE_CONTINUITY_ERR);
+        if local_bad || cum_bad {
+            ConservationStatus::Violated
+        } else {
+            ConservationStatus::Verified
+        }
+    };
+    let continuity_ok = conservation_status == ConservationStatus::Verified;
 
     if exit_code != 0 || saw_fatal_error {
         return OpenFoamLogAnalysis {
@@ -2317,7 +2371,9 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::Failed,
             iterations,
             final_residuals,
+            final_local_continuity_error,
             final_continuity_error,
+            conservation_status,
             continuity_ok,
             termination_reason: if saw_fatal_error {
                 format!("OpenFOAM FATAL ERROR (exit code {exit_code})")
@@ -2335,47 +2391,40 @@ fn parse_openfoam_solver_log(
             status: OpenFoamConvergenceStatus::Failed,
             iterations,
             final_residuals,
+            final_local_continuity_error,
             final_continuity_error,
+            conservation_status,
             continuity_ok,
             termination_reason: "Process exited 0 without OpenFOAM 'End' or convergence marker"
                 .to_string(),
         };
     }
 
-    if !continuity_ok {
+    if matches!(
+        conservation_status,
+        ConservationStatus::Violated | ConservationStatus::Invalid
+    ) {
         return OpenFoamLogAnalysis {
             completed: true,
             converged: false,
             status: OpenFoamConvergenceStatus::NotConverged,
             iterations,
             final_residuals,
+            final_local_continuity_error,
             final_continuity_error,
+            conservation_status,
             continuity_ok: false,
             termination_reason: format!(
-                "Mass conservation violation at iteration {iterations}: cumulative continuity error {:?} exceeds limit {:.1e}",
-                final_continuity_error, MAX_CUMULATIVE_CONTINUITY_ERR
+                "Mass conservation violation at iteration {iterations}: local={:?} (limit {:.1e}), cumulative={:?} (limit {:.1e})",
+                final_local_continuity_error,
+                MAX_LOCAL_CONTINUITY_ERR,
+                final_continuity_error,
+                MAX_CUMULATIVE_CONTINUITY_ERR
             ),
         };
     }
 
-    if saw_simple_converged {
-        return OpenFoamLogAnalysis {
-            completed: true,
-            converged: true,
-            status: OpenFoamConvergenceStatus::Converged,
-            iterations,
-            final_residuals,
-            final_continuity_error,
-            continuity_ok,
-            termination_reason: format!(
-                "SIMPLE solution converged in {iterations} iterations (residualControl + mass continuity satisfied)"
-            ),
-        };
-    }
-
-    // Reached 'End' (e.g. endTime) without explicit SIMPLE convergence banner:
-    // strictly verify that EVERY configured residualControl field is BOTH present in stdout
-    // AND satisfies its residual target (missing residual fields NEVER count as converged!).
+    // Check residual criteria first so missing continuity is reported accurately vs unconverged residuals
     let mut missing_fields: Vec<String> = Vec::new();
     let mut failing_fields: Vec<String> = Vec::new();
     for (field, &limit) in residual_targets {
@@ -2387,26 +2436,13 @@ fn parse_openfoam_solver_log(
             Some(_) => {}
         }
     }
+    let residuals_converged = saw_simple_converged
+        || (iterations > 0
+            && !residual_targets.is_empty()
+            && missing_fields.is_empty()
+            && failing_fields.is_empty());
 
-    if iterations > 0
-        && !residual_targets.is_empty()
-        && missing_fields.is_empty()
-        && failing_fields.is_empty()
-    {
-        OpenFoamLogAnalysis {
-            completed: true,
-            converged: true,
-            status: OpenFoamConvergenceStatus::Converged,
-            iterations,
-            final_residuals,
-            final_continuity_error,
-            continuity_ok,
-            termination_reason: format!(
-                "Completed at iteration {iterations} with all {} residualControl fields below targets",
-                residual_targets.len()
-            ),
-        }
-    } else {
+    if !residuals_converged {
         let mut reasons: Vec<String> = Vec::new();
         if iterations == 0 {
             reasons.push("0 solver iterations parsed".to_string());
@@ -2425,18 +2461,60 @@ fn parse_openfoam_solver_log(
         } else {
             reasons.join("; ")
         };
-        OpenFoamLogAnalysis {
+        return OpenFoamLogAnalysis {
             completed: true,
             converged: false,
             status: OpenFoamConvergenceStatus::NotConverged,
             iterations,
             final_residuals,
+            final_local_continuity_error,
             final_continuity_error,
+            conservation_status,
             continuity_ok,
             termination_reason: format!(
                 "Completed at End ({iterations} iterations), NOT converged: {detail}"
             ),
-        }
+        };
+    }
+
+    // Residuals converged, now strictly enforce verified mass conservation (Missing -> NotVerified!)
+    if conservation_status == ConservationStatus::Missing {
+        return OpenFoamLogAnalysis {
+            completed: true,
+            converged: false,
+            status: OpenFoamConvergenceStatus::NotVerified,
+            iterations,
+            final_residuals,
+            final_local_continuity_error,
+            final_continuity_error,
+            conservation_status,
+            continuity_ok: false,
+            termination_reason: format!(
+                "NOT_VERIFIED at iteration {iterations}: residuals satisfied, but mass continuity diagnostics ('time step continuity errors') are missing from OpenFOAM log"
+            ),
+        };
+    }
+
+    OpenFoamLogAnalysis {
+        completed: true,
+        converged: true,
+        status: OpenFoamConvergenceStatus::Converged,
+        iterations,
+        final_residuals,
+        final_local_continuity_error,
+        final_continuity_error,
+        conservation_status,
+        continuity_ok: true,
+        termination_reason: if saw_simple_converged {
+            format!(
+                "SIMPLE solution converged in {iterations} iterations (residualControl + mass continuity verified)"
+            )
+        } else {
+            format!(
+                "Completed at iteration {iterations} with all {} residualControl fields below targets + mass continuity verified",
+                residual_targets.len()
+            )
+        },
     }
 }
 
@@ -3018,11 +3096,12 @@ End
         assert!((r_unconv.final_residuals["p"] - 0.045).abs() < 1e-9);
         assert!(r_unconv.termination_reason.contains("NOT converged"));
 
-        // 2. Explicit SIMPLE convergence banner -> completed=true, converged=true, Converged
+        // 2. Explicit SIMPLE convergence banner WITH verified mass continuity -> Converged
         let converged_log = "\
 Time = 187
 smoothSolver:  Solving for Ux, Initial residual = 4.2e-05, Final residual = 3.1e-06, No Iterations 2
 GAMG:  Solving for p, Initial residual = 8.5e-05, Final residual = 4.1e-06, No Iterations 5
+time step continuity errors : sum local = 1.4e-07, global = -1.2e-09, cumulative = 2.8e-05
 
 SIMPLE solution converged in 187 iterations
 
@@ -3031,10 +3110,34 @@ End
         let r_conv = parse_openfoam_solver_log(converged_log, 0, &targets);
         assert!(r_conv.completed);
         assert!(r_conv.converged);
+        assert_eq!(r_conv.conservation_status, ConservationStatus::Verified);
         assert_eq!(r_conv.status, OpenFoamConvergenceStatus::Converged);
         assert_eq!(r_conv.iterations, 187);
 
-        // 3. Reached End with ALL configured residualControl fields (p, Ux, Uy, Uz, k, omega) strictly below targets -> Converged
+        // 2b. Missing continuity diagnostics MUST NEVER pass as Converged (strict NotVerified!)
+        let missing_continuity_log = "\
+Time = 187
+smoothSolver:  Solving for Ux, Initial residual = 4.2e-05, Final residual = 3.1e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 8.5e-05, Final residual = 4.1e-06, No Iterations 5
+
+SIMPLE solution converged in 187 iterations
+
+End
+";
+        let r_missing_mass = parse_openfoam_solver_log(missing_continuity_log, 0, &targets);
+        assert!(r_missing_mass.completed);
+        assert!(!r_missing_mass.converged);
+        assert!(!r_missing_mass.continuity_ok);
+        assert_eq!(
+            r_missing_mass.conservation_status,
+            ConservationStatus::Missing
+        );
+        assert_eq!(
+            r_missing_mass.status,
+            OpenFoamConvergenceStatus::NotVerified
+        );
+
+        // 3. Reached End with ALL configured residualControl fields + continuity below targets -> Converged
         let residual_ok_log = "\
 Time = 250
 smoothSolver:  Solving for Ux, Initial residual = 2.0e-05, Final residual = 1.0e-06, No Iterations 2
@@ -3043,10 +3146,12 @@ smoothSolver:  Solving for Uz, Initial residual = 1.5e-05, Final residual = 1.0e
 GAMG:  Solving for p, Initial residual = 5.0e-05, Final residual = 2.0e-06, No Iterations 4
 smoothSolver:  Solving for k, Initial residual = 4.0e-05, Final residual = 2.0e-06, No Iterations 2
 smoothSolver:  Solving for omega, Initial residual = 6.0e-05, Final residual = 3.0e-06, No Iterations 2
+time step continuity errors : sum local = 8.0e-07, global = 1.0e-08, cumulative = 4.5e-05
 End
 ";
         let r_res_ok = parse_openfoam_solver_log(residual_ok_log, 0, &targets);
         assert!(r_res_ok.completed && r_res_ok.converged);
+        assert_eq!(r_res_ok.conservation_status, ConservationStatus::Verified);
         assert_eq!(r_res_ok.status, OpenFoamConvergenceStatus::Converged);
 
         // 3b. Missing configured residualControl fields (e.g. Uz, k, omega absent) MUST NOT pass as converged!
@@ -3093,11 +3198,26 @@ End
         assert!(r_bad_mass.completed);
         assert!(!r_bad_mass.converged);
         assert!(!r_bad_mass.continuity_ok);
+        assert_eq!(r_bad_mass.conservation_status, ConservationStatus::Violated);
         assert_eq!(r_bad_mass.status, OpenFoamConvergenceStatus::NotConverged);
         assert!((r_bad_mass.final_continuity_error.unwrap() - 14.5).abs() < 1e-6);
         assert!(r_bad_mass.termination_reason.contains("Mass conservation"));
 
-        // 7. Bounded cumulative continuity error (<= 1e-2) passes cleanly
+        // 6b. Cancelling cumulative error with high LOCAL continuity error MUST ALSO be caught!
+        let local_bad_log = "\
+Time = 135
+time step continuity errors : sum local = 0.05, global = 0.0, cumulative = 1.0e-06
+SIMPLE solution converged in 135 iterations
+End
+";
+        let r_local_bad = parse_openfoam_solver_log(local_bad_log, 0, &targets);
+        assert!(!r_local_bad.converged && !r_local_bad.continuity_ok);
+        assert_eq!(
+            r_local_bad.conservation_status,
+            ConservationStatus::Violated
+        );
+
+        // 7. Bounded local + cumulative continuity error passes cleanly
         let good_continuity_log = "\
 Time = 140
 time step continuity errors : sum local = 1.2e-07, global = -2.0e-09, cumulative = 3.4e-05
@@ -3106,6 +3226,10 @@ End
 ";
         let r_good_mass = parse_openfoam_solver_log(good_continuity_log, 0, &targets);
         assert!(r_good_mass.converged && r_good_mass.continuity_ok);
+        assert_eq!(
+            r_good_mass.conservation_status,
+            ConservationStatus::Verified
+        );
         assert!((r_good_mass.final_continuity_error.unwrap() - 3.4e-5).abs() < 1e-9);
     }
 

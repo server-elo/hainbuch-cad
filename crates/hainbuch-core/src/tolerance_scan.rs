@@ -1926,7 +1926,7 @@ pub fn export_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v17.0.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v17.1.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
         work_doc.name
     );
     let _ = writeln!(
@@ -2970,7 +2970,7 @@ pub fn export_assembly_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v17.0.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v17.1.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
         asm.name
     );
     let _ = writeln!(

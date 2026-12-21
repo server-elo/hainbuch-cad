@@ -679,6 +679,9 @@ pub fn ui_openfoam_lab(
                         hainbuch_core::openfoam::OpenFoamConvergenceStatus::NotConverged => {
                             ("BEENDET, NICHT KONVERGIERT (WARN)", CAD_AMBER)
                         }
+                        hainbuch_core::openfoam::OpenFoamConvergenceStatus::NotVerified => {
+                            ("NICHT VERIFIZIERT (KONTINUITAET FEHLT)", CAD_AMBER)
+                        }
                         hainbuch_core::openfoam::OpenFoamConvergenceStatus::Failed => {
                             ("FEHLGESCHLAGEN (FAIL)", HAINBUCH_RED)
                         }

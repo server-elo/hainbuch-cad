@@ -18,7 +18,7 @@ use crate::clamping::{
     analyze_clamping_system, ClampingAnalysisReport, ClampingSystemConfig, ClampingVerdict,
 };
 use crate::document::PartDocument;
-use crate::drawing::sha256_hex;
+use crate::drawing::{hmac_sha256_hex, sha256_hex};
 use crate::engineering::{EngineeringScenario, VerificationVerdict};
 use crate::eval::RebuildOutput;
 use crate::metrology::{
@@ -132,6 +132,23 @@ pub struct EngineeringEvidence<T> {
     pub summary_de: String,
 }
 
+/// Immutable physical test-rig evidence attached alongside a simulation node.
+/// NEVER overwrites the underlying `solver_verdict` or erases a `SolverError`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalValidationRecord {
+    pub test_report_ref: String,
+    pub passed_physical_test: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_uncertainty: Option<f64>,
+    pub unit: String,
+    /// Upstream `input_hash` bound at test time (any design edit invalidates this sign-off).
+    pub bound_input_hash: ContentHash,
+}
+
+fn default_solver_verdict() -> VerificationVerdict {
+    VerificationVerdict::NotVerified
+}
+
 /// Serializable, type-erased summary of one node inside [`EngineeringEvidenceGraph`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceNodeRecord {
@@ -144,8 +161,15 @@ pub struct EvidenceNodeRecord {
     pub assumptions: Vec<ModelAssumption>,
     pub validation: ValidationLevel,
     pub status: EvidenceStatus,
+    /// Original immutable verdict produced by the software solver (never erased by physical sign-off).
+    #[serde(default = "default_solver_verdict")]
+    pub solver_verdict: VerificationVerdict,
+    /// Effective combined verdict considering BOTH `solver_verdict` and optional `physical_validation`.
     pub verdict: VerificationVerdict,
     pub key_metrics: BTreeMap<String, f64>,
+    /// Separate immutable physical test-rig validation record (if recorded for this revision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_validation: Option<PhysicalValidationRecord>,
     pub summary_de: String,
 }
 
@@ -180,6 +204,9 @@ pub struct ValidationPolicy {
     /// Optional per-node maximum allowed expanded uncertainty (in each node's native unit).
     #[serde(default)]
     pub max_node_uncertainty: BTreeMap<String, f64>,
+    /// Require an HMAC-SHA256 cryptographic signature (`certificate_hmac_sha256`) on the graph.
+    #[serde(default)]
+    pub require_signed_certificate: bool,
 }
 
 impl ValidationPolicy {
@@ -193,6 +220,7 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            require_signed_certificate: false,
         }
     }
 
@@ -206,6 +234,7 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            require_signed_certificate: false,
         }
     }
 
@@ -229,8 +258,18 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            require_signed_certificate: false,
         }
     }
+}
+
+/// Authoritative unified release decision produced by [`EngineeringEvidenceGraph::evaluate_release`],
+/// guaranteeing a single consistent verdict across policy governance and release gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseDecision {
+    pub verdict: VerificationVerdict,
+    pub release_allowed: bool,
+    pub policy_report: PolicyEvaluationReport,
 }
 
 /// One concrete rule violation found when auditing an [`EngineeringEvidenceGraph`] against a [`ValidationPolicy`].
@@ -280,6 +319,12 @@ pub struct EngineeringEvidenceGraph {
     pub limiting_factors: Vec<String>,
     pub documented_limitations: Vec<String>,
     pub graph_certificate_sha256: String,
+    /// Optional keyed RFC 2104 HMAC-SHA256 signature sealing the full canonical certificate payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_hmac_sha256: Option<String>,
+    /// Key identifier associated with `certificate_hmac_sha256` (e.g. `"QA-SIGNING-2026"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
     pub artifacts: EvidenceArtifactStore,
 }
 
@@ -398,8 +443,10 @@ fn make_root_node(
         assumptions: Vec::new(),
         validation: ValidationLevel::AnalyticalEstimate,
         status: EvidenceStatus::Valid,
+        solver_verdict: VerificationVerdict::Pass,
         verdict: VerificationVerdict::Pass,
         key_metrics: BTreeMap::new(),
+        physical_validation: None,
         summary_de: desc.into(),
     }
 }
@@ -430,6 +477,8 @@ impl EngineeringEvidenceGraph {
             limiting_factors: Vec::new(),
             documented_limitations: Vec::new(),
             graph_certificate_sha256: String::new(),
+            certificate_hmac_sha256: None,
+            signature_key_id: None,
             artifacts: EvidenceArtifactStore::default(),
         };
         let _ = graph.refresh_incremental(doc, build, scenario);
@@ -731,11 +780,13 @@ impl EngineeringEvidenceGraph {
                 }],
                 validation: min_validation,
                 status: verdict_to_status(overall_verdict),
+                solver_verdict: overall_verdict,
                 verdict: overall_verdict,
                 key_metrics: BTreeMap::from([(
                     "limiting_factor_count".into(),
                     limiting.len() as f64,
                 )]),
+                physical_validation: None,
                 summary_de: if release_allowed {
                     format!(
                         "PASS: Alle 5 Evidenzknoten gueltig (n={:.0} rpm, dT={:+.1} K); physische Endabnahme vorbehalten.",
@@ -769,47 +820,119 @@ impl EngineeringEvidenceGraph {
         }
     }
 
-    /// Computes the canonical SHA-256 certificate payload without mutating `self`.
-    fn compute_certificate_sha256(&self) -> String {
+    /// Canonical JSON byte payload hashed by both SHA-256 integrity checks and HMAC-SHA256 signatures.
+    /// Covers EVERY provenance-critical field (including `key_metrics`, `assumptions`, `uncertainty`,
+    /// `solver_verdict`, `physical_validation`, `limiting_factors`, and `documented_limitations`).
+    fn canonical_certificate_payload_bytes(&self) -> Vec<u8> {
         let payload = serde_json::json!({
             "hainbuch_version": env!("CARGO_PKG_VERSION"),
             "part_name": &self.part_name,
             "model_hash": &self.model_hash,
             "overall_verdict": self.overall_verdict,
             "release_allowed": self.release_allowed,
+            "limiting_factors": &self.limiting_factors,
+            "documented_limitations": &self.documented_limitations,
             "nodes": self.nodes.values().map(|n| serde_json::json!({
                 "id": &n.id,
                 "input_hash": &n.input_hash,
                 "model_hash": &n.model_hash,
                 "solver": &n.solver,
                 "dependencies": &n.dependencies,
-                "expanded_uncertainty": n.uncertainty.expanded_uncertainty,
+                "uncertainty": &n.uncertainty,
+                "assumptions": &n.assumptions,
                 "validation": n.validation,
                 "status": n.status,
+                "solver_verdict": n.solver_verdict,
                 "verdict": n.verdict,
+                "key_metrics": &n.key_metrics,
+                "physical_validation": &n.physical_validation,
+                "summary_de": &n.summary_de,
             })).collect::<Vec<_>>(),
         });
-        sha256_hex(payload.to_string().as_bytes())
+        payload.to_string().into_bytes()
     }
 
-    /// Computes and stores a deterministic SHA-256 certificate hashing software version, model hash,
-    /// and every node's provenance (`id`, `input_hash`, `solver`, `uncertainty`, `validation`, `status`, `verdict`).
+    /// Computes the canonical SHA-256 certificate digest without mutating `self`.
+    fn compute_certificate_sha256(&self) -> String {
+        sha256_hex(&self.canonical_certificate_payload_bytes())
+    }
+
+    /// Computes and stores a deterministic SHA-256 certificate hashing the entire evidence graph,
+    /// invalidating any prior HMAC signature whenever the graph content changes.
     pub fn recompute_certificate(&mut self) {
-        self.graph_certificate_sha256 = self.compute_certificate_sha256();
+        let next = self.compute_certificate_sha256();
+        if next != self.graph_certificate_sha256 {
+            self.certificate_hmac_sha256 = None;
+            self.signature_key_id = None;
+        }
+        self.graph_certificate_sha256 = next;
     }
 
-    /// Verifies that `graph_certificate_sha256` matches the canonical hash of all graph nodes
-    /// and verdicts — detects any post-hoc tampering with status, verdict, validation level, or hashes.
+    /// Verifies that `graph_certificate_sha256` matches the canonical hash of ALL graph nodes,
+    /// metrics, assumptions, physical test records, and verdicts.
     pub fn verify_certificate_integrity(&self) -> bool {
         self.graph_certificate_sha256.len() == 64
             && self.graph_certificate_sha256 == self.compute_certificate_sha256()
     }
 
+    /// Cryptographically seals the complete canonical evidence payload using RFC 2104 HMAC-SHA256
+    /// under `secret_key` (prevents forging BOTH the graph AND its unkeyed SHA-256 hash).
+    pub fn sign_certificate_hmac(
+        &mut self,
+        key_id: &str,
+        secret_key: &[u8],
+    ) -> Result<String, String> {
+        let kid = key_id.trim();
+        if kid.is_empty() {
+            return Err("signature key_id darf nicht leer sein.".into());
+        }
+        if secret_key.len() < 16 {
+            return Err("Signaturschluessel muss mindestens 16 Bytes lang sein.".into());
+        }
+        self.recompute_certificate();
+        let mut signed_msg = Vec::new();
+        signed_msg.extend_from_slice(kid.as_bytes());
+        signed_msg.push(b':');
+        signed_msg.extend_from_slice(&self.canonical_certificate_payload_bytes());
+        let mac = hmac_sha256_hex(secret_key, &signed_msg);
+        self.signature_key_id = Some(kid.to_string());
+        self.certificate_hmac_sha256 = Some(mac.clone());
+        Ok(mac)
+    }
+
+    /// Verifies BOTH canonical SHA-256 integrity AND keyed HMAC-SHA256 authenticity against `secret_key`.
+    pub fn verify_certificate_signature(&self, secret_key: &[u8]) -> bool {
+        if !self.verify_certificate_integrity() {
+            return false;
+        }
+        let (Some(ref kid), Some(ref stored_mac)) =
+            (&self.signature_key_id, &self.certificate_hmac_sha256)
+        else {
+            return false;
+        };
+        if stored_mac.len() != 64 || secret_key.is_empty() {
+            return false;
+        }
+        let mut signed_msg = Vec::new();
+        signed_msg.extend_from_slice(kid.as_bytes());
+        signed_msg.push(b':');
+        signed_msg.extend_from_slice(&self.canonical_certificate_payload_bytes());
+        let expected = hmac_sha256_hex(secret_key, &signed_msg);
+        // Constant-time byte equality across 64 hex bytes
+        let mut diff = 0u8;
+        for (a, b) in stored_mac.as_bytes().iter().zip(expected.as_bytes().iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
     /// Records calibrated physical test-rig evidence (e.g. DIN 6386 clamping force gauge,
-    /// ISO 21940-11 balancing machine protocol, or Zeiss CMM certificate) onto an existing
-    /// analysis node, upgrading it to [`ValidationLevel::PhysicallyValidated`] and resealing
-    /// the cryptographic release gate. Any subsequent upstream design change automatically
-    /// invalidates this node back to software-only validation on refresh.
+    /// ISO 21940-11 balancing machine protocol, or CMM certificate) as a SEPARATE immutable
+    /// [`PhysicalValidationRecord`] alongside the node's solver result.
+    ///
+    /// **FIX-03 Strict Invariant**: A positive physical test report NEVER erases or overwrites an
+    /// underlying `SolverError` or `Fail` in `node.solver_verdict` — model/test discrepancies stay
+    /// preserved and block release until reconciled! A failed physical test ALWAYS blocks release.
     pub fn record_physical_validation(
         &mut self,
         node_id: &str,
@@ -841,34 +964,58 @@ impl EngineeringEvidenceGraph {
             ));
         }
 
-        node.validation = ValidationLevel::PhysicallyValidated;
+        let eff_unit = unit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node.uncertainty.unit.as_str())
+            .to_string();
+
+        // Store immutable physical test record SEPARATELY without erasing solver_verdict!
+        node.physical_validation = Some(PhysicalValidationRecord {
+            test_report_ref: report_ref.to_string(),
+            passed_physical_test,
+            measured_uncertainty,
+            unit: eff_unit.clone(),
+            bound_input_hash: node.input_hash.clone(),
+        });
         if let Some(u) = measured_uncertainty {
             node.uncertainty.expanded_uncertainty = Some(u);
         }
-        if let Some(u_str) = unit {
-            if !u_str.trim().is_empty() {
-                node.uncertainty.unit = u_str.trim().to_string();
-            }
-        }
+        node.uncertainty.unit = eff_unit;
         node.uncertainty
             .sources
             .push(format!("Physical test report: {report_ref}"));
         node.assumptions.push(ModelAssumption {
             id: format!("PHYS-{}", report_ref.replace(' ', "_")),
             description: format!(
-                "Physische Pruefstand-Validierung aufgezeichnet ({report_ref}, Ergebnis={}).",
-                if passed_physical_test { "PASS" } else { "FAIL" }
+                "Physische Pruefstand-Validierung aufgezeichnet ({report_ref}, Pruefergebnis={}, Solver={:?}).",
+                if passed_physical_test { "PASS" } else { "FAIL" },
+                node.solver_verdict
             ),
             conservative: true,
         });
-        node.verdict = if passed_physical_test {
-            VerificationVerdict::Pass
-        } else {
-            VerificationVerdict::Fail
+
+        // Combine solver_verdict and physical test result strictly conservatively:
+        // - SolverError NEVER disappears even if physical test passed!
+        // - Failed physical test ALWAYS forces Fail!
+        // - Only upgrade to ValidationLevel::PhysicallyValidated when BOTH solver and physical test passed!
+        let combined_verdict = match (node.solver_verdict, passed_physical_test) {
+            (VerificationVerdict::SolverError, _) => VerificationVerdict::SolverError,
+            (_, false) => VerificationVerdict::Fail,
+            (VerificationVerdict::Fail, true) => VerificationVerdict::Fail,
+            (VerificationVerdict::NotVerified, true) => VerificationVerdict::NotVerified,
+            (VerificationVerdict::Pass, true) => {
+                node.validation = ValidationLevel::PhysicallyValidated;
+                VerificationVerdict::Pass
+            }
         };
-        node.status = verdict_to_status(node.verdict);
+        node.verdict = combined_verdict;
+        node.status = verdict_to_status(combined_verdict);
         node.summary_de = format!(
-            "{} (Physisch validiert: {report_ref}) — {}",
+            "{:?} (Solver={:?}, Pruefbericht {}={}) — {}",
+            combined_verdict,
+            node.solver_verdict,
+            report_ref,
             if passed_physical_test { "PASS" } else { "FAIL" },
             node.summary_de
         );
@@ -919,6 +1066,7 @@ impl EngineeringEvidenceGraph {
         self.limiting_factors = limiting;
         if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
             gate.validation = min_validation;
+            gate.solver_verdict = overall_verdict;
             gate.verdict = overall_verdict;
             gate.status = verdict_to_status(overall_verdict);
             gate.key_metrics.insert(
@@ -930,9 +1078,41 @@ impl EngineeringEvidenceGraph {
         Ok(())
     }
 
+    /// Single authoritative release evaluator unifying policy governance, solver errors, physical
+    /// validation discrepancies, staleness, and cryptographic certificate integrity.
+    pub fn evaluate_release(&self, policy: &ValidationPolicy) -> ReleaseDecision {
+        let policy_report = self.evaluate_policy(policy);
+        let verdict = if self.overall_verdict == VerificationVerdict::SolverError
+            || policy_report
+                .violations
+                .iter()
+                .any(|v| v.code == "SOLVER_ERROR_PRESERVED")
+        {
+            VerificationVerdict::SolverError
+        } else if self.overall_verdict == VerificationVerdict::Fail
+            || policy_report
+                .violations
+                .iter()
+                .any(|v| v.code == "PHYSICAL_TEST_FAILED")
+        {
+            VerificationVerdict::Fail
+        } else if !policy_report.compliant || !self.release_allowed {
+            VerificationVerdict::NotVerified
+        } else {
+            VerificationVerdict::Pass
+        };
+        let release_allowed =
+            policy_report.compliant && self.release_allowed && verdict == VerificationVerdict::Pass;
+        ReleaseDecision {
+            verdict,
+            release_allowed,
+            policy_report,
+        }
+    }
+
     /// Audits this Evidence Graph against a strict [`ValidationPolicy`] — checking
-    /// certificate integrity, staleness, pass status, per-node validation rigor, and
-    /// expanded uncertainty caps.
+    /// certificate integrity, optional HMAC signature, staleness, preserved solver errors,
+    /// physical test consistency, pass status, per-node validation rigor, and uncertainty caps.
     pub fn evaluate_policy(&self, policy: &ValidationPolicy) -> PolicyEvaluationReport {
         let mut violations = Vec::new();
         let certificate_intact = self.verify_certificate_integrity();
@@ -941,6 +1121,13 @@ impl EngineeringEvidenceGraph {
                 node_id: NODE_RELEASE_GATE.into(),
                 code: "CERTIFICATE_TAMPERED".into(),
                 message_de: "SHA-256-Evidenzzertifikat stimmt nicht mit dem aktuellen Graph-Zustand ueberein (Manipulation oder unversiegelte Aenderung).".into(),
+            });
+        }
+        if policy.require_signed_certificate && self.certificate_hmac_sha256.is_none() {
+            violations.push(PolicyViolation {
+                node_id: NODE_RELEASE_GATE.into(),
+                code: "SIGNATURE_MISSING".into(),
+                message_de: "Policy verlangt eine kryptografische HMAC-SHA256-Signatur auf dem Evidenzzertifikat.".into(),
             });
         }
 
@@ -965,6 +1152,38 @@ impl EngineeringEvidenceGraph {
             };
             if node.validation < lowest_level {
                 lowest_level = node.validation;
+            }
+            if node.solver_verdict == VerificationVerdict::SolverError {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "SOLVER_ERROR_PRESERVED".into(),
+                    message_de: format!(
+                        "Knoten '{}' meldet unveraenderten SolverError (auch ein Pruefbericht darf Solver-Fehler nicht verdecken).",
+                        node.id.0
+                    ),
+                });
+            }
+            if let Some(ref pv) = node.physical_validation {
+                if !pv.passed_physical_test {
+                    violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "PHYSICAL_TEST_FAILED".into(),
+                        message_de: format!(
+                            "Physischer Pruefbericht '{}' fuer Knoten '{}' war FAIL.",
+                            pv.test_report_ref, node.id.0
+                        ),
+                    });
+                }
+                if pv.bound_input_hash != node.input_hash {
+                    violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "PHYSICAL_TEST_STALE".into(),
+                        message_de: format!(
+                            "Physischer Pruefbericht '{}' gehoert zu einer veralteten Eingabe-Revision.",
+                            pv.test_report_ref
+                        ),
+                    });
+                }
             }
             if policy.forbid_stale && node.status == EvidenceStatus::Stale {
                 violations.push(PolicyViolation {
@@ -1096,8 +1315,10 @@ fn compute_wall_thickness_evidence(
             assumptions,
             validation: ValidationLevel::IndependentlyBenchmarked,
             status: EvidenceStatus::NotVerified,
+            solver_verdict: VerificationVerdict::NotVerified,
             verdict: VerificationVerdict::NotVerified,
             key_metrics: BTreeMap::new(),
+            physical_validation: None,
             summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
         };
         return (rec, None);
@@ -1136,8 +1357,10 @@ fn compute_wall_thickness_evidence(
         assumptions: assumptions.clone(),
         validation: ValidationLevel::IndependentlyBenchmarked,
         status,
+        solver_verdict: verdict,
         verdict,
         key_metrics: metrics,
+        physical_validation: None,
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1198,8 +1421,10 @@ fn compute_balancing_evidence(
             assumptions,
             validation: ValidationLevel::IndependentlyBenchmarked,
             status: EvidenceStatus::NotVerified,
+            solver_verdict: VerificationVerdict::NotVerified,
             verdict: VerificationVerdict::NotVerified,
             key_metrics: BTreeMap::new(),
+            physical_validation: None,
             summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
         };
         return (rec, None);
@@ -1256,8 +1481,10 @@ fn compute_balancing_evidence(
         assumptions: assumptions.clone(),
         validation: ValidationLevel::IndependentlyBenchmarked,
         status,
+        solver_verdict: verdict,
         verdict,
         key_metrics: metrics,
+        physical_validation: None,
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1321,8 +1548,10 @@ fn compute_rotordynamics_evidence(
             assumptions,
             validation: ValidationLevel::IndependentlyBenchmarked,
             status: EvidenceStatus::NotVerified,
+            solver_verdict: VerificationVerdict::NotVerified,
             verdict: VerificationVerdict::NotVerified,
             key_metrics: BTreeMap::new(),
+            physical_validation: None,
             summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
         };
         return (rec, None);
@@ -1383,8 +1612,10 @@ fn compute_rotordynamics_evidence(
         assumptions: assumptions.clone(),
         validation: ValidationLevel::IndependentlyBenchmarked,
         status,
+        solver_verdict: verdict,
         verdict,
         key_metrics: metrics,
+        physical_validation: None,
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1513,8 +1744,10 @@ fn compute_clamping_evidence(
                 assumptions: assumptions.clone(),
                 validation: ValidationLevel::IndependentlyBenchmarked,
                 status,
+                solver_verdict: verdict,
                 verdict,
                 key_metrics: metrics,
+                physical_validation: None,
                 summary_de: summary_de.clone(),
             };
             let art = EngineeringEvidence {
@@ -1549,8 +1782,10 @@ fn compute_clamping_evidence(
                 assumptions,
                 validation: ValidationLevel::IndependentlyBenchmarked,
                 status: EvidenceStatus::SolverError,
+                solver_verdict: VerificationVerdict::SolverError,
                 verdict: VerificationVerdict::SolverError,
                 key_metrics: BTreeMap::new(),
+                physical_validation: None,
                 summary_de: format!("SolverError: {e}"),
             };
             (rec, None)
@@ -1631,8 +1866,10 @@ fn compute_monte_carlo_evidence(
         assumptions: assumptions.clone(),
         validation: ValidationLevel::AnalyticalEstimate,
         status,
+        solver_verdict: verdict,
         verdict,
         key_metrics: metrics,
+        physical_validation: None,
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1860,7 +2097,7 @@ mod tests {
                 .compliant
         );
 
-        // 5. Post-hoc tampering with a node verdict or release flag MUST trip certificate integrity!
+        // 5. Post-hoc tampering with a node verdict, key_metric, or physical report MUST trip integrity!
         let mut tampered = graph.clone();
         tampered.release_allowed = !tampered.release_allowed;
         assert!(!tampered.verify_certificate_integrity());
@@ -1871,5 +2108,73 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.code == "CERTIFICATE_TAMPERED"));
+
+        // 5b. FIX-12: Tampering with a physical test report ref OR a key_metric MUST ALSO trip integrity,
+        //     and HMAC-SHA256 signature catches even a forged re-hash!
+        let secret_key = b"hainbuch-qa-test-signing-key-2026";
+        let mut signed = graph.clone();
+        signed
+            .sign_certificate_hmac("QA-LAB-01", secret_key)
+            .expect("sign evidence graph");
+        assert!(signed.verify_certificate_signature(secret_key));
+        assert!(!signed.verify_certificate_signature(b"wrong-secret-key-2026"));
+
+        let mut forged = signed.clone();
+        if let Some(ref mut pv) = forged
+            .nodes
+            .get_mut(NODE_BALANCING)
+            .unwrap()
+            .physical_validation
+        {
+            pv.test_report_ref = "FORGED-REPORT-999".into();
+        }
+        assert!(
+            !forged.verify_certificate_integrity(),
+            "Altering physical test_report_ref must fail SHA-256 certificate integrity"
+        );
+        // Even if attacker recomputes unkeyed SHA-256, HMAC signature MUST still catch forgery!
+        forged.graph_certificate_sha256 = forged.compute_certificate_sha256();
+        assert!(forged.verify_certificate_integrity());
+        assert!(
+            !forged.verify_certificate_signature(secret_key),
+            "HMAC signature must reject forged graph + forged SHA-256!"
+        );
+
+        // 6. FIX-03 & FIX-04: Positive physical report MUST NEVER erase an underlying SolverError!
+        let mut err_graph = graph.clone();
+        {
+            let cn = err_graph.nodes.get_mut(NODE_CLAMPING).unwrap();
+            cn.solver_verdict = VerificationVerdict::SolverError;
+            cn.verdict = VerificationVerdict::SolverError;
+            cn.status = EvidenceStatus::SolverError;
+        }
+        err_graph.recompute_certificate();
+        err_graph
+            .record_physical_validation(
+                NODE_CLAMPING,
+                "DIN6386-POSITIVE-OVERRIDE-ATTEMPT",
+                Some(50.0),
+                Some("N"),
+                true,
+            )
+            .expect("record physical report alongside SolverError");
+        assert_eq!(
+            err_graph.nodes[NODE_CLAMPING].solver_verdict,
+            VerificationVerdict::SolverError,
+            "Original SolverError must remain preserved"
+        );
+        assert_eq!(
+            err_graph.nodes[NODE_CLAMPING].verdict,
+            VerificationVerdict::SolverError,
+            "Positive physical report must NOT overwrite SolverError to Pass"
+        );
+        let decision = err_graph.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!decision.release_allowed);
+        assert_eq!(decision.verdict, VerificationVerdict::SolverError);
+        assert!(decision
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "SOLVER_ERROR_PRESERVED"));
     }
 }
