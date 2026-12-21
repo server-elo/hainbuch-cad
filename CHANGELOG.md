@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v15.0.0] - 2026-12-21
+
+### Neu in v15.0.0 — Industrial Reliability & Next-Level Precision Engineering (`bench31`)
+- **Echter kooperativer Job-Abbruch & Prozessbaum-Bereinigung (`crates/hainbuch-core/src/job.rs`, `fem.rs`, `tolerance_scan.rs`, `openfoam.rs`, `crates/hainbuch-app/src/document/worker.rs`)**:
+  - Einheitliche `JobContext`-Architektur (`CancellationToken`, Deadline, atomarer Permille-Fortschritt `0..=1000`, `JobError`) mit kooperativem Abbruch direkt in PCG-/LDLT-Solver-Schleifen (`FemStatus::Cancelled`) und deterministischer Prozessgruppen-Terminierung (`kill -KILL -pgid` / `taskkill /F /T`) für `gmsh`, CalculiX `ccx` und OpenFOAM.
+  - `BackgroundWorker` in `hainbuch-app` führt echten kooperativen `cancel_current()`-Abbruch samt Live-Fortschritt, RAII-Thread-Zählung (`active_thread_count()`) in der Statusleiste und 100-Zyklen-Start/Abbruch-Abnahmetest ohne verbleibende Threads.
+- **Persistente TNP-FEM-Randbedingungen & Policy-basierte TNP-Kantenauflösung (`fem.rs`, `tnp.rs`, `eval.rs`, `workspaces/fem.rs`)**:
+  - Neue `BoundaryReference` (`TnpFaceKey`, `FaceSignature`, `expected_surface`, `TnpResolutionPolicy`) auf `FemConfig::{fixed_refs, load_refs}` samt `resolve_fem_boundaries` und `run_fem_analysis_with_tnp`: Randbedingungen überleben Geometrieänderungen (wie zusätzliche Bohrungen/Fasen) und blockieren bei fehlender, mehrdeutig geteilter oder im Flächentyp veränderter Referenz explizit mit `FemStatus::InvalidBoundaryReference`.
+  - Symmetrische `TnpRegistry::resolve_edge_with_policy(&TnpEdgeKey, TnpResolutionPolicy) -> TnpResolutionOutcome` (analog zu Flächen) mit eindeutiger Split-Erkennung (`AmbiguousSplit`) für Fasen, Verrundungen und CAM/Drawing-Aufrufer.
+- **Strikte CFD-Eingabevalidierung, Vollständige Verifikations-Zertifikate & Ausfallsicheres Autosave (`openfoam.rs`, `verify.rs`, `autosave.rs`, `transactions.rs`, `status_bar.rs`)**:
+  - Neue `ValidatedOpenFoamConfig`, `validate_openfoam_config` und `compute_kss_windage_analysis_strict` (mit expliziter `bore_roughness_um`) — ungültige CFD-Eingaben werden in Export, Optimizer und MCP strikt abgelehnt statt still durch Ersatzwerte korrigiert.
+  - Neues `verification_certificate_sha256` auf `EngineeringVerificationReport` hasht Softwareversion, Modell-SHA-256, Material, kanonische `EngineeringSpec`, Gesamturteil und sämtliche Einzelprüfungen.
+  - Ausfallsicheres Autosave mit `fsync` (`sync_all()`), rotierendem `.prev`-Backup (automatischer Fallback bei beschädigter Primärdatei), vereinter `AutosaveSession` (Teil + Baugruppe + Zeichnung), entprelltem Speichern (`tick_autosave_session`) und sichtbarem `AutosaveStatus`-Badge in der Desktop-Statusleiste.
+- **Automatische Adaptive FEM-Netzkonvergenz mit Singularitätserkennung (`fem.rs`, `workspaces/fem.rs`, MCP `cad_run_fem`)**:
+  - `run_adaptive_mesh_convergence` verfeinert das Netz automatisch bis Verschiebung, exakte Clapeyron-Dehnenergie (`strain_energy_mj`) und lokale Spannungen (inkl. optionaler 3D-Sondenpunkte `probe_points_mm`) konvergieren, und erkennt scharfkantige Spannungssingularitäten eigenständig (`ConvergenceVerdict::StressSingularityDetected`).
+- **Next-Level Präzisions-Engineering-Engines (Desktop-Labs + bestehende 36 MCP-Tools ohne Tool-Bloat)**:
+  - **Nichtlineare Spannkraft- & Drehzahlkurven-Analyse (`crates/hainbuch-core/src/clamping.rs`, CalculiX-Lab Tab 3, `cad_tolerance_scan mode="clamping_curve"`)**: Keilübersetzung mit Kegel-/Führungsreibung & Selbsthemmungsprüfung, DIN-6386-Fliehkraftverlust ($\propto \omega^2$), differenzielle thermische Ausdehnung ($\Delta T$), exakte Timoshenko/Lamé-Dickwand-Hohlrohrverformung & Vergleichsspannung, Griffsicherheit $S_{\text{grip}}$, Quetschsicherheit $S_{\text{crush}}$ und analytische `max_safe_rpm` / `zero_force_rpm`.
+  - **3D-Lokale Wandstärken- & Mindeststeg-Analyse (`crates/hainbuch-core/src/wall_thickness.rs`, Messlabor Tab 3, `cad_measure mode="wall_thickness"`, `cad_dfm_check`)**: 3D-DDA-Voxelgitter-beschleunigtes Gegenwand-Ray-Casting mit `min / P05 / Mittel / max` Wandstärke, kritischen 3D-Hotspots (`face_id`) und Per-Vertex-Heatmap-Daten.
+  - **Drehzahlabhängige Kreisel-Rotordynamik & Campbell-Diagramm (`crates/hainbuch-core/src/rotordynamics.rs`, Messlabor Tab 5, `cad_modal_analysis`)**: Exaktes gekoppeltes 4-DOF-Kreiselmodell direkt aus dem OCCT-Trägheitstensor ($I_p, I_t, m$, Auskragung $L$, Lagersteifigkeit $k_r$), Vorwärts-/Rückwärts-Gleichlauf-Aufspaltung (`FWD`/`BWD`), exakte `1X`/`2X`/Zahnpass-Resonanzkreuzungen und API-610-Sicherheitsabstandsprüfung.
+  - **3D-Statistische Toleranz-Monte-Carlo & Echter CMM-Punktwolken-Soll-Ist-Vergleich (`metrology.rs`, Messlabor Tab 5, `cad_measure` / `cad_tolerance_scan`)**: Deterministische 3D-Vektor-Rundlauf-Monte-Carlo-Simulation (`P95`, `P99.73`, `Cpk`, Ausbeute, `ppm`, Varianz-Treiber-Ranking) sowie ASCII-XYZ/CSV-CMM-Import mit starrer $SO(3)$-Kabsch + Point-to-Plane-Gauss-Newton-ICP-Ausrichtung und exakter vorzeichenbehafteter ISO-1101-Flächenprofilabweichung.
+- **End-to-End Referenz-Benchmark (`bench31_v15_industrial_reliability_and_precision_engines`)**: Verifiziert alle v15-Zuverlässigkeits- und Präzisions-Engines zusammenhängend bei `0` Compiler-/Clippy-Warnungen und `0` Dead Code.
+
+---
+
 ## [v14.1.0] - 2026-12-21
 
 ### Neu in v14.1.0 — ISO 14253-1 Guard-Band Metrologie, Exakte 2D-Polygon-Kontaktüberlappung, Strikte OpenFOAM-Vollfeld-Konvergenz, Thermik-Energiebilanz-Abnahmegrenzen & Unabhängige Physik-Cross-Verification (`bench30`)

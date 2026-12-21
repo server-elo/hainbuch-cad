@@ -3935,3 +3935,353 @@ fn bench30_v14_independent_physics_cross_verification() {
     assert_eq!(r_fail.gdt_checks[0].status, MetrologyStatus::Fail);
     assert!(!r_fail.gdt_checks[0].passed);
 }
+
+#[test]
+fn bench31_v15_industrial_reliability_and_precision_engines() {
+    use hainbuch_core::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
+    use hainbuch_core::fem::{
+        run_adaptive_mesh_convergence, run_fem_analysis_with_tnp, AdaptiveConvergenceConfig,
+        BoundaryReference, ConvergenceVerdict, FemConfig, FemMesherKind, FemStatus,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud, run_3d_tolerance_monte_carlo, BalancingAxis, MetrologyStatus,
+        MonteCarlo3DConfig, Tolerance3DKind, Tolerance3DSource,
+    };
+    use hainbuch_core::openfoam::{compute_kss_windage_analysis_strict, OpenFoamConfig};
+    use hainbuch_core::rotordynamics::{compute_campbell_diagram, CampbellConfig, CampbellStatus};
+    use hainbuch_core::tnp::{
+        TnpEdgeKey, TnpFaceKey, TnpRegistry, TnpResolutionOutcome, TnpResolutionPolicy, TnpRole,
+    };
+    use hainbuch_core::verify::{verify_part_engineering, EngineeringSpec};
+    use hainbuch_core::wall_thickness::{analyze_wall_thickness, WallThicknessStatus};
+    use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
+    use hainbuch_kernel::BrepSolid;
+    use hainbuch_sketch::Sketch2D;
+
+    // ------------------------------------------------------------------------
+    // 1. Cooperative JobContext Cancellation + Persistent TNP FEM Boundary Refs
+    // ------------------------------------------------------------------------
+    let mut doc = PartDocument::empty("Bench31_V15_Beam");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 60.0, 20.0, false);
+    let sk_id = doc.push_feature(
+        "BaseSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Boss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let build0 = doc.rebuild(0.2);
+    let solid0 = build0.solid.as_ref().expect("solid0");
+
+    let left_fid = build0
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[0] < -0.9)
+        .map(|f| f.id)
+        .expect("left face");
+    let right_fid = build0
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[0] > 0.9)
+        .map(|f| f.id)
+        .expect("right face");
+    let fix_ref =
+        BoundaryReference::capture_from_mesh(left_fid, &build0.mesh, Some(&build0.tnp_registry))
+            .expect("fix_ref");
+    let load_ref =
+        BoundaryReference::capture_from_mesh(right_fid, &build0.mesh, Some(&build0.tnp_registry))
+            .expect("load_ref");
+
+    // Pre-cancelled JobContext must immediately abort FEM with FemStatus::Cancelled
+    let cancelled_ctx = JobContext::new();
+    cancelled_ctx.cancel();
+    let cfg_tnp = FemConfig {
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 8,
+        fixed_refs: vec![fix_ref],
+        load_refs: vec![load_ref],
+        force_n: [0.0, -500.0, 0.0],
+        ..Default::default()
+    };
+    let r_cancel = run_fem_analysis_with_tnp(
+        solid0,
+        &build0.mesh,
+        &build0.mass_props,
+        &cfg_tnp,
+        Some(&build0.tnp_registry),
+        &cancelled_ctx,
+    );
+    assert_eq!(r_cancel.status, FemStatus::Cancelled);
+
+    // Mutate geometry with a center cut-hole (shifts raw B-Rep face indices) -> TNP refs MUST survive!
+    let mut sk_hole = Sketch2D::new();
+    sk_hole.add_circle(0.0, 0.0, 4.0, false);
+    let h_sk = doc.push_feature(
+        "HoleSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 20.0),
+            plane_feature_id: None,
+            sketch: sk_hole,
+        },
+    );
+    doc.push_feature(
+        "CenterHole",
+        FeatureKind::ExtrudeCut {
+            sketch_id: h_sk,
+            depth_mm: 20.0,
+            through_all: true,
+            symmetric: false,
+            reverse: true,
+        },
+    );
+    let build1 = doc.rebuild(0.2);
+    let solid1 = build1.solid.as_ref().expect("solid1");
+    let active_ctx = JobContext::new();
+    let r_tnp_ok = run_fem_analysis_with_tnp(
+        solid1,
+        &build1.mesh,
+        &build1.mass_props,
+        &cfg_tnp,
+        Some(&build1.tnp_registry),
+        &active_ctx,
+    );
+    assert_eq!(r_tnp_ok.status, FemStatus::Valid);
+    assert!(r_tnp_ok.strain_energy_mj > 0.0 && r_tnp_ok.max_displacement_mm > 0.0);
+
+    // ------------------------------------------------------------------------
+    // 2. Policy-Based TNP Edge Resolution + Strict CFD + Full Verification Cert
+    // ------------------------------------------------------------------------
+    let mut reg = TnpRegistry::default();
+    let f_top = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 0,
+    };
+    let f_side = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::Side,
+        local_index: 0,
+        split_index: 0,
+    };
+    let e_base = TnpEdgeKey::canonical(f_top, f_side.clone(), 0);
+    let seg1 = TnpEdgeKey::canonical(
+        TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 1,
+        },
+        f_side.clone(),
+        0,
+    );
+    let seg2 = TnpEdgeKey::canonical(
+        TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 2,
+        },
+        f_side,
+        0,
+    );
+    reg.edge_id_to_key.insert(21, seg1.clone());
+    reg.edge_id_to_key.insert(22, seg2.clone());
+    reg.key_to_edge_ids.insert(seg1, vec![21]);
+    reg.key_to_edge_ids.insert(seg2, vec![22]);
+    assert_eq!(
+        reg.resolve_edge_with_policy(&e_base, TnpResolutionPolicy::ExactOne),
+        TnpResolutionOutcome::AmbiguousSplit(vec![21, 22])
+    );
+    assert_eq!(
+        reg.resolve_edge_with_policy(&e_base, TnpResolutionPolicy::AllDescendants),
+        TnpResolutionOutcome::Resolved(vec![21, 22])
+    );
+
+    let bad_cfd = OpenFoamConfig {
+        flush_bore_dia_mm: -2.0,
+        ..Default::default()
+    };
+    assert!(compute_kss_windage_analysis_strict(&bad_cfd).is_err());
+
+    let cert1 = verify_part_engineering(&doc, &EngineeringSpec::default(), 0.2);
+    let spec2 = EngineeringSpec {
+        min_mass_kg: Some(0.01),
+        ..Default::default()
+    };
+    let cert2 = verify_part_engineering(&doc, &spec2, 0.2);
+    assert_eq!(cert1.verification_certificate_sha256.len(), 64);
+    assert_ne!(
+        cert1.verification_certificate_sha256,
+        cert2.verification_certificate_sha256
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Adaptive FEM Mesh Convergence with Strain Energy & Probe Point
+    // ------------------------------------------------------------------------
+    let adapt = run_adaptive_mesh_convergence(
+        solid0,
+        &build0.mesh,
+        &build0.mass_props,
+        &FemConfig {
+            mesher: FemMesherKind::VoxelHex8,
+            force_n: [0.0, -500.0, 0.0],
+            ..Default::default()
+        },
+        &AdaptiveConvergenceConfig {
+            start_resolution: 6,
+            max_resolution: 10,
+            resolution_step: 2,
+            max_dofs: 40_000,
+            target_disp_rel_pct: 25.0,
+            target_energy_rel_pct: 25.0,
+            target_stress_rel_pct: 30.0,
+            probe_points_mm: vec![[0.0, 10.0, 0.0]],
+        },
+        None,
+        &active_ctx,
+    );
+    assert!(adapt.steps.len() >= 2);
+    assert!(adapt.steps.iter().all(|s| s.strain_energy_mj > 0.0));
+    assert!(matches!(
+        adapt.verdict,
+        ConvergenceVerdict::Converged
+            | ConvergenceVerdict::StressSingularityDetected
+            | ConvergenceVerdict::BudgetExhausted
+    ));
+
+    // ------------------------------------------------------------------------
+    // 4. Nonlinear Clamping Force RPM Curve + Lamé Hollow Tube Deformation
+    // ------------------------------------------------------------------------
+    let clamp_ok = analyze_clamping_system(&ClampingSystemConfig {
+        axial_draw_force_n: 42_000.0,
+        cone_half_angle_deg: 15.0,
+        workpiece_od_mm: 40.0,
+        workpiece_id_mm: 24.0,
+        workpiece_friction_mu: 0.22,
+        operating_rpm: 6_000.0,
+        max_rpm: 12_000.0,
+        cutting_torque_nm: 120.0,
+        ..Default::default()
+    })
+    .expect("clamping curve");
+    assert_eq!(
+        clamp_ok.verdict,
+        ClampingVerdict::Pass,
+        "{}",
+        clamp_ok.summary_de
+    );
+    assert!(clamp_ok.max_safe_rpm > 6_000.0);
+    assert!(clamp_ok.operating_point.workpiece_bore_collapse_um > 0.0);
+    assert!(
+        clamp_ok
+            .speed_curve
+            .first()
+            .unwrap()
+            .effective_radial_force_n
+            > clamp_ok
+                .speed_curve
+                .last()
+                .unwrap()
+                .effective_radial_force_n
+    );
+
+    // ------------------------------------------------------------------------
+    // 5. 3D Local Wall-Thickness Map on Hollow Precision Sleeve (t = 10.0 mm)
+    // ------------------------------------------------------------------------
+    let sleeve = BrepSolid::make_cylinder(50.0, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        .unwrap()
+        .cut(&BrepSolid::make_cylinder(40.0, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap())
+        .unwrap();
+    let sleeve_mesh = sleeve.tessellate(0.08, 0.15);
+    let wt = analyze_wall_thickness(&sleeve_mesh, 8.0);
+    assert_eq!(wt.status, WallThicknessStatus::Pass);
+    assert!((wt.min_thickness_mm - 10.0).abs() < 0.35);
+
+    // ------------------------------------------------------------------------
+    // 6. Gyroscopic Campbell Diagram + 3D Monte-Carlo + CMM ICP Deviation
+    // ------------------------------------------------------------------------
+    let campbell = compute_campbell_diagram(
+        &sleeve.mass_properties(),
+        &sleeve.inertia_tensor(),
+        7.85,
+        &CampbellConfig {
+            spin_axis: BalancingAxis::Y,
+            operating_rpm: 8_000.0,
+            max_rpm: 24_000.0,
+            bearing_stiffness_n_mm: 180_000.0,
+            overhang_mm: 55.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(campbell.status, CampbellStatus::Pass);
+    assert!(campbell.operating_point.mode1_forward_hz > campbell.operating_point.mode1_backward_hz);
+
+    let mc = run_3d_tolerance_monte_carlo(&MonteCarlo3DConfig {
+        sources: vec![
+            Tolerance3DSource {
+                name: "Spindelrundlauf".into(),
+                kind: Tolerance3DKind::RadialEccentricity,
+                tol_3sigma_um: 2.0,
+                reference_length_mm: 40.0,
+                process_cpk: 1.33,
+            },
+            Tolerance3DSource {
+                name: "Kegelwinkel".into(),
+                kind: Tolerance3DKind::AngularTilt,
+                tol_3sigma_um: 5.0,
+                reference_length_mm: 45.0,
+                process_cpk: 1.0,
+            },
+        ],
+        eval_overhang_mm: 65.0,
+        target_max_tir_um: 18.0,
+        min_required_cpk: 1.0,
+        sample_count: 3_000,
+        seed: 15,
+    });
+    assert_eq!(mc.status, MetrologyStatus::Pass);
+    assert_eq!(mc.sensitivity_ranking[0].name, "Kegelwinkel");
+
+    // CMM point cloud shifted by +0.25 mm X and +2.5 deg Y on box
+    let th = 2.5_f64.to_radians();
+    let (ct, st) = (th.cos(), th.sin());
+    let nom_pts = [
+        [15.0, 20.0, 5.0],
+        [-15.0, 20.0, -5.0],
+        [15.0, 0.0, -5.0],
+        [-15.0, 0.0, 5.0],
+        [30.0, 10.0, 4.0],
+        [-30.0, 10.0, -4.0],
+        [10.0, 10.0, 10.0],
+        [-10.0, 10.0, -10.0],
+    ];
+    let meas_pts: Vec<[f64; 3]> = nom_pts
+        .iter()
+        .map(|p| {
+            [
+                ct * p[0] + st * p[2] + 0.25,
+                p[1] - 0.15,
+                -st * p[0] + ct * p[2],
+            ]
+        })
+        .collect();
+    let cmm = inspect_cmm_point_cloud(&build0.mesh, &meas_pts, 0.03, true, 25);
+    assert_eq!(cmm.status, MetrologyStatus::Pass);
+    assert!(cmm.rms_deviation_um < 2.0);
+}

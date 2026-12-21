@@ -291,7 +291,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "14.1.0"
+              $ver = "15.0.0"
             }
           }
 
@@ -420,7 +420,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "14.1.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.0.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -1122,7 +1122,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "14.1.0")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "15.0.0")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb

@@ -1043,10 +1043,19 @@ pub fn tool_definitions() -> Value {
                             "mesh_quality",
                             "gdt_runout",
                             "iso2768",
-                            "tolerance_stackup"
+                            "tolerance_stackup",
+                            "wall_thickness",
+                            "cmm_compare",
+                            "monte_carlo_3d"
                         ],
-                        "description": "Optional explicit measurement/metrology mode (auto-inferred when omitted)"
+                        "description": "Optional explicit measurement/metrology mode (auto-inferred when omitted; includes v15 'wall_thickness' 3D ligament map, 'cmm_compare' Kabsch/Point-to-Plane ICP point-cloud vs CAD deviation, and 'monte_carlo_3d' 3D TIR sensitivity simulation)"
                     },
+                    "min_wall_mm": { "type": "number", "default": 2.0, "description": "Minimum allowed 3D local wall thickness in mm for mode='wall_thickness'" },
+                    "points_xyz": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Measured 3D CMM point cloud [[x,y,z], ...] in mm for mode='cmm_compare'" },
+                    "points_csv": { "type": "string", "description": "ASCII XYZ/CSV measured CMM points in mm for mode='cmm_compare'" },
+                    "profile_tolerance_mm": { "type": "number", "default": 0.05, "description": "ISO 1101 bilateral surface profile tolerance width T (±T/2) in mm for mode='cmm_compare'" },
+                    "align_best_fit": { "type": "boolean", "default": true, "description": "Run rigid SO(3) Kabsch + Point-to-Plane ICP alignment before measuring deviations in mode='cmm_compare'" },
+                    "max_icp_iters": { "type": "integer", "default": 25, "description": "Maximum ICP alignment iterations for mode='cmm_compare'" },
                     "face_a": { "type": "integer", "description": "First face ID (from cad_inspect_topology or annotated render)" },
                     "face_b": { "type": "integer", "description": "Second face ID" },
                     "edge_a": { "type": "integer", "description": "First edge ID" },
@@ -1115,7 +1124,14 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "analysis_type": { "type": "string", "enum": ["static", "thermal", "thermomechanical", "elastoplastic", "nlgeom", "buckling"], "default": "static", "description": "FEM physics mode: 'static' (linear elasticity), 'thermal' (3D steady-state heat conduction), 'thermomechanical' (coupled 3D thermal field -> thermal expansion & stress), 'elastoplastic' (nonlinear J2 von Mises radial-return plasticity with Newton-Raphson), 'nlgeom' (geometrically nonlinear Total-Lagrangian Green-Lagrange large-deformation solver with stress stiffening K_T = K_mat + K_geo), or 'buckling' (linear eigenvalue buckling K*phi = -lambda*K_G*phi)" },
+                    "analysis_type": { "type": "string", "enum": ["static", "adaptive_convergence", "thermal", "thermomechanical", "elastoplastic", "nlgeom", "buckling"], "default": "static", "description": "FEM physics mode: 'static', 'adaptive_convergence' (automatic mesh refinement + strain energy & sharp-corner stress-singularity detection), 'thermal', 'thermomechanical', 'elastoplastic', 'nlgeom', or 'buckling'" },
+                    "adaptive_convergence": { "type": "boolean", "default": false, "description": "Run automatic multi-step adaptive mesh convergence study with strain energy & stress-singularity detection" },
+                    "target_disp_pct": { "type": "number", "default": 2.0, "description": "Target relative displacement convergence tolerance (%) for adaptive_convergence" },
+                    "target_stress_pct": { "type": "number", "default": 5.0, "description": "Target relative von Mises stress convergence tolerance (%) for adaptive_convergence" },
+                    "probe_points_mm": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Optional 3D stress probe coordinates [[x,y,z], ...] away from singularities for adaptive_convergence" },
+                    "fixed_refs": { "type": "array", "items": { "type": "object" }, "description": "Optional persistent TNP BoundaryReference objects binding fixed supports across geometry edits" },
+                    "load_refs": { "type": "array", "items": { "type": "object" }, "description": "Optional persistent TNP BoundaryReference objects binding loads across geometry edits" },
+                    "timeout_secs": { "type": "number", "description": "Optional cooperative wall-clock cancellation deadline in seconds" },
                     "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
                     "grid_resolution": { "type": "integer", "default": 10 },
                     "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
@@ -1467,7 +1483,16 @@ pub fn tool_definitions() -> Value {
                     "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
                     "grid_resolution": { "type": "integer", "default": 8 },
                     "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
-                    "fixed_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for fixed Dirichlet supports" }
+                    "fixed_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for fixed Dirichlet supports" },
+                    "include_campbell": { "type": "boolean", "default": false, "description": "Also compute speed-dependent 4-DOF gyroscopic Campbell diagram (Forward/Backward whirl & critical speeds)" },
+                    "campbell_only": { "type": "boolean", "default": false, "description": "Compute only the speed-dependent gyroscopic Campbell diagram without full 3D modal meshing" },
+                    "operating_rpm": { "type": "number", "default": 8000.0, "description": "Target operating spindle speed in RPM for Campbell separation margin" },
+                    "campbell_max_rpm": { "type": "number", "default": 24000.0, "description": "Maximum RPM sweep for Campbell diagram" },
+                    "bearing_stiffness_n_mm": { "type": "number", "default": 250000.0, "description": "Spindle nose radial bearing stiffness in N/mm" },
+                    "bearing_span_mm": { "type": "number", "default": 90.0, "description": "Spindle front-to-rear bearing support span in mm" },
+                    "overhang_mm": { "type": "number", "default": 55.0, "description": "Rotor CoM axial overhang from front spindle nose bearing in mm" },
+                    "harmonic_order": { "type": "integer", "default": 0, "description": "Optional cutter-flute / jaw-lobe harmonic excitation order" },
+                    "min_separation_margin_pct": { "type": "number", "default": 20.0, "description": "Minimum required API 610 speed separation margin (%) from critical speeds" }
                 }
             }
         }),
@@ -1749,10 +1774,16 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full"],
+                        "enum": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full", "clamping_curve", "monte_carlo_3d"],
                         "default": "scan",
-                        "description": "'scan' (360° Angst-Toleranzen sensitivity scan), 'defeature_preview' (auto-defeature active part & report triangle reduction), 'export_calculix' (export & validate single-part or multi-body CalculiX .inp deck to output_path), 'run_calculix' (export, validate & execute live CalculiX ccx solver), or 'full' (defeature preview + 360° scan + optional CalculiX export + optional live solve)"
+                        "description": "'scan' (360° Angst-Toleranzen sensitivity scan), 'defeature_preview', 'export_calculix', 'run_calculix', 'full', 'clamping_curve' (nonlinear clamping force RPM speed-curve + Lamé hollow workpiece crush + thermal shift), or 'monte_carlo_3d' (3D statistical TIR Monte-Carlo with sensitivity ranking)"
                     },
+                    "workpiece_od_mm": { "type": "number", "description": "Clamped workpiece outer diameter in mm for mode='clamping_curve'" },
+                    "workpiece_id_mm": { "type": "number", "default": 0.0, "description": "Optional hollow workpiece inner bore diameter in mm for Lamé collapse in mode='clamping_curve'" },
+                    "workpiece_material": { "type": "string", "description": "Optional workpiece material alias (e.g. '6061', '42CrMo4') for mode='clamping_curve'" },
+                    "cutting_torque_nm": { "type": "number", "default": 180.0, "description": "Peak cutting torque in Nm for mode='clamping_curve'" },
+                    "delta_temp_c": { "type": "number", "default": 0.0, "description": "Operating temperature delta in K for differential thermal clamping shift in mode='clamping_curve'" },
+                    "max_rpm": { "type": "number", "default": 12000.0, "description": "Upper RPM sweep limit for mode='clamping_curve'" },
                     "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters (and export multi-body CalculiX decks)" },
                     "multi_body": { "type": "boolean", "default": true, "description": "When an assembly (assembly_path or active assembly) is present, export a full multi-body surface-to-surface CalculiX .inp deck (default: true; set false to force single-part export)" },
                     "run_solver": { "type": "boolean", "default": false, "description": "In mode='full', also execute the live CalculiX (ccx) solver after exporting and validating the .inp deck" },
@@ -4565,5 +4596,133 @@ DN140_Big,140,24,Aluminum6061
         assert_eq!(env_after.event, "cad_optimize_part:apply_tolerances");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_v15_industrial_reliability_and_precision_engines_within_36_tools() {
+        let mut srv = McpServer::new(AgentSession::new_sample_flange());
+        // Strict architectural guard: zero MCP tool bloat (stays at exactly 36 tools)
+        let list = srv
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 36);
+
+        // 1. cad_tolerance_scan mode='clamping_curve'
+        let (r_cl, p_cl) = call_json(
+            &mut srv,
+            2,
+            "cad_tolerance_scan",
+            json!({
+                "mode": "clamping_curve",
+                "axial_draw_force_n": 40000.0,
+                "workpiece_od_mm": 40.0,
+                "workpiece_id_mm": 20.0,
+                "workpiece_friction_mu": 0.22,
+                "cutting_torque_nm": 100.0,
+                "operating_rpm": 6000.0,
+                "max_rpm": 12000.0
+            }),
+        );
+        assert_eq!(r_cl["result"]["isError"], false);
+        assert_eq!(p_cl["passed"], true);
+        assert!(p_cl["max_safe_rpm"].as_f64().unwrap() > 6000.0);
+
+        // 2. cad_tolerance_scan mode='monte_carlo_3d'
+        let (r_mc, p_mc) = call_json(
+            &mut srv,
+            3,
+            "cad_tolerance_scan",
+            json!({
+                "mode": "monte_carlo_3d",
+                "eval_overhang_mm": 60.0,
+                "target_max_tir_um": 20.0,
+                "sample_count": 2000
+            }),
+        );
+        assert_eq!(r_mc["result"]["isError"], false);
+        assert!(p_mc["sensitivity_ranking"].as_array().unwrap().len() >= 4);
+
+        // 3. cad_modal_analysis campbell_only=true
+        let (r_cb, p_cb) = call_json(
+            &mut srv,
+            4,
+            "cad_modal_analysis",
+            json!({
+                "campbell_only": true,
+                "operating_rpm": 8000.0,
+                "campbell_max_rpm": 24000.0,
+                "bearing_stiffness_n_mm": 220000.0,
+                "overhang_mm": 50.0
+            }),
+        );
+        assert_eq!(r_cb["result"]["isError"], false);
+        assert!(p_cb["campbell_diagram"]["rotor_mass_kg"].as_f64().unwrap() > 0.1);
+        assert!(
+            p_cb["campbell_diagram"]["operating_point"]["mode1_forward_hz"]
+                .as_f64()
+                .unwrap()
+                >= p_cb["campbell_diagram"]["operating_point"]["mode1_backward_hz"]
+                    .as_f64()
+                    .unwrap()
+        );
+
+        // 4. cad_measure mode='wall_thickness' & cad_dfm_check wall_thickness_3d
+        let (r_wt, p_wt) = call_json(
+            &mut srv,
+            5,
+            "cad_measure",
+            json!({ "mode": "wall_thickness", "min_wall_mm": 1.5 }),
+        );
+        assert_eq!(r_wt["result"]["isError"], false);
+        assert_eq!(p_wt["passed"], true);
+        assert!(p_wt["min_thickness_mm"].as_f64().unwrap() > 1.5);
+
+        let (r_dfm, p_dfm) = call_json(&mut srv, 6, "cad_dfm_check", json!({ "min_wall_mm": 1.5 }));
+        assert_eq!(r_dfm["result"]["isError"], false);
+        assert_eq!(p_dfm["wall_thickness_3d"]["passed"], true);
+
+        // 5. cad_measure mode='cmm_compare' on sampled surface points from the active flange (+0.2 mm rigid shift)
+        let positions = &srv.session.last_build.mesh.positions;
+        let step = (positions.len() / 16).max(1);
+        let mut csv_buf = String::from("X,Y,Z\n");
+        for p in positions.iter().step_by(step).take(16) {
+            csv_buf.push_str(&format!(
+                "{:.4},{:.4},{:.4}\n",
+                p[0] as f64 + 0.2,
+                p[1] as f64 - 0.1,
+                p[2] as f64 + 0.15
+            ));
+        }
+        let (r_cmm, p_cmm) = call_json(
+            &mut srv,
+            7,
+            "cad_measure",
+            json!({
+                "mode": "cmm_compare",
+                "points_csv": csv_buf,
+                "profile_tolerance_mm": 0.1,
+                "align_best_fit": true
+            }),
+        );
+        assert_eq!(r_cmm["result"]["isError"], false);
+        assert_eq!(p_cmm["passed"], true, "{p_cmm}");
+
+        // 6. cad_run_fem adaptive_convergence=true with Hex8
+        let (r_fem, p_fem) = call_json(
+            &mut srv,
+            8,
+            "cad_run_fem",
+            json!({
+                "adaptive_convergence": true,
+                "mesher": "hex8",
+                "min_resolution": 5,
+                "max_resolution": 7,
+                "max_steps": 2,
+                "force_n": [0.0, -500.0, 0.0],
+                "timeout_secs": 30.0
+            }),
+        );
+        assert_eq!(r_fem["result"]["isError"], false);
+        assert!(p_fem["steps"].as_array().unwrap().len() == 2);
     }
 }

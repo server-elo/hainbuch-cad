@@ -8,13 +8,15 @@ use crate::ui::theme::{
 use crate::viewport::SelectionEngine;
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::fem::{
-    find_gmsh_binary, BoundarySide, FemConfig, FemMesherKind, FemResult, FemStatus,
-    MeshConvergenceReport, ModalAnalysisResult,
+    find_gmsh_binary, AdaptiveConvergenceReport, BoundaryReference, BoundarySide,
+    ConvergenceVerdict, FemConfig, FemMesherKind, FemResult, FemStatus, MeshConvergenceReport,
+    ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
     ThermoMechanicalResult,
 };
+use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::RenderMesh;
 use std::sync::Arc;
@@ -57,6 +59,7 @@ pub enum FemAction {
     None,
     RunAnalysis,
     RunConvergence,
+    RunAdaptiveConvergence,
     RunModal,
     RunThermal,
     RunThermoMechanical,
@@ -73,6 +76,7 @@ pub struct FemWorkspaceState {
     pub fem_cfg: FemConfig,
     pub fem_out: Option<FemResult>,
     pub fem_conv: Option<MeshConvergenceReport>,
+    pub adaptive_conv: Option<AdaptiveConvergenceReport>,
     pub modal_out: Option<ModalAnalysisResult>,
     pub thermal_out: Option<Result<ThermalAnalysisResult, String>>,
     pub thermomech_out: Option<Result<ThermoMechanicalResult, String>>,
@@ -101,6 +105,7 @@ impl Default for FemWorkspaceState {
             fem_cfg: FemConfig::default(),
             fem_out: None,
             fem_conv: None,
+            adaptive_conv: None,
             modal_out: None,
             thermal_out: None,
             thermomech_out: None,
@@ -165,6 +170,7 @@ impl FemWorkspaceState {
     pub fn clear_results(&mut self) {
         self.fem_out = None;
         self.fem_conv = None;
+        self.adaptive_conv = None;
         self.modal_out = None;
         self.thermal_out = None;
         self.thermomech_out = None;
@@ -225,9 +231,11 @@ pub fn ui_fem(
     doc: &PartDocument,
     has_solid: bool,
     mesh: &RenderMesh,
+    tnp_registry: &TnpRegistry,
     selection: &SelectionEngine,
     worker_busy: bool,
     worker_label: Option<&str>,
+    worker_progress: f32,
     status_toast: &mut String,
 ) -> FemAction {
     let mut action = FemAction::None;
@@ -282,35 +290,61 @@ pub fn ui_fem(
             );
             if ui.small_button("Als Lager-Flaeche(n) binden").clicked() {
                 state.fem_cfg.fixed_side = mapped;
-                state.fem_cfg.fixed_face_ids = if sel_faces.is_empty() {
+                let picked = if sel_faces.is_empty() {
                     vec![fmeta.id]
                 } else {
                     sel_faces.clone()
                 };
+                state.fem_cfg.fixed_face_ids = picked.clone();
+                state.fem_cfg.fixed_refs = picked
+                    .iter()
+                    .filter_map(|&fid| {
+                        BoundaryReference::capture_from_mesh(fid, mesh, Some(tnp_registry))
+                    })
+                    .collect();
                 *status_toast = format!(
-                    "FEM B-Rep Lager-Flaechen {:?} gesetzt",
-                    state.fem_cfg.fixed_face_ids
+                    "FEM B-Rep Lager-Flaechen {:?} TNP-persistent gebunden ({} Refs)",
+                    state.fem_cfg.fixed_face_ids,
+                    state.fem_cfg.fixed_refs.len()
                 );
             }
             if ui.small_button("Als Last-Flaeche(n) binden").clicked() {
                 state.fem_cfg.load_side = mapped;
-                state.fem_cfg.load_face_ids = if sel_faces.is_empty() {
+                let picked = if sel_faces.is_empty() {
                     vec![fmeta.id]
                 } else {
                     sel_faces.clone()
                 };
+                state.fem_cfg.load_face_ids = picked.clone();
+                state.fem_cfg.load_refs = picked
+                    .iter()
+                    .filter_map(|&fid| {
+                        BoundaryReference::capture_from_mesh(fid, mesh, Some(tnp_registry))
+                    })
+                    .collect();
                 *status_toast = format!(
-                    "FEM B-Rep Last-Flaechen {:?} gesetzt",
-                    state.fem_cfg.load_face_ids
+                    "FEM B-Rep Last-Flaechen {:?} TNP-persistent gebunden ({} Refs)",
+                    state.fem_cfg.load_face_ids,
+                    state.fem_cfg.load_refs.len()
                 );
             }
         });
     }
-    if !state.fem_cfg.fixed_face_ids.is_empty() || !state.fem_cfg.load_face_ids.is_empty() {
+    if !state.fem_cfg.fixed_face_ids.is_empty()
+        || !state.fem_cfg.load_face_ids.is_empty()
+        || !state.fem_cfg.fixed_refs.is_empty()
+        || !state.fem_cfg.load_refs.is_empty()
+    {
         ui.horizontal_wrapped(|ui| {
+            let tnp_tag =
+                if !state.fem_cfg.fixed_refs.is_empty() || !state.fem_cfg.load_refs.is_empty() {
+                    " [TNP-persistent]"
+                } else {
+                    ""
+                };
             ui.label(
                 RichText::new(format!(
-                    "B-Rep Randbedingungen aktiv: Lager={:?} | Last={:?}",
+                    "B-Rep Randbedingungen aktiv{tnp_tag}: Lager={:?} | Last={:?}",
                     state.fem_cfg.fixed_face_ids, state.fem_cfg.load_face_ids
                 ))
                 .small()
@@ -319,6 +353,8 @@ pub fn ui_fem(
             if ui.small_button("B-Rep-Flaechen leeren").clicked() {
                 state.fem_cfg.fixed_face_ids.clear();
                 state.fem_cfg.load_face_ids.clear();
+                state.fem_cfg.fixed_refs.clear();
+                state.fem_cfg.load_refs.clear();
                 *status_toast =
                     "FEM B-Rep-Flaechenbindungen geleert (Fallback auf Seitenwahl)".into();
             }
@@ -532,7 +568,11 @@ pub fn ui_fem(
                 FemPhysicsMode::Buckling => FemAction::RunBuckling,
             };
         }
-        if worker_busy && ui.button("Abbrechen").clicked() {
+        if worker_busy
+            && ui
+                .button(format!("Abbrechen ({:.0}%)", worker_progress * 100.0))
+                .clicked()
+        {
             action = FemAction::CancelWorker;
         }
         if ui
@@ -543,6 +583,18 @@ pub fn ui_fem(
             .clicked()
         {
             action = FemAction::RunConvergence;
+        }
+        if ui
+            .add_enabled(
+                has_solid && !worker_busy,
+                egui::Button::new("Adaptive Konvergenz (Auto)"),
+            )
+            .on_hover_text(
+                "Verfeinert automatisch bis Verschiebung, Dehnenergie & Spannung konvergieren und erkennt Spannungssingularitaeten",
+            )
+            .clicked()
+        {
+            action = FemAction::RunAdaptiveConvergence;
         }
         if ui
             .add_enabled(
@@ -656,6 +708,27 @@ pub fn ui_fem(
         }
         for w in &r.warnings {
             ui.colored_label(CAD_AMBER, format!("Hinweis: {w}"));
+        }
+    }
+
+    if let Some(ref arep) = state.adaptive_conv {
+        let (badge, col) = match arep.verdict {
+            ConvergenceVerdict::Converged => ("ADAPTIVE KONVERGENZ: KONVERGIERT", CAD_GREEN),
+            ConvergenceVerdict::StressSingularityDetected => (
+                "ADAPTIVE KONVERGENZ: SPANNUNGSSINGULARITAET ERKANNT",
+                CAD_AMBER,
+            ),
+            ConvergenceVerdict::BudgetExhausted => {
+                ("ADAPTIVE KONVERGENZ: BUDGET ERREICHT", CAD_AMBER)
+            }
+            ConvergenceVerdict::Cancelled => ("ADAPTIVE KONVERGENZ: ABGEBROCHEN", CAD_MUTED),
+            ConvergenceVerdict::Failed => ("ADAPTIVE KONVERGENZ: FEHLER", HAINBUCH_RED),
+        };
+        ui.add_space(4.0);
+        ui.colored_label(col, RichText::new(badge).strong());
+        ui.label(RichText::new(&arep.summary_de).small());
+        for w in &arep.warnings {
+            ui.colored_label(CAD_AMBER, RichText::new(w).small());
         }
     }
 
@@ -1067,11 +1140,12 @@ mod tests {
         let mesh = RenderMesh::default();
         let sel = SelectionEngine::default();
         let ctx = egui::Context::default();
+        let tnp = TnpRegistry::default();
         let mut toast = String::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let act = ui_fem(
-                    &mut state, ui, &doc, true, &mesh, &sel, false, None, &mut toast,
+                    &mut state, ui, &doc, true, &mesh, &tnp, &sel, false, None, 0.0, &mut toast,
                 );
                 assert_eq!(act, FemAction::None);
             });

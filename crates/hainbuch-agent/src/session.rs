@@ -14,9 +14,7 @@ use hainbuch_core::drawing::{
     SheetOrientation, SheetSize,
 };
 use hainbuch_core::featureworks::recognize_brep_features;
-use hainbuch_core::fem::{
-    run_fem_analysis, run_modal_analysis, BoundarySide, FemConfig, FemMesherKind, FemStatus,
-};
+use hainbuch_core::fem::{run_modal_analysis, BoundarySide, FemConfig, FemMesherKind, FemStatus};
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
@@ -25,7 +23,7 @@ use hainbuch_core::metrology::{
     BalancingAxis, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
 };
 use hainbuch_core::openfoam::{
-    compute_kss_windage_analysis, export_openfoam_case, find_openfoam_binary,
+    compute_kss_windage_analysis_strict, export_openfoam_case, find_openfoam_binary,
     infer_openfoam_config_from_part, run_openfoam_case, CoolantFluid, OpenFoamConfig,
 };
 use hainbuch_core::optimizer::{
@@ -4034,15 +4032,131 @@ impl AgentSession {
         if !load_face_ids.is_empty() {
             cfg.load_face_ids = load_face_ids;
         }
+        let mut fixed_refs: Vec<hainbuch_core::fem::BoundaryReference> = match args
+            .get("fixed_refs")
+        {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(r) => r,
+                Err(e) => return ToolResult::err(format!("Invalid 'fixed_refs': {e}"), json!({})),
+            },
+        };
+        let mut load_refs: Vec<hainbuch_core::fem::BoundaryReference> = match args.get("load_refs")
+        {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(r) => r,
+                Err(e) => return ToolResult::err(format!("Invalid 'load_refs': {e}"), json!({})),
+            },
+        };
+        if fixed_refs.is_empty() && !cfg.fixed_face_ids.is_empty() {
+            for &fid in &cfg.fixed_face_ids {
+                if let Some(br) = hainbuch_core::fem::BoundaryReference::capture_from_mesh(
+                    fid,
+                    &self.last_build.mesh,
+                    Some(&self.last_build.tnp_registry),
+                ) {
+                    fixed_refs.push(br);
+                }
+            }
+        }
+        if load_refs.is_empty() && !cfg.load_face_ids.is_empty() {
+            for &fid in &cfg.load_face_ids {
+                if let Some(br) = hainbuch_core::fem::BoundaryReference::capture_from_mesh(
+                    fid,
+                    &self.last_build.mesh,
+                    Some(&self.last_build.tnp_registry),
+                ) {
+                    load_refs.push(br);
+                }
+            }
+        }
+        cfg.fixed_refs = fixed_refs;
+        cfg.load_refs = load_refs;
         if let Some(fvec) = parse_vec3_opt(args.get("force_n")) {
             cfg.force_n = fvec;
         }
+        let job_ctx = match args.get("timeout_secs").and_then(|v| v.as_f64()) {
+            Some(secs) if secs.is_finite() && secs > 0.0 => {
+                hainbuch_core::job::JobContext::with_deadline(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs_f64(secs.clamp(1.0, 600.0)),
+                )
+            }
+            _ => hainbuch_core::job::JobContext::new(),
+        };
 
+        let adaptive_convergence = args
+            .get("adaptive_convergence")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let analysis_type = args
             .get("analysis_type")
             .and_then(|v| v.as_str())
-            .unwrap_or("static")
+            .unwrap_or(if adaptive_convergence {
+                "adaptive_convergence"
+            } else {
+                "static"
+            })
             .to_ascii_lowercase();
+        if adaptive_convergence || analysis_type == "adaptive_convergence" {
+            let mut acfg = hainbuch_core::fem::AdaptiveConvergenceConfig::default();
+            if let Some(v) = args
+                .get("start_resolution")
+                .or_else(|| args.get("min_resolution"))
+                .and_then(|v| v.as_u64())
+            {
+                acfg.start_resolution = v.clamp(4, 18) as usize;
+            }
+            if let Some(v) = args.get("max_resolution").and_then(|v| v.as_u64()) {
+                acfg.max_resolution = v.clamp(acfg.start_resolution as u64, 20) as usize;
+            }
+            if let Some(v) = args.get("resolution_step").and_then(|v| v.as_u64()) {
+                acfg.resolution_step = v.clamp(1, 6) as usize;
+            } else if let Some(steps) = args.get("max_steps").and_then(|v| v.as_u64()) {
+                let s = steps.clamp(2, 6) as usize;
+                let span = acfg.max_resolution.saturating_sub(acfg.start_resolution);
+                acfg.resolution_step = (span / (s - 1).max(1)).max(1);
+            }
+            if let Some(v) = args.get("target_disp_pct").and_then(|v| v.as_f64()) {
+                if v.is_finite() && v > 0.0 {
+                    acfg.target_disp_rel_pct = v.clamp(0.1, 25.0);
+                }
+            }
+            if let Some(v) = args.get("target_stress_pct").and_then(|v| v.as_f64()) {
+                if v.is_finite() && v > 0.0 {
+                    acfg.target_stress_rel_pct = v.clamp(0.2, 30.0);
+                }
+            }
+            if let Some(arr) = args.get("probe_points_mm").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(p) = parse_vec3_opt(Some(item)) {
+                        acfg.probe_points_mm.push(p);
+                    }
+                }
+            }
+            let report = hainbuch_core::fem::run_adaptive_mesh_convergence(
+                solid,
+                &self.last_build.mesh,
+                &self.last_build.mass_props,
+                &cfg,
+                &acfg,
+                Some(&self.last_build.tnp_registry),
+                &job_ctx,
+            );
+            let converged = matches!(
+                report.verdict,
+                hainbuch_core::fem::ConvergenceVerdict::Converged
+                    | hainbuch_core::fem::ConvergenceVerdict::StressSingularityDetected
+            );
+            let mut payload = serde_json::to_value(&report).unwrap_or_default();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), json!(converged));
+                obj.insert("converged".into(), json!(converged));
+                obj.insert("analysis_type".into(), json!("adaptive_convergence"));
+            }
+            return ToolResult::ok(payload);
+        }
         match analysis_type.as_str() {
             "static" => {}
             "thermal" => {
@@ -4263,11 +4377,13 @@ impl AgentSession {
             }
         }
 
-        let res = run_fem_analysis(
+        let res = hainbuch_core::fem::run_fem_analysis_with_tnp(
             solid,
             &self.last_build.mesh,
             &self.last_build.mass_props,
             &cfg,
+            Some(&self.last_build.tnp_registry),
+            &job_ctx,
         );
         ToolResult::ok(json!({
             "ok": res.converged && matches!(res.status, hainbuch_core::fem::FemStatus::Valid),
@@ -4275,6 +4391,8 @@ impl AgentSession {
             "mesher_used": res.mesher_used,
             "fixed_face_ids": cfg.fixed_face_ids,
             "load_face_ids": cfg.load_face_ids,
+            "fixed_ref_count": cfg.fixed_refs.len(),
+            "load_ref_count": cfg.load_refs.len(),
             "num_elements": res.num_elements,
             "num_nodes": res.num_nodes,
             "num_dofs": res.num_dofs,
@@ -4285,6 +4403,7 @@ impl AgentSession {
             "yield_strength_mpa": res.yield_strength_mpa,
             "max_displacement_mm": res.max_displacement_mm,
             "max_von_mises_mpa": res.max_von_mises_mpa,
+            "strain_energy_mj": res.strain_energy_mj,
             "min_safety_factor": res.min_safety_factor,
             "reaction_force_n": res.reaction_force_n,
             "equilibrium_error_rel": res.equilibrium_error_rel,
@@ -4799,6 +4918,122 @@ impl AgentSession {
                 }
                 return ToolResult::ok(payload);
             }
+            Some("wall_thickness" | "wall_map" | "ligament") => {
+                let min_wall_mm = args
+                    .get("min_wall_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.0);
+                let rep = hainbuch_core::wall_thickness::analyze_wall_thickness(mesh, min_wall_mm);
+                return ToolResult::ok(json!({
+                    "ok": true,
+                    "mode": "wall_thickness",
+                    "status": format!("{:?}", rep.status),
+                    "passed": rep.passed,
+                    "min_allowed_mm": rep.min_allowed_mm,
+                    "min_thickness_mm": rep.min_thickness_mm,
+                    "p05_thickness_mm": rep.p05_thickness_mm,
+                    "mean_thickness_mm": rep.mean_thickness_mm,
+                    "max_thickness_mm": rep.max_thickness_mm,
+                    "thin_area_mm2": rep.thin_area_mm2,
+                    "total_measured_area_mm2": rep.total_measured_area_mm2,
+                    "thin_area_pct": rep.thin_area_pct,
+                    "sampled_triangles": rep.sampled_triangles,
+                    "measured_triangles": rep.measured_triangles,
+                    "thin_region_count": rep.thin_region_count,
+                    "vertex_count": rep.vertex_thickness_mm.len(),
+                    "hotspots": rep.hotspots,
+                    "warnings": rep.warnings,
+                    "summary_de": rep.summary_de,
+                }));
+            }
+            Some("cmm_compare" | "cmm" | "point_cloud") => {
+                let pts: Vec<[f64; 3]> = if let Some(csv) =
+                    args.get("points_csv").and_then(|v| v.as_str())
+                {
+                    match hainbuch_core::metrology::parse_cmm_xyz_csv(csv) {
+                        Ok(p) => p,
+                        Err(e) => return ToolResult::err(e, json!({ "mode": "cmm_compare" })),
+                    }
+                } else if let Some(arr) = args.get("points_xyz").and_then(|v| v.as_array()) {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(p) = parse_vec3_opt(Some(item)) else {
+                            return ToolResult::err(
+                                "cad_measure mode='cmm_compare': each entry in 'points_xyz' must be [x, y, z]",
+                                json!({}),
+                            );
+                        };
+                        out.push(p);
+                    }
+                    out
+                } else {
+                    return ToolResult::err(
+                        "cad_measure mode='cmm_compare' requires 'points_xyz' or 'points_csv'",
+                        json!({}),
+                    );
+                };
+                let profile_tol_mm = args
+                    .get("profile_tolerance_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.05);
+                let align_best_fit = args
+                    .get("align_best_fit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let max_icp_iters = args
+                    .get("max_icp_iters")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25) as usize;
+                let rep = hainbuch_core::metrology::inspect_cmm_point_cloud(
+                    mesh,
+                    &pts,
+                    profile_tol_mm,
+                    align_best_fit,
+                    max_icp_iters,
+                );
+                let mut payload = serde_json::to_value(&rep).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("cmm_compare"));
+                }
+                return ToolResult::ok(payload);
+            }
+            Some("monte_carlo_3d" | "tolerance_3d") => {
+                let mut mc_cfg = hainbuch_core::metrology::MonteCarlo3DConfig::default();
+                if let Some(src_val) = args.get("sources") {
+                    match serde_json::from_value(src_val.clone()) {
+                        Ok(s) => mc_cfg.sources = s,
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Invalid monte_carlo_3d 'sources': {e}"),
+                                json!({}),
+                            );
+                        }
+                    }
+                }
+                if let Some(v) = args.get("eval_overhang_mm").and_then(|v| v.as_f64()) {
+                    mc_cfg.eval_overhang_mm = v;
+                }
+                if let Some(v) = args.get("target_max_tir_um").and_then(|v| v.as_f64()) {
+                    mc_cfg.target_max_tir_um = v;
+                }
+                if let Some(v) = args.get("min_required_cpk").and_then(|v| v.as_f64()) {
+                    mc_cfg.min_required_cpk = v;
+                }
+                if let Some(v) = args.get("sample_count").and_then(|v| v.as_u64()) {
+                    mc_cfg.sample_count = v as usize;
+                }
+                if let Some(v) = args.get("seed").and_then(|v| v.as_u64()) {
+                    mc_cfg.seed = v;
+                }
+                let rep = hainbuch_core::metrology::run_3d_tolerance_monte_carlo(&mc_cfg);
+                let mut payload = serde_json::to_value(&rep).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("monte_carlo_3d"));
+                }
+                return ToolResult::ok(payload);
+            }
             Some(
                 "face_to_face" | "edge_to_edge" | "face_to_edge" | "single_face" | "single_edge",
             )
@@ -4817,7 +5052,10 @@ impl AgentSession {
                             "mesh_quality",
                             "gdt_runout",
                             "iso2768",
-                            "tolerance_stackup"
+                            "tolerance_stackup",
+                            "wall_thickness",
+                            "cmm_compare",
+                            "monte_carlo_3d"
                         ]
                     }),
                 );
@@ -5489,7 +5727,30 @@ impl AgentSession {
             );
         }
 
-        // 6. Machinability notice for hard alloys
+        // 6. 3D Local Wall-Thickness & Minimum-Ligament Ray-Cast Audit
+        let wt_report = hainbuch_core::wall_thickness::analyze_wall_thickness(mesh, min_wall_mm);
+        if wt_report.status == hainbuch_core::wall_thickness::WallThicknessStatus::Fail {
+            score -= 15;
+            risk_flags.push(json!({
+                "severity": "high",
+                "category": "thin_feature",
+                "code": "THIN_LOCAL_WALL_3D",
+                "message": format!(
+                    "3D local wall-thickness audit found t_min={:.2} mm < {:.2} mm across {} critical region(s) ({:.1}% area)",
+                    wt_report.min_thickness_mm,
+                    min_wall_mm,
+                    wt_report.thin_region_count,
+                    wt_report.thin_area_pct
+                ),
+                "value": wt_report.min_thickness_mm,
+            }));
+            recommendations.push(format!(
+                "Reinforce thin 3D wall ligament (t_min={:.2} mm) to >= {:.2} mm before balance-hole drilling or high-load clamping.",
+                wt_report.min_thickness_mm, min_wall_mm
+            ));
+        }
+
+        // 7. Machinability notice for hard alloys
         if matches!(
             self.doc.material,
             MaterialKind::TitaniumTi6Al4V | MaterialKind::Stainless304 | MaterialKind::Inconel718
@@ -5535,6 +5796,19 @@ impl AgentSession {
             "detected_bore_count": cyls.iter().filter(|c| c.is_likely_bore).count(),
             "detected_threads": Self::detected_threads_json(&self.last_build),
             "detected_knurls": Self::detected_knurls_json(&self.last_build),
+            "wall_thickness_3d": {
+                "status": format!("{:?}", wt_report.status),
+                "passed": wt_report.passed,
+                "min_allowed_mm": wt_report.min_allowed_mm,
+                "min_thickness_mm": wt_report.min_thickness_mm,
+                "p05_thickness_mm": wt_report.p05_thickness_mm,
+                "mean_thickness_mm": wt_report.mean_thickness_mm,
+                "max_thickness_mm": wt_report.max_thickness_mm,
+                "thin_area_pct": wt_report.thin_area_pct,
+                "thin_region_count": wt_report.thin_region_count,
+                "hotspots": wt_report.hotspots,
+                "summary_de": wt_report.summary_de,
+            },
             "risk_flags": risk_flags,
             "recommendations": recommendations,
         }))
@@ -7545,6 +7819,72 @@ impl AgentSession {
             cfg.fixed_face_ids = fixed_face_ids;
         }
 
+        let want_campbell = args
+            .get("include_campbell")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || args.get("campbell_max_rpm").is_some()
+            || args
+                .get("campbell_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let campbell_only = args
+            .get("campbell_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let campbell_report = if want_campbell {
+            let mut ccfg = hainbuch_core::rotordynamics::CampbellConfig::default();
+            if let Some(ax) = args.get("spin_axis").and_then(|v| v.as_str()) {
+                ccfg.spin_axis = match ax.trim().to_ascii_uppercase().as_str() {
+                    "X" => BalancingAxis::X,
+                    "Z" => BalancingAxis::Z,
+                    _ => BalancingAxis::Y,
+                };
+            }
+            if let Some(v) = args.get("operating_rpm").and_then(|v| v.as_f64()) {
+                ccfg.operating_rpm = v;
+            }
+            if let Some(v) = args.get("campbell_max_rpm").and_then(|v| v.as_f64()) {
+                ccfg.max_rpm = v;
+            }
+            if let Some(v) = args.get("bearing_stiffness_n_mm").and_then(|v| v.as_f64()) {
+                ccfg.bearing_stiffness_n_mm = v;
+            }
+            if let Some(v) = args.get("bearing_span_mm").and_then(|v| v.as_f64()) {
+                ccfg.bearing_span_mm = v;
+            }
+            if let Some(v) = args.get("overhang_mm").and_then(|v| v.as_f64()) {
+                ccfg.overhang_mm = v;
+            }
+            if let Some(v) = args.get("harmonic_order").and_then(|v| v.as_u64()) {
+                ccfg.harmonic_order = v as u32;
+            }
+            if let Some(v) = args
+                .get("min_separation_margin_pct")
+                .and_then(|v| v.as_f64())
+            {
+                ccfg.min_separation_margin_pct = v;
+            }
+            let inertia = solid.inertia_tensor();
+            Some(hainbuch_core::rotordynamics::compute_campbell_diagram(
+                &self.last_build.mass_props,
+                &inertia,
+                self.doc.material.density_g_cm3(),
+                &ccfg,
+            ))
+        } else {
+            None
+        };
+        if campbell_only {
+            if let Some(campbell) = campbell_report {
+                return ToolResult::ok(json!({
+                    "ok": campbell.passed,
+                    "mode": "campbell_rotordynamics",
+                    "campbell_diagram": campbell,
+                }));
+            }
+        }
+
         let res = run_modal_analysis(
             solid,
             &self.last_build.mesh,
@@ -7564,7 +7904,7 @@ impl AgentSession {
                 })
             })
             .collect();
-        ToolResult::ok(json!({
+        let mut out = json!({
             "ok": matches!(res.status, FemStatus::Valid) && !res.modes.is_empty(),
             "status": format!("{:?}", res.status),
             "mesher_used": res.mesher_used,
@@ -7575,7 +7915,14 @@ impl AgentSession {
             "modes": modes_json,
             "elapsed_ms": res.elapsed_ms,
             "warnings": res.warnings,
-        }))
+        });
+        if let (Some(campbell), Some(obj)) = (campbell_report, out.as_object_mut()) {
+            obj.insert(
+                "campbell_diagram".into(),
+                serde_json::to_value(campbell).unwrap_or_default(),
+            );
+        }
+        ToolResult::ok(out)
     }
 
     // -------------------------------------------------------------------------
@@ -8626,13 +8973,146 @@ impl AgentSession {
             .trim()
             .to_ascii_lowercase();
 
+        if mode == "clamping_curve" {
+            let mut ccfg = hainbuch_core::clamping::infer_clamping_config_from_part(
+                &self.doc,
+                &self.last_build,
+            );
+            if let Some(v) = args.get("axial_draw_force_n").and_then(|v| v.as_f64()) {
+                ccfg.axial_draw_force_n = v;
+            }
+            if let Some(v) = args.get("cone_half_angle_deg").and_then(|v| v.as_f64()) {
+                ccfg.cone_half_angle_deg = v;
+            }
+            if let Some(v) = args.get("cone_friction_mu").and_then(|v| v.as_f64()) {
+                ccfg.cone_friction_mu = v;
+            }
+            if let Some(v) = args.get("guide_friction_mu").and_then(|v| v.as_f64()) {
+                ccfg.guide_friction_mu = v;
+            }
+            if let Some(v) = args.get("collet_return_force_n").and_then(|v| v.as_f64()) {
+                ccfg.collet_return_force_n = v;
+            }
+            if let Some(v) = args.get("segment_count").and_then(|v| v.as_u64()) {
+                ccfg.segment_count = v as u32;
+            }
+            if let Some(v) = args.get("segment_mass_kg").and_then(|v| v.as_f64()) {
+                ccfg.segment_mass_kg = v;
+            }
+            if let Some(v) = args.get("segment_cg_radius_mm").and_then(|v| v.as_f64()) {
+                ccfg.segment_cg_radius_mm = v;
+            }
+            if let Some(v) = args
+                .get("workpiece_od_mm")
+                .or_else(|| args.get("workpiece_dia_mm"))
+                .and_then(|v| v.as_f64())
+            {
+                ccfg.workpiece_od_mm = v;
+            }
+            if let Some(v) = args.get("workpiece_id_mm").and_then(|v| v.as_f64()) {
+                ccfg.workpiece_id_mm = v;
+            }
+            if let Some(v) = args
+                .get("clamping_length_mm")
+                .or_else(|| args.get("cone_contact_length_mm"))
+                .and_then(|v| v.as_f64())
+            {
+                ccfg.clamping_length_mm = v;
+            }
+            if let Some(mat_s) = args.get("workpiece_material").and_then(|v| v.as_str()) {
+                if let Some(mk) = MaterialKind::from_str_alias(mat_s) {
+                    ccfg.workpiece_material = mk;
+                }
+            }
+            if let Some(v) = args.get("workpiece_friction_mu").and_then(|v| v.as_f64()) {
+                ccfg.workpiece_friction_mu = v;
+            }
+            if let Some(v) = args.get("cutting_torque_nm").and_then(|v| v.as_f64()) {
+                ccfg.cutting_torque_nm = v;
+            }
+            if let Some(v) = args.get("axial_cutting_force_n").and_then(|v| v.as_f64()) {
+                ccfg.axial_cutting_force_n = v;
+            }
+            if let Some(v) = args.get("delta_temp_c").and_then(|v| v.as_f64()) {
+                ccfg.delta_temp_c = v;
+            }
+            if let Some(v) = args
+                .get("operating_rpm")
+                .or_else(|| args.get("spindle_rpm"))
+                .and_then(|v| v.as_f64())
+            {
+                ccfg.operating_rpm = v;
+            }
+            if let Some(v) = args.get("max_rpm").and_then(|v| v.as_f64()) {
+                ccfg.max_rpm = v;
+            }
+            if let Some(v) = args.get("min_safety_factor").and_then(|v| v.as_f64()) {
+                ccfg.min_safety_factor = v;
+            }
+            return match hainbuch_core::clamping::analyze_clamping_system(&ccfg) {
+                Ok(rep) => {
+                    let mut payload = serde_json::to_value(&rep).unwrap_or_default();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("ok".into(), json!(true));
+                        obj.insert("mode".into(), json!("clamping_curve"));
+                    }
+                    ToolResult::ok(payload)
+                }
+                Err(e) => ToolResult::err(e, json!({ "mode": "clamping_curve" })),
+            };
+        }
+        if mode == "monte_carlo_3d" {
+            let mut mc_cfg = hainbuch_core::metrology::MonteCarlo3DConfig::default();
+            if let Some(src_val) = args.get("sources") {
+                match serde_json::from_value(src_val.clone()) {
+                    Ok(s) => mc_cfg.sources = s,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Invalid monte_carlo_3d 'sources': {e}"),
+                            json!({}),
+                        );
+                    }
+                }
+            }
+            if let Some(v) = args
+                .get("eval_overhang_mm")
+                .or_else(|| args.get("cutting_overhang_mm"))
+                .and_then(|v| v.as_f64())
+            {
+                mc_cfg.eval_overhang_mm = v;
+            }
+            if let Some(v) = args
+                .get("target_max_tir_um")
+                .or_else(|| args.get("target_max_runout_um"))
+                .and_then(|v| v.as_f64())
+            {
+                mc_cfg.target_max_tir_um = v;
+            }
+            if let Some(v) = args.get("min_required_cpk").and_then(|v| v.as_f64()) {
+                mc_cfg.min_required_cpk = v;
+            }
+            if let Some(v) = args.get("sample_count").and_then(|v| v.as_u64()) {
+                mc_cfg.sample_count = v as usize;
+            }
+            if let Some(v) = args.get("seed").and_then(|v| v.as_u64()) {
+                mc_cfg.seed = v;
+            }
+            let rep = hainbuch_core::metrology::run_3d_tolerance_monte_carlo(&mc_cfg);
+            let mut payload = serde_json::to_value(&rep).unwrap_or_default();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("mode".into(), json!("monte_carlo_3d"));
+            }
+            return ToolResult::ok(payload);
+        }
+
         if !matches!(
             mode.as_str(),
             "scan" | "defeature_preview" | "export_calculix" | "run_calculix" | "full"
         ) {
             return ToolResult::err(
                 format!("Unknown cad_tolerance_scan mode '{mode}'"),
-                json!({ "valid": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full"] }),
+                json!({ "valid": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full", "clamping_curve", "monte_carlo_3d"] }),
             );
         }
 
@@ -9449,7 +9929,10 @@ impl AgentSession {
 
         match mode.as_str() {
             "analyze" => {
-                let quick = compute_kss_windage_analysis(&cfg);
+                let quick = match compute_kss_windage_analysis_strict(&cfg) {
+                    Ok(q) => q,
+                    Err(msg) => return ToolResult::err(msg, json!({ "config": cfg })),
+                };
                 let mut payload = serde_json::to_value(&quick).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("ok".into(), json!(true));

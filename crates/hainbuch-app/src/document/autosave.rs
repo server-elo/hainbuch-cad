@@ -1,7 +1,61 @@
 //! Crash-safe PID-isolated atomic autosave and recovery for Hainbuch CAD desktop documents.
 
+use hainbuch_core::assembly::AssemblyDocument;
+use hainbuch_core::drawing::DrawingDocument;
 use hainbuch_core::PartDocument;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Unified crash-recovery session snapshot binding Part + optional Assembly + Drawing together.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutosaveSession {
+    pub part: PartDocument,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly: Option<AssemblyDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<DrawingDocument>,
+}
+
+/// Companion rotating backup path (`<stem>.prev.<ext>`) kept before overwriting the primary snapshot.
+pub fn rotating_backup_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("autosave");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hcpart");
+    path.with_file_name(format!("{stem}.prev.{ext}"))
+}
+
+/// Writes `bytes` durably to `path` via temp file -> `sync_all()` (`fsync`) -> rotating `.prev`
+/// backup of previous valid file -> atomic `rename`.
+fn atomic_durable_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Autosave-Verzeichnis: {e}"))?;
+        }
+    }
+    let tmp = path.with_extension("hcpart.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("Autosave-Datei: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Autosave-Schreibfehler: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Autosave-Fsync fehlgeschlagen: {e}"))?;
+    }
+    if path.is_file() {
+        let prev = rotating_backup_path(path);
+        let _ = std::fs::copy(path, &prev);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Autosave-Rename fehlgeschlagen: {e}")
+    })?;
+    Ok(())
+}
 
 pub fn autosave_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -27,6 +81,12 @@ pub fn autosave_dir() -> PathBuf {
 /// each other's crash recovery state.
 pub fn autosave_path() -> PathBuf {
     autosave_dir().join(format!("autosave_{}.hcpart", std::process::id()))
+}
+
+/// Companion PID-isolated unified session snapshot path (`autosave_<pid>.hcsess`) binding
+/// Part + Assembly + Drawing together.
+pub fn autosave_session_path() -> PathBuf {
+    autosave_dir().join(format!("autosave_{}.hcsess", std::process::id()))
 }
 
 /// Extracts `<pid>` from `"autosave_<pid>.hcpart"`.
@@ -134,7 +194,12 @@ pub fn has_recovery_autosave() -> bool {
 }
 
 pub fn clear_autosave() {
-    let _ = std::fs::remove_file(autosave_path());
+    let p = autosave_path();
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(rotating_backup_path(&p));
+    let s = autosave_session_path();
+    let _ = std::fs::remove_file(&s);
+    let _ = std::fs::remove_file(rotating_backup_path(&s));
 }
 
 /// Removes crashed/stale recovery autosave files in `dir` while preserving active running PIDs.
@@ -156,12 +221,6 @@ pub fn clear_all_recovery_autosaves() {
     let _ = clear_recovery_autosaves_in(&dir, Some(std::process::id()), process_is_alive);
 }
 
-pub fn save_autosave(doc: &PartDocument) -> Result<PathBuf, String> {
-    let path = autosave_path();
-    save_autosave_to(doc, &path)?;
-    Ok(path)
-}
-
 pub fn load_autosave() -> Option<PartDocument> {
     let dir = autosave_dir();
     for p in scan_recovery_autosaves_in(&dir, Some(std::process::id())) {
@@ -173,18 +232,81 @@ pub fn load_autosave() -> Option<PartDocument> {
 }
 
 pub fn save_autosave_to(doc: &PartDocument, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("hcpart.tmp");
-    doc.save_to_file(&tmp).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    let json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+    atomic_durable_write(path, json.as_bytes())
 }
 
+/// Loads `path`, automatically falling back to the rotating `.prev` backup if the primary file
+/// was truncated or corrupted (e.g. sudden power loss mid-write).
 pub fn load_autosave_from(path: &Path) -> Option<PartDocument> {
-    let content = std::fs::read_to_string(path).ok()?;
-    PartDocument::from_json_str(&content).ok()
+    if let Ok(content) = std::fs::read_to_string(path) {
+        if let Ok(doc) = PartDocument::from_json_str(&content) {
+            return Some(doc);
+        }
+    }
+    let prev = rotating_backup_path(path);
+    if let Ok(content) = std::fs::read_to_string(prev) {
+        if let Ok(doc) = PartDocument::from_json_str(&content) {
+            return Some(doc);
+        }
+    }
+    None
+}
+
+/// Durably persists a unified Part + Assembly + Drawing recovery session with `fsync` + atomic rename.
+pub fn save_autosave_session_to(session: &AutosaveSession, path: &Path) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
+    atomic_durable_write(path, json.as_bytes())
+}
+
+/// Saves the PID-isolated unified recovery session alongside the part autosave.
+pub fn save_autosave_session(session: &AutosaveSession) -> Result<PathBuf, String> {
+    let path = autosave_session_path();
+    save_autosave_session_to(session, &path)?;
+    Ok(path)
+}
+
+/// Restores a unified recovery session (with automatic `.prev` fallback if the primary file is corrupted).
+pub fn load_autosave_session_from(path: &Path) -> Option<AutosaveSession> {
+    if let Ok(content) = std::fs::read_to_string(path) {
+        if let Ok(sess) = serde_json::from_str::<AutosaveSession>(&content) {
+            return Some(sess);
+        }
+    }
+    let prev = rotating_backup_path(path);
+    if let Ok(content) = std::fs::read_to_string(prev) {
+        if let Ok(sess) = serde_json::from_str::<AutosaveSession>(&content) {
+            return Some(sess);
+        }
+    }
+    None
+}
+
+/// Restores the newest recoverable unified Part + Assembly + Drawing session, falling back
+/// seamlessly to standalone `.hcpart` recovery files when no `.hcsess` companion exists.
+pub fn load_autosave_session() -> Option<AutosaveSession> {
+    let dir = autosave_dir();
+    for p in scan_recovery_autosaves_in(&dir, Some(std::process::id())) {
+        let sess_p = p.with_extension("hcsess");
+        if let Some(sess) = load_autosave_session_from(&sess_p) {
+            return Some(sess);
+        }
+        if let Some(part) = load_autosave_from(&p) {
+            return Some(AutosaveSession {
+                part,
+                assembly: None,
+                drawing: None,
+            });
+        }
+    }
+    if let Some(sess) = load_autosave_session_from(&autosave_session_path()) {
+        return Some(sess);
+    }
+    load_autosave().map(|part| AutosaveSession {
+        part,
+        assembly: None,
+        drawing: None,
+    })
 }
 
 #[cfg(test)]
@@ -226,6 +348,33 @@ mod tests {
             !found.contains(&p_own),
             "own PID file must be excluded from crash recovery scan"
         );
+
+        // Verify rotating backup recovery survives primary file corruption + session roundtrip
+        let mut doc_v2 = doc.clone();
+        doc_v2.name = "UpdatedPartV2".into();
+        save_autosave_to(&doc_v2, &path).expect("second write creates rotating .prev backup");
+        assert!(rotating_backup_path(&path).is_file());
+        std::fs::write(&path, "{corrupted_truncated_json").unwrap();
+        let recovered_from_prev =
+            load_autosave_from(&path).expect("must fall back to valid rotating .prev backup");
+        assert_eq!(recovered_from_prev.name, doc.name);
+
+        // Verify unified Part+Assembly+Drawing session recovery
+        let sess_path = dir.join("session_recovery.hcsess");
+        let sess = AutosaveSession {
+            part: doc_v2.clone(),
+            assembly: Some(AssemblyDocument::sample_hainbuch_chuck_assembly()),
+            drawing: Some(DrawingDocument::default()),
+        };
+        save_autosave_session_to(&sess, &sess_path).expect("durable session write");
+        let sess_loaded = load_autosave_session_from(&sess_path).expect("session load");
+        assert_eq!(sess_loaded.part.name, "UpdatedPartV2");
+        assert!(sess_loaded.assembly.is_some());
+        assert!(sess_loaded.drawing.is_some());
+
+        // Verify write failure to an impossible path returns Err (never silently ignored)
+        let bad_target = path.join("impossible_child_under_regular_file.hcpart");
+        assert!(save_autosave_to(&doc, &bad_target).is_err());
 
         // Verify `Verwerfen` (`clear_recovery_autosaves_in`) preserves live PIDs of other running instances
         let p_alive = dir.join("autosave_777777.hcpart");

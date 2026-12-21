@@ -232,6 +232,10 @@ pub struct EngineeringVerificationReport {
     pub not_verified_count: usize,
     pub failed_count: usize,
     pub model_fingerprint_sha256: String,
+    /// Full deterministic engineering certificate SHA-256 binding geometry fingerprint,
+    /// solver version (`CARGO_PKG_VERSION`), canonical `EngineeringSpec`, verdict, and every check.
+    #[serde(default)]
+    pub verification_certificate_sha256: String,
     pub volume_mm3: f64,
     pub surface_area_mm2: f64,
     pub mass_kg: f64,
@@ -330,6 +334,7 @@ pub fn verify_part_engineering(
         hints.push("Add at least one solid-generating feature (ExtrudeBoss, RevolveBoss, Loft, SheetMetal, or ImportedStep)".into());
         return finalize_report(
             doc,
+            spec,
             fingerprint,
             mp.volume_mm3,
             mp.surface_area_mm2,
@@ -1475,6 +1480,7 @@ pub fn verify_part_engineering(
 
     finalize_report(
         doc,
+        spec,
         fingerprint,
         mp.volume_mm3,
         mp.surface_area_mm2,
@@ -1498,6 +1504,7 @@ pub fn verify_part_engineering(
 #[allow(clippy::too_many_arguments)]
 fn finalize_report(
     doc: &PartDocument,
+    spec: &EngineeringSpec,
     fingerprint: String,
     volume_mm3: f64,
     surface_area_mm2: f64,
@@ -1537,6 +1544,16 @@ fn finalize_report(
     } else {
         CheckStatus::Pass
     };
+    let cert_payload = serde_json::json!({
+        "hainbuch_version": env!("CARGO_PKG_VERSION"),
+        "model_fingerprint_sha256": &fingerprint,
+        "material": doc.material,
+        "spec": spec,
+        "verdict": verdict,
+        "checks": checks.iter().map(|c| (&c.category, &c.name, c.status, &c.actual, &c.expected)).collect::<Vec<_>>(),
+    });
+    let verification_certificate_sha256 =
+        crate::drawing::sha256_hex(cert_payload.to_string().as_bytes());
     EngineeringVerificationReport {
         part_name: doc.name.clone(),
         verdict,
@@ -1545,6 +1562,7 @@ fn finalize_report(
         not_verified_count,
         failed_count,
         model_fingerprint_sha256: fingerprint,
+        verification_certificate_sha256,
         volume_mm3,
         surface_area_mm2,
         mass_kg,

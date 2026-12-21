@@ -6,9 +6,9 @@
 //! - Compact mass/volume/topology, BVH stats, GPU backend & MCP sync status.
 
 use crate::commands::PendingFeatureCmd;
-use crate::document::DocumentController;
+use crate::document::{AutosaveStatus, DocumentController};
 use crate::ui::theme::{
-    CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_STATUS_BG,
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_STATUS_BG,
 };
 use crate::ui::{tr, PanelVisibility, UnitSystem, ViewportTool};
 use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
@@ -251,6 +251,30 @@ pub fn draw_status_bar(
                     };
                     ui.label(RichText::new(mcp_lbl).small().strong().color(CAD_GREEN));
                     ui.separator();
+
+                    // Observable Autosave status badge (never silently hides disk/permission errors)
+                    match &ctrl.autosave_status {
+                        AutosaveStatus::Idle => {}
+                        AutosaveStatus::Pending => {
+                            ui.colored_label(CAD_AMBER, RichText::new("Autosave...").small());
+                            ui.separator();
+                        }
+                        AutosaveStatus::Saved { saved_count } => {
+                            ui.colored_label(
+                                CAD_GREEN,
+                                RichText::new(format!("Autosave OK ({saved_count})")).small(),
+                            );
+                            ui.separator();
+                        }
+                        AutosaveStatus::Failed(err) => {
+                            ui.colored_label(
+                                HAINBUCH_RED,
+                                RichText::new("AUTOSAVE FEHLER").strong().small(),
+                            )
+                            .on_hover_text(err);
+                            ui.separator();
+                        }
+                    }
 
                     ui.label(
                         RichText::new(format!("GPU: {gpu_backend_name}"))

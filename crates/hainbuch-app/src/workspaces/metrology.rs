@@ -20,10 +20,18 @@ use crate::workspaces::{
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
-    iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
-    iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
-    BalancingAxis, BrepMetrologyReport, Iso14253Zone, Iso1940Grade, Iso2768GeomClass,
-    Iso2768LinearClass, MetrologyStatus, ToleranceChainLink,
+    inspect_cmm_point_cloud, iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm,
+    iso2768_flatness_straightness_mm, iso2768_linear_limit_mm, iso2768_perpendicularity_mm,
+    iso2768_runout_mm, iso2768_symmetry_mm, parse_cmm_xyz_csv, run_3d_tolerance_monte_carlo,
+    BalancingAxis, BrepMetrologyReport, CmmInspectionReport, Iso14253Zone, Iso1940Grade,
+    Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport,
+    ToleranceChainLink,
+};
+use hainbuch_core::rotordynamics::{
+    compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
+};
+use hainbuch_core::wall_thickness::{
+    analyze_wall_thickness, WallThicknessReport, WallThicknessStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +41,7 @@ pub enum MetrologySubTab {
     RunoutAndGdt,
     MeshAudit,
     Iso2768AndStackup,
+    RotordynamicsAndCmm,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +56,9 @@ pub struct MetrologyLabState {
     // 2. 3D B-Rep TIR & GD&T
     pub brep_report: Option<BrepMetrologyReport>,
     pub brep_mesh_rev: u64,
+    // 3. 3D Wall-Thickness Audit
+    pub min_wall_mm: f64,
+    pub wall_report: Option<WallThicknessReport>,
     // 4. ISO 2768 & 1D Tolerance Stackup
     pub iso2768_nominal_mm: f64,
     pub iso2768_linear_class: Iso2768LinearClass,
@@ -56,6 +68,16 @@ pub struct MetrologyLabState {
     pub stackup_target_min_mm: f64,
     pub stackup_use_target_max: bool,
     pub stackup_target_max_mm: f64,
+    // 5. Rotordynamics (Campbell), 3D Monte-Carlo & CMM Soll-Ist
+    pub campbell_cfg: CampbellConfig,
+    pub campbell_report: Option<CampbellReport>,
+    pub mc3d_cfg: MonteCarlo3DConfig,
+    pub mc3d_report: Option<MonteCarlo3DReport>,
+    pub cmm_csv_input: String,
+    pub cmm_profile_tol_mm: f64,
+    pub cmm_align_best_fit: bool,
+    pub cmm_report: Option<CmmInspectionReport>,
+    pub cmm_error: Option<String>,
 }
 
 impl Default for MetrologyLabState {
@@ -69,6 +91,8 @@ impl Default for MetrologyLabState {
             custom_corr_radius_mm: 55.0,
             brep_report: None,
             brep_mesh_rev: 0,
+            min_wall_mm: 2.0,
+            wall_report: None,
             iso2768_nominal_mm: 65.0,
             iso2768_linear_class: Iso2768LinearClass::Medium,
             iso2768_geom_class: Iso2768GeomClass::K,
@@ -77,6 +101,15 @@ impl Default for MetrologyLabState {
             stackup_target_min_mm: 1.90,
             stackup_use_target_max: true,
             stackup_target_max_mm: 2.10,
+            campbell_cfg: CampbellConfig::default(),
+            campbell_report: None,
+            mc3d_cfg: MonteCarlo3DConfig::default(),
+            mc3d_report: None,
+            cmm_csv_input: "X_mm,Y_mm,Z_mm\n0.0,20.0,30.0\n30.0,20.0,0.0\n-30.0,20.0,0.0\n".into(),
+            cmm_profile_tol_mm: 0.05,
+            cmm_align_best_fit: true,
+            cmm_report: None,
+            cmm_error: None,
         }
     }
 }
@@ -85,6 +118,11 @@ impl MetrologyLabState {
     pub fn clear_results(&mut self) {
         self.brep_report = None;
         self.brep_mesh_rev = 0;
+        self.wall_report = None;
+        self.campbell_report = None;
+        self.mc3d_report = None;
+        self.cmm_report = None;
+        self.cmm_error = None;
     }
 }
 
@@ -154,6 +192,12 @@ pub fn ui_metrology_lab(
             MetrologySubTab::Iso2768AndStackup,
             "4. ISO 2768 & Toleranzkette",
         );
+        draw_subtab_pill(
+            ui,
+            &mut state.active_tab,
+            MetrologySubTab::RotordynamicsAndCmm,
+            "5. Campbell / 3D-MC / CMM",
+        );
     });
 
     ui.add_space(10.0);
@@ -173,10 +217,20 @@ pub fn ui_metrology_lab(
             );
         }
         MetrologySubTab::MeshAudit => {
-            draw_mesh_audit_tab(ui, ctrl, show_mesh_wireframe, &mut action);
+            draw_mesh_audit_tab(
+                state,
+                ui,
+                ctrl,
+                show_mesh_wireframe,
+                status_toast,
+                &mut action,
+            );
         }
         MetrologySubTab::Iso2768AndStackup => {
             draw_iso2768_and_stackup_tab(state, ui);
+        }
+        MetrologySubTab::RotordynamicsAndCmm => {
+            draw_rotordynamics_and_cmm_tab(state, ui, ctrl, status_toast);
         }
     }
 
@@ -802,9 +856,11 @@ fn draw_runout_and_gdt_tab(
 }
 
 fn draw_mesh_audit_tab(
+    state: &mut MetrologyLabState,
     ui: &mut egui::Ui,
     ctrl: &DocumentController,
     show_mesh_wireframe: bool,
+    status_toast: &mut String,
     action: &mut MetrologyAction,
 ) {
     ui.columns(2, |cols| {
@@ -967,6 +1023,71 @@ fn draw_mesh_audit_tab(
             }
         });
     });
+
+    ui.add_space(10.0);
+    studio_card(
+        ui,
+        "3D-Wandstaerken- & Mindeststeg-Analyse (Ray-Cast)",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Mindestwandstaerke:");
+                ui.add(
+                    egui::DragValue::new(&mut state.min_wall_mm)
+                        .speed(0.1)
+                        .range(0.2..=100.0)
+                        .suffix(" mm"),
+                );
+                if ui
+                    .button(
+                        RichText::new("3D-Wandstaerke pruefen")
+                            .strong()
+                            .color(CAD_NAVY),
+                    )
+                    .clicked()
+                {
+                    let rep = analyze_wall_thickness(&ctrl.mesh, state.min_wall_mm);
+                    *status_toast = sanitize_ui_text(&rep.summary_de);
+                    state.wall_report = Some(rep);
+                }
+            });
+            if let Some(ref wr) = state.wall_report {
+                ui.add_space(6.0);
+                let col = match wr.status {
+                    WallThicknessStatus::Pass => CAD_GREEN,
+                    WallThicknessStatus::Fail => HAINBUCH_RED,
+                    WallThicknessStatus::NotVerified => CAD_AMBER,
+                };
+                ui.colored_label(
+                    col,
+                    RichText::new(sanitize_ui_text(&wr.summary_de))
+                        .strong()
+                        .small(),
+                );
+                if !wr.hotspots.is_empty() {
+                    ui.add_space(4.0);
+                    for (idx, h) in wr.hotspots.iter().take(4).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "#{}: t={:.2} mm an Flaeche #{} ({:.1}, {:.1}, {:.1} mm)",
+                                    idx + 1,
+                                    h.thickness_mm,
+                                    h.face_id,
+                                    h.position_mm[0],
+                                    h.position_mm[1],
+                                    h.position_mm[2],
+                                ))
+                                .small(),
+                            );
+                            if h.face_id > 0 && ui.small_button("Im 3D markieren").clicked() {
+                                *action = MetrologyAction::HighlightFace(h.face_id);
+                            }
+                        });
+                    }
+                }
+            }
+        },
+    );
 }
 
 fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui) {
@@ -1290,6 +1411,240 @@ fn draw_iso2768_and_stackup_tab(state: &mut MetrologyLabState, ui: &mut egui::Ui
     });
 }
 
+fn draw_rotordynamics_and_cmm_tab(
+    state: &mut MetrologyLabState,
+    ui: &mut egui::Ui,
+    ctrl: &DocumentController,
+    status_toast: &mut String,
+) {
+    ui.columns(2, |cols| {
+        // Left: Speed-Dependent Gyroscopic Rotordynamics & Campbell Diagram
+        studio_card(
+            &mut cols[0],
+            "Rotordynamik & Campbell-Diagramm (4-DOF Kreisel)",
+            |ui| {
+                egui::Grid::new("metro_campbell_inputs")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Betriebsdrehzahl:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.operating_rpm)
+                                .speed(100.0)
+                                .range(500.0..=60_000.0)
+                                .suffix(" rpm"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Max. Sweep-Drehzahl:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.max_rpm)
+                                .speed(250.0)
+                                .range(1_000.0..=100_000.0)
+                                .suffix(" rpm"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Spindel-Lagersteifigkeit:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.bearing_stiffness_n_mm)
+                                .speed(5_000.0)
+                                .range(5_000.0..=2_000_000.0)
+                                .suffix(" N/mm"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Auskragung (Schwerpunkt):");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.overhang_mm)
+                                .speed(1.0)
+                                .range(0.0..=400.0)
+                                .suffix(" mm"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                if ui
+                    .button(
+                        RichText::new("Campbell-Diagramm berechnen")
+                            .strong()
+                            .color(CAD_NAVY),
+                    )
+                    .clicked()
+                {
+                    if let Some(ref inertia) = ctrl.inertia_tensor {
+                        let rep = compute_campbell_diagram(
+                            &ctrl.mass_props,
+                            inertia,
+                            ctrl.doc.material.density_g_cm3(),
+                            &state.campbell_cfg,
+                        );
+                        *status_toast = sanitize_ui_text(&rep.summary_de);
+                        state.campbell_report = Some(rep);
+                    } else {
+                        *status_toast = "Kein gueltiger 3D-Koerper fuer Rotordynamik.".into();
+                    }
+                }
+
+                if let Some(ref rep) = state.campbell_report {
+                    ui.add_space(6.0);
+                    let col = match rep.status {
+                        CampbellStatus::Pass => CAD_GREEN,
+                        CampbellStatus::Fail => HAINBUCH_RED,
+                        CampbellStatus::NotVerified => CAD_AMBER,
+                    };
+                    ui.colored_label(
+                        col,
+                        RichText::new(sanitize_ui_text(&rep.summary_de))
+                            .strong()
+                            .small(),
+                    );
+                    for cs in rep.critical_speeds.iter().take(5) {
+                        let dir = match cs.whirl {
+                            WhirlDirection::Forward => "FWD",
+                            WhirlDirection::Backward => "BWD",
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "- Mode {} {dir} ({}X): {:.0} rpm ({:.1} Hz, Abstand {:.1}%)",
+                                cs.mode_number,
+                                cs.excitation_order,
+                                cs.critical_rpm,
+                                cs.frequency_hz,
+                                cs.separation_from_operating_pct
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
+                }
+            },
+        );
+
+        // Right: 3D Statistical Tolerance Monte-Carlo + Real CMM Soll-Ist Inspection
+        studio_card(
+            &mut cols[1],
+            "3D-Toleranz Monte-Carlo & CMM Soll-Ist Vergleich",
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Auskragung:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.mc3d_cfg.eval_overhang_mm)
+                            .speed(1.0)
+                            .range(5.0..=300.0)
+                            .suffix(" mm"),
+                    );
+                    ui.label("Ziel-TIR:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.mc3d_cfg.target_max_tir_um)
+                            .speed(0.5)
+                            .range(1.0..=200.0)
+                            .suffix(" um"),
+                    );
+                    if ui
+                        .button(RichText::new("3D-Monte-Carlo").strong().color(CAD_BLUE))
+                        .clicked()
+                    {
+                        let rep = run_3d_tolerance_monte_carlo(&state.mc3d_cfg);
+                        *status_toast = sanitize_ui_text(&rep.summary_de);
+                        state.mc3d_report = Some(rep);
+                    }
+                });
+                if let Some(ref mc) = state.mc3d_report {
+                    let col = match mc.status {
+                        MetrologyStatus::Pass => CAD_GREEN,
+                        MetrologyStatus::Fail => HAINBUCH_RED,
+                        MetrologyStatus::NotVerified => CAD_AMBER,
+                    };
+                    ui.colored_label(
+                        col,
+                        RichText::new(sanitize_ui_text(&mc.summary_de))
+                            .small()
+                            .strong(),
+                    );
+                    for s in mc.sensitivity_ranking.iter().take(4) {
+                        ui.label(
+                            RichText::new(format!(
+                                "- {}: {:.1}% Varianzanteil (r={:.2})",
+                                sanitize_ui_text(&s.name),
+                                s.variance_contribution_pct,
+                                s.pearson_correlation
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
+                }
+
+                ui.separator();
+                ui.strong(
+                    RichText::new("CMM / 3D-Scan Punktwolke vs. CAD (ISO 1101 Profil)").small(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Profiltoleranz:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.cmm_profile_tol_mm)
+                            .speed(0.005)
+                            .range(0.002..=5.0)
+                            .suffix(" mm"),
+                    );
+                    ui.checkbox(&mut state.cmm_align_best_fit, "Kabsch/ICP Best-Fit");
+                    if ui
+                        .button(
+                            RichText::new("CMM Soll-Ist pruefen")
+                                .strong()
+                                .color(CAD_NAVY),
+                        )
+                        .clicked()
+                    {
+                        match parse_cmm_xyz_csv(&state.cmm_csv_input) {
+                            Ok(pts) => {
+                                let rep = inspect_cmm_point_cloud(
+                                    &ctrl.mesh,
+                                    &pts,
+                                    state.cmm_profile_tol_mm,
+                                    state.cmm_align_best_fit,
+                                    25,
+                                );
+                                *status_toast = sanitize_ui_text(&rep.summary_de);
+                                state.cmm_report = Some(rep);
+                                state.cmm_error = None;
+                            }
+                            Err(e) => {
+                                state.cmm_error = Some(sanitize_ui_text(&e));
+                                state.cmm_report = None;
+                            }
+                        }
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.cmm_csv_input)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .code_editor(),
+                );
+                if let Some(ref err) = state.cmm_error {
+                    ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+                }
+                if let Some(ref cr) = state.cmm_report {
+                    let col = match cr.status {
+                        MetrologyStatus::Pass => CAD_GREEN,
+                        MetrologyStatus::Fail => HAINBUCH_RED,
+                        MetrologyStatus::NotVerified => CAD_AMBER,
+                    };
+                    ui.colored_label(
+                        col,
+                        RichText::new(sanitize_ui_text(&cr.summary_de))
+                            .small()
+                            .strong(),
+                    );
+                }
+            },
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,6 +1664,16 @@ mod tests {
             ));
             state.brep_mesh_rev = ctrl.mesh_revision;
         }
+        state.wall_report = Some(analyze_wall_thickness(&ctrl.mesh, state.min_wall_mm));
+        if let Some(ref inertia) = ctrl.inertia_tensor {
+            state.campbell_report = Some(compute_campbell_diagram(
+                &ctrl.mass_props,
+                inertia,
+                ctrl.doc.material.density_g_cm3(),
+                &state.campbell_cfg,
+            ));
+        }
+        state.mc3d_report = Some(run_3d_tolerance_monte_carlo(&state.mc3d_cfg));
 
         let ctx = egui::Context::default();
         let mut toast = String::new();
@@ -1317,6 +1682,7 @@ mod tests {
             MetrologySubTab::RunoutAndGdt,
             MetrologySubTab::MeshAudit,
             MetrologySubTab::Iso2768AndStackup,
+            MetrologySubTab::RotordynamicsAndCmm,
         ] {
             state.active_tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {

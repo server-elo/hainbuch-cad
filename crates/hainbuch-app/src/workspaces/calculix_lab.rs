@@ -15,6 +15,9 @@ use crate::workspaces::{
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
+use hainbuch_core::clamping::{
+    analyze_clamping_system, ClampingAnalysisReport, ClampingSystemConfig, ClampingVerdict,
+};
 use hainbuch_core::tolerance_scan::{
     default_chuck_tolerance_specs, defeature_for_simulation, export_assembly_calculix_inp,
     export_calculix_inp, find_calculix_binary, infer_scan_params_from_assembly,
@@ -22,7 +25,7 @@ use hainbuch_core::tolerance_scan::{
     CalculixExportReport, CalculixSolveResult, DefeatureConfig, DefeatureReport, ScanLoadCase,
     ToleranceParameterSpec, ToleranceScanReport, TrafficLight,
 };
-use hainbuch_core::PartDocument;
+use hainbuch_core::{MaterialKind, PartDocument};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,6 +34,7 @@ pub enum CalculixSubTab {
     #[default]
     ToleranceScan360,
     CalculixSolver,
+    ClampingForceCurve,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +62,9 @@ pub struct CalculixLabState {
     pub last_ccx_validation_errors: Option<Vec<String>>,
     pub last_ccx_solve: Option<CalculixSolveResult>,
     pub last_ccx_error: Option<String>,
+    pub clamping_cfg: ClampingSystemConfig,
+    pub clamping_report: Option<ClampingAnalysisReport>,
+    pub clamping_error: Option<String>,
     live_temp_dir: Option<Arc<LabTempDir>>,
     ccx_binary_cached: Option<Option<PathBuf>>,
 }
@@ -80,6 +87,9 @@ impl Default for CalculixLabState {
             last_ccx_validation_errors: None,
             last_ccx_solve: None,
             last_ccx_error: None,
+            clamping_cfg: ClampingSystemConfig::default(),
+            clamping_report: None,
+            clamping_error: None,
             live_temp_dir: None,
             ccx_binary_cached: None,
         }
@@ -132,6 +142,8 @@ impl CalculixLabState {
         self.last_ccx_validation_errors = None;
         self.last_ccx_solve = None;
         self.last_ccx_error = None;
+        self.clamping_report = None;
+        self.clamping_error = None;
         self.live_temp_dir = None;
     }
 
@@ -214,6 +226,12 @@ pub fn ui_calculix_lab(
             CalculixSubTab::CalculixSolver,
             "2. CalculiX (ccx) Export & Live-Solver",
         );
+        draw_subtab_pill(
+            ui,
+            &mut state.active_tab,
+            CalculixSubTab::ClampingForceCurve,
+            "3. Spannkraft-Kurve (RPM & Lame)",
+        );
     });
 
     ui.add_space(10.0);
@@ -232,6 +250,9 @@ pub fn ui_calculix_lab(
         }
         CalculixSubTab::CalculixSolver => {
             draw_calculix_solver_tab(state, ui, doc, has_solid, assembly_ctx, status_toast);
+        }
+        CalculixSubTab::ClampingForceCurve => {
+            draw_clamping_force_curve_tab(state, ui, doc, status_toast);
         }
     }
 
@@ -1092,6 +1113,203 @@ fn run_live_calculix_solve(
     }
 }
 
+fn draw_clamping_force_curve_tab(
+    state: &mut CalculixLabState,
+    ui: &mut egui::Ui,
+    doc: &PartDocument,
+    status_toast: &mut String,
+) {
+    state.clamping_cfg.chuck_material = doc.material;
+    ui.columns(2, |cols| {
+        studio_card(&mut cols[0], "Nichtlineare Spannkraft- & Werkstueck-Parameter", |ui| {
+            egui::Grid::new("clamping_curve_inputs")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Zugkraft F_ax:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.clamping_cfg.axial_draw_force_n)
+                            .speed(500.0)
+                            .range(1_000.0..=250_000.0)
+                            .suffix(" N"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Keilwinkel (Halbwinkel):");
+                    ui.add(
+                        egui::DragValue::new(&mut state.clamping_cfg.cone_half_angle_deg)
+                            .speed(0.25)
+                            .range(2.0..=40.0)
+                            .suffix(" deg"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Reibwert Kegel / Werkstueck:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.cone_friction_mu)
+                                .speed(0.01)
+                                .range(0.0..=0.5),
+                        );
+                        ui.label("/");
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.workpiece_friction_mu)
+                                .speed(0.01)
+                                .range(0.02..=0.6),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Werkstueck OD / ID (Rohr):");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.workpiece_od_mm)
+                                .speed(0.5)
+                                .range(4.0..=300.0)
+                                .suffix(" mm"),
+                        );
+                        ui.label("/");
+                        let max_id = (state.clamping_cfg.workpiece_od_mm - 0.5).max(0.0);
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.workpiece_id_mm)
+                                .speed(0.5)
+                                .range(0.0..=max_id)
+                                .suffix(" mm"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Werkstueck-Material:");
+                    egui::ComboBox::from_id_salt("clamping_wp_mat")
+                        .selected_text(sanitize_ui_text(state.clamping_cfg.workpiece_material.name()))
+                        .show_ui(ui, |ui| {
+                            for m in MaterialKind::ALL {
+                                ui.selectable_value(
+                                    &mut state.clamping_cfg.workpiece_material,
+                                    m,
+                                    sanitize_ui_text(m.name()),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Schnittmoment / Temperatur dT:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.cutting_torque_nm)
+                                .speed(5.0)
+                                .range(0.0..=5_000.0)
+                                .suffix(" Nm"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.delta_temp_c)
+                                .speed(1.0)
+                                .range(-60.0..=150.0)
+                                .suffix(" K"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Betriebs- / Max-Drehzahl:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.operating_rpm)
+                                .speed(100.0)
+                                .range(0.0..=30_000.0)
+                                .suffix(" rpm"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.max_rpm)
+                                .speed(250.0)
+                                .range(1_000.0..=40_000.0)
+                                .suffix(" rpm"),
+                        );
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            if ui
+                .button(RichText::new("Spannkraft-Kurve berechnen").strong().color(CAD_NAVY))
+                .clicked()
+            {
+                match analyze_clamping_system(&state.clamping_cfg) {
+                    Ok(rep) => {
+                        *status_toast = sanitize_ui_text(&rep.summary_de);
+                        state.clamping_report = Some(rep);
+                        state.clamping_error = None;
+                    }
+                    Err(e) => {
+                        state.clamping_error = Some(sanitize_ui_text(&e));
+                        state.clamping_report = None;
+                    }
+                }
+            }
+            if let Some(ref err) = state.clamping_error {
+                ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+            }
+        });
+
+        studio_card(&mut cols[1], "Spannkraft-Scorecard & Drehzahlkurve", |ui| {
+            if let Some(ref rep) = state.clamping_report {
+                let col = match rep.verdict {
+                    ClampingVerdict::Pass => CAD_GREEN,
+                    ClampingVerdict::Fail => HAINBUCH_RED,
+                    ClampingVerdict::NotVerified => CAD_AMBER,
+                };
+                ui.colored_label(
+                    col,
+                    RichText::new(sanitize_ui_text(&rep.summary_de)).strong().small(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("clamping_kpi_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label("Keiluebersetzung / Wirkungsgrad:");
+                        ui.strong(format!(
+                            "{:.2}x ({:.1}%)",
+                            rep.wedge_amplification_ratio, rep.wedge_efficiency_pct
+                        ));
+                        ui.end_row();
+
+                        ui.label("Thermischer Kraftshift:");
+                        ui.label(format!(
+                            "{:+.0} N ({:+.2} um)",
+                            rep.thermal_radial_shift_n, rep.thermal_radial_interference_um
+                        ));
+                        ui.end_row();
+
+                        ui.label("Lame-Einfall OD / Bohrung:");
+                        ui.label(format!(
+                            "{:.2} um / {:.2} um (sigma_vM={:.1} MPa)",
+                            rep.operating_point.workpiece_outer_collapse_um,
+                            rep.operating_point.workpiece_bore_collapse_um,
+                            rep.operating_point.workpiece_von_mises_mpa
+                        ));
+                        ui.end_row();
+
+                        ui.label("Max. sichere Drehzahl / Nulldurchgang:");
+                        ui.strong(format!(
+                            "{:.0} rpm / {:.0} rpm",
+                            rep.max_safe_rpm, rep.zero_force_rpm
+                        ));
+                        ui.end_row();
+                    });
+
+                for w in &rep.warnings {
+                    ui.colored_label(CAD_AMBER, RichText::new(format!("- {}", sanitize_ui_text(w))).small());
+                }
+            } else {
+                ui.label(
+                    RichText::new("Klicken Sie auf 'Spannkraft-Kurve berechnen', um Fliehkraftverlust, Lame-Rohrverformung und sichere Grenzdrehzahl zu pruefen.")
+                        .color(CAD_MUTED),
+                );
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,6 +1353,7 @@ mod tests {
             &state.tol_specs,
             64,
         ));
+        state.clamping_report = analyze_clamping_system(&state.clamping_cfg).ok();
         assert!(state.latest_joint_gap_um().is_some());
 
         let ctx = egui::Context::default();
@@ -1142,6 +1361,7 @@ mod tests {
         for tab in [
             CalculixSubTab::ToleranceScan360,
             CalculixSubTab::CalculixSolver,
+            CalculixSubTab::ClampingForceCurve,
         ] {
             state.active_tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {

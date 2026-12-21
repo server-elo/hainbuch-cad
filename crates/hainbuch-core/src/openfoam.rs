@@ -103,6 +103,10 @@ impl CoolantFluid {
     }
 }
 
+fn default_bore_roughness_um() -> f64 {
+    3.2
+}
+
 /// Complete physical and meshing configuration for OpenFOAM CFD & quick KSS/windage analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenFoamConfig {
@@ -113,6 +117,9 @@ pub struct OpenFoamConfig {
     pub flush_bore_count: u32,
     pub flush_bore_dia_mm: f64,
     pub flush_bore_length_mm: f64,
+    /// Absolute internal bore surface roughness `ε` in `µm` (default `3.2 µm` machined steel).
+    #[serde(default = "default_bore_roughness_um")]
+    pub bore_roughness_um: f64,
     pub outer_diameter_mm: f64,
     pub body_length_mm: f64,
     pub joint_gap_um: f64,
@@ -133,6 +140,7 @@ impl Default for OpenFoamConfig {
             flush_bore_count: 6,
             flush_bore_dia_mm: 5.0,
             flush_bore_length_mm: 85.0,
+            bore_roughness_um: default_bore_roughness_um(),
             outer_diameter_mm: 165.0,
             body_length_mm: 111.0,
             joint_gap_um: 5.0,
@@ -143,6 +151,145 @@ impl Default for OpenFoamConfig {
             auto_defeature: true,
         }
     }
+}
+
+/// Strictly validated OpenFOAM/KSS physical input parameters (guaranteed finite and physically
+/// bounded — never silently substituted with hidden fallback constants).
+#[derive(Debug, Clone)]
+pub struct ValidatedOpenFoamConfig {
+    pub fluid_name: String,
+    pub rho_kg_m3: f64,
+    pub nu_m2_s: f64,
+    pub supply_pressure_bar: f64,
+    pub spindle_rpm: f64,
+    pub flush_bore_count: u32,
+    pub flush_bore_dia_mm: f64,
+    pub flush_bore_length_mm: f64,
+    pub bore_roughness_um: f64,
+    pub outer_diameter_mm: f64,
+    pub body_length_mm: f64,
+    pub joint_gap_um: f64,
+    pub gap_seal_length_mm: f64,
+}
+
+/// Validates every physical parameter in [`OpenFoamConfig`] without silent fallback substitution.
+/// Rejects `NaN`, `Inf`, negative values, or unphysical bore/seal dimensions.
+pub fn validate_openfoam_config(cfg: &OpenFoamConfig) -> Result<ValidatedOpenFoamConfig, String> {
+    let mut errs: Vec<String> = Vec::new();
+    let (rho_kg_m3, nu_m2_s) = match &cfg.fluid {
+        CoolantFluid::Custom {
+            density_kg_m3,
+            kinematic_viscosity_m2_s,
+            ..
+        } => {
+            if !density_kg_m3.is_finite() || *density_kg_m3 <= 0.0 {
+                errs.push(format!(
+                    "Custom-Fluid Dichte ({density_kg_m3}) muss endlich und > 0 kg/m³ sein"
+                ));
+            }
+            if !kinematic_viscosity_m2_s.is_finite() || *kinematic_viscosity_m2_s <= 0.0 {
+                errs.push(format!(
+                    "Custom-Fluid Viskosität ({kinematic_viscosity_m2_s}) muss endlich und > 0 m²/s sein"
+                ));
+            }
+            (*density_kg_m3, *kinematic_viscosity_m2_s)
+        }
+        other => (other.density_kg_m3(), other.kinematic_viscosity_m2_s()),
+    };
+
+    if !cfg.supply_pressure_bar.is_finite() || cfg.supply_pressure_bar < 0.0 {
+        errs.push(format!(
+            "supply_pressure_bar ({}) muss endlich und >= 0 bar sein",
+            cfg.supply_pressure_bar
+        ));
+    }
+    if !cfg.spindle_rpm.is_finite() || cfg.spindle_rpm < 0.0 {
+        errs.push(format!(
+            "spindle_rpm ({}) muss endlich und >= 0 U/min sein",
+            cfg.spindle_rpm
+        ));
+    }
+    if cfg.flush_bore_count > 0 {
+        if !cfg.flush_bore_dia_mm.is_finite() || cfg.flush_bore_dia_mm <= 0.1 {
+            errs.push(format!(
+                "flush_bore_dia_mm ({}) muss bei {} Bohrungen endlich und > 0.1 mm sein",
+                cfg.flush_bore_dia_mm, cfg.flush_bore_count
+            ));
+        }
+        if !cfg.flush_bore_length_mm.is_finite() || cfg.flush_bore_length_mm <= 0.1 {
+            errs.push(format!(
+                "flush_bore_length_mm ({}) muss bei {} Bohrungen endlich und > 0.1 mm sein",
+                cfg.flush_bore_length_mm, cfg.flush_bore_count
+            ));
+        }
+    }
+    if !cfg.bore_roughness_um.is_finite() || cfg.bore_roughness_um < 0.0 {
+        errs.push(format!(
+            "bore_roughness_um ({}) muss endlich und >= 0 µm sein",
+            cfg.bore_roughness_um
+        ));
+    }
+    if !cfg.outer_diameter_mm.is_finite() || cfg.outer_diameter_mm <= 1.0 {
+        errs.push(format!(
+            "outer_diameter_mm ({}) muss endlich und > 1.0 mm sein",
+            cfg.outer_diameter_mm
+        ));
+    }
+    if !cfg.body_length_mm.is_finite() || cfg.body_length_mm <= 1.0 {
+        errs.push(format!(
+            "body_length_mm ({}) muss endlich und > 1.0 mm sein",
+            cfg.body_length_mm
+        ));
+    }
+    if !cfg.joint_gap_um.is_finite() || cfg.joint_gap_um < 0.0 {
+        errs.push(format!(
+            "joint_gap_um ({}) muss endlich und >= 0 µm sein",
+            cfg.joint_gap_um
+        ));
+    }
+    if cfg.joint_gap_um > 0.0
+        && (!cfg.gap_seal_length_mm.is_finite() || cfg.gap_seal_length_mm <= 0.1)
+    {
+        errs.push(format!(
+            "gap_seal_length_mm ({}) muss bei Spalt > 0 endlich und > 0.1 mm sein",
+            cfg.gap_seal_length_mm
+        ));
+    }
+
+    if !errs.is_empty() {
+        return Err(format!(
+            "Ungültige CFD-/KSS-Eingabeparameter: {}",
+            errs.join("; ")
+        ));
+    }
+
+    Ok(ValidatedOpenFoamConfig {
+        fluid_name: cfg.fluid.label_de(),
+        rho_kg_m3,
+        nu_m2_s,
+        supply_pressure_bar: cfg.supply_pressure_bar,
+        spindle_rpm: cfg.spindle_rpm,
+        flush_bore_count: cfg.flush_bore_count,
+        flush_bore_dia_mm: if cfg.flush_bore_count > 0 {
+            cfg.flush_bore_dia_mm
+        } else {
+            cfg.flush_bore_dia_mm.max(0.1)
+        },
+        flush_bore_length_mm: if cfg.flush_bore_count > 0 {
+            cfg.flush_bore_length_mm
+        } else {
+            cfg.flush_bore_length_mm.max(0.1)
+        },
+        bore_roughness_um: cfg.bore_roughness_um,
+        outer_diameter_mm: cfg.outer_diameter_mm,
+        body_length_mm: cfg.body_length_mm,
+        joint_gap_um: cfg.joint_gap_um,
+        gap_seal_length_mm: if cfg.joint_gap_um > 0.0 {
+            cfg.gap_seal_length_mm
+        } else {
+            cfg.gap_seal_length_mm.max(0.1)
+        },
+    })
 }
 
 // ============================================================================
@@ -359,47 +506,169 @@ pub struct OpenFoamQuickResult {
     pub windage_power_loss_w: f64,
     pub windage_torque_nm: f64,
     pub chip_evacuation_score: f64,
+    /// `true` if any invalid input parameter had to be substituted with a fallback default
+    /// (always `false` for [`compute_kss_windage_analysis_strict`]).
+    #[serde(default)]
+    pub used_fallback_defaults: bool,
+    /// Explicit input-validation warnings (empty when all inputs passed strict validation).
+    #[serde(default)]
+    pub input_warnings: Vec<String>,
     pub verdict_de: String,
     pub recommendations_de: Vec<String>,
 }
 
-/// Computes exact incompressible pipe-flow KSS jet velocity (fixed-point Haaland / laminar
-/// Darcy-Weisbach with minor loss `K = 1.5`), cubic annular Poiseuille gap leakage (`Q ∝ h³`),
-/// and Bilgen-Boulos rotating cylinder windage torque/power in air/mist.
+/// Strictly validates [`OpenFoamConfig`] and computes incompressible KSS pipe flow, annular
+/// Poiseuille gap leakage, and rotating windage WITHOUT silent fallback parameter substitution.
+/// Use this for MCP, optimization, case export, and engineering verification.
+pub fn compute_kss_windage_analysis_strict(
+    cfg: &OpenFoamConfig,
+) -> Result<OpenFoamQuickResult, String> {
+    let valid = validate_openfoam_config(cfg)?;
+    Ok(compute_kss_windage_from_validated(
+        &valid,
+        false,
+        Vec::new(),
+    ))
+}
+
+/// Lenient preview wrapper for interactive UI sliders: validates inputs first and, only if an
+/// input is invalid/out-of-range, explicitly records `used_fallback_defaults = true` and populates
+/// `input_warnings` so substituted assumptions are NEVER hidden from the engineer.
 pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult {
-    let rho = cfg.fluid.density_kg_m3().max(1e-3);
-    let nu = cfg.fluid.kinematic_viscosity_m2_s().max(1e-12);
+    if let Ok(valid) = validate_openfoam_config(cfg) {
+        return compute_kss_windage_from_validated(&valid, false, Vec::new());
+    }
+
+    let mut input_warnings = Vec::new();
+    let supply_pressure_bar =
+        if cfg.supply_pressure_bar.is_finite() && cfg.supply_pressure_bar >= 0.0 {
+            cfg.supply_pressure_bar
+        } else {
+            input_warnings.push(format!(
+                "Ersatzwert verwendet: supply_pressure_bar ({}) -> 0.0 bar",
+                cfg.supply_pressure_bar
+            ));
+            0.0
+        };
+    let spindle_rpm = if cfg.spindle_rpm.is_finite() && cfg.spindle_rpm >= 0.0 {
+        cfg.spindle_rpm
+    } else {
+        input_warnings.push(format!(
+            "Ersatzwert verwendet: spindle_rpm ({}) -> 0.0 U/min",
+            cfg.spindle_rpm
+        ));
+        0.0
+    };
+    let flush_bore_dia_mm = if cfg.flush_bore_dia_mm.is_finite() && cfg.flush_bore_dia_mm > 0.1 {
+        cfg.flush_bore_dia_mm
+    } else {
+        if cfg.flush_bore_count > 0 {
+            input_warnings.push(format!(
+                "Ersatzwert verwendet: flush_bore_dia_mm ({}) -> 5.0 mm (starker d⁴-Einfluss!)",
+                cfg.flush_bore_dia_mm
+            ));
+        }
+        5.0
+    };
+    let flush_bore_length_mm =
+        if cfg.flush_bore_length_mm.is_finite() && cfg.flush_bore_length_mm > 0.1 {
+            cfg.flush_bore_length_mm
+        } else {
+            if cfg.flush_bore_count > 0 {
+                input_warnings.push(format!(
+                    "Ersatzwert verwendet: flush_bore_length_mm ({}) -> 85.0 mm",
+                    cfg.flush_bore_length_mm
+                ));
+            }
+            85.0
+        };
+    let bore_roughness_um = if cfg.bore_roughness_um.is_finite() && cfg.bore_roughness_um >= 0.0 {
+        cfg.bore_roughness_um
+    } else {
+        input_warnings.push(format!(
+            "Ersatzwert verwendet: bore_roughness_um ({}) -> 3.2 µm",
+            cfg.bore_roughness_um
+        ));
+        3.2
+    };
+    let outer_diameter_mm = if cfg.outer_diameter_mm.is_finite() && cfg.outer_diameter_mm > 1.0 {
+        cfg.outer_diameter_mm
+    } else {
+        input_warnings.push(format!(
+            "Ersatzwert verwendet: outer_diameter_mm ({}) -> 165.0 mm",
+            cfg.outer_diameter_mm
+        ));
+        165.0
+    };
+    let body_length_mm = if cfg.body_length_mm.is_finite() && cfg.body_length_mm > 1.0 {
+        cfg.body_length_mm
+    } else {
+        input_warnings.push(format!(
+            "Ersatzwert verwendet: body_length_mm ({}) -> 111.0 mm",
+            cfg.body_length_mm
+        ));
+        111.0
+    };
+    let joint_gap_um = if cfg.joint_gap_um.is_finite() && cfg.joint_gap_um >= 0.0 {
+        cfg.joint_gap_um
+    } else {
+        input_warnings.push(format!(
+            "Ersatzwert verwendet: joint_gap_um ({}) -> 0.0 µm",
+            cfg.joint_gap_um
+        ));
+        0.0
+    };
+    let gap_seal_length_mm = if cfg.gap_seal_length_mm.is_finite() && cfg.gap_seal_length_mm > 0.1 {
+        cfg.gap_seal_length_mm
+    } else {
+        if joint_gap_um > 0.0 {
+            input_warnings.push(format!(
+                "Ersatzwert verwendet: gap_seal_length_mm ({}) -> 18.0 mm",
+                cfg.gap_seal_length_mm
+            ));
+        }
+        18.0
+    };
+
+    let valid = ValidatedOpenFoamConfig {
+        fluid_name: cfg.fluid.label_de(),
+        rho_kg_m3: cfg.fluid.density_kg_m3().max(1e-3),
+        nu_m2_s: cfg.fluid.kinematic_viscosity_m2_s().max(1e-12),
+        supply_pressure_bar,
+        spindle_rpm,
+        flush_bore_count: cfg.flush_bore_count,
+        flush_bore_dia_mm,
+        flush_bore_length_mm,
+        bore_roughness_um,
+        outer_diameter_mm,
+        body_length_mm,
+        joint_gap_um,
+        gap_seal_length_mm,
+    };
+    compute_kss_windage_from_validated(&valid, !input_warnings.is_empty(), input_warnings)
+}
+
+fn compute_kss_windage_from_validated(
+    vcfg: &ValidatedOpenFoamConfig,
+    used_fallback_defaults: bool,
+    input_warnings: Vec<String>,
+) -> OpenFoamQuickResult {
+    let rho = vcfg.rho_kg_m3;
+    let nu = vcfg.nu_m2_s;
     let mu = rho * nu;
 
-    let supply_pressure_bar = if cfg.supply_pressure_bar.is_finite() {
-        cfg.supply_pressure_bar.max(0.0)
-    } else {
-        0.0
-    };
+    let supply_pressure_bar = vcfg.supply_pressure_bar;
     let dp_pa = supply_pressure_bar * 1.0e5;
 
-    let spindle_rpm = if cfg.spindle_rpm.is_finite() {
-        cfg.spindle_rpm.max(0.0)
-    } else {
-        0.0
-    };
+    let spindle_rpm = vcfg.spindle_rpm;
     let omega = 2.0 * PI * spindle_rpm / 60.0;
 
-    let bore_count = cfg.flush_bore_count;
-    let d_m = if cfg.flush_bore_dia_mm.is_finite() && cfg.flush_bore_dia_mm > 0.1 {
-        cfg.flush_bore_dia_mm * 1.0e-3
-    } else {
-        5.0e-3
-    };
-    let l_m = if cfg.flush_bore_length_mm.is_finite() && cfg.flush_bore_length_mm > 0.1 {
-        cfg.flush_bore_length_mm * 1.0e-3
-    } else {
-        85.0e-3
-    };
+    let bore_count = vcfg.flush_bore_count;
+    let d_m = vcfg.flush_bore_dia_mm * 1.0e-3;
+    let l_m = vcfg.flush_bore_length_mm * 1.0e-3;
     let l_over_d = l_m / d_m;
 
-    // Machined steel bore absolute roughness ε = 3.2 µm
-    let rel_roughness = (3.2e-6 / d_m).clamp(1.0e-6, 0.05);
+    let rel_roughness = ((vcfg.bore_roughness_um * 1.0e-6) / d_m).clamp(1.0e-6, 0.05);
     // K_total = K_entrance (0.5) + K_exit_jet (1.0) = 1.5
     const K_ENTRANCE: f64 = 0.5;
     const K_TOTAL: f64 = 1.5;
@@ -458,28 +727,12 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
 
     // 2. Exact annular Poiseuille gap leakage: Q_leak = (π * D_seal * h³ * Δp) / (12 * μ * L_seal)
     // Strictly obeys the cubic h³ law (3x gap -> exactly 27x leakage).
-    let outer_d_m = if cfg.outer_diameter_mm.is_finite() && cfg.outer_diameter_mm > 1.0 {
-        cfg.outer_diameter_mm * 1.0e-3
-    } else {
-        0.165
-    };
-    let body_l_m = if cfg.body_length_mm.is_finite() && cfg.body_length_mm > 1.0 {
-        cfg.body_length_mm * 1.0e-3
-    } else {
-        0.111
-    };
+    let outer_d_m = vcfg.outer_diameter_mm * 1.0e-3;
+    let body_l_m = vcfg.body_length_mm * 1.0e-3;
     let d_seal_m = 0.72 * outer_d_m;
-    let joint_gap_um = if cfg.joint_gap_um.is_finite() {
-        cfg.joint_gap_um.max(0.0)
-    } else {
-        0.0
-    };
+    let joint_gap_um = vcfg.joint_gap_um;
     let h_m = joint_gap_um * 1.0e-6;
-    let l_seal_m = if cfg.gap_seal_length_mm.is_finite() && cfg.gap_seal_length_mm > 0.1 {
-        cfg.gap_seal_length_mm * 1.0e-3
-    } else {
-        0.018
-    };
+    let l_seal_m = vcfg.gap_seal_length_mm * 1.0e-3;
     let q_leak_m3_s = (PI * d_seal_m * h_m * h_m * h_m * dp_pa) / (12.0 * mu * l_seal_m);
     let gap_leakage_ml_min = q_leak_m3_s * 6.0e7;
     let chip_ingress_risk = joint_gap_um > 10.0 || gap_leakage_ml_min > 50.0;
@@ -583,7 +836,7 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
     };
 
     OpenFoamQuickResult {
-        fluid_name: cfg.fluid.label_de(),
+        fluid_name: vcfg.fluid_name.clone(),
         supply_pressure_bar,
         spindle_rpm,
         reynolds_bore,
@@ -601,6 +854,8 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         windage_power_loss_w,
         windage_torque_nm,
         chip_evacuation_score,
+        used_fallback_defaults,
+        input_warnings,
         verdict_de,
         recommendations_de,
     }
@@ -704,7 +959,8 @@ pub fn export_openfoam_case(
     // by 1e-3 so snappyHexMesh intersects the exact chuck surface.
     let stl_triangle_count = scale_stl_mm_to_meters(&stl_path)?;
 
-    let quick_analysis = compute_kss_windage_analysis(cfg);
+    let quick_analysis =
+        compute_kss_windage_analysis_strict(cfg).map_err(CoreError::InvalidDocument)?;
     let mp = solid.mass_properties();
     let pad = if cfg.domain_padding_factor.is_finite() {
         cfg.domain_padding_factor.clamp(1.15, 5.0)
@@ -1683,6 +1939,19 @@ pub fn run_openfoam_case(
     case_dir: &Path,
     timeout_secs: u64,
 ) -> Result<OpenFoamSolveResult, CoreError> {
+    run_openfoam_case_with_context(case_dir, timeout_secs, &crate::job::JobContext::new())
+}
+
+/// Runs `Allrun` inside `case_dir` with cooperative [`crate::job::JobContext`] cancellation and
+/// full process-group termination (`kill -KILL -pgid` on Unix / `taskkill /F /T` on Windows).
+pub fn run_openfoam_case_with_context(
+    case_dir: &Path,
+    timeout_secs: u64,
+    ctx: &crate::job::JobContext,
+) -> Result<OpenFoamSolveResult, CoreError> {
+    if let Err(je) = ctx.check() {
+        return Err(CoreError::InvalidDocument(format!("OpenFOAM {je}")));
+    }
     if !case_dir.is_dir() {
         return Err(CoreError::InvalidDocument(format!(
             "OpenFOAM-Case-Verzeichnis nicht gefunden: {}",
@@ -1754,9 +2023,21 @@ pub fn run_openfoam_case(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if let Err(je) = ctx.check() {
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(CoreError::InvalidDocument(format!(
+                        "OpenFOAM abgebrochen ({je}) - Subprozessgruppe beendet."
+                    )));
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    terminate_process_tree(&mut child, child_pid);
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -1772,7 +2053,7 @@ pub fn run_openfoam_case(
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             Err(e) => {
-                terminate_process_tree(&mut child, child_pid);
+                crate::job::terminate_child_process_tree(&mut child, child_pid);
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
@@ -2103,22 +2384,6 @@ fn read_pipe_tail<R: Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
         }
     }
     ring.into_iter().collect()
-}
-
-fn terminate_process_tree(child: &mut std::process::Child, pid: u32) {
-    #[cfg(unix)]
-    {
-        // Send SIGKILL to the entire process group (-pid) created via process_group(0).
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn sanitize_case_identifier(raw: &str) -> String {
@@ -2732,5 +2997,37 @@ End
             parse_openfoam_solver_log("FOAM FATAL ERROR: floating point exception\n", 1, &targets);
         assert!(!r_fail.completed && !r_fail.converged);
         assert_eq!(r_fail.status, OpenFoamConvergenceStatus::Failed);
+    }
+
+    #[test]
+    fn strict_cfd_validation_rejects_invalid_inputs_instead_of_silent_defaults() {
+        let bad_dia = OpenFoamConfig {
+            flush_bore_count: 6,
+            flush_bore_dia_mm: 0.0,
+            ..OpenFoamConfig::default()
+        };
+        assert!(
+            compute_kss_windage_analysis_strict(&bad_dia).is_err(),
+            "Zero bore diameter must be rejected in strict mode (no silent 5 mm fallback)"
+        );
+        let preview = compute_kss_windage_analysis(&bad_dia);
+        assert!(preview.used_fallback_defaults);
+        assert!(preview
+            .input_warnings
+            .iter()
+            .any(|w| w.contains("flush_bore_dia_mm")));
+
+        let bad_nan = OpenFoamConfig {
+            supply_pressure_bar: f64::NAN,
+            spindle_rpm: -100.0,
+            ..OpenFoamConfig::default()
+        };
+        let err = validate_openfoam_config(&bad_nan).unwrap_err();
+        assert!(err.contains("supply_pressure_bar") && err.contains("spindle_rpm"));
+
+        let good = compute_kss_windage_analysis_strict(&OpenFoamConfig::default())
+            .expect("valid default config");
+        assert!(!good.used_fallback_defaults);
+        assert!(good.input_warnings.is_empty());
     }
 }

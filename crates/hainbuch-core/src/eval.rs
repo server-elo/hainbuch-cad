@@ -319,8 +319,10 @@ impl EvalState {
         resolve_faces(mesh, raw_ids, sigs)
     }
 
-    /// Resolves edge references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST,
-    /// falling back to geometric `EdgeSignature` only when no TNP keys are bound or signatures exist.
+    /// Resolves edge references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST using
+    /// explicit [`crate::tnp::TnpResolutionPolicy::ExactOne`] so split edges never silently fillet
+    /// or chamfer unintended segments, falling back to geometric `EdgeSignature` only when no TNP
+    /// keys are bound.
     fn resolve_edges_for_feature(
         &mut self,
         feat_id: FeatureId,
@@ -330,24 +332,36 @@ impl EvalState {
         if let Some(keys) = self.tnp_edge_refs.get(&feat_id) {
             if !keys.is_empty() {
                 let mut ids = Vec::new();
+                let mut ambiguous = Vec::new();
                 let mut missing = Vec::new();
                 for (idx, k) in keys.iter().enumerate() {
-                    let hits = self.tnp_registry.resolve_edge(k);
-                    if hits.is_empty() {
-                        missing.push(idx);
-                    } else {
-                        for h in hits {
-                            if !ids.contains(&h) {
-                                ids.push(h);
+                    match self
+                        .tnp_registry
+                        .resolve_edge_with_policy(k, crate::tnp::TnpResolutionPolicy::ExactOne)
+                    {
+                        crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
+                            for h in hits {
+                                if !ids.contains(&h) {
+                                    ids.push(h);
+                                }
                             }
+                        }
+                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
+                            ambiguous.push(idx);
+                        }
+                        crate::tnp::TnpResolutionOutcome::Missing => {
+                            missing.push(idx);
                         }
                     }
                 }
-                if (!ids.is_empty() && missing.is_empty()) || sigs.is_empty() {
+                if !ambiguous.is_empty()
+                    || (!ids.is_empty() && missing.is_empty())
+                    || sigs.is_empty()
+                {
                     return Resolution {
                         ids,
                         uncertain: Vec::new(),
-                        ambiguous: Vec::new(),
+                        ambiguous,
                         missing,
                     };
                 }

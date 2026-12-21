@@ -1,0 +1,575 @@
+//! Speed-Dependent Gyroscopic Rotordynamics & Campbell Diagram Engine.
+//!
+//! Solves the coupled 4-DOF overhung Jeffcott / Stodola-Green gyroscopic rotor model
+//! directly from exact OpenCASCADE B-Rep `MassProperties` and `InertiaTensor`:
+//! - Polar mass moment of inertia `I_p` and transverse moment `I_t` along the chosen spin axis,
+//! - Spindle nose radial bearing stiffness `k_r`, angular bearing span `S` (`k_theta`), and
+//!   CoM overhang `L`,
+//! - Exact forward-whirl (`+`) and backward-whirl (`-`) natural frequency branches `f1-, f1+, f2-, f2+`
+//!   via guaranteed bracketed root isolation (`P_s(0) > 0`, `P_s(sqrt(k_r/m)) <= 0`, `P_s(+inf) > 0`),
+//! - Exact bisection-refined critical speed crossings for `1X` unbalance, `2X` misalignment,
+//!   and optional `Z*X` cutter tooth-pass harmonics,
+//! - API 610 / ISO 21940 separation margin audit at `operating_rpm`.
+
+use crate::metrology::BalancingAxis;
+use hainbuch_kernel::{InertiaTensor, MassProperties};
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+fn default_operating_rpm() -> f64 {
+    8_000.0
+}
+fn default_max_rpm() -> f64 {
+    24_000.0
+}
+fn default_rpm_steps() -> usize {
+    49
+}
+fn default_bearing_stiffness_n_mm() -> f64 {
+    250_000.0 // 250 N/um typical HSK-A63 / precision angular-contact spindle nose stiffness
+}
+fn default_bearing_span_mm() -> f64 {
+    90.0
+}
+fn default_overhang_mm() -> f64 {
+    55.0
+}
+fn default_min_separation_margin_pct() -> f64 {
+    20.0
+}
+
+/// Configuration for speed-dependent gyroscopic Campbell diagram analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampbellConfig {
+    #[serde(default)]
+    pub spin_axis: BalancingAxis,
+    /// Target operating spindle speed in RPM.
+    #[serde(default = "default_operating_rpm")]
+    pub operating_rpm: f64,
+    /// Upper RPM limit of the Campbell diagram sweep.
+    #[serde(default = "default_max_rpm")]
+    pub max_rpm: f64,
+    /// Number of RPM sweep samples (`9..=241`).
+    #[serde(default = "default_rpm_steps")]
+    pub rpm_steps: usize,
+    /// Radial spindle-nose bearing stiffness `k_r` in N/mm (`250_000` N/mm = `250` N/um).
+    #[serde(default = "default_bearing_stiffness_n_mm")]
+    pub bearing_stiffness_n_mm: f64,
+    /// Effective front-to-rear spindle bearing support span `S` in mm (sets angular stiffness `k_theta = 0.5 * k_r * S^2`).
+    #[serde(default = "default_bearing_span_mm")]
+    pub bearing_span_mm: f64,
+    /// Axial overhang `L` from front spindle nose bearing to rotor center of mass in mm.
+    #[serde(default = "default_overhang_mm")]
+    pub overhang_mm: f64,
+    /// Optional cutter flute / jaw-lobe harmonic count (`0` = disabled; e.g. `3` for 3-segment collet or 4-flute mill).
+    #[serde(default)]
+    pub harmonic_order: u32,
+    /// Minimum required speed separation margin from critical speeds at `operating_rpm` in `%` (typically `20%`).
+    #[serde(default = "default_min_separation_margin_pct")]
+    pub min_separation_margin_pct: f64,
+}
+
+impl Default for CampbellConfig {
+    fn default() -> Self {
+        Self {
+            spin_axis: BalancingAxis::Y,
+            operating_rpm: default_operating_rpm(),
+            max_rpm: default_max_rpm(),
+            rpm_steps: default_rpm_steps(),
+            bearing_stiffness_n_mm: default_bearing_stiffness_n_mm(),
+            bearing_span_mm: default_bearing_span_mm(),
+            overhang_mm: default_overhang_mm(),
+            harmonic_order: 0,
+            min_separation_margin_pct: default_min_separation_margin_pct(),
+        }
+    }
+}
+
+/// Explicit 3-state verification verdict for rotordynamics Campbell analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CampbellStatus {
+    Pass,
+    Fail,
+    NotVerified,
+}
+
+/// Whirl direction of a gyroscopic rotor mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhirlDirection {
+    Forward,
+    Backward,
+}
+
+/// One RPM point on the Campbell diagram containing all 4 coupled natural frequency branches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampbellSpeedPoint {
+    pub rpm: f64,
+    pub sync_1x_hz: f64,
+    pub sync_2x_hz: f64,
+    pub mode1_backward_hz: f64,
+    pub mode1_forward_hz: f64,
+    pub mode2_backward_hz: f64,
+    pub mode2_forward_hz: f64,
+}
+
+/// Exact critical speed crossing between a rotor whirl branch and an excitation order line (`order * RPM / 60`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticalSpeedCrossing {
+    pub mode_number: u8,
+    pub whirl: WhirlDirection,
+    pub excitation_order: u32,
+    pub critical_rpm: f64,
+    pub frequency_hz: f64,
+    pub separation_from_operating_pct: f64,
+}
+
+/// Complete speed-dependent gyroscopic rotordynamics & Campbell diagram report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampbellReport {
+    pub status: CampbellStatus,
+    pub passed: bool,
+    pub rotor_mass_kg: f64,
+    pub polar_inertia_kg_m2: f64,
+    pub transverse_inertia_kg_m2: f64,
+    pub gyroscopic_ratio_ip_over_it: f64,
+    pub static_mode1_hz: f64,
+    pub static_mode2_hz: f64,
+    pub operating_rpm: f64,
+    pub operating_point: CampbellSpeedPoint,
+    pub first_1x_forward_critical_rpm: Option<f64>,
+    pub nearest_critical_rpm: Option<f64>,
+    pub separation_margin_pct: f64,
+    pub min_separation_margin_pct: f64,
+    pub critical_speeds: Vec<CriticalSpeedCrossing>,
+    pub speed_points: Vec<CampbellSpeedPoint>,
+    pub warnings: Vec<String>,
+    pub summary_de: String,
+}
+
+/// Coupled 4-DOF gyroscopic rotor physical parameters in strict SI units (`kg`, `m`, `N`, `rad/s`).
+#[derive(Clone, Copy)]
+struct RotorSi {
+    m: f64,
+    ip: f64,
+    it: f64,
+    k11: f64,
+    k12: f64,
+    k22: f64,
+}
+
+impl RotorSi {
+    /// Evaluates characteristic polynomial `P_s(omega)` for `s = +1.0` (Forward) or `s = -1.0` (Backward).
+    #[inline]
+    fn char_poly(&self, omega: f64, spin_omega: f64, sign: f64) -> f64 {
+        let a = self.k11 - self.m * omega * omega;
+        let b = self.k22 - self.it * omega * omega + sign * self.ip * spin_omega * omega;
+        a * b - self.k12 * self.k12
+    }
+
+    /// Computes exact positive angular whirl frequencies `(omega1, omega2)` in rad/s for
+    /// `sign = +1.0` (Forward whirl) or `sign = -1.0` (Backward whirl) at shaft speed `spin_omega`.
+    fn solve_whirl_pair(&self, spin_omega: f64, sign: f64) -> (f64, f64) {
+        let omega_a = (self.k11 / self.m).sqrt();
+
+        // Decoupled case (zero overhang L == 0): exact closed-form roots!
+        if self.k12.abs() <= 1e-12 * self.k11.max(1.0) {
+            let disc = ((self.ip * spin_omega).powi(2) + 4.0 * self.it * self.k22).max(0.0);
+            let omega_tilt = (sign * self.ip * spin_omega + disc.sqrt()) / (2.0 * self.it);
+            return if omega_a <= omega_tilt {
+                (omega_a, omega_tilt)
+            } else {
+                (omega_tilt, omega_a)
+            };
+        }
+
+        // Coupled case (L > 0): P_s(0) = k11*k22 - k12^2 > 0, P_s(omega_a) = -k12^2 < 0, P_s(+inf) = +inf.
+        // Guaranteed interlacing: exactly one root in (0, omega_a) and one root in (omega_a, +inf)!
+        let mut lo1 = 0.0_f64;
+        let mut hi1 = omega_a;
+        for _ in 0..72 {
+            let mid = 0.5 * (lo1 + hi1);
+            if self.char_poly(mid, spin_omega, sign) > 0.0 {
+                lo1 = mid;
+            } else {
+                hi1 = mid;
+            }
+        }
+        let w1 = 0.5 * (lo1 + hi1);
+
+        let mut lo2 = omega_a;
+        let mut hi2 = (omega_a * 2.0)
+            + (self.k22 / self.it).sqrt() * 2.0
+            + (self.ip * spin_omega / self.it).abs()
+            + 10.0;
+        while self.char_poly(hi2, spin_omega, sign) <= 0.0 && hi2 < 1e9 {
+            hi2 *= 2.0;
+        }
+        for _ in 0..72 {
+            let mid = 0.5 * (lo2 + hi2);
+            if self.char_poly(mid, spin_omega, sign) < 0.0 {
+                lo2 = mid;
+            } else {
+                hi2 = mid;
+            }
+        }
+        let w2 = 0.5 * (lo2 + hi2);
+        (w1, w2)
+    }
+
+    fn eval_point(&self, rpm: f64) -> CampbellSpeedPoint {
+        let spin_omega = 2.0 * PI * rpm / 60.0;
+        let (w1_bwd, w2_bwd) = self.solve_whirl_pair(spin_omega, -1.0);
+        let (w1_fwd, w2_fwd) = self.solve_whirl_pair(spin_omega, 1.0);
+        let inv_2pi = 1.0 / (2.0 * PI);
+        CampbellSpeedPoint {
+            rpm,
+            sync_1x_hz: rpm / 60.0,
+            sync_2x_hz: 2.0 * rpm / 60.0,
+            mode1_backward_hz: w1_bwd * inv_2pi,
+            mode1_forward_hz: w1_fwd * inv_2pi,
+            mode2_backward_hz: w2_bwd * inv_2pi,
+            mode2_forward_hz: w2_fwd * inv_2pi,
+        }
+    }
+}
+
+/// Computes a full speed-dependent gyroscopic Campbell diagram from B-Rep mass & inertia properties.
+pub fn compute_campbell_diagram(
+    mp: &MassProperties,
+    inertia: &InertiaTensor,
+    density_g_cm3: f64,
+    cfg: &CampbellConfig,
+) -> CampbellReport {
+    let invalid = |msg: String| CampbellReport {
+        status: CampbellStatus::NotVerified,
+        passed: false,
+        rotor_mass_kg: 0.0,
+        polar_inertia_kg_m2: 0.0,
+        transverse_inertia_kg_m2: 0.0,
+        gyroscopic_ratio_ip_over_it: 0.0,
+        static_mode1_hz: 0.0,
+        static_mode2_hz: 0.0,
+        operating_rpm: if cfg.operating_rpm.is_finite() {
+            cfg.operating_rpm
+        } else {
+            0.0
+        },
+        operating_point: CampbellSpeedPoint {
+            rpm: 0.0,
+            sync_1x_hz: 0.0,
+            sync_2x_hz: 0.0,
+            mode1_backward_hz: 0.0,
+            mode1_forward_hz: 0.0,
+            mode2_backward_hz: 0.0,
+            mode2_forward_hz: 0.0,
+        },
+        first_1x_forward_critical_rpm: None,
+        nearest_critical_rpm: None,
+        separation_margin_pct: 0.0,
+        min_separation_margin_pct: cfg.min_separation_margin_pct,
+        critical_speeds: Vec::new(),
+        speed_points: Vec::new(),
+        warnings: vec![msg.clone()],
+        summary_de: format!("NOT_VERIFIED: {msg}"),
+    };
+
+    if !density_g_cm3.is_finite()
+        || density_g_cm3 <= 0.0
+        || !mp.volume_mm3.is_finite()
+        || mp.volume_mm3 <= 1e-6
+    {
+        return invalid("Ungueltige Bauteilmasse oder Dichte fuer Rotordynamik.".into());
+    }
+    if !inertia.valid {
+        return invalid("Ungueltiger Traegheitstensor (OCCT InertiaTensor invalid).".into());
+    }
+    if !cfg.operating_rpm.is_finite() || cfg.operating_rpm <= 0.0 {
+        return invalid(
+            "Ungueltige Betriebsdrehzahl: operating_rpm muss endlich und > 0 sein.".into(),
+        );
+    }
+    if !cfg.max_rpm.is_finite() || cfg.max_rpm <= 0.0 {
+        return invalid("Ungueltige Maximaldrehzahl: max_rpm muss endlich und > 0 sein.".into());
+    }
+    if !cfg.bearing_stiffness_n_mm.is_finite() || cfg.bearing_stiffness_n_mm <= 0.0 {
+        return invalid(
+            "Ungueltige Lagersteifigkeit: bearing_stiffness_n_mm muss > 0 N/mm sein.".into(),
+        );
+    }
+    if !cfg.bearing_span_mm.is_finite() || cfg.bearing_span_mm <= 1.0 {
+        return invalid("Ungueltiger Lagerabstand: bearing_span_mm muss > 1 mm sein.".into());
+    }
+    if !cfg.overhang_mm.is_finite() || cfg.overhang_mm < 0.0 {
+        return invalid("Ungueltige Auskragung: overhang_mm muss >= 0 mm sein.".into());
+    }
+    if !cfg.min_separation_margin_pct.is_finite() || cfg.min_separation_margin_pct < 0.0 {
+        return invalid(
+            "Ungueltiger Sicherheitsabstand: min_separation_margin_pct muss >= 0% sein.".into(),
+        );
+    }
+
+    let rotor_mass_kg = mp.volume_mm3 * density_g_cm3 * 1.0e-6;
+    let mi = inertia.mass_inertia_kg_mm2(density_g_cm3);
+    // Convert kg*mm^2 -> kg*m^2 (1e-6)
+    let (ip_kg_m2, it_kg_m2) = match cfg.spin_axis {
+        BalancingAxis::X => (mi.ixx * 1.0e-6, 0.5 * (mi.iyy + mi.izz) * 1.0e-6),
+        BalancingAxis::Y => (mi.iyy * 1.0e-6, 0.5 * (mi.ixx + mi.izz) * 1.0e-6),
+        BalancingAxis::Z => (mi.izz * 1.0e-6, 0.5 * (mi.ixx + mi.iyy) * 1.0e-6),
+    };
+    if !ip_kg_m2.is_finite() || ip_kg_m2 <= 1e-12 || !it_kg_m2.is_finite() || it_kg_m2 <= 1e-12 {
+        return invalid("Traegheitsmomente I_p / I_t sind degeneriert oder nicht endlich.".into());
+    }
+
+    let k_r = cfg.bearing_stiffness_n_mm * 1_000.0; // N/mm -> N/m
+    let span_m = cfg.bearing_span_mm * 1.0e-3;
+    let overhang_m = cfg.overhang_mm * 1.0e-3;
+    let k_theta = 0.5 * k_r * span_m * span_m; // N*m/rad for dual-bearing span S
+    let rotor = RotorSi {
+        m: rotor_mass_kg,
+        ip: ip_kg_m2,
+        it: it_kg_m2,
+        k11: k_r,
+        k12: -k_r * overhang_m,
+        k22: k_r * overhang_m * overhang_m + k_theta,
+    };
+
+    let sweep_max = cfg.max_rpm.max(cfg.operating_rpm * 1.25);
+    let steps = cfg.rpm_steps.clamp(9, 241);
+    let mut speed_points = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let rpm = sweep_max * (i as f64) / ((steps - 1) as f64);
+        speed_points.push(rotor.eval_point(rpm));
+    }
+
+    let static_pt = speed_points[0].clone();
+    let operating_point = rotor.eval_point(cfg.operating_rpm);
+
+    // Search exact critical speed crossings up to max(sweep_max, 2.5 * operating_rpm) so
+    // separation margin is always accurate even if critical speed is just above max_rpm!
+    let search_max_rpm = sweep_max.max(cfg.operating_rpm * 2.5);
+    let mut orders = vec![1u32, 2u32];
+    if cfg.harmonic_order >= 3 && !orders.contains(&cfg.harmonic_order) {
+        orders.push(cfg.harmonic_order);
+    }
+
+    type BranchDef = (u8, WhirlDirection, fn(&CampbellSpeedPoint) -> f64);
+    let branches: [BranchDef; 4] = [
+        (1, WhirlDirection::Backward, |p| p.mode1_backward_hz),
+        (1, WhirlDirection::Forward, |p| p.mode1_forward_hz),
+        (2, WhirlDirection::Backward, |p| p.mode2_backward_hz),
+        (2, WhirlDirection::Forward, |p| p.mode2_forward_hz),
+    ];
+
+    let search_samples = 160usize;
+    let mut critical_speeds = Vec::new();
+    for &order in &orders {
+        let ord_f = order as f64;
+        for &(mode_num, whirl, getter) in &branches {
+            let mut prev_rpm = 0.0_f64;
+            let mut prev_diff = getter(&rotor.eval_point(0.0)); // > 0 at rpm=0
+            for k in 1..=search_samples {
+                let rpm = search_max_rpm * (k as f64) / (search_samples as f64);
+                let diff = getter(&rotor.eval_point(rpm)) - ord_f * rpm / 60.0;
+                if prev_diff > 0.0 && diff <= 0.0 {
+                    // Bisection refinement to < 1e-4 RPM
+                    let mut a = prev_rpm;
+                    let mut b = rpm;
+                    for _ in 0..44 {
+                        let m = 0.5 * (a + b);
+                        let dm = getter(&rotor.eval_point(m)) - ord_f * m / 60.0;
+                        if dm > 0.0 {
+                            a = m;
+                        } else {
+                            b = m;
+                        }
+                    }
+                    let crit_rpm = 0.5 * (a + b);
+                    let freq_hz = ord_f * crit_rpm / 60.0;
+                    let sep_pct =
+                        ((crit_rpm - cfg.operating_rpm).abs() / cfg.operating_rpm) * 100.0;
+                    critical_speeds.push(CriticalSpeedCrossing {
+                        mode_number: mode_num,
+                        whirl,
+                        excitation_order: order,
+                        critical_rpm: crit_rpm,
+                        frequency_hz: freq_hz,
+                        separation_from_operating_pct: sep_pct,
+                    });
+                }
+                prev_rpm = rpm;
+                prev_diff = diff;
+            }
+        }
+    }
+    critical_speeds.sort_by(|a, b| a.critical_rpm.total_cmp(&b.critical_rpm));
+
+    let first_1x_forward_critical_rpm = critical_speeds
+        .iter()
+        .find(|c| c.excitation_order == 1 && c.whirl == WhirlDirection::Forward)
+        .map(|c| c.critical_rpm);
+
+    // Evaluate separation margin against synchronous (1X) and 2X / harmonic critical speeds
+    let nearest = critical_speeds.iter().min_by(|a, b| {
+        a.separation_from_operating_pct
+            .total_cmp(&b.separation_from_operating_pct)
+    });
+    let (nearest_critical_rpm, separation_margin_pct) = match nearest {
+        Some(c) => (Some(c.critical_rpm), c.separation_from_operating_pct),
+        None => (None, 100.0), // Super-stiff rotor: zero crossings within 2.5x operating speed
+    };
+
+    let passed = separation_margin_pct >= cfg.min_separation_margin_pct;
+    let status = if passed {
+        CampbellStatus::Pass
+    } else {
+        CampbellStatus::Fail
+    };
+
+    let mut warnings = Vec::new();
+    if let Some(c) = nearest {
+        if c.separation_from_operating_pct < cfg.min_separation_margin_pct {
+            let dir_lbl = match c.whirl {
+                WhirlDirection::Forward => "Vorwaerts-Gleichlauf",
+                WhirlDirection::Backward => "Rueckwaerts-Gegenlauf",
+            };
+            warnings.push(format!(
+                "Kritische Resonanznaehe bei {:.0} rpm: Mode {} ({}, {}X) liegt bei {:.0} rpm ({:.1} Hz) -> Abstand {:.1}% < {:.1}%.",
+                cfg.operating_rpm,
+                c.mode_number,
+                dir_lbl,
+                c.excitation_order,
+                c.critical_rpm,
+                c.frequency_hz,
+                c.separation_from_operating_pct,
+                cfg.min_separation_margin_pct
+            ));
+        }
+    }
+
+    let gyro_ratio = ip_kg_m2 / it_kg_m2;
+    let summary_de = format!(
+        "{}: m={:.2} kg, I_p/I_t={:.2}, f_1(0)={:.1} Hz -> [{:.1} BWD / {:.1} FWD Hz bei {:.0} rpm], {} kritische Kreuzung(en), Sicherheitsabstand={:.1}% (Soll >= {:.0}%).",
+        if passed { "PASS" } else { "FAIL" },
+        rotor_mass_kg,
+        gyro_ratio,
+        static_pt.mode1_forward_hz,
+        operating_point.mode1_backward_hz,
+        operating_point.mode1_forward_hz,
+        cfg.operating_rpm,
+        critical_speeds.len(),
+        separation_margin_pct,
+        cfg.min_separation_margin_pct,
+    );
+
+    CampbellReport {
+        status,
+        passed,
+        rotor_mass_kg,
+        polar_inertia_kg_m2: ip_kg_m2,
+        transverse_inertia_kg_m2: it_kg_m2,
+        gyroscopic_ratio_ip_over_it: gyro_ratio,
+        static_mode1_hz: static_pt.mode1_forward_hz,
+        static_mode2_hz: static_pt.mode2_forward_hz,
+        operating_rpm: cfg.operating_rpm,
+        operating_point,
+        first_1x_forward_critical_rpm,
+        nearest_critical_rpm,
+        separation_margin_pct,
+        min_separation_margin_pct: cfg.min_separation_margin_pct,
+        critical_speeds,
+        speed_points,
+        warnings,
+        summary_de,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hainbuch_kernel::BrepSolid;
+
+    #[test]
+    fn campbell_diagram_matches_zero_rpm_limit_and_gyroscopic_whirl_splitting() {
+        // Solid steel rotor Ø120 mm x L=80 mm (classic chuck body geometry)
+        let rotor =
+            BrepSolid::make_cylinder(60.0, 80.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("rotor");
+        let mp = rotor.mass_properties();
+        let inertia = rotor.inertia_tensor();
+        let density = 7.85;
+
+        // 1. Zero-overhang analytical limit: exact decoupling into sqrt(k_r/m) and sqrt(k_theta/I_t)
+        let cfg_zero_l = CampbellConfig {
+            spin_axis: BalancingAxis::Y,
+            operating_rpm: 12_000.0,
+            max_rpm: 24_000.0,
+            bearing_stiffness_n_mm: 50_000.0,
+            bearing_span_mm: 80.0,
+            overhang_mm: 0.0,
+            ..CampbellConfig::default()
+        };
+        let rep0 = compute_campbell_diagram(&mp, &inertia, density, &cfg_zero_l);
+        let k_r = 50_000.0 * 1_000.0;
+        let k_theta = 0.5 * k_r * 0.08 * 0.08;
+        let f_trans = (k_r / rep0.rotor_mass_kg).sqrt() / (2.0 * PI);
+        let f_tilt = (k_theta / rep0.transverse_inertia_kg_m2).sqrt() / (2.0 * PI);
+        let expected_f1 = f_trans.min(f_tilt);
+        let expected_f2 = f_trans.max(f_tilt);
+        assert!(
+            (rep0.static_mode1_hz - expected_f1).abs() < 1e-4
+                && (rep0.static_mode2_hz - expected_f2).abs() < 1e-4,
+            "Zero-overhang static modes must match exact analytical frequencies: got ({:.3}, {:.3}), expected ({:.3}, {:.3})",
+            rep0.static_mode1_hz,
+            rep0.static_mode2_hz,
+            expected_f1,
+            expected_f2
+        );
+
+        // 2. Coupled overhung gyroscopic whirl splitting: Forward whirl rises, Backward whirl drops
+        let cfg_coupled = CampbellConfig {
+            spin_axis: BalancingAxis::Y,
+            operating_rpm: 15_000.0,
+            max_rpm: 40_000.0,
+            bearing_stiffness_n_mm: 18_000.0, // Softened spindle so critical speeds fall inside 0..40k RPM
+            bearing_span_mm: 70.0,
+            overhang_mm: 65.0,
+            ..CampbellConfig::default()
+        };
+        let rep = compute_campbell_diagram(&mp, &inertia, density, &cfg_coupled);
+        assert!(
+            rep.operating_point.mode1_forward_hz > rep.static_mode1_hz
+                && rep.operating_point.mode1_backward_hz < rep.static_mode1_hz,
+            "Gyroscopic splitting violated on Mode 1: bwd={:.2}, static={:.2}, fwd={:.2}",
+            rep.operating_point.mode1_backward_hz,
+            rep.static_mode1_hz,
+            rep.operating_point.mode1_forward_hz
+        );
+        assert!(
+            rep.operating_point.mode2_forward_hz > rep.static_mode2_hz
+                && rep.operating_point.mode2_backward_hz < rep.static_mode2_hz,
+            "Gyroscopic splitting violated on Mode 2: bwd={:.2}, static={:.2}, fwd={:.2}",
+            rep.operating_point.mode2_backward_hz,
+            rep.static_mode2_hz,
+            rep.operating_point.mode2_forward_hz
+        );
+        assert!(
+            !rep.critical_speeds.is_empty(),
+            "Softened overhung rotor must cross critical speeds within 0..40k RPM"
+        );
+
+        // 3. Operating directly on top of a critical speed MUST FAIL separation margin
+        let crit_rpm = rep.critical_speeds[0].critical_rpm;
+        let mut cfg_resonance = cfg_coupled.clone();
+        cfg_resonance.operating_rpm = crit_rpm;
+        let rep_res = compute_campbell_diagram(&mp, &inertia, density, &cfg_resonance);
+        assert_eq!(rep_res.status, CampbellStatus::Fail);
+        assert!(!rep_res.passed);
+        assert!(rep_res.separation_margin_pct < 1.0);
+
+        // 4. Invalid RPM returns NotVerified (never Pass!)
+        let mut cfg_bad = cfg_coupled;
+        cfg_bad.operating_rpm = -100.0;
+        let rep_bad = compute_campbell_diagram(&mp, &inertia, density, &cfg_bad);
+        assert_eq!(rep_bad.status, CampbellStatus::NotVerified);
+        assert!(!rep_bad.passed);
+    }
+}

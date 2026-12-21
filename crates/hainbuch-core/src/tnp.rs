@@ -83,11 +83,12 @@ impl TnpEdgeKey {
     }
 }
 
-/// Explicit resolution policy governing how split parent faces are handled during TNP lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Explicit resolution policy governing how split parent faces or edges are handled during TNP lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TnpResolutionPolicy {
-    /// Succeeds ONLY when the reference resolves to a single unambiguous face;
-    /// if a parent face split into 2+ descendants, returns `AmbiguousSplit`.
+    /// Succeeds ONLY when the reference resolves to a single unambiguous entity;
+    /// if a parent entity split into 2+ descendants, returns `AmbiguousSplit`.
+    #[default]
     ExactOne,
     /// Returns all surviving descendants of a split parent face (useful for multi-face operations).
     AllDescendants,
@@ -387,11 +388,20 @@ impl TnpRegistry {
         }
     }
 
-    /// Resolves an edge by exact `TnpEdgeKey` first, then by parent-face pair ignoring `split_index`.
-    pub fn resolve_edge(&self, key: &TnpEdgeKey) -> Vec<u32> {
+    /// Resolves an edge using an explicit [`TnpResolutionPolicy`] symmetric to
+    /// [`Self::resolve_face_with_policy`] so single-edge operations (fillets, chamfers, CAM/drawing
+    /// probes) never silently attach to unexpected split segments.
+    pub fn resolve_edge_with_policy(
+        &self,
+        key: &TnpEdgeKey,
+        policy: TnpResolutionPolicy,
+    ) -> TnpResolutionOutcome {
         if let Some(exact) = self.key_to_edge_ids.get(key) {
             if !exact.is_empty() {
-                return exact.clone();
+                if exact.len() == 1 || matches!(policy, TnpResolutionPolicy::AllDescendants) {
+                    return TnpResolutionOutcome::Resolved(exact.clone());
+                }
+                return TnpResolutionOutcome::AmbiguousSplit(exact.clone());
             }
         }
         let mut matched: Vec<u32> = self
@@ -409,7 +419,31 @@ impl TnpRegistry {
             .map(|(&eid, _)| eid)
             .collect();
         matched.sort_unstable();
-        matched
+        if matched.is_empty() {
+            return TnpResolutionOutcome::Missing;
+        }
+        match policy {
+            TnpResolutionPolicy::AllDescendants => TnpResolutionOutcome::Resolved(matched),
+            TnpResolutionPolicy::ExactOne => {
+                if matched.len() == 1 {
+                    TnpResolutionOutcome::Resolved(matched)
+                } else {
+                    TnpResolutionOutcome::AmbiguousSplit(matched)
+                }
+            }
+            TnpResolutionPolicy::RequireUserSelection => {
+                TnpResolutionOutcome::AmbiguousSplit(matched)
+            }
+        }
+    }
+
+    /// Resolves an edge by exact `TnpEdgeKey` first, then by parent-face pair across splits
+    /// (`TnpResolutionPolicy::AllDescendants`).
+    pub fn resolve_edge(&self, key: &TnpEdgeKey) -> Vec<u32> {
+        match self.resolve_edge_with_policy(key, TnpResolutionPolicy::AllDescendants) {
+            TnpResolutionOutcome::Resolved(ids) | TnpResolutionOutcome::AmbiguousSplit(ids) => ids,
+            TnpResolutionOutcome::Missing => Vec::new(),
+        }
     }
 }
 
@@ -546,6 +580,58 @@ mod tests {
         assert_eq!(
             reg_ambig.resolve_face_with_policy(&parent_key, TnpResolutionPolicy::AllDescendants),
             TnpResolutionOutcome::Resolved(vec![10, 11])
+        );
+
+        // 5. Symmetric edge policy enforcement: a split edge returns AmbiguousSplit under
+        // ExactOne / RequireUserSelection and Resolved under AllDescendants.
+        let mut reg_edge_ambig = TnpRegistry::new();
+        let side_key = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::Side,
+            local_index: 0,
+            split_index: 0,
+        };
+        let parent_edge_key = TnpEdgeKey::canonical(parent_key.clone(), side_key.clone(), 0);
+        let seg1 = TnpEdgeKey::canonical(
+            TnpFaceKey {
+                feature_id: 1,
+                role: TnpRole::CapTop,
+                local_index: 0,
+                split_index: 1,
+            },
+            side_key.clone(),
+            0,
+        );
+        let seg2 = TnpEdgeKey::canonical(
+            TnpFaceKey {
+                feature_id: 1,
+                role: TnpRole::CapTop,
+                local_index: 0,
+                split_index: 2,
+            },
+            side_key,
+            0,
+        );
+        reg_edge_ambig.edge_id_to_key.insert(21, seg1.clone());
+        reg_edge_ambig.edge_id_to_key.insert(22, seg2.clone());
+        reg_edge_ambig.key_to_edge_ids.insert(seg1, vec![21]);
+        reg_edge_ambig.key_to_edge_ids.insert(seg2, vec![22]);
+        assert_eq!(
+            reg_edge_ambig
+                .resolve_edge_with_policy(&parent_edge_key, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::AmbiguousSplit(vec![21, 22])
+        );
+        assert_eq!(
+            reg_edge_ambig.resolve_edge_with_policy(
+                &parent_edge_key,
+                TnpResolutionPolicy::RequireUserSelection
+            ),
+            TnpResolutionOutcome::AmbiguousSplit(vec![21, 22])
+        );
+        assert_eq!(
+            reg_edge_ambig
+                .resolve_edge_with_policy(&parent_edge_key, TnpResolutionPolicy::AllDescendants),
+            TnpResolutionOutcome::Resolved(vec![21, 22])
         );
     }
 }

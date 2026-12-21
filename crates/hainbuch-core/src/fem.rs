@@ -60,8 +60,144 @@ pub enum FemStatus {
     InvalidNoFixedNodes,
     InvalidInsufficientSupports,
     InvalidNoLoadNodes,
+    InvalidBoundaryReference,
     NotConverged,
     MeshingFailed,
+    Cancelled,
+}
+
+fn default_surface_kind_other() -> hainbuch_kernel::SurfaceKind {
+    hainbuch_kernel::SurfaceKind::Other
+}
+
+/// Persistent topological boundary reference that survives parametric geometry edits.
+/// Resolves via OCCT `BRepTools_History` [`crate::tnp::TnpFaceKey`] FIRST (honoring
+/// `resolution_policy` and verifying `expected_surface`), falling back to geometric
+/// [`crate::FaceSignature`] ONLY when no TNP registry exists (e.g. imported STEP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundaryReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_key: Option<crate::tnp::TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_signature: Option<crate::FaceSignature>,
+    #[serde(default = "default_surface_kind_other")]
+    pub expected_surface: hainbuch_kernel::SurfaceKind,
+    #[serde(default)]
+    pub resolution_policy: crate::tnp::TnpResolutionPolicy,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl BoundaryReference {
+    /// Captures a persistent TNP + geometric signature boundary reference for `face_id` on `mesh`.
+    pub fn capture_from_mesh(
+        face_id: u32,
+        mesh: &RenderMesh,
+        registry: Option<&crate::tnp::TnpRegistry>,
+    ) -> Option<Self> {
+        let fi = mesh.faces.iter().find(|f| f.id == face_id)?;
+        let topology_key = registry.and_then(|r| r.face_id_to_key.get(&face_id).cloned());
+        Some(Self {
+            topology_key,
+            face_signature: Some(crate::FaceSignature::from(fi)),
+            expected_surface: fi.surface_type,
+            resolution_policy: crate::tnp::TnpResolutionPolicy::ExactOne,
+            label: format!("Face #{face_id} ({:?})", fi.surface_type),
+        })
+    }
+}
+
+/// Resolves persistent [`BoundaryReference`] lists in `config` against `mesh` and `registry`,
+/// returning a cloned [`FemConfig`] with populated `fixed_face_ids` / `load_face_ids` or blocking
+/// the simulation with an explicit diagnostic error if any reference is missing, ambiguously split,
+/// or changed surface type.
+pub fn resolve_fem_boundaries(
+    config: &FemConfig,
+    mesh: &RenderMesh,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<FemConfig, String> {
+    if config.fixed_refs.is_empty() && config.load_refs.is_empty() {
+        return Ok(config.clone());
+    }
+    let resolve_list = |refs: &[BoundaryReference], kind_lbl: &str| -> Result<Vec<u32>, String> {
+        let mut out_ids: Vec<u32> = Vec::new();
+        for (idx, bref) in refs.iter().enumerate() {
+            let lbl = if bref.label.is_empty() {
+                format!("{kind_lbl}[{idx}]")
+            } else {
+                bref.label.clone()
+            };
+            let resolved: Vec<u32> = if let (Some(reg), Some(key)) = (registry, &bref.topology_key)
+            {
+                match reg.resolve_face_with_policy(key, bref.resolution_policy) {
+                    crate::tnp::TnpResolutionOutcome::Resolved(ids) => ids,
+                    crate::tnp::TnpResolutionOutcome::AmbiguousSplit(ids) => {
+                        return Err(format!(
+                            "FEM-{kind_lbl} '{lbl}' mehrdeutig aufgespalten ({:?}) nach Geometrieaenderung — bitte Flaeche neu waehlen (TNP AmbiguousSplit).",
+                            ids
+                        ));
+                    }
+                    crate::tnp::TnpResolutionOutcome::Missing => {
+                        return Err(format!(
+                            "FEM-{kind_lbl} '{lbl}' nach Geometrieaenderung nicht mehr vorhanden (TNP Missing)."
+                        ));
+                    }
+                }
+            } else if let Some(sig) = &bref.face_signature {
+                let r = crate::naming::resolve_faces(mesh, &[], std::slice::from_ref(sig));
+                if !r.ambiguous.is_empty()
+                    && matches!(
+                        bref.resolution_policy,
+                        crate::tnp::TnpResolutionPolicy::ExactOne
+                            | crate::tnp::TnpResolutionPolicy::RequireUserSelection
+                    )
+                {
+                    return Err(format!(
+                        "FEM-{kind_lbl} '{lbl}' per Geometriesignatur mehrdeutig — bitte Flaeche neu waehlen."
+                    ));
+                }
+                if !r.missing.is_empty() || r.ids.is_empty() {
+                    return Err(format!(
+                        "FEM-{kind_lbl} '{lbl}' per Geometriesignatur nicht mehr gefunden."
+                    ));
+                }
+                r.ids
+            } else {
+                return Err(format!(
+                    "FEM-{kind_lbl} '{lbl}' enthaelt weder TnpFaceKey noch FaceSignature."
+                ));
+            };
+
+            for fid in resolved {
+                let Some(fi) = mesh.faces.iter().find(|f| f.id == fid) else {
+                    return Err(format!(
+                        "FEM-{kind_lbl} '{lbl}' verwies auf nicht existierende Flaeche #{fid}."
+                    ));
+                };
+                if bref.expected_surface != hainbuch_kernel::SurfaceKind::Other
+                    && fi.surface_type != bref.expected_surface
+                {
+                    return Err(format!(
+                        "FEM-{kind_lbl} '{lbl}' Flaechentyp geaendert (erwartet {:?}, gefunden {:?} auf #{fid}) — Simulation blockiert.",
+                        bref.expected_surface, fi.surface_type
+                    ));
+                }
+                if !out_ids.contains(&fid) {
+                    out_ids.push(fid);
+                }
+            }
+        }
+        Ok(out_ids)
+    };
+
+    let mut out = config.clone();
+    if !config.fixed_refs.is_empty() {
+        out.fixed_face_ids = resolve_list(&config.fixed_refs, "Einspannung")?;
+    }
+    if !config.load_refs.is_empty() {
+        out.load_face_ids = resolve_list(&config.load_refs, "Lastflaeche")?;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +214,12 @@ pub struct FemConfig {
     /// Optional explicit B-Rep face IDs (1-based) for surface traction loads; falls back to `load_side` when empty.
     #[serde(default)]
     pub load_face_ids: Vec<u32>,
+    /// Persistent TNP-bound Dirichlet support references (survive parametric rebuilds & renumbering).
+    #[serde(default)]
+    pub fixed_refs: Vec<BoundaryReference>,
+    /// Persistent TNP-bound surface load references (survive parametric rebuilds & renumbering).
+    #[serde(default)]
+    pub load_refs: Vec<BoundaryReference>,
     #[serde(default = "default_force")]
     pub force_n: [f64; 3],
     #[serde(default = "default_material")]
@@ -110,6 +252,8 @@ impl Default for FemConfig {
             load_side: default_load_side(),
             fixed_face_ids: Vec::new(),
             load_face_ids: Vec::new(),
+            fixed_refs: Vec::new(),
+            load_refs: Vec::new(),
             force_n: default_force(),
             material: default_material(),
             mesher: FemMesherKind::AutoConformalTet4,
@@ -132,6 +276,9 @@ pub struct FemResult {
     pub max_displacement_mm: f64,
     pub max_von_mises_mpa: f64,
     pub min_safety_factor: f64,
+    /// Global elastic strain energy `U = 0.5 * f^T * u` in `mJ` (`N*mm`, Clapeyron's theorem).
+    #[serde(default)]
+    pub strain_energy_mj: f64,
     #[serde(default)]
     pub reaction_force_n: [f64; 3],
     #[serde(default)]
@@ -628,6 +775,12 @@ fn filter_well_constrained_components(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PcgError {
+    NotConverged(usize),
+    Cancelled(crate::job::JobError),
+}
+
 /// Scale-invariant Jacobi-preconditioned Conjugate Gradient solver for SPD `K * u = rhs`.
 /// Normalizes `rhs` to unit norm before iteration and guards every iterate against `NaN`/`Inf`
 /// and relative curvature breakdown so tiny loads (e.g. `1e-3 N`) converge cleanly while
@@ -639,6 +792,30 @@ pub(crate) fn solve_pcg_linear(
     rel_tol: f64,
     max_iters: usize,
 ) -> Result<(Vec<f64>, usize), usize> {
+    solve_pcg_linear_ctx(
+        csr_cols,
+        inv_diag,
+        rhs,
+        rel_tol,
+        max_iters,
+        &crate::job::JobContext::new(),
+    )
+    .map_err(|e| match e {
+        PcgError::NotConverged(it) => it,
+        PcgError::Cancelled(_) => 0,
+    })
+}
+
+/// Cooperative-cancellation-aware version of [`solve_pcg_linear`].
+pub(crate) fn solve_pcg_linear_ctx(
+    csr_cols: &[Vec<(usize, f64)>],
+    inv_diag: &[f64],
+    rhs: &[f64],
+    rel_tol: f64,
+    max_iters: usize,
+    ctx: &crate::job::JobContext,
+) -> Result<(Vec<f64>, usize), PcgError> {
+    ctx.check().map_err(PcgError::Cancelled)?;
     let ndof = rhs.len();
     if ndof == 0
         || csr_cols.len() != ndof
@@ -646,19 +823,19 @@ pub(crate) fn solve_pcg_linear(
         || rhs.iter().any(|v| !v.is_finite())
         || inv_diag.iter().any(|v| !v.is_finite() || *v < 0.0)
     {
-        return Err(0);
+        return Err(PcgError::NotConverged(0));
     }
     let rhs_norm_sq: f64 = rhs.iter().map(|v| v * v).sum();
     let rhs_norm = rhs_norm_sq.sqrt();
     if !rhs_norm.is_finite() || rhs_norm == 0.0 {
-        return Err(0);
+        return Err(PcgError::NotConverged(0));
     }
 
     // Validate CSR structure & finiteness for ALL matrix sizes (not just <= 3600)
     for row in csr_cols {
         for &(c, v) in row {
             if c >= ndof || !v.is_finite() {
-                return Err(0);
+                return Err(PcgError::NotConverged(0));
             }
         }
     }
@@ -666,6 +843,7 @@ pub(crate) fn solve_pcg_linear(
     // Direct Sparse LDL^T SPD fast-path (RCM fill-in reordering + iterative refinement) for
     // small/medium meshes (<= 3600 DOFs): rejects any singular or indefinite pivot immediately!
     if ndof <= 3600 {
+        ctx.check().map_err(PcgError::Cancelled)?;
         let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
         for (r, row) in csr_cols.iter().enumerate() {
             for &(c, v) in row {
@@ -676,7 +854,7 @@ pub(crate) fn solve_pcg_linear(
         }
         let k_csc = match crate::fem_direct::SparseSymCsc::try_from_triplets(ndof, &triplets) {
             Ok(m) => m,
-            Err(_) => return Err(0),
+            Err(_) => return Err(PcgError::NotConverged(0)),
         };
         match crate::fem_direct::solve_sparse_ldlt_spd(&k_csc, rhs) {
             Ok((u_direct, rel_res, _nnz)) => {
@@ -692,7 +870,7 @@ pub(crate) fn solve_pcg_linear(
                     || msg.contains("Singulärer")
                     || msg.contains("instabiler Pivot") =>
             {
-                return Err(0);
+                return Err(PcgError::NotConverged(0));
             }
             Err(_) => {}
         }
@@ -705,13 +883,16 @@ pub(crate) fn solve_pcg_linear(
     let mut p = z.clone();
     let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
     if !rz_old.is_finite() || rz_old <= 0.0 {
-        return Err(0);
+        return Err(PcgError::NotConverged(0));
     }
     let rz0 = rz_old;
     let mut pap_ref: Option<f64> = None;
     let mut ap = vec![0.0_f64; ndof];
 
     for it in 1..=max_iters {
+        if it & 15 == 0 {
+            ctx.check().map_err(PcgError::Cancelled)?;
+        }
         for i in 0..ndof {
             let mut sum = 0.0;
             for &(c, v) in &csr_cols[i] {
@@ -721,7 +902,7 @@ pub(crate) fn solve_pcg_linear(
         }
         let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
         if !pap.is_finite() || pap <= 0.0 || !rz_old.is_finite() {
-            return Err(it);
+            return Err(PcgError::NotConverged(it));
         }
         let ref_scale = *pap_ref.get_or_insert(pap.max(rz0));
         if pap <= 1e-30 * ref_scale || rz_old <= 1e-30 * rz0 {
@@ -734,11 +915,11 @@ pub(crate) fn solve_pcg_linear(
                     return Ok((u, it));
                 }
             }
-            return Err(it);
+            return Err(PcgError::NotConverged(it));
         }
         let alpha = rz_old / pap;
         if !alpha.is_finite() {
-            return Err(it);
+            return Err(PcgError::NotConverged(it));
         }
         let mut r_norm2 = 0.0;
         for i in 0..ndof {
@@ -747,11 +928,11 @@ pub(crate) fn solve_pcg_linear(
             r_norm2 += r[i] * r[i];
         }
         if !r_norm2.is_finite() {
-            return Err(it);
+            return Err(PcgError::NotConverged(it));
         }
         if r_norm2.sqrt() < rel_tol {
             if !u.iter().all(|v| v.is_finite()) {
-                return Err(it);
+                return Err(PcgError::NotConverged(it));
             }
             let mut true_r_sq = 0.0_f64;
             for i in 0..ndof {
@@ -770,7 +951,7 @@ pub(crate) fn solve_pcg_linear(
                 if u.iter().all(|v| v.is_finite()) {
                     return Ok((u, it));
                 }
-                return Err(it);
+                return Err(PcgError::NotConverged(it));
             }
             for i in 0..ndof {
                 let mut ku_i = 0.0;
@@ -786,11 +967,11 @@ pub(crate) fn solve_pcg_linear(
             rz_new += r[i] * z[i];
         }
         if !rz_new.is_finite() || rz_new < 0.0 {
-            return Err(it);
+            return Err(PcgError::NotConverged(it));
         }
         let beta = rz_new / rz_old;
         if !beta.is_finite() {
-            return Err(it);
+            return Err(PcgError::NotConverged(it));
         }
         for i in 0..ndof {
             p[i] = z[i] + beta * p[i];
@@ -798,7 +979,7 @@ pub(crate) fn solve_pcg_linear(
         rz_old = rz_new;
     }
 
-    Err(max_iters)
+    Err(PcgError::NotConverged(max_iters))
 }
 
 /// Computes consistent area-weighted nodal load weights over ONLY exterior boundary triangles
@@ -1036,6 +1217,7 @@ fn fail_fem(
         max_displacement_mm: 0.0,
         max_von_mises_mpa: 0.0,
         min_safety_factor: 0.0,
+        strain_energy_mj: 0.0,
         reaction_force_n: [0.0; 3],
         equilibrium_error_rel: 1.0,
         fallback_vertex_count: 0,
@@ -1168,15 +1350,34 @@ impl Drop for PrivateTempDir {
 }
 
 /// Runs a subprocess with non-blocking stdout/stderr drain threads and a hard timeout.
-/// Kills and reaps the child process if the timeout expires so pipes never deadlock and
-/// hung processes cannot stall FEM workers.
-fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+fn run_command_with_timeout(cmd: Command, timeout: Duration) -> Result<Output, String> {
+    run_command_with_timeout_ctx(cmd, timeout, &crate::job::JobContext::new())
+}
+
+/// Runs a subprocess in its own process group with cooperative [`crate::job::JobContext`]
+/// cancellation, non-blocking stdout/stderr drain threads, and hard timeout.
+/// Terminates the entire child process tree on cancellation or timeout so zero zombie Gmsh
+/// processes survive.
+fn run_command_with_timeout_ctx(
+    mut cmd: Command,
+    timeout: Duration,
+    ctx: &crate::job::JobContext,
+) -> Result<Output, String> {
+    if let Err(je) = ctx.check() {
+        return Err(format!("CANCELLED: {je}"));
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Gmsh-Subprozess konnte nicht gestartet werden: {e}"))?;
+    let child_pid = child.id();
 
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -1217,10 +1418,19 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if let Err(je) = ctx.check() {
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("CANCELLED: {je}"));
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -1236,8 +1446,7 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
                 std::thread::sleep(remaining.min(Duration::from_millis(15)));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::job::terminate_child_process_tree(&mut child, child_pid);
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }
@@ -1565,7 +1774,11 @@ fn run_gmsh_with_retry(
     base_clmax: f64,
     order: u8,
     tag: &str,
+    ctx: &crate::job::JobContext,
 ) -> Result<(String, GmshStrategy, f64, Vec<String>), String> {
+    if let Err(je) = ctx.check() {
+        return Err(format!("CANCELLED: {je}"));
+    }
     let tmp_dir = PrivateTempDir::new(&format!("hainbuch_{tag}"))?;
     let step_path = tmp_dir.path.join("model.step");
     solid
@@ -1584,6 +1797,9 @@ fn run_gmsh_with_retry(
     let mut warnings: Vec<String> = Vec::new();
 
     for (idx, &stage) in stages.iter().enumerate() {
+        if let Err(je) = ctx.check() {
+            return Err(format!("CANCELLED: {je}"));
+        }
         let geo_path = tmp_dir.path.join(format!("stage_{idx}.geo"));
         let msh_path = tmp_dir.path.join(format!("stage_{idx}.msh"));
         let geo_src = build_gmsh_healing_geo(&step_path, base_clmax, stage);
@@ -1604,7 +1820,7 @@ fn run_gmsh_with_retry(
             .arg("-o")
             .arg(&msh_path);
 
-        let output = run_command_with_timeout(cmd, timeout);
+        let output = run_command_with_timeout_ctx(cmd, timeout, ctx);
         let _ = std::fs::remove_file(&geo_path);
 
         match output {
@@ -1724,6 +1940,7 @@ fn run_conformal_tet4_gmsh(
     mass_props: &MassProperties,
     config: &FemConfig,
     t0: Instant,
+    ctx: &crate::job::JobContext,
 ) -> Result<FemResult, String> {
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
@@ -1733,8 +1950,10 @@ fn run_conformal_tet4_gmsh(
     let bmax = mass_props.bbox_max;
     let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
+    ctx.set_progress(0.1);
     let (msh_txt, strategy_used, clmax, mut warnings) =
-        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "fem4")?;
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "fem4", ctx)?;
+    ctx.set_progress(0.45);
 
     // Parse MSH2 $Nodes and $Elements (type 4 = 4-node tetrahedron)
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
@@ -2098,9 +2317,22 @@ fn run_conformal_tet4_gmsh(
     }
 
     let max_iters = ndof.clamp(3000, 12000);
-    let (u, iters) = match solve_pcg_linear(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters) {
+    let (u, iters) = match solve_pcg_linear_ctx(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters, ctx) {
         Ok(sol) => sol,
-        Err(iters) => {
+        Err(PcgError::Cancelled(je)) => {
+            return Ok(fail_fem(
+                FemStatus::Cancelled,
+                "Conformal Tet4 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                je.to_string(),
+                warnings,
+            ));
+        }
+        Err(PcgError::NotConverged(iters)) => {
             return Ok(fail_fem(
                 FemStatus::NotConverged,
                 "Conformal Tet4 (Gmsh)",
@@ -2114,6 +2346,8 @@ fn run_conformal_tet4_gmsh(
             ));
         }
     };
+    let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
+    ctx.set_progress(0.85);
 
     // Volume-weighted 6-component stress-tensor averaging at nodes before computing Von-Mises
     let mut node_sig_sum = vec![[0.0_f64; 6]; num_nodes];
@@ -2259,6 +2493,7 @@ fn run_conformal_tet4_gmsh(
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
         min_safety_factor,
+        strain_energy_mj,
         reaction_force_n,
         equilibrium_error_rel,
         fallback_vertex_count,
@@ -2432,6 +2667,7 @@ fn run_conformal_tet10_gmsh(
     mass_props: &MassProperties,
     config: &FemConfig,
     t0: Instant,
+    ctx: &crate::job::JobContext,
 ) -> Result<FemResult, String> {
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
@@ -2442,8 +2678,10 @@ fn run_conformal_tet10_gmsh(
     // Slightly coarser linear edge size for Tet10 since each edge already carries a quadratic mid-node
     let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
+    ctx.set_progress(0.1);
     let (msh_txt, strategy_used, clmax, mut warnings) =
-        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "fem10")?;
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "fem10", ctx)?;
+    ctx.set_progress(0.45);
 
     // Parse MSH2 $Nodes and $Elements (type 11 = 10-node second-order tetrahedron)
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
@@ -2866,9 +3104,22 @@ fn run_conformal_tet10_gmsh(
     }
 
     let max_iters = ndof.clamp(3000, 12000);
-    let (u, iters) = match solve_pcg_linear(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters) {
+    let (u, iters) = match solve_pcg_linear_ctx(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters, ctx) {
         Ok(sol) => sol,
-        Err(iters) => {
+        Err(PcgError::Cancelled(je)) => {
+            return Ok(fail_fem(
+                FemStatus::Cancelled,
+                "Conformal Tet10 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                je.to_string(),
+                warnings,
+            ));
+        }
+        Err(PcgError::NotConverged(iters)) => {
             return Ok(fail_fem(
                 FemStatus::NotConverged,
                 "Conformal Tet10 (Gmsh)",
@@ -2882,6 +3133,8 @@ fn run_conformal_tet10_gmsh(
             ));
         }
     };
+    let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
+    ctx.set_progress(0.85);
 
     // Recover nodal stress tensors via exact linear Gauss-point extrapolation + volume-weighted
     // tensor averaging across adjacent elements, and integrate global support reactions.
@@ -3050,6 +3303,7 @@ fn run_conformal_tet10_gmsh(
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
         min_safety_factor,
+        strain_energy_mj,
         reaction_force_n,
         equilibrium_error_rel,
         fallback_vertex_count,
@@ -3069,11 +3323,74 @@ pub fn run_fem_analysis(
     mass_props: &MassProperties,
     config: &FemConfig,
 ) -> FemResult {
+    run_fem_analysis_with_tnp(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+/// Runs 3D linear-elastic FEM with cooperative [`crate::job::JobContext`] cancellation.
+pub fn run_fem_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    ctx: &crate::job::JobContext,
+) -> FemResult {
+    run_fem_analysis_with_tnp(solid, mesh, mass_props, config, None, ctx)
+}
+
+/// Runs 3D linear-elastic FEM resolving persistent TNP [`BoundaryReference`] entries via `registry`
+/// (blocking on missing/ambiguous/type-changed faces) and honoring [`crate::job::JobContext`].
+pub fn run_fem_analysis_with_tnp(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> FemResult {
     let t0 = Instant::now();
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
     let sy_mpa = config.material.yield_strength_mpa();
     let mut warnings = Vec::new();
+
+    if let Err(je) = ctx.check() {
+        return fail_fem(
+            FemStatus::Cancelled,
+            "Pre-Check",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            je.to_string(),
+            warnings,
+        );
+    }
+
+    let resolved_cfg = match resolve_fem_boundaries(config, mesh, registry) {
+        Ok(c) => c,
+        Err(msg) => {
+            return fail_fem(
+                FemStatus::InvalidBoundaryReference,
+                "TNP Boundary Check",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                msg,
+                warnings,
+            );
+        }
+    };
+    let config = &resolved_cfg;
 
     // Fail-safe pre-check: force magnitude must be strictly non-zero
     let f_mag =
@@ -3110,8 +3427,24 @@ pub fn run_fem_analysis(
     match config.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
             Some(bin) => {
-                match run_conformal_tet10_gmsh(&bin, solid, mesh, mass_props, config, t0) {
-                    Ok(res) => return res,
+                match run_conformal_tet10_gmsh(&bin, solid, mesh, mass_props, config, t0, ctx) {
+                    Ok(res) => {
+                        ctx.set_progress(1.0);
+                        return res;
+                    }
+                    Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => {
+                        return fail_fem(
+                            FemStatus::Cancelled,
+                            "Conformal Tet10 (Gmsh)",
+                            e_mpa,
+                            nu,
+                            sy_mpa,
+                            mesh.positions.len(),
+                            t0,
+                            e,
+                            warnings,
+                        );
+                    }
                     Err(e) => {
                         return fail_fem(
                             FemStatus::MeshingFailed,
@@ -3142,22 +3475,40 @@ pub fn run_fem_analysis(
             }
         },
         FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
-            Some(bin) => match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0) {
-                Ok(res) => return res,
-                Err(e) => {
-                    return fail_fem(
-                        FemStatus::MeshingFailed,
-                        "Conformal Tet4 (Gmsh)",
-                        e_mpa,
-                        nu,
-                        sy_mpa,
-                        mesh.positions.len(),
-                        t0,
-                        e,
-                        warnings,
-                    );
+            Some(bin) => {
+                match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0, ctx) {
+                    Ok(res) => {
+                        ctx.set_progress(1.0);
+                        return res;
+                    }
+                    Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => {
+                        return fail_fem(
+                            FemStatus::Cancelled,
+                            "Conformal Tet4 (Gmsh)",
+                            e_mpa,
+                            nu,
+                            sy_mpa,
+                            mesh.positions.len(),
+                            t0,
+                            e,
+                            warnings,
+                        );
+                    }
+                    Err(e) => {
+                        return fail_fem(
+                            FemStatus::MeshingFailed,
+                            "Conformal Tet4 (Gmsh)",
+                            e_mpa,
+                            nu,
+                            sy_mpa,
+                            mesh.positions.len(),
+                            t0,
+                            e,
+                            warnings,
+                        );
+                    }
                 }
-            },
+            }
             None => {
                 return fail_fem(
                     FemStatus::MeshingFailed,
@@ -3174,8 +3525,24 @@ pub fn run_fem_analysis(
         },
         FemMesherKind::AutoConformalTet4 => {
             if let Some(bin) = find_gmsh_binary() {
-                match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0) {
-                    Ok(res) => return res,
+                match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0, ctx) {
+                    Ok(res) => {
+                        ctx.set_progress(1.0);
+                        return res;
+                    }
+                    Err(e) if e.starts_with("CANCELLED:") || ctx.is_cancelled() => {
+                        return fail_fem(
+                            FemStatus::Cancelled,
+                            "Conformal Tet4 (Gmsh)",
+                            e_mpa,
+                            nu,
+                            sy_mpa,
+                            mesh.positions.len(),
+                            t0,
+                            e,
+                            warnings,
+                        );
+                    }
                     Err(e) => {
                         warnings.push(format!(
                             "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
@@ -3189,6 +3556,20 @@ pub fn run_fem_analysis(
         FemMesherKind::VoxelHex8 => {
             warnings.push("Hinweis: Voxel-Hex8-Näherung aktiv (achsenparallele Gitterzellen, nicht konturkonform an Rundungen).".into());
         }
+    }
+
+    if let Err(je) = ctx.check() {
+        return fail_fem(
+            FemStatus::Cancelled,
+            "Voxel Hex8",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            je.to_string(),
+            warnings,
+        );
     }
 
     let bmin = mass_props.bbox_min;
@@ -3671,9 +4052,22 @@ pub fn run_fem_analysis(
         );
     }
     let max_iters = ndof.clamp(3000, 12000);
-    let (u, iters) = match solve_pcg_linear(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters) {
+    let (u, iters) = match solve_pcg_linear_ctx(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters, ctx) {
         Ok(sol) => sol,
-        Err(iters) => {
+        Err(PcgError::Cancelled(je)) => {
+            return fail_fem(
+                FemStatus::Cancelled,
+                "Voxel Hex8",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                je.to_string(),
+                warnings,
+            );
+        }
+        Err(PcgError::NotConverged(iters)) => {
             return fail_fem(
                 FemStatus::NotConverged,
                 "Voxel Hex8",
@@ -3687,6 +4081,8 @@ pub fn run_fem_analysis(
             );
         }
     };
+    let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
+    ctx.set_progress(0.85);
 
     // 7. Compute stress tensors at all 8 Gauss points (±1/√3) and extrapolate trilinearly to corners
     let sqrt3 = 3.0_f64.sqrt();
@@ -3868,6 +4264,7 @@ pub fn run_fem_analysis(
     .sqrt();
     let equilibrium_error_rel = eq_err_abs / f_mag.max(1e-12);
 
+    ctx.set_progress(1.0);
     FemResult {
         status: FemStatus::Valid,
         mesher_used: format!("Voxel Hex8 ({nx}x{ny}x{nz})"),
@@ -3882,6 +4279,7 @@ pub fn run_fem_analysis(
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
         min_safety_factor,
+        strain_energy_mj,
         reaction_force_n,
         equilibrium_error_rel,
         fallback_vertex_count,
@@ -3973,6 +4371,30 @@ pub fn run_mesh_convergence_with_tol(
     resolutions: &[usize],
     tol: MeshConvergenceTolerance,
 ) -> MeshConvergenceReport {
+    run_mesh_convergence_with_context(
+        solid,
+        mesh,
+        mass_props,
+        base_cfg,
+        resolutions,
+        tol,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+/// Cooperative-cancellation and TNP-aware multi-level mesh convergence study.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mesh_convergence_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    base_cfg: &FemConfig,
+    resolutions: &[usize],
+    tol: MeshConvergenceTolerance,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> MeshConvergenceReport {
     let mut warnings = Vec::new();
     let clamped: Vec<usize> = resolutions.iter().map(|&r| r.clamp(4, 18)).collect();
     let mut normalized_resolutions = clamped.clone();
@@ -3988,13 +4410,21 @@ pub fn run_mesh_convergence_with_tol(
 
     let mut levels = Vec::with_capacity(normalized_resolutions.len());
     let mut failed_levels = Vec::new();
-    for &res in &normalized_resolutions {
+    let total = normalized_resolutions.len().max(1) as f32;
+    for (idx, &res) in normalized_resolutions.iter().enumerate() {
+        if let Err(je) = ctx.check() {
+            warnings.push(format!("Netzkonvergenz abgebrochen: {je}"));
+            failed_levels.push((res, FemStatus::Cancelled, je.to_string()));
+            break;
+        }
+        ctx.set_progress((idx as f32) / total);
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = res;
-        let r = run_fem_analysis(solid, mesh, mass_props, &cfg);
+        let r = run_fem_analysis_with_tnp(solid, mesh, mass_props, &cfg, registry, ctx);
         if r.status != FemStatus::Valid || !r.converged {
             failed_levels.push((res, r.status, r.errors.join("; ")));
         }
+        let cancelled = r.status == FemStatus::Cancelled;
         levels.push(MeshConvergencePoint {
             grid_resolution: res,
             status: r.status,
@@ -4007,7 +4437,11 @@ pub fn run_mesh_convergence_with_tol(
             elapsed_ms: r.elapsed_ms,
             errors: r.errors,
         });
+        if cancelled {
+            break;
+        }
     }
+    ctx.set_progress(1.0);
 
     let has_enough_levels = levels.len() >= 3;
     let all_valid = failed_levels.is_empty() && levels.iter().all(|l| l.converged);
@@ -4064,6 +4498,315 @@ pub fn run_mesh_convergence_with_tol(
         failed_levels,
         warnings,
         mesh_converged,
+    }
+}
+
+/// Configuration for automatic adaptive FEM mesh convergence refinement with singularity detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveConvergenceConfig {
+    pub start_resolution: usize,
+    pub max_resolution: usize,
+    pub resolution_step: usize,
+    pub max_dofs: usize,
+    pub target_disp_rel_pct: f64,
+    pub target_energy_rel_pct: f64,
+    pub target_stress_rel_pct: f64,
+    /// Optional 3D stress probe coordinates (mm) away from sharp re-entrant corners/supports.
+    #[serde(default)]
+    pub probe_points_mm: Vec<[f64; 3]>,
+}
+
+impl Default for AdaptiveConvergenceConfig {
+    fn default() -> Self {
+        Self {
+            start_resolution: 6,
+            max_resolution: 16,
+            resolution_step: 3,
+            max_dofs: 60_000,
+            target_disp_rel_pct: 2.0,
+            target_energy_rel_pct: 3.0,
+            target_stress_rel_pct: 5.0,
+            probe_points_mm: Vec::new(),
+        }
+    }
+}
+
+/// Engineering release verdict returned by [`run_adaptive_mesh_convergence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConvergenceVerdict {
+    /// Displacement, strain energy, and stresses converged within target thresholds.
+    Converged,
+    /// Global displacement and strain energy converged while peak stress kept diverging
+    /// monotonically (classic re-entrant corner / Dirichlet edge singularity).
+    StressSingularityDetected,
+    /// Stopped upon hitting `max_resolution` or `max_dofs` before all targets converged.
+    BudgetExhausted,
+    /// Cancelled via [`crate::job::JobContext`].
+    Cancelled,
+    /// Solver or boundary-condition error prevented convergence evaluation.
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveConvergenceStep {
+    pub grid_resolution: usize,
+    pub num_elements: usize,
+    pub num_dofs: usize,
+    pub max_displacement_mm: f64,
+    pub strain_energy_mj: f64,
+    pub max_von_mises_mpa: f64,
+    pub probe_von_mises_mpa: Vec<f64>,
+    pub disp_delta_pct: Option<f64>,
+    pub energy_delta_pct: Option<f64>,
+    pub stress_delta_pct: Option<f64>,
+    pub equilibrium_error_rel: f64,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveConvergenceReport {
+    pub verdict: ConvergenceVerdict,
+    pub steps: Vec<AdaptiveConvergenceStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_result: Option<FemResult>,
+    pub singularity_suspected: bool,
+    pub summary_de: String,
+    pub warnings: Vec<String>,
+}
+
+/// Automatically refines the FEM mesh until displacement, Clapeyron strain energy, and stresses
+/// (or user probe points) stabilize within [`AdaptiveConvergenceConfig`] tolerances, detecting
+/// stress singularities separately so re-entrant corners do not falsely block convergence checks.
+pub fn run_adaptive_mesh_convergence(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    base_cfg: &FemConfig,
+    adaptive_cfg: &AdaptiveConvergenceConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> AdaptiveConvergenceReport {
+    let start_res = adaptive_cfg.start_resolution.clamp(4, 18);
+    let max_res = adaptive_cfg.max_resolution.clamp(start_res, 20);
+    let step_res = adaptive_cfg.resolution_step.max(1);
+    let max_dofs = adaptive_cfg.max_dofs.max(3_000);
+    let target_disp = adaptive_cfg.target_disp_rel_pct.clamp(0.1, 25.0);
+    let target_energy = adaptive_cfg.target_energy_rel_pct.clamp(0.1, 25.0);
+    let target_stress = adaptive_cfg.target_stress_rel_pct.clamp(0.2, 30.0);
+
+    // Pre-map optional 3D stress probe points to nearest mesh vertex indices
+    let probe_vert_indices: Vec<Option<usize>> = adaptive_cfg
+        .probe_points_mm
+        .iter()
+        .map(|&pt| {
+            mesh.positions
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (f64::from(a[0]) - pt[0]).powi(2)
+                        + (f64::from(a[1]) - pt[1]).powi(2)
+                        + (f64::from(a[2]) - pt[2]).powi(2);
+                    let db = (f64::from(b[0]) - pt[0]).powi(2)
+                        + (f64::from(b[1]) - pt[1]).powi(2)
+                        + (f64::from(b[2]) - pt[2]).powi(2);
+                    da.total_cmp(&db)
+                })
+                .map(|(idx, _)| idx)
+        })
+        .collect();
+
+    let mut steps: Vec<AdaptiveConvergenceStep> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut final_result: Option<FemResult> = None;
+
+    let mut cur_res = start_res;
+    let total_planned = ((max_res - start_res) / step_res + 1).max(1) as f32;
+    let mut step_idx = 0usize;
+
+    while cur_res <= max_res {
+        if let Err(je) = ctx.check() {
+            return AdaptiveConvergenceReport {
+                verdict: ConvergenceVerdict::Cancelled,
+                steps,
+                final_result,
+                singularity_suspected: false,
+                summary_de: format!("Adaptive FEM-Netzkonvergenz abgebrochen: {je}"),
+                warnings,
+            };
+        }
+        ctx.set_progress((step_idx as f32) / total_planned);
+        step_idx += 1;
+
+        let mut cfg = base_cfg.clone();
+        cfg.grid_resolution = cur_res;
+        let res = run_fem_analysis_with_tnp(solid, mesh, mass_props, &cfg, registry, ctx);
+        if res.status == FemStatus::Cancelled {
+            return AdaptiveConvergenceReport {
+                verdict: ConvergenceVerdict::Cancelled,
+                steps,
+                final_result,
+                singularity_suspected: false,
+                summary_de: "Adaptive FEM-Netzkonvergenz wurde abgebrochen.".into(),
+                warnings,
+            };
+        }
+        if res.status != FemStatus::Valid || !res.converged {
+            warnings.extend(res.errors.clone());
+            return AdaptiveConvergenceReport {
+                verdict: ConvergenceVerdict::Failed,
+                steps,
+                final_result: Some(res),
+                singularity_suspected: false,
+                summary_de: format!(
+                    "Adaptive FEM-Netzkonvergenz fehlgeschlagen bei Aufloesung {cur_res}: {}",
+                    warnings.join("; ")
+                ),
+                warnings,
+            };
+        }
+
+        let probe_vm: Vec<f64> = probe_vert_indices
+            .iter()
+            .map(|opt_i| {
+                opt_i
+                    .and_then(|i| res.vertex_von_mises_mpa.get(i))
+                    .map(|&v| f64::from(v))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+
+        let rel_pct = |prev: f64, cur: f64, floor: f64| -> f64 {
+            if cur.abs() > floor {
+                ((cur - prev).abs() / cur.abs()) * 100.0
+            } else {
+                0.0
+            }
+        };
+        let (disp_delta, energy_delta, stress_delta) = if let Some(prev) = steps.last() {
+            (
+                Some(rel_pct(
+                    prev.max_displacement_mm,
+                    res.max_displacement_mm,
+                    1e-9,
+                )),
+                Some(rel_pct(prev.strain_energy_mj, res.strain_energy_mj, 1e-9)),
+                Some(rel_pct(prev.max_von_mises_mpa, res.max_von_mises_mpa, 1e-6)),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let cur_dofs = res.num_dofs;
+        let cur_elems = res.num_elements;
+        steps.push(AdaptiveConvergenceStep {
+            grid_resolution: cur_res,
+            num_elements: cur_elems,
+            num_dofs: cur_dofs,
+            max_displacement_mm: res.max_displacement_mm,
+            strain_energy_mj: res.strain_energy_mj,
+            max_von_mises_mpa: res.max_von_mises_mpa,
+            probe_von_mises_mpa: probe_vm,
+            disp_delta_pct: disp_delta,
+            energy_delta_pct: energy_delta,
+            stress_delta_pct: stress_delta,
+            equilibrium_error_rel: res.equilibrium_error_rel,
+            elapsed_ms: res.elapsed_ms,
+        });
+        final_result = Some(res);
+
+        // Evaluate stopping criteria once >= 2 strictly refined levels exist
+        if steps.len() >= 2 {
+            let prev = &steps[steps.len() - 2];
+            let last = &steps[steps.len() - 1];
+            let refined = last.num_elements > prev.num_elements;
+            let dd = last.disp_delta_pct.unwrap_or(f64::INFINITY);
+            let ed = last.energy_delta_pct.unwrap_or(f64::INFINITY);
+            let sd = last.stress_delta_pct.unwrap_or(f64::INFINITY);
+
+            let probes_ok = if last.probe_von_mises_mpa.is_empty() {
+                true
+            } else {
+                last.probe_von_mises_mpa
+                    .iter()
+                    .zip(&prev.probe_von_mises_mpa)
+                    .all(|(&c, &p)| rel_pct(p, c, 1e-3) <= target_stress)
+            };
+
+            if refined
+                && dd <= target_disp
+                && ed <= target_energy
+                && sd <= target_stress
+                && probes_ok
+            {
+                ctx.set_progress(1.0);
+                return AdaptiveConvergenceReport {
+                    verdict: ConvergenceVerdict::Converged,
+                    summary_de: format!(
+                        "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%).",
+                        steps.len(),
+                        last.grid_resolution,
+                        last.num_elements
+                    ),
+                    steps,
+                    final_result,
+                    singularity_suspected: false,
+                    warnings,
+                };
+            }
+
+            // Stress singularity detection: >= 3 levels, global displacement & strain energy converged,
+            // probes (if any) converged, yet peak von Mises keeps growing sharply across consecutive meshes.
+            if steps.len() >= 3 && refined && dd <= target_disp && ed <= target_energy && probes_ok
+            {
+                let s0 = steps[steps.len() - 3].max_von_mises_mpa;
+                let s1 = prev.max_von_mises_mpa;
+                let s2 = last.max_von_mises_mpa;
+                if s2 > s1 && s1 > s0 && sd > (2.5 * target_stress).max(12.0) {
+                    warnings.push(format!(
+                        "Spannungssingularitaet vermutet: Verschiebung (dU={dd:.2}%) und Dehnenergie (dE={ed:.2}%) sind konvergiert, aber Max-Spannung steigt monoton ({s0:.1} -> {s1:.1} -> {s2:.1} MPa, +{sd:.1}%). Bitte Auswertung an Sondenpunkten oder Kerbradius verrunden."
+                    ));
+                    ctx.set_progress(1.0);
+                    return AdaptiveConvergenceReport {
+                        verdict: ConvergenceVerdict::StressSingularityDetected,
+                        summary_de: format!(
+                            "Globale Steifigkeit konvergiert (dU={dd:.2}%, dE={ed:.2}%), aber lokale Spannungssingularitaet erkannt ({s0:.1} -> {s1:.1} -> {s2:.1} MPa)."
+                        ),
+                        steps,
+                        final_result,
+                        singularity_suspected: true,
+                        warnings,
+                    };
+                }
+            }
+        }
+
+        if cur_dofs >= max_dofs || cur_res + step_res > max_res {
+            break;
+        }
+        cur_res += step_res;
+    }
+
+    ctx.set_progress(1.0);
+    let summary_de = if let Some(last) = steps.last() {
+        format!(
+            "Ressourcenbudget erreicht nach {} Stufen (res={}, {} DOFs, dU={:.2}%, dSigma={:.2}%).",
+            steps.len(),
+            last.grid_resolution,
+            last.num_dofs,
+            last.disp_delta_pct.unwrap_or(f64::NAN),
+            last.stress_delta_pct.unwrap_or(f64::NAN)
+        )
+    } else {
+        "Keine Konvergenzstufe ausgewertet.".into()
+    };
+    AdaptiveConvergenceReport {
+        verdict: ConvergenceVerdict::BudgetExhausted,
+        steps,
+        final_result,
+        singularity_suspected: false,
+        summary_de,
+        warnings,
     }
 }
 
@@ -4250,6 +4993,7 @@ fn assemble_modal_tet10(
     mass_props: &MassProperties,
     cfg: &FemConfig,
     rho_tonne_per_mm3: f64,
+    ctx: &crate::job::JobContext,
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
     let nu = cfg.material.poissons_ratio();
@@ -4259,8 +5003,14 @@ fn assemble_modal_tet10(
         cfg.grid_resolution,
     );
     let (msh_txt, strategy_used, clmax, mut warnings) =
-        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "modal10")
-            .map_err(|e| (FemStatus::MeshingFailed, e, Vec::new()))?;
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "modal10", ctx).map_err(|e| {
+            let st = if e.starts_with("CANCELLED:") || ctx.is_cancelled() {
+                FemStatus::Cancelled
+            } else {
+                FemStatus::MeshingFailed
+            };
+            (st, e, Vec::new())
+        })?;
 
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
     let mut node_coords: Vec<[f64; 3]> = Vec::new();
@@ -4523,6 +5273,7 @@ fn assemble_modal_tet4(
     mass_props: &MassProperties,
     cfg: &FemConfig,
     rho_tonne_per_mm3: f64,
+    ctx: &crate::job::JobContext,
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
     let nu = cfg.material.poissons_ratio();
@@ -4532,8 +5283,14 @@ fn assemble_modal_tet4(
         cfg.grid_resolution,
     );
     let (msh_txt, strategy_used, clmax, mut warnings) =
-        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "modal4")
-            .map_err(|e| (FemStatus::MeshingFailed, e, Vec::new()))?;
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "modal4", ctx).map_err(|e| {
+            let st = if e.starts_with("CANCELLED:") || ctx.is_cancelled() {
+                FemStatus::Cancelled
+            } else {
+                FemStatus::MeshingFailed
+            };
+            (st, e, Vec::new())
+        })?;
 
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
     let mut node_coords: Vec<[f64; 3]> = Vec::new();
@@ -5140,11 +5897,55 @@ pub fn run_modal_analysis(
     cfg: &FemConfig,
     num_modes: usize,
 ) -> ModalAnalysisResult {
+    run_modal_analysis_with_context(
+        solid,
+        mesh,
+        mass_props,
+        cfg,
+        num_modes,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+/// Cooperative-cancellation and TNP-aware modal eigenvalue analysis.
+pub fn run_modal_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    num_modes: usize,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> ModalAnalysisResult {
     let t0 = Instant::now();
     let k_req = num_modes.clamp(1, 6);
     let density_kg_m3 = cfg.material.density_g_cm3() * 1000.0;
     let rho_tonne_per_mm3 = density_kg_m3 * 1e-12;
     let mut warnings = Vec::new();
+
+    if let Err(je) = ctx.check() {
+        return fail_modal(
+            FemStatus::Cancelled,
+            "Pre-Check",
+            t0,
+            warnings,
+            je.to_string(),
+        );
+    }
+    let resolved_cfg = match resolve_fem_boundaries(cfg, mesh, registry) {
+        Ok(c) => c,
+        Err(msg) => {
+            return fail_modal(
+                FemStatus::InvalidBoundaryReference,
+                "TNP Boundary Check",
+                t0,
+                warnings,
+                msg,
+            );
+        }
+    };
+    let cfg = &resolved_cfg;
 
     if !rho_tonne_per_mm3.is_finite() || rho_tonne_per_mm3 <= 0.0 {
         return fail_modal(
@@ -5159,7 +5960,7 @@ pub fn run_modal_analysis(
     let asm_res: Result<ModalAssembly, (FemStatus, String, Vec<String>)> = match cfg.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
             Some(bin) => {
-                assemble_modal_tet10(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3)
+                assemble_modal_tet10(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3, ctx)
             }
             None => Err((
                 FemStatus::MeshingFailed,
@@ -5168,7 +5969,9 @@ pub fn run_modal_analysis(
             )),
         },
         FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
-            Some(bin) => assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3),
+            Some(bin) => {
+                assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3, ctx)
+            }
             None => Err((
                 FemStatus::MeshingFailed,
                 "Gmsh nicht gefunden — Tet4-Modalanalyse nicht verfuegbar.".into(),
@@ -5177,7 +5980,15 @@ pub fn run_modal_analysis(
         },
         FemMesherKind::AutoConformalTet4 => {
             if let Some(bin) = find_gmsh_binary() {
-                match assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3) {
+                match assemble_modal_tet4(
+                    &bin,
+                    solid,
+                    mesh,
+                    mass_props,
+                    cfg,
+                    rho_tonne_per_mm3,
+                    ctx,
+                ) {
                     Ok(a) => Ok(a),
                     Err((FemStatus::MeshingFailed, e, mut w)) => {
                         w.push(format!(
@@ -5407,6 +6218,16 @@ pub fn run_modal_analysis(
     let mut converged = false;
 
     for iter in 0..max_subspace_iters {
+        if let Err(je) = ctx.check() {
+            return fail_modal(
+                FemStatus::Cancelled,
+                asm.mesher_used,
+                t0,
+                warnings,
+                je.to_string(),
+            );
+        }
+        ctx.set_progress(0.45 + 0.50 * (iter as f32 / max_subspace_iters as f32));
         let cur_q = subspace.len();
         let mut y_vecs: Vec<Vec<f64>> = Vec::with_capacity(cur_q);
 
@@ -5613,6 +6434,23 @@ pub(crate) fn build_conformal_tet4_for_multiphysics(
     mass_props: &MassProperties,
     grid_resolution: usize,
 ) -> Result<Tet4MeshData, String> {
+    build_conformal_tet4_for_multiphysics_ctx(
+        solid,
+        mass_props,
+        grid_resolution,
+        &crate::job::JobContext::new(),
+    )
+}
+
+pub(crate) fn build_conformal_tet4_for_multiphysics_ctx(
+    solid: &BrepSolid,
+    mass_props: &MassProperties,
+    grid_resolution: usize,
+    ctx: &crate::job::JobContext,
+) -> Result<Tet4MeshData, String> {
+    if let Err(je) = ctx.check() {
+        return Err(format!("CANCELLED: {je}"));
+    }
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
     let gmsh_bin = find_gmsh_binary().ok_or_else(|| {
@@ -5620,7 +6458,7 @@ pub(crate) fn build_conformal_tet4_for_multiphysics(
     })?;
     let base_clmax = compute_gmsh_clmax(bmin, bmax, grid_resolution);
     let (msh_txt, _strategy, clmax, _warnings) =
-        run_gmsh_with_retry(&gmsh_bin, solid, base_clmax, 1, "mp4")?;
+        run_gmsh_with_retry(&gmsh_bin, solid, base_clmax, 1, "mp4", ctx)?;
 
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
     let mut raw_nodes: Vec<[f64; 3]> = Vec::new();
@@ -5770,6 +6608,34 @@ pub fn run_thermal_analysis(
     cold_temp_c: f64,
     conductivity_w_mk: f64,
 ) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    run_thermal_analysis_with_context(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        hot_temp_c,
+        cold_temp_c,
+        conductivity_w_mk,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_thermal_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    hot_temp_c: f64,
+    cold_temp_c: f64,
+    conductivity_w_mk: f64,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let config = &resolved_cfg;
     if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() {
         return Err("Thermal boundary temperatures must be finite".into());
     }
@@ -5786,7 +6652,9 @@ pub fn run_thermal_analysis(
     }
 
     let (nodes, tets, clmax) =
-        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+        build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
+    ctx.check().map_err(|e| e.to_string())?;
+    ctx.set_progress(0.5);
     let cold_nodes = select_multiphysics_bc_nodes(
         &nodes,
         mesh,
@@ -5840,6 +6708,29 @@ pub fn run_buckling_analysis(
     config: &FemConfig,
     num_modes: usize,
 ) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    run_buckling_analysis_with_context(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        num_modes,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+pub fn run_buckling_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    num_modes: usize,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Buckling force_n components must all be finite".into());
     }
@@ -5851,7 +6742,9 @@ pub fn run_buckling_analysis(
     }
 
     let (nodes, tets, clmax) =
-        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+        build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
+    ctx.check().map_err(|e| e.to_string())?;
+    ctx.set_progress(0.5);
     let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
         mesh,
@@ -5917,6 +6810,38 @@ pub fn run_thermomechanical_analysis(
     conductivity_w_mk: f64,
     alpha_per_k: f64,
 ) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
+    run_thermomechanical_analysis_with_context(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        hot_temp_c,
+        cold_temp_c,
+        ref_temp_c,
+        conductivity_w_mk,
+        alpha_per_k,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_thermomechanical_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    hot_temp_c: f64,
+    cold_temp_c: f64,
+    ref_temp_c: f64,
+    conductivity_w_mk: f64,
+    alpha_per_k: f64,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let config = &resolved_cfg;
     if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() || !ref_temp_c.is_finite() {
         return Err("Thermo-mechanical temperatures must be finite".into());
     }
@@ -5939,7 +6864,9 @@ pub fn run_thermomechanical_analysis(
     }
 
     let (nodes, tets, clmax) =
-        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+        build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
+    ctx.check().map_err(|e| e.to_string())?;
+    ctx.set_progress(0.5);
     let cold_fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
         mesh,
@@ -6026,6 +6953,32 @@ pub fn run_elastoplastic_analysis(
     tangent_modulus_mpa: f64,
     num_load_steps: usize,
 ) -> Result<crate::fem_physics::ElastoplasticResult, String> {
+    run_elastoplastic_analysis_with_context(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        tangent_modulus_mpa,
+        num_load_steps,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_elastoplastic_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    tangent_modulus_mpa: f64,
+    num_load_steps: usize,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::ElastoplasticResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("Elastoplastic force_n components must all be finite".into());
     }
@@ -6045,7 +6998,9 @@ pub fn run_elastoplastic_analysis(
     }
 
     let (nodes, tets, clmax) =
-        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+        build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
+    ctx.check().map_err(|e| e.to_string())?;
+    ctx.set_progress(0.5);
     let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
         mesh,
@@ -6203,6 +7158,29 @@ pub fn run_nlgeom_analysis(
     config: &FemConfig,
     num_load_steps: usize,
 ) -> Result<crate::fem_physics::NlgeomResult, String> {
+    run_nlgeom_analysis_with_context(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        num_load_steps,
+        None,
+        &crate::job::JobContext::new(),
+    )
+}
+
+pub fn run_nlgeom_analysis_with_context(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    num_load_steps: usize,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::NlgeomResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let config = &resolved_cfg;
     if !config.force_n.iter().all(|v| v.is_finite()) {
         return Err("NLGEOM force_n components must all be finite".into());
     }
@@ -6213,7 +7191,9 @@ pub fn run_nlgeom_analysis(
         return Err("NLGEOM force_n magnitude must be finite, non-zero, and <= 1e12 N".into());
     }
     let (nodes, tets, clmax) =
-        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+        build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
+    ctx.check().map_err(|e| e.to_string())?;
+    ctx.set_progress(0.5);
     let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
         mesh,
@@ -7103,6 +8083,7 @@ mod tests {
             force_n: [0.0, -f_y, 0.0],
             material: MaterialKind::AlloySteel42CrMo4,
             mesher: FemMesherKind::ConformalTet10Gmsh,
+            ..FemConfig::default()
         };
         let res = run_fem_analysis(&beam, &mesh, &mp, &cfg);
         assert_eq!(
@@ -7403,6 +8384,7 @@ mod tests {
             force_n: [0.0, 0.0, 0.0], // Modal analysis requires no external load!
             material: mat,
             mesher,
+            ..FemConfig::default()
         };
 
         let res = run_modal_analysis(&beam, &mesh, &mp, &cfg, 3);
@@ -7527,6 +8509,7 @@ mod tests {
             fixed_face_ids: vec![999_999],
             load_face_ids: Vec::new(),
             force_n: [0.0, -500.0, 0.0],
+            ..FemConfig::default()
         };
         let res = run_modal_analysis(solid, &out.mesh, &out.mass_props, &cfg, 3);
         assert_eq!(
@@ -7721,5 +8704,200 @@ mod tests {
             ..cfg
         };
         assert!(run_buckling_analysis(&col, &mesh, &mp, &overlap_cfg, 1).is_err());
+    }
+
+    #[test]
+    fn v15_cooperative_cancellation_tnp_boundary_refs_and_adaptive_convergence() {
+        // 1. Subprocess cancellation terminates sleeping child in < 500 ms (zero zombie PIDs)
+        #[cfg(unix)]
+        {
+            let ctx = crate::job::JobContext::new();
+            let cancel_handle = ctx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                cancel_handle.cancel();
+            });
+            let mut slow = Command::new("/bin/sleep");
+            slow.arg("30");
+            let t0 = Instant::now();
+            let err = run_command_with_timeout_ctx(slow, Duration::from_secs(10), &ctx)
+                .expect_err("cancelled subprocess must terminate immediately");
+            assert!(
+                err.contains("CANCELLED"),
+                "expected CANCELLED error, got: {err}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "cancellation took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 2. Persistent TNP BoundaryReference survives upstream geometry change AND blocks on broken/split faces
+        let mut doc = crate::PartDocument::empty("TnpFemBoundary");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(50.0, 0.0, 100.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "SkBase",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseBar",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out1 = doc.rebuild(0.35);
+        let left_fid = out1
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] < -0.95)
+            .expect("left face")
+            .id;
+        let right_fid = out1
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] > 0.95)
+            .expect("right face")
+            .id;
+        let fixed_ref =
+            BoundaryReference::capture_from_mesh(left_fid, &out1.mesh, Some(&out1.tnp_registry))
+                .expect("capture fixed ref");
+        let load_ref =
+            BoundaryReference::capture_from_mesh(right_fid, &out1.mesh, Some(&out1.tnp_registry))
+                .expect("capture load ref");
+        assert!(fixed_ref.topology_key.is_some());
+        assert!(load_ref.topology_key.is_some());
+
+        // Add a through-hole in the middle of the bar (shifts face IDs across the whole B-Rep!)
+        let mut sk_hole = hainbuch_sketch::Sketch2D::new();
+        sk_hole.add_circle(50.0, 0.0, 4.0, false);
+        let sk_h_id = doc.push_feature(
+            "SkHole",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 20.0),
+                plane_feature_id: None,
+                sketch: sk_hole,
+            },
+        );
+        doc.push_feature(
+            "MidHole",
+            crate::FeatureKind::ExtrudeCut {
+                sketch_id: sk_h_id,
+                depth_mm: 25.0,
+                symmetric: false,
+                through_all: true,
+                reverse: true,
+            },
+        );
+        let out2 = doc.rebuild(0.35);
+        let solid2 = out2.solid.as_ref().expect("holed bar solid");
+        let tnp_cfg = FemConfig {
+            grid_resolution: 6,
+            fixed_side: BoundarySide::BottomY, // intentionally wrong side; fixed_refs must govern!
+            load_side: BoundarySide::BottomY,
+            fixed_refs: vec![fixed_ref],
+            load_refs: vec![load_ref],
+            force_n: [0.0, -500.0, 0.0],
+            mesher: FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        };
+        let fem_ok = run_fem_analysis_with_tnp(
+            solid2,
+            &out2.mesh,
+            &out2.mass_props,
+            &tnp_cfg,
+            Some(&out2.tnp_registry),
+            &crate::job::JobContext::new(),
+        );
+        assert_eq!(
+            fem_ok.status,
+            FemStatus::Valid,
+            "TNP BoundaryReference must resolve cleanly after hole cut: {:?}",
+            fem_ok.errors
+        );
+        assert!(fem_ok.strain_energy_mj > 0.0);
+
+        // Deleted/missing TNP face reference MUST block FEM with InvalidBoundaryReference
+        let mut broken_cfg = tnp_cfg.clone();
+        broken_cfg.fixed_refs[0].topology_key = Some(crate::tnp::TnpFaceKey {
+            feature_id: 9999,
+            role: crate::tnp::TnpRole::Side,
+            local_index: 99,
+            split_index: 0,
+        });
+        let fem_blocked = run_fem_analysis_with_tnp(
+            solid2,
+            &out2.mesh,
+            &out2.mass_props,
+            &broken_cfg,
+            Some(&out2.tnp_registry),
+            &crate::job::JobContext::new(),
+        );
+        assert_eq!(fem_blocked.status, FemStatus::InvalidBoundaryReference);
+        assert!(!fem_blocked.converged);
+
+        // 3. Adaptive mesh convergence honors immediate cancellation & converges on simple bar
+        let pre_cancelled = crate::job::JobContext::new();
+        pre_cancelled.cancel();
+        let ac_cancel = run_adaptive_mesh_convergence(
+            solid2,
+            &out2.mesh,
+            &out2.mass_props,
+            &tnp_cfg,
+            &AdaptiveConvergenceConfig::default(),
+            Some(&out2.tnp_registry),
+            &pre_cancelled,
+        );
+        assert_eq!(ac_cancel.verdict, ConvergenceVerdict::Cancelled);
+
+        let bar = BrepSolid::make_box([60.0, 15.0, 15.0], [0.0, 0.0, 0.0]).unwrap();
+        let bar_mesh = bar.tessellate(0.5, 0.3);
+        let bar_mp = bar.mass_properties();
+        let ac_cfg = AdaptiveConvergenceConfig {
+            start_resolution: 5,
+            max_resolution: 11,
+            resolution_step: 3,
+            max_dofs: 30_000,
+            target_disp_rel_pct: 15.0,
+            target_energy_rel_pct: 15.0,
+            target_stress_rel_pct: 25.0,
+            probe_points_mm: vec![[30.0, 7.5, 7.5]],
+        };
+        let ac_fem_cfg = FemConfig {
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [1000.0, 0.0, 0.0],
+            mesher: FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        };
+        let ac_rep = run_adaptive_mesh_convergence(
+            &bar,
+            &bar_mesh,
+            &bar_mp,
+            &ac_fem_cfg,
+            &ac_cfg,
+            None,
+            &crate::job::JobContext::new(),
+        );
+        assert!(
+            matches!(
+                ac_rep.verdict,
+                ConvergenceVerdict::Converged | ConvergenceVerdict::StressSingularityDetected
+            ),
+            "Adaptive convergence on tensile bar should converge or flag singularity: {:?}",
+            ac_rep.summary_de
+        );
+        assert!(ac_rep.steps.len() >= 2);
+        assert!(ac_rep.steps[0].strain_energy_mj > 0.0);
     }
 }

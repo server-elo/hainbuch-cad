@@ -10,7 +10,7 @@ use crate::eval::{RebuildCache, RebuildOutput, Severity};
 use crate::metrology::{
     compute_balancing_report, inspect_brep_metrology_adaptive, BalancingAxis, Iso1940Grade,
 };
-use crate::openfoam::{compute_kss_windage_analysis, infer_openfoam_config_from_part};
+use crate::openfoam::{compute_kss_windage_analysis_strict, infer_openfoam_config_from_part};
 use crate::tolerance_scan::{ToleranceCategory, ToleranceScanReport, TrafficLight};
 use crate::{BasePlane, CoreError, FeatureKind, MaterialKind, PartDocument, PlaneRef};
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,7 @@ fn capture_engineering_snapshot_from_build(
     if rpm.is_finite() && rpm >= 0.0 {
         cfd_cfg.spindle_rpm = rpm;
     }
-    let cfd = compute_kss_windage_analysis(&cfd_cfg);
+    let cfd = compute_kss_windage_analysis_strict(&cfd_cfg).map_err(CoreError::InvalidDocument)?;
 
     Ok(PartEngineeringSnapshot {
         mass_kg,

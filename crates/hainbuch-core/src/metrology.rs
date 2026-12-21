@@ -2632,6 +2632,1227 @@ fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
 }
 
 // ============================================================================
+// 5. 3D Statistical Tolerance Monte-Carlo Simulation (TIR Runout & Sensitivity)
+// ============================================================================
+
+/// Physical geometric deviation kind in a 3D spindle/chuck/workpiece tolerance chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tolerance3DKind {
+    /// 2D radial eccentricity `(ex, ez)` in the plane perpendicular to spin axis (`±tol_um` = 3-sigma radial spread).
+    RadialEccentricity,
+    /// 2D angular face/cone tilt (`tol_um` over `reference_length_mm`, amplified linearly to `eval_overhang_mm`).
+    AngularTilt,
+    /// Scalar radial form / roundness error contributing directly to TIR envelope.
+    FormRoundness,
+    /// Directional radial/eccentric thermal drift across operating temperature band.
+    ThermalDrift,
+}
+
+/// One manufacturing or assembly tolerance source in the 3D statistical Monte-Carlo chain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tolerance3DSource {
+    pub name: String,
+    pub kind: Tolerance3DKind,
+    /// 3-sigma bilateral tolerance value in micrometers (`>= 0`).
+    pub tol_3sigma_um: f64,
+    /// Reference baseline diameter or axial contact length in mm (used by `AngularTilt`; ignored otherwise).
+    #[serde(default = "default_ref_len_mm")]
+    pub reference_length_mm: f64,
+    /// Process capability index `Cpk` (`>= 0.33`; scales `sigma = tol / (3 * process_cpk)`).
+    #[serde(default = "default_mc_cpk")]
+    pub process_cpk: f64,
+}
+
+fn default_ref_len_mm() -> f64 {
+    40.0
+}
+fn default_mc_cpk() -> f64 {
+    1.0
+}
+
+/// Configuration for deterministic 3D statistical tolerance Monte-Carlo simulation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonteCarlo3DConfig {
+    pub sources: Vec<Tolerance3DSource>,
+    /// Evaluation axial overhang from chuck nose to workpiece inspection plane in mm.
+    #[serde(default = "default_eval_overhang_mm")]
+    pub eval_overhang_mm: f64,
+    /// Upper specification limit for total workpiece TIR runout in micrometers.
+    #[serde(default = "default_target_tir_um")]
+    pub target_max_tir_um: f64,
+    /// Minimum required process capability index `Cpk` for PASS (e.g. `1.0` or `1.33`).
+    #[serde(default = "default_min_req_cpk")]
+    pub min_required_cpk: f64,
+    /// Number of deterministic Monte-Carlo trials (`200..=50_000`, default `5_000`).
+    #[serde(default = "default_mc_samples")]
+    pub sample_count: usize,
+    /// Deterministic PRNG seed for 100% reproducible engineering certificates.
+    #[serde(default = "default_mc_seed")]
+    pub seed: u64,
+}
+
+fn default_eval_overhang_mm() -> f64 {
+    60.0
+}
+fn default_target_tir_um() -> f64 {
+    15.0
+}
+fn default_min_req_cpk() -> f64 {
+    1.0
+}
+fn default_mc_samples() -> usize {
+    5_000
+}
+fn default_mc_seed() -> u64 {
+    0x4841_494E_4255_4348 // "HAINBUCH"
+}
+
+impl Default for MonteCarlo3DConfig {
+    fn default() -> Self {
+        Self {
+            sources: vec![
+                Tolerance3DSource {
+                    name: "Spindelnase Rundlauf (A2-6)".into(),
+                    kind: Tolerance3DKind::RadialEccentricity,
+                    tol_3sigma_um: 2.0,
+                    reference_length_mm: 40.0,
+                    process_cpk: 1.33,
+                },
+                Tolerance3DSource {
+                    name: "Spannkegel Winkelpaarung".into(),
+                    kind: Tolerance3DKind::AngularTilt,
+                    tol_3sigma_um: 4.0,
+                    reference_length_mm: 45.0,
+                    process_cpk: 1.0,
+                },
+                Tolerance3DSource {
+                    name: "Spannkopf Rundheit / Form".into(),
+                    kind: Tolerance3DKind::FormRoundness,
+                    tol_3sigma_um: 3.0,
+                    reference_length_mm: 40.0,
+                    process_cpk: 1.0,
+                },
+                Tolerance3DSource {
+                    name: "Thermischer Spindelversatz".into(),
+                    kind: Tolerance3DKind::ThermalDrift,
+                    tol_3sigma_um: 2.5,
+                    reference_length_mm: 40.0,
+                    process_cpk: 1.0,
+                },
+            ],
+            eval_overhang_mm: default_eval_overhang_mm(),
+            target_max_tir_um: default_target_tir_um(),
+            min_required_cpk: default_min_req_cpk(),
+            sample_count: default_mc_samples(),
+            seed: default_mc_seed(),
+        }
+    }
+}
+
+/// Per-source sensitivity ranking in the 3D tolerance Monte-Carlo report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonteCarlo3DSensitivity {
+    pub name: String,
+    pub kind: Tolerance3DKind,
+    pub effective_3sigma_tir_um: f64,
+    pub variance_contribution_pct: f64,
+    pub pearson_correlation: f64,
+}
+
+/// Complete 3D statistical tolerance Monte-Carlo simulation report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonteCarlo3DReport {
+    pub status: MetrologyStatus,
+    pub passed: bool,
+    pub sample_count: usize,
+    pub target_max_tir_um: f64,
+    pub mean_tir_um: f64,
+    pub std_dev_um: f64,
+    pub min_tir_um: f64,
+    pub max_tir_um: f64,
+    pub p95_tir_um: f64,
+    pub p9973_tir_um: f64,
+    pub cpk: f64,
+    pub yield_pct: f64,
+    pub reject_ppm: f64,
+    pub sensitivity_ranking: Vec<MonteCarlo3DSensitivity>,
+    pub warnings: Vec<String>,
+    pub summary_de: String,
+}
+
+/// Deterministic SplitMix64 PRNG for zero-dependency reproducible Monte-Carlo sampling.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform open-interval `(0, 1)` double.
+    fn next_uniform(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Pair of independent standard normal `N(0, 1)` variates via Box-Muller transform.
+    fn next_normal_pair(&mut self) -> (f64, f64) {
+        let u1 = self.next_uniform().max(1e-15);
+        let u2 = self.next_uniform();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * PI * u2;
+        (r * theta.cos(), r * theta.sin())
+    }
+}
+
+/// Runs a deterministic 3D vector Monte-Carlo runout & tolerance sensitivity simulation.
+pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DReport {
+    let not_verified = |msg: String| MonteCarlo3DReport {
+        status: MetrologyStatus::NotVerified,
+        passed: false,
+        sample_count: 0,
+        target_max_tir_um: if cfg.target_max_tir_um.is_finite() {
+            cfg.target_max_tir_um
+        } else {
+            0.0
+        },
+        mean_tir_um: 0.0,
+        std_dev_um: 0.0,
+        min_tir_um: 0.0,
+        max_tir_um: 0.0,
+        p95_tir_um: 0.0,
+        p9973_tir_um: 0.0,
+        cpk: 0.0,
+        yield_pct: 0.0,
+        reject_ppm: 1_000_000.0,
+        sensitivity_ranking: Vec::new(),
+        warnings: vec![msg.clone()],
+        summary_de: format!("NOT_VERIFIED: {msg}"),
+    };
+
+    if cfg.sources.is_empty() {
+        return not_verified("Keine 3D-Toleranzquellen fuer Monte-Carlo angegeben.".into());
+    }
+    if !cfg.target_max_tir_um.is_finite() || cfg.target_max_tir_um <= 0.0 {
+        return not_verified(
+            "Ungueltige Ziel-Rundlauftoleranz target_max_tir_um (muss > 0 sein).".into(),
+        );
+    }
+    if !cfg.eval_overhang_mm.is_finite() || cfg.eval_overhang_mm < 0.0 {
+        return not_verified("Ungueltige Auskragung eval_overhang_mm (muss >= 0 sein).".into());
+    }
+    if !cfg.min_required_cpk.is_finite() || cfg.min_required_cpk < 0.0 {
+        return not_verified("Ungueltiger Soll-Cpk min_required_cpk.".into());
+    }
+    for s in &cfg.sources {
+        if !s.tol_3sigma_um.is_finite() || s.tol_3sigma_um < 0.0 {
+            return not_verified(format!("Ungueltige Toleranz bei Quelle '{}'.", s.name));
+        }
+        if !s.process_cpk.is_finite() || s.process_cpk <= 0.0 {
+            return not_verified(format!("Ungueltiger Cpk bei Quelle '{}'.", s.name));
+        }
+        if s.kind == Tolerance3DKind::AngularTilt
+            && (!s.reference_length_mm.is_finite() || s.reference_length_mm <= 0.1)
+        {
+            return not_verified(format!(
+                "AngularTilt-Quelle '{}' benoetigt reference_length_mm > 0.1 mm.",
+                s.name
+            ));
+        }
+    }
+
+    let n = cfg.sample_count.clamp(200, 50_000);
+    let m = cfg.sources.len();
+    let mut rng = SplitMix64(if cfg.seed == 0 {
+        default_mc_seed()
+    } else {
+        cfg.seed
+    });
+
+    // Per-source effective radial 1-sigma in um (for TIR = 2 * radial_offset + form)
+    let source_sigmas: Vec<f64> = cfg
+        .sources
+        .iter()
+        .map(|s| {
+            let base_sigma = s.tol_3sigma_um / (3.0 * s.process_cpk);
+            match s.kind {
+                Tolerance3DKind::RadialEccentricity | Tolerance3DKind::ThermalDrift => {
+                    // Radial offset standard deviation per orthogonal axis (TIR = 2 * r)
+                    base_sigma * 0.5
+                }
+                Tolerance3DKind::AngularTilt => {
+                    // Angular tilt tol over reference_length amplified linearly by eval_overhang_mm
+                    let lever = (cfg.eval_overhang_mm / s.reference_length_mm).max(0.1);
+                    base_sigma * 0.5 * lever
+                }
+                Tolerance3DKind::FormRoundness => base_sigma,
+            }
+        })
+        .collect();
+
+    let mut tirs = Vec::with_capacity(n);
+    let mut src_mags: Vec<Vec<f64>> = (0..m).map(|_| Vec::with_capacity(n)).collect();
+    let mut src_energy_sq = vec![0.0_f64; m];
+
+    for _ in 0..n {
+        let mut dx = 0.0_f64;
+        let mut dz = 0.0_f64;
+        let mut form_sum = 0.0_f64;
+
+        for (si, s) in cfg.sources.iter().enumerate() {
+            let sig = source_sigmas[si];
+            let (z1, z2) = rng.next_normal_pair();
+            let mag_tir = match s.kind {
+                Tolerance3DKind::RadialEccentricity | Tolerance3DKind::AngularTilt => {
+                    let rx = z1 * sig;
+                    let rz = z2 * sig;
+                    dx += rx;
+                    dz += rz;
+                    2.0 * (rx * rx + rz * rz).sqrt()
+                }
+                Tolerance3DKind::ThermalDrift => {
+                    // Predominantly unidirectional drift along a random thermal gradient axis
+                    let angle = rng.next_uniform() * 2.0 * PI;
+                    let amp = z1 * sig;
+                    dx += amp * angle.cos();
+                    dz += amp * angle.sin();
+                    2.0 * amp.abs()
+                }
+                Tolerance3DKind::FormRoundness => {
+                    // Half-normal positive roundness envelope error (0..3*sigma)
+                    let f = z1.abs() * sig;
+                    form_sum += f;
+                    f
+                }
+            };
+            src_mags[si].push(mag_tir);
+            src_energy_sq[si] += mag_tir * mag_tir;
+        }
+
+        let tir = 2.0 * (dx * dx + dz * dz).sqrt() + form_sum;
+        tirs.push(tir);
+    }
+
+    let n_f = n as f64;
+    let mean_tir_um = tirs.iter().sum::<f64>() / n_f;
+    let var_tir = tirs
+        .iter()
+        .map(|&v| {
+            let d = v - mean_tir_um;
+            d * d
+        })
+        .sum::<f64>()
+        / (n_f - 1.0).max(1.0);
+    let std_dev_um = var_tir.sqrt();
+
+    let mut sorted = tirs.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let min_tir_um = sorted[0];
+    let max_tir_um = *sorted.last().unwrap_or(&0.0);
+    let p95_tir_um = sorted[((n as f64 * 0.95) as usize).min(n - 1)];
+    let p9973_tir_um = sorted[((n as f64 * 0.9973) as usize).min(n - 1)];
+
+    let within_count = tirs.iter().filter(|&&v| v <= cfg.target_max_tir_um).count();
+    let yield_pct = (within_count as f64) / n_f * 100.0;
+    let reject_ppm = (1.0 - (within_count as f64) / n_f) * 1_000_000.0;
+
+    // Upper one-sided capability index Cpu = (USL - mean) / (3 * sigma)
+    let cpk = if std_dev_um > 1e-12 {
+        (cfg.target_max_tir_um - mean_tir_um) / (3.0 * std_dev_um)
+    } else if mean_tir_um <= cfg.target_max_tir_um {
+        9.99
+    } else {
+        0.0
+    };
+
+    // Sensitivity ranking via mean-squared contribution share + empirical Pearson correlation
+    let total_energy_sq: f64 = src_energy_sq.iter().sum::<f64>().max(1e-15);
+    let mut sensitivity_ranking = Vec::with_capacity(m);
+    for (si, s) in cfg.sources.iter().enumerate() {
+        let share_pct = (src_energy_sq[si] / total_energy_sq) * 100.0;
+        let sm = &src_mags[si];
+        let mean_s = sm.iter().sum::<f64>() / n_f;
+        let mut cov = 0.0;
+        let mut var_s = 0.0;
+        for i in 0..n {
+            let ds = sm[i] - mean_s;
+            let dt = tirs[i] - mean_tir_um;
+            cov += ds * dt;
+            var_s += ds * ds;
+        }
+        let denom = (var_s * var_tir * (n_f - 1.0)).sqrt();
+        let pearson_correlation = if denom > 1e-12 {
+            (cov / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let eff_3sigma = (src_energy_sq[si] / n_f).sqrt() * 3.0;
+        sensitivity_ranking.push(MonteCarlo3DSensitivity {
+            name: s.name.clone(),
+            kind: s.kind,
+            effective_3sigma_tir_um: eff_3sigma,
+            variance_contribution_pct: share_pct,
+            pearson_correlation,
+        });
+    }
+    sensitivity_ranking.sort_by(|a, b| {
+        b.variance_contribution_pct
+            .total_cmp(&a.variance_contribution_pct)
+    });
+
+    let passed = cpk >= cfg.min_required_cpk && p9973_tir_um <= cfg.target_max_tir_um;
+    let status = if passed {
+        MetrologyStatus::Pass
+    } else {
+        MetrologyStatus::Fail
+    };
+
+    let mut warnings = Vec::new();
+    if !passed {
+        if let Some(top) = sensitivity_ranking.first() {
+            warnings.push(format!(
+                "3D-Rundlaufziel {:.1} um nicht prozesssicher erreicht (P99.73={:.2} um, Cpk={:.2} < {:.2}). Haupttreiber: '{}' ({:.1}% Varianzanteil).",
+                cfg.target_max_tir_um,
+                p9973_tir_um,
+                cpk,
+                cfg.min_required_cpk,
+                top.name,
+                top.variance_contribution_pct
+            ));
+        }
+    }
+
+    let top_driver = sensitivity_ranking
+        .first()
+        .map(|s| format!("{} ({:.0}%)", s.name, s.variance_contribution_pct))
+        .unwrap_or_else(|| "-".into());
+    let summary_de = format!(
+        "{}: 3D-Monte-Carlo (N={n}) TIR Mittel={:.2} um, P95={:.2} um, P99.73={:.2} um vs Soll {:.1} um | Cpk={:.2}, Ausbeute={:.2}% ({:.0} ppm) | Haupttreiber: {top_driver}.",
+        if passed { "PASS" } else { "FAIL" },
+        mean_tir_um,
+        p95_tir_um,
+        p9973_tir_um,
+        cfg.target_max_tir_um,
+        cpk,
+        yield_pct,
+        reject_ppm,
+    );
+
+    MonteCarlo3DReport {
+        status,
+        passed,
+        sample_count: n,
+        target_max_tir_um: cfg.target_max_tir_um,
+        mean_tir_um,
+        std_dev_um,
+        min_tir_um,
+        max_tir_um,
+        p95_tir_um,
+        p9973_tir_um,
+        cpk,
+        yield_pct,
+        reject_ppm,
+        sensitivity_ranking,
+        warnings,
+        summary_de,
+    }
+}
+
+// ============================================================================
+// 6. Real CMM / 3D-Scan Point-Cloud vs. CAD Deviation (Kabsch ICP Alignment)
+// ============================================================================
+
+/// One measured CMM/3D-scan point compared against the nominal CAD B-Rep surface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CmmPointDeviation {
+    pub point_index: usize,
+    pub aligned_point_mm: [f64; 3],
+    pub closest_cad_mm: [f64; 3],
+    /// Signed normal deviation in micrometers (`+` = excess material outside CAD, `-` = undercut inside CAD).
+    pub signed_deviation_um: f64,
+    pub face_id: u32,
+}
+
+/// Complete CMM / 3D-scan point-cloud vs. nominal CAD inspection report (ISO 1101 surface profile).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CmmInspectionReport {
+    pub status: MetrologyStatus,
+    pub passed: bool,
+    pub point_count: usize,
+    pub aligned_best_fit: bool,
+    pub icp_iterations: usize,
+    pub aligned_translation_mm: [f64; 3],
+    pub aligned_rotation_deg: f64,
+    /// ISO 1101 bilateral surface profile tolerance width `T` (`± T/2`) in mm.
+    pub profile_tolerance_mm: f64,
+    pub rms_deviation_um: f64,
+    pub mean_signed_deviation_um: f64,
+    pub max_positive_um: f64,
+    pub max_negative_um: f64,
+    pub max_abs_deviation_um: f64,
+    pub p95_abs_deviation_um: f64,
+    pub within_tolerance_count: usize,
+    pub out_of_tolerance_count: usize,
+    pub within_tolerance_pct: f64,
+    pub worst_points: Vec<CmmPointDeviation>,
+    pub warnings: Vec<String>,
+    pub summary_de: String,
+}
+
+/// Parses ASCII XYZ, CSV, semicolon-CSV, or whitespace-delimited CMM inspection point coordinates (mm).
+pub fn parse_cmm_xyz_csv(text: &str) -> Result<Vec<[f64; 3]>, String> {
+    let mut pts = Vec::new();
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let tokens: Vec<&str> = line
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let x = tokens[0].parse::<f64>();
+        let y = tokens[1].parse::<f64>();
+        let z = tokens[2].parse::<f64>();
+        match (x, y, z) {
+            (Ok(xv), Ok(yv), Ok(zv)) if xv.is_finite() && yv.is_finite() && zv.is_finite() => {
+                pts.push([xv, yv, zv]);
+            }
+            _ => {
+                // Skip non-numeric CSV header row on first non-comment line
+                if line_idx == 0 && pts.is_empty() {
+                    continue;
+                }
+                return Err(format!(
+                    "Ungueltige CMM-Koordinatenzeile {}: '{}'",
+                    line_idx + 1,
+                    line
+                ));
+            }
+        }
+    }
+    if pts.is_empty() {
+        return Err("Keine gueltigen 3D-Messpunkte in CMM-Daten gefunden.".into());
+    }
+    Ok(pts)
+}
+
+/// Exact closest point on triangle `(a, b, c)` to 3D point `p` (Ericson §5.1.5 Voronoi regions).
+fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+    }
+
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return [
+            b[0] + (c[0] - b[0]) * w,
+            b[1] + (c[1] - b[1]) * w,
+            b[2] + (c[2] - b[2]) * w,
+        ];
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+}
+
+fn mat3_mul_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+fn mat3_det(m: &[[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// Symmetric 3x3 Jacobi eigendecomposition returning `(eigenvalues_desc, eigenvector_columns)`.
+fn sym_3x3_jacobi_eigen(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..36 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            max_off = a[0][2].abs();
+            p = 0;
+            q = 2;
+        }
+        if a[1][2].abs() > max_off {
+            max_off = a[1][2].abs();
+            p = 1;
+            q = 2;
+        }
+        if max_off < 1e-15 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        let r = 3 - p - q;
+        let arp = a[r][p];
+        let arq = a[r][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        a[r][p] = c * arp - s * arq;
+        a[p][r] = a[r][p];
+        a[r][q] = s * arp + c * arq;
+        a[q][r] = a[r][q];
+
+        for v_row in &mut v {
+            let vp = v_row[p];
+            let vq = v_row[q];
+            v_row[p] = c * vp - s * vq;
+            v_row[q] = s * vp + c * vq;
+        }
+    }
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| a[j][j].total_cmp(&a[i][i]));
+    let evals = [
+        a[order[0]][order[0]],
+        a[order[1]][order[1]],
+        a[order[2]][order[2]],
+    ];
+    let mut evecs = [[0.0_f64; 3]; 3];
+    for col in 0..3 {
+        let src = order[col];
+        for row in 0..3 {
+            evecs[row][col] = v[row][src];
+        }
+    }
+    if mat3_det(&evecs) < 0.0 {
+        for e_row in &mut evecs {
+            e_row[2] = -e_row[2];
+        }
+    }
+    (evals, evecs)
+}
+
+/// Exact Kabsch rigid-body optimal transform `(R, t)` with `R in SO(3)` minimizing
+/// `sum ||R * src[i] + t - dst[i]||^2`.
+fn kabsch_rigid_transform(src: &[[f64; 3]], dst: &[[f64; 3]]) -> ([[f64; 3]; 3], [f64; 3]) {
+    let n = src.len().min(dst.len());
+    let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    if n < 3 {
+        return (eye, [0.0; 3]);
+    }
+    let inv_n = 1.0 / (n as f64);
+    let mut cp = [0.0; 3];
+    let mut cq = [0.0; 3];
+    for i in 0..n {
+        for k in 0..3 {
+            cp[k] += src[i][k];
+            cq[k] += dst[i][k];
+        }
+    }
+    for k in 0..3 {
+        cp[k] *= inv_n;
+        cq[k] *= inv_n;
+    }
+
+    // H = sum (p_i - cp) (q_i - cq)^T
+    let mut h = [[0.0_f64; 3]; 3];
+    for i in 0..n {
+        let xp = sub3(src[i], cp);
+        let yq = sub3(dst[i], cq);
+        for r in 0..3 {
+            for c in 0..3 {
+                h[r][c] += xp[r] * yq[c];
+            }
+        }
+    }
+    // S = H^T H
+    let mut s = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            s[r][c] = h[0][r] * h[0][c] + h[1][r] * h[1][c] + h[2][r] * h[2][c];
+        }
+    }
+    let (evals, v) = sym_3x3_jacobi_eigen(s);
+    let sig0 = evals[0].max(0.0).sqrt();
+    if sig0 < 1e-12 {
+        return (eye, sub3(cq, cp));
+    }
+    let v0 = [v[0][0], v[1][0], v[2][0]];
+    let v1 = [v[0][1], v[1][1], v[2][1]];
+    let u0 = unit_dir_or_none(mat3_mul_vec(&h, v0)).unwrap_or([1.0, 0.0, 0.0]);
+    let sig1 = evals[1].max(0.0).sqrt();
+    let u1 = if sig1 > 1e-9 * sig0 {
+        let raw = mat3_mul_vec(&h, v1);
+        let orth = sub3(raw, scale3(u0, dot3(raw, u0)));
+        unit_dir_or_none(orth).unwrap_or_else(|| orthonormal_basis_perp(u0).0)
+    } else {
+        orthonormal_basis_perp(u0).0
+    };
+    let u2 = cross3(u0, u1); // Guarantees det(U) = +1 and det(V * U^T) = +1 (SO(3) proper rotation)
+    let u_t = [u0, u1, u2];
+    let rot = mat3_mul(&v, &u_t);
+    let trans = sub3(cq, mat3_mul_vec(&rot, cp));
+    (rot, trans)
+}
+
+/// Exact Rodrigues rotation matrix `R(w) in SO(3)` for axis-angle vector `w` (radians).
+fn rodrigues_mat3(w: [f64; 3]) -> [[f64; 3]; 3] {
+    let theta = norm3(w);
+    if theta < 1e-12 {
+        return [[1.0, -w[2], w[1]], [w[2], 1.0, -w[0]], [-w[1], w[0], 1.0]];
+    }
+    let ux = w[0] / theta;
+    let uy = w[1] / theta;
+    let uz = w[2] / theta;
+    let c = theta.cos();
+    let s = theta.sin();
+    let t = 1.0 - c;
+    [
+        [t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy],
+        [t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux],
+        [t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c],
+    ]
+}
+
+fn solve_6x6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
+    for col in 0..6 {
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for (row, rvals) in a.iter().enumerate().skip(col + 1) {
+            if rvals[col].abs() > max_abs {
+                max_abs = rvals[col].abs();
+                pivot = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-14 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..6 {
+            let f = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..6 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 6];
+    for row in (0..6).rev() {
+        let mut s = b[row];
+        for k in (row + 1)..6 {
+            s -= a[row][k] * x[k];
+        }
+        x[row] = s / a[row][row];
+    }
+    Some(x)
+}
+
+/// One Chen-Medioni Point-to-Plane 6-DOF Gauss-Newton SE(3) alignment step (quadratic convergence
+/// on planar and cylindrical CAD faces, strictly rigid `R in SO(3)` via Rodrigues exponential map).
+fn point_to_plane_step(
+    pts: &[[f64; 3]],
+    targets: &[[f64; 3]],
+    normals: &[[f64; 3]],
+    damping: f64,
+) -> Option<([[f64; 3]; 3], [f64; 3])> {
+    let n = pts.len();
+    if n < 6 {
+        return None;
+    }
+    // Center coordinates around cloud centroid for well-conditioned rotation/translation scaling
+    let inv_n = 1.0 / (n as f64);
+    let mut c = [0.0_f64; 3];
+    for p in pts {
+        c[0] += p[0];
+        c[1] += p[1];
+        c[2] += p[2];
+    }
+    c[0] *= inv_n;
+    c[1] *= inv_n;
+    c[2] *= inv_n;
+
+    let mut scale_sq = 0.0;
+    for p in pts {
+        let d = sub3(*p, c);
+        scale_sq += dot3(d, d);
+    }
+    let char_len = (scale_sq * inv_n).sqrt().max(1.0);
+
+    // Solve in dimensionless variables [char_len * w_x, char_len * w_y, char_len * w_z, t_x, t_y, t_z]
+    let mut ata = [[0.0_f64; 6]; 6];
+    let mut atb = [0.0_f64; 6];
+    for i in 0..n {
+        let pc = sub3(pts[i], c);
+        let normal = normals[i];
+        let pxn = cross3(pc, normal);
+        let j = [
+            pxn[0] / char_len,
+            pxn[1] / char_len,
+            pxn[2] / char_len,
+            normal[0],
+            normal[1],
+            normal[2],
+        ];
+        let r = dot3(sub3(targets[i], pts[i]), normal);
+        for row in 0..6 {
+            atb[row] += j[row] * r;
+            for col in 0..6 {
+                ata[row][col] += j[row] * j[col];
+            }
+        }
+    }
+    for (k, ata_row) in ata.iter_mut().enumerate() {
+        ata_row[k] += damping;
+    }
+    let sol = solve_6x6(ata, atb)?;
+    let w = [
+        (sol[0] / char_len).clamp(-0.35, 0.35),
+        (sol[1] / char_len).clamp(-0.35, 0.35),
+        (sol[2] / char_len).clamp(-0.35, 0.35),
+    ];
+    let dt_c = [sol[3], sol[4], sol[5]];
+    let rot = rodrigues_mat3(w);
+    // p_new = rot * (p - c) + c + dt_c = rot * p + (c + dt_c - rot * c)
+    let rc = mat3_mul_vec(&rot, c);
+    let trans = [
+        c[0] + dt_c[0] - rc[0],
+        c[1] + dt_c[1] - rc[1],
+        c[2] + dt_c[2] - rc[2],
+    ];
+    Some((rot, trans))
+}
+
+/// Compares real CMM or 3D-scanner point-cloud measurements against a nominal CAD `RenderMesh`
+/// using exact point-to-triangle signed surface deviation and optional Kabsch ICP best-fit alignment.
+pub fn inspect_cmm_point_cloud(
+    mesh: &RenderMesh,
+    measured_points_mm: &[[f64; 3]],
+    profile_tolerance_mm: f64,
+    align_best_fit: bool,
+    max_icp_iters: usize,
+) -> CmmInspectionReport {
+    let not_verified = |msg: String| CmmInspectionReport {
+        status: MetrologyStatus::NotVerified,
+        passed: false,
+        point_count: measured_points_mm.len(),
+        aligned_best_fit: align_best_fit,
+        icp_iterations: 0,
+        aligned_translation_mm: [0.0; 3],
+        aligned_rotation_deg: 0.0,
+        profile_tolerance_mm: if profile_tolerance_mm.is_finite() {
+            profile_tolerance_mm
+        } else {
+            0.0
+        },
+        rms_deviation_um: 0.0,
+        mean_signed_deviation_um: 0.0,
+        max_positive_um: 0.0,
+        max_negative_um: 0.0,
+        max_abs_deviation_um: 0.0,
+        p95_abs_deviation_um: 0.0,
+        within_tolerance_count: 0,
+        out_of_tolerance_count: 0,
+        within_tolerance_pct: 0.0,
+        worst_points: Vec::new(),
+        warnings: vec![msg.clone()],
+        summary_de: format!("NOT_VERIFIED: {msg}"),
+    };
+
+    if measured_points_mm.len() < 3 {
+        return not_verified("Mindestens 3 gueltige 3D-CMM-Messpunkte erforderlich.".into());
+    }
+    if measured_points_mm
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+    {
+        return not_verified(
+            "CMM-Punktwolke enthaelt nicht-endliche Koordinaten (NaN/Inf).".into(),
+        );
+    }
+    if !profile_tolerance_mm.is_finite() || profile_tolerance_mm <= 0.0 {
+        return not_verified(
+            "Ungueltige Flaechenprofiltoleranz profile_tolerance_mm (muss > 0 sein).".into(),
+        );
+    }
+    if mesh.positions.len() < 3 || mesh.indices.len() < 3 {
+        return not_verified("CAD-Sollnetz ist leer.".into());
+    }
+
+    struct CmmTri {
+        v0: [f64; 3],
+        v1: [f64; 3],
+        v2: [f64; 3],
+        bmin: [f64; 3],
+        bmax: [f64; 3],
+        normal: [f64; 3],
+        face_id: u32,
+    }
+
+    let n_verts = mesh.positions.len();
+    let n_tris = mesh.indices.len() / 3;
+    let mut tris = Vec::with_capacity(n_tris);
+    for t in 0..n_tris {
+        let i0 = mesh.indices[t * 3] as usize;
+        let i1 = mesh.indices[t * 3 + 1] as usize;
+        let i2 = mesh.indices[t * 3 + 2] as usize;
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue;
+        }
+        let p0 = mesh.positions[i0];
+        let p1 = mesh.positions[i1];
+        let p2 = mesh.positions[i2];
+        let v0 = [p0[0] as f64, p0[1] as f64, p0[2] as f64];
+        let v1 = [p1[0] as f64, p1[1] as f64, p1[2] as f64];
+        let v2 = [p2[0] as f64, p2[1] as f64, p2[2] as f64];
+        let Some(normal) = unit_dir_or_none(cross3(sub3(v1, v0), sub3(v2, v0))) else {
+            continue;
+        };
+        let bmin = [
+            v0[0].min(v1[0]).min(v2[0]),
+            v0[1].min(v1[1]).min(v2[1]),
+            v0[2].min(v1[2]).min(v2[2]),
+        ];
+        let bmax = [
+            v0[0].max(v1[0]).max(v2[0]),
+            v0[1].max(v1[1]).max(v2[1]),
+            v0[2].max(v1[2]).max(v2[2]),
+        ];
+        let face_id = mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
+        tris.push(CmmTri {
+            v0,
+            v1,
+            v2,
+            bmin,
+            bmax,
+            normal,
+            face_id,
+        });
+    }
+    if tris.is_empty() {
+        return not_verified("Keine gueltigen Dreiecke im CAD-Sollnetz.".into());
+    }
+
+    let closest_cad_query = |p: [f64; 3]| -> ([f64; 3], [f64; 3], f64, u32) {
+        let mut best_d2 = f64::INFINITY;
+        let mut best_q = tris[0].v0;
+        let mut best_n = tris[0].normal;
+        let mut best_fid = tris[0].face_id;
+        for tri in &tris {
+            // Fast AABB lower-bound rejection
+            let dx = if p[0] < tri.bmin[0] {
+                tri.bmin[0] - p[0]
+            } else if p[0] > tri.bmax[0] {
+                p[0] - tri.bmax[0]
+            } else {
+                0.0
+            };
+            let dy = if p[1] < tri.bmin[1] {
+                tri.bmin[1] - p[1]
+            } else if p[1] > tri.bmax[1] {
+                p[1] - tri.bmax[1]
+            } else {
+                0.0
+            };
+            let dz = if p[2] < tri.bmin[2] {
+                tri.bmin[2] - p[2]
+            } else if p[2] > tri.bmax[2] {
+                p[2] - tri.bmax[2]
+            } else {
+                0.0
+            };
+            if dx * dx + dy * dy + dz * dz >= best_d2 {
+                continue;
+            }
+            let q = closest_point_on_triangle(p, tri.v0, tri.v1, tri.v2);
+            let diff = sub3(p, q);
+            let d2 = dot3(diff, diff);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_q = q;
+                best_n = tri.normal;
+                best_fid = tri.face_id;
+            }
+        }
+        let dist = best_d2.sqrt();
+        let sign = if dot3(sub3(p, best_q), best_n) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        (best_q, best_n, sign * dist, best_fid)
+    };
+
+    let mut cur_pts: Vec<[f64; 3]> = measured_points_mm.to_vec();
+    let mut total_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut total_trans = [0.0_f64; 3];
+    let mut icp_iterations = 0usize;
+
+    if align_best_fit {
+        let max_iters = max_icp_iters.clamp(1, 50);
+        let eval_rms = |pts: &[[f64; 3]]| -> f64 {
+            let sum_sq: f64 = pts
+                .iter()
+                .map(|&p| {
+                    let (_, _, sdist, _) = closest_cad_query(p);
+                    sdist * sdist
+                })
+                .sum();
+            (sum_sq / pts.len() as f64).sqrt()
+        };
+        let mut cur_rms = eval_rms(&cur_pts);
+        for iter in 0..max_iters {
+            if cur_rms < 1e-7 {
+                break;
+            }
+            let mut closest_targets = Vec::with_capacity(cur_pts.len());
+            let mut closest_normals = Vec::with_capacity(cur_pts.len());
+            for &p in &cur_pts {
+                let (q, nrm, _, _) = closest_cad_query(p);
+                closest_targets.push(q);
+                closest_normals.push(nrm);
+            }
+
+            // Try quadratic-convergence Point-to-Plane Gauss-Newton first; fall back to Kabsch
+            // point-to-point if a step doesn't decrease RMS (e.g. under-constrained planar patch).
+            type IcpStep = ([[f64; 3]; 3], [f64; 3], Vec<[f64; 3]>, f64);
+            let mut accepted: Option<IcpStep> = None;
+            for damp in [1e-6, 1e-3, 1e-1] {
+                if let Some((dr, dt)) =
+                    point_to_plane_step(&cur_pts, &closest_targets, &closest_normals, damp)
+                {
+                    let cand: Vec<[f64; 3]> = cur_pts
+                        .iter()
+                        .map(|&p| {
+                            let rp = mat3_mul_vec(&dr, p);
+                            [rp[0] + dt[0], rp[1] + dt[1], rp[2] + dt[2]]
+                        })
+                        .collect();
+                    let cand_rms = eval_rms(&cand);
+                    if cand_rms + 1e-10 < cur_rms {
+                        accepted = Some((dr, dt, cand, cand_rms));
+                        break;
+                    }
+                }
+            }
+            if accepted.is_none() {
+                let (dr, dt) = kabsch_rigid_transform(&cur_pts, &closest_targets);
+                let cand: Vec<[f64; 3]> = cur_pts
+                    .iter()
+                    .map(|&p| {
+                        let rp = mat3_mul_vec(&dr, p);
+                        [rp[0] + dt[0], rp[1] + dt[1], rp[2] + dt[2]]
+                    })
+                    .collect();
+                let cand_rms = eval_rms(&cand);
+                if cand_rms + 1e-10 < cur_rms {
+                    accepted = Some((dr, dt, cand, cand_rms));
+                }
+            }
+
+            let Some((dr, dt, next_pts, next_rms)) = accepted else {
+                break;
+            };
+            cur_pts = next_pts;
+            total_rot = mat3_mul(&dr, &total_rot);
+            let rt = mat3_mul_vec(&dr, total_trans);
+            total_trans = [rt[0] + dt[0], rt[1] + dt[1], rt[2] + dt[2]];
+            icp_iterations = iter + 1;
+            let improvement = cur_rms - next_rms;
+            cur_rms = next_rms;
+            if improvement < 1e-7 || cur_rms < 1e-7 {
+                break;
+            }
+        }
+    }
+
+    // Final signed surface deviations in micrometers
+    let half_tol_um = profile_tolerance_mm * 500.0; // bilateral ± T/2 in um
+    let mut devs = Vec::with_capacity(cur_pts.len());
+    let mut abs_devs_um = Vec::with_capacity(cur_pts.len());
+    let mut sum_sq_um = 0.0;
+    let mut sum_signed_um = 0.0;
+    let mut max_positive_um = 0.0_f64;
+    let mut max_negative_um = 0.0_f64;
+    let mut within_tolerance_count = 0usize;
+
+    for (idx, &p) in cur_pts.iter().enumerate() {
+        let (q, _, sdist_mm, fid) = closest_cad_query(p);
+        let dev_um = sdist_mm * 1_000.0;
+        let abs_um = dev_um.abs();
+        sum_sq_um += dev_um * dev_um;
+        sum_signed_um += dev_um;
+        if dev_um > max_positive_um {
+            max_positive_um = dev_um;
+        }
+        if dev_um < max_negative_um {
+            max_negative_um = dev_um;
+        }
+        if abs_um <= half_tol_um + 1e-6 {
+            within_tolerance_count += 1;
+        }
+        abs_devs_um.push(abs_um);
+        devs.push(CmmPointDeviation {
+            point_index: idx,
+            aligned_point_mm: p,
+            closest_cad_mm: q,
+            signed_deviation_um: dev_um,
+            face_id: fid,
+        });
+    }
+
+    let n_pts = cur_pts.len();
+    let rms_deviation_um = (sum_sq_um / n_pts as f64).sqrt();
+    let mean_signed_deviation_um = sum_signed_um / n_pts as f64;
+    abs_devs_um.sort_by(|a, b| a.total_cmp(b));
+    let max_abs_deviation_um = *abs_devs_um.last().unwrap_or(&0.0);
+    let p95_abs_deviation_um = abs_devs_um[((n_pts as f64 * 0.95) as usize).min(n_pts - 1)];
+    let out_of_tolerance_count = n_pts - within_tolerance_count;
+    let within_tolerance_pct = (within_tolerance_count as f64 / n_pts as f64) * 100.0;
+
+    devs.sort_by(|a, b| {
+        b.signed_deviation_um
+            .abs()
+            .total_cmp(&a.signed_deviation_um.abs())
+    });
+    devs.truncate(10);
+
+    let trace = (total_rot[0][0] + total_rot[1][1] + total_rot[2][2] - 1.0) * 0.5;
+    let aligned_rotation_deg = trace.clamp(-1.0, 1.0).acos().to_degrees();
+
+    let passed = out_of_tolerance_count == 0;
+    let status = if passed {
+        MetrologyStatus::Pass
+    } else {
+        MetrologyStatus::Fail
+    };
+
+    let mut warnings = Vec::new();
+    if !passed {
+        warnings.push(format!(
+            "ISO 1101 Flaechenprofiltoleranz {:.3} mm (±{:.1} um) ueberschritten: {} von {} Punkten ausserhalb (Max={:.1} um, Uebermass=+{:.1} um, Untermass={:.1} um).",
+            profile_tolerance_mm,
+            half_tol_um,
+            out_of_tolerance_count,
+            n_pts,
+            max_abs_deviation_um,
+            max_positive_um,
+            max_negative_um,
+        ));
+    }
+
+    let summary_de = format!(
+        "{}: CMM Soll-Ist ({n_pts} Pkt, {}): RMS={:.2} um, Max={:.2} um (Soll ±{:.1} um), {:.1}% i.O. (Rot={:.2}°, Versatz=[{:.2}, {:.2}, {:.2}] mm).",
+        if passed { "PASS" } else { "FAIL" },
+        if align_best_fit {
+            format!("Kabsch-ICP {icp_iterations} Iter")
+        } else {
+            "Datum-Fix".into()
+        },
+        rms_deviation_um,
+        max_abs_deviation_um,
+        half_tol_um,
+        within_tolerance_pct,
+        aligned_rotation_deg,
+        total_trans[0],
+        total_trans[1],
+        total_trans[2],
+    );
+
+    CmmInspectionReport {
+        status,
+        passed,
+        point_count: n_pts,
+        aligned_best_fit: align_best_fit,
+        icp_iterations,
+        aligned_translation_mm: total_trans,
+        aligned_rotation_deg,
+        profile_tolerance_mm,
+        rms_deviation_um,
+        mean_signed_deviation_um,
+        max_positive_um,
+        max_negative_um,
+        max_abs_deviation_um,
+        p95_abs_deviation_um,
+        within_tolerance_count,
+        out_of_tolerance_count,
+        within_tolerance_pct,
+        worst_points: devs,
+        warnings,
+        summary_de,
+    }
+}
+
+// ============================================================================
 // Unit & Integration Tests
 // ============================================================================
 
@@ -3275,5 +4496,121 @@ mod tests {
         );
         assert_eq!(bal.status, MetrologyStatus::Fail);
         assert!(!bal.passed);
+    }
+
+    #[test]
+    fn monte_carlo_3d_sensitivity_ranking_and_cmm_kabsch_alignment_audit() {
+        // 1. 3D Statistical Tolerance Monte-Carlo: dominant tilt source must rank #1
+        let mc_cfg = MonteCarlo3DConfig {
+            sources: vec![
+                Tolerance3DSource {
+                    name: "Kleiner Spindelrundlauf".into(),
+                    kind: Tolerance3DKind::RadialEccentricity,
+                    tol_3sigma_um: 1.5,
+                    reference_length_mm: 40.0,
+                    process_cpk: 1.33,
+                },
+                Tolerance3DSource {
+                    name: "Dominanter Kegel-Winkelfehler".into(),
+                    kind: Tolerance3DKind::AngularTilt,
+                    tol_3sigma_um: 8.0,
+                    reference_length_mm: 40.0,
+                    process_cpk: 1.0,
+                },
+                Tolerance3DSource {
+                    name: "Formfehler".into(),
+                    kind: Tolerance3DKind::FormRoundness,
+                    tol_3sigma_um: 2.0,
+                    reference_length_mm: 40.0,
+                    process_cpk: 1.0,
+                },
+            ],
+            eval_overhang_mm: 80.0, // 2x lever arm on tilt -> huge sensitivity share!
+            target_max_tir_um: 25.0,
+            min_required_cpk: 1.0,
+            sample_count: 4_000,
+            seed: 42,
+        };
+        let mc = run_3d_tolerance_monte_carlo(&mc_cfg);
+        assert_eq!(mc.status, MetrologyStatus::Pass);
+        assert!(mc.passed && mc.cpk >= 1.0 && mc.yield_pct > 99.0);
+        assert_eq!(
+            mc.sensitivity_ranking[0].name,
+            "Dominanter Kegel-Winkelfehler"
+        );
+        assert!(mc.sensitivity_ranking[0].variance_contribution_pct > 70.0);
+        let share_sum: f64 = mc
+            .sensitivity_ranking
+            .iter()
+            .map(|s| s.variance_contribution_pct)
+            .sum();
+        assert!((share_sum - 100.0).abs() < 1e-6);
+
+        // Tighter target 5 um MUST fail
+        let mut mc_tight = mc_cfg;
+        mc_tight.target_max_tir_um = 5.0;
+        let mc_fail = run_3d_tolerance_monte_carlo(&mc_tight);
+        assert_eq!(mc_fail.status, MetrologyStatus::Fail);
+        assert!(!mc_fail.passed);
+
+        // 2. Real CMM Point-Cloud vs CAD Box: apply known rigid shift + 4 deg yaw, verify Kabsch ICP recovers < 2 um RMS!
+        let cad_box = BrepSolid::make_box([60.0, 40.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
+        let mesh = cad_box.tessellate(0.2, 0.3);
+        let nominal_pts: Vec<[f64; 3]> = vec![
+            // Top face y=40, bottom y=0, sides x=0/60, z=0/30
+            [15.0, 40.0, 10.0],
+            [45.0, 40.0, 10.0],
+            [15.0, 40.0, 20.0],
+            [45.0, 40.0, 20.0],
+            [15.0, 0.0, 10.0],
+            [45.0, 0.0, 20.0],
+            [60.0, 15.0, 10.0],
+            [60.0, 25.0, 20.0],
+            [0.0, 15.0, 10.0],
+            [0.0, 25.0, 20.0],
+            [20.0, 20.0, 30.0],
+            [40.0, 20.0, 30.0],
+            [20.0, 20.0, 0.0],
+            [40.0, 20.0, 0.0],
+        ];
+        // Rigidly transform cloud by +4 deg around Y and translate (+0.4, -0.3, +0.25) mm
+        let th = 4.0_f64.to_radians();
+        let (ct, st) = (th.cos(), th.sin());
+        let shifted_pts: Vec<[f64; 3]> = nominal_pts
+            .iter()
+            .map(|p| {
+                [
+                    ct * p[0] + st * p[2] + 0.40,
+                    p[1] - 0.30,
+                    -st * p[0] + ct * p[2] + 0.25,
+                ]
+            })
+            .collect();
+
+        // Format as CSV & verify parse_cmm_xyz_csv round-trip
+        let mut csv = String::from("X_mm,Y_mm,Z_mm\n");
+        for p in &shifted_pts {
+            csv.push_str(&format!("{:.6},{:.6},{:.6}\n", p[0], p[1], p[2]));
+        }
+        let parsed = parse_cmm_xyz_csv(&csv).expect("parse csv");
+        assert_eq!(parsed.len(), shifted_pts.len());
+
+        let rep_pass = inspect_cmm_point_cloud(&mesh, &parsed, 0.05, true, 30);
+        assert_eq!(rep_pass.status, MetrologyStatus::Pass, "{:?}", rep_pass);
+        assert!(
+            rep_pass.rms_deviation_um < 2.0,
+            "Kabsch ICP must align rigid cloud to < 2 um RMS, got {:.3} um",
+            rep_pass.rms_deviation_um
+        );
+        assert!((rep_pass.aligned_rotation_deg - 4.0).abs() < 0.2);
+
+        // Inject a +0.12 mm (+120 um) surface bump on point 0 -> MUST FAIL 0.05 mm (±25 um) profile!
+        let mut dented = nominal_pts;
+        dented[0][1] += 0.12;
+        let rep_dent = inspect_cmm_point_cloud(&mesh, &dented, 0.05, false, 1);
+        assert_eq!(rep_dent.status, MetrologyStatus::Fail);
+        assert!(!rep_dent.passed);
+        assert_eq!(rep_dent.out_of_tolerance_count, 1);
+        assert!((rep_dent.max_positive_um - 120.0).abs() < 1.0);
     }
 }

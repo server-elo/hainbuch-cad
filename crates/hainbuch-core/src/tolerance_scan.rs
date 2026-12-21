@@ -1926,7 +1926,7 @@ pub fn export_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v14.1.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v15.0.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
         work_doc.name
     );
     let _ = writeln!(
@@ -2970,7 +2970,7 @@ pub fn export_assembly_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v14.1.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v15.0.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
         asm.name
     );
     let _ = writeln!(
@@ -4177,10 +4177,25 @@ pub fn find_calculix_binary() -> Option<PathBuf> {
 
 /// Executes CalculiX (`ccx -i <job_stem>`) on `inp_path` with a wall-clock timeout and parses
 /// displacements, radial TIR, Von Mises stress, contact pressure, and gap opening from `.frd`/`.dat`.
+/// Executes CalculiX (`ccx`) on an exported `.inp` deck with a wall-clock timeout and full
+/// `.frd` / `.dat` parsing.
 pub fn run_calculix_solver(
     inp_path: &Path,
     timeout_secs: u64,
 ) -> Result<CalculixSolveResult, CoreError> {
+    run_calculix_solver_with_context(inp_path, timeout_secs, &crate::job::JobContext::new())
+}
+
+/// Executes CalculiX (`ccx`) with cooperative [`crate::job::JobContext`] cancellation and process-group
+/// termination so cancelled or timed-out jobs leave zero lingering `ccx` processes.
+pub fn run_calculix_solver_with_context(
+    inp_path: &Path,
+    timeout_secs: u64,
+    ctx: &crate::job::JobContext,
+) -> Result<CalculixSolveResult, CoreError> {
+    if let Err(je) = ctx.check() {
+        return Err(CoreError::InvalidDocument(format!("CalculiX {je}")));
+    }
     if !inp_path.is_file() {
         return Err(CoreError::InvalidDocument(format!(
             "CalculiX .inp Datei nicht gefunden: {}",
@@ -4208,8 +4223,8 @@ pub fn run_calculix_solver(
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 3600));
     const MAX_CCX_PIPE_BYTES: u64 = 4 * 1024 * 1024;
 
-    let mut child = Command::new(&ccx_bin)
-        .arg("-i")
+    let mut cmd = Command::new(&ccx_bin);
+    cmd.arg("-i")
         .arg(&job_stem)
         .current_dir(work_dir)
         // SPOOLES unsymmetric frictional contact solver has a known MT race condition on ARM64
@@ -4217,14 +4232,19 @@ pub fn run_calculix_solver(
         .env("OMP_NUM_THREADS", "1")
         .env("CCX_NPROC_EQUATION_SOLVER", "1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            CoreError::InvalidDocument(format!(
-                "CalculiX-Subprozess '{}' konnte nicht gestartet werden: {e}",
-                ccx_bin.display()
-            ))
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        CoreError::InvalidDocument(format!(
+            "CalculiX-Subprozess '{}' konnte nicht gestartet werden: {e}",
+            ccx_bin.display()
+        ))
+    })?;
+    let child_pid = child.id();
 
     let stdout_handle = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || read_ccx_pipe_tail_and_diags(pipe, MAX_CCX_PIPE_BYTES as usize))
@@ -4238,10 +4258,21 @@ pub fn run_calculix_solver(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if let Err(je) = ctx.check() {
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(CoreError::InvalidDocument(format!(
+                        "CalculiX abgebrochen ({je}) - Subprozess beendet"
+                    )));
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::job::terminate_child_process_tree(&mut child, child_pid);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -4257,8 +4288,7 @@ pub fn run_calculix_solver(
                 std::thread::sleep(remaining.min(Duration::from_millis(20)));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::job::terminate_child_process_tree(&mut child, child_pid);
                 if let Some(h) = stdout_handle {
                     let _ = h.join();
                 }

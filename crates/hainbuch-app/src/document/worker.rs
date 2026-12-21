@@ -5,20 +5,39 @@ use crate::document::pdm::cleanup_pdm_temp_file;
 use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
-    run_buckling_analysis, run_elastoplastic_analysis, run_fem_analysis, run_mesh_convergence,
-    run_modal_analysis, run_nlgeom_analysis, run_thermal_analysis, run_thermomechanical_analysis,
-    FemConfig, FemResult, MeshConvergenceReport, ModalAnalysisResult,
+    run_adaptive_mesh_convergence, run_buckling_analysis_with_context,
+    run_elastoplastic_analysis_with_context, run_fem_analysis_with_tnp,
+    run_mesh_convergence_with_context, run_modal_analysis_with_context,
+    run_nlgeom_analysis_with_context, run_thermal_analysis_with_context,
+    run_thermomechanical_analysis_with_context, AdaptiveConvergenceConfig,
+    AdaptiveConvergenceReport, FemConfig, FemResult, MeshConvergenceReport,
+    MeshConvergenceTolerance, ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
     ThermoMechanicalResult,
 };
+use hainbuch_core::job::JobContext;
+use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+
+struct WorkerThreadGuard(Arc<AtomicUsize>);
+impl WorkerThreadGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+impl Drop for WorkerThreadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[allow(clippy::enum_variant_names)]
 pub enum BackgroundResult {
@@ -31,6 +50,11 @@ pub enum BackgroundResult {
         doc_name: String,
         mesh_revision: u64,
         report: MeshConvergenceReport,
+    },
+    FemAdaptiveConvergence {
+        doc_name: String,
+        mesh_revision: u64,
+        report: Box<AdaptiveConvergenceReport>,
     },
     FemModal {
         doc_name: String,
@@ -78,6 +102,8 @@ pub struct BackgroundWorker {
     active_label: Option<String>,
     active_gen: u64,
     gen_counter: Arc<AtomicU64>,
+    active_job: Option<JobContext>,
+    live_threads: Arc<AtomicUsize>,
     rx: Option<Receiver<(u64, BackgroundResult)>>,
 }
 
@@ -87,6 +113,8 @@ impl Default for BackgroundWorker {
             active_label: None,
             active_gen: 0,
             gen_counter: Arc::new(AtomicU64::new(0)),
+            active_job: None,
+            live_threads: Arc::new(AtomicUsize::new(0)),
             rx: None,
         }
     }
@@ -101,10 +129,33 @@ impl BackgroundWorker {
         self.active_label.as_deref()
     }
 
-    fn next_generation(&mut self) -> (u64, Arc<AtomicU64>) {
+    /// Cooperative job progress in `[0.0, 1.0]` for the currently running background solver.
+    pub fn progress_fraction(&self) -> f32 {
+        self.active_job
+            .as_ref()
+            .map(JobContext::progress_fraction)
+            .unwrap_or(0.0)
+    }
+
+    /// Number of currently live background worker threads (drops to `0` once cancelled jobs exit).
+    pub fn active_thread_count(&self) -> usize {
+        self.live_threads.load(Ordering::Acquire)
+    }
+
+    fn next_job(&mut self) -> (u64, Arc<AtomicU64>, JobContext, Arc<AtomicUsize>) {
+        if let Some(prev) = self.active_job.take() {
+            prev.cancel();
+        }
         let g = self.gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
         self.active_gen = g;
-        (g, Arc::clone(&self.gen_counter))
+        let job = JobContext::new();
+        self.active_job = Some(job.clone());
+        (
+            g,
+            Arc::clone(&self.gen_counter),
+            job,
+            Arc::clone(&self.live_threads),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -116,18 +167,27 @@ impl BackgroundWorker {
         mesh: Arc<RenderMesh>,
         mass_props: MassProperties,
         cfg: FemConfig,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("FEM-Analyse".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_fem_analysis(&solid_copy, &mesh, &mass_props, &cfg);
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_fem_analysis_with_tnp(
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                &cfg,
+                tnp_registry.as_ref(),
+                &job_ctx,
+            );
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemAnalysis {
@@ -151,24 +211,80 @@ impl BackgroundWorker {
         mass_props: MassProperties,
         cfg: FemConfig,
         levels: Vec<usize>,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("Netzkonvergenz (3 Stufen)".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let report = run_mesh_convergence(&solid_copy, &mesh, &mass_props, &cfg, &levels);
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let report = run_mesh_convergence_with_context(
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                &cfg,
+                &levels,
+                MeshConvergenceTolerance::default(),
+                tnp_registry.as_ref(),
+                &job_ctx,
+            );
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemConvergence {
                         doc_name,
                         mesh_revision,
                         report,
+                    },
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_fem_adaptive_convergence(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        solid: &BrepSolid,
+        mesh: Arc<RenderMesh>,
+        mass_props: MassProperties,
+        cfg: FemConfig,
+        adaptive_cfg: AdaptiveConvergenceConfig,
+        tnp_registry: Option<TnpRegistry>,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
+        let (tx, rx) = mpsc::channel();
+        self.active_label = Some("Adaptive Netzkonvergenz".into());
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let report = run_adaptive_mesh_convergence(
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                &cfg,
+                &adaptive_cfg,
+                tnp_registry.as_ref(),
+                &job_ctx,
+            );
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
+                let _ = tx.send((
+                    job_gen,
+                    BackgroundResult::FemAdaptiveConvergence {
+                        doc_name,
+                        mesh_revision,
+                        report: Box::new(report),
                     },
                 ));
             }
@@ -186,18 +302,28 @@ impl BackgroundWorker {
         mass_props: MassProperties,
         cfg: FemConfig,
         num_modes: usize,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some(format!("Modalanalyse ({num_modes} Moden)"));
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_modal_analysis(&solid_copy, &mesh, &mass_props, &cfg, num_modes);
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_modal_analysis_with_context(
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                &cfg,
+                num_modes,
+                tnp_registry.as_ref(),
+                &job_ctx,
+            );
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemModal {
@@ -223,17 +349,19 @@ impl BackgroundWorker {
         hot_temp_c: f64,
         cold_temp_c: f64,
         conductivity_w_mk: f64,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("3D-Thermik-FEM".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_thermal_analysis(
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_thermal_analysis_with_context(
                 &solid_copy,
                 &mesh,
                 &mass_props,
@@ -241,8 +369,10 @@ impl BackgroundWorker {
                 hot_temp_c,
                 cold_temp_c,
                 conductivity_w_mk,
+                tnp_registry.as_ref(),
+                &job_ctx,
             );
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemThermal {
@@ -270,17 +400,19 @@ impl BackgroundWorker {
         ref_temp_c: f64,
         conductivity_w_mk: f64,
         alpha_per_k: f64,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("Thermo-Mechanik-FEM".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_thermomechanical_analysis(
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_thermomechanical_analysis_with_context(
                 &solid_copy,
                 &mesh,
                 &mass_props,
@@ -290,8 +422,10 @@ impl BackgroundWorker {
                 ref_temp_c,
                 conductivity_w_mk,
                 alpha_per_k,
+                tnp_registry.as_ref(),
+                &job_ctx,
             );
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemThermoMechanical {
@@ -315,18 +449,28 @@ impl BackgroundWorker {
         mass_props: MassProperties,
         cfg: FemConfig,
         num_modes: usize,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some(format!("Eigenwert-Beulen ({num_modes} Moden)"));
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_buckling_analysis(&solid_copy, &mesh, &mass_props, &cfg, num_modes);
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_buckling_analysis_with_context(
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                &cfg,
+                num_modes,
+                tnp_registry.as_ref(),
+                &job_ctx,
+            );
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemBuckling {
@@ -350,18 +494,28 @@ impl BackgroundWorker {
         mass_props: MassProperties,
         cfg: FemConfig,
         num_load_steps: usize,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some(format!("NLGEOM ({num_load_steps} Schritte)"));
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_nlgeom_analysis(&solid_copy, &mesh, &mass_props, &cfg, num_load_steps);
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_nlgeom_analysis_with_context(
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                &cfg,
+                num_load_steps,
+                tnp_registry.as_ref(),
+                &job_ctx,
+            );
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemNlgeom {
@@ -386,27 +540,31 @@ impl BackgroundWorker {
         cfg: FemConfig,
         tangent_modulus_mpa: f64,
         num_load_steps: usize,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some(format!(
             "Elastoplastizitaet J2 ({num_load_steps} Lastschritte)"
         ));
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = run_elastoplastic_analysis(
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let result = run_elastoplastic_analysis_with_context(
                 &solid_copy,
                 &mesh,
                 &mass_props,
                 &cfg,
                 tangent_modulus_mpa,
                 num_load_steps,
+                tnp_registry.as_ref(),
+                &job_ctx,
             );
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemElastoplastic {
@@ -434,13 +592,17 @@ impl BackgroundWorker {
     ) -> Result<(), String> {
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         let doc_name = doc.name.clone();
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("2D-Zeichnung (OCCT HLR)".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            if job_ctx.is_cancelled() {
+                return;
+            }
             let output = generate_drawing(&doc, &solid_copy, &mesh, &mass_props, mass_grams, &cfg);
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::DrawingGeneration {
@@ -483,11 +645,18 @@ impl BackgroundWorker {
             }
         };
         let doc_name = current_doc.name.clone();
-        let (job_gen, gen_arc) = self.next_generation();
+        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("3D-Revisionsvergleich".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
+            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            if job_ctx.is_cancelled() {
+                if let Some(ref tp) = cleanup_temp_path {
+                    cleanup_pdm_temp_file(tp);
+                }
+                return;
+            }
             let result = compute_visual_3d_diff_with_solid(
                 &current_doc,
                 Some(&solid_copy),
@@ -498,7 +667,7 @@ impl BackgroundWorker {
             if let Some(ref tp) = cleanup_temp_path {
                 cleanup_pdm_temp_file(tp);
             }
-            if gen_arc.load(Ordering::Acquire) == job_gen {
+            if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::Visual3dDiff {
@@ -512,8 +681,12 @@ impl BackgroundWorker {
         Ok(())
     }
 
-    /// Atomically invalidates any in-flight background worker generation so stale results are ignored.
+    /// Signals real cooperative cancellation via [`JobContext::cancel`] to the active solver/subprocess
+    /// and atomically invalidates its generation so no stale results are accepted.
     pub fn cancel_current(&mut self) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel();
+        }
         self.gen_counter.fetch_add(1, Ordering::AcqRel);
         self.rx = None;
         self.active_label = None;
@@ -525,6 +698,7 @@ impl BackgroundWorker {
             Ok((job_gen, res)) => {
                 self.rx = None;
                 self.active_label = None;
+                self.active_job = None;
                 if job_gen == self.active_gen {
                     Some(res)
                 } else {
@@ -535,6 +709,7 @@ impl BackgroundWorker {
             Err(TryRecvError::Disconnected) => {
                 self.rx = None;
                 self.active_label = None;
+                self.active_job = None;
                 None
             }
         }
@@ -597,5 +772,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn worker_100_start_cancel_cycles_leave_zero_leaked_threads() {
+        let bar = BrepSolid::make_box([60.0, 15.0, 15.0], [0.0, 0.0, 0.0]).expect("box");
+        let mesh = Arc::new(bar.tessellate(0.5, 0.3));
+        let mp = bar.mass_properties();
+        let cfg = FemConfig {
+            grid_resolution: 8,
+            mesher: hainbuch_core::fem::FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        };
+        let mut worker = BackgroundWorker::default();
+        for cycle in 0..100u64 {
+            worker
+                .submit_fem_analysis(
+                    "CancelStressBar".into(),
+                    cycle,
+                    &bar,
+                    Arc::clone(&mesh),
+                    mp,
+                    cfg.clone(),
+                    None,
+                )
+                .expect("submit cycle");
+            assert!(worker.is_busy());
+            worker.cancel_current();
+            assert!(!worker.is_busy());
+            assert!(worker.poll_result().is_none());
+        }
+        // Wait briefly for all cancelled threads to unwind cooperatively -> zero leaked threads!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while worker.active_thread_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            worker.active_thread_count(),
+            0,
+            "100 start/cancel cycles must leave zero lingering worker threads"
+        );
     }
 }

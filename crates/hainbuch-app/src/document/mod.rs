@@ -9,5 +9,5 @@ pub use pdm::{
     commit_pdm_revision, extract_pdm_revision_to_temp, init_pdm_repo, inspect_pdm_for_file,
     inspect_pdm_for_optional_file, PdmRepoStatus,
 };
-pub use transactions::{DocumentController, MeshQualityPreset};
+pub use transactions::{AutosaveStatus, DocumentController, MeshQualityPreset};
 pub use worker::{BackgroundResult, BackgroundWorker};

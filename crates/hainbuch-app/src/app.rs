@@ -555,6 +555,8 @@ impl HainbuchCadApp {
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
         self.workspaces.fem.fem_cfg.load_face_ids.clear();
+        self.workspaces.fem.fem_cfg.fixed_refs.clear();
+        self.workspaces.fem.fem_cfg.load_refs.clear();
         self.workspaces.metrology.clear_results();
         self.workspaces.calculix_lab.reset_for_new_document();
         self.workspaces.openfoam_lab.reset_for_new_document();
@@ -2648,7 +2650,7 @@ impl HainbuchCadApp {
                 self.export_sheet_metal_flat_pattern(None, true);
             }
             RibbonAction::RestoreAutosave => {
-                if let Some(rec) = autosave::load_autosave() {
+                if let Some(sess) = autosave::load_autosave_session() {
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
@@ -2656,12 +2658,21 @@ impl HainbuchCadApp {
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
                     self.appearance_override_pbr = None;
-                    self.ctrl.replace_document(rec, None, None, true);
+                    self.ctrl.replace_document(sess.part, None, None, true);
                     self.reset_workspaces_for_standalone_part();
+                    if let Some(asm) = sess.assembly {
+                        self.workspaces.assembly.load_assembly(asm);
+                        self.last_published_asm_rev = self.workspaces.assembly.revision;
+                    }
+                    if let Some(drw) = sess.drawing {
+                        self.workspaces.drawing.drawing_cfg = drw;
+                        self.workspaces.drawing.drawing_out = None;
+                    }
                     self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                    self.status_toast = "Autosave wiederhergestellt".into();
+                    self.status_toast =
+                        "Autosave-Sitzung (Teil/Baugruppe/Zeichnung) wiederhergestellt".into();
                 } else {
                     self.status_toast = "Keine Autosave-Datei vorhanden".into();
                 }
@@ -6235,6 +6246,10 @@ impl eframe::App for HainbuchCadApp {
         if self.camera.tick(dt_s) {
             ctx.request_repaint();
         }
+        self.ctrl.tick_autosave_session(
+            Some(&self.workspaces.assembly.assembly),
+            Some(&self.workspaces.drawing.drawing_cfg),
+        );
 
         // Poll non-blocking background engineering worker (FEM / Mesh Convergence)
         if let Some(bg_res) = self.worker.poll_result() {
@@ -6266,6 +6281,19 @@ impl eframe::App for HainbuchCadApp {
                     if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
                         self.workspaces.fem.fem_conv = Some(conv);
                         self.status_toast = "Netzkonvergenzstudie abgeschlossen".into();
+                    }
+                }
+                BackgroundResult::FemAdaptiveConvergence {
+                    doc_name,
+                    mesh_revision,
+                    report: arep,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.status_toast = arep.summary_de.clone();
+                        if let Some(ref fres) = arep.final_result {
+                            self.workspaces.fem.apply_result(fres.clone());
+                        }
+                        self.workspaces.fem.adaptive_conv = Some(*arep);
                     }
                 }
                 BackgroundResult::FemModal {
@@ -6491,13 +6519,19 @@ impl eframe::App for HainbuchCadApp {
 
         // 2. Bottom Hainbuch CAD Status Bar
         let selected_plane_label = self.selected_plane.map(|pt| self.plane_display_name(pt));
+        let worker_threads = self.worker.active_thread_count();
+        let worker_status_owned: Option<String> = match self.worker.active_label() {
+            Some(lbl) => Some(format!("{lbl} ({worker_threads}T)")),
+            None if worker_threads > 0 => Some(format!("Abbruch ({worker_threads}T)...")),
+            None => None,
+        };
         draw_status_bar(
             ctx,
             &self.ctrl,
             &mut self.panels,
             self.pending_cmd.as_ref(),
             self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some(),
-            self.worker.active_label(),
+            worker_status_owned.as_deref(),
             self.tool,
             &self.selection,
             self.selected_plane,
@@ -6952,9 +6986,11 @@ impl eframe::App for HainbuchCadApp {
                             &self.ctrl.doc,
                             self.ctrl.solid.is_some(),
                             &self.ctrl.mesh,
+                            &self.ctrl.tnp_registry,
                             &self.selection,
                             self.worker.is_busy(),
                             self.worker.active_label(),
+                            self.worker.progress_fraction(),
                             &mut self.status_toast,
                         );
                     });
@@ -6970,6 +7006,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.ctrl.mesh.clone(),
                                 self.ctrl.mass_props,
                                 self.workspaces.fem.fem_cfg.clone(),
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -6989,11 +7026,32 @@ impl eframe::App for HainbuchCadApp {
                                 self.ctrl.mass_props,
                                 self.workspaces.fem.fem_cfg.clone(),
                                 vec![6, 9, 12],
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
                                         "Netzkonvergenz (6/9/12) im Hintergrund gestartet..."
                                             .into();
+                                }
+                                Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
+                            }
+                        }
+                    }
+                    FemAction::RunAdaptiveConvergence => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            match self.worker.submit_fem_adaptive_convergence(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                hainbuch_core::fem::AdaptiveConvergenceConfig::default(),
+                                Some(self.ctrl.tnp_registry.clone()),
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "Adaptive FEM-Netzkonvergenz gestartet...".into();
                                 }
                                 Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
                             }
@@ -7009,6 +7067,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.ctrl.mass_props,
                                 self.workspaces.fem.fem_cfg.clone(),
                                 4,
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -7032,6 +7091,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.workspaces.fem.hot_temp_c,
                                 self.workspaces.fem.cold_temp_c,
                                 k,
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -7057,6 +7117,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.workspaces.fem.ref_temp_c,
                                 k,
                                 alpha,
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -7081,6 +7142,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.workspaces.fem.fem_cfg.clone(),
                                 et_mpa,
                                 self.workspaces.fem.num_load_steps,
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -7104,6 +7166,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.ctrl.mass_props,
                                 self.workspaces.fem.fem_cfg.clone(),
                                 self.workspaces.fem.num_load_steps,
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -7124,6 +7187,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.ctrl.mass_props,
                                 self.workspaces.fem.fem_cfg.clone(),
                                 self.workspaces.fem.buckling_modes,
+                                Some(self.ctrl.tnp_registry.clone()),
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
@@ -7135,7 +7199,7 @@ impl eframe::App for HainbuchCadApp {
                     }
                     FemAction::CancelWorker => {
                         self.worker.cancel_current();
-                        self.status_toast = "Hintergrund-FEM-Auftrag verworfen".into();
+                        self.status_toast = "Hintergrund-FEM-Auftrag abgebrochen".into();
                     }
                     FemAction::OpenHeatmapIn3D => {
                         self.section.enabled = false;

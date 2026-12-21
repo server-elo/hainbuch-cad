@@ -4,6 +4,7 @@ pub mod assembly;
 pub mod cache;
 pub mod cam;
 pub mod cam_advanced;
+pub mod clamping;
 pub mod dag;
 pub mod design_table;
 pub mod diff;
@@ -20,6 +21,7 @@ pub mod fem_nonlinear;
 pub mod fem_physics;
 pub mod history;
 pub mod iso286;
+pub mod job;
 pub mod library;
 pub mod live_sync;
 pub mod metrology;
@@ -28,6 +30,7 @@ pub mod openfoam;
 pub mod optimizer;
 pub mod params;
 pub mod project;
+pub mod rotordynamics;
 pub mod routing;
 pub mod sheet_metal;
 pub mod surfacing;
@@ -36,6 +39,7 @@ pub mod tnp;
 pub mod tolerance_scan;
 pub mod toolbox;
 pub mod verify;
+pub mod wall_thickness;
 pub mod weldments;
 
 pub use document::{
@@ -46,6 +50,7 @@ pub use eval::{
     RebuildCache, RebuildOutput, RefGeometry, Severity,
 };
 pub use history::UndoHistory;
+pub use job::{CancellationToken, JobContext, JobError};
 pub use naming::{EdgeSignature, FaceSignature};
 
 pub use assembly::{

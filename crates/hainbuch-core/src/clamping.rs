@@ -1,0 +1,676 @@
+//! Nonlinear Clamping Force, Centrifugal Drop, Thick-Wall Lamé Workpiece Deformation
+//! & High-Speed RPM Clamping Curve Analyzer for precision collet chucks and mandrels.
+//!
+//! Combines:
+//! - Tapered wedge / collet cone force transfer with cone & endstop friction (`alpha`, `mu_cone`, `mu_guide`),
+//!   return-spring/elastomer preload loss, and self-locking detection.
+//! - DIN 6386 / ISO 16156 dynamic centrifugal clamping-force loss (`N_seg * m_seg * r_cg * omega^2`).
+//! - Differential thermal expansion interference shift (`(alpha_wp - alpha_chuck) * R * dT`).
+//! - Exact Timoshenko & Goodier Lamé thick-walled cylinder elasticity for solid bars and
+//!   thin-walled hollow tubes (outer/inner radial collapse, peak hoop & von Mises stress,
+//!   workpiece crush safety factor).
+//! - Combined cutting-torque + axial-thrust slip safety factor, analytical `max_safe_rpm`,
+//!   `zero_force_rpm`, and full RPM operating speed curve.
+
+use crate::eval::RebuildOutput;
+use crate::{MaterialKind, PartDocument};
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+fn default_draw_force_n() -> f64 {
+    40_000.0
+}
+fn default_cone_half_angle_deg() -> f64 {
+    15.0
+}
+fn default_cone_friction_mu() -> f64 {
+    0.10
+}
+fn default_guide_friction_mu() -> f64 {
+    0.08
+}
+fn default_collet_return_force_n() -> f64 {
+    1_200.0
+}
+fn default_chuck_radial_stiffness_n_mm() -> f64 {
+    1_500_000.0
+}
+fn default_segment_count() -> u32 {
+    3
+}
+fn default_segment_mass_kg() -> f64 {
+    0.35
+}
+fn default_segment_cg_radius_mm() -> f64 {
+    42.0
+}
+fn default_workpiece_od_mm() -> f64 {
+    40.0
+}
+fn default_clamping_length_mm() -> f64 {
+    35.0
+}
+fn default_workpiece_material() -> MaterialKind {
+    MaterialKind::AlloySteel42CrMo4
+}
+fn default_chuck_material() -> MaterialKind {
+    MaterialKind::AlloySteel42CrMo4
+}
+fn default_workpiece_friction_mu() -> f64 {
+    0.16
+}
+fn default_cutting_torque_nm() -> f64 {
+    180.0
+}
+fn default_axial_cutting_force_n() -> f64 {
+    2_000.0
+}
+fn default_operating_rpm() -> f64 {
+    6_000.0
+}
+fn default_max_rpm() -> f64 {
+    12_000.0
+}
+fn default_speed_steps() -> usize {
+    25
+}
+fn default_min_safety_factor() -> f64 {
+    2.0
+}
+
+/// Complete physical configuration for nonlinear chuck/collet clamping-force analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClampingSystemConfig {
+    /// Axial draw-tube actuation force `F_ax` in Newtons.
+    #[serde(default = "default_draw_force_n")]
+    pub axial_draw_force_n: f64,
+    /// Clamping cone half-angle `alpha` in degrees (e.g. `15.0` deg Hainbuch standard).
+    #[serde(default = "default_cone_half_angle_deg")]
+    pub cone_half_angle_deg: f64,
+    /// Sliding friction coefficient `mu_cone` on the tapered clamping cone.
+    #[serde(default = "default_cone_friction_mu")]
+    pub cone_friction_mu: f64,
+    /// Radial endstop / guide sliding friction coefficient `mu_guide`.
+    #[serde(default = "default_guide_friction_mu")]
+    pub guide_friction_mu: f64,
+    /// Axial force consumed by collet vulcanized elastomer / return springs in Newtons.
+    #[serde(default = "default_collet_return_force_n")]
+    pub collet_return_force_n: f64,
+    /// Combined chuck body + collet radial stiffness `k_chuck` in N/mm (used for thermal shift).
+    #[serde(default = "default_chuck_radial_stiffness_n_mm")]
+    pub chuck_radial_stiffness_n_mm: f64,
+    /// Number of clamping segments / jaws (typically 3 or 6).
+    #[serde(default = "default_segment_count")]
+    pub segment_count: u32,
+    /// Mass of ONE clamping segment / jaw in kg.
+    #[serde(default = "default_segment_mass_kg")]
+    pub segment_mass_kg: f64,
+    /// Radial distance from spindle axis to segment center of gravity `r_cg` in mm.
+    #[serde(default = "default_segment_cg_radius_mm")]
+    pub segment_cg_radius_mm: f64,
+    /// Clamped workpiece outer diameter `D_od` in mm.
+    #[serde(default = "default_workpiece_od_mm")]
+    pub workpiece_od_mm: f64,
+    /// Optional workpiece inner bore diameter `D_id` in mm (`0.0` = solid bar; `0 < D_id < D_od` = hollow tube).
+    #[serde(default)]
+    pub workpiece_id_mm: f64,
+    /// Axial clamping engagement length `L_c` in mm.
+    #[serde(default = "default_clamping_length_mm")]
+    pub clamping_length_mm: f64,
+    /// Workpiece material (drives Lamé elasticity, crush yield limit, and thermal expansion).
+    #[serde(default = "default_workpiece_material")]
+    pub workpiece_material: MaterialKind,
+    /// Chuck / collet body material (drives differential thermal expansion vs workpiece).
+    #[serde(default = "default_chuck_material")]
+    pub chuck_material: MaterialKind,
+    /// Friction coefficient `mu_wp` at the collet-to-workpiece clamping interface.
+    #[serde(default = "default_workpiece_friction_mu")]
+    pub workpiece_friction_mu: f64,
+    /// Peak machining cutting torque `M_cut` in Nm.
+    #[serde(default = "default_cutting_torque_nm")]
+    pub cutting_torque_nm: f64,
+    /// Peak axial cutting thrust / pull-out load `F_ax_cut` in N.
+    #[serde(default = "default_axial_cutting_force_n")]
+    pub axial_cutting_force_n: f64,
+    /// Operating temperature rise `delta_T` in K / degC above room clamping temperature.
+    #[serde(default)]
+    pub delta_temp_c: f64,
+    /// Target operating spindle speed in RPM.
+    #[serde(default = "default_operating_rpm")]
+    pub operating_rpm: f64,
+    /// Maximum spindle speed swept in the clamping speed curve in RPM.
+    #[serde(default = "default_max_rpm")]
+    pub max_rpm: f64,
+    /// Number of sample points along `[0, max_rpm]` (clamped `5..=121`).
+    #[serde(default = "default_speed_steps")]
+    pub speed_steps: usize,
+    /// Minimum required grip safety factor (ISO 16156 / DIN 6386 typically `2.0`).
+    #[serde(default = "default_min_safety_factor")]
+    pub min_safety_factor: f64,
+}
+
+impl Default for ClampingSystemConfig {
+    fn default() -> Self {
+        Self {
+            axial_draw_force_n: default_draw_force_n(),
+            cone_half_angle_deg: default_cone_half_angle_deg(),
+            cone_friction_mu: default_cone_friction_mu(),
+            guide_friction_mu: default_guide_friction_mu(),
+            collet_return_force_n: default_collet_return_force_n(),
+            chuck_radial_stiffness_n_mm: default_chuck_radial_stiffness_n_mm(),
+            segment_count: default_segment_count(),
+            segment_mass_kg: default_segment_mass_kg(),
+            segment_cg_radius_mm: default_segment_cg_radius_mm(),
+            workpiece_od_mm: default_workpiece_od_mm(),
+            workpiece_id_mm: 0.0,
+            clamping_length_mm: default_clamping_length_mm(),
+            workpiece_material: default_workpiece_material(),
+            chuck_material: default_chuck_material(),
+            workpiece_friction_mu: default_workpiece_friction_mu(),
+            cutting_torque_nm: default_cutting_torque_nm(),
+            axial_cutting_force_n: default_axial_cutting_force_n(),
+            delta_temp_c: 0.0,
+            operating_rpm: default_operating_rpm(),
+            max_rpm: default_max_rpm(),
+            speed_steps: default_speed_steps(),
+            min_safety_factor: default_min_safety_factor(),
+        }
+    }
+}
+
+/// One RPM operating point on the nonlinear clamping force curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClampingSpeedPoint {
+    pub rpm: f64,
+    pub omega_rad_s: f64,
+    pub centrifugal_loss_n: f64,
+    pub effective_radial_force_n: f64,
+    pub contact_pressure_mpa: f64,
+    pub transmittable_torque_nm: f64,
+    pub transmittable_axial_force_n: f64,
+    pub workpiece_outer_collapse_um: f64,
+    pub workpiece_bore_collapse_um: f64,
+    pub workpiece_max_hoop_stress_mpa: f64,
+    pub workpiece_von_mises_mpa: f64,
+    pub grip_safety_factor: f64,
+    pub crush_safety_factor: f64,
+    pub safe: bool,
+}
+
+/// Explicit 3-state verification verdict for clamping analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClampingVerdict {
+    Pass,
+    Fail,
+    NotVerified,
+}
+
+/// Complete nonlinear clamping force & speed-curve engineering report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClampingAnalysisReport {
+    pub verdict: ClampingVerdict,
+    pub passed: bool,
+    pub wedge_amplification_ratio: f64,
+    pub ideal_wedge_ratio: f64,
+    pub wedge_efficiency_pct: f64,
+    pub is_self_locking: bool,
+    pub static_radial_force_n: f64,
+    pub thermal_radial_shift_n: f64,
+    pub thermal_radial_interference_um: f64,
+    pub operating_point: ClampingSpeedPoint,
+    pub required_radial_force_n: f64,
+    pub resultant_cutting_friction_demand_n: f64,
+    pub max_safe_rpm: f64,
+    pub zero_force_rpm: f64,
+    pub clamping_force_loss_at_op_pct: f64,
+    pub speed_curve: Vec<ClampingSpeedPoint>,
+    pub warnings: Vec<String>,
+    pub summary_de: String,
+}
+
+/// Infers realistic initial clamping parameters from the active CAD part's B-Rep bounding box and material.
+pub fn infer_clamping_config_from_part(
+    doc: &PartDocument,
+    build: &RebuildOutput,
+) -> ClampingSystemConfig {
+    let mut cfg = ClampingSystemConfig {
+        chuck_material: doc.material,
+        ..ClampingSystemConfig::default()
+    };
+    let mp = &build.mass_props;
+    let dx = (mp.bbox_max[0] - mp.bbox_min[0]).abs();
+    let dy = (mp.bbox_max[1] - mp.bbox_min[1]).abs();
+    let dz = (mp.bbox_max[2] - mp.bbox_min[2]).abs();
+    let outer_d = dx.max(dz);
+    if outer_d.is_finite() && outer_d >= 20.0 {
+        cfg.segment_cg_radius_mm = (outer_d * 0.34).clamp(15.0, 220.0);
+        cfg.workpiece_od_mm = (outer_d * 0.42).clamp(10.0, 200.0);
+    }
+    if dy.is_finite() && dy >= 10.0 {
+        cfg.clamping_length_mm = (dy * 0.45).clamp(12.0, 120.0);
+    }
+    // Estimate per-segment mass as ~12% of total part mass divided over 3 segments (clamped sensibly)
+    let mass_kg = (mp.volume_mm3 * doc.material.density_g_cm3() * 1.0e-6).max(0.0);
+    if mass_kg.is_finite() && mass_kg > 0.05 {
+        cfg.segment_mass_kg = (mass_kg * 0.08).clamp(0.05, 8.0);
+    }
+    cfg
+}
+
+/// Strictly validates clamping inputs and computes the full nonlinear clamping force curve,
+/// thick-wall Lamé workpiece deformation, thermal interference shift, and safe RPM envelope.
+pub fn analyze_clamping_system(
+    cfg: &ClampingSystemConfig,
+) -> Result<ClampingAnalysisReport, String> {
+    if !cfg.axial_draw_force_n.is_finite() || cfg.axial_draw_force_n <= 0.0 {
+        return Err(
+            "Ungültige Betätigungskraft: axial_draw_force_n muss endlich und > 0 N sein.".into(),
+        );
+    }
+    if !cfg.cone_half_angle_deg.is_finite()
+        || cfg.cone_half_angle_deg < 1.0
+        || cfg.cone_half_angle_deg > 45.0
+    {
+        return Err(
+            "Ungültiger Keilwinkel: cone_half_angle_deg muss im Bereich 1.0°..=45.0° liegen."
+                .into(),
+        );
+    }
+    if !cfg.cone_friction_mu.is_finite()
+        || cfg.cone_friction_mu < 0.0
+        || cfg.cone_friction_mu >= 1.5
+    {
+        return Err("Ungültiger Kegel-Reibwert: cone_friction_mu muss in [0, 1.5) liegen.".into());
+    }
+    if !cfg.guide_friction_mu.is_finite()
+        || cfg.guide_friction_mu < 0.0
+        || cfg.guide_friction_mu >= 1.5
+    {
+        return Err(
+            "Ungültiger Führungs-Reibwert: guide_friction_mu muss in [0, 1.5) liegen.".into(),
+        );
+    }
+    if !cfg.collet_return_force_n.is_finite() || cfg.collet_return_force_n < 0.0 {
+        return Err("Ungültige Rückstellkraft: collet_return_force_n muss >= 0 N sein.".into());
+    }
+    if !cfg.chuck_radial_stiffness_n_mm.is_finite() || cfg.chuck_radial_stiffness_n_mm <= 0.0 {
+        return Err(
+            "Ungültige Futter-Radialsteifigkeit: chuck_radial_stiffness_n_mm muss > 0 N/mm sein."
+                .into(),
+        );
+    }
+    if cfg.segment_count == 0 {
+        return Err("segment_count muss >= 1 sein.".into());
+    }
+    if !cfg.segment_mass_kg.is_finite() || cfg.segment_mass_kg < 0.0 {
+        return Err("segment_mass_kg muss endlich und >= 0 kg sein.".into());
+    }
+    if !cfg.segment_cg_radius_mm.is_finite() || cfg.segment_cg_radius_mm < 0.0 {
+        return Err("segment_cg_radius_mm muss endlich und >= 0 mm sein.".into());
+    }
+    if !cfg.workpiece_od_mm.is_finite() || cfg.workpiece_od_mm <= 0.5 {
+        return Err("workpiece_od_mm muss endlich und > 0.5 mm sein.".into());
+    }
+    if !cfg.workpiece_id_mm.is_finite()
+        || cfg.workpiece_id_mm < 0.0
+        || cfg.workpiece_id_mm >= cfg.workpiece_od_mm - 0.1
+    {
+        return Err(
+            "workpiece_id_mm muss in [0, workpiece_od_mm - 0.1) liegen (Wandstärke >= 0.05 mm)."
+                .into(),
+        );
+    }
+    if !cfg.clamping_length_mm.is_finite() || cfg.clamping_length_mm <= 0.5 {
+        return Err("clamping_length_mm muss endlich und > 0.5 mm sein.".into());
+    }
+    if !cfg.workpiece_friction_mu.is_finite() || cfg.workpiece_friction_mu <= 0.0 {
+        return Err("workpiece_friction_mu muss endlich und > 0 sein.".into());
+    }
+    if !cfg.cutting_torque_nm.is_finite() || cfg.cutting_torque_nm < 0.0 {
+        return Err("cutting_torque_nm muss endlich und >= 0 Nm sein.".into());
+    }
+    if !cfg.axial_cutting_force_n.is_finite() || cfg.axial_cutting_force_n < 0.0 {
+        return Err("axial_cutting_force_n muss endlich und >= 0 N sein.".into());
+    }
+    if !cfg.delta_temp_c.is_finite() || cfg.delta_temp_c.abs() > 400.0 {
+        return Err("delta_temp_c muss endlich und in [-400, +400] K liegen.".into());
+    }
+    if !cfg.operating_rpm.is_finite() || cfg.operating_rpm < 0.0 {
+        return Err("operating_rpm muss endlich und >= 0 sein.".into());
+    }
+    if !cfg.max_rpm.is_finite() || cfg.max_rpm <= 0.0 {
+        return Err("max_rpm muss endlich und > 0 sein.".into());
+    }
+    if !cfg.min_safety_factor.is_finite() || cfg.min_safety_factor <= 0.0 {
+        return Err("min_safety_factor muss endlich und > 0 sein.".into());
+    }
+
+    let mut warnings = Vec::new();
+
+    // 1. Wedge amplification with cone & radial endstop friction
+    let alpha_rad = cfg.cone_half_angle_deg.to_radians();
+    let rho_cone = cfg.cone_friction_mu.atan();
+    let is_self_locking = alpha_rad <= rho_cone;
+    if is_self_locking {
+        warnings.push(format!(
+            "Selbsthemmender Kegel (alpha={:.2}° <= rho={:.2}°): Loesekraft am Zugrohr erforderlich.",
+            cfg.cone_half_angle_deg,
+            rho_cone.to_degrees()
+        ));
+    }
+
+    let ideal_wedge_ratio = 1.0 / alpha_rad.tan();
+    let denom = (alpha_rad + rho_cone).tan();
+    let raw_ratio = if denom > 1e-9 {
+        (1.0 / denom) - cfg.guide_friction_mu
+    } else {
+        0.0
+    };
+    let wedge_amplification_ratio = raw_ratio.max(0.0);
+    let wedge_efficiency_pct = if ideal_wedge_ratio > 1e-9 {
+        (wedge_amplification_ratio / ideal_wedge_ratio * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if wedge_amplification_ratio <= 1e-6 {
+        warnings.push(
+            "Keil-Reibungsverluste uebersteigen die Keiluebersetzung — keine effektive Radialspannkraft."
+                .into(),
+        );
+    }
+
+    let effective_axial_n = (cfg.axial_draw_force_n - cfg.collet_return_force_n).max(0.0);
+    if cfg.collet_return_force_n >= cfg.axial_draw_force_n {
+        warnings.push(
+            "Rueckstellkraft >= Betaetigungskraft: Spannzange schliesst nicht vollstaendig.".into(),
+        );
+    }
+    let static_radial_force_n = effective_axial_n * wedge_amplification_ratio;
+
+    // 2. Lamé thick-walled cylinder radial compliance (for both thermal shift & stress/collapse)
+    let b = cfg.workpiece_od_mm * 0.5; // outer radius [mm]
+    let a = cfg.workpiece_id_mm * 0.5; // inner radius [mm] (0.0 for solid bar)
+    let e_wp = cfg.workpiece_material.youngs_modulus_mpa();
+    let nu_wp = cfg.workpiece_material.poissons_ratio();
+    let yield_wp = cfg.workpiece_material.yield_strength_mpa();
+    let contact_area_mm2 = 2.0 * PI * b * cfg.clamping_length_mm;
+    let b2 = b * b;
+    let a2 = a * a;
+    let lame_outer_factor = ((b2 + a2) / (b2 - a2) - nu_wp).max(1e-6);
+
+    // Radial outer-wall compliance C_wp = |u_r(b)| / F_r [mm / N]
+    // p_o = F_r / (2*pi*b*L), |u_r(b)| = (p_o * b / E) * lame_outer_factor = F_r * lame_outer_factor / (2*pi*L*E)
+    let c_wp_mm_per_n = lame_outer_factor / (2.0 * PI * cfg.clamping_length_mm * e_wp);
+    let c_chuck_mm_per_n = 1.0 / cfg.chuck_radial_stiffness_n_mm;
+
+    // 3. Differential thermal expansion shift
+    let alpha_wp = cfg.workpiece_material.thermal_expansion_per_k();
+    let alpha_chuck = cfg.chuck_material.thermal_expansion_per_k();
+    let delta_r_th_mm = (alpha_wp - alpha_chuck) * b * cfg.delta_temp_c;
+    let thermal_radial_interference_um = delta_r_th_mm * 1_000.0;
+    let thermal_radial_shift_n = delta_r_th_mm / (c_wp_mm_per_n + c_chuck_mm_per_n);
+    if thermal_radial_shift_n < -0.10 * static_radial_force_n.max(1.0) {
+        warnings.push(format!(
+            "Thermischer Spannkraftverlust von {:.0} N bei dT={:+.1} K ({} in {}).",
+            -thermal_radial_shift_n,
+            cfg.delta_temp_c,
+            cfg.workpiece_material.name(),
+            cfg.chuck_material.name()
+        ));
+    }
+
+    // 4. Cutting demand at workpiece clamping radius
+    let radius_m = b * 1.0e-3;
+    let tangential_cutting_n = if radius_m > 1e-9 {
+        cfg.cutting_torque_nm / radius_m
+    } else {
+        0.0
+    };
+    let resultant_cutting_friction_demand_n = (tangential_cutting_n * tangential_cutting_n
+        + cfg.axial_cutting_force_n * cfg.axial_cutting_force_n)
+        .sqrt();
+    let required_radial_force_n =
+        cfg.min_safety_factor * resultant_cutting_friction_demand_n / cfg.workpiece_friction_mu;
+
+    // Centrifugal coefficient K_cf such that F_cf(omega) = K_cf * omega^2
+    let k_cf_n_s2 =
+        (cfg.segment_count as f64) * cfg.segment_mass_kg * (cfg.segment_cg_radius_mm * 1.0e-3);
+    let base_radial_n = (static_radial_force_n + thermal_radial_shift_n).max(0.0);
+
+    let eval_point = |rpm: f64| -> ClampingSpeedPoint {
+        let omega = 2.0 * PI * rpm / 60.0;
+        let centrifugal_loss_n = k_cf_n_s2 * omega * omega;
+        let effective_radial_force_n = (base_radial_n - centrifugal_loss_n).max(0.0);
+        let contact_pressure_mpa = effective_radial_force_n / contact_area_mm2;
+        let transmittable_axial_force_n = cfg.workpiece_friction_mu * effective_radial_force_n;
+        let transmittable_torque_nm = transmittable_axial_force_n * radius_m;
+
+        // Exact Timoshenko Lamé radial collapse and stresses
+        let outer_collapse_mm = (contact_pressure_mpa * b / e_wp) * lame_outer_factor;
+        let bore_collapse_mm = if a > 1e-6 {
+            (2.0 * contact_pressure_mpa * b2 * a) / (e_wp * (b2 - a2))
+        } else {
+            0.0
+        };
+        let max_hoop_stress_mpa = if a > 1e-6 {
+            2.0 * contact_pressure_mpa * b2 / (b2 - a2)
+        } else {
+            contact_pressure_mpa
+        };
+        // At inner bore r=a: sigma_r=0, sigma_theta=-max_hoop, sigma_z=0 => sigma_vM = max_hoop
+        // For solid bar a=0: sigma_r=sigma_theta=-p_o, sigma_z=0 => sigma_vM = p_o
+        let von_mises_mpa = max_hoop_stress_mpa;
+
+        let grip_safety_factor = if resultant_cutting_friction_demand_n > 1e-9 {
+            transmittable_axial_force_n / resultant_cutting_friction_demand_n
+        } else if effective_radial_force_n > 0.0 {
+            999.0
+        } else {
+            0.0
+        };
+        let crush_safety_factor = if von_mises_mpa > 1e-9 {
+            yield_wp / von_mises_mpa
+        } else {
+            999.0
+        };
+        let safe = grip_safety_factor >= cfg.min_safety_factor && crush_safety_factor >= 1.25;
+
+        ClampingSpeedPoint {
+            rpm,
+            omega_rad_s: omega,
+            centrifugal_loss_n,
+            effective_radial_force_n,
+            contact_pressure_mpa,
+            transmittable_torque_nm,
+            transmittable_axial_force_n,
+            workpiece_outer_collapse_um: outer_collapse_mm * 1_000.0,
+            workpiece_bore_collapse_um: bore_collapse_mm * 1_000.0,
+            workpiece_max_hoop_stress_mpa: max_hoop_stress_mpa,
+            workpiece_von_mises_mpa: von_mises_mpa,
+            grip_safety_factor,
+            crush_safety_factor,
+            safe,
+        }
+    };
+
+    // 5. Analytical max safe RPM and zero-force RPM
+    let max_safe_rpm = if base_radial_n <= required_radial_force_n {
+        0.0
+    } else if k_cf_n_s2 <= 1e-12 {
+        cfg.max_rpm
+    } else {
+        let omega_safe = ((base_radial_n - required_radial_force_n) / k_cf_n_s2).sqrt();
+        (omega_safe * 60.0 / (2.0 * PI)).max(0.0)
+    };
+    let zero_force_rpm = if base_radial_n <= 0.0 {
+        0.0
+    } else if k_cf_n_s2 <= 1e-12 {
+        f64::INFINITY
+    } else {
+        let omega_zero = (base_radial_n / k_cf_n_s2).sqrt();
+        (omega_zero * 60.0 / (2.0 * PI)).max(0.0)
+    };
+
+    let operating_point = eval_point(cfg.operating_rpm);
+    let clamping_force_loss_at_op_pct = if base_radial_n > 1e-9 {
+        (operating_point.centrifugal_loss_n / base_radial_n * 100.0).clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+
+    if operating_point.grip_safety_factor < cfg.min_safety_factor {
+        warnings.push(format!(
+            "Spannsicherheit bei {:.0} rpm zu gering: S_grip={:.2} < S_min={:.2} (max. sichere Drehzahl: {:.0} rpm).",
+            cfg.operating_rpm, operating_point.grip_safety_factor, cfg.min_safety_factor, max_safe_rpm
+        ));
+    }
+    if operating_point.crush_safety_factor < 1.25 {
+        warnings.push(format!(
+            "Werkstueck-Verformung / Fliessgrenze kritisch: sigma_vM={:.1} MPa vs Rp0.2={:.0} MPa (S_crush={:.2}, d_r={:.1} um).",
+            operating_point.workpiece_von_mises_mpa,
+            yield_wp,
+            operating_point.crush_safety_factor,
+            operating_point.workpiece_outer_collapse_um
+        ));
+    }
+    if clamping_force_loss_at_op_pct > 45.0 {
+        warnings.push(format!(
+            "Hoher Fliehkraft-Spannkraftverlust bei {:.0} rpm: {:.1}% der statischen Spannkraft gehen verloren.",
+            cfg.operating_rpm, clamping_force_loss_at_op_pct
+        ));
+    }
+
+    let steps = cfg.speed_steps.clamp(5, 121);
+    let sweep_max = cfg.max_rpm.max(cfg.operating_rpm);
+    let mut speed_curve = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let frac = (i as f64) / ((steps - 1) as f64);
+        speed_curve.push(eval_point(frac * sweep_max));
+    }
+
+    let passed = operating_point.safe && base_radial_n > 0.0;
+    let verdict = if passed {
+        ClampingVerdict::Pass
+    } else {
+        ClampingVerdict::Fail
+    };
+
+    let summary_de = format!(
+        "{}: F_r(0)={:.1} kN -> F_r({:.0} rpm)={:.1} kN (-{:.1}% Fliehkraft), M_max={:.0} Nm, S_grip={:.2}, S_crush={:.2}, n_max_sicher={:.0} rpm, Lamé-Einfall={:.1} um.",
+        if passed { "PASS" } else { "FAIL" },
+        base_radial_n / 1000.0,
+        cfg.operating_rpm,
+        operating_point.effective_radial_force_n / 1000.0,
+        clamping_force_loss_at_op_pct,
+        operating_point.transmittable_torque_nm,
+        operating_point.grip_safety_factor,
+        operating_point.crush_safety_factor,
+        max_safe_rpm,
+        operating_point.workpiece_outer_collapse_um,
+    );
+
+    Ok(ClampingAnalysisReport {
+        verdict,
+        passed,
+        wedge_amplification_ratio,
+        ideal_wedge_ratio,
+        wedge_efficiency_pct,
+        is_self_locking,
+        static_radial_force_n,
+        thermal_radial_shift_n,
+        thermal_radial_interference_um,
+        operating_point,
+        required_radial_force_n,
+        resultant_cutting_friction_demand_n,
+        max_safe_rpm,
+        zero_force_rpm: if zero_force_rpm.is_finite() {
+            zero_force_rpm
+        } else {
+            999_999.0
+        },
+        clamping_force_loss_at_op_pct,
+        speed_curve,
+        warnings,
+        summary_de,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamping_wedge_centrifugal_lame_and_thermal_physics_match_analytical_formulas() {
+        // 1. Frictionless wedge ratio = cot(15 deg) = 3.7320508
+        let frictionless = ClampingSystemConfig {
+            axial_draw_force_n: 30_000.0,
+            cone_half_angle_deg: 15.0,
+            cone_friction_mu: 0.0,
+            guide_friction_mu: 0.0,
+            collet_return_force_n: 0.0,
+            segment_mass_kg: 0.5,
+            segment_count: 3,
+            segment_cg_radius_mm: 40.0,
+            operating_rpm: 6_000.0,
+            ..ClampingSystemConfig::default()
+        };
+        let rep0 = analyze_clamping_system(&frictionless).expect("frictionless");
+        let expected_cot = 1.0 / 15.0_f64.to_radians().tan();
+        assert!((rep0.wedge_amplification_ratio - expected_cot).abs() < 1e-6);
+        assert!((rep0.static_radial_force_n - 30_000.0 * expected_cot).abs() < 1e-3);
+
+        // Exact centrifugal loss F_cf = 3 * 0.5 * 0.04 * omega^2
+        let omega = 2.0 * PI * 6_000.0 / 60.0;
+        let expected_cf = 3.0 * 0.5 * 0.04 * omega * omega;
+        assert!(
+            (rep0.operating_point.centrifugal_loss_n - expected_cf).abs() < 1e-3,
+            "centrifugal loss mismatch: got {}, expected {}",
+            rep0.operating_point.centrifugal_loss_n,
+            expected_cf
+        );
+        // Quadratic scaling: loss at 12,000 rpm must be exactly 4x loss at 6,000 rpm
+        let pt_12k = rep0.speed_curve.last().expect("12k point");
+        assert!((pt_12k.centrifugal_loss_n - 4.0 * expected_cf).abs() < 1e-2);
+
+        // 2. Hollow thin-walled aluminum tube Lamé hoop stress & crush failure detection
+        let hollow_tube = ClampingSystemConfig {
+            axial_draw_force_n: 45_000.0,
+            workpiece_od_mm: 50.0,
+            workpiece_id_mm: 46.0, // 2 mm thin wall!
+            clamping_length_mm: 20.0,
+            workpiece_material: MaterialKind::Aluminum6061,
+            chuck_material: MaterialKind::AlloySteel42CrMo4,
+            delta_temp_c: 30.0,
+            operating_rpm: 3_000.0,
+            ..ClampingSystemConfig::default()
+        };
+        let rep_tube = analyze_clamping_system(&hollow_tube).expect("hollow tube");
+        // Aluminum expands faster than steel at +30 K -> positive thermal clamping force shift
+        assert!(
+            rep_tube.thermal_radial_shift_n > 0.0,
+            "Alu in Steel at +30K must gain radial interference force"
+        );
+        // Verify exact Lamé formula: sigma_theta_max = 2 * p_o * b^2 / (b^2 - a^2)
+        let b = 25.0_f64;
+        let a = 23.0_f64;
+        let expected_hoop =
+            2.0 * rep_tube.operating_point.contact_pressure_mpa * b * b / (b * b - a * a);
+        assert!(
+            (rep_tube.operating_point.workpiece_max_hoop_stress_mpa - expected_hoop).abs() < 1e-4
+        );
+        // Thin 2 mm Al6061 wall under 45 kN draw force should crush/warn (S_crush < 1.25)
+        assert!(
+            rep_tube.operating_point.crush_safety_factor < 1.25 && !rep_tube.passed,
+            "2 mm Al6061 thin tube under 45 kN draw must fail crush safety: S_crush={:.2}",
+            rep_tube.operating_point.crush_safety_factor
+        );
+
+        // 3. Invalid inputs rejected strictly
+        let mut bad = ClampingSystemConfig::default();
+        bad.workpiece_id_mm = bad.workpiece_od_mm;
+        assert!(analyze_clamping_system(&bad).is_err());
+        bad.workpiece_id_mm = 0.0;
+        bad.axial_draw_force_n = f64::NAN;
+        assert!(analyze_clamping_system(&bad).is_err());
+    }
+}

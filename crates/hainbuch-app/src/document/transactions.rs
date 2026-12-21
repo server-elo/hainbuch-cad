@@ -60,6 +60,18 @@ impl MeshQualityPreset {
     }
 }
 
+/// Observable autosave health state surfaced directly in the desktop status bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AutosaveStatus {
+    #[default]
+    Idle,
+    Pending,
+    Saved {
+        saved_count: u64,
+    },
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveTransaction {
     pub label: String,
@@ -98,6 +110,9 @@ pub struct DocumentController {
     pub dag: DependencyGraph,
     pub tnp_registry: hainbuch_core::tnp::TnpRegistry,
     pub rebuild_ms: f64,
+    pub autosave_status: AutosaveStatus,
+    autosave_dirty_since: Option<std::time::Instant>,
+    autosave_count: u64,
 }
 
 impl DocumentController {
@@ -131,6 +146,9 @@ impl DocumentController {
             dag: DependencyGraph::default(),
             tnp_registry: hainbuch_core::tnp::TnpRegistry::new(),
             rebuild_ms: 0.0,
+            autosave_status: AutosaveStatus::Idle,
+            autosave_dirty_since: None,
+            autosave_count: 0,
         };
         ctrl.rebuild_no_autosave();
         ctrl
@@ -445,7 +463,58 @@ impl DocumentController {
 
     pub fn rebuild(&mut self) {
         self.rebuild_no_autosave();
-        let _ = autosave::save_autosave(&self.doc);
+        self.mark_autosave_dirty();
+    }
+
+    /// Marks the document for debounced autosave (flushed cleanly after quiet interval via
+    /// [`Self::tick_autosave`] instead of blocking every interactive rebuild).
+    pub fn mark_autosave_dirty(&mut self) {
+        self.autosave_dirty_since = Some(std::time::Instant::now());
+        if !matches!(self.autosave_status, AutosaveStatus::Failed(_)) {
+            self.autosave_status = AutosaveStatus::Pending;
+        }
+    }
+
+    /// Flushes debounced autosave (Part + optional Assembly + Drawing session) once >= 1.5s have
+    /// elapsed since the last edit.
+    pub fn tick_autosave_session(
+        &mut self,
+        assembly: Option<&hainbuch_core::assembly::AssemblyDocument>,
+        drawing: Option<&hainbuch_core::drawing::DrawingDocument>,
+    ) {
+        if let Some(since) = self.autosave_dirty_since {
+            if since.elapsed() >= std::time::Duration::from_millis(1500) {
+                let path = autosave::autosave_path();
+                if self.flush_autosave_to(&path).is_ok() {
+                    let sess = autosave::AutosaveSession {
+                        part: self.doc.clone(),
+                        assembly: assembly.cloned(),
+                        drawing: drawing.cloned(),
+                    };
+                    if let Err(err) = autosave::save_autosave_session(&sess) {
+                        self.autosave_status = AutosaveStatus::Failed(err);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Durable autosave to an explicit target path (records `Saved` or `Failed` visibly, never silently ignored).
+    pub fn flush_autosave_to(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.autosave_dirty_since = None;
+        match autosave::save_autosave_to(&self.doc, path) {
+            Ok(()) => {
+                self.autosave_count += 1;
+                self.autosave_status = AutosaveStatus::Saved {
+                    saved_count: self.autosave_count,
+                };
+                Ok(())
+            }
+            Err(err) => {
+                self.autosave_status = AutosaveStatus::Failed(err.clone());
+                Err(err)
+            }
+        }
     }
 
     pub fn rebuild_no_autosave(&mut self) {
