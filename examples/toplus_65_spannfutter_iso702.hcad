@@ -347,7 +347,7 @@
                 "Point": {
                   "id": 4,
                   "x": -37.5,
-                  "y": 4.592425496802574e-15,
+                  "y": 4.5924254968025736e-15,
                   "fixed": false,
                   "construction": false
                 }
@@ -945,7 +945,7 @@
               "bbox_max": [
                 49.0,
                 77.0,
-                1e-7
+                1e-07
               ],
               "adjacent_normals": [
                 [
@@ -1055,7 +1055,7 @@
             "adjacency_hash": 8865047970689870489
           },
           "height_mm": 7.0,
-          "depth_mm": 1.0,
+          "depth_mm": 0.9,
           "spacing_mm": 1.4,
           "emboss": false
         }
@@ -1090,7 +1090,7 @@
             ],
             "bbox_max": [
               57.5,
-              1e-7,
+              1e-07,
               57.5
             ],
             "area_mm2": 3612.8315516282623,
@@ -1188,7 +1188,7 @@
             "surface_type": "Cylinder",
             "bbox_min": [
               -80.0,
-              -1e-7,
+              -1e-07,
               -80.0
             ],
             "bbox_max": [
@@ -1213,12 +1213,131 @@
           "modeled_3d": true
         }
       }
+    },
+    {
+      "id": 32,
+      "name": "Skizze_Typenschild_Gegengewicht",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Back",
+            "offset_mm": 48.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Rectangle": {
+                  "id": 1,
+                  "cx": 0.0,
+                  "cy": 36.0,
+                  "width": 44.0,
+                  "height": 16.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 2,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 33,
+      "name": "Typenschild_Gegengewicht_Symmetrie",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 32,
+          "depth_mm": 13.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 34,
+      "name": "Wuchtbohrung_ISO1940_Auto",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -28.565,
+          "y_mm": 43.4516,
+          "diameter_mm": 4.0,
+          "depth_mm": 8.3692,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 35,
+      "name": "Wuchtbohrung_ISO1940_Auto_E2",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -86.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -31.9136,
+          "y_mm": -29.5596,
+          "diameter_mm": 4.0,
+          "depth_mm": 5.9662,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Flansch_OD",
+      "expr": "160.0",
+      "unit": "mm",
+      "comment": "Aussendurchmesser Spindelflansch ISO 702"
+    },
+    {
+      "name": "Zentrierbund_D",
+      "expr": "115.0",
+      "unit": "mm",
+      "comment": "Zentrierbund ISO 702 Ø115"
+    },
+    {
+      "name": "Futter_H",
+      "expr": "86.0",
+      "unit": "mm",
+      "comment": "Bauhoehe Spannfutter"
+    },
+    {
+      "name": "Max_RPM",
+      "expr": "6000",
+      "unit": "rpm",
+      "comment": "Zulaessige Betriebsdrehzahl (G 2.5)"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -1279,5 +1398,43 @@
       }
     ]
   },
-  "next_id": 32
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 85.0,
+      "y_mm": 145.0
+    },
+    {
+      "letter": "B",
+      "x_mm": 135.0,
+      "y_mm": 195.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.008,
+      "datum": "A",
+      "note": "Spannkopf-Zylinder Ø98 zu Spindelflansch"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.01,
+      "datum": "A",
+      "note": "Zugrohr-Durchgangsbohrung Ø52 H7"
+    },
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.005,
+      "datum": "",
+      "note": "Stirnflaeche Spannkopf Y=86 mm"
+    },
+    {
+      "symbol": "Perpendicularity",
+      "tolerance_mm": 0.005,
+      "datum": "A",
+      "note": "Spindelflansch-Anlageflaeche Y=0 mm"
+    }
+  ],
+  "next_id": 36
 }

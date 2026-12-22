@@ -4807,4 +4807,35 @@ DN140_Big,140,24,Aluminum6061
             64
         );
     }
+
+    #[test]
+    fn dfm_ignores_90deg_concave_fillet_as_deep_bore_on_haltewinkel_m8() {
+        let mut srv = McpServer::new(AgentSession::new_sample_flange());
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/haltewinkel_m8.hcad");
+        let (r_open, _) = call_json(
+            &mut srv,
+            1,
+            "cad_open",
+            json!({ "path": path.to_string_lossy() }),
+        );
+        assert_eq!(r_open["result"]["isError"], false);
+
+        let (r_dfm, p_dfm) = call_json(&mut srv, 2, "cad_dfm_check", json!({}));
+        assert_eq!(r_dfm["result"]["isError"], false);
+        assert_eq!(
+            p_dfm["detected_bore_count"].as_u64().unwrap(),
+            3,
+            "expected exactly 3 real bores (2x Ø8.4 + 1x M8 Ø6.8), excluding R4 L-fillet: {p_dfm}"
+        );
+        assert_eq!(
+            p_dfm["dfm_score"].as_i64().unwrap(),
+            100,
+            "haltewinkel_m8 with R4 fillet and 0.8 mm chamfers must score 100/A: {p_dfm}"
+        );
+        assert!(
+            p_dfm["risk_flags"].as_array().unwrap().is_empty(),
+            "concave fillet must not emit DEEP_HOLE_ASPECT_RATIO: {p_dfm}"
+        );
+    }
 }

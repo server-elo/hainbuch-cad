@@ -70,8 +70,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 50.9107,
-                  "y": 0.0,
+                  "x": 48.2607,
+                  "y": -4.589935,
                   "fixed": false,
                   "construction": false
                 }
@@ -79,8 +79,8 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 25.455350000000006,
-                  "y": 44.08995952444842,
+                  "x": 48.2607,
+                  "y": 4.589935,
                   "fixed": false,
                   "construction": false
                 }
@@ -88,8 +88,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": -25.455349999999992,
-                  "y": 44.089959524448425,
+                  "x": 28.10535,
+                  "y": 39.500025,
                   "fixed": false,
                   "construction": false
                 }
@@ -97,8 +97,8 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": -50.9107,
-                  "y": 6.234762579735115e-15,
+                  "x": 20.15535,
+                  "y": 44.08996,
                   "fixed": false,
                   "construction": false
                 }
@@ -106,8 +106,8 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": -25.45535000000002,
-                  "y": -44.0899595244484,
+                  "x": -20.15535,
+                  "y": 44.08996,
                   "fixed": false,
                   "construction": false
                 }
@@ -115,15 +115,69 @@
               {
                 "Point": {
                   "id": 6,
-                  "x": 25.455350000000006,
-                  "y": -44.08995952444842,
+                  "x": -28.10535,
+                  "y": 39.500025,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -48.2607,
+                  "y": 4.589935,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": -48.2607,
+                  "y": -4.589935,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -28.10535,
+                  "y": -39.500025,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": -20.15535,
+                  "y": -44.08996,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 20.15535,
+                  "y": -44.08996,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 28.10535,
+                  "y": -39.500025,
                   "fixed": false,
                   "construction": false
                 }
               },
               {
                 "Line": {
-                  "id": 7,
+                  "id": 13,
                   "start": 1,
                   "end": 2,
                   "construction": false
@@ -131,7 +185,7 @@
               },
               {
                 "Line": {
-                  "id": 8,
+                  "id": 14,
                   "start": 2,
                   "end": 3,
                   "construction": false
@@ -139,7 +193,7 @@
               },
               {
                 "Line": {
-                  "id": 9,
+                  "id": 15,
                   "start": 3,
                   "end": 4,
                   "construction": false
@@ -147,7 +201,7 @@
               },
               {
                 "Line": {
-                  "id": 10,
+                  "id": 16,
                   "start": 4,
                   "end": 5,
                   "construction": false
@@ -155,7 +209,7 @@
               },
               {
                 "Line": {
-                  "id": 11,
+                  "id": 17,
                   "start": 5,
                   "end": 6,
                   "construction": false
@@ -163,15 +217,63 @@
               },
               {
                 "Line": {
-                  "id": 12,
+                  "id": 18,
                   "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 19,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 20,
+                  "start": 8,
+                  "end": 9,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 21,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 22,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 23,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 24,
+                  "start": 12,
                   "end": 1,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 13,
+            "next_entity_id": 25,
             "next_constraint_id": 1
           }
         }
@@ -193,8 +295,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 57.4233,
-                  "y": 0.0,
+                  "x": 54.7733,
+                  "y": -4.589935,
                   "fixed": false,
                   "construction": false
                 }
@@ -202,8 +304,8 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 28.711650000000006,
-                  "y": 49.73003656913495,
+                  "x": 54.7733,
+                  "y": 4.589935,
                   "fixed": false,
                   "construction": false
                 }
@@ -211,8 +313,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": -28.711649999999988,
-                  "y": 49.73003656913496,
+                  "x": 31.36165,
+                  "y": 45.140102,
                   "fixed": false,
                   "construction": false
                 }
@@ -220,8 +322,8 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": -57.4233,
-                  "y": 7.032326054147821e-15,
+                  "x": 23.41165,
+                  "y": 49.730037,
                   "fixed": false,
                   "construction": false
                 }
@@ -229,8 +331,8 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": -28.711650000000024,
-                  "y": -49.73003656913494,
+                  "x": -23.41165,
+                  "y": 49.730037,
                   "fixed": false,
                   "construction": false
                 }
@@ -238,15 +340,69 @@
               {
                 "Point": {
                   "id": 6,
-                  "x": 28.711650000000006,
-                  "y": -49.73003656913495,
+                  "x": -31.36165,
+                  "y": 45.140102,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -54.7733,
+                  "y": 4.589935,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": -54.7733,
+                  "y": -4.589935,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -31.36165,
+                  "y": -45.140102,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": -23.41165,
+                  "y": -49.730037,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 23.41165,
+                  "y": -49.730037,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 31.36165,
+                  "y": -45.140102,
                   "fixed": false,
                   "construction": false
                 }
               },
               {
                 "Line": {
-                  "id": 7,
+                  "id": 13,
                   "start": 1,
                   "end": 2,
                   "construction": false
@@ -254,7 +410,7 @@
               },
               {
                 "Line": {
-                  "id": 8,
+                  "id": 14,
                   "start": 2,
                   "end": 3,
                   "construction": false
@@ -262,7 +418,7 @@
               },
               {
                 "Line": {
-                  "id": 9,
+                  "id": 15,
                   "start": 3,
                   "end": 4,
                   "construction": false
@@ -270,7 +426,7 @@
               },
               {
                 "Line": {
-                  "id": 10,
+                  "id": 16,
                   "start": 4,
                   "end": 5,
                   "construction": false
@@ -278,7 +434,7 @@
               },
               {
                 "Line": {
-                  "id": 11,
+                  "id": 17,
                   "start": 5,
                   "end": 6,
                   "construction": false
@@ -286,15 +442,63 @@
               },
               {
                 "Line": {
-                  "id": 12,
+                  "id": 18,
                   "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 19,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 20,
+                  "start": 8,
+                  "end": 9,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 21,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 22,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 23,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 24,
+                  "start": 12,
                   "end": 1,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 13,
+            "next_entity_id": 25,
             "next_constraint_id": 1
           }
         }
@@ -467,6 +671,104 @@
           "through_all": false,
           "symmetric": false,
           "reverse": false
+        }
+      }
+    },
+    {
+      "id": 18,
+      "name": "Spannbohrung_und_Kupplung_Einfuehrfasen",
+      "suppressed": false,
+      "kind": {
+        "Chamfer": {
+          "edge_ids": [
+            1,
+            4,
+            44
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                -42.5,
+                0.0,
+                -5.204748951433396e-15
+              ],
+              "length_mm": 267.0353755551324,
+              "is_circular": true,
+              "radius_mm": 42.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -42.5,
+                -1.0000000116860974e-07,
+                -42.5
+              ],
+              "bbox_max": [
+                42.5,
+                1.0000000116860974e-07,
+                42.5
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -26.0,
+                0.0,
+                -3.1840817637818772e-15
+              ],
+              "length_mm": 163.3628179866692,
+              "is_circular": true,
+              "radius_mm": 26.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -26.0,
+                -1.0000000116860974e-07,
+                -26.0
+              ],
+              "bbox_max": [
+                26.0,
+                1.0000000116860974e-07,
+                26.0
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -20.0,
+                49.0,
+                -2.4492935992912173e-15
+              ],
+              "length_mm": 125.66370614359172,
+              "is_circular": true,
+              "radius_mm": 20.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -20.0,
+                49.0,
+                -20.0
+              ],
+              "bbox_max": [
+                20.0,
+                49.0,
+                20.0
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "distance_mm": 0.6
         }
       }
     },
@@ -702,7 +1004,7 @@
       "kind": {
         "ExtrudeCut": {
           "sketch_id": 12,
-          "depth_mm": 39.0,
+          "depth_mm": 38.2,
           "through_all": false,
           "symmetric": false,
           "reverse": true
@@ -809,8 +1111,56 @@
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
-  "parameter_bindings": [],
+  "parameters": [
+    {
+      "name": "Spannbohrung_D",
+      "expr": "40.0",
+      "unit": "mm",
+      "comment": "Nennspanndurchmesser \u00d840 H6"
+    },
+    {
+      "name": "Gesamthoehe_L",
+      "expr": "49.0",
+      "unit": "mm",
+      "comment": "Katalog-Baulaenge TOPG 65"
+    },
+    {
+      "name": "Kegelwinkel_deg",
+      "expr": "6.8428",
+      "unit": "deg",
+      "comment": "TOPlus 6-Kant Pyramiden-Halbwinkel"
+    },
+    {
+      "name": "Eckenabflachung_C",
+      "expr": "2.65",
+      "unit": "mm",
+      "comment": "Eckenfreischnitt 6x Sechskant gegen Kerbspitzen"
+    },
+    {
+      "name": "Gummischlitz_Tiefe",
+      "expr": "38.2",
+      "unit": "mm",
+      "comment": "Tiefe Vulkanisationsschlitze (2,30 mm Stahlbruecke ueber D60)"
+    },
+    {
+      "name": "Einfuehrfase_C",
+      "expr": "0.6",
+      "unit": "mm",
+      "comment": "Einfuehrfasen Spannbohrung & Zugkupplung (vor Schlitzen gedreht)"
+    }
+  ],
+  "parameter_bindings": [
+    {
+      "feature_id": 13,
+      "field": "depth_mm",
+      "expr": "Gummischlitz_Tiefe"
+    },
+    {
+      "feature_id": 18,
+      "field": "distance_mm",
+      "expr": "Einfuehrfase_C"
+    }
+  ],
   "standard_plane_visibility": [
     true,
     false,
@@ -819,7 +1169,7 @@
     true,
     false
   ],
-  "next_id": 18,
+  "next_id": 19,
   "pmi_datums": [
     {
       "letter": "A",
@@ -832,13 +1182,13 @@
       "symbol": "Runout",
       "tolerance_mm": 0.005,
       "datum": "A",
-      "note": "Spannbohrung Ø40 H6 glatt (SE) zu 6x TOPlus Pyramidenflanken"
+      "note": "Spannbohrung \u00d840 H6 glatt (SE) zu 6x TOPlus Pyramidenflanken"
     },
     {
       "symbol": "Cylindricity",
       "tolerance_mm": 0.004,
       "datum": "",
-      "note": "Zylinderform Spannbohrung Ø40 H6"
+      "note": "Zylinderform Spannbohrung \u00d840 H6"
     }
   ]
 }

@@ -5,7 +5,7 @@
   "features": [
     {
       "id": 1,
-      "name": "Skizze1 (Grundflansch Ø110)",
+      "name": "Skizze1 (Grundflansch \u00d8110)",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -56,7 +56,7 @@
     },
     {
       "id": 3,
-      "name": "Skizze2 (Spannnabe Ø64)",
+      "name": "Skizze2 (Spannnabe \u00d864)",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -107,7 +107,7 @@
     },
     {
       "id": 5,
-      "name": "Skizze3 (Mitnehmernut)",
+      "name": "Skizze3 (Mitnehmernuten 2x180\u00b0)",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -127,10 +127,20 @@
                   "height": 18.0,
                   "construction": false
                 }
+              },
+              {
+                "Rectangle": {
+                  "id": 2,
+                  "cx": 0.0,
+                  "cy": -29.0,
+                  "width": 12.0,
+                  "height": 18.0,
+                  "construction": false
+                }
               }
             ],
             "constraints": [],
-            "next_entity_id": 2,
+            "next_entity_id": 3,
             "next_constraint_id": 1
           }
         }
@@ -138,7 +148,7 @@
     },
     {
       "id": 6,
-      "name": "Schnitt1 (Mitnehmernut)",
+      "name": "Schnitt1 (Mitnehmernuten 2x180\u00b0)",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
@@ -152,7 +162,7 @@
     },
     {
       "id": 7,
-      "name": "Skizze4 (Zentralbohrung Ø34)",
+      "name": "Skizze4 (Zentralbohrung \u00d834)",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -204,7 +214,7 @@
     },
     {
       "id": 9,
-      "name": "Lochkreis1 (6× M10, TK Ø88)",
+      "name": "Lochkreis1 (6\u00d7 M10, TK \u00d888)",
       "suppressed": false,
       "kind": {
         "CircularHolePattern": {
@@ -224,13 +234,169 @@
     },
     {
       "id": 10,
-      "name": "Verrundung1 (R1,0 mm)",
+      "name": "Verrundung1 (Nabenkehle R2,0 mm)",
       "suppressed": false,
       "kind": {
         "Fillet": {
-          "edge_ids": [],
-          "edge_signatures": [],
-          "radius_mm": 1.0
+          "edge_ids": [
+            13
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                -32.0,
+                18.0,
+                -3.918869928272537e-15
+              ],
+              "length_mm": 201.06192982974676,
+              "is_circular": true,
+              "radius_mm": 32.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -32.0,
+                18.0,
+                -32.0
+              ],
+              "bbox_max": [
+                32.0,
+                18.0,
+                32.0
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "radius_mm": 2.0
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "Entgratfase1 (C0,8 mm Flansch & Bohrung)",
+      "suppressed": false,
+      "kind": {
+        "Chamfer": {
+          "edge_ids": [
+            2,
+            12,
+            35,
+            42
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                -55.0,
+                18.0,
+                -6.735557292171729e-15
+              ],
+              "length_mm": 345.57519189487726,
+              "is_circular": true,
+              "radius_mm": 55.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -55.0,
+                18.0,
+                -55.0
+              ],
+              "bbox_max": [
+                55.0,
+                18.0,
+                55.0
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -55.0,
+                0.0,
+                -6.735557292171729e-15
+              ],
+              "length_mm": 345.57519189487726,
+              "is_circular": true,
+              "radius_mm": 55.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -55.0,
+                -1.0000000116860974e-07,
+                -55.0
+              ],
+              "bbox_max": [
+                55.0,
+                1.0000000116860974e-07,
+                55.0
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -17.0,
+                0.0,
+                2.0818996229250058e-15
+              ],
+              "length_mm": 106.81415022205297,
+              "is_circular": true,
+              "radius_mm": 17.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                0.0,
+                -1.0
+              ],
+              "bbox_min": [
+                -17.0,
+                -1.0000000116860974e-07,
+                -17.0
+              ],
+              "bbox_max": [
+                17.0,
+                1.0000000116860974e-07,
+                17.0
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -17.0,
+                46.0,
+                2.0818996229250058e-15
+              ],
+              "length_mm": 106.81415022205297,
+              "is_circular": true,
+              "radius_mm": 17.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                0.0,
+                -1.0
+              ],
+              "bbox_min": [
+                -17.0,
+                46.0,
+                -17.0
+              ],
+              "bbox_max": [
+                17.0,
+                46.0,
+                17.0
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "distance_mm": 0.8
         }
       }
     }
@@ -265,9 +431,15 @@
     },
     {
       "name": "Verrundung_R",
-      "expr": "1.0",
+      "expr": "2.0",
       "unit": "mm",
-      "comment": "Kantenverrundung"
+      "comment": "Spannungsabbau-Kehlradius Flansch-Nabe"
+    },
+    {
+      "name": "Fase_C",
+      "expr": "0.8",
+      "unit": "mm",
+      "comment": "Entgratfase Aussenkanten und Zentralbohrung"
     }
   ],
   "parameter_bindings": [
@@ -305,6 +477,11 @@
       "feature_id": 10,
       "field": "radius_mm",
       "expr": "Verrundung_R"
+    },
+    {
+      "feature_id": 11,
+      "field": "distance_mm",
+      "expr": "Fase_C"
     }
   ],
   "standard_plane_visibility": [
@@ -315,5 +492,43 @@
     true,
     false
   ],
-  "next_id": 11
+  "next_id": 12,
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 95.0,
+      "y_mm": 150.0
+    },
+    {
+      "letter": "B",
+      "x_mm": 95.0,
+      "y_mm": 135.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.005,
+      "datum": "",
+      "note": "Flansch-Anlageflaeche Planseite Y=0 mm (Bezug A)"
+    },
+    {
+      "symbol": "Cylindricity",
+      "tolerance_mm": 0.005,
+      "datum": "",
+      "note": "Zentralbohrung \u00d834 H7 (Innenzylinder)"
+    },
+    {
+      "symbol": "Runout",
+      "tolerance_mm": 0.008,
+      "datum": "A",
+      "note": "Spannnabe \u00d864 h6 Aussenzylinder zu Bezug A"
+    },
+    {
+      "symbol": "Runout",
+      "tolerance_mm": 0.01,
+      "datum": "A",
+      "note": "Grundflansch \u00d8110 h6 Aussenzylinder zu Bezug A"
+    }
+  ]
 }

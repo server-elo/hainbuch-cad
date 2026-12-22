@@ -277,7 +277,26 @@
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Kolben_OD",
+      "expr": "90.0",
+      "unit": "mm",
+      "comment": "Fuehrungszylinder Ø90 f7"
+    },
+    {
+      "name": "Bajonett_D",
+      "expr": "58.0",
+      "unit": "mm",
+      "comment": "TOPG 65 Zugkupplungsbund Ø58"
+    },
+    {
+      "name": "Durchgang_ID",
+      "expr": "66.0",
+      "unit": "mm",
+      "comment": "Stangendurchlass Ø66"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -287,5 +306,38 @@
     true,
     false
   ],
-  "next_id": 3
+  "next_id": 3,
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 90.0,
+      "y_mm": 145.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.045,
+      "datum": "A",
+      "note": "Fuehrungszylinder Ø90 f7 schwimmend (H8/f7)"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.015,
+      "datum": "A",
+      "note": "Durchgangsbohrung Ø66 H8"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.01,
+      "datum": "A",
+      "note": "TOPG 65 Bajonett-Kupplungsbund Ø58"
+    },
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.01,
+      "datum": "",
+      "note": "Stirnanlage Zugrohr Y=0 mm"
+    }
+  ]
 }

@@ -92,7 +92,7 @@
                 "Point": {
                   "id": 9,
                   "x": 40.975,
-                  "y": 49.0,
+                  "y": 49.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -101,7 +101,7 @@
                 "Point": {
                   "id": 10,
                   "x": 39.2,
-                  "y": 50.8,
+                  "y": 51.3,
                   "fixed": false,
                   "construction": false
                 }
@@ -109,8 +109,8 @@
               {
                 "Point": {
                   "id": 11,
-                  "x": 37.0,
-                  "y": 50.8,
+                  "x": 25.0,
+                  "y": 51.3,
                   "fixed": false,
                   "construction": false
                 }
@@ -118,8 +118,8 @@
               {
                 "Point": {
                   "id": 12,
-                  "x": 37.0,
-                  "y": 55.0,
+                  "x": 25.0,
+                  "y": 58.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -127,8 +127,8 @@
               {
                 "Point": {
                   "id": 13,
-                  "x": 39.0,
-                  "y": 55.0,
+                  "x": 29.0,
+                  "y": 58.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -136,8 +136,8 @@
               {
                 "Point": {
                   "id": 14,
-                  "x": 39.0,
-                  "y": 58.2,
+                  "x": 29.0,
+                  "y": 62.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -145,8 +145,8 @@
               {
                 "Point": {
                   "id": 15,
-                  "x": 38.2,
-                  "y": 59.0,
+                  "x": 21.0,
+                  "y": 62.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -154,8 +154,8 @@
               {
                 "Point": {
                   "id": 16,
-                  "x": 34.815,
-                  "y": 59.0,
+                  "x": 21.0,
+                  "y": 51.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -164,7 +164,7 @@
                 "Point": {
                   "id": 17,
                   "x": 34.015,
-                  "y": 58.2,
+                  "y": 51.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -436,7 +436,7 @@
                 "Point": {
                   "id": 4,
                   "x": 5.5,
-                  "y": 49.525,
+                  "y": 45.525,
                   "fixed": false,
                   "construction": false
                 }
@@ -445,7 +445,7 @@
                 "Point": {
                   "id": 5,
                   "x": 3.025,
-                  "y": 52.0,
+                  "y": 48.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -454,7 +454,7 @@
                 "Point": {
                   "id": 6,
                   "x": -3.025,
-                  "y": 52.0,
+                  "y": 48.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -463,7 +463,7 @@
                 "Point": {
                   "id": 7,
                   "x": -5.5,
-                  "y": 49.525,
+                  "y": 45.525,
                   "fixed": false,
                   "construction": false
                 }
@@ -934,7 +934,32 @@
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Kolben_OD",
+      "expr": "81.95",
+      "unit": "mm",
+      "comment": "Fuehrungszylinder Ø82 f7 schwimmend"
+    },
+    {
+      "name": "Anschlag_ID",
+      "expr": "68.03",
+      "unit": "mm",
+      "comment": "Anschlagscheiben-Sitz Ø68 H7"
+    },
+    {
+      "name": "Bajonett_D",
+      "expr": "58.0",
+      "unit": "mm",
+      "comment": "TOPG 65 Zugkupplungsbund Ø58"
+    },
+    {
+      "name": "Zugrohr_Gewinde",
+      "expr": "68.0",
+      "unit": "mm",
+      "comment": "Zugrohr-Adaptergewinde M68x2 DIN 76"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -956,19 +981,19 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Fuehrungszylinder \u00d882 f7 schwimmend (H8/f7)"
+      "note": "Fuehrungszylinder Ø82 f7 schwimmend (H8/f7)"
     },
     {
       "symbol": "Concentricity",
       "tolerance_mm": 0.015,
       "datum": "A",
-      "note": "Anschlagbohrung \u00d868 H7 (BQ=\u00d866 frei)"
+      "note": "Anschlagbohrung Ø68 H7 (BQ=Ø66 frei)"
     },
     {
-      "symbol": "Perpendicularity",
+      "symbol": "Concentricity",
       "tolerance_mm": 0.01,
       "datum": "A",
-      "note": "Kupplungs-Rohbund \u00d878 (nach TOPG 65 anzupassen)"
+      "note": "TOPG 65 Bajonett-Kupplungsbund Ø58 (fertigbearbeitet)"
     },
     {
       "symbol": "Flatness",

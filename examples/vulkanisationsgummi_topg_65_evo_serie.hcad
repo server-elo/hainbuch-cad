@@ -37,8 +37,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 54.5,
-                  "y": 38.0,
+                  "x": 54.4,
+                  "y": 37.4,
                   "fixed": false,
                   "construction": false
                 }
@@ -47,7 +47,7 @@
                 "Point": {
                   "id": 4,
                   "x": 21.0,
-                  "y": 38.0,
+                  "y": 37.4,
                   "fixed": false,
                   "construction": false
                 }
@@ -104,13 +104,113 @@
           "reverse": false
         }
       }
+    },
+    {
+      "id": 3,
+      "name": "Formkanten_Einfuehrfase_0_4",
+      "suppressed": false,
+      "kind": {
+        "Chamfer": {
+          "edge_ids": [
+            9,
+            10
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                37.70000076293945,
+                37.400001525878906,
+                -2.700000047683716
+              ],
+              "length_mm": 33.4,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "Line",
+              "tangent": [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              "bbox_min": [
+                21.0,
+                37.400001525878906,
+                -2.700000047683716
+              ],
+              "bbox_max": [
+                54.400001525878906,
+                37.400001525878906,
+                -2.6999998092651367
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                37.70000076293945,
+                37.400001525878906,
+                2.700000047683716
+              ],
+              "length_mm": 33.4,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "Line",
+              "tangent": [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              "bbox_min": [
+                21.0,
+                37.400001525878906,
+                2.6999998092651367
+              ],
+              "bbox_max": [
+                54.400001525878906,
+                37.400001525878906,
+                2.700000047683716
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "distance_mm": 0.4
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
-  "parameter_bindings": [],
+  "parameters": [
+    {
+      "name": "Stegbreite",
+      "expr": "5.4",
+      "unit": "mm",
+      "comment": "Elastomersteg Breite im 6 mm Vulkanisationsschlitz"
+    },
+    {
+      "name": "Steghoehe",
+      "expr": "37.4",
+      "unit": "mm",
+      "comment": "Hoehe Elastomersteg (0,3 mm Boden- / 0,5 mm Stirnspiel)"
+    },
+    {
+      "name": "Fase_C",
+      "expr": "0.4",
+      "unit": "mm",
+      "comment": "Formkanten-Einfuehrfase NBR 70 Shore A"
+    }
+  ],
+  "parameter_bindings": [
+    {
+      "feature_id": 2,
+      "field": "depth_mm",
+      "expr": "Stegbreite"
+    },
+    {
+      "feature_id": 3,
+      "field": "distance_mm",
+      "expr": "Fase_C"
+    }
+  ],
   "standard_plane_visibility": [
     true,
     false,
@@ -119,7 +219,7 @@
     true,
     false
   ],
-  "next_id": 3,
+  "next_id": 4,
   "pmi_datums": [
     {
       "letter": "A",

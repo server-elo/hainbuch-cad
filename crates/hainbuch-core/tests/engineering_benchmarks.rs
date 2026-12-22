@@ -5100,3 +5100,450 @@ fn bench35_v17_1_numerical_integrity_and_correctness_audit() {
     let b1 = cmd_doc.rebuild_incremental(&mut warm_cache, 0.2);
     assert!((b1.mass_props.volume_mm3 - b0.mass_props.volume_mm3).abs() < 1e-6);
 }
+
+/// Benchmark 36: Full Multi-Physics Engineering Verification of all TOPlus mini 65 Clamping Chucks
+/// (`10000747`, `EVO PRO`, `EVO SERIE` 8-Component Assembly, and `ISO 702`) across:
+/// - Adaptive OCCT B-Rep GProp precision (`Eps = 1e-6`)
+/// - ISO 21940-11 2-Plane Dynamic Balancing (`G 0.4` across all rotating parts)
+/// - ISO 1101 PMI-GD&T + ISO 14253-1 Guard Band (100% PASS, 0 NOT_VERIFIED)
+/// - B-Rep Wall Thickness, Clamping Operating Envelope, 4-DOF Rotordynamics, KSS-CFD
+/// - Assembly 0-Collision / 0-DOF Kinematics, 360-deg Elastic Tolerance Scan & Multi-Body CalculiX.
+#[test]
+fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
+    use hainbuch_core::clamping::{analyze_clamping_system, infer_clamping_config_from_part};
+    use hainbuch_core::engineering::{
+        EngineeringScenario, ForceN, LengthMm, Rpm, TemperatureDeltaK, TorqueNm,
+        VerificationVerdict,
+    };
+    use hainbuch_core::evidence::EngineeringEvidenceGraph;
+    use hainbuch_core::metrology::{BalancingAxis, Iso1940Grade};
+    use hainbuch_core::openfoam::{
+        compute_kss_windage_analysis_strict, infer_openfoam_config_from_part,
+    };
+    use hainbuch_core::rotordynamics::{compute_campbell_diagram, CampbellConfig, CampbellStatus};
+    use hainbuch_core::tolerance_scan::{
+        export_assembly_calculix_inp, infer_scan_params_from_assembly, run_assembly_tolerance_scan,
+        validate_calculix_inp, CalculixExportConfig,
+    };
+    use std::path::PathBuf;
+
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    if !examples_dir.is_dir() {
+        return;
+    }
+
+    // 1. Verify every rotating TOPlus mini 65 component & ISO 702 chuck achieves PASS + ISO 21940-11 G 0.4
+    let rotating_parts: &[(&str, f64, Iso1940Grade)] = &[
+        (
+            "futterkoerper_toplus_mini_65_ap140_10000747.hcad",
+            6_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "futterkoerper_toplus_mini_65_evo_pro.hcad",
+            8_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "spindelflansch_ap140_evo_serie.hcad",
+            7_500.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "futterkoerper_vorderteil_toplus_65_evo_serie.hcad",
+            7_500.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "futterkoerper_toplus_mini_65_evo_serie.hcad",
+            7_500.0,
+            Iso1940Grade::G0_4,
+        ),
+        ("spannkopf_topg_65_se_d40.hcad", 6_000.0, Iso1940Grade::G0_4),
+        (
+            "spannkopf_topg_65_evo_6loch_d40.hcad",
+            8_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "zugkolben_toplus_65_axzug.hcad",
+            6_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "zugkolben_toplus_65_evo_ti6al4v.hcad",
+            8_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "zugkolben_toplus_65_evo_serie.hcad",
+            7_500.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "anschlagscheibe_toplus_65_bg_m12.hcad",
+            6_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "anschlagscheibe_toplus_65_evo_serie.hcad",
+            7_500.0,
+            Iso1940Grade::G0_4,
+        ),
+        (
+            "toplus_65_spannfutter_iso702.hcad",
+            6_000.0,
+            Iso1940Grade::G0_4,
+        ),
+        ("spannflansch_dn110.hcad", 6_000.0, Iso1940Grade::G0_4),
+    ];
+
+    for &(file_name, rpm, grade) in rotating_parts {
+        let path = examples_dir.join(file_name);
+        let doc = PartDocument::load_from_file(&path)
+            .unwrap_or_else(|e| panic!("Failed to load {file_name}: {e}"));
+        let spec = EngineeringSpec {
+            balancing_rpm: Some(rpm),
+            target_balancing_grade: Some(grade),
+            min_wall_thickness_mm: 1.5,
+            verify_pmi_gdt: true,
+            require_zero_slivers: true,
+            require_watertight_mesh: true,
+            ..EngineeringSpec::default()
+        };
+        let rep = verify_part_engineering(&doc, &spec, 0.25);
+        assert_eq!(
+            rep.verdict,
+            CheckStatus::Pass,
+            "{file_name} failed verification ({}P/{}F/{}NV): {:?}",
+            rep.passed_count,
+            rep.failed_count,
+            rep.not_verified_count,
+            rep.remediation_hints
+        );
+        assert_eq!(rep.failed_count, 0, "{file_name} must have 0 failures");
+        assert_eq!(
+            rep.not_verified_count, 0,
+            "{file_name} must have 0 NOT_VERIFIED checks: {:?}",
+            rep.remediation_hints
+        );
+        let bal = rep
+            .balancing_report
+            .as_ref()
+            .unwrap_or_else(|| panic!("{file_name} missing balancing_report"));
+        assert!(
+            bal.passed
+                && bal.g_value_mm_s <= grade.max_mm_s()
+                && bal.dynamic_g_value_mm_s <= grade.max_mm_s(),
+            "{file_name} failed 2-plane balancing: G_stat={:.4}, G_dyn={:.4} vs {}",
+            bal.g_value_mm_s,
+            bal.dynamic_g_value_mm_s,
+            grade.label()
+        );
+        if file_name.starts_with("spannkopf_topg_65_") {
+            let build = doc.rebuild(0.25);
+            let wt = hainbuch_core::wall_thickness::analyze_wall_thickness(&build.mesh, 1.5);
+            assert!(
+                wt.min_thickness_mm >= 2.0 && wt.thin_region_count == 0,
+                "{file_name} must have corner-relieved walls >= 2.0 mm (got min={:.2} mm, regions={})",
+                wt.min_thickness_mm,
+                wt.thin_region_count
+            );
+        }
+    }
+
+    // 1b. Non-rotating example parts (bracket & vulcanized rubber inserts):
+    //     zero failures, zero NOT_VERIFIED PMI-GD&T, zero slivers, watertight B-Rep.
+    for file_name in [
+        "haltewinkel_m8.hcad",
+        "vulkanisationsgummi_topg_65.hcad",
+        "vulkanisationsgummi_topg_65_evo_serie.hcad",
+    ] {
+        let path = examples_dir.join(file_name);
+        let doc = PartDocument::load_from_file(&path)
+            .unwrap_or_else(|e| panic!("Failed to load {file_name}: {e}"));
+        let spec = EngineeringSpec {
+            balancing_rpm: None,
+            target_balancing_grade: None,
+            min_wall_thickness_mm: 1.5,
+            verify_pmi_gdt: true,
+            require_zero_slivers: true,
+            require_watertight_mesh: true,
+            ..EngineeringSpec::default()
+        };
+        let rep = verify_part_engineering(&doc, &spec, 0.25);
+        assert_eq!(
+            rep.verdict,
+            CheckStatus::Pass,
+            "{file_name} failed verification ({}P/{}F/{}NV): {:?}",
+            rep.passed_count,
+            rep.failed_count,
+            rep.not_verified_count,
+            rep.remediation_hints
+        );
+        assert_eq!(rep.failed_count, 0, "{file_name} must have 0 failures");
+        assert_eq!(
+            rep.not_verified_count, 0,
+            "{file_name} must have 0 NOT_VERIFIED checks: {:?}",
+            rep.remediation_hints
+        );
+    }
+
+    // 2. Full Multi-Physics Verification (Wall Thickness, Clamping Envelope, 4-DOF Rotordynamics,
+    //    Strict KSS-CFD & Evidence Graph Certificate) on all 3 primary TOPlus mini 65 chuck bodies.
+    let multiphysics_bodies: &[(&str, f64, f64)] = &[
+        (
+            "futterkoerper_toplus_mini_65_ap140_10000747.hcad",
+            6_000.0,
+            7_000.0,
+        ),
+        (
+            "futterkoerper_toplus_mini_65_evo_pro.hcad",
+            8_000.0,
+            9_000.0,
+        ),
+        (
+            "futterkoerper_vorderteil_toplus_65_evo_serie.hcad",
+            7_500.0,
+            8_500.0,
+        ),
+    ];
+
+    for &(file_name, op_rpm, max_rpm) in multiphysics_bodies {
+        let doc = PartDocument::load_from_file(&examples_dir.join(file_name)).unwrap();
+        let build = doc.rebuild(0.25);
+        assert!(
+            build.diagnostics.is_empty(),
+            "{file_name} rebuild diagnostics: {:?}",
+            build.diagnostics
+        );
+        let solid = build.solid.as_ref().expect("valid chuck solid");
+        let inertia = solid.inertia_tensor();
+
+        // 2a. Nonlinear Clamping Operating Envelope (40 kN draw force, Ø40 42CrMo4 bar)
+        let mut clamp_cfg = infer_clamping_config_from_part(&doc, &build);
+        clamp_cfg.axial_draw_force_n = 40_000.0;
+        clamp_cfg.cone_half_angle_deg = 6.8428;
+        clamp_cfg.operating_rpm = op_rpm;
+        clamp_cfg.manufacturer_max_rpm = Some(max_rpm);
+        clamp_cfg.max_rpm = max_rpm + 1_000.0;
+        clamp_cfg.workpiece_od_mm = 40.0;
+        clamp_cfg.workpiece_id_mm = 0.0;
+        clamp_cfg.workpiece_material = MaterialKind::AlloySteel42CrMo4;
+        let clamp_rep = analyze_clamping_system(&clamp_cfg)
+            .unwrap_or_else(|e| panic!("{file_name} clamping failed: {e}"));
+        assert!(
+            clamp_rep.operating_envelope.has_valid_window
+                && clamp_rep.operating_point.grip_safety_factor >= 1.5
+                && clamp_rep.operating_point.crush_safety_factor >= 1.5,
+            "{file_name} clamping envelope failed: valid={}, grip_sf={:.2}, crush_sf={:.2}",
+            clamp_rep.operating_envelope.has_valid_window,
+            clamp_rep.operating_point.grip_safety_factor,
+            clamp_rep.operating_point.crush_safety_factor
+        );
+
+        // 2b. 4-DOF Coupled Anisotropic Gyroscopic Rotordynamics (Campbell Diagram)
+        let campbell_cfg = CampbellConfig {
+            operating_rpm: op_rpm,
+            max_rpm: (op_rpm * 2.5).max(16_000.0),
+            spin_axis: BalancingAxis::Y,
+            ..CampbellConfig::default()
+        };
+        let camp = compute_campbell_diagram(
+            &build.mass_props,
+            &inertia,
+            doc.material.density_g_cm3(),
+            &campbell_cfg,
+        );
+        assert_eq!(
+            camp.status,
+            CampbellStatus::Pass,
+            "{file_name} rotordynamics failed @ {op_rpm} rpm: {}",
+            camp.summary_de
+        );
+
+        // 2c. Strict OpenFOAM KSS-CFD Hydraulic & Windage Energy Conservation
+        let mut cfd_cfg = infer_openfoam_config_from_part(&doc, Some(&build));
+        cfd_cfg.spindle_rpm = op_rpm;
+        cfd_cfg.supply_pressure_bar = 40.0;
+        let cfd_rep = compute_kss_windage_analysis_strict(&cfd_cfg)
+            .unwrap_or_else(|e| panic!("{file_name} strict CFD failed: {e}"));
+        assert!(
+            cfd_rep.conservation_passed
+                && cfd_rep.energy_balance_error_rel < 1e-6
+                && cfd_rep.jet_velocity_m_s > 40.0
+                && !cfd_rep.used_fallback_defaults,
+            "{file_name} KSS-CFD failed: v={:.1} m/s, err={:.2e}",
+            cfd_rep.jet_velocity_m_s,
+            cfd_rep.energy_balance_error_rel
+        );
+
+        // 2d. Engineering Evidence Graph Integrity, B-Rep Wall Thickness & Zero Solver Errors
+        // Run full B-Rep ray-cast wall thickness + Evidence Graph on the 2-piece EVO SERIE body
+        // (and analytical clamping + rotordynamics + CFD + full verify_part_engineering on all 3).
+        if file_name == "futterkoerper_vorderteil_toplus_65_evo_serie.hcad" {
+            let scenario = EngineeringScenario {
+                operating_rpm: Rpm(op_rpm),
+                manufacturer_max_rpm: Some(Rpm(max_rpm)),
+                delta_temp_k: TemperatureDeltaK(15.0),
+                axial_draw_force: ForceN(40_000.0),
+                cutting_torque: TorqueNm(110.0),
+                axial_cutting_force: ForceN(2_000.0),
+                workpiece_od: LengthMm(40.0),
+                workpiece_id: LengthMm(0.0),
+                workpiece_material: MaterialKind::AlloySteel42CrMo4,
+                min_wall: LengthMm(1.5),
+                ..EngineeringScenario::default()
+            };
+            let graph = EngineeringEvidenceGraph::build(&doc, &build, &scenario);
+            assert!(
+                graph.verify_certificate_integrity(),
+                "{file_name} evidence graph SHA-256 certificate failed"
+            );
+            for (nid, node) in &graph.nodes {
+                assert_ne!(
+                    node.solver_verdict,
+                    VerificationVerdict::SolverError,
+                    "{file_name} node {nid} reported SolverError: {}",
+                    node.summary_de
+                );
+            }
+            let wt = &graph
+                .artifacts
+                .wall_thickness
+                .as_ref()
+                .expect("wall_thickness artifact")
+                .result;
+            assert!(
+                wt.area_coverage_pct >= 80.0
+                    && wt.p05_thickness_mm.is_finite()
+                    && wt.p05_thickness_mm >= 2.5,
+                "{file_name} structural wall thickness failed: p05={:.2} mm, min={:.2} mm, cov={:.1}%",
+                wt.p05_thickness_mm,
+                wt.min_thickness_mm,
+                wt.area_coverage_pct
+            );
+            eprintln!(
+                "[MULTIPHYSICS] {file_name} @ {op_rpm:.0} rpm: wall(min={:.2}, p05={:.2}, mean={:.2}, cov={:.1}%) | clamp(F_r={:.0}N, grip_sf={:.2}, crush_sf={:.2}) | rotor(f1={:.0}Hz, clear={:.1}%) | cfd(v={:.1}m/s, wind={:.1}W)",
+                wt.min_thickness_mm,
+                wt.p05_thickness_mm,
+                wt.mean_thickness_mm,
+                wt.area_coverage_pct,
+                clamp_rep.operating_point.effective_radial_force_n,
+                clamp_rep.operating_point.grip_safety_factor,
+                clamp_rep.operating_point.crush_safety_factor,
+                camp.static_mode1_hz,
+                camp.verified_clearance_above_op_pct,
+                cfd_rep.jet_velocity_m_s,
+                cfd_rep.windage_power_loss_w
+            );
+        } else {
+            eprintln!(
+                "[MULTIPHYSICS] {file_name} @ {op_rpm:.0} rpm: clamp(F_r={:.0}N, grip_sf={:.2}, crush_sf={:.2}) | rotor(f1={:.0}Hz, clear={:.1}%) | cfd(v={:.1}m/s, wind={:.1}W)",
+                clamp_rep.operating_point.effective_radial_force_n,
+                clamp_rep.operating_point.grip_safety_factor,
+                clamp_rep.operating_point.crush_safety_factor,
+                camp.static_mode1_hz,
+                camp.verified_clearance_above_op_pct,
+                cfd_rep.jet_velocity_m_s,
+                cfd_rep.windage_power_loss_w
+            );
+        }
+    }
+
+    // 3. All 3 Complete TOPlus mini 65 Assemblies: 0 Collisions, 0 DOF, Elastic Scan & Multi-Body CalculiX
+    let assemblies: &[(&str, usize, f64)] = &[
+        ("hainbuch_toplus_mini_65_ap140_10000747.hcasm", 7, 6_000.0),
+        ("hainbuch_toplus_mini_65_evo_pro.hcasm", 7, 8_000.0),
+        ("hainbuch_toplus_mini_65_evo_serie.hcasm", 8, 7_500.0),
+    ];
+
+    for &(asm_file, expected_comps, op_rpm) in assemblies {
+        let asm = AssemblyDocument::load_from_file(&examples_dir.join(asm_file))
+            .unwrap_or_else(|e| panic!("Failed to load {asm_file}: {e}"));
+        assert_eq!(
+            asm.components.len(),
+            expected_comps,
+            "{asm_file} expected {expected_comps} components"
+        );
+        let build = asm.solve_and_build(0.35);
+        assert!(
+            build.diagnostics.is_empty(),
+            "{asm_file} build diagnostics: {:?}",
+            build.diagnostics
+        );
+        let interferences: Vec<_> = build
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .collect();
+        assert_eq!(
+            interferences.len(),
+            0,
+            "{asm_file} must have 0 physical interferences: {:?}",
+            interferences
+        );
+        assert_eq!(
+            build.total_remaining_dof, 0,
+            "{asm_file} must be fully constrained (0 DOF)"
+        );
+        // Combined rotating assembly center-of-gravity concentricity (< 2.0 um transverse offset!)
+        let cg_r_um = build.center_of_gravity_mm[0].hypot(build.center_of_gravity_mm[2]) * 1000.0;
+        assert!(
+            cg_r_um < 2.0,
+            "{asm_file} combined assembly CG radial offset too large: {cg_r_um:.3} um"
+        );
+
+        // 360-degree Elastic Tolerance Scan & VDI 2230 Bolt Joint Verification
+        let (mut lc, specs) = infer_scan_params_from_assembly(&asm, Some(&build));
+        lc.spindle_rpm = op_rpm;
+        let scan = run_assembly_tolerance_scan(&asm.name, &lc, &specs, 64);
+        eprintln!(
+            "[ASSEMBLY] {asm_file}: comps={}, mass={:.3} kg, interferences={}, min_clear={:?} mm, dof={}, cg_r={:.4} um, F_rad={:.0} N, bolt_sf={:.1}, cone={:.1}%, p99_runout={:.2} um",
+            asm.components.len(),
+            build.total_mass_grams * 1e-3,
+            interferences.len(),
+            build.min_clearance_mm,
+            build.total_remaining_dof,
+            cg_r_um,
+            scan.effective_radial_clamping_force_n,
+            scan.bolt_lift_off_safety_factor,
+            scan.cone_contact_bearing_pct,
+            scan.elastic_p99_runout_um
+        );
+        assert!(
+            scan.effective_radial_clamping_force_n > 50_000.0
+                && scan.bolt_lift_off_safety_factor > 5.0
+                && scan.cone_contact_bearing_pct > 80.0,
+            "{asm_file} tolerance scan failed: F_rad={:.0} N, bolt_sf={:.2}, cone={:.1}%",
+            scan.effective_radial_clamping_force_n,
+            scan.bolt_lift_off_safety_factor,
+            scan.cone_contact_bearing_pct
+        );
+
+        // Multi-Body CalculiX Contact Deck Export & Strict Validator on complete 8-comp EVO SERIE
+        if asm_file == "hainbuch_toplus_mini_65_evo_serie.hcasm" {
+            let inp_path = temp_bench_file("inp");
+            let ccx_cfg = CalculixExportConfig {
+                grid_resolution: 5,
+                ..CalculixExportConfig::default()
+            };
+            let ccx_rep = export_assembly_calculix_inp(&asm, &lc, &ccx_cfg, &inp_path)
+                .expect("export 8-comp EVO SERIE multi-body CalculiX .inp");
+            let inp_txt = std::fs::read_to_string(&inp_path).expect("read CalculiX .inp");
+            let _ = std::fs::remove_file(&inp_path);
+            let errs = validate_calculix_inp(&inp_txt);
+            assert!(
+                errs.is_empty(),
+                "8-comp EVO SERIE CalculiX deck failed strict validator: {:?}",
+                errs
+            );
+            assert!(
+                ccx_rep.contact_pairs_count >= 1 && ccx_rep.bolt_pretension_sections >= 6,
+                "8-comp EVO SERIE CalculiX deck expected contacts & bolts, got pairs={}, bolts={}",
+                ccx_rep.contact_pairs_count,
+                ccx_rep.bolt_pretension_sections
+            );
+        }
+    }
+}

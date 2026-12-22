@@ -5564,13 +5564,20 @@ impl AgentSession {
         let density = self.doc.material.density_g_cm3();
         let stock_mass_g = stock_vol * 1e-3 * density;
 
-        // Deduplicate detected cylindrical bores / cylindrical surfaces
+        // Deduplicate coaxial cylindrical surfaces and distinguish true bores (>= 190° wrap)
+        // from partial concave fillets (e.g. 90° L-bracket fillets or 180° slot ends).
         struct CylCluster {
             face_ids: Vec<u32>,
             center: [f64; 3],
+            axis_origin: [f64; 3],
             axis: [f64; 3],
             radius_mm: f64,
+            min_s: f64,
+            max_s: f64,
+            total_area_mm2: f64,
+            is_internal: bool,
             depth_mm: f64,
+            sweep_deg: f64,
             is_likely_bore: bool,
         }
         let mut cyls: Vec<CylCluster> = Vec::new();
@@ -5593,34 +5600,107 @@ impl AgentSession {
             let ax_len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
                 .sqrt()
                 .max(1e-9);
-            let axis = [ax[0] / ax_len, ax[1] / ax_len, ax[2] / ax_len];
-            let span_x = (f.bbox_max[0] - f.bbox_min[0]).abs() as f64;
-            let span_y = (f.bbox_max[1] - f.bbox_min[1]).abs() as f64;
-            let span_z = (f.bbox_max[2] - f.bbox_min[2]).abs() as f64;
-            let depth =
-                (span_x * axis[0].abs() + span_y * axis[1].abs() + span_z * axis[2].abs()).max(0.1);
-            let is_likely_bore = f.is_internal && f.radius_mm >= min_fillet_mm;
+            let mut axis = [ax[0] / ax_len, ax[1] / ax_len, ax[2] / ax_len];
+            // Canonicalize axis sign so coaxial opposite-sign faces project consistently.
+            if axis[0] < -1e-6
+                || (axis[0].abs() <= 1e-6 && axis[1] < -1e-6)
+                || (axis[0].abs() <= 1e-6 && axis[1].abs() <= 1e-6 && axis[2] < 0.0)
+            {
+                axis = [-axis[0], -axis[1], -axis[2]];
+            }
+            let ao = [
+                f.axis_origin[0] as f64,
+                f.axis_origin[1] as f64,
+                f.axis_origin[2] as f64,
+            ];
+            let axis_origin = if ao.iter().all(|v| v.is_finite()) {
+                ao
+            } else {
+                [cx, cy, cz]
+            };
+            let mut s_min = f64::INFINITY;
+            let mut s_max = f64::NEG_INFINITY;
+            for ix in 0..2 {
+                let x = if ix == 0 {
+                    f.bbox_min[0]
+                } else {
+                    f.bbox_max[0]
+                } as f64;
+                for iy in 0..2 {
+                    let y = if iy == 0 {
+                        f.bbox_min[1]
+                    } else {
+                        f.bbox_max[1]
+                    } as f64;
+                    for iz in 0..2 {
+                        let z = if iz == 0 {
+                            f.bbox_min[2]
+                        } else {
+                            f.bbox_max[2]
+                        } as f64;
+                        let s = x * axis[0] + y * axis[1] + z * axis[2];
+                        s_min = s_min.min(s);
+                        s_max = s_max.max(s);
+                    }
+                }
+            }
+            let face_area = if f.area_mm2.is_finite() && f.area_mm2 > 0.0 {
+                f.area_mm2
+            } else {
+                0.0
+            };
 
             if let Some(ex) = cyls.iter_mut().find(|c| {
-                let dc = ((c.center[0] - cx).powi(2)
-                    + (c.center[1] - cy).powi(2)
-                    + (c.center[2] - cz).powi(2))
-                .sqrt();
+                if c.is_internal != f.is_internal || (c.radius_mm - f.radius_mm).abs() >= 0.25 {
+                    return false;
+                }
                 let dot = (c.axis[0] * axis[0] + c.axis[1] * axis[1] + c.axis[2] * axis[2]).abs();
-                dc < 1.5 && dot > 0.96 && (c.radius_mm - f.radius_mm).abs() < 0.25
+                if dot <= 0.96 {
+                    return false;
+                }
+                let dv = [
+                    axis_origin[0] - c.axis_origin[0],
+                    axis_origin[1] - c.axis_origin[1],
+                    axis_origin[2] - c.axis_origin[2],
+                ];
+                let along = dv[0] * c.axis[0] + dv[1] * c.axis[1] + dv[2] * c.axis[2];
+                let perp_sq = (dv[0] - along * c.axis[0]).powi(2)
+                    + (dv[1] - along * c.axis[1]).powi(2)
+                    + (dv[2] - along * c.axis[2]).powi(2);
+                let axial_overlap = s_min <= c.max_s + 1.5 && s_max >= c.min_s - 1.5;
+                perp_sq.sqrt() < 0.75 && axial_overlap
             }) {
                 ex.face_ids.push(f.id);
-                ex.depth_mm = ex.depth_mm.max(depth);
+                ex.min_s = ex.min_s.min(s_min);
+                ex.max_s = ex.max_s.max(s_max);
+                ex.total_area_mm2 += face_area;
             } else {
                 cyls.push(CylCluster {
                     face_ids: vec![f.id],
                     center: [cx, cy, cz],
+                    axis_origin,
                     axis,
                     radius_mm: f.radius_mm,
-                    depth_mm: depth,
-                    is_likely_bore,
+                    min_s: s_min,
+                    max_s: s_max,
+                    total_area_mm2: face_area,
+                    is_internal: f.is_internal,
+                    depth_mm: (s_max - s_min).max(0.1),
+                    sweep_deg: 0.0,
+                    is_likely_bore: false,
                 });
             }
+        }
+        for c in &mut cyls {
+            c.depth_mm = (c.max_s - c.min_s).max(0.1);
+            let denom = (c.radius_mm * c.depth_mm).max(1e-9);
+            c.sweep_deg = (c.total_area_mm2 / denom)
+                .clamp(0.0, 2.0 * std::f64::consts::PI)
+                .to_degrees();
+            // A true drilled/turned bore wraps > 190° around its axis (allowing slotted/cross-drilled bores),
+            // whereas concave corner fillets (90°) and half-round slot ends (180°) do not.
+            c.is_likely_bore =
+                c.is_internal && c.radius_mm >= min_fillet_mm && c.sweep_deg >= 190.0;
         }
 
         let mut risk_flags: Vec<Value> = Vec::new();
@@ -5799,6 +5879,7 @@ impl AgentSession {
                 "diameter_mm": dia,
                 "depth_mm": c.depth_mm,
                 "depth_to_diameter_ratio": aspect,
+                "sweep_deg": c.sweep_deg,
                 "axis": c.axis,
                 "center_mm": c.center,
                 "is_likely_bore": c.is_likely_bore,

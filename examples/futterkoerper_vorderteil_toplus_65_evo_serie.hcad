@@ -1482,12 +1482,69 @@
           "modeled_thread_3d": false
         }
       }
+    },
+    {
+      "id": 27,
+      "name": "EVO_KSS_Hochdruck_Spuelkanaele_6xD4_0_LK114",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 114.0,
+          "hole_dia_mm": 4.0,
+          "count": 6,
+          "start_angle_deg": 15.0,
+          "depth_mm": 73.5,
+          "through_all": false
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Vorderteil_OD",
+      "expr": "165.0",
+      "unit": "mm",
+      "comment": "Flansch-Aussendurchmesser Vorderteil"
+    },
+    {
+      "name": "Vorderteil_L",
+      "expr": "73.0",
+      "unit": "mm",
+      "comment": "Bauhoehe Futterkoerper-Vorderteil"
+    },
+    {
+      "name": "Zentrier_Zapfen",
+      "expr": "124.0",
+      "unit": "mm",
+      "comment": "Zentrierzapfen Ø124 g5"
+    },
+    {
+      "name": "Kegel_SW",
+      "expr": "99.8",
+      "unit": "mm",
+      "comment": "TOPlus 6-Kant-Pyramide SW99,8 / 6,8428 deg"
+    },
+    {
+      "name": "KSS_LK",
+      "expr": "114.0",
+      "unit": "mm",
+      "comment": "6x Ø4,0 Hochdruck-KSS-Spuelkanaele (aligned mit Spindelflansch)"
+    },
+    {
+      "name": "Max_RPM",
+      "expr": "7500",
+      "unit": "rpm",
+      "comment": "Zulaessige Betriebsdrehzahl (G 0.4)"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -1514,13 +1571,13 @@
       "symbol": "Runout",
       "tolerance_mm": 0.002,
       "datum": "A-B",
-      "note": "TOPlus 6-Kant-Kegel zu \u00d8124 g5 (Ra 0,2, \u00b10,5', eine Aufspannung!)"
+      "note": "TOPlus 6-Kant-Kegel zu Ø124 g5 (Ra 0,2, ±0,5', eine Aufspannung!)"
     },
     {
       "symbol": "Concentricity",
       "tolerance_mm": 0.004,
       "datum": "A-B",
-      "note": "Frontanschlag-Zentriersitz \u00d8129 f6"
+      "note": "Frontanschlag-Zentriersitz Ø129 f6"
     },
     {
       "symbol": "Flatness",
@@ -1532,8 +1589,8 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend)"
+      "note": "Zugkolben-Zylinder Ø82 H8 (schwimmend)"
     }
   ],
-  "next_id": 27
+  "next_id": 28
 }

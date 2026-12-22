@@ -332,13 +332,232 @@
           "reverse": true
         }
       }
+    },
+    {
+      "id": 6,
+      "name": "Spuelbohrungen_Entgratfase_0_5",
+      "suppressed": false,
+      "kind": {
+        "Chamfer": {
+          "edge_ids": [
+            2,
+            3,
+            5,
+            8,
+            10,
+            14
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                -17.5,
+                0.0,
+                22.516700744628906
+              ],
+              "length_mm": 28.274333882308138,
+              "is_circular": true,
+              "radius_mm": 4.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -17.5,
+                -1.0000000116860974e-07,
+                18.016700744628906
+              ],
+              "bbox_max": [
+                -8.5,
+                1.0000000116860974e-07,
+                27.016700744628906
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                21.5,
+                0.0,
+                -5.510910704284357e-16
+              ],
+              "length_mm": 28.274333882308138,
+              "is_circular": true,
+              "radius_mm": 4.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                21.5,
+                -1.0000000116860974e-07,
+                -4.5
+              ],
+              "bbox_max": [
+                30.5,
+                1.0000000116860974e-07,
+                4.5
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -17.5,
+                0.0,
+                -22.516700744628906
+              ],
+              "length_mm": 28.274333882308138,
+              "is_circular": true,
+              "radius_mm": 4.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -17.5,
+                -1.0000000116860974e-07,
+                -27.016700744628906
+              ],
+              "bbox_max": [
+                -8.5,
+                1.0000000116860974e-07,
+                -18.016700744628906
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -17.5,
+                8.5,
+                22.516700744628906
+              ],
+              "length_mm": 28.274333882308138,
+              "is_circular": true,
+              "radius_mm": 4.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -17.5,
+                8.5,
+                18.016700744628906
+              ],
+              "bbox_max": [
+                -8.5,
+                8.5,
+                27.016700744628906
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                21.5,
+                8.5,
+                -5.510910704284357e-16
+              ],
+              "length_mm": 28.274333882308138,
+              "is_circular": true,
+              "radius_mm": 4.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                21.5,
+                8.5,
+                -4.5
+              ],
+              "bbox_max": [
+                30.5,
+                8.5,
+                4.5
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                -17.5,
+                8.5,
+                -22.516700744628906
+              ],
+              "length_mm": 28.274333882308138,
+              "is_circular": true,
+              "radius_mm": 4.5,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246468525851679e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -17.5,
+                8.5,
+                -27.016700744628906
+              ],
+              "bbox_max": [
+                -8.5,
+                8.5,
+                -18.016700744628906
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "distance_mm": 0.5
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
-  "parameter_bindings": [],
+  "parameters": [
+    {
+      "name": "Aussendurchmesser_D",
+      "expr": "76.0",
+      "unit": "mm",
+      "comment": "Passdurchmesser Anschlagscheibe"
+    },
+    {
+      "name": "Planbund_D",
+      "expr": "36.0",
+      "unit": "mm",
+      "comment": "Plananschlagbund E=54 mm"
+    },
+    {
+      "name": "Scheibendicke_H",
+      "expr": "10.0",
+      "unit": "mm",
+      "comment": "Gesamthoehe inkl. Planbund"
+    },
+    {
+      "name": "Spuel_Lochkreis_D",
+      "expr": "52.0",
+      "unit": "mm",
+      "comment": "Lochkreis 3x KSS-Spuelbohrungen"
+    },
+    {
+      "name": "Entgratfase_C",
+      "expr": "0.5",
+      "unit": "mm",
+      "comment": "Entgratfase Spuelbohrungen"
+    }
+  ],
+  "parameter_bindings": [
+    {
+      "feature_id": 6,
+      "field": "distance_mm",
+      "expr": "Entgratfase_C"
+    }
+  ],
   "standard_plane_visibility": [
     true,
     false,
@@ -347,7 +566,7 @@
     true,
     false
   ],
-  "next_id": 6,
+  "next_id": 7,
   "pmi_datums": [
     {
       "letter": "A",
@@ -366,7 +585,7 @@
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.01,
       "datum": "A",
-      "note": "Anschlaggewinde BG=M12 rechtwinklig zur Plananlage"
+      "note": "Gewindebohrung BG=M12 (\u00d810.2) rechtwinklig zu A"
     }
   ]
 }

@@ -2002,7 +2002,7 @@
         "Sketch": {
           "plane": {
             "base": "Back",
-            "offset_mm": 81.8,
+            "offset_mm": 81.7735,
             "angle_deg": 0.0
           },
           "sketch": {
@@ -2032,10 +2032,145 @@
       "kind": {
         "ExtrudeCut": {
           "sketch_id": 34,
-          "depth_mm": 3.0,
+          "depth_mm": 4.0,
           "through_all": false,
           "symmetric": false,
           "reverse": false
+        }
+      }
+    },
+    {
+      "id": 38,
+      "name": "EVO_Leichtbautaschen_6xD16_LK134",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 134.0,
+          "hole_dia_mm": 16.0,
+          "count": 6,
+          "start_angle_deg": 30.0,
+          "depth_mm": 30.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 39,
+      "name": "EVO_Innen_Leichtbau_6xD11_LK88",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 88.0,
+          "hole_dia_mm": 11.0,
+          "count": 6,
+          "start_angle_deg": 30.0,
+          "depth_mm": 18.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 40,
+      "name": "EVO_KSS_Hochdruck_Spuelkanaele_6xD4_5_LK114",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 114.0,
+          "hole_dia_mm": 4.5,
+          "count": 6,
+          "start_angle_deg": 15.0,
+          "depth_mm": 106.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 41,
+      "name": "Wuchtbohrung_ISO1940_Auto",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": -80.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 56.1888,
+          "diameter_mm": 10.1383,
+          "depth_mm": 38.0,
+          "through_all": false,
+          "counterbore_dia_mm": 12.0,
+          "counterbore_depth_mm": 10.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 42,
+      "name": "Feinwuchtung_Ebene1_ISO21940_1",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 22.2313,
+          "y_mm": -61.08,
+          "diameter_mm": 4.5,
+          "depth_mm": 1.1511,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 43,
+      "name": "Feinwuchtung_Ebene1_ISO21940_2",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -22.2313,
+          "y_mm": -61.08,
+          "diameter_mm": 4.5,
+          "depth_mm": 1.1511,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
         }
       }
     },
@@ -2143,96 +2278,49 @@
           "emboss": false
         }
       }
-    },
-    {
-      "id": 38,
-      "name": "EVO_Leichtbautaschen_6xD18_LK136",
-      "suppressed": false,
-      "kind": {
-        "CircularHolePattern": {
-          "plane": {
-            "base": "Top",
-            "offset_mm": 5.0,
-            "angle_deg": 0.0
-          },
-          "bolt_circle_dia_mm": 136.0,
-          "hole_dia_mm": 18.0,
-          "count": 6,
-          "start_angle_deg": 30.0,
-          "depth_mm": 39.0,
-          "through_all": false
-        }
-      }
-    },
-    {
-      "id": 39,
-      "name": "EVO_Innen_Leichtbau_6xD12_LK85",
-      "suppressed": false,
-      "kind": {
-        "CircularHolePattern": {
-          "plane": {
-            "base": "Top",
-            "offset_mm": 5.0,
-            "angle_deg": 0.0
-          },
-          "bolt_circle_dia_mm": 85.0,
-          "hole_dia_mm": 12.0,
-          "count": 6,
-          "start_angle_deg": 30.0,
-          "depth_mm": 18.0,
-          "through_all": false
-        }
-      }
-    },
-    {
-      "id": 40,
-      "name": "EVO_KSS_Hochdruck_Spuelkanaele_6xD4_5",
-      "suppressed": false,
-      "kind": {
-        "CircularHolePattern": {
-          "plane": {
-            "base": "Top",
-            "offset_mm": 5.0,
-            "angle_deg": 0.0
-          },
-          "bolt_circle_dia_mm": 108.0,
-          "hole_dia_mm": 4.5,
-          "count": 6,
-          "start_angle_deg": 30.0,
-          "depth_mm": 106.0,
-          "through_all": false
-        }
-      }
-    },
-    {
-      "id": 41,
-      "name": "Wuchtbohrung_ISO1940_Auto",
-      "suppressed": false,
-      "kind": {
-        "HoleWizard": {
-          "plane": {
-            "base": "Top",
-            "offset_mm": 0.0,
-            "angle_deg": 0.0
-          },
-          "x_mm": -64.34290608718396,
-          "y_mm": -0.9554769781770226,
-          "diameter_mm": 12.0,
-          "depth_mm": 21.28366554017568,
-          "through_all": false,
-          "counterbore_dia_mm": 0.0,
-          "counterbore_depth_mm": 0.0,
-          "countersink_dia_mm": 0.0,
-          "countersink_angle_deg": 90.0,
-          "modeled_thread_3d": false
-        }
-      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Futter_OD",
+      "expr": "165.0",
+      "unit": "mm",
+      "comment": "Aussendurchmesser Futterkoerper EVO PRO"
+    },
+    {
+      "name": "Futter_L",
+      "expr": "111.0",
+      "unit": "mm",
+      "comment": "Gesamtlaenge Futterkoerper"
+    },
+    {
+      "name": "Spindel_AP",
+      "expr": "140.0",
+      "unit": "mm",
+      "comment": "Spindelaufnahme AP140 Ø140 H6"
+    },
+    {
+      "name": "Zugkolben_ID",
+      "expr": "92.0",
+      "unit": "mm",
+      "comment": "Zugkolben-Fuehrungsbohrung Ø92 H8 (schwimmend)"
+    },
+    {
+      "name": "KSS_LK",
+      "expr": "114.0",
+      "unit": "mm",
+      "comment": "6x Ø4,5 Hochdruck-KSS-Spuelkanaele (kollisionsfrei @ 15 deg, Wand >= 3,1 mm)"
+    },
+    {
+      "name": "Max_RPM",
+      "expr": "8000",
+      "unit": "rpm",
+      "comment": "Zulaessige Betriebsdrehzahl (ISO 21940-11 2-Ebenen G 0.4)"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -2257,25 +2345,31 @@
   "pmi_gdt": [
     {
       "symbol": "Runout",
-      "tolerance_mm": 0.01,
+      "tolerance_mm": 0.005,
       "datum": "A-B",
-      "note": "TOPlus 6-Kant-Pyramidenaufnahme (Rundlauf <= 0,010 mm)"
+      "note": "TOPlus 6-Kant-Pyramidenaufnahme EVO PRO (Rundlauf <= 0,005 mm)"
     },
     {
       "symbol": "Concentricity",
-      "tolerance_mm": 0.008,
+      "tolerance_mm": 0.005,
       "datum": "A-B",
-      "note": "Frontanschlag-Zentriersitz \u00d8129 f7"
+      "note": "Frontanschlag-Zentriersitz Ø129 f7"
+    },
+    {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.005,
+      "datum": "A",
+      "note": "Spindelaufnahme Zentrierbohrung AP140 Ø140 H6"
     },
     {
       "symbol": "Perpendicularity",
-      "tolerance_mm": 0.005,
+      "tolerance_mm": 0.003,
       "datum": "A",
-      "note": "Spindel-Anlageflaeche AP140 \u00d8140 H6"
+      "note": "Spindel-Anlageflaeche AP140 Ø140 H6"
     },
     {
       "symbol": "Flatness",
-      "tolerance_mm": 0.005,
+      "tolerance_mm": 0.003,
       "datum": "",
       "note": "Anlageflaeche Frontanschlag Y=111 mm"
     },
@@ -2283,20 +2377,8 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "F\u00fchrungsspiel Zugkolben (Hinterf\u00fchrung) [Doppelpassung gel\u00f6st: 8.000 \u2192 45.000 \u00b5m, Ersparnis ~16 %]"
-    },
-    {
-      "symbol": "ProfileSurface",
-      "tolerance_mm": 0.5,
-      "datum": "A",
-      "note": "Freistiche / R\u00fcckseiten-Taschen [Angst-Toleranz aufgeweitet: 0.050 \u2192 0.500 mm, Ersparnis ~15 %]"
-    },
-    {
-      "symbol": "Position",
-      "tolerance_mm": 0.3,
-      "datum": "A",
-      "note": "Schlitzbreite / Elastomer-Steg [Angst-Toleranz aufgeweitet: 0.050 \u2192 0.300 mm, Ersparnis ~12 %]"
+      "note": "Zugkolben-Fuehrungsbohrung Ø92 H8 (schwimmend H8/f7, keine Doppelpassung)"
     }
   ],
-  "next_id": 42
+  "next_id": 44
 }

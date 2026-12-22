@@ -1260,12 +1260,69 @@
           "modeled_thread_3d": false
         }
       }
+    },
+    {
+      "id": 19,
+      "name": "EVO_KSS_Durchgang_6xD4_0_LK114",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 114.0,
+          "hole_dia_mm": 4.0,
+          "count": 6,
+          "start_angle_deg": 15.0,
+          "depth_mm": 37.5,
+          "through_all": false
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Flansch_OD",
+      "expr": "165.0",
+      "unit": "mm",
+      "comment": "Aussendurchmesser Spindelflansch AP140"
+    },
+    {
+      "name": "Flansch_H",
+      "expr": "42.0",
+      "unit": "mm",
+      "comment": "Bauhoehe Spindelflansch"
+    },
+    {
+      "name": "Spindel_AP",
+      "expr": "140.0",
+      "unit": "mm",
+      "comment": "Spindelaufnahme DIN 55026 / AP140 H5"
+    },
+    {
+      "name": "Zentrier_D",
+      "expr": "124.0",
+      "unit": "mm",
+      "comment": "Futter-Zentrieraufnahme Ø124 H5"
+    },
+    {
+      "name": "KSS_LK",
+      "expr": "114.0",
+      "unit": "mm",
+      "comment": "6x Ø4,0 Hochdruck-KSS-Durchgangskanaele"
+    },
+    {
+      "name": "Max_RPM",
+      "expr": "7500",
+      "unit": "rpm",
+      "comment": "Zulaessige Betriebsdrehzahl (G 0.4)"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -1292,7 +1349,7 @@
       "symbol": "Runout",
       "tolerance_mm": 0.002,
       "datum": "A",
-      "note": "Futter-Zentrieraufnahme \u00d8124 H5 zu AP140 \u00d8140 H5 (Ra 0,2)"
+      "note": "Futter-Zentrieraufnahme Ø124 H5 zu AP140 Ø140 H5 (Ra 0,2)"
     },
     {
       "symbol": "Perpendicularity",
@@ -1304,8 +1361,8 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend, keine Doppelpassung)"
+      "note": "Zugkolben-Zylinder Ø82 H8 (schwimmend, keine Doppelpassung)"
     }
   ],
-  "next_id": 19
+  "next_id": 20
 }

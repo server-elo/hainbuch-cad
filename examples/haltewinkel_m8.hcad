@@ -163,13 +163,227 @@
           "modeled_thread_3d": false
         }
       }
+    },
+    {
+      "id": 8,
+      "name": "Innenkehle R4 (Spannungsabbau)",
+      "suppressed": false,
+      "kind": {
+        "Fillet": {
+          "edge_ids": [
+            23
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                0.0,
+                12.0,
+                13.0
+              ],
+              "length_mm": 80.0,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "Line",
+              "tangent": [
+                1.0,
+                0.0,
+                -0.0
+              ],
+              "bbox_min": [
+                -40.000003814697266,
+                11.999995231628418,
+                12.999995231628418
+              ],
+              "bbox_max": [
+                40.000003814697266,
+                12.000004768371582,
+                13.000004768371582
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "radius_mm": 4.0
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Entgratfase C0,8 mm",
+      "suppressed": false,
+      "kind": {
+        "Chamfer": {
+          "edge_ids": [
+            9,
+            17,
+            24
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                0.0,
+                12.0,
+                -25.0
+              ],
+              "length_mm": 80.0,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "Line",
+              "tangent": [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              "bbox_min": [
+                -40.0,
+                12.0,
+                -25.0
+              ],
+              "bbox_max": [
+                40.0,
+                12.0,
+                -25.0
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                0.0,
+                55.0,
+                13.0
+              ],
+              "length_mm": 80.0,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "Line",
+              "tangent": [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              "bbox_min": [
+                -40.0,
+                55.0,
+                13.0
+              ],
+              "bbox_max": [
+                40.0,
+                55.0,
+                13.0
+              ],
+              "adjacent_normals": []
+            },
+            {
+              "midpoint": [
+                0.0,
+                55.0,
+                25.0
+              ],
+              "length_mm": 80.0,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "Line",
+              "tangent": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "bbox_min": [
+                -40.0,
+                55.0,
+                25.0
+              ],
+              "bbox_max": [
+                40.0,
+                55.0,
+                25.0
+              ],
+              "adjacent_normals": []
+            }
+          ],
+          "distance_mm": 0.8
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
-  "parameter_bindings": [],
+  "parameters": [
+    {
+      "name": "Breite",
+      "expr": "80.0",
+      "unit": "mm",
+      "comment": "Gesamtbreite Haltewinkel"
+    },
+    {
+      "name": "Tiefe",
+      "expr": "50.0",
+      "unit": "mm",
+      "comment": "Tiefe Grundplatte"
+    },
+    {
+      "name": "Schenkel_H",
+      "expr": "55.0",
+      "unit": "mm",
+      "comment": "Hoehe Vertikalschenkel"
+    },
+    {
+      "name": "Wandstaerke",
+      "expr": "12.0",
+      "unit": "mm",
+      "comment": "Platten- und Schenkelstaerke"
+    },
+    {
+      "name": "Innenradius_R",
+      "expr": "4.0",
+      "unit": "mm",
+      "comment": "Spannungsabbau-Kehlradius L-Innenkante"
+    },
+    {
+      "name": "Fase_C",
+      "expr": "0.8",
+      "unit": "mm",
+      "comment": "Entgratfase Aussenkanten"
+    },
+    {
+      "name": "Bohrung_M8_D",
+      "expr": "8.4",
+      "unit": "mm",
+      "comment": "Durchgangsbohrung M8 nach DIN EN 20273"
+    }
+  ],
+  "parameter_bindings": [
+    {
+      "feature_id": 2,
+      "field": "depth_mm",
+      "expr": "Wandstaerke"
+    },
+    {
+      "feature_id": 4,
+      "field": "depth_mm",
+      "expr": "Schenkel_H"
+    },
+    {
+      "feature_id": 5,
+      "field": "diameter_mm",
+      "expr": "Bohrung_M8_D"
+    },
+    {
+      "feature_id": 6,
+      "field": "diameter_mm",
+      "expr": "Bohrung_M8_D"
+    },
+    {
+      "feature_id": 8,
+      "field": "radius_mm",
+      "expr": "Innenradius_R"
+    },
+    {
+      "feature_id": 9,
+      "field": "distance_mm",
+      "expr": "Fase_C"
+    }
+  ],
   "standard_plane_visibility": [
     true,
     false,
@@ -178,5 +392,32 @@
     true,
     false
   ],
-  "next_id": 8
+  "next_id": 10,
+  "pmi_datums": [
+    {
+      "letter": "A",
+      "x_mm": 90.0,
+      "y_mm": 150.0
+    }
+  ],
+  "pmi_gdt": [
+    {
+      "symbol": "Flatness",
+      "tolerance_mm": 0.05,
+      "datum": "",
+      "note": "Grundplatte Auflageflaeche Y=0 mm (Bezug A)"
+    },
+    {
+      "symbol": "Perpendicularity",
+      "tolerance_mm": 0.05,
+      "datum": "A",
+      "note": "Vertikalschenkel Anschraubflaeche rechtwinklig zu A"
+    },
+    {
+      "symbol": "Cylindricity",
+      "tolerance_mm": 0.03,
+      "datum": "",
+      "note": "Gewindebohrung M8 Schenkel (Kernloch \u00d86.8)"
+    }
+  ]
 }

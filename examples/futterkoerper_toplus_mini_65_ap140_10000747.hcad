@@ -1866,7 +1866,7 @@
         "Sketch": {
           "plane": {
             "base": "Back",
-            "offset_mm": 81.8,
+            "offset_mm": 81.7791,
             "angle_deg": 0.0
           },
           "sketch": {
@@ -1896,7 +1896,7 @@
       "kind": {
         "ExtrudeCut": {
           "sketch_id": 34,
-          "depth_mm": 3.0,
+          "depth_mm": 4.0,
           "through_all": false,
           "symmetric": false,
           "reverse": false
@@ -1914,7 +1914,7 @@
             "centroid": [
               -0.17063174,
               44.957317,
-              1.4841642e-8
+              1.4841642e-08
             ],
             "normal": [
               -0.0,
@@ -2015,17 +2015,68 @@
       "kind": {
         "HoleWizard": {
           "plane": {
-            "base": "Top",
-            "offset_mm": 0.0,
+            "base": "Right",
+            "offset_mm": -80.0,
             "angle_deg": 0.0
           },
-          "x_mm": -64.34233758548535,
-          "y_mm": -0.9930226761960916,
-          "diameter_mm": 12.0,
-          "depth_mm": 21.28477921726175,
+          "x_mm": 0.0,
+          "y_mm": 56.1881,
+          "diameter_mm": 10.1385,
+          "depth_mm": 38.0,
+          "through_all": false,
+          "counterbore_dia_mm": 12.0,
+          "counterbore_depth_mm": 10.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 39,
+      "name": "Feinwuchtung_Ebene1_ISO21940_1",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 22.2313,
+          "y_mm": -61.08,
+          "diameter_mm": 4.5,
+          "depth_mm": 1.139,
           "through_all": false,
           "counterbore_dia_mm": 0.0,
           "counterbore_depth_mm": 0.0,
+          "thread_designation": null,
+          "countersink_dia_mm": 0.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 40,
+      "name": "Feinwuchtung_Ebene1_ISO21940_2",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": -22.2313,
+          "y_mm": -61.08,
+          "diameter_mm": 4.5,
+          "depth_mm": 1.139,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": null,
           "countersink_dia_mm": 0.0,
           "countersink_angle_deg": 90.0,
           "modeled_thread_3d": false
@@ -2036,7 +2087,38 @@
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Futter_OD",
+      "expr": "165.0",
+      "unit": "mm",
+      "comment": "Aussendurchmesser Futterkoerper"
+    },
+    {
+      "name": "Futter_L",
+      "expr": "111.0",
+      "unit": "mm",
+      "comment": "Gesamtlaenge Futterkoerper"
+    },
+    {
+      "name": "Spindel_AP",
+      "expr": "140.0",
+      "unit": "mm",
+      "comment": "Spindelaufnahme AP140 Ø140 H6"
+    },
+    {
+      "name": "Zugkolben_ID",
+      "expr": "92.0",
+      "unit": "mm",
+      "comment": "Zugkolben-Fuehrungsbohrung Ø92 H8 (schwimmend)"
+    },
+    {
+      "name": "Max_RPM",
+      "expr": "6000",
+      "unit": "rpm",
+      "comment": "Zulaessige Betriebsdrehzahl (ISO 21940-11 2-Ebenen G 0.4)"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -2072,6 +2154,12 @@
       "note": "Frontanschlag-Zentriersitz Ø129 f7"
     },
     {
+      "symbol": "Concentricity",
+      "tolerance_mm": 0.008,
+      "datum": "A",
+      "note": "Spindelaufnahme Zentrierbohrung AP140 Ø140 H6"
+    },
+    {
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.005,
       "datum": "A",
@@ -2087,20 +2175,8 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Führungsspiel Zugkolben (Hinterführung) [Doppelpassung gelöst: 8.000 → 45.000 µm, Ersparnis ~16 %]"
-    },
-    {
-      "symbol": "ProfileSurface",
-      "tolerance_mm": 0.5,
-      "datum": "A",
-      "note": "Freistiche / Rückseiten-Taschen [Angst-Toleranz aufgeweitet: 0.050 → 0.500 mm, Ersparnis ~15 %]"
-    },
-    {
-      "symbol": "Position",
-      "tolerance_mm": 0.3,
-      "datum": "A",
-      "note": "Schlitzbreite / Elastomer-Steg [Angst-Toleranz aufgeweitet: 0.050 → 0.300 mm, Ersparnis ~12 %]"
+      "note": "Zugkolben-Fuehrungsbohrung Ø92 H8 (schwimmend H8/f7, keine Doppelpassung)"
     }
   ],
-  "next_id": 39
+  "next_id": 41
 }

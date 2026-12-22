@@ -1925,12 +1925,63 @@
           "through_all": false
         }
       }
+    },
+    {
+      "id": 31,
+      "name": "EVO_KSS_Hochdruck_Spuelkanaele_6xD4_5_LK114",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 5.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 114.0,
+          "hole_dia_mm": 4.5,
+          "count": 6,
+          "start_angle_deg": 15.0,
+          "depth_mm": 106.5,
+          "through_all": false
+        }
+      }
     }
   ],
   "rollback_count": null,
   "configurations": [],
   "active_configuration": null,
-  "parameters": [],
+  "parameters": [
+    {
+      "name": "Futter_OD",
+      "expr": "165.0",
+      "unit": "mm",
+      "comment": "Aussendurchmesser TOPlus mini 65 EVO SERIE"
+    },
+    {
+      "name": "Futter_L",
+      "expr": "111.0",
+      "unit": "mm",
+      "comment": "Gesamtlaenge Futterkoerper"
+    },
+    {
+      "name": "Zugkolben_ID",
+      "expr": "90.0",
+      "unit": "mm",
+      "comment": "Schwimmende Zugkolbenbohrung Ø90 H8"
+    },
+    {
+      "name": "KSS_LK",
+      "expr": "114.0",
+      "unit": "mm",
+      "comment": "6x Ø4,5 Hochdruck-KSS-Spuelkanaele"
+    },
+    {
+      "name": "Max_RPM",
+      "expr": "7500",
+      "unit": "rpm",
+      "comment": "Zulaessige Betriebsdrehzahl (G 0.4)"
+    }
+  ],
   "parameter_bindings": [],
   "standard_plane_visibility": [
     true,
@@ -1963,13 +2014,13 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.008,
       "datum": "A-B",
-      "note": "Frontanschlag-Zentriersitz \u00d8129 f7"
+      "note": "Frontanschlag-Zentriersitz Ø129 f7"
     },
     {
       "symbol": "Perpendicularity",
       "tolerance_mm": 0.005,
       "datum": "A",
-      "note": "Spindel-Anlageflaeche AP140 \u00d8140 H6"
+      "note": "Spindel-Anlageflaeche AP140 Ø140 H6"
     },
     {
       "symbol": "Flatness",
@@ -1981,8 +2032,8 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Zugkolben-Fuehrungsbohrung \u00d890 H8 (schwimmend H8/f7)"
+      "note": "Zugkolben-Fuehrungsbohrung Ø90 H8 (schwimmend H8/f7)"
     }
   ],
-  "next_id": 31
+  "next_id": 32
 }
