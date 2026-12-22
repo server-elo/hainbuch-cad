@@ -431,6 +431,7 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
     rust::Slice<const double> pts_xyz,
     rust::Slice<const uint32_t> cand_face_ids,
     rust::Slice<const uint32_t> cand_offsets);
+uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape);
 
 struct AssemblyStepPartEntry {
     TopoDS_Shape shape;

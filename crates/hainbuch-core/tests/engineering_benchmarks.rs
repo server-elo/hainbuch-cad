@@ -4521,7 +4521,9 @@ fn bench33_v16_engineering_evidence_graph_and_workholding_loop() {
         EngineeringEvidenceGraph, EvidenceStatus, NODE_BALANCING, NODE_CLAMPING, NODE_MONTE_CARLO,
         NODE_RELEASE_GATE, NODE_ROTORDYNAMICS, NODE_THERMAL, NODE_WALL_THICKNESS,
     };
-    use hainbuch_core::metrology::{inspect_cmm_point_cloud, MetrologyStatus};
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud_on_brep, CmmAlignmentMode, MetrologyStatus,
+    };
     use hainbuch_core::workholding::{
         build_workholding_part_document, optimize_workholding_system, WorkholdingRequirements,
     };
@@ -4619,24 +4621,73 @@ fn bench33_v16_engineering_evidence_graph_and_workholding_loop() {
     assert!(cam.detected_holes.len() >= 6);
     assert!(cam.safety.gouge_warnings.is_empty());
 
-    // 5. Inspect (Post-manufacture CMM point-cloud SO(3) Kabsch/ICP inspection vs nominal CAD)
-    let angle = 6.0_f64.to_radians();
-    let (ca, sa) = (angle.cos(), angle.sin());
-    let step = (build_after.mesh.positions.len() / 48).max(1);
-    let cmm_pts: Vec<[f64; 3]> = build_after
+    // 5. Inspect (Post-manufacture Exact B-Rep CMM 6-DOF SO(3) Kabsch/ICP inspection vs nominal CAD,
+    //    including bolt-hole wall probes so axial rotation around Y is genuinely 6-DOF observable!)
+    let solid_after = build_after.solid.as_ref().expect("verified B-Rep solid");
+    let r_o = best.params.outer_diameter_mm * 0.5;
+    let r_i = best.params.bore_diameter_mm * 0.5;
+    let r_h = best.params.bolt_hole_dia_mm * 0.5;
+    let h_body = best.params.body_length_mm;
+    let r_cap = 0.5 * (r_i + best.params.bolt_circle_dia_mm * 0.5 - r_h - 1.0);
+    let mut nom_cmm_pts: Vec<[f64; 3]> = Vec::new();
+    // Outer cylinder wall (8 azimuthal stations × 2 heights)
+    for k in 0..8 {
+        let a = (k as f64) * std::f64::consts::TAU / 8.0;
+        nom_cmm_pts.push([r_o * a.cos(), h_body * 0.25, r_o * a.sin()]);
+        nom_cmm_pts.push([r_o * a.cos(), h_body * 0.75, r_o * a.sin()]);
+    }
+    // Top and bottom planar end caps (constrain Y translation and X/Z tilt)
+    for k in 0..6 {
+        let a = (k as f64) * std::f64::consts::TAU / 6.0;
+        nom_cmm_pts.push([r_cap * a.cos(), h_body, r_cap * a.sin()]);
+        nom_cmm_pts.push([r_cap * a.cos(), 0.0, r_cap * a.sin()]);
+    }
+    // Bolt-hole cylindrical walls (tangential probes break rotational symmetry and lock Y-spin DOF!)
+    for f in build_after
         .mesh
-        .positions
+        .faces
         .iter()
-        .step_by(step)
-        .take(48)
-        .map(|p| {
-            let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
-            [ca * x + sa * z + 0.4, y - 0.25, -sa * x + ca * z + 0.15]
+        .filter(|f| f.is_cylindrical && f.is_internal && (f.radius_mm - r_h).abs() < 0.25)
+    {
+        let cx = f64::from(f.centroid[0]);
+        let cz = f64::from(f.centroid[2]);
+        let rc = cx.hypot(cz);
+        if rc > 1.0 {
+            let tx = -cz / rc;
+            let tz = cx / rc;
+            nom_cmm_pts.push([cx + r_h * tx, h_body * 0.5, cz + r_h * tz]);
+            nom_cmm_pts.push([cx - r_h * tx, h_body * 0.5, cz - r_h * tz]);
+        }
+    }
+    let ay = 3.0_f64.to_radians();
+    let ax = 1.5_f64.to_radians();
+    let (cy, sy) = (ay.cos(), ay.sin());
+    let (cx_r, sx_r) = (ax.cos(), ax.sin());
+    let cmm_pts: Vec<[f64; 3]> = nom_cmm_pts
+        .iter()
+        .map(|&[x, y, z]| {
+            let y1 = cx_r * y - sx_r * z;
+            let z1 = sx_r * y + cx_r * z;
+            [cy * x + sy * z1 + 0.4, y1 - 0.25, -sy * x + cy * z1 + 0.15]
         })
         .collect();
-    let cmm = inspect_cmm_point_cloud(&build_after.mesh, &cmm_pts, 0.15, true, 30);
-    assert_eq!(cmm.status, MetrologyStatus::Pass);
-    assert!(cmm.rms_deviation_um < 50.0);
+    let cmm = inspect_cmm_point_cloud_on_brep(
+        solid_after,
+        &build_after.mesh,
+        &cmm_pts,
+        0.15,
+        &CmmAlignmentMode::BestFitIcp,
+        30,
+        1.0,
+    );
+    assert_eq!(cmm.status, MetrologyStatus::Pass, "{:?}", cmm);
+    assert_eq!(cmm.observable_dof, 6);
+    assert!(cmm.all_points_globally_certified);
+    assert!(
+        cmm.rms_deviation_um < 5.0,
+        "Exact B-Rep 6-DOF CMM RMS too high: {:.3} um",
+        cmm.rms_deviation_um
+    );
 }
 
 #[test]
@@ -5580,6 +5631,7 @@ fn bench37_deep_refinement_12_regression_gates() {
         grid_resolution: 6,
         num_elements: elems,
         num_dofs: elems * 3,
+        characteristic_h_mm: None,
         max_displacement_mm: disp,
         strain_energy_mj: energy,
         max_von_mises_mpa: 100.0,
@@ -6442,5 +6494,561 @@ N_SPINDLE_FIX, 1, 3
             interfering.is_empty(),
             "{fname} has unexpected interferences after merging upgraded Spannkopf + 11.1 mm rubber mates: {interfering:?}"
         );
+    }
+}
+
+/// Permanent 12-Gate Regression Suite for V17.3 Deep Audit:
+///  1. P0: Strict CMM ExactBRep projection without silent mesh fallback + per-point provenance
+///  2. P0: Full cryptographic SHA-256 Artifact Manifest binding `self.artifacts` into certificate
+///  3. P0: Signature-requiring policy BLOCKS release when `hmac_key` is omitted (`SIGNATURE_KEY_MISSING`)
+///  4. P0: Coupled 4-DOF anisotropic rotordynamics never fabricates/duplicates eigenvalues
+///  5. P0: Sturm-certified completeness of rotordynamics critical-speed resonance search
+///  6. P1: Richardson root-finder returns `OrderUnresolved` on unbracketed roots & checks residual
+///  7. P1: Identical 3-grid FEM outputs return `StationaryUnverified` (never `AsymptoticMonotonic`)
+///  8. P1: Global OCCT B-Rep distance search certifies nearest face even with wrong BVH candidates
+///  9. P1: Full ISO 14253-1 CMM GUM uncertainty budget (probe + registration + thermal + geometry)
+/// 10. P1: Append-only hash-chained immutable physical validation history & FAIL->PASS conflict gate
+/// 11. P1: Real OCCT native shape memory, OS process RSS & evicted externally-pinned `Arc` tracking
+/// 12. P1: Independent analytical cross-checks (paired with `independent_validation_lab::val11`)
+#[test]
+fn bench39_v17_3_deep_audit_12_regression_gates() {
+    use hainbuch_core::cache::{
+        cache_clear, cache_set_memory_budget_bytes, cache_stats, process_resident_memory_bytes,
+        rebuild_cached, DEFAULT_CACHE_MEMORY_BUDGET_BYTES,
+    };
+    use hainbuch_core::engineering::{EngineeringScenario, TemperatureDeltaK};
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, ValidationPolicy, NODE_CLAMPING, NODE_MONTE_CARLO,
+    };
+    use hainbuch_core::fem::{
+        compute_richardson_gci, AdaptiveConvergenceStep, FemMesherKind, GciConvergenceStatus,
+    };
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud_on_brep, inspect_cmm_point_cloud_on_brep_with_budget,
+        CmmAlignmentMode, CmmUncertaintyConfig, Iso14253Zone, MetrologyStatus,
+        PointProjectionSource,
+    };
+    use hainbuch_core::rotordynamics::{
+        compute_campbell_diagram, sturm_distinct_real_root_count, CampbellConfig,
+    };
+    use hainbuch_kernel::BrepSolid;
+
+    let mk_step =
+        |elems: usize, h_mm: Option<f64>, disp: f64, energy: f64| AdaptiveConvergenceStep {
+            grid_resolution: 8,
+            num_elements: elems,
+            num_dofs: elems * 3,
+            characteristic_h_mm: h_mm,
+            max_displacement_mm: disp,
+            strain_energy_mj: energy,
+            max_von_mises_mpa: 100.0,
+            probe_von_mises_mpa: Vec::new(),
+            disp_delta_pct: None,
+            energy_delta_pct: None,
+            stress_delta_pct: None,
+            equilibrium_error_rel: 1e-8,
+            elapsed_ms: 1.0,
+        };
+
+    // Gate 6 (P1): Unbracketed Richardson order (p > 25) MUST return OrderUnresolved (never fake p=25!)
+    let gci_unbracketed = compute_richardson_gci(
+        &[
+            mk_step(1_000, Some(4.0), 1.000_000_000, 10.000_000_000),
+            mk_step(2_000, Some(2.0), 0.500_000_000, 5.000_000_000),
+            mk_step(
+                4_000,
+                Some(1.0),
+                0.500_000_000 - 1e-11,
+                5.000_000_000 - 1e-11,
+            ),
+        ],
+        FemMesherKind::ConformalTet10Gmsh,
+    )
+    .expect("unbracketed GCI report");
+    assert_eq!(
+        gci_unbracketed.disp_status,
+        GciConvergenceStatus::OrderUnresolved
+    );
+    assert!(gci_unbracketed.richardson_residual_disp.is_none());
+    assert!(!gci_unbracketed.asymptotic_range_verified);
+
+    // Gate 7 (P1): Identical 3-grid FEM outputs MUST return StationaryUnverified (never AsymptoticMonotonic!)
+    let gci_stag = compute_richardson_gci(
+        &[
+            mk_step(1_000, Some(4.0), 0.250, 4.200),
+            mk_step(2_000, Some(2.0), 0.250, 4.200),
+            mk_step(4_000, Some(1.0), 0.250, 4.200),
+        ],
+        FemMesherKind::ConformalTet4Gmsh,
+    )
+    .expect("stagnant GCI report");
+    assert_eq!(
+        gci_stag.disp_status,
+        GciConvergenceStatus::StationaryUnverified
+    );
+    assert_eq!(
+        gci_stag.energy_status,
+        GciConvergenceStatus::StationaryUnverified
+    );
+    assert!(!gci_stag.asymptotic_range_verified);
+    assert!(!gci_stag.monotonic_convergence);
+    assert_eq!(gci_stag.refinement_ratio_source, "CharacteristicMeshSize");
+
+    // Gate 1 (P0) & Gate 8 (P1): Certified global B-Rep distance search even with WRONG candidate IDs,
+    // plus strict per-point provenance without silent mesh fallback.
+    let plate = BrepSolid::make_box([100.0, 12.0, 80.0], [0.0; 3]).unwrap();
+    let mut perforated = plate;
+    for ix in 0..3 {
+        for iz in 0..3 {
+            let bore = BrepSolid::make_cylinder(
+                4.0,
+                16.0,
+                [20.0 + ix as f64 * 30.0, -2.0, 15.0 + iz as f64 * 25.0],
+                [0.0, 1.0, 0.0],
+            )
+            .unwrap();
+            perforated = perforated.cut(&bore).unwrap();
+        }
+    }
+    let perf_mesh = perforated.tessellate(0.15, 0.35);
+    assert!(
+        perf_mesh.faces.len() >= 15,
+        "multi-bore plate has >=15 faces"
+    );
+    // Point sitting squarely on the wall of bore (x=80, z=65, r=4.0 -> x=84.0, y=6.0, z=65.0)
+    let bore_pt = [84.0, 6.0, 65.0];
+    // Deliberately pass ONLY face #1 (the far side of the plate!) as candidate:
+    // global analytical face-AABB lower-bound certification MUST still find the true bore wall!
+    let wrong_only = vec![vec![1u32]];
+    let exact_proj = perforated.project_points_to_faces(&[bore_pt], &wrong_only);
+    assert_eq!(exact_proj.len(), 1);
+    assert!(exact_proj[0].valid && exact_proj[0].globally_certified);
+    assert!(
+        exact_proj[0].signed_distance_mm.abs() < 1e-5,
+        "Global certified B-Rep projection must find exact bore face despite wrong BVH seed, got {:.6} mm",
+        exact_proj[0].signed_distance_mm
+    );
+
+    let cmm_clean = inspect_cmm_point_cloud_on_brep(
+        &perforated,
+        &perf_mesh,
+        &[
+            bore_pt,
+            [35.0, 12.0, 40.0],
+            [35.0, 0.0, 40.0],
+            [0.0, 6.0, 40.0],
+        ],
+        0.020,
+        &CmmAlignmentMode::FixedNominal,
+        1,
+        0.5,
+    );
+    assert_eq!(cmm_clean.reference_geometry, "ExactBRep");
+    assert_eq!(cmm_clean.exact_brep_point_count, 4);
+    assert_eq!(cmm_clean.mesh_fallback_point_count, 0);
+    assert_eq!(cmm_clean.failed_projection_point_count, 0);
+    assert!(cmm_clean.all_points_globally_certified);
+    assert!(cmm_clean
+        .worst_points
+        .iter()
+        .all(|p| p.projection_source == PointProjectionSource::ExactBRep && p.globally_certified));
+    assert_eq!(cmm_clean.status, MetrologyStatus::Pass);
+
+    // Gate 9 (P1): Complete CMM GUM uncertainty budget (thermal + probe pushes marginal point into Indeterminate)
+    let cmm_therm = inspect_cmm_point_cloud_on_brep_with_budget(
+        &perforated,
+        &perf_mesh,
+        &[
+            [35.0, 12.008, 40.0], // +8 um on ±10 um tolerance
+            [35.0, 12.000, 25.0],
+            [35.0, 0.000, 40.0],
+            [0.0, 6.000, 40.0],
+        ],
+        0.020, // ±10 um
+        &CmmAlignmentMode::FixedNominal,
+        1,
+        CmmUncertaintyConfig {
+            probe_uncertainty_um: 1.0, // 8 + 1 = 9 <= 10 alone would PASS!
+            thermal_delta_k_uncertainty: 2.0,
+            thermal_expansion_per_k: 11.5e-6,
+            characteristic_length_mm: 120.0, // U_therm = 2.76 um -> U_comb = 2.94 um -> 8 + 2.94 = 10.94 > 10!
+            registration_uncertainty_floor_um: 0.0,
+        },
+    );
+    assert!(cmm_therm.combined_uncertainty_um > 2.8);
+    assert_eq!(cmm_therm.decision_zone, Iso14253Zone::Indeterminate);
+    assert_eq!(cmm_therm.status, MetrologyStatus::NotVerified);
+    assert!(!cmm_therm.passed);
+
+    // Gate 4 & Gate 5 (P0): Non-fabricated coupled 4-DOF anisotropic eigenvalues + Sturm resonance proof
+    let rotor_s = BrepSolid::make_cylinder(48.0, 65.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    let r_mp = rotor_s.mass_properties();
+    let r_in = rotor_s.inertia_tensor();
+    let camp = compute_campbell_diagram(
+        &r_mp,
+        &r_in,
+        7.85,
+        &CampbellConfig {
+            operating_rpm: 8_000.0,
+            max_rpm: 24_000.0,
+            bearing_anisotropy_ratio: 0.65,
+            ..CampbellConfig::default()
+        },
+    );
+    assert!(camp.resonance_search_complete);
+    assert!(camp.resonance_residual_max_hz < 0.05);
+    assert!(camp.operating_point.mode1_backward_hz < camp.operating_point.mode1_forward_hz);
+    assert!(camp.operating_point.mode2_backward_hz < camp.operating_point.mode2_forward_hz);
+    // Sturm theorem check on polynomial with a double root (t - 2)^2 (t - 5)(t - 9) = t^4 - 18t^3 + 105t^2 - 236t + 180
+    assert_eq!(
+        sturm_distinct_real_root_count(&[1.0, -18.0, 105.0, -236.0, 180.0], 0.0, 10.0),
+        Some(3)
+    );
+
+    // Gate 2 (P0), Gate 3 (P0) & Gate 10 (P1): Evidence Graph artifact hashing, keyless HMAC block,
+    // and append-only immutable hash-chained physical validation history.
+    let flange = PartDocument::sample_hainbuch_flange();
+    let fbuild = flange.rebuild(0.25);
+    let mut sc = EngineeringScenario::default();
+    let mut eg = EngineeringEvidenceGraph::build(&flange, &fbuild, &sc);
+    assert_eq!(eg.artifact_manifest.len(), 5);
+    assert!(eg.verify_certificate_integrity());
+
+    // Gate 2: Tampering with a stored artifact payload ONLY (without touching `nodes`) MUST trip integrity!
+    let mut art_tampered = eg.clone();
+    art_tampered
+        .artifacts
+        .clamping
+        .as_mut()
+        .expect("clamping artifact")
+        .result
+        .operating_point
+        .grip_safety_factor += 5.0;
+    assert!(
+        !art_tampered.verify_certificate_integrity(),
+        "Mutating self.artifacts MUST invalidate verify_certificate_integrity()"
+    );
+    let art_dec = art_tampered.evaluate_release(&ValidationPolicy::concept_design());
+    assert!(!art_dec.release_allowed);
+    assert!(art_dec
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "CERTIFICATE_TAMPERED"));
+
+    // Gate 3: Signature-requiring policy MUST BLOCK release when hmac_key is omitted (None)!
+    let secret = b"hainbuch-v17-3-signing-key-2026!!";
+    let mut sig_pol = ValidationPolicy::concept_design();
+    sig_pol.require_signed_certificate = true;
+    eg.sign_certificate_hmac("QA-V173", secret)
+        .expect("HMAC sign");
+    let no_key_dec = eg.evaluate_release(&sig_pol);
+    assert!(
+        !no_key_dec.release_allowed,
+        "require_signed_certificate WITHOUT hmac_key MUST block release!"
+    );
+    assert!(no_key_dec
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "SIGNATURE_KEY_MISSING"));
+    let with_key_dec = eg.evaluate_release_with_key(&sig_pol, Some(secret));
+    assert!(with_key_dec
+        .policy_report
+        .violations
+        .iter()
+        .all(|v| v.code != "SIGNATURE_KEY_MISSING" && v.code != "SIGNATURE_INVALID"));
+
+    // Gate 10: Immutable physical validation history — FAIL cannot be silently erased by PASS on same input_hash!
+    let mut hist_eg = EngineeringEvidenceGraph::build(&flange, &fbuild, &sc);
+    hist_eg
+        .record_physical_validation(NODE_CLAMPING, "RIG-FAIL-01", Some(100.0), Some("N"), false)
+        .expect("record initial fail");
+    hist_eg
+        .record_physical_validation(NODE_CLAMPING, "RIG-PASS-02", Some(50.0), Some("N"), true)
+        .expect("record later pass on same rev");
+    let h_vec = &hist_eg.nodes[NODE_CLAMPING].physical_validation_history;
+    assert_eq!(h_vec.len(), 2);
+    assert_eq!(h_vec[0].sequence, 1);
+    assert_eq!(h_vec[1].sequence, 2);
+    assert!(h_vec[0].prev_record_sha256.is_none());
+    assert!(h_vec[1].prev_record_sha256.is_some());
+    let conflict_rep = hist_eg.evaluate_policy(&ValidationPolicy::concept_design());
+    assert!(
+        conflict_rep
+            .violations
+            .iter()
+            .any(|v| v.code == "PHYSICAL_TEST_CONFLICT"),
+        "PASS after FAIL on unchanged input_hash MUST emit PHYSICAL_TEST_CONFLICT: {:?}",
+        conflict_rep.violations
+    );
+    // Tampering with history chain triggers PHYSICAL_HISTORY_TAMPERED
+    let mut bad_hist = hist_eg.clone();
+    bad_hist
+        .nodes
+        .get_mut(NODE_CLAMPING)
+        .unwrap()
+        .physical_validation_history[0]
+        .sequence = 99;
+    let bad_hist_rep = bad_hist.evaluate_policy(&ValidationPolicy::concept_design());
+    assert!(bad_hist_rep
+        .violations
+        .iter()
+        .any(|v| v.code == "PHYSICAL_HISTORY_TAMPERED"));
+    // Upstream change preserves immutable history while clearing active stale physical_validation
+    sc.delta_temp_k = TemperatureDeltaK(35.0);
+    let _ = hist_eg.refresh_incremental(&flange, &fbuild, &sc);
+    assert!(hist_eg.nodes[NODE_CLAMPING].physical_validation.is_none());
+    assert_eq!(
+        hist_eg.nodes[NODE_CLAMPING]
+            .physical_validation_history
+            .len(),
+        2
+    );
+    assert!(hist_eg.nodes.contains_key(NODE_MONTE_CARLO));
+
+    // Gate 11 (P1): Real OCCT native shape memory, live OS RSS & externally pinned evicted Arc tracking
+    let rss = process_resident_memory_bytes().expect("OS RSS supported on macOS/Linux/Windows");
+    assert!(rss > 1_000_000, "process RSS must be > 1 MiB, got {rss}");
+    let simple_box = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0; 3]).unwrap();
+    let simple_mem = simple_box.native_memory_bytes();
+    let complex_mem = perforated.native_memory_bytes();
+    assert!(simple_mem > 1_000);
+    assert!(
+        complex_mem > simple_mem,
+        "15+ face multi-bore solid ({complex_mem} B) must measure more native OCCT memory than 6-face box ({simple_mem} B)"
+    );
+
+    cache_clear();
+    cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+    let pinned_art = rebuild_cached(&flange, 0.35).expect("cached flange");
+    assert!(pinned_art.native_occt_bytes > 1_000);
+    let st_in = cache_stats();
+    assert!(st_in.native_occt_bytes >= pinned_art.native_occt_bytes);
+    assert!(st_in.process_rss_bytes.is_some());
+    // Force eviction while `pinned_art` holds an external Arc clone -> stats MUST report evicted_pinned!
+    cache_set_memory_budget_bytes(4 * 1024);
+    let st_evicted = cache_stats();
+    assert_eq!(st_evicted.entries, 0);
+    assert!(
+        st_evicted.evicted_pinned_count >= 1
+            && st_evicted.evicted_pinned_bytes >= pinned_art.estimated_bytes,
+        "Evicted externally-retained Arc must be surfaced in CacheStats: {st_evicted:?}"
+    );
+    drop(pinned_art);
+    let st_dropped = cache_stats();
+    assert_eq!(st_dropped.evicted_pinned_count, 0);
+    // Restore default cache budget cleanly
+    cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+
+    // Gate 13 (P0): TNP sequential split ancestry isolation — splitting parent(0) -> (1, 2)
+    // and splitting (2) -> (3, 4) preserves unique non-zero child identities while tracing exact lineage!
+    {
+        use hainbuch_core::tnp::{
+            TnpFaceKey, TnpRegistry, TnpResolutionOutcome, TnpResolutionPolicy, TnpRole,
+            TnpSplitLink,
+        };
+        let mut reg = TnpRegistry::new();
+        let k0 = TnpFaceKey {
+            feature_id: 2,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 0,
+        };
+        let k1 = TnpFaceKey {
+            split_index: 1,
+            ..k0.clone()
+        };
+        let k2 = TnpFaceKey {
+            split_index: 2,
+            ..k0.clone()
+        };
+        let k3 = TnpFaceKey {
+            split_index: 3,
+            ..k0.clone()
+        };
+        let k4 = TnpFaceKey {
+            split_index: 4,
+            ..k0.clone()
+        };
+        reg.split_ancestry.push(TnpSplitLink {
+            parent: k0.clone(),
+            children: vec![k1.clone(), k2.clone()],
+        });
+        reg.split_ancestry.push(TnpSplitLink {
+            parent: k2.clone(),
+            children: vec![k3.clone(), k4.clone()],
+        });
+        reg.face_id_to_key.insert(10, k1.clone());
+        reg.face_id_to_key.insert(13, k3.clone());
+        reg.face_id_to_key.insert(14, k4.clone());
+        reg.key_to_face_ids.insert(k1.clone(), vec![10]);
+        reg.key_to_face_ids.insert(k3.clone(), vec![13]);
+        reg.key_to_face_ids.insert(k4.clone(), vec![14]);
+
+        // Every surviving child resolves uniquely under ExactOne
+        assert_eq!(
+            reg.resolve_face_with_policy(&k1, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Resolved(vec![10])
+        );
+        assert_eq!(
+            reg.resolve_face_with_policy(&k3, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Resolved(vec![13])
+        );
+        assert_eq!(
+            reg.resolve_face_with_policy(&k4, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Resolved(vec![14])
+        );
+        // Intermediate split key k2 resolves ONLY to its own descendants [13, 14] (NOT sibling 10!)
+        assert_eq!(
+            reg.resolve_face_with_policy(&k2, TnpResolutionPolicy::AllDescendants),
+            TnpResolutionOutcome::Resolved(vec![13, 14])
+        );
+        assert_eq!(
+            reg.resolve_face_with_policy(&k2, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::AmbiguousSplit(vec![13, 14])
+        );
+        // Original unsplit parent k0 traces all 3 surviving leaves [10, 13, 14]
+        assert_eq!(
+            reg.resolve_face_with_policy(&k0, TnpResolutionPolicy::AllDescendants),
+            TnpResolutionOutcome::Resolved(vec![10, 13, 14])
+        );
+        assert_eq!(
+            reg.resolve_face_with_policy(&k0, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::AmbiguousSplit(vec![10, 13, 14])
+        );
+    }
+
+    // Gate 14 (P1): 6-DOF ICP Registration Observability via 6x6 Jacobian eigenanalysis:
+    // - Open cylinder wall -> rank 4 (axial spin + axial translation unobservable)
+    // - Capped cylinder -> rank 5 (axial spin unobservable)
+    // - 3D box -> rank 6 (fully observable, well-conditioned)
+    {
+        use hainbuch_core::metrology::RegistrationStatus;
+        let cyl = BrepSolid::make_cylinder(25.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let cyl_mesh = cyl.tessellate(0.05, 0.1);
+        let mut wall_only_pts = Vec::new();
+        for i in 0..16 {
+            let a = (i as f64) * std::f64::consts::TAU / 16.0;
+            wall_only_pts.push([25.0 * a.cos(), 10.0, 25.0 * a.sin()]);
+            wall_only_pts.push([25.0 * a.cos(), 30.0, 25.0 * a.sin()]);
+        }
+        let open_cyl_rep = inspect_cmm_point_cloud_on_brep(
+            &cyl,
+            &cyl_mesh,
+            &wall_only_pts,
+            0.05,
+            &CmmAlignmentMode::BestFitIcp,
+            10,
+            1.0,
+        );
+        assert_eq!(
+            open_cyl_rep.observable_dof, 4,
+            "Open cylinder wall has exactly 4 observable DOFs: {open_cyl_rep:?}"
+        );
+        assert_eq!(
+            open_cyl_rep.registration_status,
+            RegistrationStatus::RankDeficient
+        );
+        assert_eq!(open_cyl_rep.status, MetrologyStatus::NotVerified);
+
+        let mut capped_pts = wall_only_pts;
+        for (x, z) in [(10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0)] {
+            capped_pts.push([x, 40.0, z]);
+            capped_pts.push([x, 0.0, z]);
+        }
+        let capped_rep = inspect_cmm_point_cloud_on_brep(
+            &cyl,
+            &cyl_mesh,
+            &capped_pts,
+            0.05,
+            &CmmAlignmentMode::BestFitIcp,
+            10,
+            1.0,
+        );
+        assert_eq!(
+            capped_rep.observable_dof, 5,
+            "Capped cylinder has exactly 5 observable DOFs (axial spin unobservable): {capped_rep:?}"
+        );
+        assert_eq!(
+            capped_rep.registration_status,
+            RegistrationStatus::RankDeficient
+        );
+        assert_eq!(capped_rep.status, MetrologyStatus::NotVerified);
+    }
+
+    // Gate 15 (P1): Revision-bound ManufacturerSpecBinding sealed in EngineeringEvidenceGraph
+    {
+        use hainbuch_core::engineering::{ForceN, LengthMm, ManufacturerSpecBinding, Rpm};
+        let spec_rev_a = ManufacturerSpecBinding {
+            manufacturer: "Hainbuch GmbH".into(),
+            product_family: "TOPlus mini".into(),
+            product_code: "TOPlus-mini-65".into(),
+            product_revision: "Rev. 2026-A".into(),
+            datasheet_ref: "HB-DS-TOPLUS-65-2026A".into(),
+            spec_sha256: String::new(),
+            max_rpm: Rpm(8_000.0),
+            max_axial_draw_force_n: ForceN(55_000.0),
+            max_clamping_force_n: Some(ForceN(160_000.0)),
+            min_workpiece_od_mm: Some(LengthMm(4.0)),
+            max_workpiece_od_mm: Some(LengthMm(65.0)),
+        }
+        .with_computed_hash();
+
+        let dt_pol = ValidationPolicy::digital_twin_release();
+        // Without bound spec -> digital_twin_release MUST emit MANUFACTURER_SPEC_MISSING
+        let missing_spec_dec = eg.evaluate_release_with_key(&dt_pol, Some(secret));
+        assert!(missing_spec_dec
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "MANUFACTURER_SPEC_MISSING"));
+
+        // With bound spec + HMAC signature -> complies with digital_twin_release and seals spec
+        let mut sc_dt = EngineeringScenario {
+            manufacturer_spec: Some(spec_rev_a.clone()),
+            ..Default::default()
+        };
+        let mut dt_eg = EngineeringEvidenceGraph::build(&flange, &fbuild, &sc_dt);
+        dt_eg
+            .sign_certificate_hmac("QA-DT-2026", secret)
+            .expect("sign digital twin graph");
+        let dt_dec = dt_eg.evaluate_release_with_key(&dt_pol, Some(secret));
+        assert!(
+            dt_dec.policy_report.violations.iter().all(|v| {
+                v.code != "MANUFACTURER_SPEC_MISSING"
+                    && v.code != "MANUFACTURER_SPEC_INVALID"
+                    && v.code != "SIGNATURE_KEY_MISSING"
+                    && v.code != "SIGNATURE_INVALID"
+            }),
+            "Bound manufacturer spec + HMAC must satisfy spec & signature gates: {:?}",
+            dt_dec.policy_report.violations
+        );
+        let cert_a = dt_eg.graph_certificate_sha256.clone();
+
+        // Tampering with bound product_revision breaks cryptographic certificate integrity!
+        let mut tampered_dt = dt_eg.clone();
+        tampered_dt
+            .manufacturer_spec
+            .as_mut()
+            .unwrap()
+            .product_revision = "Rev. 2026-FORGED".into();
+        assert!(!tampered_dt.verify_certificate_integrity());
+
+        // Legitimate product revision update invalidates dependent nodes and updates certificate
+        let mut spec_rev_b = spec_rev_a;
+        spec_rev_b.product_revision = "Rev. 2026-B".into();
+        spec_rev_b = spec_rev_b.with_computed_hash();
+        sc_dt.manufacturer_spec = Some(spec_rev_b);
+        let rev_refresh = dt_eg.refresh_incremental(&flange, &fbuild, &sc_dt);
+        assert!(rev_refresh
+            .recomputed_ids
+            .contains(&NODE_CLAMPING.to_string()));
+        assert_ne!(dt_eg.graph_certificate_sha256, cert_a);
+
+        // Exceeding bound max_axial_draw_force_n -> clamping FAILS and blocks release!
+        sc_dt.axial_draw_force = ForceN(75_000.0);
+        let _ = dt_eg.refresh_incremental(&flange, &fbuild, &sc_dt);
+        assert!(!dt_eg.release_allowed);
     }
 }

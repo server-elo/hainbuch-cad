@@ -70,9 +70,14 @@
 #include <gp_Ax3.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom2d_BezierCurve.hxx>
+#include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_Line.hxx>
 #include <Geom2d_TrimmedCurve.hxx>
+#include <Geom_BezierCurve.hxx>
+#include <Geom_BezierSurface.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_BSplineSurface.hxx>
 #include <Geom_Curve.hxx>
 #include <Geom_CylindricalSurface.hxx>
 #include <IGESControl_Reader.hxx>
@@ -11392,6 +11397,49 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             return out;
         }
 
+        // Precompute exact analytical OCCT B-Rep face AABBs (padded by face tolerance) once per call.
+        // These exact boxes provide a mathematically sound lower bound `d_box(p, F_i) <= d(p, F_i)`
+        // certifying global optimality across ALL `n_faces` even if tessellated BVH candidates missed a face.
+        struct FaceBox {
+            double xmin, ymin, zmin;
+            double xmax, ymax, zmax;
+            bool valid;
+        };
+        std::vector<FaceBox> face_boxes(static_cast<size_t>(n_faces) + 1, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false});
+        for (int fi = 1; fi <= n_faces; ++fi) {
+            try {
+                const TopoDS_Face& f = TopoDS::Face(face_map(fi));
+                Bnd_Box b;
+                BRepBndLib::AddOptimal(f, b, Standard_False, Standard_False);
+                if (!b.IsVoid()) {
+                    double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+                    b.Get(x0, y0, z0, x1, y1, z1);
+                    const double tol = std::max(BRep_Tool::Tolerance(f), 0.0) + 1e-5;
+                    if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(z0) &&
+                        std::isfinite(x1) && std::isfinite(y1) && std::isfinite(z1)) {
+                        face_boxes[static_cast<size_t>(fi)] = {
+                            x0 - tol, y0 - tol, z0 - tol,
+                            x1 + tol, y1 + tol, z1 + tol,
+                            true
+                        };
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+
+        auto box_lower_bound_dist = [](double px, double py, double pz, const FaceBox& fb) -> double {
+            if (!fb.valid) {
+                return 0.0; // Unknown box -> cannot prune safely; must evaluate face
+            }
+            const double dx = (px < fb.xmin) ? (fb.xmin - px) : ((px > fb.xmax) ? (px - fb.xmax) : 0.0);
+            const double dy = (py < fb.ymin) ? (fb.ymin - py) : ((py > fb.ymax) ? (py - fb.ymax) : 0.0);
+            const double dz = (pz < fb.zmin) ? (fb.zmin - pz) : ((pz > fb.zmax) ? (pz - fb.zmax) : 0.0);
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+
+        std::vector<uint8_t> visited(static_cast<size_t>(n_faces) + 1, 0);
+
         for (size_t i = 0; i < n_pts; ++i) {
             BrepPointProjectionFfi res{};
             res.closest_x = 0.0;
@@ -11401,7 +11449,9 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             res.normal_y = 1.0;
             res.normal_z = 0.0;
             res.signed_distance_mm = 0.0;
+            res.projection_residual_mm = 0.0;
             res.face_id = 0;
+            res.globally_certified = false;
             res.valid = false;
 
             const double px = pts_xyz[i * 3];
@@ -11417,15 +11467,18 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             const size_t start = static_cast<size_t>(cand_offsets[i]);
             const size_t end = std::min(static_cast<size_t>(cand_offsets[i + 1]), cand_face_ids.size());
 
+            std::fill(visited.begin(), visited.end(), 0);
             double best_dist = std::numeric_limits<double>::infinity();
             gp_Pnt best_q = p_pt;
             uint32_t best_fid = 0;
             bool best_in_face_interior = false;
+            bool any_face_eval_failed = false;
 
             auto eval_face = [&](uint32_t fid) {
-                if (!valid_map_id(fid, face_map)) {
+                if (!valid_map_id(fid, face_map) || visited[fid]) {
                     return;
                 }
+                visited[fid] = 1;
                 try {
                     const TopoDS_Face& f = TopoDS::Face(face_map(static_cast<int>(fid)));
                     BRepExtrema_DistShapeShape dist(vtx, f);
@@ -11441,24 +11494,31 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
                                     (dist.SupportTypeShape2(1) == BRepExtrema_IsInFace);
                             }
                         }
+                    } else {
+                        any_face_eval_failed = true;
                     }
                 } catch (const Standard_Failure&) {
+                    any_face_eval_failed = true;
                 }
             };
 
-            if (start < end) {
-                for (size_t k = start; k < end; ++k) {
-                    eval_face(cand_face_ids[k]);
+            // Stage 1: Evaluate BVH candidate faces first to obtain a tight upper bound `best_dist`.
+            for (size_t k = start; k < end; ++k) {
+                eval_face(cand_face_ids[k]);
+            }
+
+            // Stage 2: Global exact AABB lower-bound certification pass over ALL `n_faces`.
+            // Any unvisited face whose analytical B-Rep bounding box distance is <= `best_dist + 1e-6`
+            // (or all faces if Stage 1 produced no upper bound) is evaluated so no small bore, fillet,
+            // or narrow slot can ever be missed by the tessellated BVH candidate limit.
+            for (int fi = 1; fi <= n_faces; ++fi) {
+                const uint32_t ufid = static_cast<uint32_t>(fi);
+                if (visited[ufid]) {
+                    continue;
                 }
-                // Fall back to full face scan if every candidate ID was invalid or failed extrema.
-                if (best_fid == 0) {
-                    for (int fi = 1; fi <= n_faces; ++fi) {
-                        eval_face(static_cast<uint32_t>(fi));
-                    }
-                }
-            } else {
-                for (int fi = 1; fi <= n_faces; ++fi) {
-                    eval_face(static_cast<uint32_t>(fi));
+                const double d_lb = box_lower_bound_dist(px, py, pz, face_boxes[ufid]);
+                if (!std::isfinite(best_dist) || d_lb <= best_dist + 1e-6) {
+                    eval_face(ufid);
                 }
             }
 
@@ -11467,11 +11527,13 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
                 continue;
             }
 
-            // Evaluate exact analytical outward unit normal at closest point Q on winning face.
+            // Evaluate exact analytical outward unit normal & on-surface residual at closest point Q.
             gp_Vec n_out(0.0, 1.0, 0.0);
             bool have_normal = false;
+            double proj_residual_mm = 0.0;
             try {
                 const TopoDS_Face& wf = TopoDS::Face(face_map(static_cast<int>(best_fid)));
+                proj_residual_mm = std::max(BRep_Tool::Tolerance(wf), 0.0);
                 Handle(Geom_Surface) gsurf = BRep_Tool::Surface(wf);
                 if (!gsurf.IsNull()) {
                     double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
@@ -11494,6 +11556,10 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
                         gp_Pnt spt;
                         gp_Vec du, dv;
                         asurf.D1(u, v, spt, du, dv);
+                        const double surf_gap = best_q.Distance(spt);
+                        if (std::isfinite(surf_gap)) {
+                            proj_residual_mm = std::max(proj_residual_mm, surf_gap);
+                        }
                         gp_Vec n = du.Crossed(dv);
                         if (wf.Orientation() == TopAbs_REVERSED) {
                             n.Reverse();
@@ -11536,13 +11602,129 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             res.normal_y = n_out.Y();
             res.normal_z = n_out.Z();
             res.signed_distance_mm = sign * best_dist;
+            res.projection_residual_mm = std::isfinite(proj_residual_mm) ? proj_residual_mm : 0.0;
             res.face_id = best_fid;
+            res.globally_certified = !any_face_eval_failed;
             res.valid = true;
             out.push_back(res);
         }
         return out;
     } catch (...) {
         return out;
+    }
+}
+
+uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape) {
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        if (shape.shape.IsNull()) {
+            return 0;
+        }
+        uint64_t total = 256; // ShapeHandle & root TShape overhead
+
+        TopTools_IndexedMapOfShape solids, shells, faces, wires, edges, vertices;
+        TopExp::MapShapes(shape.shape, TopAbs_SOLID, solids);
+        TopExp::MapShapes(shape.shape, TopAbs_SHELL, shells);
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, faces);
+        TopExp::MapShapes(shape.shape, TopAbs_WIRE, wires);
+        TopExp::MapShapes(shape.shape, TopAbs_EDGE, edges);
+        TopExp::MapShapes(shape.shape, TopAbs_VERTEX, vertices);
+
+        total += static_cast<uint64_t>(solids.Extent()) * 256;
+        total += static_cast<uint64_t>(shells.Extent()) * 256;
+        total += static_cast<uint64_t>(wires.Extent()) * 192;
+        total += static_cast<uint64_t>(vertices.Extent()) * 160;
+
+        // Walk every unique B-Rep face: BRep_TFace + analytical/NURBS surface poles/knots + embedded Poly_Triangulation
+        for (int i = 1; i <= faces.Extent(); ++i) {
+            total += 512; // BRep_TFace + TopLoc + bounding metadata
+            try {
+                const TopoDS_Face& f = TopoDS::Face(faces(i));
+                Handle(Geom_Surface) surf = BRep_Tool::Surface(f);
+                if (!surf.IsNull()) {
+                    if (Handle(Geom_BSplineSurface) bs = Handle(Geom_BSplineSurface)::DownCast(surf); !bs.IsNull()) {
+                        const uint64_t nu = static_cast<uint64_t>(std::max(bs->NbUPoles(), 0));
+                        const uint64_t nv = static_cast<uint64_t>(std::max(bs->NbVPoles(), 0));
+                        const uint64_t nku = static_cast<uint64_t>(std::max(bs->NbUKnots(), 0));
+                        const uint64_t nkv = static_cast<uint64_t>(std::max(bs->NbVKnots(), 0));
+                        total += 512 + nu * nv * (bs->IsURational() || bs->IsVRational() ? 32 : 24)
+                            + (nku + nkv) * 24;
+                    } else if (Handle(Geom_BezierSurface) bz = Handle(Geom_BezierSurface)::DownCast(surf); !bz.IsNull()) {
+                        const uint64_t nu = static_cast<uint64_t>(std::max(bz->NbUPoles(), 0));
+                        const uint64_t nv = static_cast<uint64_t>(std::max(bz->NbVPoles(), 0));
+                        total += 256 + nu * nv * 32;
+                    } else {
+                        total += 192; // Plane / Cylinder / Cone / Sphere / Torus
+                    }
+                }
+                TopLoc_Location loc;
+                Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(f, loc);
+                if (!tri.IsNull()) {
+                    const uint64_t nn = static_cast<uint64_t>(std::max(tri->NbNodes(), 0));
+                    const uint64_t nt = static_cast<uint64_t>(std::max(tri->NbTriangles(), 0));
+                    uint64_t per_node = 24;
+                    if (tri->HasUVNodes()) per_node += 16;
+                    if (tri->HasNormals()) per_node += 12;
+                    total += 256 + nn * per_node + nt * 12;
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+
+        // Walk every unique B-Rep edge: BRep_TEdge + 3D curve poles/knots
+        for (int i = 1; i <= edges.Extent(); ++i) {
+            total += 320;
+            try {
+                const TopoDS_Edge& e = TopoDS::Edge(edges(i));
+                double first = 0.0, last = 0.0;
+                Handle(Geom_Curve) crv = BRep_Tool::Curve(e, first, last);
+                if (!crv.IsNull()) {
+                    if (Handle(Geom_BSplineCurve) bc = Handle(Geom_BSplineCurve)::DownCast(crv); !bc.IsNull()) {
+                        const uint64_t np = static_cast<uint64_t>(std::max(bc->NbPoles(), 0));
+                        const uint64_t nk = static_cast<uint64_t>(std::max(bc->NbKnots(), 0));
+                        total += 256 + np * (bc->IsRational() ? 32 : 24) + nk * 24;
+                    } else if (Handle(Geom_BezierCurve) bz = Handle(Geom_BezierCurve)::DownCast(crv); !bz.IsNull()) {
+                        const uint64_t np = static_cast<uint64_t>(std::max(bz->NbPoles(), 0));
+                        total += 192 + np * 32;
+                    } else {
+                        total += 128;
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+
+        // Account for 2D PCurve BSpline/Bezier allocations attached to (edge, face) pairs
+        TopTools_IndexedDataMapOfShapeListOfShape edge_to_faces;
+        TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_to_faces);
+        for (int i = 1; i <= edge_to_faces.Extent(); ++i) {
+            try {
+                const TopoDS_Edge& e = TopoDS::Edge(edge_to_faces.FindKey(i));
+                const TopTools_ListOfShape& flist = edge_to_faces.FindFromIndex(i);
+                for (TopTools_ListOfShape::Iterator it(flist); it.More(); it.Next()) {
+                    const TopoDS_Face& f = TopoDS::Face(it.Value());
+                    double pf = 0.0, pl = 0.0;
+                    Handle(Geom2d_Curve) pc = BRep_Tool::CurveOnSurface(e, f, pf, pl);
+                    if (!pc.IsNull()) {
+                        if (Handle(Geom2d_BSplineCurve) pbs = Handle(Geom2d_BSplineCurve)::DownCast(pc); !pbs.IsNull()) {
+                            const uint64_t np = static_cast<uint64_t>(std::max(pbs->NbPoles(), 0));
+                            const uint64_t nk = static_cast<uint64_t>(std::max(pbs->NbKnots(), 0));
+                            total += 192 + np * (pbs->IsRational() ? 24 : 16) + nk * 24;
+                        } else if (Handle(Geom2d_BezierCurve) pbz = Handle(Geom2d_BezierCurve)::DownCast(pc); !pbz.IsNull()) {
+                            const uint64_t np = static_cast<uint64_t>(std::max(pbz->NbPoles(), 0));
+                            total += 128 + np * 24;
+                        } else {
+                            total += 96;
+                        }
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+
+        return total;
+    } catch (...) {
+        return 0;
     }
 }
 

@@ -139,6 +139,152 @@ pub fn evaluate_lower_limit(
 // 3. Coupled Engineering Scenario & Joint Operating Envelope Gate
 // ============================================================================
 
+/// Revision-bound manufacturer product specification (e.g. Hainbuch TOPlus mini 65, Rev. 2026-A)
+/// cryptographically binding normative catalog limits (max speed, max axial draw force,
+/// clamping force ceiling, and permissible workpiece diameter range) to a specific product
+/// revision and datasheet SHA-256 hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManufacturerSpecBinding {
+    pub manufacturer: String,
+    pub product_family: String,
+    pub product_code: String,
+    pub product_revision: String,
+    pub datasheet_ref: String,
+    /// 64-hex SHA-256 digest of the authoritative manufacturer specification / datasheet.
+    pub spec_sha256: String,
+    pub max_rpm: Rpm,
+    pub max_axial_draw_force_n: ForceN,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clamping_force_n: Option<ForceN>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_workpiece_od_mm: Option<LengthMm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_workpiece_od_mm: Option<LengthMm>,
+}
+
+impl ManufacturerSpecBinding {
+    /// Computes a deterministic canonical SHA-256 digest over all normative specification fields.
+    pub fn compute_canonical_spec_sha256(&self) -> String {
+        let payload = serde_json::json!({
+            "manufacturer": self.manufacturer.trim(),
+            "product_family": self.product_family.trim(),
+            "product_code": self.product_code.trim(),
+            "product_revision": self.product_revision.trim(),
+            "datasheet_ref": self.datasheet_ref.trim(),
+            "max_rpm": self.max_rpm.0,
+            "max_axial_draw_force_n": self.max_axial_draw_force_n.0,
+            "max_clamping_force_n": self.max_clamping_force_n.map(|f| f.0),
+            "min_workpiece_od_mm": self.min_workpiece_od_mm.map(|l| l.0),
+            "max_workpiece_od_mm": self.max_workpiece_od_mm.map(|l| l.0),
+        });
+        let mut out = String::new();
+        crate::cache::write_canonical_json(&payload, &mut out);
+        crate::drawing::sha256_hex(out.as_bytes())
+    }
+
+    /// Populates `spec_sha256` with [`Self::compute_canonical_spec_sha256`].
+    pub fn with_computed_hash(mut self) -> Self {
+        self.spec_sha256 = self.compute_canonical_spec_sha256();
+        self
+    }
+
+    /// Validates structural & provenance integrity of the revision binding itself.
+    pub fn validate_integrity(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if self.manufacturer.trim().is_empty() {
+            errs.push("Herstellername (manufacturer) fehlt.".into());
+        }
+        if self.product_code.trim().is_empty() {
+            errs.push("Produktkennung (product_code) fehlt.".into());
+        }
+        if self.product_revision.trim().is_empty() {
+            errs.push("Produktrevision (product_revision) fehlt.".into());
+        }
+        if self.datasheet_ref.trim().is_empty() {
+            errs.push("Datenblatt-Referenz (datasheet_ref) fehlt.".into());
+        }
+        if self.spec_sha256.len() != 64 || !self.spec_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            errs.push(
+                "Ungueltiger spec_sha256-Hash (erwartet 64 Hex-Zeichen fuer Herstellerdatenblatt)."
+                    .into(),
+            );
+        }
+        if !self.max_rpm.0.is_finite() || self.max_rpm.0 <= 0.0 {
+            errs.push("Hersteller-Grenzdrehzahl max_rpm muss endlich und > 0 sein.".into());
+        }
+        if !self.max_axial_draw_force_n.0.is_finite() || self.max_axial_draw_force_n.0 <= 0.0 {
+            errs.push(
+                "Hersteller-Maximalzugkraft max_axial_draw_force_n muss endlich und > 0 sein."
+                    .into(),
+            );
+        }
+        if let Some(fmax) = self.max_clamping_force_n {
+            if !fmax.0.is_finite() || fmax.0 <= 0.0 {
+                errs.push(
+                    "Hersteller-Maximalspannkraft max_clamping_force_n muss endlich und > 0 sein."
+                        .into(),
+                );
+            }
+        }
+        if let (Some(dmin), Some(dmax)) = (self.min_workpiece_od_mm, self.max_workpiece_od_mm) {
+            if !dmin.0.is_finite() || !dmax.0.is_finite() || dmin.0 <= 0.0 || dmin.0 > dmax.0 {
+                errs.push("Ungueltiger Werkstueck-Spannbereich [min_workpiece_od_mm, max_workpiece_od_mm].".into());
+            }
+        }
+        errs
+    }
+
+    /// Checks whether an [`EngineeringScenario`] operates strictly within this bound product revision's limits.
+    pub fn check_scenario_compliance(&self, scenario: &EngineeringScenario) -> Vec<String> {
+        let mut violations = self.validate_integrity();
+        let tag = format!(
+            "{} {} Rev. {} ({})",
+            self.manufacturer.trim(),
+            self.product_code.trim(),
+            self.product_revision.trim(),
+            self.datasheet_ref.trim()
+        );
+        if scenario.operating_rpm.0 > self.max_rpm.0 + 1e-6 {
+            violations.push(format!(
+                "Herstellerspezifikation {tag}: Betriebsdrehzahl {:.0} rpm ueberschreitet max_rpm {:.0} rpm.",
+                scenario.operating_rpm.0, self.max_rpm.0
+            ));
+        }
+        if let Some(sc_mfg) = scenario.manufacturer_max_rpm {
+            if sc_mfg.0 > self.max_rpm.0 + 1e-6 {
+                violations.push(format!(
+                    "Herstellerspezifikation {tag}: Szenario manufacturer_max_rpm {:.0} rpm ueberschreitet revidierte Datenblattgrenze {:.0} rpm.",
+                    sc_mfg.0, self.max_rpm.0
+                ));
+            }
+        }
+        if scenario.axial_draw_force.0 > self.max_axial_draw_force_n.0 + 1e-6 {
+            violations.push(format!(
+                "Herstellerspezifikation {tag}: Zugkraft {:.0} N ueberschreitet max_axial_draw_force_n {:.0} N.",
+                scenario.axial_draw_force.0, self.max_axial_draw_force_n.0
+            ));
+        }
+        if let Some(dmin) = self.min_workpiece_od_mm {
+            if scenario.workpiece_od.0 < dmin.0 - 1e-6 {
+                violations.push(format!(
+                    "Herstellerspezifikation {tag}: Werkstueck-AD {:.2} mm unterhalb min_workpiece_od_mm {:.2} mm.",
+                    scenario.workpiece_od.0, dmin.0
+                ));
+            }
+        }
+        if let Some(dmax) = self.max_workpiece_od_mm {
+            if scenario.workpiece_od.0 > dmax.0 + 1e-6 {
+                violations.push(format!(
+                    "Herstellerspezifikation {tag}: Werkstueck-AD {:.2} mm oberhalb max_workpiece_od_mm {:.2} mm.",
+                    scenario.workpiece_od.0, dmax.0
+                ));
+            }
+        }
+        violations
+    }
+}
+
 /// Shared multi-physics operating scenario synchronizing speed, temperature, clamping loads,
 /// overhang, material, and minimum wall/runout criteria across all Hainbuch precision engines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +292,9 @@ pub struct EngineeringScenario {
     pub operating_rpm: Rpm,
     #[serde(default)]
     pub manufacturer_max_rpm: Option<Rpm>,
+    /// Optional revision-bound manufacturer specification (datasheet SHA-256 + product revision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_spec: Option<ManufacturerSpecBinding>,
     pub delta_temp_k: TemperatureDeltaK,
     pub axial_draw_force: ForceN,
     #[serde(default = "default_scenario_cone_half_angle_deg")]
@@ -173,11 +322,28 @@ fn default_scenario_cone_half_angle_deg() -> f64 {
     15.0
 }
 
+impl EngineeringScenario {
+    /// Returns the strictest applicable manufacturer maximum rotational speed (rpm), enforcing
+    /// any revision-bound [`ManufacturerSpecBinding`] ceiling over an ad-hoc override.
+    pub fn effective_manufacturer_max_rpm(&self) -> Option<f64> {
+        match (
+            self.manufacturer_max_rpm.map(|r| r.0),
+            self.manufacturer_spec.as_ref().map(|s| s.max_rpm.0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
 impl Default for EngineeringScenario {
     fn default() -> Self {
         Self {
             operating_rpm: Rpm(6_000.0),
             manufacturer_max_rpm: Some(Rpm(8_000.0)),
+            manufacturer_spec: None,
             delta_temp_k: TemperatureDeltaK(15.0),
             axial_draw_force: ForceN(42_000.0),
             cone_half_angle_deg: default_scenario_cone_half_angle_deg(),
@@ -237,14 +403,20 @@ pub fn evaluate_coupled_engineering_envelope(
     ccfg.cone_half_angle_deg = scenario.cone_half_angle_deg;
     ccfg.delta_temp_c = scenario.delta_temp_k.0;
     ccfg.operating_rpm = scenario.operating_rpm.0;
-    ccfg.manufacturer_max_rpm = scenario.manufacturer_max_rpm.map(|r| r.0);
-    ccfg.max_rpm = scenario
-        .manufacturer_max_rpm
-        .map(|r| (r.0 * 1.35).max(scenario.operating_rpm.0 * 1.25))
+    let eff_mfg_max_rpm = scenario.effective_manufacturer_max_rpm();
+    ccfg.manufacturer_max_rpm = eff_mfg_max_rpm;
+    ccfg.max_rpm = eff_mfg_max_rpm
+        .map(|r| (r * 1.35).max(scenario.operating_rpm.0 * 1.25))
         .unwrap_or(scenario.operating_rpm.0 * 2.0)
         .max(6_000.0);
 
-    let (clamping_opt, clamping_verdict) = match analyze_clamping_system(&ccfg) {
+    let spec_violations: Vec<String> = scenario
+        .manufacturer_spec
+        .as_ref()
+        .map(|spec| spec.check_scenario_compliance(scenario))
+        .unwrap_or_default();
+
+    let (clamping_opt, mut clamping_verdict) = match analyze_clamping_system(&ccfg) {
         Ok(rep) => {
             let v = match rep.verdict {
                 ClampingVerdict::Pass => VerificationVerdict::Pass,
@@ -264,6 +436,30 @@ pub fn evaluate_coupled_engineering_envelope(
             (None, VerificationVerdict::SolverError)
         }
     };
+    if !spec_violations.is_empty() {
+        for sv in spec_violations {
+            limiting_factors.push(sv);
+        }
+        if clamping_verdict != VerificationVerdict::SolverError {
+            clamping_verdict = VerificationVerdict::Fail;
+        }
+    }
+    if let (Some(ref spec), Some(ref rep)) = (&scenario.manufacturer_spec, &clamping_opt) {
+        if let Some(fmax) = spec.max_clamping_force_n {
+            if rep.operating_point.effective_radial_force_n > fmax.0 + 1e-6 {
+                limiting_factors.push(format!(
+                    "Herstellerspezifikation {} Rev. {}: Effektive Spannkraft {:.0} N ueberschreitet max_clamping_force_n {:.0} N.",
+                    spec.product_code,
+                    spec.product_revision,
+                    rep.operating_point.effective_radial_force_n,
+                    fmax.0
+                ));
+                if clamping_verdict != VerificationVerdict::SolverError {
+                    clamping_verdict = VerificationVerdict::Fail;
+                }
+            }
+        }
+    }
 
     // 2. Two-stage B-Rep wall thickness + 4-DOF gyroscopic Campbell diagram from active solid
     let (wall_opt, wall_verdict, rotor_opt, rotor_verdict) = if let Some(ref solid) = build.solid {

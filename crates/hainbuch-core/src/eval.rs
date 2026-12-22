@@ -303,7 +303,8 @@ impl EvalState {
                         }
                     }
                 }
-                if (!ids.is_empty() && missing.is_empty() && ambiguous.is_empty())
+                if !ambiguous.is_empty()
+                    || (!ids.is_empty() && missing.is_empty())
                     || sigs.is_empty()
                 {
                     return Resolution {
@@ -317,6 +318,115 @@ impl EvalState {
         }
         let mesh = self.get_or_build_resolve_mesh().unwrap();
         resolve_faces(mesh, raw_ids, sigs)
+    }
+
+    /// If all `face_ids` are planar and strictly coplanar (matching outward normal and plane
+    /// offset within 1e-3 mm), returns their shared [`PlaneFrame`] with origin at the projected
+    /// mean centroid of the split faces so upstream slot splits never shift a planar sketch or
+    /// parallel reference plane onto an unrelated face (such as a slot floor).
+    fn coplanar_split_plane_frame(solid: &BrepSolid, face_ids: &[u32]) -> Option<PlaneFrame> {
+        if face_ids.is_empty() {
+            return None;
+        }
+        let mut frames = Vec::with_capacity(face_ids.len());
+        for &fid in face_ids {
+            frames.push(solid.planar_face_frame(fid)?);
+        }
+        let f0 = frames[0];
+        let n0 = f0.normal;
+        let mut sum = [0.0_f64; 3];
+        for f in &frames {
+            let dot_n = f.normal[0] * n0[0] + f.normal[1] * n0[1] + f.normal[2] * n0[2];
+            if dot_n < 0.9999 {
+                return None;
+            }
+            let dx = f.origin[0] - f0.origin[0];
+            let dy = f.origin[1] - f0.origin[1];
+            let dz = f.origin[2] - f0.origin[2];
+            let plane_gap = (dx * n0[0] + dy * n0[1] + dz * n0[2]).abs();
+            if plane_gap > 1e-3 {
+                return None;
+            }
+            sum[0] += f.origin[0];
+            sum[1] += f.origin[1];
+            sum[2] += f.origin[2];
+        }
+        let inv_k = 1.0 / (frames.len() as f64);
+        let avg = [sum[0] * inv_k, sum[1] * inv_k, sum[2] * inv_k];
+        let d_off = (avg[0] - f0.origin[0]) * n0[0]
+            + (avg[1] - f0.origin[1]) * n0[1]
+            + (avg[2] - f0.origin[2]) * n0[2];
+        Some(PlaneFrame {
+            origin: [
+                avg[0] - d_off * n0[0],
+                avg[1] - d_off * n0[1],
+                avg[2] - d_off * n0[2],
+            ],
+            u_axis: f0.u_axis,
+            v_axis: f0.v_axis,
+            normal: f0.normal,
+        })
+    }
+
+    /// Resolves a planar support face for `SketchOnFace` / `RefPlaneDef::ParallelToFace`:
+    /// - Resolves exact TNP face identity first.
+    /// - When a bound TNP face split into multiple strictly coplanar descendants, preserves their
+    ///   exact shared support plane instead of falling back to global `FaceSignature` matching.
+    /// - Rejects non-coplanar splits strictly with [`DiagCode::AmbiguousReference`].
+    fn resolve_planar_anchor_frame(
+        &mut self,
+        feat_id: FeatureId,
+        raw_id: u32,
+        sigs: &[FaceSignature],
+    ) -> Result<(PlaneFrame, Vec<(usize, f64)>), DiagCode> {
+        let key_opt = self
+            .tnp_face_refs
+            .get(&feat_id)
+            .and_then(|v| v.first())
+            .cloned();
+        if let Some(k) = key_opt {
+            let outcome = self
+                .tnp_registry
+                .resolve_face_with_policy(&k, crate::tnp::TnpResolutionPolicy::ExactOne);
+            match outcome {
+                crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
+                    let frame = self
+                        .current_solid
+                        .as_ref()
+                        .and_then(|s| s.planar_face_frame(hits[0]))
+                        .ok_or(DiagCode::MissingReference)?;
+                    return Ok((frame, Vec::new()));
+                }
+                crate::tnp::TnpResolutionOutcome::AmbiguousSplit(candidates) => {
+                    if let Some(solid) = self.current_solid.as_ref() {
+                        if let Some(frame) = Self::coplanar_split_plane_frame(solid, &candidates) {
+                            return Ok((frame, Vec::new()));
+                        }
+                    }
+                    return Err(DiagCode::AmbiguousReference);
+                }
+                crate::tnp::TnpResolutionOutcome::Missing if sigs.is_empty() => {
+                    return Err(DiagCode::MissingReference);
+                }
+                _ => {}
+            }
+        }
+        let mesh = self
+            .get_or_build_resolve_mesh()
+            .ok_or(DiagCode::MissingReference)?;
+        let res = resolve_faces(mesh, &[raw_id], sigs);
+        if !res.ambiguous.is_empty() {
+            return Err(DiagCode::AmbiguousReference);
+        }
+        if !res.missing.is_empty() || res.ids.is_empty() {
+            return Err(DiagCode::MissingReference);
+        }
+        let frame = self
+            .current_solid
+            .as_ref()
+            .and_then(|s| s.planar_face_frame(res.ids[0]))
+            .ok_or(DiagCode::MissingReference)?;
+        Ok((frame, res.uncertain))
     }
 
     /// Resolves edge references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST using
@@ -2034,42 +2144,27 @@ impl EvalState {
                             } else {
                                 std::slice::from_ref(face_signature)
                             };
-                            let res = self.resolve_faces_for_feature(feat.id, &[*face_id], sigs);
-                            if let Some(&idx) = res.ambiguous.first() {
-                                Err(FeatureDiagnostic::error(
+                            match self.resolve_planar_anchor_frame(feat.id, *face_id, sigs) {
+                                Ok((face_frame, uncertain)) => {
+                                    for (idx, diff) in uncertain {
+                                        self.diagnostics.push(FeatureDiagnostic::warning(
+                                            feat.id,
+                                            DiagCode::ReferenceUncertain,
+                                            format!("Flächenreferenz #{idx} für Bezugsebene verschoben (Abweichung {diff:.1})"),
+                                        ));
+                                    }
+                                    Ok((face_frame.offset(*offset_mm), 0.0))
+                                }
+                                Err(DiagCode::AmbiguousReference) => Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::AmbiguousReference,
-                                    format!("Flächenreferenz #{idx} mehrdeutig – Bezugsebene abgebrochen"),
-                                ))
-                            } else if !res.missing.is_empty() || res.ids.is_empty() {
-                                Err(FeatureDiagnostic::error(
+                                    "Flächenreferenz #0 mehrdeutig – Bezugsebene abgebrochen",
+                                )),
+                                Err(_) => Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::MissingReference,
-                                    "Referenzierte Fläche für Bezugsebene nicht mehr vorhanden",
-                                ))
-                            } else {
-                                for (idx, diff) in res.uncertain {
-                                    self.diagnostics.push(FeatureDiagnostic::warning(
-                                        feat.id,
-                                        DiagCode::ReferenceUncertain,
-                                        format!("Flächenreferenz #{idx} für Bezugsebene verschoben (Abweichung {diff:.1})"),
-                                    ));
-                                }
-                                let resolved_id = res.ids[0];
-                                if let Some(face_frame) = self
-                                    .current_solid
-                                    .as_ref()
-                                    .unwrap()
-                                    .planar_face_frame(resolved_id)
-                                {
-                                    Ok((face_frame.offset(*offset_mm), 0.0))
-                                } else {
-                                    Err(FeatureDiagnostic::error(
-                                        feat.id,
-                                        DiagCode::MissingReference,
-                                        "Aufgelöste Referenzfläche ist nicht planar",
-                                    ))
-                                }
+                                    "Referenzierte Fläche für Bezugsebene nicht mehr vorhanden oder nicht planar",
+                                )),
                             }
                         } else {
                             Err(FeatureDiagnostic::error(
@@ -2508,26 +2603,30 @@ impl EvalState {
                 } else {
                     std::slice::from_ref(face_signature)
                 };
-                let res = self.resolve_faces_for_feature(feat.id, &[*face_id], sigs);
-                if let Some(&idx) = res.ambiguous.first() {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::AmbiguousReference,
-                        format!("Flächenreferenz #{idx} mehrdeutig – Skizze auf Fläche abgebrochen (bitte Fläche neu wählen)"),
-                    ));
-                    self.failed_sketches.insert(feat.id);
-                    return;
-                }
-                if !res.missing.is_empty() || res.ids.is_empty() {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::MissingReference,
-                        "Referenzierte Fläche nicht mehr vorhanden – Skizze auf Fläche abgebrochen (letzter gültiger Körper bleibt erhalten)",
-                    ));
-                    self.failed_sketches.insert(feat.id);
-                    return;
-                }
-                for (idx, diff) in res.uncertain {
+                let (frame, uncertain) = match self
+                    .resolve_planar_anchor_frame(feat.id, *face_id, sigs)
+                {
+                    Ok(res) => res,
+                    Err(DiagCode::AmbiguousReference) => {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Flächenreferenz #0 mehrdeutig (nicht koplanare Teilflächen) – Skizze auf Fläche abgebrochen (bitte Fläche neu wählen)",
+                            ));
+                        self.failed_sketches.insert(feat.id);
+                        return;
+                    }
+                    Err(_) => {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Fläche nicht mehr vorhanden oder nicht planar – Skizze auf Fläche abgebrochen (letzter gültiger Körper bleibt erhalten)",
+                            ));
+                        self.failed_sketches.insert(feat.id);
+                        return;
+                    }
+                };
+                for (idx, diff) in uncertain {
                     self.diagnostics.push(FeatureDiagnostic::warning(
                         feat.id,
                         DiagCode::ReferenceUncertain,
@@ -2536,21 +2635,6 @@ impl EvalState {
                         ),
                     ));
                 }
-                let resolved_id = res.ids[0];
-                let Some(frame) = self
-                    .current_solid
-                    .as_ref()
-                    .unwrap()
-                    .planar_face_frame(resolved_id)
-                else {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::MissingReference,
-                        "Aufgelöste Referenzfläche ist nicht planar oder ungültig – Skizze auf Fläche abgebrochen",
-                    ));
-                    self.failed_sketches.insert(feat.id);
-                    return;
-                };
 
                 let input_errs = sketch.validate_inputs();
                 if !input_errs.is_empty() {

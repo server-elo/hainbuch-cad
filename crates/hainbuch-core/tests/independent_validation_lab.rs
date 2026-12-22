@@ -24,8 +24,9 @@ use hainbuch_core::fem_physics::{
     ThermalDirichletBc,
 };
 use hainbuch_core::metrology::{
-    compute_balancing_report, inspect_brep_metrology_adaptive, inspect_cmm_point_cloud,
-    BalancingAxis, Iso14253Zone, Iso1940Grade, MetrologyStatus,
+    compute_balancing_report, inspect_brep_metrology_adaptive, inspect_cmm_point_cloud_on_brep,
+    BalancingAxis, CmmAlignmentMode, Iso14253Zone, Iso1940Grade, MetrologyStatus,
+    RegistrationStatus,
 };
 use hainbuch_core::openfoam::{compute_kss_windage_analysis_strict, OpenFoamConfig};
 use hainbuch_core::rotordynamics::{compute_campbell_diagram, CampbellConfig};
@@ -613,27 +614,94 @@ fn val08_metrology_analytical_runout_guard_band_and_kabsch_so3_recovery() {
     );
     assert_eq!(rep.gdt_checks[1].status, MetrologyStatus::Fail);
 
-    // Independent SO(3) rigid transformation recovery via Kabsch + Point-to-Plane ICP
-    let angle = 12.0_f64.to_radians();
-    let (ca, sa) = (angle.cos(), angle.sin());
+    // Independent 6-DOF SO(3) rigid transformation recovery via Kabsch + Point-to-Plane ICP on a
+    // genuinely 6-DOF-observable precision stepped block (exact B-Rep projection, platform-independent
+    // across Linux/macOS/Windows OCCT tessellation differences!).
+    let block = BrepSolid::make_box([60.0, 40.0, 30.0], [-30.0, 0.0, -15.0]).unwrap();
+    let block_mesh = block.tessellate(0.05, 0.10);
+    let nom_block_pts: Vec<[f64; 3]> = vec![
+        // +Y / -Y faces
+        [-20.0, 40.0, -8.0],
+        [20.0, 40.0, -8.0],
+        [-20.0, 40.0, 8.0],
+        [20.0, 40.0, 8.0],
+        [-20.0, 0.0, -8.0],
+        [20.0, 0.0, 8.0],
+        // +X / -X faces
+        [30.0, 10.0, -8.0],
+        [30.0, 30.0, 8.0],
+        [-30.0, 10.0, 8.0],
+        [-30.0, 30.0, -8.0],
+        // +Z / -Z faces
+        [-15.0, 12.0, 15.0],
+        [15.0, 28.0, 15.0],
+        [-15.0, 28.0, -15.0],
+        [15.0, 12.0, -15.0],
+    ];
+    let ax = 5.0_f64.to_radians();
+    let ay = 9.0_f64.to_radians();
+    let (cx, sx) = (ax.cos(), ax.sin());
+    let (cy, sy) = (ay.cos(), ay.sin());
     let shift = [0.85_f64, -0.50, 0.35];
-    let step = (mesh.positions.len() / 48).max(1);
-    let mut cmm_pts = Vec::new();
-    for p in mesh.positions.iter().step_by(step).take(48) {
-        let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
-        cmm_pts.push([
-            ca * x + sa * z + shift[0],
-            y + shift[1],
-            -sa * x + ca * z + shift[2],
-        ]);
-    }
-    let cmm = inspect_cmm_point_cloud(&mesh, &cmm_pts, 0.15, true, 30);
-    assert_eq!(cmm.status, MetrologyStatus::Pass);
+    let cmm_pts: Vec<[f64; 3]> = nom_block_pts
+        .iter()
+        .map(|&[x, y, z]| {
+            // Apply Rx(5 deg) then Ry(9 deg) + translation
+            let y1 = cx * y - sx * z;
+            let z1 = sx * y + cx * z;
+            [
+                cy * x + sy * z1 + shift[0],
+                y1 + shift[1],
+                -sy * x + cy * z1 + shift[2],
+            ]
+        })
+        .collect();
+    let cmm = inspect_cmm_point_cloud_on_brep(
+        &block,
+        &block_mesh,
+        &cmm_pts,
+        0.05,
+        &CmmAlignmentMode::BestFitIcp,
+        30,
+        1.0,
+    );
+    assert_eq!(cmm.status, MetrologyStatus::Pass, "{:?}", cmm);
+    assert_eq!(cmm.observable_dof, 6);
     assert!(
-        cmm.rms_deviation_um < 50.0,
-        "SO(3) Kabsch/ICP recovery RMS too high: {:.2} um",
+        cmm.rms_deviation_um < 2.0,
+        "Exact B-Rep 6-DOF SO(3) Kabsch/ICP recovery RMS too high: {:.3} um",
         cmm.rms_deviation_um
     );
+
+    // Axisymmetric cylinder ring on Exact B-Rep has an unobservable spin DOF around Y -> Best-Fit
+    // ICP MUST detect rank deficiency (`observable_dof < 6`, `RankDeficient`, `NotVerified`)!
+    let step = (mesh.positions.len() / 48).max(1);
+    let ring_pts: Vec<[f64; 3]> = mesh
+        .positions
+        .iter()
+        .step_by(step)
+        .take(48)
+        .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+        .collect();
+    let ring_icp = inspect_cmm_point_cloud_on_brep(
+        &ring,
+        &mesh,
+        &ring_pts,
+        0.15,
+        &CmmAlignmentMode::BestFitIcp,
+        15,
+        1.0,
+    );
+    assert!(
+        ring_icp.observable_dof < 6,
+        "Axisymmetric ring ExactBRep Best-Fit ICP must detect unobservable Y-spin DOF, got observable_dof={}",
+        ring_icp.observable_dof
+    );
+    assert_eq!(
+        ring_icp.registration_status,
+        RegistrationStatus::RankDeficient
+    );
+    assert_eq!(ring_icp.status, MetrologyStatus::NotVerified);
 }
 
 /// 09. Wall Thickness: Known analytical geometries (concentric tube, eccentric tube).
@@ -697,4 +765,200 @@ fn val10_cfd_kss_analytical_darcy_weisbach_and_windage_scaling() {
         "Doubling spindle RPM should scale turbulent windage by ~2^2.8..2^3 (~6.96..8.0), got {:.2}x",
         power_ratio
     );
+}
+
+// ============================================================================
+// 11. Independent Analytical Cross-Check for V17.3 Numerical Integrity Gates
+// ============================================================================
+#[test]
+fn val11_v17_3_independent_analytical_richardson_sturm_and_cmm_reference() {
+    use hainbuch_core::fem::{
+        compute_richardson_gci, AdaptiveConvergenceStep, FemMesherKind, GciConvergenceStatus,
+    };
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud_on_brep_with_budget, CmmAlignmentMode, CmmUncertaintyConfig,
+        Iso14253Zone, MetrologyStatus, PointProjectionSource,
+    };
+    use hainbuch_core::rotordynamics::{
+        compute_campbell_diagram, sturm_distinct_real_root_count, CampbellConfig, CampbellStatus,
+    };
+
+    // A. Independent closed-form Richardson non-uniform convergence in the asymptotic regime:
+    //    f(h) = f_exact + C * h^p with f_exact = 2.50, C = 0.04 (~15% coarse -> ~3% fine error), p = 1.60, h = [4.0, 2.5, 1.5]
+    let f_exact = 2.50_f64;
+    let p_true = 1.60_f64;
+    let h_vals = [4.0_f64, 2.5_f64, 1.5_f64];
+    let mk_h_step = |h: f64, elems: usize| {
+        let f_u = f_exact + 0.04 * h.powf(p_true);
+        let f_e = 10.0 + 0.15 * h.powf(1.25);
+        AdaptiveConvergenceStep {
+            grid_resolution: 8,
+            num_elements: elems,
+            num_dofs: elems * 3,
+            characteristic_h_mm: Some(h),
+            max_displacement_mm: f_u,
+            strain_energy_mj: f_e,
+            max_von_mises_mpa: 120.0,
+            probe_von_mises_mpa: Vec::new(),
+            disp_delta_pct: None,
+            energy_delta_pct: None,
+            stress_delta_pct: None,
+            equilibrium_error_rel: 1e-8,
+            elapsed_ms: 1.0,
+        }
+    };
+    let est = compute_richardson_gci(
+        &[
+            mk_h_step(h_vals[0], 500),
+            mk_h_step(h_vals[1], 1200),
+            mk_h_step(h_vals[2], 2400),
+        ],
+        FemMesherKind::ConformalTet10Gmsh,
+    )
+    .expect("exact non-uniform Richardson GCI");
+    assert_eq!(est.refinement_ratio_source, "CharacteristicMeshSize");
+    assert!((est.r12 - 4.0 / 2.5).abs() < 1e-12);
+    assert!((est.r23 - 2.5 / 1.5).abs() < 1e-12);
+    assert!((est.observed_order_disp - p_true).abs() < 1e-4);
+    assert!((est.observed_order_energy - 1.25).abs() < 1e-4);
+    assert!((est.extrapolated_displacement_mm - f_exact).abs() < 1e-4);
+    assert!(est.richardson_residual_disp.unwrap() < 1e-6);
+    assert_eq!(est.disp_status, GciConvergenceStatus::AsymptoticMonotonic);
+
+    // A2. Unequal refinement counterexample f(h) = 1 + h at h = [2.0, 1.8, 0.8]:
+    //     |e12| = 0.2 < |e23| = 1.0, yet f(h) converges monotonically with exact p = 1.0 & f_exact = 1.0!
+    //     Must NEVER be falsely classified as Divergent!
+    let mk_lin = |h: f64, elems: usize| AdaptiveConvergenceStep {
+        grid_resolution: 8,
+        num_elements: elems,
+        num_dofs: elems * 3,
+        characteristic_h_mm: Some(h),
+        max_displacement_mm: 1.0 + h,
+        strain_energy_mj: 1.0 + h.powf(-0.5), // genuinely diverging p = -0.5!
+        max_von_mises_mpa: 100.0,
+        probe_von_mises_mpa: Vec::new(),
+        disp_delta_pct: None,
+        energy_delta_pct: None,
+        stress_delta_pct: None,
+        equilibrium_error_rel: 1e-8,
+        elapsed_ms: 1.0,
+    };
+    let unequal = compute_richardson_gci(
+        &[mk_lin(2.0, 100), mk_lin(1.8, 200), mk_lin(0.8, 1_500)],
+        FemMesherKind::ConformalTet4Gmsh,
+    )
+    .expect("unequal refinement GCI");
+    assert_eq!(
+        unequal.disp_status,
+        GciConvergenceStatus::AsymptoticMonotonic,
+        "f(h)=1+h at h=[2.0, 1.8, 0.8] must converge monotonically, not diverge: {unequal:?}"
+    );
+    assert!((unequal.observed_order_disp - 1.0).abs() < 1e-4);
+    assert!((unequal.extrapolated_displacement_mm - 1.0).abs() < 1e-4);
+    assert_eq!(
+        unequal.energy_status,
+        GciConvergenceStatus::Divergent,
+        "Genuinely diverging f(h)=1+h^-0.5 must still be classified Divergent"
+    );
+
+    // B. Independent Sturm algebraic root count on known factored polynomial:
+    //    P(t) = (t - 1)(t - 3)(t - 7)(t - 12) = t^4 - 23 t^3 + 167 t^2 - 429 t + 252
+    let p_coeffs = [1.0, -23.0, 167.0, -429.0, 252.0];
+    assert_eq!(
+        sturm_distinct_real_root_count(&p_coeffs, 0.0, 15.0),
+        Some(4)
+    );
+    assert_eq!(sturm_distinct_real_root_count(&p_coeffs, 0.0, 5.0), Some(2));
+    assert_eq!(sturm_distinct_real_root_count(&p_coeffs, 0.0, 0.5), Some(0));
+
+    // C. Independent 4-DOF coupled anisotropic characteristic determinant check at operating RPM:
+    //    det(K - omega^2 M + i omega Omega G) == 0 MUST hold for ALL 4 solved Campbell frequencies!
+    let solid = BrepSolid::make_cylinder(50.0, 70.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    let mp = solid.mass_properties();
+    let inertia = solid.inertia_tensor();
+    let rho = 7.85_f64;
+    let cfg = CampbellConfig {
+        operating_rpm: 6_000.0,
+        max_rpm: 24_000.0,
+        bearing_stiffness_n_mm: 180_000.0,
+        bearing_span_mm: 95.0,
+        overhang_mm: 60.0,
+        bearing_anisotropy_ratio: 0.70,
+        ..CampbellConfig::default()
+    };
+    let camp = compute_campbell_diagram(&mp, &inertia, rho, &cfg);
+    assert!(camp.resonance_search_complete);
+    assert_ne!(camp.status, CampbellStatus::NotVerified);
+    // Independently evaluate coupled 4-DOF characteristic polynomial at all 4 reported operating freqs
+    let m = mp.volume_mm3 * rho * 1e-6;
+    let mi = inertia.mass_inertia_kg_mm2(rho);
+    let ip = mi.iyy * 1e-6;
+    let it = 0.5 * (mi.ixx + mi.izz) * 1e-6;
+    let k11x = cfg.bearing_stiffness_n_mm * 1_000.0;
+    let span = cfg.bearing_span_mm * 1e-3;
+    let ov = cfg.overhang_mm * 1e-3;
+    let k12x = -k11x * ov;
+    let k22x = k11x * ov * ov + 0.5 * k11x * span * span;
+    let alpha = cfg.bearing_anisotropy_ratio;
+    let spin_w = 2.0 * std::f64::consts::PI * cfg.operating_rpm / 60.0;
+    let op = &camp.operating_point;
+    for f_hz in [
+        op.mode1_backward_hz,
+        op.mode1_forward_hz,
+        op.mode2_backward_hz,
+        op.mode2_forward_hz,
+    ] {
+        let lam = (2.0 * std::f64::consts::PI * f_hz).powi(2);
+        let det_ax = (k11x - m * lam) * (k22x - it * lam) - k12x * k12x;
+        let det_ay = (alpha * k11x - m * lam) * (alpha * k22x - it * lam) - (alpha * k12x).powi(2);
+        let gyro_term =
+            (k11x - m * lam) * (alpha * k11x - m * lam) * lam * spin_w * spin_w * ip * ip;
+        let full_det = det_ax * det_ay - gyro_term;
+        let scale = det_ax.abs() * det_ay.abs() + gyro_term.abs() + 1.0;
+        assert!(
+            full_det.abs() / scale < 1e-7,
+            "Eigenfrequency {f_hz:.3} Hz failed independent 4-DOF determinant check: rel={:.3e}",
+            full_det.abs() / scale
+        );
+    }
+
+    // D. Independent exact B-Rep CMM + analytical thermal GUM uncertainty check:
+    //    Point at +21 um on ±25 um box with U_probe=2.0 um + U_therm=11.5e-6 * 200mm * 2K = 4.6 um
+    //    -> U_comb = sqrt(2.0^2 + 4.6^2) = 5.016 um -> 21 + 5.016 = 26.016 > 25.0 -> Indeterminate!
+    let box_s = BrepSolid::make_box([200.0, 40.0, 40.0], [0.0; 3]).unwrap();
+    let box_m = box_s.tessellate(0.2, 0.3);
+    let pts = vec![
+        [100.0, 40.021, 20.0],
+        [50.0, 40.000, 20.0],
+        [150.0, 0.000, 20.0],
+        [200.0, 20.000, 20.0],
+    ];
+    let rep_cmm = inspect_cmm_point_cloud_on_brep_with_budget(
+        &box_s,
+        &box_m,
+        &pts,
+        0.050, // ±25 um
+        &CmmAlignmentMode::FixedNominal,
+        1,
+        CmmUncertaintyConfig {
+            probe_uncertainty_um: 2.0,
+            thermal_delta_k_uncertainty: 2.0,
+            thermal_expansion_per_k: 11.5e-6,
+            characteristic_length_mm: 200.0,
+            registration_uncertainty_floor_um: 0.0,
+        },
+    );
+    assert_eq!(rep_cmm.reference_geometry, "ExactBRep");
+    assert_eq!(rep_cmm.exact_brep_point_count, 4);
+    assert_eq!(rep_cmm.mesh_fallback_point_count, 0);
+    assert!(rep_cmm.all_points_globally_certified);
+    assert!(rep_cmm
+        .worst_points
+        .iter()
+        .all(|p| p.projection_source == PointProjectionSource::ExactBRep));
+    let expected_u_therm = 11.5e-6 * 200.0 * 2.0 * 1_000.0; // 4.60 um
+    assert!((rep_cmm.uncertainty_budget.thermal_uncertainty_um - expected_u_therm).abs() < 1e-6);
+    assert_eq!(rep_cmm.decision_zone, Iso14253Zone::Indeterminate);
+    assert_eq!(rep_cmm.status, MetrologyStatus::NotVerified);
+    assert!(!rep_cmm.passed);
 }

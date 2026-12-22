@@ -83,7 +83,9 @@ mod ffi {
         normal_y: f64,
         normal_z: f64,
         signed_distance_mm: f64,
+        projection_residual_mm: f64,
         face_id: u32,
+        globally_certified: bool,
         valid: bool,
     }
 
@@ -884,6 +886,7 @@ mod ffi {
             cand_face_ids: &[u32],
             cand_offsets: &[u32],
         ) -> Vec<BrepPointProjectionFfi>;
+        fn estimate_shape_native_memory_bytes(shape: &ShapeHandle) -> u64;
     }
 }
 
@@ -1437,13 +1440,18 @@ pub struct FaceInfo {
     pub adjacency_hash: u64,
 }
 
-/// Exact double-precision projection of a 3D point onto the closest trimmed B-Rep face via OCCT.
+/// Exact double-precision projection of a 3D point onto the closest trimmed B-Rep face via OCCT,
+/// certified globally across all solid faces via exact analytical face AABB lower bounds.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct BrepPointProjection {
     pub closest_mm: [f64; 3],
     pub normal: [f64; 3],
     pub signed_distance_mm: f64,
+    #[serde(default)]
+    pub projection_residual_mm: f64,
     pub face_id: u32,
+    #[serde(default)]
+    pub globally_certified: bool,
     pub valid: bool,
 }
 
@@ -3193,10 +3201,19 @@ impl BrepSolid {
                 closest_mm: [r.closest_x, r.closest_y, r.closest_z],
                 normal: [r.normal_x, r.normal_y, r.normal_z],
                 signed_distance_mm: r.signed_distance_mm,
+                projection_residual_mm: r.projection_residual_mm,
                 face_id: r.face_id,
+                globally_certified: r.globally_certified,
                 valid: r.valid,
             })
             .collect()
+    }
+
+    /// Walks the actual OpenCASCADE topology, NURBS/Bezier poles & knot arrays, PCurves,
+    /// and embedded `Poly_Triangulation` buffers inside this `TopoDS_Shape` to measure real
+    /// native OCCT memory allocation (bytes) rather than flat per-face/per-edge heuristics.
+    pub fn native_memory_bytes(&self) -> usize {
+        ffi::estimate_shape_native_memory_bytes(&self.inner) as usize
     }
 
     pub fn export_iges(&self, path: &Path) -> Result<(), KernelError> {

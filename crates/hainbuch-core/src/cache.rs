@@ -9,7 +9,7 @@ use crate::{FeatureDiagnostic, PartDocument};
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 /// Default memory budget for the process-wide content-addressable solid cache (256 MiB).
 pub const DEFAULT_CACHE_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -26,16 +26,119 @@ pub struct CachedSolidArtifact {
     pub diagnostics: Arc<Vec<FeatureDiagnostic>>,
     pub has_errors: bool,
     pub estimated_bytes: usize,
+    /// Actual measured OCCT native B-Rep / NURBS / PCurve / triangulation footprint (bytes).
+    pub native_occt_bytes: usize,
     pub revision: u64,
 }
 
-/// Estimates heap memory footprint (bytes) of a tessellated `RenderMesh`, B-Rep handle overhead,
-/// and feature diagnostic vector for byte-budgeted LRU accounting (FIX-07).
-pub fn estimate_artifact_bytes(
-    mesh: &RenderMesh,
-    mass_props: &MassProperties,
-    diagnostics: &[FeatureDiagnostic],
-) -> usize {
+/// Queries live OS resident memory usage (RSS / Working Set in bytes) of the current process
+/// with zero external crate dependencies (macOS Mach `task_info`, Linux `/proc/self/status`,
+/// Windows `kernel32::K32GetProcessMemoryInfo`).
+pub fn process_resident_memory_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [u32; 2],
+            system_time: [u32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut MachTaskBasicInfo,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        let mut info = MachTaskBasicInfo {
+            virtual_size: 0,
+            resident_size: 0,
+            resident_size_max: 0,
+            user_time: [0, 0],
+            system_time: [0, 0],
+            policy: 0,
+            suspend_count: 0,
+        };
+        let mut count =
+            (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `info` is properly initialized and `count` matches `MACH_TASK_BASIC_INFO_COUNT`.
+        let kr = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) };
+        if kr == 0 && info.resident_size > 0 {
+            usize::try_from(info.resident_size).ok()
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb = rest.split_whitespace().next()?.parse::<usize>().ok()?;
+                return kb.checked_mul(1024);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        // SAFETY: `counters.cb` is set to exact struct size and `GetCurrentProcess()` returns the pseudo-handle.
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok != 0 && counters.working_set_size > 0 {
+            Some(counters.working_set_size)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn estimate_mesh_and_diag_bytes(mesh: &RenderMesh, diagnostics: &[FeatureDiagnostic]) -> usize {
     let mesh_bytes = mesh.positions.len() * std::mem::size_of::<[f32; 3]>()
         + mesh.normals.len() * std::mem::size_of::<[f32; 3]>()
         + mesh.vert_face_ids.len() * std::mem::size_of::<u32>()
@@ -44,25 +147,58 @@ pub fn estimate_artifact_bytes(
         + mesh.edge_segment_ids.len() * std::mem::size_of::<u32>()
         + mesh.faces.len() * std::mem::size_of::<hainbuch_kernel::FaceInfo>()
         + mesh.edges.len() * (std::mem::size_of::<hainbuch_kernel::EdgeInfo>() + 64);
-    // Conservative OCCT B-Rep topology footprint (~4 KiB per B-Rep face + 1 KiB per edge)
+    let diag_bytes: usize = diagnostics.iter().map(|d| d.message.len() + 64).sum();
+    mesh_bytes.saturating_add(diag_bytes)
+}
+
+/// Measures actual heap + native OCCT memory footprint `(total_bytes, native_occt_bytes)` by
+/// walking the real OCCT `TopoDS_Shape` NURBS/Bezier/triangulation/PCurve allocations rather than
+/// relying solely on flat per-face/per-edge heuristics.
+pub fn measure_artifact_bytes(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    diagnostics: &[FeatureDiagnostic],
+) -> (usize, usize) {
+    let native_occt_bytes = solid.native_memory_bytes().max(256);
+    let total = estimate_mesh_and_diag_bytes(mesh, diagnostics)
+        .saturating_add(native_occt_bytes)
+        .max(1_024);
+    (total, native_occt_bytes)
+}
+
+/// Fallback heuristic memory estimator when only `RenderMesh` + `MassProperties` are available
+/// without a live `BrepSolid` handle.
+pub fn estimate_artifact_bytes(
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    diagnostics: &[FeatureDiagnostic],
+) -> usize {
     let brep_bytes =
         (mass_props.num_faces as usize) * 4_096 + (mass_props.num_edges as usize) * 1_024 + 8_192;
-    let diag_bytes: usize = diagnostics.iter().map(|d| d.message.len() + 64).sum();
-    mesh_bytes
+    estimate_mesh_and_diag_bytes(mesh, diagnostics)
         .saturating_add(brep_bytes)
-        .saturating_add(diag_bytes)
         .max(1_024)
 }
 
-/// Statistics for inspecting cache efficiency, memory usage, evictions, and single-flight
-/// coalescing in profiling and CI tests.
+/// Statistics for inspecting cache efficiency, measured Rust + native OCCT memory usage,
+/// externally pinned evicted `Arc` handles, live OS process RSS, evictions, and single-flight coalescing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub entries: usize,
+    /// Measured bytes of currently cache-resident artifacts (Rust mesh + native OCCT + diagnostics).
     pub memory_bytes: usize,
+    /// Measured native OCCT B-Rep / NURBS / triangulation bytes across cache-resident artifacts.
+    pub native_occt_bytes: usize,
+    /// Configured soft working-set cap for cache-resident entries (does not force-free external `Arc`s).
     pub memory_budget_bytes: usize,
+    /// Number of evicted cache artifacts still kept alive in RAM by external caller `Arc` references.
+    pub evicted_pinned_count: usize,
+    /// Measured bytes of evicted cache artifacts still retained by external `Arc` references.
+    pub evicted_pinned_bytes: usize,
+    /// Live OS process resident memory (RSS / Working Set in bytes), if supported by the platform.
+    pub process_rss_bytes: Option<usize>,
     pub evictions: u64,
     pub single_flight_coalesced: u64,
 }
@@ -80,6 +216,7 @@ struct ContentCacheInner {
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
+    total_native_occt_bytes: usize,
     index: HashMap<String, usize>,
     nodes: Vec<LruNode>,
     free_slots: Vec<usize>,
@@ -87,6 +224,8 @@ struct ContentCacheInner {
     head: Option<usize>,
     /// Newest (most-recently-used) entry index.
     tail: Option<usize>,
+    /// Weak trackers for evicted artifacts that may still be retained in RAM by external `Arc` clones.
+    evicted_live_refs: Vec<(Weak<Mutex<BrepSolid>>, usize)>,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -99,16 +238,28 @@ impl ContentCacheInner {
             max_entries: max_entries.max(8),
             max_bytes: max_bytes.max(64 * 1024),
             total_bytes: 0,
+            total_native_occt_bytes: 0,
             index: HashMap::new(),
             nodes: Vec::new(),
             free_slots: Vec::new(),
             head: None,
             tail: None,
+            evicted_live_refs: Vec::new(),
             hits: 0,
             misses: 0,
             evictions: 0,
             single_flight_coalesced: 0,
         }
+    }
+
+    fn prune_evicted_refs(&mut self) -> (usize, usize) {
+        self.evicted_live_refs.retain(|(w, _)| w.strong_count() > 0);
+        let count = self.evicted_live_refs.len();
+        let bytes: usize = self
+            .evicted_live_refs
+            .iter()
+            .fold(0usize, |acc, (_, b)| acc.saturating_add(*b));
+        (count, bytes)
     }
 
     /// Unlinks `idx` from the doubly-linked list in O(1).
@@ -142,7 +293,15 @@ impl ContentCacheInner {
         self.unlink(idx);
         let key = std::mem::take(&mut self.nodes[idx].key);
         if let Some(old) = self.nodes[idx].val.take() {
-            self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes.max(1));
+            let bytes = old.estimated_bytes.max(1);
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            self.total_native_occt_bytes = self
+                .total_native_occt_bytes
+                .saturating_sub(old.native_occt_bytes);
+            if Arc::strong_count(&old.solid) > 1 {
+                self.evicted_live_refs
+                    .push((Arc::downgrade(&old.solid), bytes));
+            }
         }
         self.nodes[idx].occupied = false;
         self.index.remove(&key);
@@ -185,6 +344,7 @@ impl ContentCacheInner {
             return;
         }
         let item_bytes = val.estimated_bytes.max(1);
+        let item_native = val.native_occt_bytes;
         // If a single artifact exceeds the entire cache byte budget, skip caching rather than
         // flushing the cache and overflowing the budget.
         if item_bytes > self.max_bytes {
@@ -221,6 +381,7 @@ impl ContentCacheInner {
             slot
         };
         self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        self.total_native_occt_bytes = self.total_native_occt_bytes.saturating_add(item_native);
         self.index.insert(key, idx);
         self.push_tail(idx);
     }
@@ -235,12 +396,22 @@ impl ContentCacheInner {
     }
 
     fn clear(&mut self) {
+        for node in &mut self.nodes {
+            if let Some(old) = node.val.take() {
+                if Arc::strong_count(&old.solid) > 1 {
+                    self.evicted_live_refs
+                        .push((Arc::downgrade(&old.solid), old.estimated_bytes.max(1)));
+                }
+            }
+        }
         self.index.clear();
         self.nodes.clear();
         self.free_slots.clear();
         self.head = None;
         self.tail = None;
         self.total_bytes = 0;
+        self.total_native_occt_bytes = 0;
+        let _ = self.prune_evicted_refs();
         self.hits = 0;
         self.misses = 0;
         self.evictions = 0;
@@ -721,20 +892,31 @@ pub fn cache_insert(artifact: CachedSolidArtifact) {
     }
 }
 
-/// Returns global cache hit/miss/memory/eviction/single-flight statistics.
+/// Returns global cache hit/miss/memory/native-OCCT/RSS/eviction/single-flight statistics.
 pub fn cache_stats() -> CacheStats {
+    let rss = process_resident_memory_bytes();
     global_cache()
         .lock()
-        .map(|g| CacheStats {
-            hits: g.hits,
-            misses: g.misses,
-            entries: g.index.len(),
-            memory_bytes: g.total_bytes,
-            memory_budget_bytes: g.max_bytes,
-            evictions: g.evictions,
-            single_flight_coalesced: g.single_flight_coalesced,
+        .map(|mut g| {
+            let (evicted_pinned_count, evicted_pinned_bytes) = g.prune_evicted_refs();
+            CacheStats {
+                hits: g.hits,
+                misses: g.misses,
+                entries: g.index.len(),
+                memory_bytes: g.total_bytes,
+                native_occt_bytes: g.total_native_occt_bytes,
+                memory_budget_bytes: g.max_bytes,
+                evicted_pinned_count,
+                evicted_pinned_bytes,
+                process_rss_bytes: rss,
+                evictions: g.evictions,
+                single_flight_coalesced: g.single_flight_coalesced,
+            }
         })
-        .unwrap_or_default()
+        .unwrap_or(CacheStats {
+            process_rss_bytes: rss,
+            ..Default::default()
+        })
 }
 
 /// Adjusts the process-wide memory budget (bytes) of the solid cache, immediately evicting
@@ -809,7 +991,8 @@ pub fn rebuild_cached(doc: &PartDocument, deflection_mm: f64) -> Option<CachedSo
     let out = doc.rebuild(deflection_mm);
     let has_errors = out.has_errors();
     let result = out.solid.map(|solid| {
-        let estimated_bytes = estimate_artifact_bytes(&out.mesh, &out.mass_props, &out.diagnostics);
+        let (estimated_bytes, native_occt_bytes) =
+            measure_artifact_bytes(&solid, &out.mesh, &out.diagnostics);
         let revision = NEXT_CACHE_REVISION.fetch_add(1, Ordering::Relaxed);
         CachedSolidArtifact {
             content_key: key,
@@ -819,6 +1002,7 @@ pub fn rebuild_cached(doc: &PartDocument, deflection_mm: f64) -> Option<CachedSo
             diagnostics: Arc::new(out.diagnostics),
             has_errors,
             estimated_bytes,
+            native_occt_bytes,
             revision,
         }
     });

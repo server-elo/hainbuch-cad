@@ -3189,6 +3189,47 @@ pub fn run_3d_tolerance_monte_carlo(cfg: &MonteCarlo3DConfig) -> MonteCarlo3DRep
 // 6. Real CMM / 3D-Scan Point-Cloud vs. CAD Deviation (Kabsch ICP Alignment)
 // ============================================================================
 
+/// Exact provenance of how a CMM measurement point was projected onto the CAD reference surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PointProjectionSource {
+    /// Projected onto an exact trimmed analytical OCCT B-Rep surface with global AABB certification.
+    ExactBRep,
+    /// Evaluated on a tessellated `RenderMesh` because caller invoked mesh-only inspection.
+    #[default]
+    RenderMesh,
+    /// Fallback to tessellated mesh after B-Rep projection failed (NEVER allowed to emit ExactBRep PASS).
+    MeshFallback,
+    /// Strict B-Rep projection failed completely for this point (forces `NotVerified`).
+    Failed,
+}
+
+/// Optional expanded uncertainty inputs (ISO 14253-1 / GUM) beyond CMM probe MPE.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CmmUncertaintyConfig {
+    /// Expanded CMM probe MPE / repeatability uncertainty `U_probe (k=2)` in micrometers.
+    pub probe_uncertainty_um: f64,
+    /// Expanded temperature uncertainty `U_T (k=2)` in Kelvin (e.g. `0.5 K` in metrology lab, `2.0 K` shop floor).
+    pub thermal_delta_k_uncertainty: f64,
+    /// Material linear thermal expansion coefficient `alpha` in `1/K` (e.g. `11.5e-6` for 42CrMo4 steel).
+    pub thermal_expansion_per_k: f64,
+    /// Characteristic workpiece length `L` in mm (`<= 0` auto-uses CAD bounding-box diagonal).
+    pub characteristic_length_mm: f64,
+    /// Optional minimum floor for registration/fixture uncertainty `U_reg (k=2)` in micrometers.
+    pub registration_uncertainty_floor_um: f64,
+}
+
+/// Complete ISO 14253-1 / GUM combined expanded uncertainty budget (`k = 2`) for CMM conformance decisions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CmmUncertaintyBudget {
+    pub probe_uncertainty_um: f64,
+    pub registration_uncertainty_um: f64,
+    pub thermal_uncertainty_um: f64,
+    pub geometry_reference_uncertainty_um: f64,
+    pub combined_expanded_uncertainty_um: f64,
+    pub coverage_factor_k: f64,
+    pub contributors: Vec<String>,
+}
+
 /// One measured CMM/3D-scan point compared against the nominal CAD B-Rep surface.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmmPointDeviation {
@@ -3198,6 +3239,15 @@ pub struct CmmPointDeviation {
     /// Signed normal deviation in micrometers (`+` = excess material outside CAD, `-` = undercut inside CAD).
     pub signed_deviation_um: f64,
     pub face_id: u32,
+    /// Explicit geometric provenance of this point's projection (never masks fallback as ExactBRep).
+    #[serde(default)]
+    pub projection_source: PointProjectionSource,
+    /// Per-point geometric projection uncertainty / surface residual in micrometers.
+    #[serde(default)]
+    pub projection_uncertainty_um: f64,
+    /// `true` when OCCT global analytical face-AABB lower-bound certification proved no closer face exists.
+    #[serde(default)]
+    pub globally_certified: bool,
 }
 
 /// ISO 5459 Datum Reference Frame for deterministic datum-constrained CMM alignment:
@@ -3265,12 +3315,28 @@ pub struct CmmInspectionReport {
     /// Number of rigid-body degrees of freedom reliably observed/constrained (`0..=6`).
     #[serde(default)]
     pub observable_dof: usize,
+    /// Singular-value condition number `kappa(J) = sqrt(lambda_max / lambda_min)` of the
+    /// length-normalized 6×6 point-to-plane registration Jacobian `H = J^T J` (Best-Fit ICP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_condition_number: Option<f64>,
     /// Explicit documentation of any unconstrained or unobservable degrees of freedom.
     #[serde(default)]
     pub free_dof_notes: Vec<String>,
-    /// Geometric reference used for point projection (`"ExactBRep"` or `"RenderMesh"`).
+    /// Geometric reference used for point projection (`"ExactBRep"`, `"BRepProjectionIncomplete"`, or `"RenderMesh"`).
     #[serde(default)]
     pub reference_geometry: String,
+    /// Number of points projected via exact certified OCCT B-Rep surfaces.
+    #[serde(default)]
+    pub exact_brep_point_count: usize,
+    /// Number of points evaluated via tessellated mesh fallback (must be `0` in strict ExactBRep mode).
+    #[serde(default)]
+    pub mesh_fallback_point_count: usize,
+    /// Number of points where exact B-Rep projection failed (forces `NotVerified`).
+    #[serde(default)]
+    pub failed_projection_point_count: usize,
+    /// `true` iff every projected point completed global analytical B-Rep face-AABB certification.
+    #[serde(default)]
+    pub all_points_globally_certified: bool,
     /// Independently measured 3D tilt angle of secondary Datum B cylinder axis vs. primary Datum A normal (deg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum_axis_tilt_deg: Option<f64>,
@@ -3279,9 +3345,16 @@ pub struct CmmInspectionReport {
     pub aligned_rotation_deg: f64,
     /// ISO 1101 bilateral surface profile tolerance width `T` (`± T/2`) in mm.
     pub profile_tolerance_mm: f64,
-    /// Expanded CMM + CAD measurement uncertainty `U (k=2)` in micrometers used for ISO 14253-1 guard-banding.
+    /// Expanded CMM probe measurement uncertainty `U_probe (k=2)` in micrometers.
     #[serde(default)]
     pub probe_uncertainty_um: f64,
+    /// Combined ISO 14253-1 / GUM expanded uncertainty `U_combined (k=2)` in micrometers
+    /// (probe + registration + thermal + reference geometry) actually applied to the guard band.
+    #[serde(default)]
+    pub combined_uncertainty_um: f64,
+    /// Itemized GUM uncertainty budget used for the ISO 14253-1 conformance decision.
+    #[serde(default)]
+    pub uncertainty_budget: CmmUncertaintyBudget,
     /// ISO 14253-1 decision zone accounting for `probe_uncertainty_um` guard band.
     #[serde(default)]
     pub decision_zone: Iso14253Zone,
@@ -3834,6 +3907,201 @@ fn solve_6x6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
     Some(x)
 }
 
+/// Cyclic Jacobi eigensolver for a real symmetric 6×6 matrix, returning
+/// `(eigenvalues_descending, eigenvectors_columns)` to machine precision.
+fn sym_6x6_jacobi_eigen(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
+    let mut v = [[0.0_f64; 6]; 6];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for _ in 0..80 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = 0.0_f64;
+        for (i, a_row) in a.iter().enumerate() {
+            for (j, &val) in a_row.iter().enumerate().skip(i + 1) {
+                let av = val.abs();
+                if av > max_off {
+                    max_off = av;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if max_off < 1e-15 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        for r in 0..6 {
+            if r == p || r == q {
+                continue;
+            }
+            let arp = a[r][p];
+            let arq = a[r][q];
+            a[r][p] = c * arp - s * arq;
+            a[p][r] = a[r][p];
+            a[r][q] = s * arp + c * arq;
+            a[q][r] = a[r][q];
+        }
+        for v_row in &mut v {
+            let vp = v_row[p];
+            let vq = v_row[q];
+            v_row[p] = c * vp - s * vq;
+            v_row[q] = s * vp + c * vq;
+        }
+    }
+    let mut order = [0usize, 1, 2, 3, 4, 5];
+    order.sort_by(|&i, &j| a[j][j].total_cmp(&a[i][i]));
+    let mut evals = [0.0_f64; 6];
+    let mut evecs = [[0.0_f64; 6]; 6];
+    for col in 0..6 {
+        let src = order[col];
+        evals[col] = a[src][src];
+        for row in 0..6 {
+            evecs[row][col] = v[row][src];
+        }
+    }
+    (evals, evecs)
+}
+
+/// 6-DOF registration observability diagnostics derived from the eigenvalues of the
+/// length-normalized point-to-plane registration information matrix `H = (1/N) J^T J`.
+struct RegistrationObservability {
+    rank: usize,
+    condition_number: f64,
+    unobservable_notes: Vec<String>,
+}
+
+/// Evaluates the exact numerical rank and singular-value conditioning `kappa(J)` of the 6-DOF
+/// point-to-plane registration Jacobian `J_i = [((p_i - c) x n_i) / L_char, n_i]`.
+/// Detects geometric symmetries (e.g. open cylinder -> rank 4, capped cylinder -> rank 5,
+/// single plane / sphere -> rank 3) that a raw 3D point-cloud scatter check cannot catch.
+fn analyze_icp_registration_observability(
+    pts: &[[f64; 3]],
+    normals: &[[f64; 3]],
+) -> RegistrationObservability {
+    let n = pts.len().min(normals.len());
+    if n == 0 {
+        return RegistrationObservability {
+            rank: 0,
+            condition_number: f64::INFINITY,
+            unobservable_notes: vec![
+                "Keine gueltigen Korrespondenzen fuer 6-DOF-Beobachtbarkeit.".into(),
+            ],
+        };
+    }
+    let inv_n = 1.0 / (n as f64);
+    let mut c = [0.0_f64; 3];
+    for p in &pts[..n] {
+        c[0] += p[0];
+        c[1] += p[1];
+        c[2] += p[2];
+    }
+    c = scale3(c, inv_n);
+    let mut scale_sq = 0.0;
+    for p in &pts[..n] {
+        let d = sub3(*p, c);
+        scale_sq += dot3(d, d);
+    }
+    let char_len = (scale_sq * inv_n).sqrt().max(1.0);
+
+    let mut h = [[0.0_f64; 6]; 6];
+    for i in 0..n {
+        let pc = sub3(pts[i], c);
+        let Some(normal) = unit_dir_or_none(normals[i]) else {
+            continue;
+        };
+        let pxn = cross3(pc, normal);
+        let j = [
+            pxn[0] / char_len,
+            pxn[1] / char_len,
+            pxn[2] / char_len,
+            normal[0],
+            normal[1],
+            normal[2],
+        ];
+        for r in 0..6 {
+            for col in 0..6 {
+                h[r][col] += j[r] * j[col] * inv_n;
+            }
+        }
+    }
+
+    let (evals, evecs) = sym_6x6_jacobi_eigen(h);
+    let lmax = evals[0].max(0.0);
+    if !lmax.is_finite() || lmax <= 1e-12 {
+        return RegistrationObservability {
+            rank: 0,
+            condition_number: f64::INFINITY,
+            unobservable_notes: vec![
+                "Registrierungs-Jacobi-Matrix ist vollstaendig degeneriert (lambda_max <= 1e-12)."
+                    .into(),
+            ],
+        };
+    }
+    // Threshold lambda_k / lambda_max > 1e-5 corresponds to singular-value condition kappa(J) < 316.2:
+    // preserves slender 6-DOF parts while reliably rejecting open cylinders (rank 4), capped
+    // cylinders (rank 5), spheres/planes (rank 3), and near-axisymmetric rings (lambda_min/lmax ~ 1e-6).
+    const REL_LAMBDA_TOL: f64 = 1e-5;
+    let abs_tol = lmax * REL_LAMBDA_TOL;
+    let mut rank = 0usize;
+    let mut unobservable_notes = Vec::new();
+    for (k, &lam_raw) in evals.iter().enumerate() {
+        let lam = lam_raw.max(0.0);
+        if lam.is_finite() && lam > abs_tol {
+            rank += 1;
+        } else {
+            let rot_v = [evecs[0][k], evecs[1][k], evecs[2][k]];
+            let trn_v = [evecs[3][k], evecs[4][k], evecs[5][k]];
+            let rot_norm = norm3(rot_v);
+            let trn_norm = norm3(trn_v);
+            let rel_lam = lam / lmax;
+            let desc = if rot_norm >= trn_norm && rot_norm > 1e-6 {
+                let ax = scale3(rot_v, 1.0 / rot_norm);
+                format!(
+                    "Unbeobachtbarer Freiheitsgrad (Rotation um Achse [{:.2}, {:.2}, {:.2}], lambda/lambda_max={:.2e}).",
+                    ax[0], ax[1], ax[2], rel_lam
+                )
+            } else if trn_norm > 1e-6 {
+                let ax = scale3(trn_v, 1.0 / trn_norm);
+                format!(
+                    "Unbeobachtbarer Freiheitsgrad (Translation entlang [{:.2}, {:.2}, {:.2}], lambda/lambda_max={:.2e}).",
+                    ax[0], ax[1], ax[2], rel_lam
+                )
+            } else {
+                format!("Unbeobachtbarer Freiheitsgrad #{k} (lambda/lambda_max={rel_lam:.2e}).")
+            };
+            unobservable_notes.push(desc);
+        }
+    }
+    let lmin = evals[5].max(0.0);
+    let condition_number = if lmin > 1e-30 {
+        (lmax / lmin).sqrt()
+    } else {
+        f64::INFINITY
+    };
+    RegistrationObservability {
+        rank: rank.min(n),
+        condition_number,
+        unobservable_notes,
+    }
+}
+
 /// One Chen-Medioni Point-to-Plane 6-DOF Gauss-Newton SE(3) alignment step (quadratic convergence
 /// on planar and cylindrical CAD faces, strictly rigid `R in SO(3)` via Rodrigues exponential map).
 fn point_to_plane_step(
@@ -4374,6 +4642,7 @@ struct DatumTransformResult {
     rot: [[f64; 3]; 3],
     trans: [f64; 3],
     measured_axis_tilt_deg: Option<f64>,
+    registration_uncertainty_um: f64,
     observable_dof: usize,
     free_dof_notes: Vec<String>,
     warnings: Vec<String>,
@@ -4480,7 +4749,14 @@ fn compute_datum_plane_axis_transform(
         mean_along_a += dot3(rp, a_nom);
     }
     mean_along_a /= datum.measured_axis_points_mm.len() as f64;
-    let ([cu, cv], _radius, _circ_rms, _cond) = fit_2d_circle_checked(&pts_uv)?;
+    let ([cu, cv], _radius, circ_rms_mm, _cond) = fit_2d_circle_checked(&pts_uv)?;
+    let plane_rms_mm = (evals[2].max(0.0) * inv_na).sqrt();
+    let n_a = datum.measured_plane_points_mm.len().max(1) as f64;
+    let n_b = datum.measured_axis_points_mm.len().max(1) as f64;
+    // Expanded (k=2) datum alignment uncertainty propagated from measured Datum A plane & Datum B circle RMS
+    let reg_u_plane_um = 2.0 * (plane_rms_mm * 1_000.0) / n_a.sqrt();
+    let reg_u_axis_um = 2.0 * (circ_rms_mm * 1_000.0) / n_b.sqrt();
+    let registration_uncertainty_um = reg_u_plane_um.hypot(reg_u_axis_um);
 
     let mut warnings = Vec::new();
     let measured_axis_tilt_deg = fit_independent_3d_cylinder_axis(&pts_rot, a_nom).map(|(_, deg)| {
@@ -4517,6 +4793,7 @@ fn compute_datum_plane_axis_transform(
         rot,
         trans,
         measured_axis_tilt_deg,
+        registration_uncertainty_um,
         observable_dof: 5,
         free_dof_notes,
         warnings,
@@ -4565,14 +4842,18 @@ pub fn inspect_cmm_point_cloud_with_options(
         profile_tolerance_mm,
         alignment,
         max_icp_iters,
-        probe_uncertainty_um,
+        CmmUncertaintyConfig {
+            probe_uncertainty_um,
+            ..Default::default()
+        },
     )
 }
 
 /// Precision CMM / 3D-scan point-cloud inspection using BVH candidate face search followed by
-/// exact double-precision OCCT trimmed B-Rep surface projection (`FIX-02`), direct Jacobi SVD
-/// with rank/DOF validation (`FIX-06`), validated ISO 5459 Datum A/B geometry (`FIX-03`),
-/// explicit ICP [`RegistrationStatus`] (`FIX-04`), and ISO 14253-1 GUM guard-banding.
+/// globally certified double-precision OCCT trimmed B-Rep surface projection (`FIX-02`, zero silent
+/// mesh fallback), direct Jacobi SVD with rank/DOF validation (`FIX-06`), validated ISO 5459 Datum A/B
+/// geometry (`FIX-03`), explicit ICP [`RegistrationStatus`] (`FIX-04`), and full ISO 14253-1 GUM
+/// combined uncertainty guard-banding.
 pub fn inspect_cmm_point_cloud_on_brep(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -4582,6 +4863,31 @@ pub fn inspect_cmm_point_cloud_on_brep(
     max_icp_iters: usize,
     probe_uncertainty_um: f64,
 ) -> CmmInspectionReport {
+    inspect_cmm_point_cloud_on_brep_with_budget(
+        solid,
+        mesh,
+        measured_points_mm,
+        profile_tolerance_mm,
+        alignment,
+        max_icp_iters,
+        CmmUncertaintyConfig {
+            probe_uncertainty_um,
+            ..Default::default()
+        },
+    )
+}
+
+/// Precision CMM / 3D-scan inspection on exact OCCT B-Rep with full configurable GUM uncertainty
+/// budget (probe MPE + datum/ICP registration + thermal expansion + B-Rep surface residual).
+pub fn inspect_cmm_point_cloud_on_brep_with_budget(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    measured_points_mm: &[[f64; 3]],
+    profile_tolerance_mm: f64,
+    alignment: &CmmAlignmentMode,
+    max_icp_iters: usize,
+    uncertainty_cfg: CmmUncertaintyConfig,
+) -> CmmInspectionReport {
     inspect_cmm_point_cloud_internal(
         Some(solid),
         mesh,
@@ -4589,8 +4895,19 @@ pub fn inspect_cmm_point_cloud_on_brep(
         profile_tolerance_mm,
         alignment,
         max_icp_iters,
-        probe_uncertainty_um,
+        uncertainty_cfg,
     )
+}
+
+#[derive(Clone, Copy)]
+struct CmmSurfaceQuery {
+    closest_mm: [f64; 3],
+    normal: [f64; 3],
+    signed_dist_mm: f64,
+    face_id: u32,
+    source: PointProjectionSource,
+    proj_uncertainty_um: f64,
+    globally_certified: bool,
 }
 
 fn inspect_cmm_point_cloud_internal(
@@ -4600,8 +4917,9 @@ fn inspect_cmm_point_cloud_internal(
     profile_tolerance_mm: f64,
     alignment: &CmmAlignmentMode,
     max_icp_iters: usize,
-    probe_uncertainty_um: f64,
+    uncertainty_cfg: CmmUncertaintyConfig,
 ) -> CmmInspectionReport {
+    let probe_uncertainty_um = uncertainty_cfg.probe_uncertainty_um;
     let align_best_fit = matches!(alignment, CmmAlignmentMode::BestFitIcp);
     let mode_label = match alignment {
         CmmAlignmentMode::FixedNominal => "Datum-Fix",
@@ -4624,8 +4942,13 @@ fn inspect_cmm_point_cloud_internal(
         alignment_mode: mode_label.into(),
         registration_status: reg_status,
         observable_dof: obs_dof,
+        registration_condition_number: None,
         free_dof_notes: dof_notes,
         reference_geometry: ref_geom_label.into(),
+        exact_brep_point_count: 0,
+        mesh_fallback_point_count: 0,
+        failed_projection_point_count: 0,
+        all_points_globally_certified: false,
         datum_axis_tilt_deg: None,
         icp_iterations: 0,
         aligned_translation_mm: [0.0; 3],
@@ -4640,6 +4963,13 @@ fn inspect_cmm_point_cloud_internal(
         } else {
             0.0
         },
+        combined_uncertainty_um: if probe_uncertainty_um.is_finite() && probe_uncertainty_um >= 0.0
+        {
+            probe_uncertainty_um
+        } else {
+            0.0
+        },
+        uncertainty_budget: CmmUncertaintyBudget::default(),
         decision_zone: Iso14253Zone::NotApplicable,
         rms_deviation_um: 0.0,
         mean_signed_deviation_um: 0.0,
@@ -4682,13 +5012,23 @@ fn inspect_cmm_point_cloud_internal(
             "Ungueltige Flaechenprofiltoleranz profile_tolerance_mm (muss > 0 sein).".into(),
         );
     }
-    if !probe_uncertainty_um.is_finite() || probe_uncertainty_um < 0.0 {
+    if !probe_uncertainty_um.is_finite()
+        || probe_uncertainty_um < 0.0
+        || !uncertainty_cfg.thermal_delta_k_uncertainty.is_finite()
+        || uncertainty_cfg.thermal_delta_k_uncertainty < 0.0
+        || !uncertainty_cfg.thermal_expansion_per_k.is_finite()
+        || uncertainty_cfg.thermal_expansion_per_k < 0.0
+        || !uncertainty_cfg.characteristic_length_mm.is_finite()
+        || !uncertainty_cfg
+            .registration_uncertainty_floor_um
+            .is_finite()
+        || uncertainty_cfg.registration_uncertainty_floor_um < 0.0
+    {
         return not_verified(
             RegistrationStatus::InvalidCorrespondences,
             0,
             Vec::new(),
-            "Ungueltige CMM-Messunsicherheit probe_uncertainty_um (muss endlich und >= 0 sein)."
-                .into(),
+            "Ungueltige CMM-Messunsicherheits-Parameter (muessen endlich und >= 0 sein).".into(),
         );
     }
     if mesh.positions.len() < 3 || mesh.indices.len() < 3 {
@@ -4755,29 +5095,112 @@ fn inspect_cmm_point_cloud_internal(
         );
     }
 
+    // Precompute per-face max chord sag (um) for curved faces in RenderMesh mode so mesh-only
+    // inspections quantify actual geometric tessellation error honestly in their GUM budget.
+    let mut face_chord_sag_um: HashMap<u32, f64> = HashMap::new();
+    let mut mesh_bmin = [f64::INFINITY; 3];
+    let mut mesh_bmax = [f64::NEG_INFINITY; 3];
+    for p in &mesh.positions {
+        for k in 0..3 {
+            let v = f64::from(p[k]);
+            if v.is_finite() {
+                mesh_bmin[k] = mesh_bmin[k].min(v);
+                mesh_bmax[k] = mesh_bmax[k].max(v);
+            }
+        }
+    }
+    if solid.is_none() {
+        let face_map_info: HashMap<u32, &FaceInfo> = mesh.faces.iter().map(|f| (f.id, f)).collect();
+        let mut face_max_chord: HashMap<u32, f64> = HashMap::new();
+        for tri in &tris {
+            if let Some(fi) = face_map_info.get(&tri.face_id) {
+                if !fi.is_planar && fi.surface_type != SurfaceKind::Plane && fi.radius_mm > 1e-6 {
+                    let ax = unit_dir_or_none(f32_to_f64_3(fi.normal)).unwrap_or([0.0, 1.0, 0.0]);
+                    for (a, b) in [(tri.v0, tri.v1), (tri.v1, tri.v2), (tri.v2, tri.v0)] {
+                        let e = sub3(b, a);
+                        let e_perp = sub3(e, scale3(ax, dot3(e, ax)));
+                        let len = norm3(e_perp);
+                        let entry = face_max_chord.entry(tri.face_id).or_insert(0.0);
+                        if len > *entry {
+                            *entry = len;
+                        }
+                    }
+                }
+            }
+        }
+        for (fid, chord_mm) in face_max_chord {
+            if let Some(fi) = face_map_info.get(&fid) {
+                let sag = compute_curved_chord_sag_um(fi.radius_mm, chord_mm, 0.0);
+                face_chord_sag_um.insert(fid, sag);
+            }
+        }
+    }
+
     let bvh = CmmTriBvh::build(tris);
-    // Batch closest-point query: uses BVH candidate faces -> exact OCCT trimmed B-Rep projection
-    // whenever `solid` is present, falling back to exact point-to-triangle BVH on mesh-only calls.
-    let query_batch = |pts: &[[f64; 3]]| -> Vec<([f64; 3], [f64; 3], f64, u32)> {
+    // Batch closest-point query:
+    // - Strict ExactBRep mode (`solid.is_some()`): seeds OCCT with 12 BVH candidates, then OCCT
+    //   performs a mathematically sound global analytical face-AABB lower-bound pass over ALL
+    //   solid faces. NEVER silently falls back to `bvh.closest_query(p)` — any failed point is
+    //   marked `PointProjectionSource::Failed` and blocks `PASS`!
+    // - RenderMesh mode (`solid.is_none()`): exact point-to-triangle BVH with chord-sag tracking.
+    let query_batch = |pts: &[[f64; 3]]| -> Vec<CmmSurfaceQuery> {
         if let Some(sol) = solid {
             let cands: Vec<Vec<u32>> = pts
                 .iter()
-                .map(|&p| bvh.candidate_faces_for_point(p, 6))
+                .map(|&p| bvh.candidate_faces_for_point(p, 12))
                 .collect();
             let projs = sol.project_points_to_faces(pts, &cands);
             pts.iter()
                 .enumerate()
                 .map(|(i, &p)| {
                     if let Some(pr) = projs.get(i) {
-                        if pr.valid && pr.signed_distance_mm.is_finite() {
-                            return (pr.closest_mm, pr.normal, pr.signed_distance_mm, pr.face_id);
+                        if pr.valid && pr.signed_distance_mm.is_finite() && pr.face_id > 0 {
+                            let res_um = if pr.projection_residual_mm.is_finite()
+                                && pr.projection_residual_mm >= 0.0
+                            {
+                                pr.projection_residual_mm * 1_000.0
+                            } else {
+                                0.0
+                            };
+                            return CmmSurfaceQuery {
+                                closest_mm: pr.closest_mm,
+                                normal: pr.normal,
+                                signed_dist_mm: pr.signed_distance_mm,
+                                face_id: pr.face_id,
+                                source: PointProjectionSource::ExactBRep,
+                                proj_uncertainty_um: res_um,
+                                globally_certified: pr.globally_certified,
+                            };
                         }
                     }
-                    bvh.closest_query(p)
+                    // Strict ExactBRep mode: NEVER silently substitute mesh distance!
+                    CmmSurfaceQuery {
+                        closest_mm: p,
+                        normal: [0.0, 1.0, 0.0],
+                        signed_dist_mm: f64::NAN,
+                        face_id: 0,
+                        source: PointProjectionSource::Failed,
+                        proj_uncertainty_um: f64::INFINITY,
+                        globally_certified: false,
+                    }
                 })
                 .collect()
         } else {
-            pts.iter().map(|&p| bvh.closest_query(p)).collect()
+            pts.iter()
+                .map(|&p| {
+                    let (q, n, sd, fid) = bvh.closest_query(p);
+                    let sag_um = face_chord_sag_um.get(&fid).copied().unwrap_or(0.0);
+                    CmmSurfaceQuery {
+                        closest_mm: q,
+                        normal: n,
+                        signed_dist_mm: sd,
+                        face_id: fid,
+                        source: PointProjectionSource::RenderMesh,
+                        proj_uncertainty_um: sag_um,
+                        globally_certified: false,
+                    }
+                })
+                .collect()
         }
     };
 
@@ -4787,9 +5210,11 @@ fn inspect_cmm_point_cloud_internal(
     let mut icp_iterations = 0usize;
     let mut reg_status;
     let mut observable_dof = 6usize;
+    let mut registration_condition_number: Option<f64> = None;
     let mut free_dof_notes: Vec<String> = Vec::new();
     let mut pre_warnings: Vec<String> = Vec::new();
     let mut datum_axis_tilt_deg: Option<f64> = None;
+    let mut registration_uncertainty_um = uncertainty_cfg.registration_uncertainty_floor_um;
 
     match alignment {
         CmmAlignmentMode::FixedNominal => {
@@ -4819,6 +5244,8 @@ fn inspect_cmm_point_cloud_internal(
             total_rot = d_res.rot;
             total_trans = d_res.trans;
             datum_axis_tilt_deg = d_res.measured_axis_tilt_deg;
+            registration_uncertainty_um =
+                registration_uncertainty_um.max(d_res.registration_uncertainty_um);
             observable_dof = d_res.observable_dof;
             free_dof_notes.extend(d_res.free_dof_notes);
             pre_warnings.extend(d_res.warnings);
@@ -4838,18 +5265,26 @@ fn inspect_cmm_point_cloud_internal(
             }
 
             let max_iters = max_icp_iters.clamp(1, 50);
-            let eval_rms_from = |res: &[([f64; 3], [f64; 3], f64, u32)]| -> f64 {
-                let sum_sq: f64 = res.iter().map(|&(_, _, sd, _)| sd * sd).sum();
+            let eval_rms_from = |res: &[CmmSurfaceQuery]| -> f64 {
+                if res.iter().any(|q| {
+                    q.source == PointProjectionSource::Failed || !q.signed_dist_mm.is_finite()
+                }) {
+                    return f64::NAN;
+                }
+                let sum_sq: f64 = res
+                    .iter()
+                    .map(|q| q.signed_dist_mm * q.signed_dist_mm)
+                    .sum();
                 (sum_sq / res.len().max(1) as f64).sqrt()
             };
             let mut cur_corrs = query_batch(&cur_pts);
             let mut cur_rms = eval_rms_from(&cur_corrs);
             if !cur_rms.is_finite() {
                 return not_verified(
-                    RegistrationStatus::NumericalFailure,
+                    RegistrationStatus::InvalidCorrespondences,
                     0,
                     Vec::new(),
-                    "Nicht-endliches ICP-Startresiduum.".into(),
+                    "Exakte B-Rep-Projektion oder ICP-Startkorrespondenz fehlgeschlagen (kein stiller Mesh-Fallback).".into(),
                 );
             }
 
@@ -4868,15 +5303,15 @@ fn inspect_cmm_point_cloud_internal(
                         break;
                     }
                     let closest_targets: Vec<[f64; 3]> =
-                        cur_corrs.iter().map(|&(q, _, _, _)| q).collect();
+                        cur_corrs.iter().map(|q| q.closest_mm).collect();
                     let closest_normals: Vec<[f64; 3]> =
-                        cur_corrs.iter().map(|&(_, n, _, _)| n).collect();
+                        cur_corrs.iter().map(|q| q.normal).collect();
 
                     type IcpStep = (
                         [[f64; 3]; 3],
                         [f64; 3],
                         Vec<[f64; 3]>,
-                        Vec<([f64; 3], [f64; 3], f64, u32)>,
+                        Vec<CmmSurfaceQuery>,
                         f64,
                     );
                     let mut accepted: Option<IcpStep> = None;
@@ -4884,7 +5319,7 @@ fn inspect_cmm_point_cloud_internal(
                     let mut smallest_proposed_trans = f64::INFINITY;
                     let mut had_p2p_solution = false;
 
-                    for damp in [1e-6, 1e-3, 1e-1] {
+                    for damp in [1e-6, 1e-4, 1e-2, 1e-1, 1.0, 10.0] {
                         if let Some((dr, dt)) =
                             point_to_plane_step(&cur_pts, &closest_targets, &closest_normals, damp)
                         {
@@ -4944,8 +5379,6 @@ fn inspect_cmm_point_cloud_internal(
                     }
 
                     let Some((dr, dt, next_pts, next_corrs, next_rms)) = accepted else {
-                        // Distinguish true stationary convergence (vanishing step) from stagnation
-                        // (solver proposed a non-trivial step that failed to reduce RMS).
                         if smallest_proposed_rot < 1e-5 && smallest_proposed_trans < 1e-5 {
                             reg_status = RegistrationStatus::Converged;
                         } else {
@@ -4980,10 +5413,31 @@ fn inspect_cmm_point_cloud_internal(
                     ));
                 }
             }
+            // Verify true 6-DOF registration observability on the final surface correspondences
+            // via the length-normalized 6x6 point-to-plane Jacobian H = (1/N) J^T J.
+            let final_icp_normals: Vec<[f64; 3]> = cur_corrs.iter().map(|q| q.normal).collect();
+            let obs = analyze_icp_registration_observability(&cur_pts, &final_icp_normals);
+            observable_dof = observable_dof.min(obs.rank);
+            registration_condition_number = Some(obs.condition_number);
+            if obs.rank < 6 {
+                for note in obs.unobservable_notes {
+                    if !free_dof_notes.contains(&note) {
+                        free_dof_notes.push(note);
+                    }
+                }
+                reg_status = RegistrationStatus::RankDeficient;
+                pre_warnings.push(format!(
+                    "Best-Fit-ICP Registrierungs-Jacobi-Matrix rangdefizient (beobachtbare DOF = {}/6, kappa(J)={:.2e}) — vollstaendige 6-DOF-Ausrichtung geometrisch nicht eindeutig bestimmbar (Datum-Referenz oder nicht-rotationssymmetrische Merkmale erforderlich).",
+                    obs.rank, obs.condition_number
+                ));
+            }
+            // Expanded (k=2) registration uncertainty from converged ICP residual over N points
+            let icp_reg_u_um = 2.0 * (cur_rms * 1_000.0) / (cur_pts.len().max(1) as f64).sqrt();
+            registration_uncertainty_um = registration_uncertainty_um.max(icp_reg_u_um);
         }
     }
 
-    // Final signed surface deviations in micrometers
+    // Final signed surface deviations in micrometers with per-point provenance & projection quality
     let final_corrs = query_batch(&cur_pts);
     let half_tol_um = profile_tolerance_mm * 500.0; // bilateral ± T/2 in um
     let mut devs = Vec::with_capacity(cur_pts.len());
@@ -4993,50 +5447,174 @@ fn inspect_cmm_point_cloud_internal(
     let mut max_positive_um = 0.0_f64;
     let mut max_negative_um = 0.0_f64;
     let mut within_tolerance_count = 0usize;
+    let mut exact_brep_point_count = 0usize;
+    let mut mesh_fallback_point_count = 0usize;
+    let mut failed_projection_point_count = 0usize;
+    let mut max_geom_unc_um = 0.0_f64;
+    let mut all_points_globally_certified = solid.is_some();
 
-    for (idx, (&p, &(q, _, sdist_mm, fid))) in cur_pts.iter().zip(final_corrs.iter()).enumerate() {
-        let dev_um = sdist_mm * 1_000.0;
-        let abs_um = dev_um.abs();
-        sum_sq_um += dev_um * dev_um;
-        sum_signed_um += dev_um;
-        if dev_um > max_positive_um {
-            max_positive_um = dev_um;
+    for (idx, (&p, qres)) in cur_pts.iter().zip(final_corrs.iter()).enumerate() {
+        match qres.source {
+            PointProjectionSource::ExactBRep => {
+                exact_brep_point_count += 1;
+                if !qres.globally_certified {
+                    all_points_globally_certified = false;
+                }
+            }
+            PointProjectionSource::RenderMesh => {
+                all_points_globally_certified = false;
+            }
+            PointProjectionSource::MeshFallback => {
+                mesh_fallback_point_count += 1;
+                all_points_globally_certified = false;
+            }
+            PointProjectionSource::Failed => {
+                failed_projection_point_count += 1;
+                all_points_globally_certified = false;
+            }
         }
-        if dev_um < max_negative_um {
-            max_negative_um = dev_um;
+        if qres.proj_uncertainty_um.is_finite() && qres.proj_uncertainty_um > max_geom_unc_um {
+            max_geom_unc_um = qres.proj_uncertainty_um;
         }
-        if abs_um <= half_tol_um + 1e-6 {
-            within_tolerance_count += 1;
+        let dev_um = if qres.signed_dist_mm.is_finite() {
+            qres.signed_dist_mm * 1_000.0
+        } else {
+            f64::NAN
+        };
+        if dev_um.is_finite() {
+            let abs_um = dev_um.abs();
+            sum_sq_um += dev_um * dev_um;
+            sum_signed_um += dev_um;
+            if dev_um > max_positive_um {
+                max_positive_um = dev_um;
+            }
+            if dev_um < max_negative_um {
+                max_negative_um = dev_um;
+            }
+            if abs_um <= half_tol_um + 1e-6 {
+                within_tolerance_count += 1;
+            }
+            abs_devs_um.push(abs_um);
         }
-        abs_devs_um.push(abs_um);
         devs.push(CmmPointDeviation {
             point_index: idx,
             aligned_point_mm: p,
-            closest_cad_mm: q,
+            closest_cad_mm: qres.closest_mm,
             signed_deviation_um: dev_um,
-            face_id: fid,
+            face_id: qres.face_id,
+            projection_source: qres.source,
+            projection_uncertainty_um: qres.proj_uncertainty_um,
+            globally_certified: qres.globally_certified,
         });
     }
 
     let n_pts = cur_pts.len();
-    let rms_deviation_um = (sum_sq_um / n_pts as f64).sqrt();
-    let mean_signed_deviation_um = sum_signed_um / n_pts as f64;
+    let n_valid = abs_devs_um.len();
+    let rms_deviation_um = if n_valid > 0 {
+        (sum_sq_um / n_valid as f64).sqrt()
+    } else {
+        0.0
+    };
+    let mean_signed_deviation_um = if n_valid > 0 {
+        sum_signed_um / n_valid as f64
+    } else {
+        0.0
+    };
     abs_devs_um.sort_by(|a, b| a.total_cmp(b));
     let max_abs_deviation_um = *abs_devs_um.last().unwrap_or(&0.0);
-    let p95_abs_deviation_um = abs_devs_um[((n_pts as f64 * 0.95) as usize).min(n_pts - 1)];
-    let out_of_tolerance_count = n_pts - within_tolerance_count;
+    let p95_abs_deviation_um = if n_valid > 0 {
+        abs_devs_um[((n_valid as f64 * 0.95) as usize).min(n_valid - 1)]
+    } else {
+        0.0
+    };
+    let out_of_tolerance_count = n_pts.saturating_sub(within_tolerance_count);
     let within_tolerance_pct = (within_tolerance_count as f64 / n_pts as f64) * 100.0;
 
     devs.sort_by(|a, b| {
-        b.signed_deviation_um
-            .abs()
-            .total_cmp(&a.signed_deviation_um.abs())
+        let aa = if a.signed_deviation_um.is_finite() {
+            a.signed_deviation_um.abs()
+        } else {
+            f64::INFINITY
+        };
+        let bb = if b.signed_deviation_um.is_finite() {
+            b.signed_deviation_um.abs()
+        } else {
+            f64::INFINITY
+        };
+        bb.total_cmp(&aa)
     });
     devs.truncate(10);
 
     let trace = (total_rot[0][0] + total_rot[1][1] + total_rot[2][2] - 1.0) * 0.5;
     let aligned_rotation_deg = trace.clamp(-1.0, 1.0).acos().to_degrees();
 
+    let effective_ref_geom: String = if solid.is_some() {
+        if failed_projection_point_count > 0 || mesh_fallback_point_count > 0 {
+            "BRepProjectionIncomplete".into()
+        } else {
+            "ExactBRep".into()
+        }
+    } else {
+        "RenderMesh".into()
+    };
+
+    // Assemble complete ISO 14253-1 / GUM expanded uncertainty budget (k=2)
+    let char_len_mm = if uncertainty_cfg.characteristic_length_mm > 0.0 {
+        uncertainty_cfg.characteristic_length_mm
+    } else {
+        norm3(sub3(mesh_bmax, mesh_bmin)).max(0.0)
+    };
+    let thermal_uncertainty_um = if uncertainty_cfg.thermal_delta_k_uncertainty > 0.0
+        && uncertainty_cfg.thermal_expansion_per_k > 0.0
+        && char_len_mm.is_finite()
+    {
+        uncertainty_cfg.thermal_expansion_per_k
+            * char_len_mm
+            * uncertainty_cfg.thermal_delta_k_uncertainty
+            * 1_000.0
+    } else {
+        0.0
+    };
+    let geometry_reference_uncertainty_um = if solid.is_some() {
+        2.0 * max_geom_unc_um
+    } else {
+        max_geom_unc_um
+    };
+    let combined_uncertainty_um = (probe_uncertainty_um.powi(2)
+        + registration_uncertainty_um.powi(2)
+        + thermal_uncertainty_um.powi(2)
+        + geometry_reference_uncertainty_um.powi(2))
+    .sqrt();
+    let mut contributors = vec![
+        format!("Taster / MPE (U_probe, k=2): {probe_uncertainty_um:.3} um"),
+        format!("Ausrichtung / Registrierung (U_reg, k=2): {registration_uncertainty_um:.3} um"),
+        format!(
+            "Temperatur (U_therm, dT={:.2} K, L={:.1} mm): {thermal_uncertainty_um:.3} um",
+            uncertainty_cfg.thermal_delta_k_uncertainty, char_len_mm
+        ),
+        format!(
+            "Referenzgeometrie ({effective_ref_geom}): {geometry_reference_uncertainty_um:.3} um"
+        ),
+    ];
+    if uncertainty_cfg.thermal_delta_k_uncertainty <= 0.0 {
+        contributors.push(
+            "Hinweis: Thermische Unsicherheit nicht konfiguriert (U_therm=0 um angenommen).".into(),
+        );
+    }
+    let uncertainty_budget = CmmUncertaintyBudget {
+        probe_uncertainty_um,
+        registration_uncertainty_um,
+        thermal_uncertainty_um,
+        geometry_reference_uncertainty_um,
+        combined_expanded_uncertainty_um: combined_uncertainty_um,
+        coverage_factor_k: 2.0,
+        contributors,
+    };
+
+    let brep_projection_incomplete = solid.is_some()
+        && (failed_projection_point_count > 0
+            || mesh_fallback_point_count > 0
+            || !all_points_globally_certified);
     let reg_failed_or_unverified = matches!(
         reg_status,
         RegistrationStatus::RankDeficient
@@ -5046,12 +5624,12 @@ fn inspect_cmm_point_cloud_internal(
             | RegistrationStatus::NumericalFailure
     );
 
-    // ISO 14253-1 GUM decision rule with expanded probe uncertainty U (k=2)
-    let decision_zone = if reg_failed_or_unverified {
+    // ISO 14253-1 GUM decision rule using COMPLETE combined expanded uncertainty U_combined (k=2)
+    let decision_zone = if reg_failed_or_unverified || brep_projection_incomplete {
         Iso14253Zone::NotApplicable
-    } else if max_abs_deviation_um + probe_uncertainty_um <= half_tol_um + 1e-6 {
+    } else if max_abs_deviation_um + combined_uncertainty_um <= half_tol_um + 1e-6 {
         Iso14253Zone::Conformance
-    } else if max_abs_deviation_um - probe_uncertainty_um > half_tol_um + 1e-6 {
+    } else if max_abs_deviation_um - combined_uncertainty_um > half_tol_um + 1e-6 {
         Iso14253Zone::NonConformance
     } else {
         Iso14253Zone::Indeterminate
@@ -5066,21 +5644,28 @@ fn inspect_cmm_point_cloud_internal(
     };
 
     let mut warnings = pre_warnings;
+    if brep_projection_incomplete {
+        warnings.push(format!(
+            "Strikter B-Rep-Modus: {} fehlgeschlagene Projektion(en), {} Mesh-Fallback(s), global_zertifiziert={} — kein stiller Mesh-Fallback und kein PASS zulaessig (NOT_VERIFIED).",
+            failed_projection_point_count,
+            mesh_fallback_point_count,
+            all_points_globally_certified
+        ));
+    }
     if solid.is_none()
         && mesh
             .faces
             .iter()
             .any(|f| !matches!(f.surface_type, SurfaceKind::Plane))
     {
-        warnings.push(
-            "CMM-Auswertung erfolgte auf tesselliertem RenderMesh ohne exakte B-Rep-Flächenprojektion — gekruemmte Flaechen koennen Sehnenfehler enthalten."
-                .into(),
-        );
+        warnings.push(format!(
+            "CMM-Auswertung erfolgte auf tesselliertem RenderMesh ohne exakte B-Rep-Flächenprojektion — gekruemmte Flaechen enthalten geschaetzten Sehnenfehler U_geom={geometry_reference_uncertainty_um:.2} um."
+        ));
     }
     match decision_zone {
         Iso14253Zone::NonConformance => {
             warnings.push(format!(
-                "ISO 1101 Flaechenprofiltoleranz {:.3} mm (±{:.1} um) ueberschritten: {} von {} Punkten ausserhalb (Max={:.1} um, Uebermass=+{:.1} um, Untermass={:.1} um, U={:.2} um).",
+                "ISO 1101 Flaechenprofiltoleranz {:.3} mm (±{:.1} um) ueberschritten: {} von {} Punkten ausserhalb (Max={:.1} um, Uebermass=+{:.1} um, Untermass={:.1} um, U_comb={:.2} um).",
                 profile_tolerance_mm,
                 half_tol_um,
                 out_of_tolerance_count,
@@ -5088,14 +5673,18 @@ fn inspect_cmm_point_cloud_internal(
                 max_abs_deviation_um,
                 max_positive_um,
                 max_negative_um,
-                probe_uncertainty_um,
+                combined_uncertainty_um,
             ));
         }
         Iso14253Zone::Indeterminate => {
             warnings.push(format!(
-                "ISO 14253-1 Unsicherheits-Schutzband (NOT_VERIFIED): Max={:.2} um ± U={:.2} um ueberlappt Profilgrenze ±{:.1} um — Konformitaet nicht eindeutig nachweisbar.",
+                "ISO 14253-1 Unsicherheits-Schutzband (NOT_VERIFIED): Max={:.2} um ± U_comb={:.2} um (U_probe={:.2}, U_reg={:.2}, U_therm={:.2}, U_geom={:.2}) ueberlappt Profilgrenze ±{:.1} um — Konformitaet nicht eindeutig nachweisbar.",
                 max_abs_deviation_um,
+                combined_uncertainty_um,
                 probe_uncertainty_um,
+                registration_uncertainty_um,
+                thermal_uncertainty_um,
+                geometry_reference_uncertainty_um,
                 half_tol_um,
             ));
         }
@@ -5116,11 +5705,11 @@ fn inspect_cmm_point_cloud_internal(
     };
 
     let summary_de = format!(
-        "{status_tag}: CMM Soll-Ist ({n_pts} Pkt, {ref_geom_label}, {mode_summary}): RMS={:.2} um, Max={:.2} um (Soll ±{:.1} um, U={:.2} um), {:.1}% i.O. (Rot={:.2}°, Versatz=[{:.2}, {:.2}, {:.2}] mm).",
+        "{status_tag}: CMM Soll-Ist ({n_pts} Pkt, {effective_ref_geom}, {mode_summary}): RMS={:.2} um, Max={:.2} um (Soll ±{:.1} um, U_comb={:.2} um), {:.1}% i.O. (Rot={:.2}°, Versatz=[{:.2}, {:.2}, {:.2}] mm).",
         rms_deviation_um,
         max_abs_deviation_um,
         half_tol_um,
-        probe_uncertainty_um,
+        combined_uncertainty_um,
         within_tolerance_pct,
         aligned_rotation_deg,
         total_trans[0],
@@ -5136,14 +5725,21 @@ fn inspect_cmm_point_cloud_internal(
         alignment_mode: mode_label.into(),
         registration_status: reg_status,
         observable_dof,
+        registration_condition_number,
         free_dof_notes,
-        reference_geometry: ref_geom_label.into(),
+        reference_geometry: effective_ref_geom,
+        exact_brep_point_count,
+        mesh_fallback_point_count,
+        failed_projection_point_count,
+        all_points_globally_certified,
         datum_axis_tilt_deg,
         icp_iterations,
         aligned_translation_mm: total_trans,
         aligned_rotation_deg,
         profile_tolerance_mm,
         probe_uncertainty_um,
+        combined_uncertainty_um,
+        uncertainty_budget,
         decision_zone,
         rms_deviation_um,
         mean_signed_deviation_um,

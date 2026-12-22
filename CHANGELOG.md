@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.3.0] - 2026-12-22
+
+### Neu in v17.3.0 — Computational Integrity, Geometry Reliability & Certified Exactness (Alle 15 V17.3 Deep-Audit-Gates, `val11`, `bench39`, unverändert 36 MCP-Tools)
+- **P0 — TNP Persistente Split-Identitäten, Abstammungs-DAG & Koplanare Skizzenebenen (`crates/hainbuch-core/src/tnp.rs`, `crates/hainbuch-core/src/eval.rs`)**:
+  - Trennt persistente Teilflächen-Identität sauber von Eltern-Abstammung (`TnpSplitLink` / `split_ancestry`): bei jeder realen Flächenaufteilung (`>= 2` Nachfolger) erhält jedes Split-Kind einen strikt eindeutigen, von `0` verschiedenen `split_index >= 1`, sodass mehrstufige sequenzielle Splits (`tnp_seq5`) kollisionsfrei und eindeutig unter `ExactOne` auflösen, während gelöschte Kinder niemals Geschwisterflächen kapern.
+  - `resolve_faces_for_feature` fällt bei TNP-`AmbiguousSplit` niemals mehr still auf globale `FaceSignature`-Suche über den Gesamtkörper zurück (verhindert Sprünge auf Nutböden wie in `tnp_seq2`); `SketchOnFace` und `RefPlaneDef::ParallelToFace` lösen streng koplanare Split-Nachfolger über `coplanar_split_plane_frame` verlustfrei auf der gemeinsamen Trägerebene auf und lehnen nicht-koplanare Splits ehrlich als `AmbiguousReference` ab.
+- **P0 & P1 — Exakte CMM-Projektion ohne stillen Mesh-Fallback, Globale B-Rep-Distanzzertifizierung & 6-DOF-Registrierungsbeobachtbarkeit (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-core/src/metrology.rs`)**:
+  - Jede CMM-Abweichung trägt explizite Herkunft (`PointProjectionSource::{ExactBRep, RenderMesh, MeshFallback, Failed}`), projektiertes Oberflächenresiduum und Zertifizierungsstatus (`globally_certified`).
+  - Im strikten B-Rep-Modus (`inspect_cmm_point_cloud_on_brep`) erfolgt niemals ein stiller Rückfall auf das Dreiecksnetz: fehlgeschlagene oder unzertifizierte Projektionen setzen `reference_geometry = "BRepProjectionIncomplete"` und erzwingen `MetrologyStatus::NotVerified` (`passed = false`).
+  - C++ `project_points_to_brep_faces` ergänzt die BVH-Kandidatensuche (12 Flächen) um einen globalen exakten OCCT-AABB-Untergrenzen-Zertifizierungslauf (`BRepBndLib::AddOptimal`) über alle B-Rep-Flächen — kleine Bohrungen, enge Spalte und Verrundungen werden auch bei falschen BVH-Startkandidaten mathematisch garantiert gefunden.
+  - Neue 6×6-Jacobi-Eigenwertanalyse (`analyze_icp_registration_observability`) der längennormierten Point-to-Plane-Jacobi-Matrix $H = \frac{1}{N} J^T J$ weist exakten Rang (`observable_dof`), Konditionszahl (`registration_condition_number`) und unbeobachtbare Bewegungsrichtungen aus (z. B. offener Zylinder Rang 4, geschlossener Zylinder Rang 5 -> `RankDeficient` / `NotVerified`); erweiterte LM-Dämpfungsleiter und plattformunabhängige 6-DOF-B-Rep-Verifikation in `val08` & `bench33`.
+- **P1 — Vollständiges ISO-14253-1 / GUM-CMM-Unsicherheitsbudget (`crates/hainbuch-core/src/metrology.rs`)**:
+  - Neues `CmmUncertaintyBudget` + `CmmUncertaintyConfig` (`inspect_cmm_point_cloud_on_brep_with_budget`): kombiniert Taster-MPE (`U_probe`), Ausrichtungs-/Datum-/ICP-Unsicherheit (`U_reg`), thermische Längenausdehnungs-Unsicherheit (`U_therm = alpha * L * U_T`) sowie Referenzgeometrie-Unsicherheit (`U_geom` aus OCCT-Residuum bzw. Sehnenfehler) zu `combined_expanded_uncertainty_um` für die verbindliche ISO-14253-1-Konformitätsentscheidung.
+- **P0 — Keine künstlich ergänzten 4-DOF-Eigenfrequenzen & Sturm-Vollständigkeitsbeweis (`crates/hainbuch-core/src/rotordynamics.rs`)**:
+  - Entfernt die stille Duplikation/Auffüllung fehlender Eigenwerte (`solve_coupled_4dof_freqs -> Result<[f64; 4], String>` mit Polynom-Residuums- und Vieta-Summenprüfung).
+  - Neuer algebraischer Vollständigkeitsnachweis nach dem **Satz von Sturm** (`sturm_distinct_real_root_count`) für die gekoppelte kritische Drehzahlsuche (`resonance_search_complete`, `resonance_search_method`, `resonance_residual_max_hz`): jeder fehlgeschlagene Nachweis oder ungematchte Ast blockiert `PASS` und liefert `CampbellStatus::NotVerified`.
+- **P0 & P1 — Evidence Graph: Vollständige Artifact-Hashes, schlüsselpflichtige HMAC-Prüfung, unveränderliche Prüfhistorie & Revisionsgebundene Herstellerspezifikation (`crates/hainbuch-core/src/evidence.rs`, `crates/hainbuch-core/src/engineering.rs`)**:
+  - Neues `artifact_manifest: BTreeMap<String, ArtifactManifestEntry>` bindet die kanonischen SHA-256-Hashes aller vollständigen Berechnungsartefakte (`self.artifacts`) direkt in `graph_certificate_sha256` und `verify_certificate_integrity()`.
+  - `policy.require_signed_certificate == true` ohne übergebenen `hmac_key` wird strikt mit `SIGNATURE_KEY_MISSING` blockiert (`release_allowed == false`).
+  - Append-only, hash-verkettete physische Prüfhistorie (`physical_validation_history`, `sequence`, `prev_record_sha256`) bleibt über inkrementelle Refreshes erhalten, erkennt Kettenmanipulation (`PHYSICAL_HISTORY_TAMPERED`) und blockiert widersprüchliches PASS-nach-FAIL auf identischer unveränderter Eingabe-Revision (`PHYSICAL_TEST_CONFLICT`).
+  - Neues `ManufacturerSpecBinding` (`product_code`, `product_revision`, `datasheet_ref`, `spec_sha256`, `max_rpm`, `max_axial_draw_force_n`, `max_clamping_force_n`, Werkstück-AD-Bereich) sowie `ValidationPolicy::digital_twin_release()` versiegeln Herstellerdatenblätter kryptografisch in `EngineeringEvidenceGraph` und invalidieren abhängige Knoten automatisch bei Revisionswechsel.
+- **P1 — FEM Nicht-uniforme Konvergenzklassifikation, Richardson-Residuum, Stagnations-Trennung & räumliche Netzgröße (`crates/hainbuch-core/src/fem.rs`)**:
+  - Ersetzt die für ungleiche Gitterverfeinerungsverhältnisse fehlerhafte Bedingung `|e23| >= |e12|` durch das mathematisch exakte nicht-uniforme Monotoniekriterium $|e_{12}| / |e_{23}| > \ln(r_{12}) / \ln(r_{23})$ (verifiziert gegen $f(h) = 1 + h$ bei $h = [2.0, 1.8, 0.8]$).
+  - `solve_richardson_order_nonuniform` liefert bei nicht eingeklammerter Nullstelle oder Residuum `> 1e-6` streng `None` (`GciConvergenceStatus::OrderUnresolved`, niemals künstliches `p = 25.0`).
+  - Drei identische 3-Netz-Ergebnisse werden ehrlich als `GciConvergenceStatus::StationaryUnverified` (`asymptotic_range_verified = false`, `monotonic_convergence = false`) statt als `AsymptoticMonotonic` ausgewiesen; `AdaptiveConvergenceStep::characteristic_h_mm` liefert räumliche Verfeinerungsverhältnisse (`refinement_ratio_source`).
+- **P1 — Reale native OCCT-Speichermessung, Live-OS-RSS & externes `Arc`-Pinning-Tracking (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-core/src/cache.rs`)**:
+  - `BrepSolid::native_memory_bytes()` durchläuft reale OCCT-Flächen, NURBS-/Bézier-Kontrollpunkte & Knotenvektoren, 2D-PCurves und eingebettete `Poly_Triangulation`-Puffer; `process_resident_memory_bytes()` misst den echten OS-RSS (macOS Mach `task_info`, Linux `/proc/self/status`, Windows `K32GetProcessMemoryInfo`); `CacheStats` weist `native_occt_bytes`, `process_rss_bytes`, `evicted_pinned_count` und `evicted_pinned_bytes` (via `Weak`-Tracker für extern gehaltene `Arc`-Klone) aus.
+- **P1 — Unabhängige analytische Referenztests & 15-Gate-Suite (`independent_validation_lab::val08/val11`, `tnp_edit_sequences`, `bench39`, CI-`release-gate`)**:
+  - Alle 15 V17.3-Gates dauerhaft gegen handberechnete analytische Referenzen verifiziert und ins verbindliche CI-`release-gate` aufgenommen.
+
+---
+
 ## [v17.2.0] - 2026-12-22
 
 ### Neu in v17.2.0 — Exact B-Rep Metrology, Numerical Integrity Deep Audit & 6-Crate Bug-Hunt Hardening (`FIX-01`–`FIX-12`, `bench37`, `bench38`, unverändert 36 MCP-Tools)

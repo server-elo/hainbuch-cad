@@ -4736,6 +4736,12 @@ pub enum GciConvergenceStatus {
     AsymptoticMonotonic,
     /// Monotonic error decrease, but outside the verified asymptotic range (conservative `Fs = 3.0`).
     NonAsymptoticMonotonic,
+    /// Three consecutive grids produced identical outputs (`|e12| <= 1e-12*scale && |e23| <= 1e-12*scale`):
+    /// cannot distinguish exact linear-field reproduction from stagnant meshing or modeling lock-in
+    /// without an independent reference — NEVER reported as verified asymptotic convergence.
+    StationaryUnverified,
+    /// Non-uniform Richardson equation had no bracketed or residual-verified positive order `p`.
+    OrderUnresolved,
     /// Alternating sign between consecutive mesh refinements (`e12 * e23 < 0`).
     Oscillatory,
     /// Error magnitude increased upon mesh refinement (`|e23| >= |e12|`).
@@ -4747,7 +4753,8 @@ pub enum GciConvergenceStatus {
 
 /// Quantified Richardson-extrapolation & Roache Grid Convergence Index (GCI) discretization estimate
 /// with independent observed orders for displacement and strain energy, exact non-uniform refinement
-/// root-finding (Celik / ASME V&V 20-2009), uncapped GCI uncertainty, and asymptotic-range audit.
+/// root-finding (Celik / ASME V&V 20-2009) with explicit residual verification, uncapped GCI
+/// uncertainty, stagnation separation, and asymptotic-range audit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscretizationEstimate {
     pub observed_order_disp: f64,
@@ -4768,6 +4775,21 @@ pub struct DiscretizationEstimate {
     pub energy_status: GciConvergenceStatus,
     #[serde(default)]
     pub asymptotic_range_verified: bool,
+    /// Coarse-to-medium refinement ratio `r12 = h1 / h2` (or `(N2/N1)^(1/3)` fallback).
+    #[serde(default)]
+    pub r12: f64,
+    /// Medium-to-fine refinement ratio `r23 = h2 / h3` (or `(N3/N2)^(1/3)` fallback).
+    #[serde(default)]
+    pub r23: f64,
+    /// Explicit provenance of refinement ratios (`"CharacteristicMeshSize"` or `"ElementCountCubeRoot"`).
+    #[serde(default)]
+    pub refinement_ratio_source: String,
+    /// Relative root-finding residual of the non-uniform Richardson equation for displacement (`None` if unresolved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub richardson_residual_disp: Option<f64>,
+    /// Relative root-finding residual of the non-uniform Richardson equation for strain energy (`None` if unresolved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub richardson_residual_energy: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4775,6 +4797,10 @@ pub struct AdaptiveConvergenceStep {
     pub grid_resolution: usize,
     pub num_elements: usize,
     pub num_dofs: usize,
+    /// Characteristic spatial element size `h` in mm (`max_dim / grid_res` for VoxelHex8,
+    /// `(volume / num_elements)^(1/3)` for conformal meshes) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characteristic_h_mm: Option<f64>,
     pub max_displacement_mm: f64,
     pub strain_energy_mj: f64,
     pub max_von_mises_mpa: f64,
@@ -4870,8 +4896,11 @@ pub fn estimate_actual_fem_solver_bytes(
 
 /// Exact root-finder for the general non-uniform Richardson convergence equation (Celik / ASME V&V 20):
 /// `(r23^p * (r12^p - 1)) / (r23^p - 1) = |e12| / |e23|`
-/// Returns `Some(p)` when a unique positive observed order exists (`|e12|/|e23| > ln(r12)/ln(r23)`).
-fn solve_richardson_order_nonuniform(r12: f64, r23: f64, abs_ratio: f64) -> Option<f64> {
+///
+/// Returns `Some((p, rel_residual))` ONLY when a unique positive root is strictly bracketed on
+/// `[1e-4, 25.0]` AND satisfies the equation residual check `|f(p) - abs_ratio| / max(abs_ratio, 1) <= 1e-6`.
+/// An unbracketed root (outside `[1e-4, 25.0]`) strictly returns `None` instead of fabricating `25.0`.
+fn solve_richardson_order_nonuniform(r12: f64, r23: f64, abs_ratio: f64) -> Option<(f64, f64)> {
     if !r12.is_finite()
         || !r23.is_finite()
         || !abs_ratio.is_finite()
@@ -4895,23 +4924,50 @@ fn solve_richardson_order_nonuniform(r12: f64, r23: f64, abs_ratio: f64) -> Opti
             (a * b) / denom
         }
     };
+    const MAX_P: f64 = 25.0;
     let mut lo = 1e-4_f64;
+    let f_lo = eval(lo);
+    if !f_lo.is_finite() || f_lo > abs_ratio {
+        return None;
+    }
     let mut hi = 1.0_f64;
-    while hi < 25.0 && eval(hi) < abs_ratio {
-        hi *= 2.0;
+    while hi < MAX_P {
+        let f_hi = eval(hi);
+        if !f_hi.is_finite() {
+            return None;
+        }
+        if f_hi >= abs_ratio {
+            break;
+        }
+        hi = (hi * 2.0).min(MAX_P);
     }
-    if eval(hi) < abs_ratio {
-        return Some(hi.min(25.0));
+    let f_hi = eval(hi);
+    if !f_hi.is_finite() || f_hi < abs_ratio {
+        // Root lies beyond MAX_P or overflows f64 — NEVER fabricate an unbracketed upper bound!
+        return None;
     }
-    for _ in 0..90 {
+    for _ in 0..96 {
         let mid = 0.5 * (lo + hi);
-        if eval(mid) < abs_ratio {
+        let fm = eval(mid);
+        if !fm.is_finite() {
+            return None;
+        }
+        if fm < abs_ratio {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    Some(0.5 * (lo + hi))
+    let p = 0.5 * (lo + hi);
+    let f_p = eval(p);
+    if !p.is_finite() || !f_p.is_finite() {
+        return None;
+    }
+    let rel_residual = (f_p - abs_ratio).abs() / abs_ratio.max(1.0);
+    if rel_residual > 1e-6 {
+        return None;
+    }
+    Some((p, rel_residual))
 }
 
 struct QuantityGci {
@@ -4919,6 +4975,7 @@ struct QuantityGci {
     extrapolated: f64,
     gci_fine_pct: f64,
     asymptotic_ratio: Option<f64>,
+    richardson_residual: Option<f64>,
     status: GciConvergenceStatus,
 }
 
@@ -4933,13 +4990,16 @@ fn evaluate_quantity_gci(
     let e12 = f2 - f1;
     let e23 = f3 - f2;
     let scale = f3.abs().max(f2.abs()).max(f1.abs()).max(1e-9);
+    // Identical results across 3 meshes NEVER prove asymptotic convergence (could be mesh
+    // stagnation, locked BCs, or modeling error) -> classify honestly as `StationaryUnverified`.
     if e23.abs() <= 1e-12 * scale && e12.abs() <= 1e-12 * scale {
         return QuantityGci {
             order: formal_p,
             extrapolated: f3,
             gci_fine_pct: 0.0,
-            asymptotic_ratio: Some(1.0),
-            status: GciConvergenceStatus::AsymptoticMonotonic,
+            asymptotic_ratio: None,
+            richardson_residual: None,
+            status: GciConvergenceStatus::StationaryUnverified,
         };
     }
 
@@ -4953,13 +5013,17 @@ fn evaluate_quantity_gci(
             extrapolated: f3,
             gci_fine_pct: 3.0 * rel23_pct / denom,
             asymptotic_ratio: None,
+            richardson_residual: None,
             status: GciConvergenceStatus::Divergent,
         };
     }
     let ratio_signed = e23 / e12;
+    let lim_zero = r12.ln() / r23.ln();
     if ratio_signed < 0.0 {
         let denom = (r23.powf(formal_p) - 1.0).max(1e-6);
-        let status = if ratio_signed.abs() >= 1.0 {
+        // General non-uniform oscillatory growth criterion: compare |e23|/ln(r23) vs |e12|/ln(r12)
+        // (reduces cleanly to |e23| >= |e12| when r12 == r23).
+        let status = if e23.abs() * r12.ln() >= e12.abs() * r23.ln() {
             GciConvergenceStatus::Divergent
         } else {
             GciConvergenceStatus::Oscillatory
@@ -4969,32 +5033,39 @@ fn evaluate_quantity_gci(
             extrapolated: f3,
             gci_fine_pct: 3.0 * rel23_pct / denom,
             asymptotic_ratio: None,
+            richardson_residual: None,
             status,
         };
     }
-    if e23.abs() >= e12.abs() {
+
+    // Exact general non-uniform Richardson monotonicity theorem:
+    // For g(p) = (r23^p * (r12^p - 1)) / (r23^p - 1), g is strictly increasing on (0, +inf) with
+    // lim_{p -> 0+} g(p) = ln(r12) / ln(r23). Thus a positive convergence order p > 0 exists
+    // IF AND ONLY IF |e12| / |e23| > ln(r12) / ln(r23) (even when |e23| > |e12| for r23 > r12!).
+    let abs_ratio = e12.abs() / e23.abs().max(1e-30);
+    if !abs_ratio.is_finite() || abs_ratio <= lim_zero + 1e-12 {
         let denom = (r23.powf(formal_p) - 1.0).max(1e-6);
         return QuantityGci {
             order: formal_p,
             extrapolated: f3,
             gci_fine_pct: 3.0 * rel23_pct / denom,
             asymptotic_ratio: None,
+            richardson_residual: None,
             status: GciConvergenceStatus::Divergent,
         };
     }
 
-    let abs_ratio = e12.abs() / e23.abs().max(1e-30);
-    let solved_p = solve_richardson_order_nonuniform(r12, r23, abs_ratio);
-    let (p_obs, has_valid_order) = match solved_p {
-        Some(p) if p.is_finite() && p >= 0.05 => (p, true),
-        _ => (formal_p.min(0.5), false),
+    let solved = solve_richardson_order_nonuniform(r12, r23, abs_ratio);
+    let (p_obs, richardson_residual, has_valid_order) = match solved {
+        Some((p, res)) if p.is_finite() && p >= 0.05 => (p, Some(res), true),
+        _ => (formal_p.min(0.5), None, false),
     };
     let denom23 = (r23.powf(p_obs) - 1.0).max(1e-6);
     let denom12 = (r12.powf(p_obs) - 1.0).max(1e-6);
 
     let raw_gci_fine = rel23_pct / denom23;
     let raw_gci_coarse = rel12_pct / denom12;
-    let asymp_ratio = if raw_gci_fine > 1e-12 && raw_gci_coarse.is_finite() {
+    let asymp_ratio = if has_valid_order && raw_gci_fine > 1e-12 && raw_gci_coarse.is_finite() {
         Some(raw_gci_coarse / (r23.powf(p_obs) * raw_gci_fine))
     } else {
         None
@@ -5002,7 +5073,9 @@ fn evaluate_quantity_gci(
     let in_asymptotic_range = has_valid_order
         && asymp_ratio.is_some_and(|ar| ar.is_finite() && (0.85..=1.15).contains(&ar));
     let fs = if in_asymptotic_range { 1.25 } else { 3.0 };
-    let status = if in_asymptotic_range {
+    let status = if !has_valid_order {
+        GciConvergenceStatus::OrderUnresolved
+    } else if in_asymptotic_range {
         GciConvergenceStatus::AsymptoticMonotonic
     } else {
         GciConvergenceStatus::NonAsymptoticMonotonic
@@ -5013,6 +5086,7 @@ fn evaluate_quantity_gci(
         extrapolated: ext,
         gci_fine_pct: fs * raw_gci_fine,
         asymptotic_ratio: asymp_ratio,
+        richardson_residual,
         status,
     }
 }
@@ -5027,15 +5101,39 @@ pub fn compute_richardson_gci(
     let s1 = &steps[steps.len() - 3];
     let s2 = &steps[steps.len() - 2];
     let s3 = &steps[steps.len() - 1];
-    if s1.num_elements == 0
-        || s2.num_elements <= s1.num_elements
-        || s3.num_elements <= s2.num_elements
-    {
-        return None;
-    }
-    let r12 = (s2.num_elements as f64 / s1.num_elements as f64).cbrt();
-    let r23 = (s3.num_elements as f64 / s2.num_elements as f64).cbrt();
-    if r12 <= 1.02 || r23 <= 1.02 {
+
+    // Prefer explicit spatial characteristic mesh sizes `h1 > h2 > h3 > 0` when recorded;
+    // fall back to global `(N_{k+1} / N_k)^(1/3)` only when spatial sizes are unavailable.
+    let (r12, r23, refinement_ratio_source) = match (
+        s1.characteristic_h_mm,
+        s2.characteristic_h_mm,
+        s3.characteristic_h_mm,
+    ) {
+        (Some(h1), Some(h2), Some(h3))
+            if h1.is_finite()
+                && h2.is_finite()
+                && h3.is_finite()
+                && h3 > 0.0
+                && h1 > h2
+                && h2 > h3 =>
+        {
+            (h1 / h2, h2 / h3, "CharacteristicMeshSize".to_string())
+        }
+        _ => {
+            if s1.num_elements == 0
+                || s2.num_elements <= s1.num_elements
+                || s3.num_elements <= s2.num_elements
+            {
+                return None;
+            }
+            (
+                (s2.num_elements as f64 / s1.num_elements as f64).cbrt(),
+                (s3.num_elements as f64 / s2.num_elements as f64).cbrt(),
+                "ElementCountCubeRoot".to_string(),
+            )
+        }
+    };
+    if !r12.is_finite() || !r23.is_finite() || r12 <= 1.02 || r23 <= 1.02 {
         return None;
     }
     let formal_p = match mesher {
@@ -5083,6 +5181,11 @@ pub fn compute_richardson_gci(
         disp_status: q_u.status,
         energy_status: q_e.status,
         asymptotic_range_verified,
+        r12,
+        r23,
+        refinement_ratio_source,
+        richardson_residual_disp: q_u.richardson_residual,
+        richardson_residual_energy: q_e.richardson_residual,
     })
 }
 
@@ -5340,10 +5443,25 @@ pub fn run_adaptive_mesh_convergence(
 
         let cur_dofs = res.num_dofs;
         let cur_elems = res.num_elements;
+        let characteristic_h_mm = match base_cfg.mesher {
+            FemMesherKind::VoxelHex8 => {
+                let max_span = (mass_props.bbox_max[0] - mass_props.bbox_min[0])
+                    .abs()
+                    .max((mass_props.bbox_max[1] - mass_props.bbox_min[1]).abs())
+                    .max((mass_props.bbox_max[2] - mass_props.bbox_min[2]).abs());
+                (max_span.is_finite() && max_span > 1e-6 && cur_res > 0)
+                    .then_some(max_span / (cur_res as f64))
+            }
+            _ => {
+                (mass_props.volume_mm3.is_finite() && mass_props.volume_mm3 > 1e-9 && cur_elems > 0)
+                    .then_some((mass_props.volume_mm3 / (cur_elems as f64)).cbrt())
+            }
+        };
         steps.push(AdaptiveConvergenceStep {
             grid_resolution: cur_res,
             num_elements: cur_elems,
             num_dofs: cur_dofs,
+            characteristic_h_mm,
             max_displacement_mm: res.max_displacement_mm,
             strain_energy_mj: res.strain_energy_mj,
             max_von_mises_mpa: res.max_von_mises_mpa,
@@ -5422,6 +5540,24 @@ pub fn run_adaptive_mesh_convergence(
                             .into(),
                     );
                 } else {
+                    if disc.as_ref().is_some_and(|g| {
+                        g.disp_status == GciConvergenceStatus::StationaryUnverified
+                            || g.energy_status == GciConvergenceStatus::StationaryUnverified
+                    }) {
+                        warnings.push(
+                            "3-Netz-Richardson-Pruefung meldet StationaryUnverified (identische Werte ueber 3 Netze — kann exaktes lineares Feld oder stagnierende Netzverfeinerung sein; Referenzpruefung empfohlen)."
+                                .into(),
+                        );
+                    }
+                    if disc.as_ref().is_some_and(|g| {
+                        g.disp_status == GciConvergenceStatus::OrderUnresolved
+                            || g.energy_status == GciConvergenceStatus::OrderUnresolved
+                    }) {
+                        warnings.push(
+                            "3-Netz-Richardson-Ordnung konnte nicht eindeutig geloest/verifiziert werden (OrderUnresolved — konservativer Sicherheitsfaktor Fs=3.0 angewendet)."
+                                .into(),
+                        );
+                    }
                     let gci_suffix = disc
                         .as_ref()
                         .map(|g| {

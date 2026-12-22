@@ -509,6 +509,7 @@ pub fn optimize_workholding_system(
         let scenario = EngineeringScenario {
             operating_rpm: req.operating_rpm,
             manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
+            manufacturer_spec: None,
             delta_temp_k: req.delta_temp_k,
             axial_draw_force: ForceN(cand.params.axial_draw_force_kn * 1_000.0),
             cone_half_angle_deg: cand.params.wedge_angle_deg,

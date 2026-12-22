@@ -19,7 +19,7 @@ use crate::clamping::{
 };
 use crate::document::PartDocument;
 use crate::drawing::{hmac_sha256_hex, sha256_hex};
-use crate::engineering::{EngineeringScenario, VerificationVerdict};
+use crate::engineering::{EngineeringScenario, ManufacturerSpecBinding, VerificationVerdict};
 use crate::eval::RebuildOutput;
 use crate::metrology::{
     compute_balancing_report, run_3d_tolerance_monte_carlo, BalancingReport, Iso1940Grade,
@@ -139,9 +139,16 @@ pub struct EngineeringEvidence<T> {
 }
 
 /// Immutable physical test-rig evidence attached alongside a simulation node.
-/// NEVER overwrites the underlying `solver_verdict` or erases a `SolverError`.
+/// NEVER overwrites the underlying `solver_verdict` or erases a `SolverError`, and is chained
+/// append-only in `EvidenceNodeRecord::physical_validation_history`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhysicalValidationRecord {
+    /// Monotonic 1-based sequence number inside this node's append-only audit log.
+    #[serde(default)]
+    pub sequence: u64,
+    /// SHA-256 digest of the immediately preceding record in `physical_validation_history` (tamper-evident chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_record_sha256: Option<String>,
     pub test_report_ref: String,
     pub passed_physical_test: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +156,19 @@ pub struct PhysicalValidationRecord {
     pub unit: String,
     /// Upstream `input_hash` bound at test time (any design edit invalidates this sign-off).
     pub bound_input_hash: ContentHash,
+}
+
+/// Cryptographic manifest entry binding one full stored computation artifact in
+/// [`EvidenceArtifactStore`] directly into `graph_certificate_sha256` and HMAC signatures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactManifestEntry {
+    pub node_id: String,
+    pub input_hash: ContentHash,
+    /// Canonical SHA-256 digest of the entire serialized `EngineeringEvidence<T>` artifact payload.
+    pub output_hash: ContentHash,
+    pub solver_name: String,
+    pub solver_version: String,
+    pub status: EvidenceStatus,
 }
 
 fn default_solver_verdict() -> VerificationVerdict {
@@ -173,9 +193,12 @@ pub struct EvidenceNodeRecord {
     /// Effective combined verdict considering BOTH `solver_verdict` and optional `physical_validation`.
     pub verdict: VerificationVerdict,
     pub key_metrics: BTreeMap<String, f64>,
-    /// Separate immutable physical test-rig validation record (if recorded for this revision).
+    /// Latest physical test-rig validation record for the current revision (if any).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_validation: Option<PhysicalValidationRecord>,
+    /// Append-only, hash-chained immutable physical validation audit trail across all revisions.
+    #[serde(default)]
+    pub physical_validation_history: Vec<PhysicalValidationRecord>,
     pub summary_de: String,
 }
 
@@ -213,6 +236,9 @@ pub struct ValidationPolicy {
     /// Require an HMAC-SHA256 cryptographic signature (`certificate_hmac_sha256`) on the graph.
     #[serde(default)]
     pub require_signed_certificate: bool,
+    /// Require a cryptographically revision-bound [`ManufacturerSpecBinding`] on the graph.
+    #[serde(default)]
+    pub require_manufacturer_spec: bool,
 }
 
 impl ValidationPolicy {
@@ -227,6 +253,7 @@ impl ValidationPolicy {
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
             require_signed_certificate: false,
+            require_manufacturer_spec: false,
         }
     }
 
@@ -241,6 +268,7 @@ impl ValidationPolicy {
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
             require_signed_certificate: false,
+            require_manufacturer_spec: false,
         }
     }
 
@@ -265,6 +293,23 @@ impl ValidationPolicy {
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
             require_signed_certificate: false,
+            require_manufacturer_spec: false,
+        }
+    }
+
+    /// Full Digital Twin release policy: requires `IndependentlyBenchmarked` rigor, keyed
+    /// HMAC-SHA256 certificate verification, AND a revision-bound [`ManufacturerSpecBinding`].
+    pub fn digital_twin_release() -> Self {
+        Self {
+            name: "digital_twin_release".into(),
+            min_validation_level: ValidationLevel::IndependentlyBenchmarked,
+            per_node_min_level: BTreeMap::new(),
+            require_all_pass: true,
+            forbid_stale: true,
+            require_valid_certificate: true,
+            max_node_uncertainty: BTreeMap::new(),
+            require_signed_certificate: true,
+            require_manufacturer_spec: true,
         }
     }
 }
@@ -331,6 +376,12 @@ pub struct EngineeringEvidenceGraph {
     /// Key identifier associated with `certificate_hmac_sha256` (e.g. `"QA-SIGNING-2026"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_key_id: Option<String>,
+    /// Cryptographic SHA-256 manifest of EVERY full computation artifact in `self.artifacts`.
+    #[serde(default)]
+    pub artifact_manifest: BTreeMap<String, ArtifactManifestEntry>,
+    /// Optional revision-bound manufacturer catalog/datasheet specification sealed into the graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_spec: Option<ManufacturerSpecBinding>,
     pub artifacts: EvidenceArtifactStore,
 }
 
@@ -385,7 +436,8 @@ fn compute_root_hashes(
     });
     let kin_payload = serde_json::json!({
         "operating_rpm": scenario.operating_rpm.0,
-        "manufacturer_max_rpm": scenario.manufacturer_max_rpm.map(|r| r.0),
+        "manufacturer_max_rpm": scenario.effective_manufacturer_max_rpm(),
+        "manufacturer_spec": &scenario.manufacturer_spec,
         "spin_axis": scenario.spin_axis,
         "bearing_stiffness_n_mm": scenario.bearing_stiffness_n_mm,
         "overhang_mm": scenario.overhang.0,
@@ -400,6 +452,7 @@ fn compute_root_hashes(
         "workpiece_material": scenario.workpiece_material,
         "workpiece_friction_mu": scenario.workpiece_friction_mu,
         "friction_uncertainty_pct": scenario.friction_uncertainty_pct,
+        "manufacturer_spec": &scenario.manufacturer_spec,
     });
     let req_payload = serde_json::json!({
         "min_wall_mm": scenario.min_wall.0,
@@ -455,6 +508,7 @@ fn make_root_node(
         verdict: VerificationVerdict::Pass,
         key_metrics: BTreeMap::new(),
         physical_validation: None,
+        physical_validation_history: Vec::new(),
         summary_de: desc.into(),
     }
 }
@@ -466,6 +520,45 @@ fn verdict_to_status(verdict: VerificationVerdict) -> EvidenceStatus {
         VerificationVerdict::NotVerified => EvidenceStatus::NotVerified,
         VerificationVerdict::SolverError => EvidenceStatus::SolverError,
     }
+}
+
+fn compute_live_artifact_manifest(
+    artifacts: &EvidenceArtifactStore,
+) -> BTreeMap<String, ArtifactManifestEntry> {
+    let mut manifest = BTreeMap::new();
+    fn insert_entry<T: Serialize>(
+        map: &mut BTreeMap<String, ArtifactManifestEntry>,
+        node_id: &str,
+        art: &EngineeringEvidence<T>,
+    ) {
+        map.insert(
+            node_id.to_string(),
+            ArtifactManifestEntry {
+                node_id: node_id.to_string(),
+                input_hash: art.input_hash.clone(),
+                output_hash: ContentHash::from_json(art),
+                solver_name: art.solver.name.clone(),
+                solver_version: art.solver.engine_version.clone(),
+                status: art.status,
+            },
+        );
+    }
+    if let Some(ref a) = artifacts.wall_thickness {
+        insert_entry(&mut manifest, NODE_WALL_THICKNESS, a);
+    }
+    if let Some(ref a) = artifacts.balancing {
+        insert_entry(&mut manifest, NODE_BALANCING, a);
+    }
+    if let Some(ref a) = artifacts.rotordynamics {
+        insert_entry(&mut manifest, NODE_ROTORDYNAMICS, a);
+    }
+    if let Some(ref a) = artifacts.clamping {
+        insert_entry(&mut manifest, NODE_CLAMPING, a);
+    }
+    if let Some(ref a) = artifacts.monte_carlo_3d {
+        insert_entry(&mut manifest, NODE_MONTE_CARLO, a);
+    }
+    manifest
 }
 
 impl EngineeringEvidenceGraph {
@@ -487,6 +580,8 @@ impl EngineeringEvidenceGraph {
             graph_certificate_sha256: String::new(),
             certificate_hmac_sha256: None,
             signature_key_id: None,
+            artifact_manifest: BTreeMap::new(),
+            manufacturer_spec: scenario.manufacturer_spec.clone(),
             artifacts: EvidenceArtifactStore::default(),
         };
         let _ = graph.refresh_incremental(doc, build, scenario);
@@ -546,6 +641,7 @@ impl EngineeringEvidenceGraph {
         scenario: &EngineeringScenario,
     ) -> IncrementalRefreshReport {
         self.part_name = doc.name.clone();
+        self.manufacturer_spec = scenario.manufacturer_spec.clone();
         let roots = compute_root_hashes(doc, build, scenario);
         self.model_hash = roots.geometry.clone();
 
@@ -619,6 +715,19 @@ impl EngineeringEvidenceGraph {
             })
         };
 
+        // Helper: preserve immutable physical_validation_history when a node is recomputed
+        // after an upstream design edit (clearing active `physical_validation` so stale sign-offs
+        // never carry over, while keeping the full append-only audit trail intact).
+        let insert_preserving_history =
+            |nodes: &mut BTreeMap<String, EvidenceNodeRecord>,
+             key: &str,
+             mut rec: EvidenceNodeRecord| {
+                if let Some(prev) = nodes.get(key) {
+                    rec.physical_validation_history = prev.physical_validation_history.clone();
+                }
+                nodes.insert(key.to_string(), rec);
+            };
+
         // 1. Wall thickness node (depends ONLY on geometry + min_wall requirement!)
         let wt_input = combine_hashes(&[
             (NODE_GEOMETRY, &roots.geometry),
@@ -632,7 +741,7 @@ impl EngineeringEvidenceGraph {
             recomputed_ids.push(NODE_WALL_THICKNESS.to_string());
             let (rec, art) =
                 compute_wall_thickness_evidence(build, scenario, &wt_input, &roots.geometry);
-            self.nodes.insert(NODE_WALL_THICKNESS.to_string(), rec);
+            insert_preserving_history(&mut self.nodes, NODE_WALL_THICKNESS, rec);
             self.artifacts.wall_thickness = art;
         }
 
@@ -648,7 +757,7 @@ impl EngineeringEvidenceGraph {
             recomputed_ids.push(NODE_BALANCING.to_string());
             let (rec, art) =
                 compute_balancing_evidence(doc, build, scenario, &bal_input, &roots.geometry);
-            self.nodes.insert(NODE_BALANCING.to_string(), rec);
+            insert_preserving_history(&mut self.nodes, NODE_BALANCING, rec);
             self.artifacts.balancing = art;
         }
 
@@ -666,7 +775,7 @@ impl EngineeringEvidenceGraph {
             recomputed_ids.push(NODE_ROTORDYNAMICS.to_string());
             let (rec, art) =
                 compute_rotordynamics_evidence(doc, build, scenario, &rotor_input, &roots.geometry);
-            self.nodes.insert(NODE_ROTORDYNAMICS.to_string(), rec);
+            insert_preserving_history(&mut self.nodes, NODE_ROTORDYNAMICS, rec);
             self.artifacts.rotordynamics = art;
         }
 
@@ -683,7 +792,7 @@ impl EngineeringEvidenceGraph {
             recomputed_ids.push(NODE_CLAMPING.to_string());
             let (rec, art) =
                 compute_clamping_evidence(doc, scenario, &clamp_input, &roots.geometry);
-            self.nodes.insert(NODE_CLAMPING.to_string(), rec);
+            insert_preserving_history(&mut self.nodes, NODE_CLAMPING, rec);
             self.artifacts.clamping = art;
         }
 
@@ -701,7 +810,7 @@ impl EngineeringEvidenceGraph {
             recomputed_ids.push(NODE_MONTE_CARLO.to_string());
             let (rec, art) =
                 compute_monte_carlo_evidence(doc, scenario, &mc_input, &roots.geometry);
-            self.nodes.insert(NODE_MONTE_CARLO.to_string(), rec);
+            insert_preserving_history(&mut self.nodes, NODE_MONTE_CARLO, rec);
             self.artifacts.monte_carlo_3d = Some(art);
         }
 
@@ -796,6 +905,7 @@ impl EngineeringEvidenceGraph {
                     limiting.len() as f64,
                 )]),
                 physical_validation: None,
+        physical_validation_history: Vec::new(),
                 summary_de: if release_allowed {
                     format!(
                         "PASS: Alle 5 Evidenzknoten gueltig (n={:.0} rpm, dT={:+.1} K); physische Endabnahme vorbehalten.",
@@ -830,9 +940,11 @@ impl EngineeringEvidenceGraph {
     }
 
     /// Canonical JSON byte payload hashed by both SHA-256 integrity checks and HMAC-SHA256 signatures.
-    /// Covers EVERY provenance-critical field (including `key_metrics`, `assumptions`, `uncertainty`,
-    /// `solver_verdict`, `physical_validation`, `limiting_factors`, and `documented_limitations`).
+    /// Covers EVERY provenance-critical field AND cryptographically binds ALL stored full computation
+    /// artifacts (`self.artifacts` via live canonical SHA-256 `artifact_manifest`) as well as every
+    /// node's immutable append-only `physical_validation_history`.
     fn canonical_certificate_payload_bytes(&self) -> Vec<u8> {
+        let live_manifest = compute_live_artifact_manifest(&self.artifacts);
         let payload = serde_json::json!({
             "hainbuch_version": env!("CARGO_PKG_VERSION"),
             "part_name": &self.part_name,
@@ -841,6 +953,8 @@ impl EngineeringEvidenceGraph {
             "release_allowed": self.release_allowed,
             "limiting_factors": &self.limiting_factors,
             "documented_limitations": &self.documented_limitations,
+            "artifact_manifest": &live_manifest,
+            "manufacturer_spec": &self.manufacturer_spec,
             "nodes": self.nodes.values().map(|n| serde_json::json!({
                 "id": &n.id,
                 "input_hash": &n.input_hash,
@@ -855,10 +969,13 @@ impl EngineeringEvidenceGraph {
                 "verdict": n.verdict,
                 "key_metrics": &n.key_metrics,
                 "physical_validation": &n.physical_validation,
+                "physical_validation_history": &n.physical_validation_history,
                 "summary_de": &n.summary_de,
             })).collect::<Vec<_>>(),
         });
-        payload.to_string().into_bytes()
+        let mut out = String::with_capacity(2048);
+        crate::cache::write_canonical_json(&payload, &mut out);
+        out.into_bytes()
     }
 
     /// Computes the canonical SHA-256 certificate digest without mutating `self`.
@@ -866,9 +983,11 @@ impl EngineeringEvidenceGraph {
         sha256_hex(&self.canonical_certificate_payload_bytes())
     }
 
-    /// Computes and stores a deterministic SHA-256 certificate hashing the entire evidence graph,
-    /// invalidating any prior HMAC signature whenever the graph content changes.
+    /// Computes and stores the live cryptographic `artifact_manifest` and deterministic SHA-256
+    /// certificate hashing the entire evidence graph + artifacts, invalidating any prior HMAC
+    /// signature whenever the graph or any artifact payload changes.
     pub fn recompute_certificate(&mut self) {
+        self.artifact_manifest = compute_live_artifact_manifest(&self.artifacts);
         let next = self.compute_certificate_sha256();
         if next != self.graph_certificate_sha256 {
             self.certificate_hmac_sha256 = None;
@@ -877,10 +996,12 @@ impl EngineeringEvidenceGraph {
         self.graph_certificate_sha256 = next;
     }
 
-    /// Verifies that `graph_certificate_sha256` matches the canonical hash of ALL graph nodes,
-    /// metrics, assumptions, physical test records, and verdicts.
+    /// Verifies that `graph_certificate_sha256` AND `artifact_manifest` match the live canonical
+    /// hashes of ALL graph nodes, metrics, assumptions, immutable physical test history, verdicts,
+    /// AND full stored computation artifacts (`self.artifacts`).
     pub fn verify_certificate_integrity(&self) -> bool {
         self.graph_certificate_sha256.len() == 64
+            && self.artifact_manifest == compute_live_artifact_manifest(&self.artifacts)
             && self.graph_certificate_sha256 == self.compute_certificate_sha256()
     }
 
@@ -1030,14 +1151,24 @@ impl EngineeringEvidenceGraph {
             ),
         };
 
-        // Store immutable physical test record SEPARATELY without erasing solver_verdict!
-        node.physical_validation = Some(PhysicalValidationRecord {
+        // Append immutable hash-chained physical test record WITHOUT erasing solver_verdict
+        // OR any previous physical test records in `physical_validation_history`!
+        let prev_record_sha256 = node
+            .physical_validation_history
+            .last()
+            .map(|prev| ContentHash::from_json(prev).0);
+        let sequence = (node.physical_validation_history.len() as u64) + 1;
+        let record = PhysicalValidationRecord {
+            sequence,
+            prev_record_sha256,
             test_report_ref: report_ref.to_string(),
             passed_physical_test,
             measured_uncertainty: normalized_uncertainty,
             unit: eff_unit.clone(),
             bound_input_hash: node.input_hash.clone(),
-        });
+        };
+        node.physical_validation_history.push(record.clone());
+        node.physical_validation = Some(record);
         if let Some(u) = normalized_uncertainty {
             node.uncertainty.expanded_uncertainty = Some(u);
         }
@@ -1229,8 +1360,37 @@ impl EngineeringEvidenceGraph {
                                 message_de: "Kryptografische HMAC-SHA256-Signaturpruefung fehlgeschlagen (Schluessel oder Inhalt stimmt nicht ueberein).".into(),
                             });
                         }
+                    } else {
+                        violations.push(PolicyViolation {
+                            node_id: NODE_RELEASE_GATE.into(),
+                            code: "SIGNATURE_KEY_MISSING".into(),
+                            message_de: "Policy verlangt kryptografische HMAC-SHA256-Verifikation, aber kein Pruefschluessel (hmac_key) wurde uebergeben.".into(),
+                        });
                     }
                 }
+            }
+        }
+
+        if policy.require_manufacturer_spec && self.manufacturer_spec.is_none() {
+            violations.push(PolicyViolation {
+                node_id: NODE_RELEASE_GATE.into(),
+                code: "MANUFACTURER_SPEC_MISSING".into(),
+                message_de: "Policy verlangt eine revisionsgebundene Herstellerspezifikation (ManufacturerSpecBinding mit Produktrevision & Datenblatt-SHA256).".into(),
+            });
+        }
+        if let Some(ref spec) = self.manufacturer_spec {
+            let spec_errs = spec.validate_integrity();
+            if !spec_errs.is_empty() {
+                violations.push(PolicyViolation {
+                    node_id: NODE_RELEASE_GATE.into(),
+                    code: "MANUFACTURER_SPEC_INVALID".into(),
+                    message_de: format!(
+                        "Ungueltige Herstellerspezifikation ({} Rev. {}): {}",
+                        spec.product_code,
+                        spec.product_revision,
+                        spec_errs.join("; ")
+                    ),
+                });
             }
         }
 
@@ -1287,6 +1447,45 @@ impl EngineeringEvidenceGraph {
                         ),
                     });
                 }
+            }
+            // Verify append-only hash-chain integrity of `physical_validation_history` AND detect
+            // conflicting PASS-after-FAIL physical tests on the exact same unmodified input revision!
+            let mut expected_prev_hash: Option<String> = None;
+            let mut history_chain_ok = true;
+            let mut has_failed_for_current_rev = false;
+            for (idx, rec) in node.physical_validation_history.iter().enumerate() {
+                if rec.sequence != (idx as u64) + 1 || rec.prev_record_sha256 != expected_prev_hash
+                {
+                    history_chain_ok = false;
+                }
+                if !rec.passed_physical_test && rec.bound_input_hash == node.input_hash {
+                    has_failed_for_current_rev = true;
+                }
+                expected_prev_hash = Some(ContentHash::from_json(rec).0);
+            }
+            if !history_chain_ok {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "PHYSICAL_HISTORY_TAMPERED".into(),
+                    message_de: format!(
+                        "Hash-Kette der physischen Pruefhistorie fuer Knoten '{}' ist beschaedigt oder manipuliert.",
+                        node.id.0
+                    ),
+                });
+            }
+            if has_failed_for_current_rev
+                && node.physical_validation.as_ref().is_some_and(|pv| {
+                    pv.passed_physical_test && pv.bound_input_hash == node.input_hash
+                })
+            {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "PHYSICAL_TEST_CONFLICT".into(),
+                    message_de: format!(
+                        "Knoten '{}' besitzt einen frueheren physischen FAIL-Pruefbericht auf derselben unveraenderten Eingabe-Revision — ein spaeteres PASS darf ein FAIL ohne Konstruktionsaenderung nicht stillschweigend ueberschreiben.",
+                        node.id.0
+                    ),
+                });
             }
             if policy.forbid_stale && node.status == EvidenceStatus::Stale {
                 violations.push(PolicyViolation {
@@ -1422,6 +1621,7 @@ fn compute_wall_thickness_evidence(
             verdict: VerificationVerdict::NotVerified,
             key_metrics: BTreeMap::new(),
             physical_validation: None,
+            physical_validation_history: Vec::new(),
             summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
         };
         return (rec, None);
@@ -1464,6 +1664,7 @@ fn compute_wall_thickness_evidence(
         verdict,
         key_metrics: metrics,
         physical_validation: None,
+        physical_validation_history: Vec::new(),
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1528,6 +1729,7 @@ fn compute_balancing_evidence(
             verdict: VerificationVerdict::NotVerified,
             key_metrics: BTreeMap::new(),
             physical_validation: None,
+            physical_validation_history: Vec::new(),
             summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
         };
         return (rec, None);
@@ -1588,6 +1790,7 @@ fn compute_balancing_evidence(
         verdict,
         key_metrics: metrics,
         physical_validation: None,
+        physical_validation_history: Vec::new(),
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1655,6 +1858,7 @@ fn compute_rotordynamics_evidence(
             verdict: VerificationVerdict::NotVerified,
             key_metrics: BTreeMap::new(),
             physical_validation: None,
+            physical_validation_history: Vec::new(),
             summary_de: "NOT_VERIFIED: Kein gueltiger B-Rep-Koerper vorhanden.".into(),
         };
         return (rec, None);
@@ -1662,8 +1866,7 @@ fn compute_rotordynamics_evidence(
 
     let inertia = solid.inertia_tensor();
     let max_rpm = scenario
-        .manufacturer_max_rpm
-        .map(|r| r.0)
+        .effective_manufacturer_max_rpm()
         .unwrap_or(scenario.operating_rpm.0 * 2.0)
         .max(scenario.operating_rpm.0 * 2.0);
     let camp_cfg = CampbellConfig {
@@ -1719,6 +1922,7 @@ fn compute_rotordynamics_evidence(
         verdict,
         key_metrics: metrics,
         physical_validation: None,
+        physical_validation_history: Vec::new(),
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
@@ -1775,14 +1979,14 @@ fn compute_clamping_evidence(
             conservative: false,
         },
     ];
+    let eff_mfg_rpm = scenario.effective_manufacturer_max_rpm();
     let ccfg = ClampingSystemConfig {
         axial_draw_force_n: scenario.axial_draw_force.0,
         cone_half_angle_deg: scenario.cone_half_angle_deg,
         operating_rpm: scenario.operating_rpm.0,
-        manufacturer_max_rpm: scenario.manufacturer_max_rpm.map(|r| r.0),
-        max_rpm: scenario
-            .manufacturer_max_rpm
-            .map(|r| (r.0 * 1.25).max(scenario.operating_rpm.0 * 1.5))
+        manufacturer_max_rpm: eff_mfg_rpm,
+        max_rpm: eff_mfg_rpm
+            .map(|r| (r * 1.25).max(scenario.operating_rpm.0 * 1.5))
             .unwrap_or((scenario.operating_rpm.0 * 2.0).max(12_000.0)),
         workpiece_od_mm: scenario.workpiece_od.0,
         workpiece_id_mm: scenario.workpiece_id.0,
@@ -1795,12 +1999,35 @@ fn compute_clamping_evidence(
         workpiece_material: scenario.workpiece_material,
         ..Default::default()
     };
+    let spec_violations: Vec<String> = scenario
+        .manufacturer_spec
+        .as_ref()
+        .map(|spec| spec.check_scenario_compliance(scenario))
+        .unwrap_or_default();
     match analyze_clamping_system(&ccfg) {
         Ok(rep) => {
-            let verdict = match rep.verdict {
-                ClampingVerdict::Pass => VerificationVerdict::Pass,
-                ClampingVerdict::Fail => VerificationVerdict::Fail,
-                ClampingVerdict::NotVerified => VerificationVerdict::NotVerified,
+            let mut extra_spec_violations = spec_violations;
+            if let Some(ref spec) = scenario.manufacturer_spec {
+                if let Some(fmax) = spec.max_clamping_force_n {
+                    if rep.operating_point.effective_radial_force_n > fmax.0 + 1e-6 {
+                        extra_spec_violations.push(format!(
+                            "Herstellerspezifikation {} Rev. {}: Spannkraft {:.0} N > max_clamping_force_n {:.0} N.",
+                            spec.product_code,
+                            spec.product_revision,
+                            rep.operating_point.effective_radial_force_n,
+                            fmax.0
+                        ));
+                    }
+                }
+            }
+            let verdict = if !extra_spec_violations.is_empty() {
+                VerificationVerdict::Fail
+            } else {
+                match rep.verdict {
+                    ClampingVerdict::Pass => VerificationVerdict::Pass,
+                    ClampingVerdict::Fail => VerificationVerdict::Fail,
+                    ClampingVerdict::NotVerified => VerificationVerdict::NotVerified,
+                }
             };
             let status = verdict_to_status(verdict);
             let unc_force = (rep.operating_point.effective_radial_force_n
@@ -1837,7 +2064,15 @@ fn compute_clamping_evidence(
             if let Some(max_env) = rep.operating_envelope.max_safe_envelope_rpm {
                 metrics.insert("max_safe_envelope_rpm".into(), max_env);
             }
-            let summary_de = rep.summary_de.clone();
+            let summary_de = if extra_spec_violations.is_empty() {
+                rep.summary_de.clone()
+            } else {
+                format!(
+                    "FAIL: {} | {}",
+                    extra_spec_violations.join("; "),
+                    rep.summary_de
+                )
+            };
             let rec = EvidenceNodeRecord {
                 id: EvidenceId::new(NODE_CLAMPING),
                 input_hash: input_hash.clone(),
@@ -1852,6 +2087,7 @@ fn compute_clamping_evidence(
                 verdict,
                 key_metrics: metrics,
                 physical_validation: None,
+                physical_validation_history: Vec::new(),
                 summary_de: summary_de.clone(),
             };
             let art = EngineeringEvidence {
@@ -1890,6 +2126,7 @@ fn compute_clamping_evidence(
                 verdict: VerificationVerdict::SolverError,
                 key_metrics: BTreeMap::new(),
                 physical_validation: None,
+                physical_validation_history: Vec::new(),
                 summary_de: format!("SolverError: {e}"),
             };
             (rec, None)
@@ -1975,6 +2212,7 @@ fn compute_monte_carlo_evidence(
         verdict,
         key_metrics: metrics,
         physical_validation: None,
+        physical_validation_history: Vec::new(),
         summary_de: summary_de.clone(),
     };
     let art = EngineeringEvidence {
