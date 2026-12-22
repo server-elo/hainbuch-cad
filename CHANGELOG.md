@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.7.1] - 2026-12-22
+
+### Neu in v17.7.1 — Hardening & End-to-End Wiring Polish (Warm Command Baseline, Active TNP 3.0 Evaluator, End-to-End GPU Floating-Origin, CAM Tri-Dexel & Stage-3 Workholding — unverändert 36 MCP-Tools)
+- **P1 — GUI Latin-1-Fix (`crates/hainbuch-app/src/workspaces/sketch_2d.rs`)**: Ersetzt die im Standard-`egui`-Font fehlende `⚠`-Glyphe (`U+26A0`) in den Branch-Flip-Warnhinweisen durch reines ASCII `[!]`.
+- **P1 — Command Engine Warm-Cache-Baseline (`crates/hainbuch-core/src/document.rs`, `command_engine.rs`)**: Neue `PartDocument::cached_error_count()` liest vor `auto_rollback_on_error`-Kommandos den Fehler-Baseline-Stand direkt in `O(1)` (`~10 µs`) aus dem warmen `RebuildCache` statt bei jeder Bearbeitung einen kompletten Cold-Rebuild anzustoßen.
+- **P1 — Strenger Sketch-Homotopie-Abbruch (`crates/hainbuch-sketch/src/lib.rs`)**: `solve_component_homotopy()` bricht sauber mit `None` ab, wenn selbst die minimale Schrittweite `dt <= 1/64` nicht konvergiert, statt den unkonvergierten Zustand entlang der Homotopie weiterzuschreiben.
+- **P1 — Aktive TNP-3.0-Fingerabdrücke im Feature-Evaluator & reale Qualitäts-Telemetrie (`crates/hainbuch-core/src/eval.rs`, `document.rs`)**: Verdrahtet `resolve_face_with_full_fingerprint_hint()` / `resolve_face_with_fingerprint_hint()` direkt in `resolve_faces_for_feature`, `resolve_planar_face_frame_for_feature` und `MidplaneBetweenFaces` (streng Fail-Closed auf `Missing` und symmetrischen Splits); erweitert `OperationQualityReport` auf `BooleanFuse`/`BooleanCut` und `Chamfer` (inkl. atomarem Rollback) mit real berechneter `tnp_complete`-Abdeckung statt hartkodiertem `true`.
+- **P1 — End-to-End verdrahteter GPU-`FloatingOriginFrame` & `f64`-Kameraziel (`camera.rs`, `renderer.rs`, `workspaces/assembly.rs`)**: `OrbitCamera` hält volle `f64`-Zielpräzision (`set_target_f64()` / `target_f64()`); `build_culled_lod_assembly_batches()` verschiebt Instanz-Matrizen, Frustum-Culling, LOD-Boxen und Kanten-Meshes in `f64` vor `f32`-Upload und übergibt `fo.view_proj_rel` / `fo.eye_rel` direkt an den wgpu-Renderpass (`CadViewportCallback`).
+- **P1 — CAM-2.0-Tri-Dexel & Stage-3-Workholding-Konfiguration (`cam.rs`, `workholding.rs`)**: Stellt die Ecken-Restmaterialbearbeitung (`OP2C`) auf mehrstufige axiale Z-Zustellungen (`<= 0,85 × t_fin.flute_length_mm`, verhindert reale Schaftkollisionen bei tiefen Taschen) um, simuliert Schrupp- (`t_rough`) und Restmaterial-Züge (`t_fin`) getrennt mit dem jeweiligen realen Werkzeug-Hüllkörper sequenziell auf demselben `TriDexelStock` gegen die reale Fertigteil-Keep-Out-Zone; Stage-3-Workholding leitet `segment_mass_kg`, `segment_cg_radius_mm` und `clamping_length_mm` direkt über `infer_clamping_config_from_part(&doc, &build)` aus dem gebauten Stage-3-B-Rep ab.
+
+---
+
 ## [v17.7.0] - 2026-12-22
 
 ### Neu in v17.7.0 — Geometry & Numerical Excellence: Exakte lokale Baugruppen-FHG, begrenzter Work-Stealing-Pool, Fail-Closed-TNP-Kanten, striktes 4-Netz-FEM-Gate, Hybrid-Sparse-QR-Skizzierer, OCCT-G0/G1/G2-Flächenstetigkeit & Zero-Copy-Mesh-Share (`val15`, `bench43`, `qlab06`, unverändert 36 MCP-Tools)

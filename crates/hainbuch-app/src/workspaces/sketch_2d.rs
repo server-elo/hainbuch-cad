@@ -205,7 +205,7 @@ pub fn ui_sketch_canvas(
             ui.colored_label(
                 CAD_AMBER,
                 RichText::new(format!(
-                    "⚠ Zweig-Umkehrung ({})",
+                    "[!] Zweig-Umkehrung ({})",
                     report.branch_flips_detected.max(1)
                 ))
                 .small()
@@ -796,7 +796,7 @@ pub fn ui_sketch_canvas(
                         Err(err_rep) if !err_rep.branch_preserved => {
                             *sk = saved;
                             flip_warn = Some(format!(
-                                "⚠ Mass-Aenderung wegen Zweig-Umkehrung ({}) zurueckgerollt",
+                                "[!] Mass-Aenderung wegen Zweig-Umkehrung ({}) zurueckgerollt",
                                 err_rep.branch_flips_detected.max(1)
                             ));
                             false

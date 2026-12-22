@@ -1810,7 +1810,7 @@ pub fn generate_cam_program(
             feed_mm_min: t_rough.feed_mm_min,
             safe_z_mm: safe_y,
         };
-        if let Ok(mut adaptive_moves) = generate_adaptive_trochoidal_pocket(&clear_params) {
+        if let Ok(rough_moves) = generate_adaptive_trochoidal_pocket(&clear_params) {
             em.active_tool_num = t_rough.number;
             let _ = writeln!(
                 em.gcode,
@@ -1820,19 +1820,34 @@ pub fn generate_cam_program(
             let _ = writeln!(em.gcode, "T{:02} M06", t_rough.number);
             let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t_rough.number, safe_y);
             let _ = writeln!(em.gcode, "S{} M03", t_rough.rpm);
-            for mv in &adaptive_moves {
+            for mv in &rough_moves {
                 em.move_to([mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2);
             }
-            if t_fin.diameter_mm < t_rough.diameter_mm - 0.5 {
-                if let Ok(rest_moves) = generate_rest_machining_corners(
-                    [px0, py0],
-                    [px1, py1],
-                    t_rough.diameter_mm,
-                    t_fin.diameter_mm,
-                    z_bot,
-                    safe_y,
-                    t_fin.feed_mm_min,
-                ) {
+            let mut rest_moves_opt = None;
+            let pocket_depth = (z_top - z_bot).max(0.0);
+            if t_fin.diameter_mm < t_rough.diameter_mm - 0.5
+                && pocket_depth + 2.0 <= t_fin.stickout_mm
+            {
+                let rest_stepdown = config
+                    .stepdown_mm
+                    .clamp(1.0, (t_fin.flute_length_mm * 0.85).max(1.0));
+                let n_rest_passes = ((pocket_depth / rest_stepdown).ceil() as usize).max(1);
+                let mut rest_moves = Vec::new();
+                for pass in 1..=n_rest_passes {
+                    let z_layer = (z_top - (pass as f64) * rest_stepdown).max(z_bot);
+                    if let Ok(layer_moves) = generate_rest_machining_corners(
+                        [px0, py0],
+                        [px1, py1],
+                        t_rough.diameter_mm,
+                        t_fin.diameter_mm,
+                        z_layer,
+                        safe_y,
+                        t_fin.feed_mm_min,
+                    ) {
+                        rest_moves.extend(layer_moves);
+                    }
+                }
+                if !rest_moves.is_empty() {
                     em.active_tool_num = t_fin.number;
                     let _ = writeln!(
                         em.gcode,
@@ -1845,7 +1860,7 @@ pub fn generate_cam_program(
                     for mv in &rest_moves {
                         em.move_to([mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2);
                     }
-                    adaptive_moves.extend(rest_moves);
+                    rest_moves_opt = Some(rest_moves);
                 }
             }
             let span_max = (stock_max[0] - stock_min[0])
@@ -1858,7 +1873,17 @@ pub fn generate_cam_program(
                 [stock_max[0], -stock_min[2], stock_max[1]],
                 dexel_pitch,
             );
-            let env_tool = ToolAssemblyEnvelope {
+            // Solid finished-part keep-out zone below the pocket/top floor in CAM (X, -Z, Y) frame.
+            let finish_floor_z = z_bot - 0.15;
+            let finish_part_bbox = if finish_floor_z > mp.bbox_min[1] + 0.1 {
+                Some((
+                    [mp.bbox_min[0], -mp.bbox_max[2], mp.bbox_min[1]],
+                    [mp.bbox_max[0], -mp.bbox_min[2], finish_floor_z],
+                ))
+            } else {
+                None
+            };
+            let env_rough = ToolAssemblyEnvelope {
                 cutter_radius_mm: 0.5 * t_rough.diameter_mm,
                 flute_length_mm: t_rough.flute_length_mm,
                 shank_radius_mm: 0.5 * t_rough.diameter_mm,
@@ -1866,7 +1891,27 @@ pub fn generate_cam_program(
                 holder_radius_mm: 0.5 * t_rough.holder_diameter_mm,
                 holder_length_mm: 40.0,
             };
-            tridexel_verification = Some(stock.simulate_toolpath(&adaptive_moves, &env_tool, None));
+            let mut rep = stock.simulate_toolpath(&rough_moves, &env_rough, finish_part_bbox);
+            if let Some(ref rest_moves) = rest_moves_opt {
+                let env_fin = ToolAssemblyEnvelope {
+                    cutter_radius_mm: 0.5 * t_fin.diameter_mm,
+                    flute_length_mm: t_fin.flute_length_mm,
+                    shank_radius_mm: 0.5 * t_fin.diameter_mm,
+                    shank_length_mm: (t_fin.stickout_mm - t_fin.flute_length_mm).max(8.0),
+                    holder_radius_mm: 0.5 * t_fin.holder_diameter_mm,
+                    holder_length_mm: 40.0,
+                };
+                let rest_rep = stock.simulate_toolpath(rest_moves, &env_fin, finish_part_bbox);
+                rep.remaining_volume_mm3 = rest_rep.remaining_volume_mm3;
+                rep.removed_volume_mm3 =
+                    (rep.initial_volume_mm3 - rep.remaining_volume_mm3).max(0.0);
+                rep.rapid_stock_collisions += rest_rep.rapid_stock_collisions;
+                rep.holder_shank_collisions += rest_rep.holder_shank_collisions;
+                rep.finish_part_gouges += rest_rep.finish_part_gouges;
+                rep.max_gouge_depth_mm = rep.max_gouge_depth_mm.max(rest_rep.max_gouge_depth_mm);
+                rep.safe_for_simulation = rep.safe_for_simulation && rest_rep.safe_for_simulation;
+            }
+            tridexel_verification = Some(rep);
         }
     }
 

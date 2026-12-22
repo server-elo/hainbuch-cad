@@ -392,13 +392,79 @@ impl EvalState {
 
     /// Resolves face references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST,
     /// falling back to geometric `FaceSignature` only when no TNP keys are bound or signatures exist.
+    fn ensure_tnp_fingerprints(&mut self) {
+        if self.tnp_registry.face_fingerprints.is_empty()
+            && !self.tnp_registry.face_id_to_key.is_empty()
+        {
+            if self.cached_mesh.is_none() {
+                if let Some(ref s) = self.current_solid {
+                    self.cached_mesh = Some(s.tessellate(0.5, 0.5));
+                }
+            }
+            if let (Some(ref mesh), Some(ref solid)) = (&self.cached_mesh, &self.current_solid) {
+                self.tnp_registry
+                    .populate_fingerprints_from_mesh(mesh, solid);
+            }
+        }
+    }
+
+    /// Resolves a TNP face key with optional TNP 3.0 dimensionless geometric fingerprint tie-breaking
+    /// when `ExactOne` encounters an asymmetric `AmbiguousSplit`. Strictly fail-closed on `Missing`
+    /// keys and symmetric splits.
+    fn resolve_tnp_face_with_hint(
+        &mut self,
+        key: &crate::tnp::TnpFaceKey,
+        sig: Option<&FaceSignature>,
+        policy: crate::tnp::TnpResolutionPolicy,
+    ) -> crate::tnp::TnpResolutionOutcome {
+        let base = self.tnp_registry.resolve_face_with_policy(key, policy);
+        if !matches!(base, crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_))
+            || policy != crate::tnp::TnpResolutionPolicy::ExactOne
+        {
+            return base;
+        }
+        let Some(s) = sig.filter(|s| !s.is_cleared()) else {
+            return base;
+        };
+        self.ensure_tnp_fingerprints();
+        let centroid_mm = [
+            f64::from(s.centroid[0]),
+            f64::from(s.centroid[1]),
+            f64::from(s.centroid[2]),
+        ];
+        let normal = [
+            f64::from(s.normal[0]),
+            f64::from(s.normal[1]),
+            f64::from(s.normal[2]),
+        ];
+        if let Some(surface_kind) = s.surface_type {
+            let hint = crate::tnp::TnpGeometryFingerprint {
+                surface_kind,
+                adjacency_hash: s.adjacency_hash,
+                area_mm2: s.area_mm2.unwrap_or(0.0),
+                centroid_mm,
+                normal,
+            };
+            self.tnp_registry
+                .resolve_face_with_full_fingerprint_hint(key, &hint, policy)
+        } else {
+            self.tnp_registry.resolve_face_with_fingerprint_hint(
+                key,
+                Some(centroid_mm),
+                Some(normal),
+                None,
+                policy,
+            )
+        }
+    }
+
     fn resolve_faces_for_feature(
         &mut self,
         feat_id: FeatureId,
         raw_ids: &[u32],
         sigs: &[FaceSignature],
     ) -> Resolution {
-        if let Some(keys) = self.tnp_face_refs.get(&feat_id) {
+        if let Some(keys) = self.tnp_face_refs.get(&feat_id).cloned() {
             if !keys.is_empty() {
                 let policy = if keys.len() == 1 && raw_ids.len() == 1 {
                     crate::tnp::TnpResolutionPolicy::ExactOne
@@ -409,7 +475,7 @@ impl EvalState {
                 let mut ambiguous = Vec::new();
                 let mut missing = Vec::new();
                 for (idx, k) in keys.iter().enumerate() {
-                    match self.tnp_registry.resolve_face_with_policy(k, policy) {
+                    match self.resolve_tnp_face_with_hint(k, sigs.get(idx), policy) {
                         crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
                             for h in hits {
                                 if !ids.contains(&h) {
@@ -514,9 +580,11 @@ impl EvalState {
             .and_then(|v| v.first())
             .cloned();
         if let Some(k) = key_opt {
-            let outcome = self
-                .tnp_registry
-                .resolve_face_with_policy(&k, crate::tnp::TnpResolutionPolicy::ExactOne);
+            let outcome = self.resolve_tnp_face_with_hint(
+                &k,
+                sigs.first(),
+                crate::tnp::TnpResolutionPolicy::ExactOne,
+            );
             match outcome {
                 crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
                     let frame = self
@@ -661,6 +729,11 @@ impl EvalState {
                             self.restore_solid_unchanged(prev);
                         } else {
                             self.step_tnp_on_solid(feat_id, true, &res);
+                            let tnp_ok = mp.num_faces > 0
+                                && self.tnp_registry.face_id_to_key.len() >= mp.num_faces as usize;
+                            let op_name = if cut { "BooleanCut" } else { "BooleanFuse" };
+                            self.last_operation_quality =
+                                Some(res.audit_operation_quality(Some(&prev), op_name, tnp_ok));
                             self.set_solid(Some(res));
                         }
                     }
@@ -1604,13 +1677,30 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let chamfer_res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .chamfer(&target_ids, *distance_mm);
+                    let base = self.current_solid.as_ref().unwrap();
+                    let chamfer_res = base.chamfer(&target_ids, *distance_mm);
                     match chamfer_res {
-                        Ok(res) => self.set_solid(Some(res)),
+                        Ok(res) => {
+                            let q = res.audit_operation_quality(Some(base), "Chamfer", false);
+                            if !q.topology_valid
+                                || !q.watertight
+                                || !q.volume_after_mm3.is_finite()
+                                || q.volume_after_mm3 <= 0.0
+                            {
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::Kernel,
+                                    format!(
+                                        "Fase d={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback)",
+                                        *distance_mm
+                                    ),
+                                ));
+                                self.last_operation_quality = Some(q);
+                            } else {
+                                self.last_operation_quality = Some(q);
+                                self.set_solid(Some(res));
+                            }
+                        }
                         Err(e) => self
                             .diagnostics
                             .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2472,8 +2562,9 @@ impl EvalState {
                                 DiagCode,
                             > {
                                 if let Some(k) = key_opt {
-                                    match st.tnp_registry.resolve_face_with_policy(
+                                    match st.resolve_tnp_face_with_hint(
                                         k,
+                                        sigs.first(),
                                         crate::tnp::TnpResolutionPolicy::ExactOne,
                                     ) {
                                         crate::tnp::TnpResolutionOutcome::Resolved(hits)

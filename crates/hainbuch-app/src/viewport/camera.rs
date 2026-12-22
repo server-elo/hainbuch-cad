@@ -29,6 +29,7 @@ impl FloatingOriginFrame {
     }
 
     /// Projects a `f64` world-space point into clip space via the shifted floating-origin matrix.
+    #[cfg(test)]
     pub fn project_world_f64(&self, world_mm: [f64; 3]) -> glam::Vec4 {
         let p = self.shift_point_f64(world_mm);
         self.view_proj_rel * glam::Vec4::new(p.x, p.y, p.z, 1.0)
@@ -81,6 +82,7 @@ pub const MAX_VIEW_HISTORY: usize = 24;
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
     pub target: Vec3,
+    target_f64: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
@@ -95,6 +97,7 @@ impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
             target: Vec3::new(0.0, 20.0, 0.0),
+            target_f64: [0.0, 20.0, 0.0],
             yaw: 0.72,
             pitch: 0.52,
             distance: 230.0,
@@ -148,15 +151,43 @@ impl OrbitCamera {
         self.proj_matrix(aspect) * self.view_matrix()
     }
 
+    /// Sets the orbit target in full `f64` world precision (mm) while keeping the legacy `f32`
+    /// `target` field synchronized for standard viewport helpers.
+    pub fn set_target_f64(&mut self, target_mm: [f64; 3]) {
+        if target_mm.iter().all(|v| v.is_finite()) {
+            self.target_f64 = target_mm;
+            self.target = Vec3::new(
+                target_mm[0] as f32,
+                target_mm[1] as f32,
+                target_mm[2] as f32,
+            );
+        }
+    }
+
+    /// Returns the orbit target in `f64` world coordinates (mm), automatically honoring any direct
+    /// mutations to the legacy `f32` `self.target` field.
+    pub fn target_f64(&self) -> [f64; 3] {
+        let synced = Vec3::new(
+            self.target_f64[0] as f32,
+            self.target_f64[1] as f32,
+            self.target_f64[2] as f32,
+        );
+        if (self.target - synced).length_squared() <= 1e-6 {
+            self.target_f64
+        } else {
+            [
+                f64::from(self.target.x),
+                f64::from(self.target.y),
+                f64::from(self.target.z),
+            ]
+        }
+    }
+
     /// Builds a camera-relative floating-origin frame subtracting `origin_shift_mm` in `f64`
     /// whenever the camera target exceeds `1,000 mm` from the world origin, eliminating `f32`
     /// vertex/clip jitter on large factory-floor or multi-meter assemblies (`100,000+ mm`).
     pub fn floating_origin_frame(&self, aspect: f32) -> FloatingOriginFrame {
-        let target_f64 = [
-            f64::from(self.target.x),
-            f64::from(self.target.y),
-            f64::from(self.target.z),
-        ];
+        let target_f64 = self.target_f64();
         let target_norm =
             (target_f64[0].powi(2) + target_f64[1].powi(2) + target_f64[2].powi(2)).sqrt();
         let active = target_norm > 1_000.0;
@@ -202,9 +233,12 @@ impl OrbitCamera {
         let view = self.view_matrix();
         let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize();
         let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize();
-        let scale = (2.0 * self.ortho_half_height()) / viewport_height.max(1.0);
-        self.target -= right * (dx * scale);
-        self.target += up * (dy * scale);
+        let scale = f64::from((2.0 * self.ortho_half_height()) / viewport_height.max(1.0));
+        let mut t = self.target_f64();
+        t[0] += (f64::from(up.x) * f64::from(dy) - f64::from(right.x) * f64::from(dx)) * scale;
+        t[1] += (f64::from(up.y) * f64::from(dy) - f64::from(right.y) * f64::from(dx)) * scale;
+        t[2] += (f64::from(up.z) * f64::from(dy) - f64::from(right.z) * f64::from(dx)) * scale;
+        self.set_target_f64(t);
     }
 
     pub fn zoom(&mut self, scroll_delta: f32) {

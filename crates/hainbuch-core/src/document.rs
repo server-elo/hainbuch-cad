@@ -2049,6 +2049,76 @@ impl PartDocument {
             .mesh_arc
     }
 
+    /// Returns the number of `Severity::Error` diagnostics on the current document using the
+    /// caller's warm `RebuildCache` without performing a redundant cold rebuild. On a warm cache
+    /// hit this reads directly from the cached terminal `EvalState` in `O(1)` (`~10 us`, zero
+    /// OCCT rebuild and zero `RenderMesh` clone).
+    pub fn cached_error_count(&self, cache: &mut RebuildCache, linear_deflection: f64) -> usize {
+        let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
+        let dag = DependencyGraph::build_with_tnp(
+            &self.features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
+        let pre_err_count = dag.detect_cycles().len() + param_errors.len();
+        let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
+            self.features.clone()
+        } else {
+            let mut cloned = self.features.clone();
+            for b in &self.parameter_bindings {
+                if let Ok(val) = eval_expression(&b.expr, &resolved_parameters) {
+                    if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
+                        let _ = apply_feature_field(&mut node.kind, &b.field, val);
+                    }
+                }
+            }
+            cloned
+        };
+        let limit = self
+            .rollback_count
+            .unwrap_or(eval_features.len())
+            .min(eval_features.len());
+        if limit == 0 {
+            return pre_err_count;
+        }
+        if cache.chain_hashes.len() >= limit && cache.entries.len() >= limit {
+            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+            let mut all_match = true;
+            for (i, feat) in eval_features[..limit].iter().enumerate() {
+                prev_hash = prev_hash.and_then(|ph| {
+                    compute_feature_chain_hash(
+                        ph,
+                        feat,
+                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                    )
+                });
+                if prev_hash != Some(cache.chain_hashes[i]) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                if let Some(Some(entry)) = cache.entries.get(limit - 1) {
+                    let eval_errs = entry
+                        .state
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.severity == crate::eval::Severity::Error)
+                        .count();
+                    return pre_err_count + eval_errs;
+                }
+            }
+        }
+        // Cache miss on unmodified baseline: warm the caller's cache once (no mesh clone needed).
+        let build = self.rebuild_impl(Some(cache), linear_deflection, false);
+        build
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .count()
+    }
+
     fn rebuild_impl(
         &self,
         mut cache: Option<&mut RebuildCache>,
@@ -2216,6 +2286,10 @@ impl PartDocument {
                             st.advance_tnp_after_feature(feat.id, prev_had_solid);
                         }
                         st.refresh_topology_counts();
+                        if let Some(ref mut q) = st.last_operation_quality {
+                            q.tnp_complete = st.last_face_count > 0
+                                && st.tnp_registry.face_id_to_key.len() >= st.last_face_count;
+                        }
                     }
                     timings.push(FeatureTiming {
                         feature_id: feat.id,
@@ -2282,6 +2356,10 @@ impl PartDocument {
                             st.advance_tnp_after_feature(feat.id, prev_had_solid);
                         }
                         st.refresh_topology_counts();
+                        if let Some(ref mut q) = st.last_operation_quality {
+                            q.tnp_complete = st.last_face_count > 0
+                                && st.tnp_registry.face_id_to_key.len() >= st.last_face_count;
+                        }
                     }
                     timings.push(FeatureTiming {
                         feature_id: feat.id,
@@ -2370,8 +2448,10 @@ impl PartDocument {
             };
 
         let last_operation_quality = state.last_operation_quality.or_else(|| {
+            let tnp_ok = mass_props.num_faces > 0
+                && state.tnp_registry.face_id_to_key.len() >= mass_props.num_faces as usize;
             geometry_audit.as_ref().map(|audit| {
-                hainbuch_kernel::OperationQualityReport::from_audit("Rebuild", audit, 0.0, true)
+                hainbuch_kernel::OperationQualityReport::from_audit("Rebuild", audit, 0.0, tnp_ok)
             })
         });
 

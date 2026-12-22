@@ -237,7 +237,8 @@ impl AssemblyWorkspaceState {
             return;
         };
         let aspect = self.last_viewport_aspect.clamp(0.2, 5.0);
-        let vp_arr = self.preview_camera.view_proj(aspect).to_cols_array_2d();
+        let fo = self.preview_camera.floating_origin_frame(aspect);
+        let vp_arr = fo.view_proj_rel.to_cols_array_2d();
         let (batches, edge_mesh, stats) = build_culled_lod_assembly_batches(
             out,
             &self.assembly,
@@ -2137,8 +2138,9 @@ fn draw_assembly_3d_preview(
 
     let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
     state.last_viewport_aspect = aspect;
-    let vp = state.preview_camera.view_proj(aspect);
-    if (state.frustum_culling_enabled || state.lod_distance_mm > 0.0)
+    let fo = state.preview_camera.floating_origin_frame(aspect);
+    let vp = fo.view_proj_rel;
+    if (state.frustum_culling_enabled || state.lod_distance_mm > 0.0 || fo.active)
         && state.last_cull_view_proj != Some(vp.to_cols_array_2d())
     {
         state.rebuild_gpu_mesh();
@@ -2179,7 +2181,7 @@ fn draw_assembly_3d_preview(
         ghost_revision: 0,
         ghost_color: [0.0; 4],
         view_proj: vp,
-        eye_pos: state.preview_camera.eye().to_array(),
+        eye_pos: fo.eye_rel.to_array(),
         base_color: [0.65, 0.70, 0.76],
         pbr_metalness: 0.86,
         pbr_roughness: 0.28,

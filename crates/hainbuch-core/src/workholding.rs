@@ -599,7 +599,9 @@ pub fn optimize_workholding_system(
         }
 
         // FIX-06: RE-EVALUATE multi-corner worst case directly on the FINAL Stage-3 model & B-Rep wall!
-        // Never blindly reuse Stage-2 screening approximations on final verified candidates.
+        // Derive segment mass, CG radius, and clamping length from the actual built Stage-3 B-Rep
+        // geometry via `infer_clamping_config_from_part`, then apply explicit design requirements.
+        let inferred_stage3 = crate::clamping::infer_clamping_config_from_part(&doc, &build);
         let stage3_clamping_cfg = ClampingSystemConfig {
             axial_draw_force_n: cand.params.axial_draw_force_kn * 1_000.0,
             cone_half_angle_deg: cand.params.wedge_angle_deg,
@@ -615,7 +617,7 @@ pub fn optimize_workholding_system(
             delta_temp_c: req.delta_temp_k.0,
             chuck_material: req.chuck_material,
             workpiece_material: req.workpiece_material,
-            ..Default::default()
+            ..inferred_stage3
         };
         let (worst_case_grip_sf, worst_case_crush_sf, worst_case_corner_label, wc_ok) =
             match evaluate_multicorner_worst_case(&stage3_clamping_cfg) {

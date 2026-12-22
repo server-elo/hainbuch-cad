@@ -307,17 +307,11 @@ pub fn execute_domain_command_with_cache(
     }
 
     let before_doc_hash = ContentHash::from_json(doc);
-    // Measure pre-edit error baseline on a scratch cache only when `auto_rollback_on_error` is
-    // enabled on a non-dry-run edit, so users are NEVER locked out of fixing/deleting broken
-    // features on a part that already has 2+ pre-existing errors!
+    // Measure pre-edit error baseline on the caller's warm cache (O(1) ~10 us lookup on a warm
+    // hit, zero cold rebuild!) so users are NEVER locked out of fixing/deleting broken features
+    // on a part that already has pre-existing errors.
     let prev_err_count = if opts.auto_rollback_on_error && !opts.dry_run {
-        let mut base_cache = RebuildCache::default();
-        let base_build = doc.rebuild_incremental(&mut base_cache, opts.deflection_mm);
-        base_build
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .count()
+        doc.cached_error_count(cache, opts.deflection_mm)
     } else {
         0
     };

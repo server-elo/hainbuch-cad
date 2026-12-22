@@ -2286,7 +2286,7 @@ pub fn build_instanced_assembly_batches(
     let mut total_triangles_rendered = 0usize;
 
     for comp in &out.components {
-        append_component_world_edges(&mut edge_only_mesh, comp);
+        append_component_world_edges(&mut edge_only_mesh, comp, [0.0; 3]);
 
         let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
         let is_sel = selected_comp == Some(comp.id);
@@ -2374,23 +2374,36 @@ pub fn build_instanced_assembly_batches(
 fn append_component_world_edges(
     edge_only_mesh: &mut RenderMesh,
     comp: &hainbuch_core::assembly::ComponentRenderData,
+    origin_shift_mm: [f64; 3],
 ) {
+    let shift_f32 = [
+        origin_shift_mm[0] as f32,
+        origin_shift_mm[1] as f32,
+        origin_shift_mm[2] as f32,
+    ];
     if !comp.mesh.edge_positions.is_empty() {
         edge_only_mesh
             .edge_positions
-            .extend_from_slice(&comp.mesh.edge_positions);
-        for i in 0..comp.mesh.edge_positions.len() {
+            .reserve(comp.mesh.edge_positions.len());
+        for (i, &p) in comp.mesh.edge_positions.iter().enumerate() {
+            edge_only_mesh.edge_positions.push([
+                p[0] - shift_f32[0],
+                p[1] - shift_f32[1],
+                p[2] - shift_f32[2],
+            ]);
             edge_only_mesh
                 .edge_segment_ids
                 .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
         }
     } else if let Some(ref lm) = comp.local_mesh {
         if !lm.edge_positions.is_empty() {
-            let model = Mat4::from_translation(Vec3::new(
-                comp.translation_mm[0] as f32,
-                comp.translation_mm[1] as f32,
-                comp.translation_mm[2] as f32,
-            )) * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
+            let rel_t = [
+                (comp.translation_mm[0] - origin_shift_mm[0]) as f32,
+                (comp.translation_mm[1] - origin_shift_mm[1]) as f32,
+                (comp.translation_mm[2] - origin_shift_mm[2]) as f32,
+            ];
+            let model = Mat4::from_translation(Vec3::from_array(rel_t))
+                * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
                 * Mat4::from_rotation_y(comp.rotation_deg[1].to_radians() as f32)
                 * Mat4::from_rotation_x(comp.rotation_deg[0].to_radians() as f32);
             edge_only_mesh
@@ -2410,9 +2423,10 @@ fn append_component_world_edges(
     }
 }
 
-/// Large-Assembly (1,000+ instances) GPU batcher with 6-plane Frustum Culling + distance-based
-/// Coarse LOD proxy switching: off-screen components are culled before GPU upload, and distant
-/// components (`dist > lod_distance_mm`) collapse into a single shared unit-cube LOD draw call.
+/// Large-Assembly (1,000+ instances) GPU batcher with camera-relative Floating-Origin transform,
+/// 6-plane Frustum Culling, and distance-based Coarse LOD proxy switching: off-screen components
+/// are culled before GPU upload, and distant components (`dist > lod_distance_mm`) collapse into
+/// a single shared unit-cube LOD draw call in floating-origin-shifted coordinates.
 pub fn build_culled_lod_assembly_batches(
     out: &hainbuch_core::assembly::AssemblyBuildOutput,
     asm: &hainbuch_core::assembly::AssemblyDocument,
@@ -2422,9 +2436,9 @@ pub fn build_culled_lod_assembly_batches(
     lod_distance_mm: f32,
     enable_culling: bool,
 ) -> (Vec<InstancedMeshBatch>, RenderMesh, InstancingStats) {
-    let vp = camera.view_proj(aspect.max(0.1));
-    let frustum = FrustumPlanes::from_view_proj(vp);
     let fo = camera.floating_origin_frame(aspect.max(0.1));
+    let frustum = FrustumPlanes::from_view_proj(fo.view_proj_rel);
+    let shift = fo.origin_shift_mm;
 
     let colliding_ids: std::collections::HashSet<u32> = out
         .collisions
@@ -2456,16 +2470,15 @@ pub fn build_culled_lod_assembly_batches(
         }
         total_instances += 1;
 
-        // Compute world AABB (from world mesh vertices, or from local mesh transformed by full SE(3) pose)
-        let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        if !comp.mesh.positions.is_empty() {
-            for p in &comp.mesh.positions {
-                for k in 0..3 {
-                    bmin[k] = bmin[k].min(p[k]);
-                    bmax[k] = bmax[k].max(p[k]);
-                }
-            }
-        } else if let Some(ref lm) = comp.local_mesh {
+        // Compute floating-origin-shifted AABB in f64 BEFORE f32 conversion to prevent jitter
+        // at large multi-meter world offsets (> 1,000 mm).
+        let (mut bmin_rel, mut bmax_rel) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        let rel_translation_mm = [
+            comp.translation_mm[0] - shift[0],
+            comp.translation_mm[1] - shift[1],
+            comp.translation_mm[2] - shift[2],
+        ];
+        if let Some(ref lm) = comp.local_mesh {
             let mut lmin = [f32::INFINITY; 3];
             let mut lmax = [f32::NEG_INFINITY; 3];
             for p in &lm.positions {
@@ -2474,47 +2487,45 @@ pub fn build_culled_lod_assembly_batches(
                     lmax[k] = lmax[k].max(p[k]);
                 }
             }
-            let model = Mat4::from_translation(Vec3::new(
-                comp.translation_mm[0] as f32,
-                comp.translation_mm[1] as f32,
-                comp.translation_mm[2] as f32,
-            )) * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
+            let model_rel = Mat4::from_translation(fo.shift_point_f64(comp.translation_mm))
+                * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
                 * Mat4::from_rotation_y(comp.rotation_deg[1].to_radians() as f32)
                 * Mat4::from_rotation_x(comp.rotation_deg[0].to_radians() as f32);
             for cx in [lmin[0], lmax[0]] {
                 for cy in [lmin[1], lmax[1]] {
                     for cz in [lmin[2], lmax[2]] {
-                        let wp = model.transform_point3(Vec3::new(cx, cy, cz));
-                        bmin[0] = bmin[0].min(wp.x);
-                        bmin[1] = bmin[1].min(wp.y);
-                        bmin[2] = bmin[2].min(wp.z);
-                        bmax[0] = bmax[0].max(wp.x);
-                        bmax[1] = bmax[1].max(wp.y);
-                        bmax[2] = bmax[2].max(wp.z);
+                        let wp = model_rel.transform_point3(Vec3::new(cx, cy, cz));
+                        bmin_rel[0] = bmin_rel[0].min(wp.x);
+                        bmin_rel[1] = bmin_rel[1].min(wp.y);
+                        bmin_rel[2] = bmin_rel[2].min(wp.z);
+                        bmax_rel[0] = bmax_rel[0].max(wp.x);
+                        bmax_rel[1] = bmax_rel[1].max(wp.y);
+                        bmax_rel[2] = bmax_rel[2].max(wp.z);
                     }
+                }
+            }
+        } else if !comp.mesh.positions.is_empty() {
+            for p in &comp.mesh.positions {
+                for k in 0..3 {
+                    let v = (f64::from(p[k]) - shift[k]) as f32;
+                    bmin_rel[k] = bmin_rel[k].min(v);
+                    bmax_rel[k] = bmax_rel[k].max(v);
                 }
             }
         }
 
-        if enable_culling && !frustum.aabb_visible(bmin, bmax) {
+        if enable_culling && !frustum.aabb_visible(bmin_rel, bmax_rel) {
             culled_instances += 1;
             continue;
         }
         visible_instances += 1;
 
-        let center_f64 = [
-            0.5 * (f64::from(bmin[0]) + f64::from(bmax[0])),
-            0.5 * (f64::from(bmin[1]) + f64::from(bmax[1])),
-            0.5 * (f64::from(bmin[2]) + f64::from(bmax[2])),
-        ];
-        // Compute camera distance in floating-origin-shifted coordinates to avoid f32 jitter
-        // on large multi-meter assemblies (> 1,000 mm from world origin).
-        let dist = fo.eye_rel.distance(fo.shift_point_f64(center_f64));
-        let _clip_sanity = if fo.active {
-            fo.project_world_f64(center_f64).w
-        } else {
-            1.0
-        };
+        let center_rel = Vec3::new(
+            0.5 * (bmin_rel[0] + bmax_rel[0]),
+            0.5 * (bmin_rel[1] + bmax_rel[1]),
+            0.5 * (bmin_rel[2] + bmax_rel[2]),
+        );
+        let dist = fo.eye_rel.distance(center_rel);
         let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
         let is_sel = selected_comp == Some(comp.id);
         let raw_col = asm
@@ -2538,17 +2549,19 @@ pub fn build_culled_lod_assembly_batches(
 
         // Switch distant unselected components to Coarse LOD bounding-box batch
         if lod_distance_mm > 0.0 && dist > lod_distance_mm && !is_sel {
-            lod_instances_vec.push(InstanceRaw::from_aabb_box(bmin, bmax, col, comp.id, flags));
+            lod_instances_vec.push(InstanceRaw::from_aabb_box(
+                bmin_rel, bmax_rel, col, comp.id, flags,
+            ));
             lod_instances += 1;
             total_triangles_rendered += 12;
             continue;
         }
 
-        append_component_world_edges(&mut edge_only_mesh, comp);
+        append_component_world_edges(&mut edge_only_mesh, comp, shift);
 
         if let Some(ref local_mesh) = comp.local_mesh {
             let inst =
-                InstanceRaw::from_pose(comp.translation_mm, comp.rotation_deg, col, comp.id, flags);
+                InstanceRaw::from_pose(rel_translation_mm, comp.rotation_deg, col, comp.id, flags);
             let key = comp.geometry_key;
             if let Some(existing) = batch_map.get_mut(&key) {
                 existing.instances.push(inst);
@@ -2566,7 +2579,13 @@ pub fn build_culled_lod_assembly_batches(
             total_triangles_rendered += local_mesh.indices.len() / 3;
         } else {
             let key = (comp.id as u64) | (1u64 << 62);
-            let inst = InstanceRaw::identity(col, comp.id, flags);
+            let inst = InstanceRaw::from_pose(
+                [-shift[0], -shift[1], -shift[2]],
+                [0.0; 3],
+                col,
+                comp.id,
+                flags,
+            );
             batch_order.push(key);
             batch_map.insert(
                 key,
@@ -2991,18 +3010,18 @@ mod tests {
     #[test]
     fn v17_6_floating_origin_eliminates_f32_jitter_at_large_coordinates() {
         let mut cam = OrbitCamera::default();
-        let origin_f64 = [100_000.0_f64, 50_000.0_f64, -75_000.0_f64];
-        cam.target = Vec3::new(
-            origin_f64[0] as f32,
-            origin_f64[1] as f32,
-            origin_f64[2] as f32,
-        );
+        let origin_f64 = [100_000.000_25_f64, 50_000.0_f64, -75_000.0_f64];
+        cam.set_target_f64(origin_f64);
         cam.distance = 80.0;
 
         let fo = cam.floating_origin_frame(16.0 / 9.0);
         assert!(
             fo.active,
             "Floating-origin frame must activate when target distance > 1,000 mm"
+        );
+        assert!(
+            (fo.origin_shift_mm[0] - origin_f64[0]).abs() < 1e-12,
+            "OrbitCamera must preserve full f64 target precision without f32 quantization"
         );
 
         // Two precision features separated by 0.005 mm (5 um) at 100,000 mm world coordinates:
@@ -3023,6 +3042,51 @@ mod tests {
         assert!(
             (ndc_b - ndc_a).length() > 1e-6 && ndc_a.is_finite() && ndc_b.is_finite(),
             "Floating-origin clip projection must cleanly resolve 5 um separation at 100 m offset"
+        );
+
+        // End-to-end GPU batcher verification: instanced component at origin_f64 + [5, 0, 0]
+        // must pass floating-origin frustum culling and emit exact shifted translation [5, 0, 0]!
+        let mut asm = hainbuch_core::assembly::AssemblyDocument::empty("FarFloor");
+        let mut part = hainbuch_core::PartDocument::empty("Block");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 10.0, 10.0, false);
+        let sk_id = part.push_feature(
+            "Sk",
+            hainbuch_core::FeatureKind::Sketch {
+                plane: hainbuch_core::PlaneRef::new(hainbuch_core::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        part.push_feature(
+            "Box",
+            hainbuch_core::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        asm.add_part_component(
+            "FarBlock",
+            "FB1",
+            part,
+            [origin_f64[0] + 5.0, origin_f64[1], origin_f64[2]],
+            [0.0; 3],
+            true,
+            [0.7, 0.72, 0.75],
+        );
+        let out = asm.solve_and_build(0.5);
+        let (batches, _edges, stats) =
+            build_culled_lod_assembly_batches(&out, &asm, None, &cam, 16.0 / 9.0, 5000.0, true);
+        assert_eq!(stats.visible_instances, 1);
+        assert_eq!(batches.len(), 1);
+        let tx = batches[0].instances[0].model_col3[0];
+        let ty = batches[0].instances[0].model_col3[1];
+        let tz = batches[0].instances[0].model_col3[2];
+        assert!(
+            (tx - 5.0).abs() < 1e-5 && ty.abs() < 1e-5 && tz.abs() < 1e-5,
+            "GPU instance matrix must be floating-origin shifted to [5, 0, 0], got [{tx}, {ty}, {tz}]"
         );
     }
 }

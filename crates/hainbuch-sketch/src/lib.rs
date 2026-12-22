@@ -9143,16 +9143,20 @@ fn solve_component_homotopy(
         }
 
         let stage_ok = max_abs_residual(&r_hom).is_some_and(|m| m <= (stage_tol * 100.0).max(1e-2));
-        if stage_ok || dt <= 1.0 / 64.0 {
+        if stage_ok {
             x_stage_best = x_cur;
             t_cur = t_next;
-            if stage_ok && dt < 1.0 / 12.0 {
+            if dt < 1.0 / 12.0 {
                 dt = (dt * 1.5).min(1.0 / 12.0);
             }
-        } else {
+        } else if dt > 1.0 / 64.0 {
             // Subdivide homotopy step when crossing a curved/stiff region.
             x_stage_best = x_saved;
             dt *= 0.5;
+        } else {
+            // Minimum homotopy step failed to converge — abort cleanly rather than advancing
+            // an unconverged state along the continuation path.
+            return None;
         }
     }
 
