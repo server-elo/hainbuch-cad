@@ -140,6 +140,10 @@ pub struct SketchEditorState {
     /// Pre-drag snapshot captured at drag start and pushed to `sketch_undo_stack` on first actual drag motion.
     pub drag_pre_snapshot: Option<Sketch2D>,
     pub drag_undo_committed: bool,
+    /// Active solution-branch preservation policy for interactive parametric dimension edits.
+    pub branch_policy: hainbuch_sketch::BranchPolicy,
+    /// Last user-visible warning when `BranchPolicy::Preserve` rejected an unintended mirror flip.
+    pub last_branch_flip_warning: Option<String>,
 }
 
 impl Default for SketchEditorState {
@@ -166,6 +170,8 @@ impl Default for SketchEditorState {
             sketch_redo_stack: Vec::new(),
             drag_pre_snapshot: None,
             drag_undo_committed: false,
+            branch_policy: hainbuch_sketch::BranchPolicy::Preserve,
+            last_branch_flip_warning: None,
         }
     }
 }
@@ -180,6 +186,7 @@ impl SketchEditorState {
         self.dragging_entity = None;
         self.drag_last_mm = None;
         self.dim_prompt = None;
+        self.last_branch_flip_warning = None;
         self.clear_history();
     }
 

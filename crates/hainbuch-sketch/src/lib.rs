@@ -324,6 +324,23 @@ fn default_true_bool() -> bool {
     true
 }
 
+/// Unified solution-branch policy governing whether geometric inversions (e.g. mirrored
+/// triangle corners, flipped tangent sides, reversed non-angle-driven segments) are rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchPolicy {
+    /// Reject and roll back any solution that flips a geometric branch relative to the
+    /// pre-solve configuration (strict default for parametric edits).
+    #[default]
+    Preserve,
+    /// Allow explicit flips/mirrors while still reporting `branch_preserved` and
+    /// `branch_flips_detected` truthfully in [`SolveReport`].
+    AllowExplicitFlip,
+    /// Explore alternative reflected start configurations if the primary solve flips or stalls,
+    /// committing the best consistent solution (preferring branch-preserving solutions first).
+    ExploreAlternatives,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolveReport {
     pub status: SolveStatus,
@@ -5549,48 +5566,151 @@ impl Sketch2D {
         }
     }
 
-    /// All-or-nothing transactional sketch solve: evaluates on a clone and commits to `self`
-    /// ONLY if the entire sketch converges cleanly with zero conflicts and finite residual <= 1e-6.
-    /// Otherwise leaves `self` completely untouched and returns `Err(report)` with full diagnostics.
-    pub fn solve_transactional(&mut self) -> Result<SolveReport, Box<SolveReport>> {
-        let mut candidate = self.clone();
-        let report = candidate.solve();
-        let ok = matches!(
-            report.status,
-            SolveStatus::FullyDefined | SolveStatus::UnderDefined | SolveStatus::OverDefined
-        ) && report.max_residual.is_finite()
-            && report.max_residual <= 1e-6
-            && report.conflicting_constraints.is_empty();
-        if ok {
-            *self = candidate;
-            Ok(report)
-        } else {
-            Err(Box::new(report))
+    /// Unified transactional solve honoring [`BranchPolicy`]:
+    /// - [`BranchPolicy::Preserve`]: commits ONLY on clean convergence, zero conflicts, finite
+    ///   residual `<= 1e-6`, AND zero geometric branch inversions (`branch_preserved && branch_flips_detected == 0`).
+    /// - [`BranchPolicy::AllowExplicitFlip`]: commits on clean convergence, zero conflicts, and
+    ///   finite residual `<= 1e-6` while truthfully reporting any geometric flips in `SolveReport`.
+    /// - [`BranchPolicy::ExploreAlternatives`]: tries the primary solve first and, if it stalls or
+    ///   flips a branch, explores reflected alternative start branches around the free-entity
+    ///   centroid to pick the lowest-residual consistent branch (preferring zero-flip solutions).
+    ///
+    /// On failure, `self` is left completely untouched and `Err(report)` is returned.
+    pub fn solve_with_policy(
+        &mut self,
+        policy: BranchPolicy,
+    ) -> Result<SolveReport, Box<SolveReport>> {
+        let is_consistent = |rep: &SolveReport| -> bool {
+            matches!(
+                rep.status,
+                SolveStatus::FullyDefined | SolveStatus::UnderDefined | SolveStatus::OverDefined
+            ) && rep.max_residual.is_finite()
+                && rep.max_residual <= 1e-6
+                && rep.conflicting_constraints.is_empty()
+        };
+
+        let mut primary = self.clone();
+        let primary_rep = primary.solve();
+        let primary_ok = is_consistent(&primary_rep);
+        let primary_no_flip =
+            primary_rep.branch_preserved && primary_rep.branch_flips_detected == 0;
+
+        match policy {
+            BranchPolicy::Preserve => {
+                if primary_ok && primary_no_flip {
+                    *self = primary;
+                    Ok(primary_rep)
+                } else {
+                    Err(Box::new(primary_rep))
+                }
+            }
+            BranchPolicy::AllowExplicitFlip => {
+                if primary_ok {
+                    *self = primary;
+                    Ok(primary_rep)
+                } else {
+                    Err(Box::new(primary_rep))
+                }
+            }
+            BranchPolicy::ExploreAlternatives => {
+                if primary_ok && primary_no_flip {
+                    *self = primary;
+                    return Ok(primary_rep);
+                }
+                let mut best: Option<(Sketch2D, SolveReport)> = if primary_ok {
+                    Some((primary, primary_rep.clone()))
+                } else {
+                    None
+                };
+
+                // Compute centroid of fixed points (or all points if none fixed) for deterministic reflections.
+                let mut sum = [0.0_f64; 2];
+                let mut cnt = 0usize;
+                for e in &self.entities {
+                    if let SketchEntity::Point {
+                        x, y, fixed: true, ..
+                    } = *e
+                    {
+                        if x.is_finite() && y.is_finite() {
+                            sum[0] += x;
+                            sum[1] += y;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt == 0 {
+                    for e in &self.entities {
+                        if let SketchEntity::Point { x, y, .. } = *e {
+                            if x.is_finite() && y.is_finite() {
+                                sum[0] += x;
+                                sum[1] += y;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                let pivot = if cnt > 0 {
+                    [sum[0] / cnt as f64, sum[1] / cnt as f64]
+                } else {
+                    [0.0, 0.0]
+                };
+
+                for (sx, sy) in [
+                    (1.0_f64, -1.0_f64),
+                    (-1.0_f64, 1.0_f64),
+                    (-1.0_f64, -1.0_f64),
+                ] {
+                    let mut alt = self.clone();
+                    for e in &mut alt.entities {
+                        if let SketchEntity::Point {
+                            x, y, fixed: false, ..
+                        } = e
+                        {
+                            *x = pivot[0] + (*x - pivot[0]) * sx;
+                            *y = pivot[1] + (*y - pivot[1]) * sy;
+                        }
+                    }
+                    let rep = alt.solve();
+                    if !is_consistent(&rep) {
+                        continue;
+                    }
+                    let better = match &best {
+                        None => true,
+                        Some((_, cur)) => {
+                            let cur_clean = cur.branch_preserved && cur.branch_flips_detected == 0;
+                            let new_clean = rep.branch_preserved && rep.branch_flips_detected == 0;
+                            (new_clean && !cur_clean)
+                                || (new_clean == cur_clean
+                                    && rep.max_residual + 1e-12 < cur.max_residual)
+                        }
+                    };
+                    if better {
+                        best = Some((alt, rep));
+                    }
+                }
+
+                if let Some((best_sk, best_rep)) = best {
+                    *self = best_sk;
+                    Ok(best_rep)
+                } else {
+                    Err(Box::new(primary_rep))
+                }
+            }
         }
     }
 
-    /// Branch-preserving transactional sketch solve: evaluates on a clone and commits to `self`
-    /// ONLY if the sketch converges cleanly with zero conflicts, finite residual `<= 1e-6`, AND
-    /// zero geometric solution-branch inversions (`report.branch_preserved && report.branch_flips_detected == 0`).
-    /// Otherwise rolls back completely and returns `Err(report)` so downstream parametric features
-    /// are never silently mirrored or inverted.
+    /// All-or-nothing transactional sketch solve under [`BranchPolicy::Preserve`]: evaluates on a
+    /// clone and commits to `self` ONLY if the entire sketch converges cleanly with zero conflicts,
+    /// finite residual `<= 1e-6`, AND zero unintended geometric solution-branch inversions.
+    /// Otherwise leaves `self` completely untouched and returns `Err(report)` with full diagnostics.
+    pub fn solve_transactional(&mut self) -> Result<SolveReport, Box<SolveReport>> {
+        self.solve_with_policy(BranchPolicy::Preserve)
+    }
+
+    /// Branch-preserving transactional sketch solve (delegates to
+    /// [`Self::solve_with_policy`] with [`BranchPolicy::Preserve`]).
     pub fn solve_preserving_branch(&mut self) -> Result<SolveReport, Box<SolveReport>> {
-        let mut candidate = self.clone();
-        let report = candidate.solve();
-        let ok = matches!(
-            report.status,
-            SolveStatus::FullyDefined | SolveStatus::UnderDefined | SolveStatus::OverDefined
-        ) && report.max_residual.is_finite()
-            && report.max_residual <= 1e-6
-            && report.conflicting_constraints.is_empty()
-            && report.branch_preserved
-            && report.branch_flips_detected == 0;
-        if ok {
-            *self = candidate;
-            Ok(report)
-        } else {
-            Err(Box::new(report))
-        }
+        self.solve_with_policy(BranchPolicy::Preserve)
     }
 
     /// Applies the top-ranked SketchXpert repair suggestion in place (removing the suggested
@@ -7123,9 +7243,268 @@ impl DisjointSet {
     }
 }
 
-/// Solves the damped least-squares step `min ||J dx + r||^2 + lambda ||dx||^2`
-/// via column-major Householder QR on the augmented `(mc + nc) x nc` system
-/// `[J; sqrt(lambda) * I] dx ≈ [-r; 0]`, avoiding condition-number squaring of `J^T J`.
+/// RCM-reordered sparse symmetric `LDL^T` normal-equations solver for large coupled sketch
+/// components (`nc > 80`), solving `(J^T J + lambda * I) dx = -J^T r` in `O(nc * bw^2)` with
+/// one iterative-refinement pass. Returns `None` if ill-conditioned so caller falls back safely
+/// to exact dense Householder QR.
+fn solve_damped_sparse_ldlt(
+    _mc: usize,
+    nc: usize,
+    jac_rows: &[Vec<(usize, f64)>],
+    r: &[f64],
+    lambda: f64,
+) -> Option<Vec<f64>> {
+    use std::collections::VecDeque;
+
+    let lam = lambda.max(1e-18);
+    // 1. Assemble symmetric upper-triangle A = J^T J + lam * I and rhs = -J^T r in O(nnz).
+    let mut upper_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nc];
+    let mut diag = vec![lam; nc];
+    let mut rhs = vec![0.0_f64; nc];
+    for (row, &ri) in jac_rows.iter().zip(r.iter()) {
+        for a in 0..row.len() {
+            let (ca, va) = row[a];
+            if ca >= nc || !va.is_finite() {
+                return None;
+            }
+            rhs[ca] -= va * ri;
+            diag[ca] += va * va;
+            for &(cb, vb) in &row[(a + 1)..] {
+                if cb >= nc || !vb.is_finite() {
+                    return None;
+                }
+                let (lo, hi) = if ca < cb { (ca, cb) } else { (cb, ca) };
+                upper_cols[hi].push((lo, va * vb));
+            }
+        }
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nc];
+    let mut max_diag = 0.0_f64;
+    for j in 0..nc {
+        if !diag[j].is_finite() || diag[j] <= 0.0 {
+            return None;
+        }
+        max_diag = max_diag.max(diag[j]);
+        let col = &mut upper_cols[j];
+        col.sort_unstable_by_key(|&(row, _)| row);
+        let mut write = 0usize;
+        for read in 0..col.len() {
+            let (ri, v) = col[read];
+            if write > 0 && col[write - 1].0 == ri {
+                col[write - 1].1 += v;
+            } else {
+                col[write] = (ri, v);
+                write += 1;
+            }
+        }
+        col.truncate(write);
+        for &(ri, _) in col.iter() {
+            adj[j].push(ri);
+            adj[ri].push(j);
+        }
+    }
+
+    // 2. Reverse Cuthill-McKee (RCM) bandwidth-reducing permutation.
+    let deg: Vec<usize> = adj.iter().map(|nbrs| nbrs.len()).collect();
+    for nbrs in &mut adj {
+        nbrs.sort_unstable_by_key(|&u| (deg[u], u));
+    }
+    let mut visited = vec![false; nc];
+    let mut perm = Vec::with_capacity(nc);
+    let mut order_by_deg: Vec<usize> = (0..nc).collect();
+    order_by_deg.sort_unstable_by_key(|&u| (deg[u], u));
+    let mut q = VecDeque::new();
+    for &start in &order_by_deg {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        q.push_back(start);
+        let comp_start = perm.len();
+        while let Some(u) = q.pop_front() {
+            perm.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        perm[comp_start..].reverse();
+    }
+    let mut inv_perm = vec![0usize; nc];
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        inv_perm[old_i] = new_i;
+    }
+
+    // 3. Build permuted upper-triangle CSC matrix A_p.
+    let mut a_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nc];
+    let mut a_diag = vec![0.0_f64; nc];
+    for old_j in 0..nc {
+        let nj = inv_perm[old_j];
+        a_diag[nj] = diag[old_j];
+        for &(old_i, val) in &upper_cols[old_j] {
+            let ni = inv_perm[old_i];
+            let (lo, hi) = if ni < nj { (ni, nj) } else { (nj, ni) };
+            a_cols[hi].push((lo, val));
+        }
+    }
+    for col in &mut a_cols {
+        col.sort_unstable_by_key(|&(ri, _)| ri);
+    }
+
+    // 4. Symbolic elimination tree & column nonzero counts (Timothy Davis LDL).
+    let mut parent = vec![usize::MAX; nc];
+    let mut flag = vec![usize::MAX; nc];
+    let mut l_nz = vec![0usize; nc];
+    for k in 0..nc {
+        flag[k] = k;
+        for &(mut i, _) in &a_cols[k] {
+            while i < k && flag[i] != k {
+                if parent[i] == usize::MAX {
+                    parent[i] = k;
+                }
+                l_nz[i] += 1;
+                flag[i] = k;
+                i = parent[i];
+            }
+        }
+    }
+    let mut l_ptr = vec![0usize; nc + 1];
+    for k in 0..nc {
+        l_ptr[k + 1] = l_ptr[k] + l_nz[k];
+    }
+    let nnz_l = l_ptr[nc];
+    // Bail out safely if fill-in is excessively dense (rare star graphs).
+    if nnz_l > nc * nc / 2 + 128 {
+        return None;
+    }
+    let mut l_idx = vec![0usize; nnz_l];
+    let mut l_val = vec![0.0_f64; nnz_l];
+    let mut d_vec = vec![0.0_f64; nc];
+    let mut y = vec![0.0_f64; nc];
+    let mut pattern = vec![0usize; nc];
+    let mut cur_nz = vec![0usize; nc];
+    flag.fill(usize::MAX);
+
+    let pivot_floor = 1e-14 * max_diag.max(1.0);
+    // 5. Numeric sparse LDL^T factorization.
+    for k in 0..nc {
+        y[k] = 0.0;
+        let mut top = nc;
+        flag[k] = k;
+        for &(mut i, val) in &a_cols[k] {
+            y[i] += val;
+            let mut len = 0usize;
+            while i < k && flag[i] != k {
+                pattern[len] = i;
+                len += 1;
+                flag[i] = k;
+                i = parent[i];
+            }
+            while len > 0 {
+                len -= 1;
+                top -= 1;
+                pattern[top] = pattern[len];
+            }
+        }
+        let mut d_k = a_diag[k];
+        while top < nc {
+            let i = pattern[top];
+            top += 1;
+            let yi = y[i];
+            y[i] = 0.0;
+            let p_end = l_ptr[i] + cur_nz[i];
+            for p in l_ptr[i]..p_end {
+                y[l_idx[p]] -= l_val[p] * yi;
+            }
+            let l_ki = yi / d_vec[i];
+            d_k -= l_ki * yi;
+            let dest = p_end;
+            l_idx[dest] = k;
+            l_val[dest] = l_ki;
+            cur_nz[i] += 1;
+        }
+        if !d_k.is_finite() || d_k <= pivot_floor {
+            return None;
+        }
+        d_vec[k] = d_k;
+    }
+
+    let solve_permuted = |b_p: &[f64]| -> Vec<f64> {
+        let mut x = b_p.to_vec();
+        for j in 0..nc {
+            let xj = x[j];
+            if xj != 0.0 {
+                for p in l_ptr[j]..l_ptr[j + 1] {
+                    x[l_idx[p]] -= l_val[p] * xj;
+                }
+            }
+        }
+        for j in 0..nc {
+            x[j] /= d_vec[j];
+        }
+        for j in (0..nc).rev() {
+            let mut s = x[j];
+            for p in l_ptr[j]..l_ptr[j + 1] {
+                s -= l_val[p] * x[l_idx[p]];
+            }
+            x[j] = s;
+        }
+        x
+    };
+
+    let matvec_permuted = |x: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0_f64; nc];
+        for j in 0..nc {
+            let xj = x[j];
+            out[j] += a_diag[j] * xj;
+            for &(i, val) in &a_cols[j] {
+                out[i] += val * xj;
+                out[j] += val * x[i];
+            }
+        }
+        out
+    };
+
+    let mut rhs_p = vec![0.0_f64; nc];
+    for new_i in 0..nc {
+        rhs_p[new_i] = rhs[perm[new_i]];
+    }
+    let mut x_p = solve_permuted(&rhs_p);
+    // One iterative-refinement step to restore full double-precision accuracy.
+    let ax = matvec_permuted(&x_p);
+    let mut res_p = vec![0.0_f64; nc];
+    let mut rhs_norm_sq = 0.0_f64;
+    for i in 0..nc {
+        res_p[i] = rhs_p[i] - ax[i];
+        rhs_norm_sq += rhs_p[i] * rhs_p[i];
+    }
+    let corr = solve_permuted(&res_p);
+    for i in 0..nc {
+        x_p[i] += corr[i];
+    }
+    let ax2 = matvec_permuted(&x_p);
+    let res2_sq: f64 = (0..nc).map(|i| (rhs_p[i] - ax2[i]).powi(2)).sum();
+    if !res2_sq.is_finite() || res2_sq.sqrt() > 1e-4 * rhs_norm_sq.sqrt() + 1e-9 {
+        return None;
+    }
+
+    let mut dx = vec![0.0_f64; nc];
+    for new_i in 0..nc {
+        let v = x_p[new_i];
+        if !v.is_finite() {
+            return None;
+        }
+        dx[perm[new_i]] = v;
+    }
+    Some(dx)
+}
+
+/// Solves the damped least-squares step `min ||J dx + r||^2 + lambda ||dx||^2`.
+/// Uses RCM-reordered sparse `LDL^T` with iterative refinement for large coupled components
+/// (`nc > 80`) and falls back to exact column-major Householder QR on `[J; sqrt(lambda) * I]`
+/// for small or ill-conditioned systems.
 fn solve_damped_qr(
     mc: usize,
     nc: usize,
@@ -7135,6 +7514,11 @@ fn solve_damped_qr(
 ) -> Option<Vec<f64>> {
     if nc == 0 {
         return Some(Vec::new());
+    }
+    if nc > 80 {
+        if let Some(dx) = solve_damped_sparse_ldlt(mc, nc, jac_rows, r, lambda) {
+            return Some(dx);
+        }
     }
     let rows = mc + nc;
     let mu = lambda.max(1e-18).sqrt();
@@ -7888,11 +8272,111 @@ fn compute_jacobian(x: &[f64], m: usize, eval: &ResidualEvalFn<'_>) -> Vec<f64> 
     jac
 }
 
+/// Computes the numerical rank of a large sparse Jacobian block via incremental row-sparse
+/// Givens QR without ever allocating a dense `mc x nc` matrix.
+fn matrix_rank_sparse_qr(nc: usize, jac_rows: &[Vec<(usize, f64)>]) -> usize {
+    let mut r_rows: Vec<Option<Vec<(usize, f64)>>> = vec![None; nc];
+    let mut rank = 0usize;
+    let tol = 1e-8;
+
+    for row in jac_rows {
+        let row_norm = sparse_dot(row, row).sqrt();
+        if !row_norm.is_finite() || row_norm <= 1e-12 {
+            continue;
+        }
+        let inv = 1.0 / row_norm;
+        let mut cur: Vec<(usize, f64)> = row
+            .iter()
+            .filter_map(|&(c, v)| {
+                let s = v * inv;
+                if c < nc && s.is_finite() && s.abs() > 1e-15 {
+                    Some((c, s))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cur.sort_unstable_by_key(|&(c, _)| c);
+
+        while let Some(&(p, val_p)) = cur.first() {
+            if val_p.abs() <= 1e-13 {
+                cur.remove(0);
+                continue;
+            }
+            if let Some(ref mut r_row) = r_rows[p] {
+                let r_pp = r_row[0].1;
+                let hypot = r_pp.hypot(val_p);
+                if hypot <= 1e-15 {
+                    cur.remove(0);
+                    continue;
+                }
+                let c = r_pp / hypot;
+                let s = val_p / hypot;
+                let mut new_r = Vec::with_capacity(r_row.len() + cur.len());
+                let mut new_cur = Vec::with_capacity(r_row.len() + cur.len());
+                let (mut ia, mut ib) = (0usize, 0usize);
+                while ia < r_row.len() || ib < cur.len() {
+                    let (col, va, vb) = match (r_row.get(ia), cur.get(ib)) {
+                        (Some(&(ca, a)), Some(&(cb, b))) if ca == cb => {
+                            ia += 1;
+                            ib += 1;
+                            (ca, a, b)
+                        }
+                        (Some(&(ca, a)), Some(&(cb, _))) if ca < cb => {
+                            ia += 1;
+                            (ca, a, 0.0)
+                        }
+                        (Some(&(ca, a)), None) => {
+                            ia += 1;
+                            (ca, a, 0.0)
+                        }
+                        (_, Some(&(cb, b))) => {
+                            ib += 1;
+                            (cb, 0.0, b)
+                        }
+                        (None, None) => break,
+                    };
+                    let nr = c * va + s * vb;
+                    let nc_v = -s * va + c * vb;
+                    if col == p {
+                        new_r.push((col, hypot));
+                    } else {
+                        if nr.abs() > 1e-14 {
+                            new_r.push((col, nr));
+                        }
+                        if nc_v.abs() > 1e-14 {
+                            new_cur.push((col, nc_v));
+                        }
+                    }
+                }
+                *r_row = new_r;
+                cur = new_cur;
+            } else if val_p.abs() > tol {
+                if val_p < 0.0 {
+                    for (_, v) in &mut cur {
+                        *v = -*v;
+                    }
+                }
+                r_rows[p] = Some(cur);
+                rank += 1;
+                break;
+            } else {
+                cur.remove(0);
+            }
+        }
+    }
+    rank
+}
+
 /// Computes the numerical rank of an `mc x nc` sparse Jacobian block via
-/// row-normalized, column-pivoted Householder QR factorization.
+/// row-normalized, column-pivoted Householder QR factorization (or incremental row-sparse
+/// Givens QR for large coupled components with `nc > 80 && mc > 80`).
 fn matrix_rank_qr(mc: usize, nc: usize, jac_rows: &[Vec<(usize, f64)>]) -> usize {
     if mc == 0 || nc == 0 {
         return 0;
+    }
+    if nc > 80 && mc > 80 {
+        return matrix_rank_sparse_qr(nc, jac_rows);
     }
     let mut a = vec![0.0_f64; nc * mc];
     for (i, row) in jac_rows.iter().enumerate() {

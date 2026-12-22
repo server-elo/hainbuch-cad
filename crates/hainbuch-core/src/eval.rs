@@ -117,6 +117,8 @@ pub struct FeatureTiming {
 pub struct RebuildOutput {
     pub solid: Option<BrepSolid>,
     pub mesh: RenderMesh,
+    /// Zero-copy shared handle to the final tessellated render mesh stored in Cache 2.0.
+    pub mesh_arc: Option<std::sync::Arc<RenderMesh>>,
     pub mass_props: MassProperties,
     pub mass_grams: f64,
     pub diagnostics: Vec<FeatureDiagnostic>,
@@ -129,6 +131,9 @@ pub struct RebuildOutput {
     pub detected_knurls: Vec<DetectedKnurl>,
     pub feature_timings: Vec<FeatureTiming>,
     pub geometry_audit: Option<GeometryAuditReport>,
+    /// Structured post-operation B-Rep quality report (topology, watertightness, volume delta,
+    /// sliver/short-edge counts, self-intersection risk, and TNP completeness).
+    pub last_operation_quality: Option<hainbuch_kernel::OperationQualityReport>,
     pub last_heal_report: Option<DeepHealReport>,
     pub tnp_registry: crate::tnp::TnpRegistry,
     pub elapsed_ms: f64,
@@ -136,41 +141,132 @@ pub struct RebuildOutput {
     pub evaluated_features: usize,
 }
 
-pub(crate) const CACHE_FORMAT: u64 = 2;
+pub(crate) const CACHE_FORMAT: u64 = 3;
 pub(crate) const MAX_CACHE_ENTRIES: usize = 512;
+pub(crate) const DEFAULT_CACHE_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) fn estimate_mesh_bytes(mesh: &RenderMesh) -> usize {
+    mesh.positions.len() * std::mem::size_of::<[f32; 3]>()
+        + mesh.normals.len() * std::mem::size_of::<[f32; 3]>()
+        + mesh.vert_face_ids.len() * std::mem::size_of::<u32>()
+        + mesh.indices.len() * std::mem::size_of::<u32>()
+        + mesh.edge_positions.len() * std::mem::size_of::<[f32; 3]>()
+        + mesh.edge_segment_ids.len() * std::mem::size_of::<u32>()
+        + mesh.faces.len() * std::mem::size_of::<hainbuch_kernel::FaceInfo>()
+        + mesh.edges.len() * std::mem::size_of::<hainbuch_kernel::EdgeInfo>()
+}
 
 pub(crate) struct CacheEntry {
-    pub(crate) chain_hash: u64,
     pub(crate) state: EvalState,
+    pub(crate) estimated_bytes: usize,
 }
 
 #[derive(Clone)]
 pub(crate) struct CachedFinalArtifacts {
     pub(crate) chain_hash: u64,
+    /// Chain hash of the last feature that modified `solid_generation` (enables trailing non-solid fast path).
+    pub(crate) solid_chain_hash: u64,
+    pub(crate) solid_generation: u64,
     pub(crate) deflection_bits: u64,
-    pub(crate) mesh: RenderMesh,
+    pub(crate) mesh: std::sync::Arc<RenderMesh>,
     pub(crate) mass_props: MassProperties,
     pub(crate) geometry_audit: Option<GeometryAuditReport>,
+    pub(crate) estimated_bytes: usize,
 }
 
-#[derive(Default)]
 pub struct RebuildCache {
-    pub(crate) entries: Vec<CacheEntry>,
+    pub(crate) chain_hashes: Vec<u64>,
+    pub(crate) entries: Vec<Option<CacheEntry>>,
     pub(crate) final_artifacts: Option<CachedFinalArtifacts>,
+    pub(crate) max_memory_bytes: usize,
+    pub(crate) evictions: usize,
+}
+
+impl Default for RebuildCache {
+    fn default() -> Self {
+        Self {
+            chain_hashes: Vec::new(),
+            entries: Vec::new(),
+            final_artifacts: None,
+            max_memory_bytes: DEFAULT_CACHE_MEMORY_BUDGET_BYTES,
+            evictions: 0,
+        }
+    }
 }
 
 impl RebuildCache {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.iter().filter(|e| e.is_some()).count()
     }
 
     pub fn clear(&mut self) {
+        self.chain_hashes.clear();
         self.entries.clear();
         self.final_artifacts = None;
+    }
+
+    /// Total estimated heap + native OCCT B-Rep bytes currently retained in Cache 2.0.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let entries_b: usize = self
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref().map(|ce| ce.estimated_bytes))
+            .sum();
+        let final_b = self
+            .final_artifacts
+            .as_ref()
+            .map(|fa| fa.estimated_bytes)
+            .unwrap_or(0);
+        entries_b + final_b
+    }
+
+    pub fn max_memory_bytes(&self) -> usize {
+        self.max_memory_bytes
+    }
+
+    pub fn eviction_count(&self) -> usize {
+        self.evictions
+    }
+
+    /// Updates the Cache 2.0 memory ceiling (bytes) and immediately evicts oldest prefix snapshots
+    /// if current retained memory exceeds the new budget.
+    pub fn set_max_memory_bytes(&mut self, bytes: usize) {
+        self.max_memory_bytes = bytes;
+        self.enforce_memory_budget();
+    }
+
+    /// Evicts oldest retained feature snapshots (keeping the latest terminal snapshot warm whenever
+    /// possible) until retained memory fits within `max_memory_bytes`.
+    pub(crate) fn enforce_memory_budget(&mut self) {
+        let last_some = self.entries.iter().rposition(|e| e.is_some());
+        let mut total = self.estimated_memory_bytes();
+        if total <= self.max_memory_bytes {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            if total <= self.max_memory_bytes {
+                break;
+            }
+            if Some(idx) == last_some {
+                continue;
+            }
+            if let Some(evicted) = self.entries[idx].take() {
+                total = total.saturating_sub(evicted.estimated_bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        if total > self.max_memory_bytes {
+            if let Some(last_idx) = last_some {
+                if let Some(evicted) = self.entries[last_idx].take() {
+                    let _ = total.saturating_sub(evicted.estimated_bytes);
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+            }
+        }
     }
 }
 
@@ -196,10 +292,12 @@ pub(crate) struct EvalState {
     pub(crate) cached_mesh: Option<RenderMesh>,
     pub(crate) explicit_threads: Vec<DetectedThread>,
     pub(crate) detected_knurls: Vec<DetectedKnurl>,
+    pub(crate) last_operation_quality: Option<hainbuch_kernel::OperationQualityReport>,
     pub(crate) last_heal_report: Option<DeepHealReport>,
     pub(crate) diagnostics: Vec<FeatureDiagnostic>,
     pub(crate) last_evaluated_id: Option<FeatureId>,
     pub(crate) solid_generation: u64,
+    pub(crate) last_solid_chain_hash: u64,
     pub(crate) last_face_count: usize,
     pub(crate) last_edge_count: usize,
     pub(crate) tnp_registry: crate::tnp::TnpRegistry,
@@ -229,10 +327,12 @@ impl EvalState {
             cached_mesh: None,
             explicit_threads: Vec::new(),
             detected_knurls: Vec::new(),
+            last_operation_quality: None,
             last_heal_report: None,
             diagnostics: Vec::new(),
             last_evaluated_id: None,
             solid_generation: 0,
+            last_solid_chain_hash: 0,
             last_face_count: 0,
             last_edge_count: 0,
             tnp_registry: crate::tnp::TnpRegistry::new(),
@@ -536,8 +636,18 @@ impl EvalState {
                 };
                 match op_res {
                     Ok(res) => {
-                        self.step_tnp_on_solid(feat_id, true, &res);
-                        self.set_solid(Some(res));
+                        let mp = res.mass_properties();
+                        if !mp.volume_mm3.is_finite() || mp.volume_mm3 <= 0.0 {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat_id,
+                                DiagCode::Kernel,
+                                "Boolesche Operation ergab einen ungültigen Körper mit Volumen <= 0 — vorheriger Zustand atomar wiederhergestellt.",
+                            ));
+                            self.restore_solid_unchanged(prev);
+                        } else {
+                            self.step_tnp_on_solid(feat_id, true, &res);
+                            self.set_solid(Some(res));
+                        }
                     }
                     Err(e) => {
                         self.diagnostics
@@ -574,6 +684,26 @@ impl EvalState {
         self.cached_mesh.as_ref()
     }
 
+    pub(crate) fn estimated_memory_bytes(&self) -> usize {
+        let solid_b = self
+            .current_solid
+            .as_ref()
+            .map(|s| s.native_memory_bytes())
+            .unwrap_or(0);
+        let mesh_b = self
+            .cached_mesh
+            .as_ref()
+            .map(estimate_mesh_bytes)
+            .unwrap_or(0);
+        let sheet_b = self
+            .active_sheet_metal
+            .as_ref()
+            .and_then(|st| st.last_raw_solid.as_ref())
+            .map(|s| s.native_memory_bytes())
+            .unwrap_or(0);
+        solid_b + mesh_b + sheet_b + 4_096 + self.sketches.len() * 512
+    }
+
     pub(crate) fn try_clone(&self) -> Result<Self, KernelError> {
         let current_solid = match &self.current_solid {
             Some(s) => Some(s.deep_copy()?),
@@ -594,10 +724,12 @@ impl EvalState {
             cached_mesh: self.cached_mesh.clone(),
             explicit_threads: self.explicit_threads.clone(),
             detected_knurls: self.detected_knurls.clone(),
+            last_operation_quality: self.last_operation_quality.clone(),
             last_heal_report: self.last_heal_report.clone(),
             diagnostics: self.diagnostics.clone(),
             last_evaluated_id: self.last_evaluated_id,
             solid_generation: self.solid_generation,
+            last_solid_chain_hash: self.last_solid_chain_hash,
             last_face_count: self.last_face_count,
             last_edge_count: self.last_edge_count,
             tnp_registry: self.tnp_registry.clone(),
@@ -754,7 +886,18 @@ impl EvalState {
                 let max_res = report.max_residual;
                 let conflicts = report.conflicting_constraints.clone();
                 let red_ids = report.redundant_constraints.clone();
+                let branch_flips = report.branch_flips_detected;
+                let branch_ok = report.branch_preserved;
                 self.sketch_reports.insert(feat.id, report);
+                if !branch_ok || branch_flips > 0 {
+                    self.diagnostics.push(FeatureDiagnostic::warning(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        format!(
+                            "Skizze meldet {branch_flips} Lösungszweig-Umkehrung(en) (Branch-Flip) — bitte Geometrieausrichtung prüfen."
+                        ),
+                    ));
+                }
 
                 match status {
                     SolveStatus::Inconsistent => {
@@ -1347,10 +1490,50 @@ impl EvalState {
                         _ => base.fillet(&target_ids, *radius_mm),
                     };
                     match fillet_res {
-                        Ok(res) => self.set_solid(Some(res)),
-                        Err(e) => self
-                            .diagnostics
-                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Ok(res) => {
+                            let q = res.audit_operation_quality(Some(base), "Fillet", true);
+                            if !q.topology_valid
+                                || !q.watertight
+                                || !q.volume_after_mm3.is_finite()
+                                || q.volume_after_mm3 <= 0.0
+                            {
+                                let hint = base
+                                    .find_max_fillet_radius(&target_ids, *radius_mm)
+                                    .map(|rm| {
+                                        format!(
+                                            " — maximal möglicher Radius an diesen Kanten: ~{rm:.2} mm"
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::Kernel,
+                                    format!(
+                                        "Verrundung R={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback){hint}",
+                                        *radius_mm
+                                    ),
+                                ));
+                                self.last_operation_quality = Some(q);
+                            } else {
+                                self.last_operation_quality = Some(q);
+                                self.set_solid(Some(res));
+                            }
+                        }
+                        Err(e) => {
+                            let hint = base
+                                .find_max_fillet_radius(&target_ids, *radius_mm)
+                                .map(|rm| {
+                                    format!(
+                                        " — maximal möglicher Radius an diesen Kanten: ~{rm:.2} mm"
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let mut diag = FeatureDiagnostic::kernel(feat.id, &e);
+                            if !hint.is_empty() {
+                                diag.message.push_str(&hint);
+                            }
+                            self.diagnostics.push(diag);
+                        }
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -1592,13 +1775,54 @@ impl EvalState {
                     };
 
                     let base = self.current_solid.as_ref().unwrap();
+                    let base_mp = base.mass_properties();
+                    let span_x = (base_mp.bbox_max[0] - base_mp.bbox_min[0]).abs();
+                    let span_y = (base_mp.bbox_max[1] - base_mp.bbox_min[1]).abs();
+                    let span_z = (base_mp.bbox_max[2] - base_mp.bbox_min[2]).abs();
+                    let min_span = span_x.min(span_y).min(span_z);
+                    let max_t = resolved_overrides
+                        .iter()
+                        .map(|&(_, t)| t)
+                        .fold(*thickness_mm, f64::max);
+                    if min_span.is_finite() && min_span > 1e-3 && max_t >= 0.49 * min_span {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Wandstärke ({max_t:.2} mm) überschreitet halbe minimale Bauteilabmessung ({min_span:.2} mm) — garantierte Selbstüberschneidung; Operation abgebrochen"
+                            ),
+                        ));
+                        return;
+                    }
                     let shell_res = if resolved_overrides.is_empty() {
                         base.shell(&target_ids, *thickness_mm)
                     } else {
                         base.multi_thickness_shell(&target_ids, *thickness_mm, &resolved_overrides)
                     };
                     match shell_res {
-                        Ok(res) => self.set_solid(Some(res)),
+                        Ok(res) => {
+                            let q = res.audit_operation_quality(Some(base), "Shell", true);
+                            let invalid_shell = !q.topology_valid
+                                || !q.watertight
+                                || !q.volume_after_mm3.is_finite()
+                                || q.volume_after_mm3 <= 0.0
+                                || (base_mp.volume_mm3 > 0.0
+                                    && q.volume_after_mm3 >= base_mp.volume_mm3 * 1.05);
+                            if invalid_shell {
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::Kernel,
+                                    format!(
+                                        "Wandstärke (Shell t={:.2} mm) ergab ungültige oder selbstüberschneidende Topologie (atomarer Rollback auf Ausgangskörper)",
+                                        *thickness_mm
+                                    ),
+                                ));
+                                self.last_operation_quality = Some(q);
+                            } else {
+                                self.last_operation_quality = Some(q);
+                                self.set_solid(Some(res));
+                            }
+                        }
                         Err(e) => self
                             .diagnostics
                             .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2703,7 +2927,18 @@ impl EvalState {
                 let max_res = report.max_residual;
                 let conflicts = report.conflicting_constraints.clone();
                 let red_ids = report.redundant_constraints.clone();
+                let branch_flips = report.branch_flips_detected;
+                let branch_ok = report.branch_preserved;
                 self.sketch_reports.insert(feat.id, report);
+                if !branch_ok || branch_flips > 0 {
+                    self.diagnostics.push(FeatureDiagnostic::warning(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        format!(
+                            "Skizze auf Fläche meldet {branch_flips} Lösungszweig-Umkehrung(en) (Branch-Flip) — bitte Geometrieausrichtung prüfen."
+                        ),
+                    ));
+                }
                 match status {
                     SolveStatus::Inconsistent => {
                         let cids: Vec<String> = conflicts.iter().map(|c| format!("#{c}")).collect();

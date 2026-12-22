@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.6.0] - 2026-12-22
+
+### Neu in v17.6.0 — Core Hardening, Sparse Assembly & Sketch Solvers, Unified BranchPolicy, Cache 2.0, Geometry Quality Engine, TNP 3.0, FEM 6-DOF Moment & 4-Grid Verification, GPU Floating-Origin & Automated CAD Quality Lab (`val14`, `bench42`, `cad_quality_lab`, unverändert 36 MCP-Tools)
+- **P0 — Sparse 6-DOF Baugruppen-Kinematiklöser & Hierarchische 3D-AABB-BVH-Broad-Phase (`crates/hainbuch-core/src/assembly.rs`, `assembly_tests.rs`)**:
+  - Ersetzt die globale dichte Finite-Differenzen-Jacobi und $O(N^3)$-Nullraum-Allokation durch Connected-Component-DSU-Clustering mit paralleler Cluster-Auswertung (`std::thread::scope` ab `>= 4` Clustern, deterministisch nach `mate_index` sortiert), adaptiver charakteristischer Länge `l_char_mm` pro Cluster, lokaler 2-Körper-Block-Sparse-Jacobi (`<= 12` Nicht-Nullen/Zeile), RCM-umsortiertem Sparse-`LDL^T` (`n_vars > 24`, mit iterativer Nachverbesserung) und inkrementeller Row-Sparse-Givens-QR (`n_vars > 120`, 0 dichte $N\times N$-Matrizen!).
+  - Neue `AssemblyDocument::solve_kinematics_summary()`-API und hierarchische 3D-AABB-BVH-Broad-Phase (`query_assembly_broadphase_pairs`, aktiv in `solve_and_build` ab `n_built > 32`) mit 100 % Parität gegenüber $O(N^2)$-Brute-Force.
+- **P0 — Einheitliche Sketch-`BranchPolicy` & 1.000-Constraint-Sparse-Skizzenlöser (`crates/hainbuch-sketch/src/lib.rs`, `hainbuch-agent`, `hainbuch-web`, `hainbuch-app`)**:
+  - Führt `BranchPolicy::{Preserve, AllowExplicitFlip, ExploreAlternatives}` und `Sketch2D::solve_with_policy()` ein und leitet `solve_transactional()` nun standardmäßig über `BranchPolicy::Preserve` (schließt die V17.5-Lücke, bei der `solve_transactional()` Zweig-Umkehrungen noch zuließ).
+  - Ergänzt RCM-umsortiertes Sparse-`LDL^T` (`solve_damped_sparse_ldlt`) und inkrementelle Row-Sparse-Givens-QR (`matrix_rank_sparse_qr`) für große gekoppelte Skizzenkomponenten (`nc > 80`) — 1.000 gekoppelte Constraints lösen in **`2,28 ms` P50**.
+  - Verdrahtet `branch_policy` durchgängig in MCP `cad_edit_sketch` (unverändert 36 Tools), Web `POST /api/sketch/solve` & `POST /api/sketch/op` sowie Desktop-2D-Skizzierer (Toolbar-Toggle `Zweig erhalten` / `Spiegeln erlauben` + Branch-Flip-Warnanzeige).
+- **P0 — Geometry Quality Engine, Max-Fillet-Binärsuche & Atomarer Rollback (`crates/hainbuch-kernel/src/lib.rs`, `crates/hainbuch-core/src/eval.rs`)**:
+  - Neue `OperationQualityReport`-Telemetrie (`topology_valid`, `watertight`, `volume_before/after/delta`, `sliver_face_count`, `short_edge_count`, `self_intersection_risk`, `tnp_complete`) auf `BrepSolid::audit_operation_quality()` und `RebuildOutput::last_operation_quality`.
+  - Binäre Radius-Suche `BrepSolid::find_max_fillet_radius()` schlägt bei fehlgeschlagenen Verrundungen direkt in der Feature-Diagnose den maximal geometrisch möglichen Radius vor; `Shell` prüft Wandstärken `>= 0,49 × min_span` vor OCCT gegen garantierte Selbstüberschneidung und führt bei ungültiger Topologie/Booleans einen atomaren Rollback ohne Körperkorruption durch.
+- **P0 — Cache 2.0 (`Arc<RenderMesh>`, Byte-Budget-Eviction, Trailing-Non-Solid-Fast-Path) & DAG-Zykluserkennung (`eval.rs`, `dag.rs`, `document.rs`, `command_engine.rs`)**:
+  - `CachedFinalArtifacts` teilt das gerenderte Mesh zero-copy per `Arc<RenderMesh>` (`RebuildOutput::mesh_arc`), überspringt bei reinen Trailing-Non-Solid-Änderungen (`RefPlane`, `RefAxis`, `RefPoint`, ungenutzte `Sketch`) jegliche OCCT-Re-Tessellation, verwaltet Cache-Speicher über `set_max_memory_bytes()` / `estimated_memory_bytes()` / `eviction_count()` mit Prefix-Eviction und prüft zyklische Feature-Abhängigkeiten über `DependencyGraph::detect_cycles()` & `affected_downstream()`.
+- **P0 — TNP 3.0 Multifaktor-Fingerabdrücke, FEM 6-DOF-Momentengleichgewicht & Unabhängige 4-Netz-Richardson-Prüfung (`tnp.rs`, `fem.rs`, `val14`)**:
+  - `TnpRegistry` erfasst TNP-3.0-Geometriefingerabdrücke (`surface_kind`, `adjacency_hash`, `area_mm2`, `centroid_mm`, `normal`) ohne Zusatz-Tessellation und unterstützt `resolve_face_with_fingerprint_hint()` für eindeutiges Multi-Split-Tie-Breaking bei striktem Fail-Closed (`Missing`) auf gelöschten Schlüsseln.
+  - Alle drei statischen FEM-Löser (`Tet4`, `Tet10`, `VoxelHex8`) prüfen nun zusätzlich zum 3D-Kräftegleichgewicht das vollständige **3D-Momentengleichgewicht** (`reaction_moment_n_mm`, `moment_equilibrium_error_rel <= 5 %`) um den Netzschwerpunkt; `DiscretizationEstimate` ergänzt die nicht-zirkuläre **unabhängige 4-Netz-Prüfung** (`fourth_grid_verified`, `fourth_grid_relative_error_pct`).
+- **P0 — Windows-CI-Bugfix in der Wandstärken-Engine & GPU-Floating-Origin-Präzision (`wall_thickness.rs`, `camera.rs`, `renderer.rs`)**:
+  - Schließt den Windows-OCCT-7.8-Testfehler in `typed_units_guard_band_and_coupled_scenario_propagate_temperature_and_rpm`: hebt den Gegenwand-Strahlkegel auf industriestandardmäßige 60° (`dot(dir, n_hit) > 0.50`, lehnt scharfe 79°-Nutkanten sauber ab) und erweitert den Stage-2-B-Rep-Gegenbeweis um exakte lokale `project_points_to_faces` + 8-Punkt-`BRepClass3d_SolidClassifier`-Normalenstrahl-Verifikation für angrenzende Verrundungs-/Fasenflächen.
+  - Kamera-relativer `FloatingOriginFrame` subtrahiert ab `> 1.000 mm` Zielabstand in `f64` vor `f32`-Matrixupload (verifiziert `< 1 µm` relative Genauigkeit bei `100.000 mm` Weltkoordinaten).
+- **Automatisiertes 5-Säulen-CAD-Quality-Laboratory & Gemessene `--release`-Benchmarks (`cad_quality_lab.rs`, `val14`, `bench42`, Apple M1 Max, macOS 26.4 arm64, `--test-threads=1`):**
+  - Warm-Cache-2.0-Rebuild: **`P50 = 0,746 ms`** | `P95 = 0,817 ms` | `P99 = 0,894 ms`
+  - Trailing-Non-Solid-Fast-Path (`Arc<RenderMesh>` zero-copy): **`P50 = 1,400 ms`** | `P95 = 1,452 ms` | `P99 = 1,474 ms`
+  - 1.000-Constraint gekoppelte 2D-Skizze (`BranchPolicy::Preserve`): **`P50 = 2,28 ms`** | `P95 = 2,67 ms` | `P99 = 2,67 ms`
+  - 1.000-Teile verknüpfte 3D-Baugruppe (236 Cluster, 764 Mates, 354-DOF-Kette): **`P50 = 4,22 ms`** | `P95 = 4,44 ms` | `P99 = 4,44 ms`
+  - 1.000-Box-3D-BVH-Broad-Phase (2.700 exakte Paare): **`P50 = 0,225 ms`** | `P95 = 0,268 ms` | `P99 = 0,386 ms`
+  - 5× sequenzieller STEP-Roundtrip (`sample_hainbuch_flange`): **`< 1e-4` Volumen-/Flächen-/Trägheitsdrift**, **`< 1e-3 mm` Schwerpunkt-Drift**; 1.000-Mutationen-Parametrik-/TNP-Stress: **0 Paniks, 0 TNP-Hijacks**; OS-RSS `17,9 -> 70,4 MiB`.
+
+---
+
 ## [v17.5.0] - 2026-12-22
 
 ### Neu in v17.5.0 — Hardened Verification Gates, Homotopy Branch Stability, 1,000-Part Assembly & Warm-Cache Speedups, 100-Step Stress Corpus & Measured Release Benchmarks (`val13`, `bench41`, unverändert 36 MCP-Tools)

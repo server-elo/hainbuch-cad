@@ -3675,6 +3675,59 @@ impl BrepSolid {
             issues: r.issues,
         }
     }
+
+    /// Produces a structured [`OperationQualityReport`] auditing post-operation topology validity,
+    /// watertightness, volume delta, sliver faces, short edges, self-intersection risk, and TNP completeness.
+    pub fn audit_operation_quality(
+        &self,
+        before: Option<&BrepSolid>,
+        operation: &str,
+        tnp_complete: bool,
+    ) -> OperationQualityReport {
+        let audit = self.validate_geometry_report();
+        let vol_before = before
+            .map(|b| b.mass_properties().volume_mm3)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        OperationQualityReport::from_audit(operation, &audit, vol_before, tnp_complete)
+    }
+
+    /// Binary-searches `(0.05, failed_radius_mm)` for the largest fillet radius on `edge_ids` that
+    /// produces a valid watertight solid (`validate_geometry_report().is_valid && volume > 0`).
+    /// Returns `None` if even the minimum probe radius fails.
+    pub fn find_max_fillet_radius(&self, edge_ids: &[u32], failed_radius_mm: f64) -> Option<f64> {
+        if !failed_radius_mm.is_finite() || failed_radius_mm <= 0.05 {
+            return None;
+        }
+        let mut lo = (failed_radius_mm * 0.05).clamp(0.05, 0.25);
+        let mut hi = failed_radius_mm;
+        if lo >= hi {
+            return None;
+        }
+        let is_valid_fillet = |r: f64| -> bool {
+            self.fillet(edge_ids, r).ok().is_some_and(|cand| {
+                let audit = cand.validate_geometry_report();
+                audit.is_valid
+                    && audit.open_shell_count == 0
+                    && audit.volume_mm3.is_finite()
+                    && audit.volume_mm3 > 0.0
+            })
+        };
+        if !is_valid_fillet(lo) {
+            return None;
+        }
+        let mut best = lo;
+        for _ in 0..7 {
+            let mid = 0.5 * (lo + hi);
+            if is_valid_fillet(mid) {
+                best = mid;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(best)
+    }
 }
 
 fn convert_projected_curves(raw: Vec<ffi::ProjectedCurveFfi>) -> Vec<ProjectedCurve2D> {
@@ -3759,6 +3812,96 @@ pub struct GeometryAuditReport {
     pub volume_mm3: f64,
     pub surface_area_mm2: f64,
     pub issues: Vec<String>,
+}
+
+/// Structured post-operation B-Rep quality telemetry (topology validity, watertightness, volume
+/// conservation/delta, sliver & short-edge counts, self-intersection risk, and TNP completeness).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OperationQualityReport {
+    pub operation: String,
+    pub topology_valid: bool,
+    pub watertight: bool,
+    pub volume_before_mm3: f64,
+    pub volume_after_mm3: f64,
+    pub volume_delta_mm3: f64,
+    pub sliver_face_count: usize,
+    pub short_edge_count: usize,
+    pub self_intersection_risk: bool,
+    pub tnp_complete: bool,
+    pub warnings: Vec<String>,
+}
+
+impl OperationQualityReport {
+    /// Builds an [`OperationQualityReport`] from an already-computed [`GeometryAuditReport`].
+    pub fn from_audit(
+        operation: &str,
+        audit: &GeometryAuditReport,
+        volume_before_mm3: f64,
+        tnp_complete: bool,
+    ) -> Self {
+        let vol_after = if audit.volume_mm3.is_finite() {
+            audit.volume_mm3
+        } else {
+            0.0
+        };
+        let vol_before = if volume_before_mm3.is_finite() {
+            volume_before_mm3
+        } else {
+            0.0
+        };
+        let watertight = audit.open_shell_count == 0 && audit.solid_count > 0;
+        let sliver_face_count = audit.sliver_face_ids.len();
+        let short_edge_count = audit.short_edge_ids.len();
+        let self_intersection_risk = !audit.is_valid
+            || !audit.volume_mm3.is_finite()
+            || vol_after <= 0.0
+            || audit.open_shell_count > 0
+            || audit.issues.iter().any(|s| {
+                let low = s.to_ascii_lowercase();
+                low.contains("self") || low.contains("intersect") || low.contains("invalid")
+            });
+        let mut warnings = Vec::new();
+        if !audit.is_valid {
+            warnings.push(format!(
+                "Operation '{operation}': BRepCheck meldet ungültige Topologie ({} Befunde).",
+                audit.issues.len()
+            ));
+        }
+        if !watertight {
+            warnings.push(format!(
+                "Operation '{operation}': Körper ist nicht wasserdicht ({} offene Schalen).",
+                audit.open_shell_count
+            ));
+        }
+        if sliver_face_count > 0 {
+            warnings.push(format!(
+                "Operation '{operation}': {sliver_face_count} Sliver-Fläche(n) < 0,05 mm² erkannt."
+            ));
+        }
+        if short_edge_count > 0 {
+            warnings.push(format!(
+                "Operation '{operation}': {short_edge_count} Kurzkante(n) < 0,05 mm erkannt."
+            ));
+        }
+        if !tnp_complete {
+            warnings.push(format!(
+                "Operation '{operation}': TNP-Historie unvollständig — Folgefeatures könnten neue Auswahl erfordern."
+            ));
+        }
+        Self {
+            operation: operation.to_string(),
+            topology_valid: audit.is_valid,
+            watertight,
+            volume_before_mm3: vol_before,
+            volume_after_mm3: vol_after,
+            volume_delta_mm3: vol_after - vol_before,
+            sliver_face_count,
+            short_edge_count,
+            self_intersection_risk,
+            tnp_complete,
+            warnings,
+        }
+    }
 }
 
 /// Metrics returned by [`BrepSolid::deep_heal`].

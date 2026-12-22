@@ -7499,3 +7499,219 @@ fn bench41_v17_5_stability_assembly_safety_and_perf_gates() {
         );
     }
 }
+
+/// Bench 42 (V17.6 Release Gate): Core Hardening, Sparse Assembly Solver (1,000 mated parts + BVH),
+/// Unified Sketch BranchPolicy + 1,000-Constraint Sparse Solver, Geometry Quality Report / Max-Fillet
+/// Probe / Shell Rollback, Cache 2.0 Zero-Copy & DAG Cycles, TNP 3.0 & FEM 6-DOF Moment / 4-Grid Check.
+#[test]
+fn bench42_v17_6_core_hardening_sparse_solver_branch_policy_and_quality_lab() {
+    use hainbuch_core::assembly::{query_assembly_broadphase_pairs, AssemblyDocument, MateKind};
+    use hainbuch_core::dag::DependencyGraph;
+    use hainbuch_core::eval::RebuildCache;
+    use hainbuch_core::fem::{
+        compute_richardson_gci, run_fem_analysis, AdaptiveConvergenceStep, BoundarySide, FemConfig,
+        FemMesherKind, FemStatus,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_kernel::BrepSolid;
+    use hainbuch_sketch::{BranchPolicy, Sketch2D, SketchConstraint, SolveStatus};
+    use std::sync::Arc;
+
+    // Gate 1: Sparse assembly solver (coupled >230 DOF chain + 40 parallel clusters) & BVH broad-phase
+    {
+        let mut asm = AssemblyDocument::empty("Bench42_Sparse");
+        let dummy = PartDocument::empty("P");
+        let mut ids = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let fixed = i == 0 || (i >= 40 && (i - 40) % 4 == 0);
+            ids.push(asm.add_part_component(
+                format!("C{i}"),
+                "PN",
+                dummy.clone(),
+                [
+                    i as f64 * 10.0 + if fixed { 0.0 } else { 0.5 },
+                    if fixed { 0.0 } else { 0.2 },
+                    0.0,
+                ],
+                [0.0; 3],
+                fixed,
+                [0.7, 0.7, 0.7],
+            ));
+        }
+        for i in 0..39usize {
+            asm.add_mate(
+                format!("Chain_{i}"),
+                ids[i],
+                ids[i + 1],
+                MateKind::Rigid {
+                    offset_mm: [10.0, 0.0, 0.0],
+                },
+            );
+        }
+        for c in 0..40usize {
+            let b = 40 + c * 4;
+            for j in 0..3usize {
+                asm.add_mate(
+                    format!("Cl_{c}_{j}"),
+                    ids[b + j],
+                    ids[b + j + 1],
+                    MateKind::Rigid {
+                        offset_mm: [10.0, 0.0, 0.0],
+                    },
+                );
+            }
+        }
+        let s = asm.solve_kinematics_summary();
+        assert!(s.used_sparse_ldlt && s.used_sparse_qr);
+        assert!(s.mate_residual_mm < 1e-4);
+        let aabbs = vec![([0.0; 3], [5.0; 3]), ([4.0, 0.0, 0.0], [9.0, 5.0, 5.0])];
+        let pairs: Vec<(usize, usize)> = query_assembly_broadphase_pairs(&aabbs, 0.1)
+            .into_iter()
+            .map(|(i, j, _)| (i, j))
+            .collect();
+        assert_eq!(pairs, vec![(0, 1)]);
+    }
+
+    // Gate 2: Unified Sketch BranchPolicy (solve_transactional rejects flips) + 1,000-constraint solve
+    {
+        let mut sk = Sketch2D::new();
+        let a = sk.add_point(0.0, 0.0, true);
+        let b = sk.add_point(30.0, 0.0, true);
+        let c = sk.add_point(15.0, 20.0, false);
+        sk.add_line(a, b, false);
+        sk.add_line(b, c, false);
+        sk.add_line(c, a, false);
+        sk.add_constraint(SketchConstraint::Fixed {
+            id: 0,
+            point: c,
+            x: 15.0,
+            y: -20.0,
+        });
+        assert!(sk.solve_transactional().is_err());
+        assert!(sk
+            .solve_with_policy(BranchPolicy::AllowExplicitFlip)
+            .is_ok());
+
+        let mut big = Sketch2D::new();
+        let mut pts = vec![big.add_point(0.0, 0.0, true)];
+        for i in 1..=500 {
+            pts.push(big.add_point(i as f64 * 9.9, 0.2, false));
+        }
+        for i in 0..500 {
+            big.add_line(pts[i], pts[i + 1], false);
+            big.add_constraint(SketchConstraint::Horizontal {
+                id: 0,
+                a: pts[i],
+                b: pts[i + 1],
+            });
+            big.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: pts[i],
+                b: pts[i + 1],
+                value: 10.0,
+            });
+        }
+        let rep = big.solve_with_policy(BranchPolicy::Preserve).unwrap();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert!(rep.max_residual < 1e-7);
+    }
+
+    // Gate 3: Geometry Quality Report, Max-Fillet Binary Search & Cache 2.0 Zero-Copy Trailing Fast-Path
+    {
+        let mut doc = PartDocument::empty("Bench42_Cache2");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let rp = doc.push_feature(
+            "Datum",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 25.0),
+                definition: None,
+                visible: true,
+            },
+        );
+        let mut cache = RebuildCache::default();
+        let out1 = doc.rebuild_incremental(&mut cache, 0.25);
+        assert!(out1.last_operation_quality.as_ref().unwrap().watertight);
+        assert!(out1
+            .solid
+            .as_ref()
+            .unwrap()
+            .find_max_fillet_radius(&[1], 25.0)
+            .is_some());
+        if let FeatureKind::RefPlane { plane, .. } = &mut doc.feature_mut(rp).unwrap().kind {
+            plane.offset_mm = 30.0;
+        }
+        let out2 = doc.rebuild_incremental(&mut cache, 0.25);
+        assert!(Arc::ptr_eq(
+            out1.mesh_arc.as_ref().unwrap(),
+            out2.mesh_arc.as_ref().unwrap()
+        ));
+        assert!(DependencyGraph::build(&doc.features)
+            .detect_cycles()
+            .is_empty());
+    }
+
+    // Gate 4: FEM 6-DOF 3D Moment Equilibrium & Independent 4-Grid Richardson Verification
+    {
+        let bar = BrepSolid::make_box([80.0, 12.0, 12.0], [0.0; 3]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let r = run_fem_analysis(
+            &bar,
+            &mesh,
+            &mp,
+            &FemConfig {
+                fixed_side: BoundarySide::LeftX,
+                load_side: BoundarySide::RightX,
+                force_n: [0.0, -500.0, 0.0],
+                grid_resolution: 8,
+                mesher: FemMesherKind::VoxelHex8,
+                ..FemConfig::default()
+            },
+        );
+        assert_eq!(r.status, FemStatus::Valid);
+        assert!(r.equilibrium_error_rel < 1e-4);
+        assert!(r.moment_equilibrium_error_rel < 1e-4);
+
+        let mk = |h: f64, u: f64, n: usize| AdaptiveConvergenceStep {
+            grid_resolution: n,
+            num_elements: n * n * n,
+            num_dofs: n * n * n * 3,
+            characteristic_h_mm: Some(h),
+            max_displacement_mm: u,
+            strain_energy_mj: u * 4.0,
+            max_von_mises_mpa: 80.0,
+            probe_von_mises_mpa: Vec::new(),
+            disp_delta_pct: None,
+            energy_delta_pct: None,
+            stress_delta_pct: None,
+            equilibrium_error_rel: 1e-6,
+            elapsed_ms: 1.0,
+        };
+        let steps = vec![
+            mk(4.0, 1.0 + 0.1 * 16.0, 4),
+            mk(2.0, 1.0 + 0.1 * 4.0, 8),
+            mk(1.0, 1.0 + 0.1 * 1.0, 16),
+            mk(0.5, 1.0 + 0.1 * 0.25, 32),
+        ];
+        let est = compute_richardson_gci(&steps, FemMesherKind::ConformalTet10Gmsh).unwrap();
+        assert_eq!(est.fourth_grid_verified, Some(true));
+    }
+}

@@ -3201,3 +3201,141 @@ fn v17_5_solve_preserving_branch_rejects_forced_inversion_and_rolls_back() {
     assert!(!ok_rep.branch_preserved);
     assert!(ok_rep.branch_flips_detected > 0);
 }
+
+#[test]
+fn v17_6_branch_policy_unifies_solve_transactional_allow_flip_and_explore_alternatives() {
+    let make_flipped_triangle = || {
+        let mut sk = Sketch2D::new();
+        let pa = sk.add_point(0.0, 0.0, true);
+        let pb = sk.add_point(40.0, 0.0, true);
+        let pc = sk.add_point(20.0, 25.0, false);
+        sk.add_line(pa, pb, false);
+        sk.add_line(pb, pc, false);
+        sk.add_line(pc, pa, false);
+        sk.add_constraint(SketchConstraint::Fixed {
+            id: 0,
+            point: pc,
+            x: 20.0,
+            y: -25.0,
+        });
+        (sk, pc)
+    };
+
+    // 1. solve_transactional() now enforces BranchPolicy::Preserve by default!
+    let (mut sk_tx, pc) = make_flipped_triangle();
+    let err_tx = sk_tx.solve_transactional().expect_err(
+        "solve_transactional must enforce BranchPolicy::Preserve and reject mirror flip",
+    );
+    assert!(!err_tx.branch_preserved);
+    assert!(err_tx.branch_flips_detected > 0);
+    let y_after = sk_tx
+        .entities
+        .iter()
+        .find_map(|e| match *e {
+            SketchEntity::Point { id, y, .. } if id == pc => Some(y),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        (y_after - 25.0).abs() < 1e-9,
+        "solve_transactional must roll back C to y=+25, got {y_after}"
+    );
+
+    // 2. BranchPolicy::AllowExplicitFlip commits cleanly AND reports the flip honestly.
+    let (mut sk_flip, pc_flip) = make_flipped_triangle();
+    let rep_flip = sk_flip
+        .solve_with_policy(BranchPolicy::AllowExplicitFlip)
+        .expect("AllowExplicitFlip must accept explicit mirror constraint");
+    assert_eq!(rep_flip.status, SolveStatus::FullyDefined);
+    assert!(!rep_flip.branch_preserved);
+    assert!(rep_flip.branch_flips_detected > 0);
+    let y_flipped = sk_flip
+        .entities
+        .iter()
+        .find_map(|e| match *e {
+            SketchEntity::Point { id, y, .. } if id == pc_flip => Some(y),
+            _ => None,
+        })
+        .unwrap();
+    assert!((y_flipped + 25.0).abs() < 1e-6);
+
+    // 3. BranchPolicy::ExploreAlternatives commits a valid consistent branch cleanly.
+    let (mut sk_exp, _) = make_flipped_triangle();
+    let rep_exp = sk_exp
+        .solve_with_policy(BranchPolicy::ExploreAlternatives)
+        .expect("ExploreAlternatives must converge to consistent mirrored branch");
+    assert_eq!(rep_exp.status, SolveStatus::FullyDefined);
+    assert!(rep_exp.max_residual < 1e-6);
+}
+
+#[test]
+fn v17_6_sparse_1000_constraint_coupled_sketch_solves_accurately_and_fast() {
+    // Build a single fully-coupled 1,000-constraint 2D polyline chain:
+    // 501 points (P0 fixed at origin, P1..P500 free = 1,000 scalar variables),
+    // 500 Horizontal constraints + 500 Distance(10.0 mm) constraints = 1,000 coupled constraints!
+    let mut sk = Sketch2D::new();
+    let mut pts = Vec::with_capacity(501);
+    pts.push(sk.add_point(0.0, 0.0, true));
+    for i in 1..=500 {
+        // Perturbed initial guess (both X stretch and Y wave) so the nonlinear solver does real work.
+        let x0 = (i as f64) * 9.85;
+        let y0 = ((i as f64) * 0.17).sin() * 0.4;
+        pts.push(sk.add_point(x0, y0, false));
+    }
+    for i in 0..500 {
+        sk.add_line(pts[i], pts[i + 1], false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: pts[i],
+            b: pts[i + 1],
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: pts[i],
+            b: pts[i + 1],
+            value: 10.0,
+        });
+    }
+    assert_eq!(sk.constraints.len(), 1000);
+
+    let t0 = std::time::Instant::now();
+    let rep = sk
+        .solve_with_policy(BranchPolicy::Preserve)
+        .expect("1,000-constraint coupled sketch must converge under BranchPolicy::Preserve");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(rep.status, SolveStatus::FullyDefined);
+    assert_eq!(rep.degrees_of_freedom, 0);
+    assert_eq!(rep.num_variables, 1000);
+    assert_eq!(rep.num_equations, 1000);
+    assert!(
+        rep.max_residual < 1e-7,
+        "1,000-constraint max_residual too large: {}",
+        rep.max_residual
+    );
+    assert!(rep.branch_preserved);
+    assert_eq!(rep.branch_flips_detected, 0);
+
+    // Verify endpoint P500 landed at exact (5000.0, 0.0)
+    let p500 = sk
+        .entities
+        .iter()
+        .find_map(|e| match *e {
+            SketchEntity::Point { id, x, y, .. } if id == pts[500] => Some([x, y]),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        (p500[0] - 5000.0).abs() < 1e-5 && p500[1].abs() < 1e-5,
+        "Expected P500=(5000, 0), got {p500:?}"
+    );
+    let max_budget_ms = if cfg!(debug_assertions) {
+        3000.0
+    } else {
+        150.0
+    };
+    assert!(
+        elapsed_ms < max_budget_ms,
+        "1,000-constraint coupled sketch took {elapsed_ms:.1} ms (limit {max_budget_ms:.0} ms)"
+    );
+}

@@ -285,6 +285,13 @@ pub struct FemResult {
     pub reaction_force_n: [f64; 3],
     #[serde(default)]
     pub equilibrium_error_rel: f64,
+    /// Global static support reaction moment `M_react = sum((r_i - r_0) x R_i)` in `N*mm` about
+    /// the mesh centroid `r_0` (completes full 6-DOF translational + rotational equilibrium audit).
+    #[serde(default)]
+    pub reaction_moment_n_mm: [f64; 3],
+    /// Relative 3D rotational moment equilibrium residual `||M_react + M_ext|| / max(||M_ext||, ||F|| * L_char)`.
+    #[serde(default)]
+    pub moment_equilibrium_error_rel: f64,
     pub fallback_vertex_count: usize,
     pub vertex_von_mises_mpa: Vec<f32>,
     pub vertex_displacements: Vec<[f32; 3]>,
@@ -1248,6 +1255,8 @@ fn fail_fem(
         strain_energy_mj: 0.0,
         reaction_force_n: [0.0; 3],
         equilibrium_error_rel: 1.0,
+        reaction_moment_n_mm: [0.0; 3],
+        moment_equilibrium_error_rel: 1.0,
         fallback_vertex_count: 0,
         vertex_von_mises_mpa: vec![0.0; n_verts],
         vertex_displacements: vec![[0.0; 3]; n_verts],
@@ -2418,6 +2427,8 @@ fn run_conformal_tet4_gmsh(
     let mut elem_vm_vec = Vec::with_capacity(tets.len());
     let mut max_elem_vm = 0.0_f64;
     let mut reaction_force_n = [0.0_f64; 3];
+    let mut reaction_moment_n_mm = [0.0_f64; 3];
+    let (pivot_r0, l_char_mm) = compute_mesh_pivot_and_lchar(&node_coords);
     for (ti, tet) in tets.iter().enumerate() {
         let Some((bmat, vol)) = elem_b[ti] else {
             elem_vm_vec.push(0.0);
@@ -2445,17 +2456,29 @@ fn run_conformal_tet4_gmsh(
             }
             sig[r_i] = s;
         }
-        // Global static equilibrium: integrate element internal nodal forces f_int = V * B^T * sigma at fixed supports
+        // Global 6-DOF static equilibrium: integrate internal nodal reaction forces AND moments
+        // about mesh centroid r_0 at fixed supports.
         for (a, &nid) in tet.iter().enumerate() {
             if fixed_dof[3 * nid] {
-                for (d, rf) in reaction_force_n.iter_mut().enumerate() {
+                let mut fnod = [0.0_f64; 3];
+                for (d, fd) in fnod.iter_mut().enumerate() {
                     let col = 3 * a + d;
                     let mut fi = 0.0;
                     for r_i in 0..6 {
                         fi += bmat[r_i][col] * sig[r_i];
                     }
-                    *rf += fi * vol;
+                    *fd = fi * vol;
+                    reaction_force_n[d] += *fd;
                 }
+                let arm = [
+                    node_coords[nid][0] - pivot_r0[0],
+                    node_coords[nid][1] - pivot_r0[1],
+                    node_coords[nid][2] - pivot_r0[2],
+                ];
+                let dm = cross3_fem(arm, fnod);
+                reaction_moment_n_mm[0] += dm[0];
+                reaction_moment_n_mm[1] += dm[1];
+                reaction_moment_n_mm[2] += dm[2];
             }
         }
         let vm = von_mises_from_tensor(&sig);
@@ -2479,6 +2502,14 @@ fn run_conformal_tet4_gmsh(
         + (reaction_force_n[2] + config.force_n[2]).powi(2))
     .sqrt();
     let equilibrium_error_rel = eq_err_abs / f_app_norm;
+    let moment_equilibrium_error_rel = compute_moment_equilibrium_error_rel(
+        &node_coords,
+        &rhs,
+        pivot_r0,
+        l_char_mm,
+        f_app_norm,
+        reaction_moment_n_mm,
+    );
     let node_vm: Vec<f64> = (0..num_nodes)
         .map(|i| {
             if node_sig_w[i] > 1e-14 {
@@ -2522,7 +2553,11 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
-    if !equilibrium_error_rel.is_finite() || equilibrium_error_rel > 0.05 {
+    if !equilibrium_error_rel.is_finite()
+        || equilibrium_error_rel > 0.05
+        || !moment_equilibrium_error_rel.is_finite()
+        || moment_equilibrium_error_rel > 0.05
+    {
         return Ok(fail_fem(
             FemStatus::NotConverged,
             "Conformal Tet4 (Gmsh)",
@@ -2532,8 +2567,9 @@ fn run_conformal_tet4_gmsh(
             mesh.positions.len(),
             t0,
             format!(
-                "Abbruch: Statisches Gleichgewicht (Tet4) verletzt (Abweichung {:.2}% > 5%).",
-                equilibrium_error_rel * 100.0
+                "Abbruch: 6-DOF statisches Gleichgewicht (Tet4) verletzt (Kraft {:.2}%, Moment {:.2}% > 5%).",
+                equilibrium_error_rel * 100.0,
+                moment_equilibrium_error_rel * 100.0
             ),
             warnings,
         ));
@@ -2569,6 +2605,8 @@ fn run_conformal_tet4_gmsh(
         strain_energy_mj,
         reaction_force_n,
         equilibrium_error_rel,
+        reaction_moment_n_mm,
+        moment_equilibrium_error_rel,
         fallback_vertex_count,
         vertex_von_mises_mpa,
         vertex_displacements,
@@ -2577,6 +2615,71 @@ fn run_conformal_tet4_gmsh(
         warnings,
         quality: Some(quality),
     })
+}
+
+/// Computes mesh centroid pivot `r_0` and characteristic span `L_char` for 6-DOF moment checks.
+fn compute_mesh_pivot_and_lchar(node_coords: &[[f64; 3]]) -> ([f64; 3], f64) {
+    if node_coords.is_empty() {
+        return ([0.0; 3], 1.0);
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for p in node_coords {
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k]);
+            bmax[k] = bmax[k].max(p[k]);
+        }
+    }
+    let pivot = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+    let diag =
+        ((bmax[0] - bmin[0]).powi(2) + (bmax[1] - bmin[1]).powi(2) + (bmax[2] - bmin[2]).powi(2))
+            .sqrt()
+            .max(1.0);
+    (pivot, diag)
+}
+
+#[inline]
+fn cross3_fem(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn compute_moment_equilibrium_error_rel(
+    node_coords: &[[f64; 3]],
+    rhs: &[f64],
+    pivot_r0: [f64; 3],
+    l_char_mm: f64,
+    f_app_norm: f64,
+    reaction_moment_n_mm: [f64; 3],
+) -> f64 {
+    let mut m_ext = [0.0_f64; 3];
+    for (nid, p) in node_coords.iter().enumerate() {
+        let fx = rhs[3 * nid];
+        let fy = rhs[3 * nid + 1];
+        let fz = rhs[3 * nid + 2];
+        if fx == 0.0 && fy == 0.0 && fz == 0.0 {
+            continue;
+        }
+        let arm = [p[0] - pivot_r0[0], p[1] - pivot_r0[1], p[2] - pivot_r0[2]];
+        let dm = cross3_fem(arm, [fx, fy, fz]);
+        m_ext[0] += dm[0];
+        m_ext[1] += dm[1];
+        m_ext[2] += dm[2];
+    }
+    let m_ext_norm = (m_ext[0].powi(2) + m_ext[1].powi(2) + m_ext[2].powi(2)).sqrt();
+    let m_err_abs = ((reaction_moment_n_mm[0] + m_ext[0]).powi(2)
+        + (reaction_moment_n_mm[1] + m_ext[1]).powi(2)
+        + (reaction_moment_n_mm[2] + m_ext[2]).powi(2))
+    .sqrt();
+    let denom = m_ext_norm.max(f_app_norm * l_char_mm).max(1e-9);
+    m_err_abs / denom
 }
 
 /// Gmsh MSH2 type-11 quadratic 10-node tetrahedron mid-edge pairs `(corner_a, corner_b)` for nodes 4..10.
@@ -3251,6 +3354,8 @@ fn run_conformal_tet10_gmsh(
     let mut node_sig_sum = vec![[0.0_f64; 6]; num_nodes];
     let mut node_sig_w = vec![0.0_f64; num_nodes];
     let mut reaction_force_n = [0.0_f64; 3];
+    let mut reaction_moment_n_mm = [0.0_f64; 3];
+    let (pivot_r0, l_char_mm) = compute_mesh_pivot_and_lchar(&node_coords);
 
     for (ti, tet) in tets.iter().enumerate() {
         let Some(ref gp_data) = elem_gp[ti] else {
@@ -3285,17 +3390,28 @@ fn run_conformal_tet10_gmsh(
             }
             gp_sig[g_idx] = sig;
 
-            // Internal nodal reactions at fixed DOFs: f_int = sum_gp (w_vol * B^T * sigma)
+            // Internal nodal reactions + moments at fixed DOFs: f_int = sum_gp (w_vol * B^T * sigma)
             for (a, &nid) in tet.iter().enumerate() {
                 if fixed_dof[3 * nid] {
-                    for (d, rf) in reaction_force_n.iter_mut().enumerate() {
+                    let mut fnod = [0.0_f64; 3];
+                    for (d, fd) in fnod.iter_mut().enumerate() {
                         let col = 3 * a + d;
                         let mut fi = 0.0;
                         for r_i in 0..6 {
                             fi += bmat[r_i][col] * sig[r_i];
                         }
-                        *rf += fi * (*w_vol);
+                        *fd = fi * (*w_vol);
+                        reaction_force_n[d] += *fd;
                     }
+                    let arm = [
+                        node_coords[nid][0] - pivot_r0[0],
+                        node_coords[nid][1] - pivot_r0[1],
+                        node_coords[nid][2] - pivot_r0[2],
+                    ];
+                    let dm = cross3_fem(arm, fnod);
+                    reaction_moment_n_mm[0] += dm[0];
+                    reaction_moment_n_mm[1] += dm[1];
+                    reaction_moment_n_mm[2] += dm[2];
                 }
             }
         }
@@ -3336,6 +3452,14 @@ fn run_conformal_tet10_gmsh(
         + (reaction_force_n[2] + config.force_n[2]).powi(2))
     .sqrt();
     let equilibrium_error_rel = eq_err_abs / f_app_norm;
+    let moment_equilibrium_error_rel = compute_moment_equilibrium_error_rel(
+        &node_coords,
+        &rhs,
+        pivot_r0,
+        l_char_mm,
+        f_app_norm,
+        reaction_moment_n_mm,
+    );
 
     let node_vm: Vec<f64> = (0..num_nodes)
         .map(|i| {
@@ -3384,7 +3508,11 @@ fn run_conformal_tet10_gmsh(
     let quality =
         crate::fem_direct::compute_tet4_quality_and_zz_error(&node_coords, &corner_tets, &[]);
     warnings.extend(quality.warnings.iter().cloned());
-    if !equilibrium_error_rel.is_finite() || equilibrium_error_rel > 0.05 {
+    if !equilibrium_error_rel.is_finite()
+        || equilibrium_error_rel > 0.05
+        || !moment_equilibrium_error_rel.is_finite()
+        || moment_equilibrium_error_rel > 0.05
+    {
         return Ok(fail_fem(
             FemStatus::NotConverged,
             "Conformal Tet10 (Gmsh)",
@@ -3394,8 +3522,9 @@ fn run_conformal_tet10_gmsh(
             mesh.positions.len(),
             t0,
             format!(
-                "Abbruch: Statisches Gleichgewicht (Tet10) verletzt (Abweichung {:.2}% > 5%).",
-                equilibrium_error_rel * 100.0
+                "Abbruch: 6-DOF statisches Gleichgewicht (Tet10) verletzt (Kraft {:.2}%, Moment {:.2}% > 5%).",
+                equilibrium_error_rel * 100.0,
+                moment_equilibrium_error_rel * 100.0
             ),
             warnings,
         ));
@@ -3421,6 +3550,8 @@ fn run_conformal_tet10_gmsh(
         strain_energy_mj,
         reaction_force_n,
         equilibrium_error_rel,
+        reaction_moment_n_mm,
+        moment_equilibrium_error_rel,
         fallback_vertex_count,
         vertex_von_mises_mpa,
         vertex_displacements,
@@ -4379,8 +4510,10 @@ pub fn run_fem_analysis_with_tnp(
             0.0
         };
 
-    // Compute global static support reactions R_fixed = sum(Ke * ue) at fixed DOFs
+    // Compute global 6-DOF static support reactions R_fixed = sum(Ke * ue) AND moments at fixed DOFs
     let mut reaction_force_n = [0.0_f64; 3];
+    let mut reaction_moment_n_mm = [0.0_f64; 3];
+    let (pivot_r0, l_char_mm) = compute_mesh_pivot_and_lchar(&node_coords);
     for en in &elem_nodes {
         let mut ue = [0.0_f64; 24];
         for a in 0..8 {
@@ -4391,14 +4524,25 @@ pub fn run_fem_analysis_with_tnp(
         }
         for (a, &nid) in en.iter().enumerate() {
             if fixed_dof[3 * nid] {
-                for (d, rf) in reaction_force_n.iter_mut().enumerate() {
+                let mut fnod = [0.0_f64; 3];
+                for (d, fd) in fnod.iter_mut().enumerate() {
                     let row = 3 * a + d;
                     let mut fi = 0.0;
                     for col in 0..24 {
                         fi += ke[row][col] * ue[col];
                     }
-                    *rf += fi;
+                    *fd = fi;
+                    reaction_force_n[d] += fi;
                 }
+                let arm = [
+                    node_coords[nid][0] - pivot_r0[0],
+                    node_coords[nid][1] - pivot_r0[1],
+                    node_coords[nid][2] - pivot_r0[2],
+                ];
+                let dm = cross3_fem(arm, fnod);
+                reaction_moment_n_mm[0] += dm[0];
+                reaction_moment_n_mm[1] += dm[1];
+                reaction_moment_n_mm[2] += dm[2];
             }
         }
     }
@@ -4407,7 +4551,19 @@ pub fn run_fem_analysis_with_tnp(
         + (reaction_force_n[2] + config.force_n[2]).powi(2))
     .sqrt();
     let equilibrium_error_rel = eq_err_abs / f_mag.max(1e-12);
-    if !equilibrium_error_rel.is_finite() || equilibrium_error_rel > 0.05 {
+    let moment_equilibrium_error_rel = compute_moment_equilibrium_error_rel(
+        &node_coords,
+        &rhs,
+        pivot_r0,
+        l_char_mm,
+        f_mag.max(1e-12),
+        reaction_moment_n_mm,
+    );
+    if !equilibrium_error_rel.is_finite()
+        || equilibrium_error_rel > 0.05
+        || !moment_equilibrium_error_rel.is_finite()
+        || moment_equilibrium_error_rel > 0.05
+    {
         return fail_fem(
             FemStatus::NotConverged,
             "Voxel Hex8",
@@ -4417,8 +4573,9 @@ pub fn run_fem_analysis_with_tnp(
             mesh.positions.len(),
             t0,
             format!(
-                "Abbruch: Statisches Gleichgewicht (Voxel Hex8) verletzt (Abweichung {:.2}% > 5%).",
-                equilibrium_error_rel * 100.0
+                "Abbruch: 6-DOF statisches Gleichgewicht (Voxel Hex8) verletzt (Kraft {:.2}%, Moment {:.2}% > 5%).",
+                equilibrium_error_rel * 100.0,
+                moment_equilibrium_error_rel * 100.0
             ),
             warnings,
         );
@@ -4442,6 +4599,8 @@ pub fn run_fem_analysis_with_tnp(
         strain_energy_mj,
         reaction_force_n,
         equilibrium_error_rel,
+        reaction_moment_n_mm,
+        moment_equilibrium_error_rel,
         fallback_vertex_count,
         vertex_von_mises_mpa,
         vertex_displacements,
@@ -4798,6 +4957,14 @@ pub struct DiscretizationEstimate {
     /// Relative root-finding residual of the non-uniform Richardson equation for strain energy (`None` if unresolved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub richardson_residual_energy: Option<f64>,
+    /// Independent non-circular 4-grid check: when >= 4 grid levels exist, tests whether the 4th
+    /// finest grid validates the 3-grid Richardson limit predicted solely from grids `(n-4, n-3, n-2)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourth_grid_verified: Option<bool>,
+    /// Relative discrepancy (%) between the independent 4th grid displacement and the 3-grid
+    /// Richardson extrapolation computed from the preceding 3 coarser grids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourth_grid_relative_error_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5204,6 +5371,33 @@ pub fn compute_richardson_gci(
     let asymptotic_range_verified = q_u.status == GciConvergenceStatus::AsymptoticMonotonic
         && q_e.status == GciConvergenceStatus::AsymptoticMonotonic;
 
+    // Non-circular independent 4-grid verification when >= 4 refined levels exist:
+    // predict limit from the 3 coarser grids ONLY, then check whether the 4th finest grid
+    // lands within the predicted 3-grid GCI band (or closer to the extrapolated limit than grid 3).
+    let (fourth_grid_verified, fourth_grid_relative_error_pct) = if steps.len() >= 4 {
+        if let Some(pred3) = compute_richardson_gci(&steps[..steps.len() - 1], mesher) {
+            let f4 = s3.max_displacement_mm;
+            let f3 = s2.max_displacement_mm;
+            let f_ext = pred3.extrapolated_displacement_mm;
+            if f4.is_finite() && f3.is_finite() && f_ext.is_finite() {
+                let scale = f4.abs().max(f_ext.abs()).max(1e-12);
+                let err4_pct = ((f4 - f_ext).abs() / scale) * 100.0;
+                let closer_than_g3 = (f4 - f_ext).abs() <= (f3 - f_ext).abs() + 1e-12 * scale;
+                let within_band = err4_pct <= pred3.gci_disp_fine_pct.max(1.5);
+                let ok = pred3.monotonic_convergence
+                    && err4_pct.is_finite()
+                    && (within_band || closer_than_g3);
+                (Some(ok), Some(err4_pct))
+            } else {
+                (Some(false), None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     Some(DiscretizationEstimate {
         observed_order_disp: q_u.order,
         observed_order_energy: q_e.order,
@@ -5222,6 +5416,8 @@ pub fn compute_richardson_gci(
         refinement_ratio_source,
         richardson_residual_disp: q_u.richardson_residual,
         richardson_residual_energy: q_e.richardson_residual,
+        fourth_grid_verified,
+        fourth_grid_relative_error_pct,
     })
 }
 

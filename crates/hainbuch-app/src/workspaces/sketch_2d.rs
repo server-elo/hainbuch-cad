@@ -176,6 +176,45 @@ pub fn ui_sketch_canvas(
             RichText::new(format!("{st_lbl} | DOF: {}", report.degrees_of_freedom)).strong(),
         );
         ui.separator();
+        let preserve_on = state.branch_policy == hainbuch_sketch::BranchPolicy::Preserve;
+        let pol_lbl = if preserve_on {
+            "Zweig erhalten"
+        } else {
+            "Spiegeln erlauben"
+        };
+        let pol_btn = egui::Button::new(
+            RichText::new(pol_lbl)
+                .small()
+                .color(if preserve_on { CAD_GREEN } else { CAD_AMBER }),
+        );
+        if ui
+            .add(pol_btn)
+            .on_hover_text(
+                "BranchPolicy fuer parametrischen Skizzenloeser: 'Zweig erhalten' verhindert unbeabsichtigte Spiegelungen (Rollback); 'Spiegeln erlauben' erlaubt explizite Umklappungen.",
+            )
+            .clicked()
+        {
+            state.branch_policy = if preserve_on {
+                hainbuch_sketch::BranchPolicy::AllowExplicitFlip
+            } else {
+                hainbuch_sketch::BranchPolicy::Preserve
+            };
+            state.last_branch_flip_warning = None;
+        }
+        if !report.branch_preserved || report.branch_flips_detected > 0 {
+            ui.colored_label(
+                CAD_AMBER,
+                RichText::new(format!(
+                    "⚠ Zweig-Umkehrung ({})",
+                    report.branch_flips_detected.max(1)
+                ))
+                .small()
+                .strong(),
+            );
+        } else if let Some(ref warn_msg) = state.last_branch_flip_warning {
+            ui.colored_label(CAD_AMBER, RichText::new(warn_msg).small().strong());
+        }
+        ui.separator();
         if draw_icon_button(ui, CadIcon::Undo, "Rueckg.", false, false, state.can_undo())
             .on_hover_text("Letzte Skizzenaktion rueckgaengig machen (Ctrl+Z)")
             .clicked()
@@ -747,14 +786,31 @@ pub fn ui_sketch_canvas(
             }
         });
         if let Some((cid, nv)) = upd_dim {
+            let policy = state.branch_policy;
+            let mut flip_warn: Option<String> = None;
             changed |= record_sketch_mutation(state, sk, |sk| {
+                let saved = sk.clone();
                 if sk.update_dimension_value(cid, nv) {
-                    sk.solve();
-                    true
+                    match sk.solve_with_policy(policy) {
+                        Ok(_) => true,
+                        Err(err_rep) if !err_rep.branch_preserved => {
+                            *sk = saved;
+                            flip_warn = Some(format!(
+                                "⚠ Mass-Aenderung wegen Zweig-Umkehrung ({}) zurueckgerollt",
+                                err_rep.branch_flips_detected.max(1)
+                            ));
+                            false
+                        }
+                        Err(_) => {
+                            sk.solve();
+                            true
+                        }
+                    }
                 } else {
                     false
                 }
             });
+            state.last_branch_flip_warning = flip_warn;
         }
         if let Some(cid) = rm_cid {
             changed |= record_sketch_mutation(state, sk, |sk| {

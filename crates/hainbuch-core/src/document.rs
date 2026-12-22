@@ -2012,6 +2012,17 @@ impl PartDocument {
         );
         let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
         let mut pre_diagnostics = Vec::new();
+        for cyc in dag.detect_cycles() {
+            let cyc_str: Vec<String> = cyc.iter().map(|id| format!("#{id}")).collect();
+            pre_diagnostics.push(FeatureDiagnostic::error(
+                cyc.first().copied().unwrap_or(0),
+                DiagCode::InvalidParameter,
+                format!(
+                    "Zyklische Feature-Abhängigkeit im DAG erkannt: {}",
+                    cyc_str.join(" -> ")
+                ),
+            ));
+        }
         for (pname, perr) in param_errors {
             pre_diagnostics.push(FeatureDiagnostic::error(
                 0,
@@ -2085,44 +2096,55 @@ impl PartDocument {
                 }
 
                 let mut k = 0usize;
-                while k < c.entries.len()
+                while k < c.chain_hashes.len()
                     && k < chain_hashes.len()
-                    && chain_hashes[k] == Some(c.entries[k].chain_hash)
+                    && chain_hashes[k] == Some(c.chain_hashes[k])
                 {
                     k += 1;
                 }
+                c.chain_hashes.truncate(k);
                 c.entries.truncate(k);
 
-                let mut start = k.min(limit);
-                let mut st = if start > 0 {
-                    match c.entries[start - 1].state.try_clone() {
-                        Ok(mut cloned) => {
-                            cloned.tnp_face_refs = self.tnp_face_refs.clone();
-                            cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
-                            cloned
-                        }
-                        Err(_) => {
-                            c.clear();
-                            start = 0;
-                            EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
+                // Find nearest retained snapshot <= k.min(limit) (supports byte-budgeted prefix eviction!).
+                let max_resume = k.min(limit);
+                let mut start = 0usize;
+                let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+                if max_resume > 0 {
+                    if let Some(snap_idx) =
+                        c.entries[..max_resume].iter().rposition(|e| e.is_some())
+                    {
+                        if let Some(ref entry) = c.entries[snap_idx] {
+                            match entry.state.try_clone() {
+                                Ok(mut cloned) => {
+                                    cloned.tnp_face_refs = self.tnp_face_refs.clone();
+                                    cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                                    start = snap_idx + 1;
+                                    st = cloned;
+                                }
+                                Err(_) => {
+                                    c.clear();
+                                }
+                            }
                         }
                     }
-                } else {
-                    EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
-                };
+                }
 
                 let mut timings = Vec::with_capacity(limit);
-                for i in 0..start {
-                    let feat = &eval_features[i];
-                    let entry_state = &c.entries[i].state;
+                for (i, feat) in eval_features.iter().enumerate().take(start) {
+                    let (fc, ec) = c
+                        .entries
+                        .get(i)
+                        .and_then(|e| e.as_ref())
+                        .map(|ce| (ce.state.last_face_count, ce.state.last_edge_count))
+                        .unwrap_or((st.last_face_count, st.last_edge_count));
                     timings.push(FeatureTiming {
                         feature_id: feat.id,
                         name: feat.name.clone(),
                         icon: feat.icon().to_string(),
                         elapsed_ms: 0.0,
                         from_cache: true,
-                        face_count: entry_state.last_face_count,
-                        edge_count: entry_state.last_edge_count,
+                        face_count: fc,
+                        edge_count: ec,
                     });
                 }
 
@@ -2136,6 +2158,9 @@ impl PartDocument {
                     st.apply_feature(feat);
                     let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                     if st.solid_generation != prev_gen {
+                        if let Some(ch) = chain_hashes[i] {
+                            st.last_solid_chain_hash = ch;
+                        }
                         if !st.tnp_advanced_inline {
                             st.advance_tnp_after_feature(feat.id, prev_had_solid);
                         }
@@ -2151,20 +2176,35 @@ impl PartDocument {
                         edge_count: st.last_edge_count,
                     });
                     if let Some(ch) = chain_hashes[i] {
-                        if snapshot_ok
-                            && i == c.entries.len()
-                            && c.entries.len() < MAX_CACHE_ENTRIES
-                        {
-                            match st.try_clone() {
-                                Ok(cloned) => c.entries.push(CacheEntry {
-                                    chain_hash: ch,
-                                    state: cloned,
-                                }),
-                                Err(_) => {
-                                    c.clear();
-                                    snapshot_ok = false;
+                        if snapshot_ok && i < MAX_CACHE_ENTRIES {
+                            if i < c.chain_hashes.len() {
+                                c.chain_hashes[i] = ch;
+                                if c.entries[i].is_none() {
+                                    if let Ok(cloned) = st.try_clone() {
+                                        let est_b = cloned.estimated_memory_bytes();
+                                        c.entries[i] = Some(CacheEntry {
+                                            state: cloned,
+                                            estimated_bytes: est_b,
+                                        });
+                                    }
+                                }
+                            } else if i == c.chain_hashes.len() {
+                                match st.try_clone() {
+                                    Ok(cloned) => {
+                                        let est_b = cloned.estimated_memory_bytes();
+                                        c.chain_hashes.push(ch);
+                                        c.entries.push(Some(CacheEntry {
+                                            state: cloned,
+                                            estimated_bytes: est_b,
+                                        }));
+                                    }
+                                    Err(_) => {
+                                        c.clear();
+                                        snapshot_ok = false;
+                                    }
                                 }
                             }
+                            c.enforce_memory_budget();
                         }
                     } else {
                         snapshot_ok = false;
@@ -2211,43 +2251,70 @@ impl PartDocument {
         }
 
         let deflection_bits = linear_deflection.to_bits();
-        let cached_hit = if evaluated_features == 0 {
-            if let (Some(c), Some(fin_ch)) = (cache.as_deref(), final_chain_hash) {
-                c.final_artifacts
-                    .as_ref()
-                    .filter(|fa| fa.chain_hash == fin_ch && fa.deflection_bits == deflection_bits)
-                    .map(|fa| (fa.mesh.clone(), fa.mass_props, fa.geometry_audit.clone()))
-            } else {
-                None
-            }
+        // Cache 2.0 final-artifact fast path:
+        //  (1) Exact full-tree cache hit (evaluated_features == 0 & chain_hash match), OR
+        //  (2) Trailing non-solid fast path (only trailing RefPlane/RefAxis/RefPoint/unused Sketch
+        //      changed after the last solid-producing feature -> solid_generation & solid_chain_hash match!).
+        let cached_hit = if let Some(c) = cache.as_deref() {
+            c.final_artifacts
+                .as_ref()
+                .filter(|fa| {
+                    fa.deflection_bits == deflection_bits
+                        && ((evaluated_features == 0 && Some(fa.chain_hash) == final_chain_hash)
+                            || (state.current_solid.is_some()
+                                && state.solid_generation > 0
+                                && state.last_solid_chain_hash != 0
+                                && fa.solid_generation == state.solid_generation
+                                && fa.solid_chain_hash == state.last_solid_chain_hash))
+                })
+                .map(|fa| {
+                    (
+                        std::sync::Arc::clone(&fa.mesh),
+                        fa.mass_props,
+                        fa.geometry_audit.clone(),
+                    )
+                })
         } else {
             None
         };
 
-        let (mesh, mass_props, geometry_audit) = if let Some(hit) = cached_hit {
-            hit
-        } else if let Some(ref solid) = state.current_solid {
-            let computed = (
-                solid.tessellate(linear_deflection, 0.25),
-                solid.mass_properties(),
-                Some(solid.validate_geometry_report()),
-            );
-            if let (Some(c), Some(fin_ch)) = (cache, final_chain_hash) {
-                c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
-                    chain_hash: fin_ch,
-                    deflection_bits,
-                    mesh: computed.0.clone(),
-                    mass_props: computed.1,
-                    geometry_audit: computed.2.clone(),
-                });
-            }
-            computed
-        } else {
-            if let Some(c) = cache {
-                c.final_artifacts = None;
-            }
-            (RenderMesh::default(), MassProperties::default(), None)
-        };
+        let (mesh_arc_opt, mesh, mass_props, geometry_audit) =
+            if let Some((m_arc, mp, ga)) = cached_hit {
+                let m_clone = (*m_arc).clone();
+                (Some(m_arc), m_clone, mp, ga)
+            } else if let Some(ref solid) = state.current_solid {
+                let m_raw = solid.tessellate(linear_deflection, 0.25);
+                let mp = solid.mass_properties();
+                let ga = Some(solid.validate_geometry_report());
+                let m_arc = std::sync::Arc::new(m_raw);
+                let m_clone = (*m_arc).clone();
+                if let (Some(c), Some(fin_ch)) = (cache, final_chain_hash) {
+                    let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
+                    c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                        chain_hash: fin_ch,
+                        solid_chain_hash: state.last_solid_chain_hash,
+                        solid_generation: state.solid_generation,
+                        deflection_bits,
+                        mesh: std::sync::Arc::clone(&m_arc),
+                        mass_props: mp,
+                        geometry_audit: ga.clone(),
+                        estimated_bytes: est_b,
+                    });
+                    c.enforce_memory_budget();
+                }
+                (Some(m_arc), m_clone, mp, ga)
+            } else {
+                if let Some(c) = cache {
+                    c.final_artifacts = None;
+                }
+                (None, RenderMesh::default(), MassProperties::default(), None)
+            };
+
+        let last_operation_quality = state.last_operation_quality.or_else(|| {
+            geometry_audit.as_ref().map(|audit| {
+                hainbuch_kernel::OperationQualityReport::from_audit("Rebuild", audit, 0.0, true)
+            })
+        });
 
         if mass_props.num_solids > 1 {
             if let Some(fid) = state.last_evaluated_id {
@@ -2297,12 +2364,21 @@ impl PartDocument {
         }
         resolved_planes.extend(state.resolved_user_planes);
 
+        if let Some(ref solid) = state.current_solid {
+            if state.tnp_registry.face_fingerprints.is_empty() && !mesh.faces.is_empty() {
+                state
+                    .tnp_registry
+                    .populate_fingerprints_from_mesh(&mesh, solid);
+            }
+        }
+
         let detected_threads = recognize_threads_from_mesh(&mesh, &state.explicit_threads);
         let detected_knurls = state.detected_knurls;
 
         RebuildOutput {
             solid: state.current_solid,
             mesh,
+            mesh_arc: mesh_arc_opt,
             mass_props,
             mass_grams,
             diagnostics: state.diagnostics,
@@ -2315,6 +2391,7 @@ impl PartDocument {
             detected_knurls,
             feature_timings,
             geometry_audit,
+            last_operation_quality,
             last_heal_report: state.last_heal_report,
             tnp_registry: state.tnp_registry,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

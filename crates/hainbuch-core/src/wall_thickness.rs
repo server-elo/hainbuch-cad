@@ -290,9 +290,12 @@ impl UniformTriGrid {
                     continue;
                 }
                 let tri = &tris[cand];
-                // Ray travels INSIDE solid along `-n_src`; valid exit wall has outward normal aligned with `dir`
-                // (`dot(dir, n_hit) > 0.15`), cleanly rejecting grazing 90-deg side walls and inward-facing cavities
-                if dot3(dir, tri.normal) <= 0.15 {
+                // Ray travels INSIDE solid along `-n_src`; a genuine opposing wall has outward normal
+                // within a 60° cone of `dir` (`dot(dir, n_hit) > 0.50`, i.e., dihedral >= 120°),
+                // capturing parallel plates, eccentric bores, and steep tapers up to 60° while
+                // rejecting adjacent 75–90° machined corners (e.g. keyways exiting cylindrical hubs)
+                // whose triangulation-dependent corner grazing would otherwise create false thin-wall fails.
+                if dot3(dir, tri.normal) <= 0.50 {
                     continue;
                 }
                 if let Some(t) = ray_tri_hit(orig, dir, tri, t_min, best_t) {
@@ -803,11 +806,15 @@ pub fn analyze_wall_thickness_with_brep(
             }
         } else if fine_better_coverage {
             // P1 guard: NEVER silently overwrite a Stage-1 `Fail` with a Stage-2 `Pass` unless
-            // EVERY Stage-1 thin hotspot is mathematically disproved by exact OCCT B-Rep face
-            // distance (`measure_faces_distance >= min_allowed_mm + uncertainty_mm`).
+            // EVERY Stage-1 thin hotspot is mathematically disproved by exact OCCT B-Rep geometry:
+            //   (1) disjoint face pair minimum distance >= min_allowed_mm + uncertainty_mm, OR
+            //   (2) exact B-Rep surface projection + 8-point BRepClass3d_SolidClassifier ray
+            //       along the true inward surface normal proves full solid thickness >= threshold
+            //       (handles adjacent fillet/chamfer faces whose global face distance is 0 at the shared edge).
             let can_safely_replace_stage1_fail = if rep.status == WallThicknessStatus::Fail
                 && fine_rep.status != WallThicknessStatus::Fail
             {
+                let threshold_mm = min_allowed_mm + fine_rep.uncertainty_mm;
                 let failing_hotspots: Vec<&ThinWallHotspot> = rep
                     .hotspots
                     .iter()
@@ -815,16 +822,71 @@ pub fn analyze_wall_thickness_with_brep(
                     .collect();
                 !failing_hotspots.is_empty()
                     && failing_hotspots.iter().all(|h| {
-                        h.face_id != 0
+                        // Proof 1: global exact B-Rep minimum face separation for non-adjacent faces
+                        if h.face_id != 0
                             && h.opposing_face_id != 0
                             && h.face_id != h.opposing_face_id
                             && solid
                                 .measure_faces_distance(h.face_id, h.opposing_face_id)
                                 .is_some_and(|m| {
                                     m.min_distance_mm.is_finite()
-                                        && m.min_distance_mm
-                                            >= min_allowed_mm + fine_rep.uncertainty_mm
+                                        && m.min_distance_mm >= threshold_mm
                                 })
+                        {
+                            return true;
+                        }
+                        // Proof 2: exact local B-Rep normal-ray solid classification at the hotspot
+                        let cands = if h.face_id != 0 {
+                            vec![vec![h.face_id]]
+                        } else {
+                            vec![Vec::new()]
+                        };
+                        let projs = solid.project_points_to_faces(&[h.position_mm], &cands);
+                        let Some(pr) = projs.first().filter(|p| p.valid) else {
+                            return false;
+                        };
+                        let n_len = norm3(pr.normal);
+                        if !n_len.is_finite() || n_len < 0.5 {
+                            return false;
+                        }
+                        let n_unit = [
+                            pr.normal[0] / n_len,
+                            pr.normal[1] / n_len,
+                            pr.normal[2] / n_len,
+                        ];
+                        let eps_dir = (threshold_mm * 0.02).clamp(0.01, 0.05);
+                        let p_neg = [
+                            pr.closest_mm[0] - n_unit[0] * eps_dir,
+                            pr.closest_mm[1] - n_unit[1] * eps_dir,
+                            pr.closest_mm[2] - n_unit[2] * eps_dir,
+                        ];
+                        let p_pos = [
+                            pr.closest_mm[0] + n_unit[0] * eps_dir,
+                            pr.closest_mm[1] + n_unit[1] * eps_dir,
+                            pr.closest_mm[2] + n_unit[2] * eps_dir,
+                        ];
+                        let dir_cls = solid.classify_points_in_solid(&[p_neg, p_pos]);
+                        let d_in = if dir_cls.first().copied() == Some(true) {
+                            [-n_unit[0], -n_unit[1], -n_unit[2]]
+                        } else if dir_cls.get(1).copied() == Some(true) {
+                            n_unit
+                        } else {
+                            return false;
+                        };
+                        let fracs = [0.05, 0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 0.99];
+                        let probes: Vec<[f64; 3]> = fracs
+                            .iter()
+                            .map(|&f| {
+                                let d = f * threshold_mm;
+                                [
+                                    pr.closest_mm[0] + d_in[0] * d,
+                                    pr.closest_mm[1] + d_in[1] * d,
+                                    pr.closest_mm[2] + d_in[2] * d,
+                                ]
+                            })
+                            .collect();
+                        let inside = solid.classify_points_in_solid(&probes);
+                        inside.len() == probes.len() && inside.iter().all(|&in_s| in_s)
                     })
             } else {
                 true

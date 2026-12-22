@@ -569,6 +569,19 @@ struct SketchOpRequest {
     value: f64,
     #[serde(default)]
     entity_id: u32,
+    #[serde(default)]
+    branch_policy: Option<hainbuch_sketch::BranchPolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SketchSolveRequest {
+    WithPolicy {
+        sketch: Sketch2D,
+        #[serde(default)]
+        branch_policy: hainbuch_sketch::BranchPolicy,
+    },
+    Plain(Sketch2D),
 }
 
 #[derive(Serialize)]
@@ -1884,27 +1897,43 @@ fn handle_client_with_timeout_and_token(
                 &json,
             );
         }
-        ("POST", "/api/sketch/solve") => match serde_json::from_slice::<Sketch2D>(&body) {
-            Ok(mut sk) => {
-                if let Err(msg) = validate_sketch2d_dos_caps(&sk) {
-                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
-                    return;
+        ("POST", "/api/sketch/solve") => {
+            match serde_json::from_slice::<SketchSolveRequest>(&body) {
+                Ok(req) => {
+                    let (mut sk, policy) = match req {
+                        SketchSolveRequest::WithPolicy {
+                            sketch,
+                            branch_policy,
+                        } => (sketch, Some(branch_policy)),
+                        SketchSolveRequest::Plain(sketch) => (sketch, None),
+                    };
+                    if let Err(msg) = validate_sketch2d_dos_caps(&sk) {
+                        json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                        return;
+                    }
+                    let report = if let Some(pol) = policy {
+                        match sk.solve_with_policy(pol) {
+                            Ok(r) => r,
+                            Err(r) => *r,
+                        }
+                    } else {
+                        sk.solve()
+                    };
+                    let resp = SketchSolveResponse { sketch: sk, report };
+                    let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                    send_response(&mut stream, co, "200 OK", "application/json", "", &json);
                 }
-                let report = sk.solve();
-                let resp = SketchSolveResponse { sketch: sk, report };
-                let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
-                send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+                Err(e) => {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "400 Bad Request",
+                        "invalid_sketch",
+                        &e.to_string(),
+                    );
+                }
             }
-            Err(e) => {
-                json_error(
-                    &mut stream,
-                    co,
-                    "400 Bad Request",
-                    "invalid_sketch",
-                    &e.to_string(),
-                );
-            }
-        },
+        }
         ("POST", "/api/sketch/op") => match serde_json::from_slice::<SketchOpRequest>(&body) {
             Ok(mut req) => {
                 if let Err(msg) = validate_sketch2d_dos_caps(&req.sketch) {
@@ -1955,7 +1984,16 @@ fn handle_client_with_timeout_and_token(
                     json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
                     return;
                 }
-                let report = req.sketch.solve();
+                let default_policy = if matches!(req.op.as_str(), "mirror_x" | "mirror_y") {
+                    hainbuch_sketch::BranchPolicy::AllowExplicitFlip
+                } else {
+                    hainbuch_sketch::BranchPolicy::Preserve
+                };
+                let policy = req.branch_policy.unwrap_or(default_policy);
+                let report = match req.sketch.solve_with_policy(policy) {
+                    Ok(r) => r,
+                    Err(r) => *r,
+                };
                 let resp = SketchSolveResponse {
                     sketch: req.sketch,
                     report,

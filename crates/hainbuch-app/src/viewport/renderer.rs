@@ -2424,7 +2424,7 @@ pub fn build_culled_lod_assembly_batches(
 ) -> (Vec<InstancedMeshBatch>, RenderMesh, InstancingStats) {
     let vp = camera.view_proj(aspect.max(0.1));
     let frustum = FrustumPlanes::from_view_proj(vp);
-    let eye = camera.eye();
+    let fo = camera.floating_origin_frame(aspect.max(0.1));
 
     let colliding_ids: std::collections::HashSet<u32> = out
         .collisions
@@ -2502,12 +2502,19 @@ pub fn build_culled_lod_assembly_batches(
         }
         visible_instances += 1;
 
-        let center = Vec3::new(
-            0.5 * (bmin[0] + bmax[0]),
-            0.5 * (bmin[1] + bmax[1]),
-            0.5 * (bmin[2] + bmax[2]),
-        );
-        let dist = eye.distance(center);
+        let center_f64 = [
+            0.5 * (f64::from(bmin[0]) + f64::from(bmax[0])),
+            0.5 * (f64::from(bmin[1]) + f64::from(bmax[1])),
+            0.5 * (f64::from(bmin[2]) + f64::from(bmax[2])),
+        ];
+        // Compute camera distance in floating-origin-shifted coordinates to avoid f32 jitter
+        // on large multi-meter assemblies (> 1,000 mm from world origin).
+        let dist = fo.eye_rel.distance(fo.shift_point_f64(center_f64));
+        let _clip_sanity = if fo.active {
+            fo.project_world_f64(center_f64).w
+        } else {
+            1.0
+        };
         let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
         let is_sel = selected_comp == Some(comp.id);
         let raw_col = asm
@@ -2979,5 +2986,43 @@ mod tests {
         // 2 triangles sharing diagonal (0, 2) -> 5 unique undirected edges
         assert_eq!(segs.len(), 5);
         assert!(build_triangle_wireframe_segments(&RenderMesh::default()).is_empty());
+    }
+
+    #[test]
+    fn v17_6_floating_origin_eliminates_f32_jitter_at_large_coordinates() {
+        let mut cam = OrbitCamera::default();
+        let origin_f64 = [100_000.0_f64, 50_000.0_f64, -75_000.0_f64];
+        cam.target = Vec3::new(
+            origin_f64[0] as f32,
+            origin_f64[1] as f32,
+            origin_f64[2] as f32,
+        );
+        cam.distance = 80.0;
+
+        let fo = cam.floating_origin_frame(16.0 / 9.0);
+        assert!(
+            fo.active,
+            "Floating-origin frame must activate when target distance > 1,000 mm"
+        );
+
+        // Two precision features separated by 0.005 mm (5 um) at 100,000 mm world coordinates:
+        // floating-origin f64 subtraction preserves exact 5 um relative spacing!
+        let p_a = [origin_f64[0], origin_f64[1], origin_f64[2]];
+        let p_b = [origin_f64[0] + 0.005, origin_f64[1], origin_f64[2]];
+        let rel_a = fo.shift_point_f64(p_a);
+        let rel_b = fo.shift_point_f64(p_b);
+        let delta_mm = (rel_b - rel_a).length();
+        assert!(
+            (delta_mm - 0.005_f32).abs() < 1e-6,
+            "Floating-origin must preserve sub-micron delta at 100 m world offset, got {delta_mm}"
+        );
+        let clip_a = fo.project_world_f64(p_a);
+        let clip_b = fo.project_world_f64(p_b);
+        let ndc_a = clip_a.truncate() / clip_a.w;
+        let ndc_b = clip_b.truncate() / clip_b.w;
+        assert!(
+            (ndc_b - ndc_a).length() > 1e-6 && ndc_a.is_finite() && ndc_b.is_finite(),
+            "Floating-origin clip projection must cleanly resolve 5 um separation at 100 m offset"
+        );
     }
 }

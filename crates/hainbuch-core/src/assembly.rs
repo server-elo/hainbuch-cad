@@ -1295,6 +1295,25 @@ struct SolvedKinematics {
     mate_diagnostics: Vec<MateDiagnostic>,
     mate_residual_mm: f64,
     mate_angular_residual_deg: f64,
+    cluster_count: usize,
+    used_sparse_ldlt: bool,
+    used_sparse_qr: bool,
+}
+
+/// Public telemetry and result summary for pure kinematic mate solving without B-Rep tessellation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssemblyKinematicsSummary {
+    pub solve_status: AssemblySolveStatus,
+    pub total_remaining_dof: usize,
+    pub mate_residual_mm: f64,
+    pub mate_angular_residual_deg: f64,
+    pub cluster_count: usize,
+    pub used_sparse_ldlt: bool,
+    pub used_sparse_qr: bool,
+    pub mate_diagnostics: Vec<MateDiagnostic>,
+    pub dof_status: HashMap<ComponentId, ComponentDofStatus>,
+    pub diagnostics: Vec<String>,
+    pub elapsed_ms: f64,
 }
 
 impl AssemblyDocument {
@@ -2299,6 +2318,29 @@ impl AssemblyDocument {
         asm
     }
 
+    /// Solves the 6-DOF assembly mate kinematics alone (without rebuilding B-Rep geometry)
+    /// using connected-component decomposition, block-sparse local Jacobians, RCM Sparse LDLT,
+    /// and Sparse Givens QR rank/DOF analysis.
+    pub fn solve_kinematics_summary(&self) -> AssemblyKinematicsSummary {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let flattened = flatten_assembly_for_solve(self);
+        let solved = self.solve_flattened_kinematics(&flattened, &mut diagnostics);
+        AssemblyKinematicsSummary {
+            solve_status: solved.solve_status,
+            total_remaining_dof: solved.total_remaining_dof,
+            mate_residual_mm: solved.mate_residual_mm,
+            mate_angular_residual_deg: solved.mate_angular_residual_deg,
+            cluster_count: solved.cluster_count,
+            used_sparse_ldlt: solved.used_sparse_ldlt,
+            used_sparse_qr: solved.used_sparse_qr,
+            mate_diagnostics: solved.mate_diagnostics,
+            dof_status: solved.dof_status,
+            diagnostics,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
     fn solve_flattened_kinematics(
         &self,
         flattened: &FlattenedAssembly<'_>,
@@ -2325,9 +2367,9 @@ impl AssemblyDocument {
         let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::with_capacity(solved_comps.len());
         let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::with_capacity(solved_comps.len());
         let mut fixed_poses: HashMap<ComponentId, Pose3D> = HashMap::new();
-        let mut free_index: HashMap<ComponentId, usize> = HashMap::new();
-        let mut free_ids: Vec<ComponentId> = Vec::new();
-        let mut free_poses: Vec<Pose3D> = Vec::new();
+        let mut free_comp_map: HashMap<ComponentId, usize> = HashMap::new();
+        let mut all_free_ids: Vec<ComponentId> = Vec::new();
+        let mut all_free_poses: Vec<Pose3D> = Vec::new();
         let mut unmated_free_ids: std::collections::HashSet<ComponentId> =
             std::collections::HashSet::new();
         for c in solved_comps {
@@ -2340,537 +2382,778 @@ impl AssemblyDocument {
             if c.fixed {
                 fixed_poses.insert(c.id, p3);
             } else if mated_ids.contains(&c.id) {
-                let idx = free_ids.len();
-                free_index.insert(c.id, idx);
-                free_ids.push(c.id);
-                free_poses.push(p3);
+                let idx = all_free_ids.len();
+                free_comp_map.insert(c.id, idx);
+                all_free_ids.push(c.id);
+                all_free_poses.push(p3);
             } else {
-                // Unmated free components are decoupled from all active mate equations and
-                // analytically carry 6 independent DOF — excluding them avoids O(N^2) dense
-                // Jacobian / nullspace allocation on 1,000+ part assemblies.
                 unmated_free_ids.insert(c.id);
             }
         }
-        let n_vars = free_ids.len() * 6;
         let unmated_free_dof = unmated_free_ids.len() * 6;
-
-        // 2. Real SE(3) Quaternion Tangent-Space Levenberg-Marquardt Jacobian Constraint Solver
-        // Characteristic length L_CHAR scales angular residuals (rad) into mm-equivalent units
-        // for well-conditioned least-squares solves without mixing units in diagnostics.
-        const L_CHAR_MM: f64 = 50.0;
-        let comp_meta: HashMap<ComponentId, (&str, bool)> = solved_comps
+        let comp_meta: HashMap<ComponentId, (String, bool)> = solved_comps
             .iter()
-            .map(|c| (c.id, (c.display_name.as_str(), c.fixed)))
+            .map(|c| (c.id, (c.display_name.clone(), c.fixed)))
             .collect();
 
-        let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
-            if let Some(&k) = free_index.get(&cid) {
-                poses[k]
+        // Partition active free components & mates into independent connected kinematic clusters
+        // via Union-Find (DSU) so disjoint sub-mechanisms solve independently (and in parallel).
+        let n_free = all_free_ids.len();
+        let mut parent: Vec<usize> = (0..n_free).collect();
+        fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for &(_, mate) in &active_mates {
+            if let (Some(&ia), Some(&ib)) = (
+                free_comp_map.get(&mate.comp_a),
+                free_comp_map.get(&mate.comp_b),
+            ) {
+                let ra = dsu_find(&mut parent, ia);
+                let rb = dsu_find(&mut parent, ib);
+                if ra != rb {
+                    parent[rb] = ra;
+                }
+            }
+        }
+
+        struct ClusterInput<'a> {
+            free_ids: Vec<ComponentId>,
+            free_poses: Vec<Pose3D>,
+            mates: Vec<(usize, &'a AssemblyMate)>,
+        }
+        let mut root_to_cluster: HashMap<usize, usize> = HashMap::new();
+        let mut clusters: Vec<ClusterInput<'_>> = Vec::new();
+        for idx in 0..n_free {
+            let r = dsu_find(&mut parent, idx);
+            let cid = match root_to_cluster.get(&r) {
+                Some(&c) => c,
+                None => {
+                    let c = clusters.len();
+                    root_to_cluster.insert(r, c);
+                    clusters.push(ClusterInput {
+                        free_ids: Vec::new(),
+                        free_poses: Vec::new(),
+                        mates: Vec::new(),
+                    });
+                    c
+                }
+            };
+            clusters[cid].free_ids.push(all_free_ids[idx]);
+            clusters[cid].free_poses.push(all_free_poses[idx]);
+        }
+
+        let mut fixed_only_mates: Vec<(usize, &AssemblyMate)> = Vec::new();
+        for &(orig_idx, mate) in &active_mates {
+            let cl_opt = free_comp_map
+                .get(&mate.comp_a)
+                .or_else(|| free_comp_map.get(&mate.comp_b))
+                .map(|&fi| {
+                    let r = dsu_find(&mut parent, fi);
+                    root_to_cluster[&r]
+                });
+            if let Some(cl_idx) = cl_opt {
+                clusters[cl_idx].mates.push((orig_idx, mate));
             } else {
-                fixed_poses[&cid]
-            }
-        };
-
-        struct ResidualBuf {
-            scaled: Vec<f64>,
-            raw: Vec<f64>,
-            is_ang: Vec<bool>,
-        }
-        impl ResidualBuf {
-            fn lin(&mut self, v_mm: f64) {
-                self.scaled.push(v_mm);
-                self.raw.push(v_mm);
-                self.is_ang.push(false);
-            }
-            fn ang(&mut self, v_rad: f64) {
-                self.scaled.push(v_rad * L_CHAR_MM);
-                self.raw.push(v_rad);
-                self.is_ang.push(true);
+                fixed_only_mates.push((orig_idx, mate));
             }
         }
 
-        // Returns (scaled_residuals, raw_residuals, is_angular_rad, mate_spans)
-        // Optional `frozen_bases` locks each mate's `(ua, va)` tangent basis during finite-difference
-        // Jacobian evaluation so `ortho_basis` threshold switching at `|n[0]| == 0.8` never injects
-        // a discontinuous Jacobian jump.
-        type ResidualEval = (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>);
-        let eval_residuals_with_bases =
-            |poses: &[Pose3D], frozen_bases: Option<&[([f64; 3], [f64; 3])]>| -> ResidualEval {
-                let mut buf = ResidualBuf {
-                    scaled: Vec::new(),
-                    raw: Vec::new(),
-                    is_ang: Vec::new(),
-                };
-                let mut spans = Vec::with_capacity(active_mates.len());
+        type ClusterNullBasis = (HashMap<ComponentId, usize>, Vec<Vec<f64>>);
+        type ClusterResidualEval = (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>);
 
-                for (mi, &(_, mate)) in active_mates.iter().enumerate() {
-                    let start = buf.scaled.len();
-                    let pa_pose = eval_pose(poses, mate.comp_a);
-                    let pb_pose = eval_pose(poses, mate.comp_b);
+        struct ClusterOutput {
+            solved_poses: Vec<(ComponentId, Pose3D)>,
+            mate_diagnostics: Vec<MateDiagnostic>,
+            diagnostics: Vec<String>,
+            dof_status: HashMap<ComponentId, ComponentDofStatus>,
+            null_basis: Option<ClusterNullBasis>,
+            remaining_dof: usize,
+            mate_residual_mm: f64,
+            mate_angular_residual_deg: f64,
+            any_conflicting: bool,
+            any_redundant: bool,
+            used_sparse_ldlt: bool,
+            used_sparse_qr: bool,
+        }
 
-                    let default_axis = match &mate.kind {
-                        MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
-                        MateKind::Coincident { axis, .. }
-                        | MateKind::Concentric { axis }
-                        | MateKind::Distance { axis, .. }
-                        | MateKind::Revolute { axis, .. }
-                        | MateKind::Slider { axis, .. }
-                        | MateKind::Parallel { axis }
-                        | MateKind::Perpendicular { axis }
-                        | MateKind::Angle { axis, .. }
-                        | MateKind::LimitDistance { axis, .. }
-                        | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
-                    };
-                    let anc_a = mate
-                        .anchor_a
-                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
-                    let anc_b = mate
-                        .anchor_b
-                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+        let solve_one_cluster = |cl: &ClusterInput<'_>| -> ClusterOutput {
+            let mut free_poses = cl.free_poses.clone();
+            let free_ids = &cl.free_ids;
+            let n_free_cl = free_ids.len();
+            let n_vars = n_free_cl * 6;
+            let mut free_index: HashMap<ComponentId, usize> = HashMap::with_capacity(n_free_cl);
+            for (k, &cid) in free_ids.iter().enumerate() {
+                free_index.insert(cid, k);
+            }
 
-                    // Transform local anchor points & unit axes into world space via exact SO(3) quaternions
-                    let wa_p = v3_add(pa_pose.t, pa_pose.q.rot_vec(anc_a.origin_mm));
-                    let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
-                    let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
-                    let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
-                    let (ua, va) = if let Some(fb) = frozen_bases {
-                        // Gram-Schmidt re-orthogonalize frozen tangent basis against perturbed wa_n smoothly
-                        let u0 = fb[mi].0;
-                        let d = v3_dot(u0, wa_n);
-                        let u_proj = [
-                            u0[0] - d * wa_n[0],
-                            u0[1] - d * wa_n[1],
-                            u0[2] - d * wa_n[2],
-                        ];
-                        let u_len = v3_dot(u_proj, u_proj).sqrt();
-                        if u_len > 1e-8 {
-                            let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len];
-                            (u, v3_cross(wa_n, u))
-                        } else {
-                            ortho_basis(wa_n)
-                        }
-                    } else {
-                        ortho_basis(wa_n)
-                    };
-                    let dp = v3_sub(wb_p, wa_p);
-
-                    match &mate.kind {
-                        MateKind::Rigid { offset_mm } => {
-                            let target = v3_add(wa_p, pa_pose.q.rot_vec(*offset_mm));
-                            let err_p = v3_sub(wb_p, target);
-                            for &e in &err_p {
-                                buf.lin(e);
-                            }
-                            let q_rel = pa_pose.q.conjugate().mul(pb_pose.q);
-                            let rv = q_rel.to_rotvec();
-                            for &r in &rv {
-                                buf.ang(r);
-                            }
-                        }
-                        MateKind::Coincident { offset_mm, .. } => {
-                            buf.lin(v3_dot(dp, wa_n) - *offset_mm);
-                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                            buf.ang(ea);
-                            buf.ang(eb);
-                        }
-                        MateKind::Concentric { .. } => {
-                            buf.lin(v3_dot(dp, ua));
-                            buf.lin(v3_dot(dp, va));
-                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                            buf.ang(ea);
-                            buf.ang(eb);
-                        }
-                        MateKind::Distance { distance_mm, .. } => {
-                            buf.lin(v3_dot(dp, wa_n) - *distance_mm);
-                        }
-                        MateKind::Revolute {
-                            axial_offset_mm, ..
-                        } => {
-                            // True Revolute (Hinge) joint: locks all 3 translations + 2 axis tilts = 5 constraints.
-                            // Rotation about the mate axis `wa_n` remains FREE (1 rotational DOF).
-                            buf.lin(v3_dot(dp, ua));
-                            buf.lin(v3_dot(dp, va));
-                            buf.lin(v3_dot(dp, wa_n) - *axial_offset_mm);
-                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                            buf.ang(ea);
-                            buf.ang(eb);
-                        }
-                        MateKind::Slider { angle_deg, .. } => {
-                            // True Prismatic (Slider) joint: locks 2 transverse translations + all 3 rotations = 5 constraints.
-                            // Translation along the mate axis `wa_n` remains FREE (1 translational DOF).
-                            buf.lin(v3_dot(dp, ua));
-                            buf.lin(v3_dot(dp, va));
-                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                            buf.ang(ea);
-                            buf.ang(eb);
-                            let rel_rad =
-                                twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
-                            buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
-                        }
-                        MateKind::Parallel { .. } => {
-                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                            buf.ang(ea);
-                            buf.ang(eb);
-                        }
-                        MateKind::Perpendicular { .. } => {
-                            buf.ang(v3_dot(wa_n, wb_n).clamp(-1.0, 1.0).asin());
-                        }
-                        MateKind::Angle { angle_deg, .. } => {
-                            let rel_rad =
-                                twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
-                            buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
-                        }
-                        MateKind::LimitDistance { min_mm, max_mm, .. } => {
-                            let (lo, hi) = if min_mm <= max_mm {
-                                (*min_mm, *max_mm)
-                            } else {
-                                (*max_mm, *min_mm)
-                            };
-                            let rel = v3_dot(dp, wa_n);
-                            if rel < lo {
-                                buf.lin(rel - lo);
-                            } else if rel > hi {
-                                buf.lin(rel - hi);
-                            } else {
-                                buf.lin(0.0);
-                            }
-                        }
-                        MateKind::GearRatio { ratio, .. } => {
-                            let ta = shaft_spin_angle(pa_pose.q, anc_a.axis);
-                            let tb = shaft_spin_angle(pb_pose.q, anc_b.axis);
-                            buf.ang(wrap_rad(tb + ta * (*ratio)));
-                        }
+            // Adaptive characteristic length L_char derived from cluster coordinate/anchor extent.
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            let mut extend_pt = |p: [f64; 3]| {
+                for a in 0..3 {
+                    if p[a].is_finite() {
+                        bmin[a] = bmin[a].min(p[a]);
+                        bmax[a] = bmax[a].max(p[a]);
                     }
+                }
+            };
+            for p in &free_poses {
+                extend_pt(p.t);
+            }
+            for &(_, mate) in &cl.mates {
+                if let Some(fp) = fixed_poses.get(&mate.comp_a) {
+                    extend_pt(fp.t);
+                }
+                if let Some(fp) = fixed_poses.get(&mate.comp_b) {
+                    extend_pt(fp.t);
+                }
+                if let Some(a) = mate.anchor_a {
+                    extend_pt(a.origin_mm);
+                }
+                if let Some(b) = mate.anchor_b {
+                    extend_pt(b.origin_mm);
+                }
+            }
+            let span = if bmin[0].is_finite() && bmax[0].is_finite() {
+                (bmax[0] - bmin[0])
+                    .hypot(bmax[1] - bmin[1])
+                    .hypot(bmax[2] - bmin[2])
+            } else {
+                0.0
+            };
+            let l_char_mm = if span > 1.0 {
+                (span * 0.5).clamp(25.0, 1000.0)
+            } else {
+                50.0
+            };
+
+            let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
+                if let Some(&k) = free_index.get(&cid) {
+                    poses[k]
+                } else {
+                    fixed_poses[&cid]
+                }
+            };
+
+            let eval_cluster_residuals = |poses: &[Pose3D]| -> ClusterResidualEval {
+                let mut buf = MateResidualBuf::with_capacity(cl.mates.len() * 4);
+                let mut spans = Vec::with_capacity(cl.mates.len());
+                for &(_, mate) in &cl.mates {
+                    let start = buf.scaled.len();
+                    let pa = eval_pose(poses, mate.comp_a);
+                    let pb = eval_pose(poses, mate.comp_b);
+                    eval_single_mate_residuals(mate, pa, pb, l_char_mm, None, &mut buf);
                     spans.push((start, buf.scaled.len() - start));
                 }
                 (buf.scaled, buf.raw, buf.is_ang, spans)
             };
-        let eval_residuals = |poses: &[Pose3D]| eval_residuals_with_bases(poses, None);
 
-        let apply_tangent_step = |base: &[Pose3D], dx: &[f64]| -> Vec<Pose3D> {
-            let mut out = base.to_vec();
-            for k in 0..base.len() {
-                out[k].t[0] += dx[6 * k];
-                out[k].t[1] += dx[6 * k + 1];
-                out[k].t[2] += dx[6 * k + 2];
-                // Retract angular step (in rad) onto SO(3) via exponential map
-                let w = [
-                    dx[6 * k + 3] / L_CHAR_MM,
-                    dx[6 * k + 4] / L_CHAR_MM,
-                    dx[6 * k + 5] / L_CHAR_MM,
-                ];
-                out[k].q = Quat::from_rotvec(w).mul(out[k].q).normalized();
-            }
-            out
-        };
-
-        let compute_jacobian = |poses: &[Pose3D], m_rows: usize| -> Vec<f64> {
-            let mut jac = vec![0.0_f64; m_rows * n_vars];
-            if m_rows == 0 || n_vars == 0 {
-                return jac;
-            }
-            // Freeze each mate's tangent basis `(ua, va)` at the linearization point `poses`
-            let frozen_bases: Vec<([f64; 3], [f64; 3])> = active_mates
-                .iter()
-                .map(|&(_, mate)| {
-                    let pa_pose = eval_pose(poses, mate.comp_a);
-                    let default_axis = match &mate.kind {
-                        MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
-                        MateKind::Coincident { axis, .. }
-                        | MateKind::Concentric { axis }
-                        | MateKind::Distance { axis, .. }
-                        | MateKind::Revolute { axis, .. }
-                        | MateKind::Slider { axis, .. }
-                        | MateKind::Parallel { axis }
-                        | MateKind::Perpendicular { axis }
-                        | MateKind::Angle { axis, .. }
-                        | MateKind::LimitDistance { axis, .. }
-                        | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
-                    };
-                    let anc_a = mate
-                        .anchor_a
-                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
-                    let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
-                    ortho_basis(wa_n)
-                })
-                .collect();
-            let eps = 1e-6_f64;
-            let mut dx = vec![0.0_f64; n_vars];
-            for c in 0..n_vars {
-                dx[c] = eps;
-                let pp = apply_tangent_step(poses, &dx);
-                dx[c] = -eps;
-                let pm = apply_tangent_step(poses, &dx);
-                dx[c] = 0.0;
-                let (rp, rp_raw, is_ang_p, _) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
-                let (rm, rm_raw, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
-                let inv_2eps = 0.5 / eps;
-                for row in 0..m_rows.min(rp.len()).min(rm.len()) {
-                    jac[row * n_vars + c] = if is_ang_p[row] {
-                        wrap_rad(rp_raw[row] - rm_raw[row]) * L_CHAR_MM * inv_2eps
-                    } else {
-                        (rp[row] - rm[row]) * inv_2eps
-                    };
-                }
-            }
-            jac
-        };
-
-        let mut lambda = 1e-4_f64;
-        if n_vars > 0 && !active_mates.is_empty() {
-            for _iter in 0..50 {
-                let (r_cur, _, _, _) = eval_residuals(&free_poses);
-                let m = r_cur.len();
-                if m == 0 {
-                    break;
-                }
-                let any_nan_r = r_cur.iter().any(|v| !v.is_finite());
-                if any_nan_r {
-                    break;
-                }
-                let max_r = r_cur.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                if max_r < 1e-8 {
-                    break;
-                }
-                let cost_cur: f64 = r_cur.iter().map(|v| v * v).sum();
-                let jac = compute_jacobian(&free_poses, m);
-
-                // Form H = J^T J + lambda * I and g = -J^T r
-                let mut h_mat = vec![0.0_f64; n_vars * n_vars];
-                let mut g_vec = vec![0.0_f64; n_vars];
-                for i in 0..n_vars {
-                    let mut gs = 0.0;
-                    for row in 0..m {
-                        gs -= jac[row * n_vars + i] * r_cur[row];
+            // O(M) Block-Sparse Local 2-Body Jacobian: each mate perturbs ONLY its 1..2 incident
+            // components (6 or 12 local tangent columns), producing <= 12 nonzeros per row.
+            let compute_sparse_jacobian =
+                |poses: &[Pose3D], spans: &[(usize, usize)]| -> Vec<SparseJacRow> {
+                    let m_rows: usize = spans.iter().map(|&(_, c)| c).sum();
+                    let mut jac_rows: Vec<SparseJacRow> = (0..m_rows)
+                        .map(|_| SparseJacRow {
+                            cols: Vec::with_capacity(12),
+                        })
+                        .collect();
+                    if m_rows == 0 || n_vars == 0 {
+                        return jac_rows;
                     }
-                    g_vec[i] = gs;
-                    for j in i..n_vars {
-                        let mut s = 0.0;
-                        for row in 0..m {
-                            s += jac[row * n_vars + i] * jac[row * n_vars + j];
+                    let eps = 1e-6_f64;
+                    let inv_2eps = 0.5 / eps;
+                    let mut buf_p = MateResidualBuf::with_capacity(6);
+                    let mut buf_m = MateResidualBuf::with_capacity(6);
+
+                    for (mi, &(_, mate)) in cl.mates.iter().enumerate() {
+                        let (row_start, row_cnt) = spans[mi];
+                        if row_cnt == 0 {
+                            continue;
                         }
-                        h_mat[i * n_vars + j] = s;
-                        h_mat[j * n_vars + i] = s;
-                    }
-                    h_mat[i * n_vars + i] += lambda;
-                }
+                        let pa_base = eval_pose(poses, mate.comp_a);
+                        let pb_base = eval_pose(poses, mate.comp_b);
+                        let def_ax = mate_default_axis(&mate.kind);
+                        let anc_a = mate.anchor_a.unwrap_or(MateAnchor::new([0.0; 3], def_ax));
+                        let wa_n = v3_norm(pa_base.q.rot_vec(anc_a.axis));
+                        let frozen = ortho_basis(wa_n);
 
-                let Some(dq) = solve_dense_linear(&mut h_mat, &mut g_vec, n_vars) else {
-                    lambda = (lambda * 10.0).min(1e8);
-                    continue;
+                        let ka = free_index.get(&mate.comp_a).copied();
+                        let kb = free_index.get(&mate.comp_b).copied();
+
+                        for (side_idx, free_k_opt) in [(0usize, ka), (1usize, kb)] {
+                            let Some(k) = free_k_opt else {
+                                continue;
+                            };
+                            let col_base = 6 * k;
+                            for local_d in 0..6 {
+                                let (pa_p, pb_p, pa_m, pb_m) = if side_idx == 0 {
+                                    (
+                                        perturb_pose_tangent(pa_base, local_d, eps, l_char_mm),
+                                        pb_base,
+                                        perturb_pose_tangent(pa_base, local_d, -eps, l_char_mm),
+                                        pb_base,
+                                    )
+                                } else {
+                                    (
+                                        pa_base,
+                                        perturb_pose_tangent(pb_base, local_d, eps, l_char_mm),
+                                        pa_base,
+                                        perturb_pose_tangent(pb_base, local_d, -eps, l_char_mm),
+                                    )
+                                };
+                                buf_p.clear();
+                                buf_m.clear();
+                                eval_single_mate_residuals(
+                                    mate,
+                                    pa_p,
+                                    pb_p,
+                                    l_char_mm,
+                                    Some(frozen),
+                                    &mut buf_p,
+                                );
+                                eval_single_mate_residuals(
+                                    mate,
+                                    pa_m,
+                                    pb_m,
+                                    l_char_mm,
+                                    Some(frozen),
+                                    &mut buf_m,
+                                );
+                                let cnt = row_cnt.min(buf_p.scaled.len()).min(buf_m.scaled.len());
+                                for r in 0..cnt {
+                                    let dv = if buf_p.is_ang[r] {
+                                        wrap_rad(buf_p.raw[r] - buf_m.raw[r]) * l_char_mm * inv_2eps
+                                    } else {
+                                        (buf_p.scaled[r] - buf_m.scaled[r]) * inv_2eps
+                                    };
+                                    if dv.abs() > 1e-14 && dv.is_finite() {
+                                        jac_rows[row_start + r].cols.push((col_base + local_d, dv));
+                                    }
+                                }
+                            }
+                        }
+                        for r in 0..row_cnt {
+                            jac_rows[row_start + r]
+                                .cols
+                                .sort_unstable_by_key(|&(c, _)| c);
+                        }
+                    }
+                    jac_rows
                 };
-                let max_dq = dq.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                if max_dq < 1e-10 {
-                    break;
-                }
 
-                // Cap single rotational step for global convergence from large initial misorientations
-                let mut dq_clamped = dq;
-                for k in 0..free_ids.len() {
-                    let w_norm = (dq_clamped[6 * k + 3].powi(2)
-                        + dq_clamped[6 * k + 4].powi(2)
-                        + dq_clamped[6 * k + 5].powi(2))
-                    .sqrt()
-                        / L_CHAR_MM;
-                    if w_norm > 0.7 {
-                        let s = 0.7 / w_norm;
-                        dq_clamped[6 * k + 3] *= s;
-                        dq_clamped[6 * k + 4] *= s;
-                        dq_clamped[6 * k + 5] *= s;
+            let apply_tangent_step = |base: &[Pose3D], dx: &[f64]| -> Vec<Pose3D> {
+                let mut out = base.to_vec();
+                for k in 0..base.len() {
+                    out[k].t[0] += dx[6 * k];
+                    out[k].t[1] += dx[6 * k + 1];
+                    out[k].t[2] += dx[6 * k + 2];
+                    let w = [
+                        dx[6 * k + 3] / l_char_mm,
+                        dx[6 * k + 4] / l_char_mm,
+                        dx[6 * k + 5] / l_char_mm,
+                    ];
+                    out[k].q = Quat::from_rotvec(w).mul(out[k].q).normalized();
+                }
+                out
+            };
+
+            let mut used_sparse_ldlt = false;
+            let mut lambda = 1e-4_f64;
+            if n_vars > 0 && !cl.mates.is_empty() {
+                for _iter in 0..60 {
+                    let (r_cur, _, _, spans) = eval_cluster_residuals(&free_poses);
+                    let m = r_cur.len();
+                    if m == 0 || r_cur.iter().any(|v| !v.is_finite()) {
+                        break;
+                    }
+                    let max_r = r_cur.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                    if max_r < 1e-8 {
+                        break;
+                    }
+                    let cost_cur: f64 = r_cur.iter().map(|v| v * v).sum();
+                    let jac_rows = compute_sparse_jacobian(&free_poses, &spans);
+
+                    let dq_opt = if n_vars <= 24 {
+                        let mut h_mat = vec![0.0_f64; n_vars * n_vars];
+                        let mut g_vec = vec![0.0_f64; n_vars];
+                        for (row, jrow) in jac_rows.iter().enumerate() {
+                            let rv = r_cur[row];
+                            let cols = &jrow.cols;
+                            for a in 0..cols.len() {
+                                let (ca, va) = cols[a];
+                                g_vec[ca] -= va * rv;
+                                h_mat[ca * n_vars + ca] += va * va;
+                                for &(cb, vb) in &cols[(a + 1)..] {
+                                    let p = va * vb;
+                                    h_mat[ca * n_vars + cb] += p;
+                                    h_mat[cb * n_vars + ca] += p;
+                                }
+                            }
+                        }
+                        for i in 0..n_vars {
+                            h_mat[i * n_vars + i] += lambda;
+                        }
+                        solve_dense_linear(&mut h_mat, &mut g_vec, n_vars)
+                    } else {
+                        used_sparse_ldlt = true;
+                        let mut g_vec = vec![0.0_f64; n_vars];
+                        let mut triplets: Vec<(usize, usize, f64)> =
+                            Vec::with_capacity(jac_rows.len() * 24 + n_vars);
+                        for (row, jrow) in jac_rows.iter().enumerate() {
+                            let rv = r_cur[row];
+                            let cols = &jrow.cols;
+                            for a in 0..cols.len() {
+                                let (ca, va) = cols[a];
+                                g_vec[ca] -= va * rv;
+                                triplets.push((ca, ca, va * va));
+                                for &(cb, vb) in &cols[(a + 1)..] {
+                                    triplets.push((ca, cb, va * vb));
+                                }
+                            }
+                        }
+                        for i in 0..n_vars {
+                            triplets.push((i, i, lambda));
+                        }
+                        let h_csc =
+                            crate::fem_direct::SparseSymCsc::from_triplets(n_vars, &triplets);
+                        crate::fem_direct::SparseLdltFactor::factorize(&h_csc)
+                            .ok()
+                            .and_then(|fac| {
+                                let mut sol = fac.solve(&g_vec);
+                                let ax = h_csc.matvec(&sol);
+                                let res: Vec<f64> =
+                                    g_vec.iter().zip(&ax).map(|(b, a)| b - a).collect();
+                                let corr = fac.solve(&res);
+                                for (s, c) in sol.iter_mut().zip(&corr) {
+                                    *s += *c;
+                                }
+                                sol.iter().all(|v| v.is_finite()).then_some(sol)
+                            })
+                    };
+
+                    let Some(dq) = dq_opt else {
+                        lambda = (lambda * 10.0).min(1e8);
+                        continue;
+                    };
+                    let max_dq = dq.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                    if max_dq < 1e-10 {
+                        break;
+                    }
+
+                    let mut dq_clamped = dq;
+                    for k in 0..n_free_cl {
+                        let w_norm = (dq_clamped[6 * k + 3].powi(2)
+                            + dq_clamped[6 * k + 4].powi(2)
+                            + dq_clamped[6 * k + 5].powi(2))
+                        .sqrt()
+                            / l_char_mm;
+                        if w_norm > 0.7 {
+                            let s = 0.7 / w_norm;
+                            dq_clamped[6 * k + 3] *= s;
+                            dq_clamped[6 * k + 4] *= s;
+                            dq_clamped[6 * k + 5] *= s;
+                        }
+                    }
+
+                    let poses_try = apply_tangent_step(&free_poses, &dq_clamped);
+                    let (r_try, _, _, _) = eval_cluster_residuals(&poses_try);
+                    let cost_try: f64 = r_try.iter().map(|v| v * v).sum();
+                    if cost_try.is_finite() && cost_try < cost_cur {
+                        free_poses = poses_try;
+                        lambda = (lambda * 0.3).max(1e-10);
+                    } else {
+                        lambda = (lambda * 5.0).min(1e8);
                     }
                 }
-
-                let poses_try = apply_tangent_step(&free_poses, &dq_clamped);
-                let (r_try, _, _, _) = eval_residuals(&poses_try);
-                let cost_try: f64 = r_try.iter().map(|v| v * v).sum();
-                if cost_try < cost_cur {
-                    free_poses = poses_try;
-                    lambda = (lambda * 0.3).max(1e-10);
-                } else {
-                    lambda = (lambda * 5.0).min(1e8);
-                }
             }
-        }
 
-        // 2b. Jacobian Rank-Based DOF, Redundancy & Separated Linear/Angular Conflict Diagnostics
-        let (_r_final_scaled, r_raw_final, is_ang_final, mate_spans) = eval_residuals(&free_poses);
-        let m_total = r_raw_final.len();
-        let jac_final = if m_total > 0 && n_vars > 0 {
-            compute_jacobian(&free_poses, m_total)
-        } else {
-            Vec::new()
-        };
-
-        let mut mate_residual_mm = 0.0_f64;
-        let mut mate_angular_residual_deg = 0.0_f64;
-        for row in 0..m_total {
-            let rv = r_raw_final[row];
-            if !rv.is_finite() {
-                if is_ang_final[row] {
-                    mate_angular_residual_deg = f64::INFINITY;
-                } else {
-                    mate_residual_mm = f64::INFINITY;
-                }
-            } else if is_ang_final[row] {
-                mate_angular_residual_deg = mate_angular_residual_deg.max(rv.abs().to_degrees());
+            let (_r_fin_scaled, r_raw_final, is_ang_final, mate_spans) =
+                eval_cluster_residuals(&free_poses);
+            let m_total = r_raw_final.len();
+            let jac_sparse = if m_total > 0 && n_vars > 0 {
+                compute_sparse_jacobian(&free_poses, &mate_spans)
             } else {
-                mate_residual_mm = mate_residual_mm.max(rv.abs());
-            }
-        }
+                Vec::new()
+            };
 
-        // Write solved SE(3) poses back into pos/rot maps (exact Rz*Ry*Rx Euler matching OCCT)
-        for (k, &cid) in free_ids.iter().enumerate() {
-            pos.insert(cid, free_poses[k].t);
-            rot.insert(cid, free_poses[k].q.to_euler_xyz_deg());
-        }
-
-        // Filter out strictly-zero inactive rows (e.g. LimitDistance inside valid window) for rank analysis
-        let mut active_row_indices: Vec<usize> = Vec::new();
-        if n_vars > 0 && !jac_final.is_empty() {
+            let mut mate_residual_mm = 0.0_f64;
+            let mut mate_angular_residual_deg = 0.0_f64;
             for row in 0..m_total {
-                let row_norm2: f64 = (0..n_vars)
-                    .map(|c| {
-                        let v = jac_final[row * n_vars + c];
-                        v * v
-                    })
-                    .sum();
-                if row_norm2 > 1e-12 {
+                let rv = r_raw_final[row];
+                if !rv.is_finite() {
+                    if is_ang_final[row] {
+                        mate_angular_residual_deg = f64::INFINITY;
+                    } else {
+                        mate_residual_mm = f64::INFINITY;
+                    }
+                } else if is_ang_final[row] {
+                    mate_angular_residual_deg =
+                        mate_angular_residual_deg.max(rv.abs().to_degrees());
+                } else {
+                    mate_residual_mm = mate_residual_mm.max(rv.abs());
+                }
+            }
+
+            let mut active_row_indices: Vec<usize> = Vec::new();
+            for (row, jrow) in jac_sparse.iter().enumerate() {
+                let rn2: f64 = jrow.cols.iter().map(|&(_, v)| v * v).sum();
+                if rn2 > 1e-12 {
                     active_row_indices.push(row);
                 }
             }
-        }
-        let (jac_rank, null_basis) = if n_vars > 0 && !active_row_indices.is_empty() {
-            dense_nullspace_subset(&jac_final, n_vars, &active_row_indices, 1e-6)
-        } else {
-            (0usize, Vec::new())
-        };
-        let total_remaining_dof = n_vars.saturating_sub(jac_rank) + unmated_free_dof;
 
-        // Per-mate status (Conflicting / Redundant / Satisfied) with separate mm & deg residuals
-        let mut mate_diagnostics = Vec::with_capacity(active_mates.len());
-        let mut basis_rows: Vec<usize> = Vec::new();
-        let mut basis_rank = 0usize;
+            let use_sparse_qr = n_vars > 120;
+            let (
+                jac_rank,
+                null_basis_opt,
+                mate_diagnostics,
+                cl_diags,
+                any_conflicting,
+                any_redundant,
+                dof_status,
+            ) = if !use_sparse_qr {
+                let mut jac_dense = vec![0.0_f64; m_total * n_vars];
+                for (row, jrow) in jac_sparse.iter().enumerate() {
+                    for &(c, v) in &jrow.cols {
+                        jac_dense[row * n_vars + c] = v;
+                    }
+                }
+                let (rk, nb) = if n_vars > 0 && !active_row_indices.is_empty() {
+                    dense_nullspace_subset(&jac_dense, n_vars, &active_row_indices, 1e-6)
+                } else {
+                    (0usize, Vec::new())
+                };
+                let mut basis_rows: Vec<usize> = Vec::new();
+                let mut basis_rank = 0usize;
+                let mut m_diags = Vec::with_capacity(cl.mates.len());
+                let mut c_diags = Vec::new();
+                let mut conf = false;
+                let mut red = false;
+                for (mi, &(orig_mate_idx, mate)) in cl.mates.iter().enumerate() {
+                    let (start, cnt) = mate_spans[mi];
+                    let (m_lin_mm, m_ang_deg, m_non_finite) =
+                        summarize_mate_span(&r_raw_final, &is_ang_final, start, cnt);
+                    let mate_active_rows: Vec<usize> = (start..start + cnt)
+                        .filter(|&row| {
+                            jac_sparse[row]
+                                .cols
+                                .iter()
+                                .map(|&(_, v)| v * v)
+                                .sum::<f64>()
+                                > 1e-12
+                        })
+                        .collect();
+                    let (ca_name, ca_fix) = comp_meta
+                        .get(&mate.comp_a)
+                        .map(|(n, f)| (n.as_str(), *f))
+                        .unwrap_or(("Komponente A", false));
+                    let (cb_name, cb_fix) = comp_meta
+                        .get(&mate.comp_b)
+                        .map(|(n, f)| (n.as_str(), *f))
+                        .unwrap_or(("Komponente B", false));
+                    let (status, severity, cause_de, suggestion_de) = if m_non_finite
+                        || m_lin_mm > 1e-2
+                        || m_ang_deg > 0.1
+                    {
+                        conf = true;
+                        c_diags.push(format!(
+                            "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
+                            mate.name, m_lin_mm, m_ang_deg
+                        ));
+                        format_mate_conflict(
+                            &mate.name, ca_name, ca_fix, cb_name, cb_fix, m_lin_mm, m_ang_deg,
+                        )
+                    } else if !mate_active_rows.is_empty() {
+                        let mut cand_rows = basis_rows.clone();
+                        cand_rows.extend_from_slice(&mate_active_rows);
+                        let prev_rk = basis_rank;
+                        let new_rk = matrix_rank_subset(&jac_dense, n_vars, &cand_rows, 1e-6);
+                        basis_rows = cand_rows;
+                        basis_rank = new_rk;
+                        if new_rk == prev_rk {
+                            red = true;
+                            c_diags.push(format!(
+                                        "Überbestimmt / Redundant: Verknüpfung '{}' fügt keine neuen unabhängigen Zwangsbedingungen hinzu",
+                                        mate.name
+                                    ));
+                            format_mate_redundant(&mate.name, ca_name, cb_name)
+                        } else {
+                            (
+                                MateStatus::Satisfied,
+                                "ok".into(),
+                                String::new(),
+                                String::new(),
+                            )
+                        }
+                    } else {
+                        (
+                            MateStatus::Satisfied,
+                            "ok".into(),
+                            String::new(),
+                            String::new(),
+                        )
+                    };
+                    m_diags.push(MateDiagnostic {
+                        mate_id: mate.id,
+                        mate_index: orig_mate_idx,
+                        name: mate.name.clone(),
+                        status,
+                        severity,
+                        cause_de,
+                        suggestion_de,
+                        residual_mm: m_lin_mm,
+                        angular_residual_deg: m_ang_deg,
+                    });
+                }
+                let d_null = nb.len();
+                let no_active = active_row_indices.is_empty();
+                let mut d_status = HashMap::with_capacity(n_free_cl);
+                for (k, &cid) in free_ids.iter().enumerate() {
+                    let st = if no_active {
+                        ComponentDofStatus::UnderConstrained(6)
+                    } else if d_null == 0 {
+                        ComponentDofStatus::FullyConstrained
+                    } else {
+                        let mut sub = vec![0.0_f64; 6 * d_null];
+                        for (j, vec_j) in nb.iter().enumerate() {
+                            for r in 0..6 {
+                                sub[r * d_null + j] = vec_j[6 * k + r];
+                            }
+                        }
+                        let cd = dense_rank(sub, 6, d_null, 1e-6);
+                        if cd == 0 {
+                            ComponentDofStatus::FullyConstrained
+                        } else {
+                            ComponentDofStatus::UnderConstrained(cd.min(6) as u8)
+                        }
+                    };
+                    d_status.insert(cid, st);
+                }
+                let nb_opt = if !no_active && !nb.is_empty() {
+                    Some((free_index.clone(), nb))
+                } else {
+                    None
+                };
+                (rk, nb_opt, m_diags, c_diags, conf, red, d_status)
+            } else {
+                let mut qr = SparseGivensQr::new(n_vars);
+                let mut m_diags = Vec::with_capacity(cl.mates.len());
+                let mut c_diags = Vec::new();
+                let mut conf = false;
+                let mut red = false;
+                for (mi, &(orig_mate_idx, mate)) in cl.mates.iter().enumerate() {
+                    let (start, cnt) = mate_spans[mi];
+                    let (m_lin_mm, m_ang_deg, m_non_finite) =
+                        summarize_mate_span(&r_raw_final, &is_ang_final, start, cnt);
+                    let mut any_active_row = false;
+                    let mut increased_rank = false;
+                    for jac_row in jac_sparse.iter().skip(start).take(cnt) {
+                        let rn2: f64 = jac_row.cols.iter().map(|&(_, v)| v * v).sum();
+                        if rn2 > 1e-12 {
+                            any_active_row = true;
+                            if qr.insert_row(jac_row.cols.clone(), 1e-6) {
+                                increased_rank = true;
+                            }
+                        }
+                    }
+                    let (ca_name, ca_fix) = comp_meta
+                        .get(&mate.comp_a)
+                        .map(|(n, f)| (n.as_str(), *f))
+                        .unwrap_or(("Komponente A", false));
+                    let (cb_name, cb_fix) = comp_meta
+                        .get(&mate.comp_b)
+                        .map(|(n, f)| (n.as_str(), *f))
+                        .unwrap_or(("Komponente B", false));
+                    let (status, severity, cause_de, suggestion_de) = if m_non_finite
+                        || m_lin_mm > 1e-2
+                        || m_ang_deg > 0.1
+                    {
+                        conf = true;
+                        c_diags.push(format!(
+                            "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
+                            mate.name, m_lin_mm, m_ang_deg
+                        ));
+                        format_mate_conflict(
+                            &mate.name, ca_name, ca_fix, cb_name, cb_fix, m_lin_mm, m_ang_deg,
+                        )
+                    } else if any_active_row && !increased_rank {
+                        red = true;
+                        c_diags.push(format!(
+                                    "Überbestimmt / Redundant: Verknüpfung '{}' fügt keine neuen unabhängigen Zwangsbedingungen hinzu",
+                                    mate.name
+                                ));
+                        format_mate_redundant(&mate.name, ca_name, cb_name)
+                    } else {
+                        (
+                            MateStatus::Satisfied,
+                            "ok".into(),
+                            String::new(),
+                            String::new(),
+                        )
+                    };
+                    m_diags.push(MateDiagnostic {
+                        mate_id: mate.id,
+                        mate_index: orig_mate_idx,
+                        name: mate.name.clone(),
+                        status,
+                        severity,
+                        cause_de,
+                        suggestion_de,
+                        residual_mm: m_lin_mm,
+                        angular_residual_deg: m_ang_deg,
+                    });
+                }
+                let rk = qr.rank;
+                let rem = n_vars.saturating_sub(rk);
+                let mut d_status = HashMap::with_capacity(n_free_cl);
+                let small_nb = if rem > 0 {
+                    qr.nullspace_basis_if_small(24)
+                } else {
+                    None
+                };
+                if rem == 0 {
+                    for &cid in free_ids {
+                        d_status.insert(cid, ComponentDofStatus::FullyConstrained);
+                    }
+                } else if let Some(ref nb) = small_nb {
+                    let d_null = nb.len();
+                    for (k, &cid) in free_ids.iter().enumerate() {
+                        let mut sub = vec![0.0_f64; 6 * d_null];
+                        for (j, vec_j) in nb.iter().enumerate() {
+                            for r in 0..6 {
+                                sub[r * d_null + j] = vec_j[6 * k + r];
+                            }
+                        }
+                        let cd = dense_rank(sub, 6, d_null, 1e-6);
+                        let st = if cd == 0 {
+                            ComponentDofStatus::FullyConstrained
+                        } else {
+                            ComponentDofStatus::UnderConstrained(cd.min(6) as u8)
+                        };
+                        d_status.insert(cid, st);
+                    }
+                } else {
+                    for (k, &cid) in free_ids.iter().enumerate() {
+                        let free_cols_in_comp =
+                            (0..6).filter(|&r| qr.rows[6 * k + r].is_empty()).count();
+                        let cd = free_cols_in_comp.min(rem).min(6);
+                        let st = if cd == 0 {
+                            ComponentDofStatus::FullyConstrained
+                        } else {
+                            ComponentDofStatus::UnderConstrained(cd as u8)
+                        };
+                        d_status.insert(cid, st);
+                    }
+                }
+                let nb_opt = small_nb.map(|nb| (free_index.clone(), nb));
+                (rk, nb_opt, m_diags, c_diags, conf, red, d_status)
+            };
+
+            ClusterOutput {
+                solved_poses: free_ids.iter().copied().zip(free_poses).collect(),
+                mate_diagnostics,
+                diagnostics: cl_diags,
+                dof_status,
+                null_basis: null_basis_opt,
+                remaining_dof: n_vars.saturating_sub(jac_rank),
+                mate_residual_mm,
+                mate_angular_residual_deg,
+                any_conflicting,
+                any_redundant,
+                used_sparse_ldlt,
+                used_sparse_qr: use_sparse_qr,
+            }
+        };
+
+        let cluster_outputs: Vec<ClusterOutput> = if clusters.len() >= 4 {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = clusters
+                    .iter()
+                    .map(|cl| s.spawn(|| solve_one_cluster(cl)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("kinematic cluster solver thread"))
+                    .collect()
+            })
+        } else {
+            clusters.iter().map(&solve_one_cluster).collect()
+        };
+
+        let cluster_count = clusters.len();
+        let mut total_remaining_dof = unmated_free_dof;
+        let mut mate_residual_mm = 0.0_f64;
+        let mut mate_angular_residual_deg = 0.0_f64;
         let mut any_conflicting = false;
         let mut any_redundant = false;
+        let mut used_sparse_ldlt = false;
+        let mut used_sparse_qr = false;
+        let mut mate_diagnostics: Vec<MateDiagnostic> = Vec::with_capacity(active_mates.len());
+        let mut dof_status: HashMap<ComponentId, ComponentDofStatus> =
+            HashMap::with_capacity(solved_comps.len());
+        let mut cluster_nullspaces: Vec<ClusterNullBasis> = Vec::new();
 
-        for (mi, &(orig_mate_idx, mate)) in active_mates.iter().enumerate() {
-            let (start, cnt) = mate_spans[mi];
-            let mut m_lin_mm = 0.0_f64;
-            let mut m_ang_deg = 0.0_f64;
-            let mut m_non_finite = false;
-            for idx in start..start + cnt {
-                let rv = r_raw_final[idx];
-                if !rv.is_finite() {
-                    m_non_finite = true;
-                    if is_ang_final[idx] {
-                        m_ang_deg = f64::INFINITY;
-                    } else {
-                        m_lin_mm = f64::INFINITY;
-                    }
-                } else if is_ang_final[idx] {
-                    m_ang_deg = m_ang_deg.max(rv.abs().to_degrees());
-                } else {
-                    m_lin_mm = m_lin_mm.max(rv.abs());
-                }
+        for cl_out in cluster_outputs {
+            total_remaining_dof += cl_out.remaining_dof;
+            mate_residual_mm = mate_residual_mm.max(cl_out.mate_residual_mm);
+            mate_angular_residual_deg =
+                mate_angular_residual_deg.max(cl_out.mate_angular_residual_deg);
+            any_conflicting |= cl_out.any_conflicting;
+            any_redundant |= cl_out.any_redundant;
+            used_sparse_ldlt |= cl_out.used_sparse_ldlt;
+            used_sparse_qr |= cl_out.used_sparse_qr;
+            for (cid, pose) in cl_out.solved_poses {
+                pos.insert(cid, pose.t);
+                rot.insert(cid, pose.q.to_euler_xyz_deg());
             }
-
-            let mut mate_active_rows = Vec::new();
-            for row in start..start + cnt {
-                let rn2: f64 = (0..n_vars)
-                    .map(|c| {
-                        let v = jac_final[row * n_vars + c];
-                        v * v
-                    })
-                    .sum();
-                if rn2 > 1e-12 {
-                    mate_active_rows.push(row);
-                }
+            diagnostics.extend(cl_out.diagnostics);
+            mate_diagnostics.extend(cl_out.mate_diagnostics);
+            dof_status.extend(cl_out.dof_status);
+            if let Some(nb) = cl_out.null_basis {
+                cluster_nullspaces.push(nb);
             }
+        }
 
-            let (comp_a_name, comp_a_fixed) = comp_meta
+        for &(orig_mate_idx, mate) in &fixed_only_mates {
+            let pa = fixed_poses[&mate.comp_a];
+            let pb = fixed_poses[&mate.comp_b];
+            let mut buf = MateResidualBuf::with_capacity(6);
+            eval_single_mate_residuals(mate, pa, pb, 50.0, None, &mut buf);
+            let (m_lin_mm, m_ang_deg, m_non_finite) =
+                summarize_mate_span(&buf.raw, &buf.is_ang, 0, buf.raw.len());
+            mate_residual_mm = mate_residual_mm.max(m_lin_mm);
+            mate_angular_residual_deg = mate_angular_residual_deg.max(m_ang_deg);
+            let (ca_name, _) = comp_meta
                 .get(&mate.comp_a)
-                .copied()
-                .unwrap_or(("Komponente A", false));
-            let (comp_b_name, comp_b_fixed) = comp_meta
+                .map(|(n, f)| (n.as_str(), *f))
+                .unwrap_or(("Komponente A", true));
+            let (cb_name, _) = comp_meta
                 .get(&mate.comp_b)
-                .copied()
-                .unwrap_or(("Komponente B", false));
-
-            let (status, severity, cause_de, suggestion_de) = if m_non_finite
-                || m_lin_mm > 1e-2
-                || m_ang_deg > 0.1
-            {
-                any_conflicting = true;
-                diagnostics.push(format!(
-                    "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
-                    mate.name, m_lin_mm, m_ang_deg
-                ));
-                let (cause, sugg) = if comp_a_fixed && comp_b_fixed {
-                    (
-                        format!(
-                            "Konflikt in Verknüpfung '{}': Beide Komponenten ('{}' und '{}') sind fixiert (Restfehler {:.3} mm / {:.2}°).",
-                            mate.name, comp_a_name, comp_b_name, m_lin_mm, m_ang_deg
-                        ),
-                        format!(
-                            "Fixierung von '{}' aufheben oder Zielwert der Verknüpfung '{}' anpassen.",
-                            comp_b_name, mate.name
-                        ),
-                    )
-                } else {
-                    (
-                        format!(
-                            "Konflikt in Verknüpfung '{}' ({} ↔ {}): Restfehler {:.3} mm / {:.2}° widerspricht bestehenden Verknüpfungen.",
-                            mate.name, comp_a_name, comp_b_name, m_lin_mm, m_ang_deg
-                        ),
-                        format!(
-                            "Zielwert der Verknüpfung '{}' prüfen oder eine konkurrierende Verknüpfung unterdrücken.",
-                            mate.name
-                        ),
-                    )
-                };
-                (MateStatus::Conflicting, "error".to_string(), cause, sugg)
-            } else if !mate_active_rows.is_empty() {
-                let mut candidate_rows = basis_rows.clone();
-                candidate_rows.extend_from_slice(&mate_active_rows);
-                let prev_rank = basis_rank;
-                let new_rank = matrix_rank_subset(&jac_final, n_vars, &candidate_rows, 1e-6);
-                basis_rows = candidate_rows;
-                basis_rank = new_rank;
-                if new_rank == prev_rank {
-                    any_redundant = true;
+                .map(|(n, f)| (n.as_str(), *f))
+                .unwrap_or(("Komponente B", true));
+            let (status, severity, cause_de, suggestion_de) =
+                if m_non_finite || m_lin_mm > 1e-2 || m_ang_deg > 0.1 {
+                    any_conflicting = true;
                     diagnostics.push(format!(
-                        "Überbestimmt / Redundant: Verknüpfung '{}' fügt keine neuen unabhängigen Zwangsbedingungen hinzu",
-                        mate.name
+                        "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
+                        mate.name, m_lin_mm, m_ang_deg
                     ));
-                    (
-                        MateStatus::Redundant,
-                        "warning".to_string(),
-                        format!(
-                            "Verknüpfung '{}' ({} ↔ {}) ist redundant / überbestimmt durch bereits definierte Verknüpfungen.",
-                            mate.name, comp_a_name, comp_b_name
-                        ),
-                        format!(
-                            "Verknüpfung '{}' unterdrücken oder entfernen, um Überbestimmung zu beseitigen.",
-                            mate.name
-                        ),
+                    format_mate_conflict(
+                        &mate.name, ca_name, true, cb_name, true, m_lin_mm, m_ang_deg,
                     )
                 } else {
                     (
                         MateStatus::Satisfied,
-                        "ok".to_string(),
+                        "ok".into(),
                         String::new(),
                         String::new(),
                     )
-                }
-            } else {
-                (
-                    MateStatus::Satisfied,
-                    "ok".to_string(),
-                    String::new(),
-                    String::new(),
-                )
-            };
-
+                };
             mate_diagnostics.push(MateDiagnostic {
                 mate_id: mate.id,
                 mate_index: orig_mate_idx,
@@ -2884,6 +3167,8 @@ impl AssemblyDocument {
             });
         }
 
+        mate_diagnostics.sort_by_key(|d| d.mate_index);
+
         let solve_status = if any_conflicting {
             AssemblySolveStatus::Inconsistent
         } else if any_redundant {
@@ -2894,74 +3179,64 @@ impl AssemblyDocument {
             AssemblySolveStatus::UnderConstrained
         };
 
-        // Per-component remaining DOF via projection of the global Jacobian right-nullspace
-        // ker(J) onto each component's 6 tangent coordinates: dim(pi_k(ker(J))) = rank(N_k).
-        // Unlike local 6-column block rank, this correctly detects floating/ungrounded rigid
-        // chains (e.g. two unfixed rigidly-mated parts each have 6 remaining DOF, not 0).
-        let mut dof_status = HashMap::new();
-        let d_null = null_basis.len();
-        let no_active_mate_rows = active_row_indices.is_empty();
         for c in solved_comps {
-            let st = if c.fixed {
-                ComponentDofStatus::Fixed
-            } else if let Some(&k) = free_index.get(&c.id) {
-                if no_active_mate_rows {
-                    ComponentDofStatus::UnderConstrained(6)
-                } else if d_null == 0 {
-                    ComponentDofStatus::FullyConstrained
-                } else {
-                    let mut sub = vec![0.0_f64; 6 * d_null];
-                    for (j, vec_j) in null_basis.iter().enumerate() {
-                        for r in 0..6 {
-                            sub[r * d_null + j] = vec_j[6 * k + r];
-                        }
-                    }
-                    let comp_dof = dense_rank(sub, 6, d_null, 1e-6);
-                    if comp_dof == 0 {
-                        ComponentDofStatus::FullyConstrained
-                    } else {
-                        ComponentDofStatus::UnderConstrained(comp_dof.min(6) as u8)
-                    }
-                }
-            } else {
-                ComponentDofStatus::UnderConstrained(6)
-            };
-            dof_status.insert(c.id, st);
-        }
-        // Populate top-level DOF entries for suppressed components and aggregated flexible sub-assemblies
-        for c in &self.components {
-            if let Some(child_ids) = flattened.flex_children.get(&c.id) {
-                let free_ks: Vec<usize> = child_ids
-                    .iter()
-                    .filter_map(|cid| free_index.get(cid).copied())
-                    .collect();
-                let unmated_child_dof = child_ids
-                    .iter()
-                    .filter(|cid| unmated_free_ids.contains(cid))
-                    .count()
-                    * 6;
-                let st = if free_ks.is_empty() && unmated_child_dof == 0 {
+            dof_status.entry(c.id).or_insert_with(|| {
+                if c.fixed {
                     ComponentDofStatus::Fixed
                 } else {
-                    let mated_sub_dof = if free_ks.is_empty() {
-                        0
-                    } else if no_active_mate_rows {
-                        free_ks.len() * 6
-                    } else if d_null == 0 {
-                        0
-                    } else {
-                        let rows = free_ks.len() * 6;
-                        let mut sub = vec![0.0_f64; rows * d_null];
-                        for (ci, &k) in free_ks.iter().enumerate() {
-                            for (j, vec_j) in null_basis.iter().enumerate() {
-                                for r in 0..6 {
-                                    sub[(ci * 6 + r) * d_null + j] = vec_j[6 * k + r];
+                    ComponentDofStatus::UnderConstrained(6)
+                }
+            });
+        }
+        for c in &self.components {
+            if let Some(child_ids) = flattened.flex_children.get(&c.id) {
+                let any_free_child = child_ids.iter().any(|cid| {
+                    !matches!(dof_status.get(cid), Some(ComponentDofStatus::Fixed) | None)
+                });
+                let st = if !any_free_child {
+                    ComponentDofStatus::Fixed
+                } else {
+                    let unmated_child_dof = child_ids
+                        .iter()
+                        .filter(|cid| unmated_free_ids.contains(cid))
+                        .count()
+                        * 6;
+                    let mut coupled_sub_dof = 0usize;
+                    let mut accounted: std::collections::HashSet<ComponentId> =
+                        std::collections::HashSet::new();
+                    for (cl_idx_map, nb) in &cluster_nullspaces {
+                        let ks: Vec<usize> = child_ids
+                            .iter()
+                            .filter_map(|cid| {
+                                cl_idx_map.get(cid).copied().inspect(|_| {
+                                    accounted.insert(*cid);
+                                })
+                            })
+                            .collect();
+                        if !ks.is_empty() && !nb.is_empty() {
+                            let d_null = nb.len();
+                            let rows = ks.len() * 6;
+                            let mut sub = vec![0.0_f64; rows * d_null];
+                            for (ci, &k) in ks.iter().enumerate() {
+                                for (j, vec_j) in nb.iter().enumerate() {
+                                    for r in 0..6 {
+                                        sub[(ci * 6 + r) * d_null + j] = vec_j[6 * k + r];
+                                    }
                                 }
                             }
+                            coupled_sub_dof += dense_rank(sub, rows, d_null, 1e-6);
                         }
-                        dense_rank(sub, rows, d_null, 1e-6)
-                    };
-                    let sub_dof = mated_sub_dof + unmated_child_dof;
+                    }
+                    for cid in child_ids {
+                        if !unmated_free_ids.contains(cid) && !accounted.contains(cid) {
+                            if let Some(ComponentDofStatus::UnderConstrained(d)) =
+                                dof_status.get(cid)
+                            {
+                                coupled_sub_dof += *d as usize;
+                            }
+                        }
+                    }
+                    let sub_dof = coupled_sub_dof + unmated_child_dof;
                     if sub_dof == 0 {
                         ComponentDofStatus::FullyConstrained
                     } else {
@@ -2988,6 +3263,9 @@ impl AssemblyDocument {
             mate_diagnostics,
             mate_residual_mm,
             mate_angular_residual_deg,
+            cluster_count,
+            used_sparse_ldlt,
+            used_sparse_qr,
         }
     }
 
@@ -3021,6 +3299,7 @@ impl AssemblyDocument {
             mate_diagnostics,
             mate_residual_mm,
             mate_angular_residual_deg,
+            ..
         } = self.solve_flattened_kinematics(&flattened, &mut diagnostics);
 
         // 3. Build local B-Rep solids (via thread-safe LRU cache) and apply solved + exploded transforms
@@ -3793,7 +4072,7 @@ impl AssemblyDocument {
             }
         }
 
-        // 4. Exact 3D AABB Pre-Filter & Branch-and-Bound Pairwise Collision Pruning
+        // 4. Exact 3D AABB Pre-Filter & Hierarchical BVH Broad-Phase + Branch-and-Bound Pruning
         struct PairCandidate {
             pair_idx: usize,
             i: usize,
@@ -3804,28 +4083,57 @@ impl AssemblyDocument {
         }
 
         let n_built = built.len();
-        let n_pairs = n_built.saturating_mul(n_built.saturating_sub(1)) / 2;
-        let mut pair_candidates = Vec::with_capacity(n_pairs);
-        let mut pair_idx = 0usize;
-        for i in 0..n_built {
-            for j in (i + 1)..n_built {
-                let (aabb_dist, pa, pb) = aabb_closest_points(
-                    built[i].bbox_min,
-                    built[i].bbox_max,
-                    built[j].bbox_min,
-                    built[j].bbox_max,
-                );
-                pair_candidates.push(PairCandidate {
-                    pair_idx,
-                    i,
-                    j,
-                    aabb_dist,
-                    pa,
-                    pb,
-                });
-                pair_idx += 1;
+        let mut pair_candidates: Vec<PairCandidate> = if n_built <= 32 {
+            let n_pairs = n_built.saturating_mul(n_built.saturating_sub(1)) / 2;
+            let mut v = Vec::with_capacity(n_pairs);
+            let mut pair_idx = 0usize;
+            for i in 0..n_built {
+                for j in (i + 1)..n_built {
+                    let (aabb_dist, pa, pb) = aabb_closest_points(
+                        built[i].bbox_min,
+                        built[i].bbox_max,
+                        built[j].bbox_min,
+                        built[j].bbox_max,
+                    );
+                    v.push(PairCandidate {
+                        pair_idx,
+                        i,
+                        j,
+                        aabb_dist,
+                        pa,
+                        pb,
+                    });
+                    pair_idx += 1;
+                }
             }
-        }
+            v
+        } else {
+            // Hierarchical 3D AABB BVH broad-phase avoids O(N^2) pair explosion on large assemblies.
+            let aabbs: Vec<([f64; 3], [f64; 3])> =
+                built.iter().map(|b| (b.bbox_min, b.bbox_max)).collect();
+            let bvh_pairs = query_assembly_broadphase_pairs(&aabbs, EXACT_CLEARANCE_RADIUS_MM);
+            bvh_pairs
+                .into_iter()
+                .enumerate()
+                .map(|(pair_idx, (i, j, _))| {
+                    let (aabb_dist, pa, pb) = aabb_closest_points(
+                        built[i].bbox_min,
+                        built[i].bbox_max,
+                        built[j].bbox_min,
+                        built[j].bbox_max,
+                    );
+                    PairCandidate {
+                        pair_idx,
+                        i,
+                        j,
+                        aabb_dist,
+                        pa,
+                        pb,
+                    }
+                })
+                .collect()
+        };
+        let n_pairs = pair_candidates.len();
 
         // Sort by ascending AABB lower-bound distance so closest pairs tighten
         // `best_min_clearance` first, maximizing branch-and-bound pruning on distant pairs.
@@ -4108,6 +4416,7 @@ impl AssemblyDocument {
             mate_diagnostics,
             mate_residual_mm,
             mate_angular_residual_deg,
+            ..
         } = self.solve_flattened_kinematics(&flattened, &mut diagnostics);
 
         #[derive(Clone)]
@@ -7756,6 +8065,522 @@ fn dense_nullspace_subset(
         basis.push(v);
     }
     (rank, basis)
+}
+
+struct MateResidualBuf {
+    scaled: Vec<f64>,
+    raw: Vec<f64>,
+    is_ang: Vec<bool>,
+}
+
+impl MateResidualBuf {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            scaled: Vec::with_capacity(cap),
+            raw: Vec::with_capacity(cap),
+            is_ang: Vec::with_capacity(cap),
+        }
+    }
+    fn clear(&mut self) {
+        self.scaled.clear();
+        self.raw.clear();
+        self.is_ang.clear();
+    }
+    fn lin(&mut self, v_mm: f64) {
+        self.scaled.push(v_mm);
+        self.raw.push(v_mm);
+        self.is_ang.push(false);
+    }
+    fn ang(&mut self, v_rad: f64, l_char_mm: f64) {
+        self.scaled.push(v_rad * l_char_mm);
+        self.raw.push(v_rad);
+        self.is_ang.push(true);
+    }
+}
+
+struct SparseJacRow {
+    cols: Vec<(usize, f64)>,
+}
+
+fn perturb_pose_tangent(base: Pose3D, local_d: usize, eps: f64, l_char_mm: f64) -> Pose3D {
+    let mut p = base;
+    if local_d < 3 {
+        p.t[local_d] += eps;
+    } else {
+        let mut w = [0.0_f64; 3];
+        w[local_d - 3] = eps / l_char_mm;
+        p.q = Quat::from_rotvec(w).mul(p.q).normalized();
+    }
+    p
+}
+
+fn eval_single_mate_residuals(
+    mate: &AssemblyMate,
+    pa_pose: Pose3D,
+    pb_pose: Pose3D,
+    l_char_mm: f64,
+    frozen_basis: Option<([f64; 3], [f64; 3])>,
+    buf: &mut MateResidualBuf,
+) {
+    let default_axis = mate_default_axis(&mate.kind);
+    let anc_a = mate
+        .anchor_a
+        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+    let anc_b = mate
+        .anchor_b
+        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+
+    let wa_p = v3_add(pa_pose.t, pa_pose.q.rot_vec(anc_a.origin_mm));
+    let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
+    let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+    let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
+    let (ua, va) = if let Some((u0, _)) = frozen_basis {
+        let d = v3_dot(u0, wa_n);
+        let u_proj = [
+            u0[0] - d * wa_n[0],
+            u0[1] - d * wa_n[1],
+            u0[2] - d * wa_n[2],
+        ];
+        let u_len = v3_dot(u_proj, u_proj).sqrt();
+        if u_len > 1e-8 {
+            let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len];
+            (u, v3_cross(wa_n, u))
+        } else {
+            ortho_basis(wa_n)
+        }
+    } else {
+        ortho_basis(wa_n)
+    };
+    let dp = v3_sub(wb_p, wa_p);
+
+    match &mate.kind {
+        MateKind::Rigid { offset_mm } => {
+            let target = v3_add(wa_p, pa_pose.q.rot_vec(*offset_mm));
+            let err_p = v3_sub(wb_p, target);
+            for &e in &err_p {
+                buf.lin(e);
+            }
+            let q_rel = pa_pose.q.conjugate().mul(pb_pose.q);
+            let rv = q_rel.to_rotvec();
+            for &r in &rv {
+                buf.ang(r, l_char_mm);
+            }
+        }
+        MateKind::Coincident { offset_mm, .. } => {
+            buf.lin(v3_dot(dp, wa_n) - *offset_mm);
+            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+            buf.ang(ea, l_char_mm);
+            buf.ang(eb, l_char_mm);
+        }
+        MateKind::Concentric { .. } => {
+            buf.lin(v3_dot(dp, ua));
+            buf.lin(v3_dot(dp, va));
+            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+            buf.ang(ea, l_char_mm);
+            buf.ang(eb, l_char_mm);
+        }
+        MateKind::Distance { distance_mm, .. } => {
+            buf.lin(v3_dot(dp, wa_n) - *distance_mm);
+        }
+        MateKind::Revolute {
+            axial_offset_mm, ..
+        } => {
+            buf.lin(v3_dot(dp, ua));
+            buf.lin(v3_dot(dp, va));
+            buf.lin(v3_dot(dp, wa_n) - *axial_offset_mm);
+            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+            buf.ang(ea, l_char_mm);
+            buf.ang(eb, l_char_mm);
+        }
+        MateKind::Slider { angle_deg, .. } => {
+            buf.lin(v3_dot(dp, ua));
+            buf.lin(v3_dot(dp, va));
+            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+            buf.ang(ea, l_char_mm);
+            buf.ang(eb, l_char_mm);
+            let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
+            buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()), l_char_mm);
+        }
+        MateKind::Parallel { .. } => {
+            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+            buf.ang(ea, l_char_mm);
+            buf.ang(eb, l_char_mm);
+        }
+        MateKind::Perpendicular { .. } => {
+            buf.ang(v3_dot(wa_n, wb_n).clamp(-1.0, 1.0).asin(), l_char_mm);
+        }
+        MateKind::Angle { angle_deg, .. } => {
+            let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
+            buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()), l_char_mm);
+        }
+        MateKind::LimitDistance { min_mm, max_mm, .. } => {
+            let (lo, hi) = if min_mm <= max_mm {
+                (*min_mm, *max_mm)
+            } else {
+                (*max_mm, *min_mm)
+            };
+            let rel = v3_dot(dp, wa_n);
+            if rel < lo {
+                buf.lin(rel - lo);
+            } else if rel > hi {
+                buf.lin(rel - hi);
+            } else {
+                buf.lin(0.0);
+            }
+        }
+        MateKind::GearRatio { ratio, .. } => {
+            let ta = shaft_spin_angle(pa_pose.q, anc_a.axis);
+            let tb = shaft_spin_angle(pb_pose.q, anc_b.axis);
+            buf.ang(wrap_rad(tb + ta * (*ratio)), l_char_mm);
+        }
+    }
+}
+
+fn summarize_mate_span(
+    r_raw: &[f64],
+    is_ang: &[bool],
+    start: usize,
+    cnt: usize,
+) -> (f64, f64, bool) {
+    let mut m_lin_mm = 0.0_f64;
+    let mut m_ang_deg = 0.0_f64;
+    let mut m_non_finite = false;
+    for idx in start..start + cnt {
+        let rv = r_raw[idx];
+        if !rv.is_finite() {
+            m_non_finite = true;
+            if is_ang[idx] {
+                m_ang_deg = f64::INFINITY;
+            } else {
+                m_lin_mm = f64::INFINITY;
+            }
+        } else if is_ang[idx] {
+            m_ang_deg = m_ang_deg.max(rv.abs().to_degrees());
+        } else {
+            m_lin_mm = m_lin_mm.max(rv.abs());
+        }
+    }
+    (m_lin_mm, m_ang_deg, m_non_finite)
+}
+
+fn format_mate_conflict(
+    mate_name: &str,
+    comp_a_name: &str,
+    comp_a_fixed: bool,
+    comp_b_name: &str,
+    comp_b_fixed: bool,
+    m_lin_mm: f64,
+    m_ang_deg: f64,
+) -> (MateStatus, String, String, String) {
+    let (cause, sugg) = if comp_a_fixed && comp_b_fixed {
+        (
+            format!(
+                "Konflikt in Verknüpfung '{mate_name}': Beide Komponenten ('{comp_a_name}' und '{comp_b_name}') sind fixiert (Restfehler {m_lin_mm:.3} mm / {m_ang_deg:.2}°)."
+            ),
+            format!(
+                "Fixierung von '{comp_b_name}' aufheben oder Zielwert der Verknüpfung '{mate_name}' anpassen."
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Konflikt in Verknüpfung '{mate_name}' ({comp_a_name} ↔ {comp_b_name}): Restfehler {m_lin_mm:.3} mm / {m_ang_deg:.2}° widerspricht bestehenden Verknüpfungen."
+            ),
+            format!(
+                "Zielwert der Verknüpfung '{mate_name}' prüfen oder eine konkurrierende Verknüpfung unterdrücken."
+            ),
+        )
+    };
+    (MateStatus::Conflicting, "error".to_string(), cause, sugg)
+}
+
+fn format_mate_redundant(
+    mate_name: &str,
+    comp_a_name: &str,
+    comp_b_name: &str,
+) -> (MateStatus, String, String, String) {
+    (
+        MateStatus::Redundant,
+        "warning".to_string(),
+        format!(
+            "Verknüpfung '{mate_name}' ({comp_a_name} ↔ {comp_b_name}) ist redundant / überbestimmt durch bereits definierte Verknüpfungen."
+        ),
+        format!(
+            "Verknüpfung '{mate_name}' unterdrücken oder entfernen, um Überbestimmung zu beseitigen."
+        ),
+    )
+}
+
+/// Incremental row-sparse Givens QR factorization for large kinematic clusters (`> 120` DOFs).
+struct SparseGivensQr {
+    n_cols: usize,
+    rows: Vec<Vec<(usize, f64)>>,
+    rank: usize,
+}
+
+impl SparseGivensQr {
+    fn new(n_cols: usize) -> Self {
+        Self {
+            n_cols,
+            rows: vec![Vec::new(); n_cols],
+            rank: 0,
+        }
+    }
+
+    fn insert_row(&mut self, mut row: Vec<(usize, f64)>, tol: f64) -> bool {
+        row.retain(|&(c, v)| c < self.n_cols && v.is_finite() && v.abs() > 1e-15);
+        row.sort_unstable_by_key(|&(c, _)| c);
+        while let Some(&(piv_col, x_piv)) = row.first() {
+            if x_piv.abs() <= tol {
+                row.remove(0);
+                continue;
+            }
+            if self.rows[piv_col].is_empty() {
+                self.rows[piv_col] = row;
+                self.rank += 1;
+                return true;
+            }
+            let r_piv = self.rows[piv_col][0].1;
+            let hyp = r_piv.hypot(x_piv);
+            if hyp <= 1e-18 {
+                row.remove(0);
+                continue;
+            }
+            let c = r_piv / hyp;
+            let s = x_piv / hyp;
+            let mut new_r = Vec::with_capacity(self.rows[piv_col].len() + row.len());
+            let mut new_x = Vec::with_capacity(self.rows[piv_col].len() + row.len());
+            let r_old = &self.rows[piv_col];
+            let mut ir = 0usize;
+            let mut ix = 0usize;
+            while ir < r_old.len() || ix < row.len() {
+                let (col, rv, xv) = match (r_old.get(ir), row.get(ix)) {
+                    (Some(&(cr, vr)), Some(&(cx, vx))) if cr == cx => {
+                        ir += 1;
+                        ix += 1;
+                        (cr, vr, vx)
+                    }
+                    (Some(&(cr, vr)), Some(&(cx, _))) if cr < cx => {
+                        ir += 1;
+                        (cr, vr, 0.0)
+                    }
+                    (Some(&(cr, vr)), None) => {
+                        ir += 1;
+                        (cr, vr, 0.0)
+                    }
+                    (_, Some(&(cx, vx))) => {
+                        ix += 1;
+                        (cx, 0.0, vx)
+                    }
+                    (None, None) => break,
+                };
+                if col == piv_col {
+                    new_r.push((col, hyp));
+                } else {
+                    let nr = c * rv + s * xv;
+                    let nx = -s * rv + c * xv;
+                    if nr.abs() > 1e-13 {
+                        new_r.push((col, nr));
+                    }
+                    if nx.abs() > 1e-13 {
+                        new_x.push((col, nx));
+                    }
+                }
+            }
+            self.rows[piv_col] = new_r;
+            row = new_x;
+        }
+        false
+    }
+
+    fn nullspace_basis_if_small(&self, max_dim: usize) -> Option<Vec<Vec<f64>>> {
+        let null_dim = self.n_cols.saturating_sub(self.rank);
+        if null_dim == 0 || null_dim > max_dim {
+            return None;
+        }
+        let free_cols: Vec<usize> = (0..self.n_cols)
+            .filter(|&c| self.rows[c].is_empty())
+            .collect();
+        if free_cols.len() != null_dim {
+            return None;
+        }
+        let mut basis = Vec::with_capacity(null_dim);
+        for &fc in &free_cols {
+            let mut v = vec![0.0_f64; self.n_cols];
+            v[fc] = 1.0;
+            for p in (0..self.n_cols).rev() {
+                if self.rows[p].is_empty() {
+                    continue;
+                }
+                let diag = self.rows[p][0].1;
+                if diag.abs() <= 1e-15 {
+                    continue;
+                }
+                let mut sum = 0.0_f64;
+                for &(col, val) in &self.rows[p][1..] {
+                    sum += val * v[col];
+                }
+                v[p] = -sum / diag;
+            }
+            basis.push(v);
+        }
+        Some(basis)
+    }
+}
+
+struct AssemblyBvhNode {
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    left: usize,
+    right: usize,
+    start: usize,
+    count: usize,
+}
+
+fn aabb_min_dist_sq(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> f64 {
+    let mut d2 = 0.0_f64;
+    for k in 0..3 {
+        let gap = if a_max[k] < b_min[k] {
+            b_min[k] - a_max[k]
+        } else if b_max[k] < a_min[k] {
+            a_min[k] - b_max[k]
+        } else {
+            0.0
+        };
+        d2 += gap * gap;
+    }
+    d2
+}
+
+/// Hierarchical 3D AABB BVH broad-phase query returning all component index pairs `(i, j, dist_mm)`
+/// (`i < j`) whose AABB minimum separation is `<= max_dist_mm` in `O(N log N + K)` time.
+pub fn query_assembly_broadphase_pairs(
+    aabbs: &[([f64; 3], [f64; 3])],
+    max_dist_mm: f64,
+) -> Vec<(usize, usize, f64)> {
+    let n = aabbs.len();
+    if n < 2 || !max_dist_mm.is_finite() || max_dist_mm < 0.0 {
+        return Vec::new();
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    let mut nodes: Vec<AssemblyBvhNode> = Vec::with_capacity(2 * n);
+
+    fn build_node(
+        aabbs: &[([f64; 3], [f64; 3])],
+        indices: &mut [usize],
+        nodes: &mut Vec<AssemblyBvhNode>,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        for &idx in &indices[start..end] {
+            let (mn, mx) = aabbs[idx];
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(mn[k]);
+                bmax[k] = bmax[k].max(mx[k]);
+                let c = 0.5 * (mn[k] + mx[k]);
+                cmin[k] = cmin[k].min(c);
+                cmax[k] = cmax[k].max(c);
+            }
+        }
+        let count = end - start;
+        let my_idx = nodes.len();
+        nodes.push(AssemblyBvhNode {
+            bmin,
+            bmax,
+            left: usize::MAX,
+            right: usize::MAX,
+            start,
+            count,
+        });
+        if count <= 4 {
+            return my_idx;
+        }
+        let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0
+        } else if ext[1] >= ext[2] {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        indices[start..end].select_nth_unstable_by(mid - start, |&ia, &ib| {
+            let ca = 0.5 * (aabbs[ia].0[axis] + aabbs[ia].1[axis]);
+            let cb = 0.5 * (aabbs[ib].0[axis] + aabbs[ib].1[axis]);
+            ca.total_cmp(&cb).then_with(|| ia.cmp(&ib))
+        });
+        let left = build_node(aabbs, indices, nodes, start, mid);
+        let right = build_node(aabbs, indices, nodes, mid, end);
+        nodes[my_idx].left = left;
+        nodes[my_idx].right = right;
+        my_idx
+    }
+
+    let root = build_node(aabbs, &mut indices, &mut nodes, 0, n);
+    let max_d2 = max_dist_mm * max_dist_mm + 1e-12;
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+
+    fn query_pair(
+        nodes: &[AssemblyBvhNode],
+        indices: &[usize],
+        aabbs: &[([f64; 3], [f64; 3])],
+        na: usize,
+        nb: usize,
+        max_d2: f64,
+        out: &mut Vec<(usize, usize, f64)>,
+    ) {
+        let a = &nodes[na];
+        let b = &nodes[nb];
+        if aabb_min_dist_sq(a.bmin, a.bmax, b.bmin, b.bmax) > max_d2 {
+            return;
+        }
+        let a_leaf = a.left == usize::MAX;
+        let b_leaf = b.left == usize::MAX;
+        if a_leaf && b_leaf {
+            if na == nb {
+                for p in a.start..(a.start + a.count) {
+                    let i = indices[p];
+                    for &j in &indices[(p + 1)..(a.start + a.count)] {
+                        let d2 = aabb_min_dist_sq(aabbs[i].0, aabbs[i].1, aabbs[j].0, aabbs[j].1);
+                        if d2 <= max_d2 {
+                            let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                            out.push((lo, hi, d2.sqrt()));
+                        }
+                    }
+                }
+            } else {
+                for &i in &indices[a.start..(a.start + a.count)] {
+                    for &j in &indices[b.start..(b.start + b.count)] {
+                        let d2 = aabb_min_dist_sq(aabbs[i].0, aabbs[i].1, aabbs[j].0, aabbs[j].1);
+                        if d2 <= max_d2 {
+                            let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                            out.push((lo, hi, d2.sqrt()));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if na == nb {
+            query_pair(nodes, indices, aabbs, a.left, a.left, max_d2, out);
+            query_pair(nodes, indices, aabbs, a.right, a.right, max_d2, out);
+            query_pair(nodes, indices, aabbs, a.left, a.right, max_d2, out);
+        } else if a_leaf || (!b_leaf && b.count > a.count) {
+            query_pair(nodes, indices, aabbs, na, b.left, max_d2, out);
+            query_pair(nodes, indices, aabbs, na, b.right, max_d2, out);
+        } else {
+            query_pair(nodes, indices, aabbs, a.left, nb, max_d2, out);
+            query_pair(nodes, indices, aabbs, a.right, nb, max_d2, out);
+        }
+    }
+
+    query_pair(&nodes, &indices, aabbs, root, root, max_d2, &mut pairs);
+    pairs.sort_unstable_by_key(|&(i, j, _)| (i, j));
+    pairs
 }
 
 pub fn bom_to_csv(bom: &[BomItem]) -> String {

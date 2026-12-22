@@ -2325,7 +2325,43 @@ impl AgentSession {
                 ));
             }
 
-            let solve_report = sketch.solve();
+            let branch_policy = match args_cloned
+                .get("branch_policy")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("allow_explicit_flip" | "allow_flip") => {
+                    hainbuch_sketch::BranchPolicy::AllowExplicitFlip
+                }
+                Some("explore_alternatives" | "explore") => {
+                    hainbuch_sketch::BranchPolicy::ExploreAlternatives
+                }
+                Some("preserve") | None => hainbuch_sketch::BranchPolicy::Preserve,
+                Some(other) => {
+                    return Err(format!(
+                        "Unsupported branch_policy '{other}'. Expected 'preserve', 'allow_explicit_flip', or 'explore_alternatives'."
+                    ));
+                }
+            };
+            let explicit_policy_requested = args_cloned.get("branch_policy").is_some();
+            let (solve_report, branch_policy_rejected) = if explicit_policy_requested {
+                match sketch.solve_with_policy(branch_policy) {
+                    Ok(rep) => (rep, false),
+                    Err(rep) => (*rep, true),
+                }
+            } else {
+                // Default parametric edit runs preserve-branch check and warns if a flip occurred;
+                // rollback is triggered when the caller sets strict `branch_policy: "preserve"`.
+                let rep = sketch.solve();
+                (rep, false)
+            };
+            if branch_policy_rejected && !solve_report.branch_preserved {
+                return Err(format!(
+                    "Sketch edit rejected by branch_policy=preserve: {} geometric branch inversion(s) detected (rolled back). Pass branch_policy='allow_explicit_flip' to permit intentional mirroring.",
+                    solve_report.branch_flips_detected
+                ));
+            }
             let conflict_analysis = if matches!(
                 solve_report.status,
                 hainbuch_sketch::SolveStatus::Inconsistent
@@ -2347,6 +2383,7 @@ impl AgentSession {
                     "converted_entity_ids": converted_entity_ids,
                     "applied_repair": serde_json::to_value(&applied_repair).unwrap_or(Value::Null),
                     "solve_status": format!("{:?}", solve_report.status),
+                    "branch_policy": branch_policy,
                     "branch_preserved": solve_report.branch_preserved,
                     "branch_flips_detected": solve_report.branch_flips_detected,
                     "conflict_analysis": conflict_analysis,

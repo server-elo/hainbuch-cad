@@ -283,6 +283,79 @@ impl DependencyGraph {
         out
     }
 
+    /// Returns all features affected by edits to `edited_ids` (including `edited_ids` themselves
+    /// and all transitive downstream children in the dependency graph).
+    pub fn affected_downstream(&self, edited_ids: &[FeatureId]) -> HashSet<FeatureId> {
+        let mut dirty = HashSet::new();
+        let mut stack: Vec<FeatureId> = Vec::with_capacity(edited_ids.len());
+        for &id in edited_ids {
+            if dirty.insert(id) {
+                stack.push(id);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for &ch in self.children_of(cur) {
+                if dirty.insert(ch) {
+                    stack.push(ch);
+                }
+            }
+        }
+        dirty
+    }
+
+    /// Detects any directed dependency cycles in the feature graph using deterministic 3-color DFS.
+    /// Returns an empty vector for valid acyclic DAGs; otherwise returns each detected cycle path.
+    pub fn detect_cycles(&self) -> Vec<Vec<FeatureId>> {
+        let mut all_nodes: Vec<FeatureId> = self
+            .parents
+            .keys()
+            .chain(self.children.keys())
+            .copied()
+            .collect();
+        all_nodes.sort_unstable();
+        all_nodes.dedup();
+
+        // 0 = unvisited, 1 = on current DFS stack, 2 = finished
+        let mut state: HashMap<FeatureId, u8> = HashMap::with_capacity(all_nodes.len());
+        let mut stack: Vec<FeatureId> = Vec::new();
+        let mut cycles: Vec<Vec<FeatureId>> = Vec::new();
+
+        fn dfs(
+            u: FeatureId,
+            graph: &DependencyGraph,
+            state: &mut HashMap<FeatureId, u8>,
+            stack: &mut Vec<FeatureId>,
+            cycles: &mut Vec<Vec<FeatureId>>,
+        ) {
+            state.insert(u, 1);
+            stack.push(u);
+            let mut nexts: Vec<FeatureId> = graph.children_of(u).to_vec();
+            nexts.sort_unstable();
+            for v in nexts {
+                match state.get(&v).copied().unwrap_or(0) {
+                    0 => dfs(v, graph, state, stack, cycles),
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == v) {
+                            let mut cyc = stack[pos..].to_vec();
+                            cyc.push(v);
+                            cycles.push(cyc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            stack.pop();
+            state.insert(u, 2);
+        }
+
+        for node in all_nodes {
+            if state.get(&node).copied().unwrap_or(0) == 0 {
+                dfs(node, self, &mut state, &mut stack, &mut cycles);
+            }
+        }
+        cycles
+    }
+
     /// Returns true if the feature creates a brand-new solid without needing an existing base body.
     pub fn creates_base_solid(kind: &FeatureKind) -> bool {
         match kind {
@@ -865,5 +938,35 @@ mod tests {
             DependencyGraph::can_move(&doc.features, hole_id, 3).is_err(),
             "moving suppressed intermediate Hole after EdgeFillet must remain blocked"
         );
+    }
+
+    #[test]
+    fn v17_6_dag_detects_cycles_and_computes_affected_downstream() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let dag = DependencyGraph::build(&doc.features);
+        assert!(
+            dag.detect_cycles().is_empty(),
+            "Valid parametric part DAG must have zero cycles"
+        );
+        let first_id = doc.features[0].id;
+        let downstream = dag.affected_downstream(&[first_id]);
+        assert!(downstream.contains(&first_id));
+        assert!(
+            downstream.len() >= 3,
+            "Editing base sketch must mark downstream solid features dirty, got {:?}",
+            downstream
+        );
+
+        // Inject synthetic A -> B -> C -> A cycle and verify deterministic detection
+        let mut cyclic = DependencyGraph::default();
+        cyclic.children.insert(10, vec![20]);
+        cyclic.children.insert(20, vec![30]);
+        cyclic.children.insert(30, vec![10]);
+        cyclic.parents.insert(10, vec![30]);
+        cyclic.parents.insert(20, vec![10]);
+        cyclic.parents.insert(30, vec![20]);
+        let cycles = cyclic.detect_cycles();
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0], vec![10, 20, 30, 10]);
     }
 }

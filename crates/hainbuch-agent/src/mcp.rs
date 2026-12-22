@@ -955,6 +955,11 @@ pub fn tool_definitions() -> Value {
                     "convert_face_id": { "type": "integer", "description": "Convert Entities: project all boundary edges of this 1-based 3D face ID into the sketch" },
                     "convert_construction": { "type": "boolean", "default": false },
                     "convert_fix_points": { "type": "boolean", "default": false },
+                    "branch_policy": {
+                        "type": "string",
+                        "enum": ["preserve", "allow_explicit_flip", "explore_alternatives"],
+                        "description": "Solution-branch preservation policy during sketch solve (preserve rejects accidental mirror flips and rolls back)"
+                    },
                     "dry_run": { "type": "boolean", "default": false },
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }

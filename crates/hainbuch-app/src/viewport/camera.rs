@@ -8,6 +8,33 @@ pub enum ProjectionMode {
     Orthographic,
 }
 
+/// Camera-relative floating-origin transform eliminating `f32` GPU jitter for large world
+/// coordinates (`> 1,000 mm`) by subtracting `origin_shift_mm` in `f64` before `f32` matrix upload.
+#[derive(Debug, Clone, Copy)]
+pub struct FloatingOriginFrame {
+    pub origin_shift_mm: [f64; 3],
+    pub view_proj_rel: Mat4,
+    pub eye_rel: Vec3,
+    pub active: bool,
+}
+
+impl FloatingOriginFrame {
+    /// Subtracts `origin_shift_mm` from a `f64` world point/translation before converting to `f32`.
+    pub fn shift_point_f64(&self, world_mm: [f64; 3]) -> Vec3 {
+        Vec3::new(
+            (world_mm[0] - self.origin_shift_mm[0]) as f32,
+            (world_mm[1] - self.origin_shift_mm[1]) as f32,
+            (world_mm[2] - self.origin_shift_mm[2]) as f32,
+        )
+    }
+
+    /// Projects a `f64` world-space point into clip space via the shifted floating-origin matrix.
+    pub fn project_world_f64(&self, world_mm: [f64; 3]) -> glam::Vec4 {
+        let p = self.shift_point_f64(world_mm);
+        self.view_proj_rel * glam::Vec4::new(p.x, p.y, p.z, 1.0)
+    }
+}
+
 impl ProjectionMode {
     pub fn short_label(self) -> &'static str {
         match self {
@@ -119,6 +146,49 @@ impl OrbitCamera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         self.proj_matrix(aspect) * self.view_matrix()
+    }
+
+    /// Builds a camera-relative floating-origin frame subtracting `origin_shift_mm` in `f64`
+    /// whenever the camera target exceeds `1,000 mm` from the world origin, eliminating `f32`
+    /// vertex/clip jitter on large factory-floor or multi-meter assemblies (`100,000+ mm`).
+    pub fn floating_origin_frame(&self, aspect: f32) -> FloatingOriginFrame {
+        let target_f64 = [
+            f64::from(self.target.x),
+            f64::from(self.target.y),
+            f64::from(self.target.z),
+        ];
+        let target_norm =
+            (target_f64[0].powi(2) + target_f64[1].powi(2) + target_f64[2].powi(2)).sqrt();
+        let active = target_norm > 1_000.0;
+        let origin_shift_mm = if active { target_f64 } else { [0.0; 3] };
+
+        let dist = f64::from(self.distance);
+        let yaw = f64::from(self.yaw);
+        let pitch = f64::from(self.pitch);
+        let cp = pitch.cos();
+        let offset_f64 = [
+            dist * cp * yaw.sin(),
+            dist * pitch.sin(),
+            dist * cp * yaw.cos(),
+        ];
+        let eye_rel = if active {
+            Vec3::new(
+                offset_f64[0] as f32,
+                offset_f64[1] as f32,
+                offset_f64[2] as f32,
+            )
+        } else {
+            self.eye()
+        };
+        let target_rel = if active { Vec3::ZERO } else { self.target };
+        let view_rel = Mat4::look_at_rh(eye_rel, target_rel, Vec3::Y);
+        let view_proj_rel = self.proj_matrix(aspect) * view_rel;
+        FloatingOriginFrame {
+            origin_shift_mm,
+            view_proj_rel,
+            eye_rel,
+            active,
+        }
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {

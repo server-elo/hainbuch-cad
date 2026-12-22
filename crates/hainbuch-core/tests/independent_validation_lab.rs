@@ -1213,3 +1213,151 @@ fn val13_v17_5_fem_3grid_gci_wall_brep_disproof_and_spec_sha256_integrity() {
     assert_eq!(wt_pass.status, WallThicknessStatus::Pass);
     assert!((wt_pass.min_thickness_mm - 2.0).abs() < 0.08);
 }
+
+/// 14. V17.6 Independent Analytical Validation:
+///     - A. Full 6-DOF static equilibrium (3D reaction force AND 3D reaction moment M = r x F) on a
+///       cantilever beam across both Voxel Hex8 and Gmsh Conformal Tet4
+///     - B. Non-circular independent 4-grid Richardson verification (predict from grids 1-3, validate on grid 4)
+///     - C. Sparse Assembly Kinematics exactness on a coupled >24-DOF 3D chain (RCM Sparse LDLT)
+#[test]
+fn val14_v17_6_fem_moment_equilibrium_4grid_and_sparse_assembly_exactness() {
+    use hainbuch_core::assembly::{AssemblyDocument, MateAxis, MateKind};
+    use hainbuch_core::fem::{
+        compute_richardson_gci, run_fem_analysis, AdaptiveConvergenceStep, FemStatus,
+    };
+    use hainbuch_core::PartDocument;
+
+    // A. Cantilever beam L=100, b=12, h=12 mm, fixed LeftX (x=0), transverse tip force F_y = -1000 N at RightX (x=100).
+    //    Analytical static equilibrium about centroid r0 = (50, 6, 6):
+    //      R_y = +1000 N; M_ext_z = (100 - 50) * (-1000) = -50,000 N*mm;
+    //      M_react_z = +50,000 N*mm (sum of M_react + M_ext = 0 to solver precision!).
+    let beam = BrepSolid::make_box([100.0, 12.0, 12.0], [0.0, 0.0, 0.0]).unwrap();
+    let mesh = beam.tessellate(0.5, 0.3);
+    let mp = beam.mass_properties();
+    let cfg_hex = FemConfig {
+        fixed_side: BoundarySide::LeftX,
+        load_side: BoundarySide::RightX,
+        force_n: [0.0, -1000.0, 0.0],
+        grid_resolution: 10,
+        mesher: FemMesherKind::VoxelHex8,
+        ..FemConfig::default()
+    };
+    let r_hex = run_fem_analysis(&beam, &mesh, &mp, &cfg_hex);
+    assert_eq!(r_hex.status, FemStatus::Valid);
+    assert!(
+        r_hex.equilibrium_error_rel < 1e-4,
+        "Hex8 force equilibrium err={}",
+        r_hex.equilibrium_error_rel
+    );
+    assert!(
+        r_hex.moment_equilibrium_error_rel < 1e-4,
+        "Hex8 3D moment equilibrium err={}",
+        r_hex.moment_equilibrium_error_rel
+    );
+    // Support reaction moment about centroid r0=(50,6,6): M_react_z = (0-50)*R_y + M_clamp = -50*1000 + 100*1000 = +50,000 N*mm!
+    assert!(
+        (r_hex.reaction_moment_n_mm[2] - 50_000.0).abs() < 2_500.0,
+        "Expected Hex8 M_react_z ≈ +50,000 N*mm about centroid, got {:?}",
+        r_hex.reaction_moment_n_mm
+    );
+
+    // Conformal Tet4 via Gmsh (mandatory when HAINBUCH_REQUIRE_GMSH=1)
+    if hainbuch_core::fem::find_gmsh_binary().is_some() {
+        let cfg_tet = FemConfig {
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -1000.0, 0.0],
+            grid_resolution: 10,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+            ..FemConfig::default()
+        };
+        let r_tet = run_fem_analysis(&beam, &mesh, &mp, &cfg_tet);
+        assert_eq!(r_tet.status, FemStatus::Valid);
+        assert!(r_tet.equilibrium_error_rel < 1e-4);
+        assert!(
+            r_tet.moment_equilibrium_error_rel < 1e-4,
+            "Tet4 3D moment equilibrium err={}",
+            r_tet.moment_equilibrium_error_rel
+        );
+    }
+
+    // B. Non-circular independent 4-grid verification:
+    //    Exact O(h^2) analytical sequence f(h) = 1.0 + 0.16 * h^2 at h = [4.0, 2.0, 1.0, 0.5]
+    let mk_step = |h: f64, u: f64, e: f64, n: usize| AdaptiveConvergenceStep {
+        grid_resolution: n,
+        num_elements: n * n * n,
+        num_dofs: n * n * n * 3,
+        characteristic_h_mm: Some(h),
+        max_displacement_mm: u,
+        strain_energy_mj: e,
+        max_von_mises_mpa: 100.0,
+        probe_von_mises_mpa: Vec::new(),
+        disp_delta_pct: None,
+        energy_delta_pct: None,
+        stress_delta_pct: None,
+        equilibrium_error_rel: 1e-6,
+        elapsed_ms: 1.0,
+    };
+    let steps_exact = vec![
+        mk_step(4.0, 1.0 + 0.16 * 16.0, 5.0 + 0.4 * 16.0, 4),
+        mk_step(2.0, 1.0 + 0.16 * 4.0, 5.0 + 0.4 * 4.0, 8),
+        mk_step(1.0, 1.0 + 0.16 * 1.0, 5.0 + 0.4 * 1.0, 16),
+        mk_step(0.5, 1.0 + 0.16 * 0.25, 5.0 + 0.4 * 0.25, 32),
+    ];
+    let gci4 = compute_richardson_gci(&steps_exact, FemMesherKind::ConformalTet10Gmsh)
+        .expect("4-grid GCI");
+    assert_eq!(gci4.fourth_grid_verified, Some(true));
+    assert!(
+        gci4.fourth_grid_relative_error_pct.unwrap() < 5.0,
+        "4th grid relative error against 3-grid limit should be tiny, got {:?}",
+        gci4.fourth_grid_relative_error_pct
+    );
+
+    // Divergent 4th grid MUST fail independent 4-grid check (`Some(false)`)!
+    let mut steps_bad = steps_exact.clone();
+    steps_bad[3].max_displacement_mm = 3.5;
+    let gci4_bad = compute_richardson_gci(&steps_bad, FemMesherKind::ConformalTet10Gmsh)
+        .expect("4-grid bad GCI");
+    assert_eq!(
+        gci4_bad.fourth_grid_verified,
+        Some(false),
+        "Wildly divergent 4th grid MUST NOT pass independent 4-grid verification"
+    );
+
+    // C. Sparse Assembly Kinematics exactness on a coupled 10-link (> 24 free DOFs -> RCM Sparse LDLT)
+    //    3D chain with alternating Rigid and Distance mates
+    let mut asm = AssemblyDocument::empty("Val14_SparseChain");
+    let dummy = PartDocument::empty("Seg");
+    let mut cids = Vec::new();
+    for i in 0..10usize {
+        cids.push(asm.add_part_component(
+            format!("Seg_{i}"),
+            "SEG",
+            dummy.clone(),
+            [i as f64 * 18.0, (i as f64) * 3.0, 0.0],
+            [0.0; 3],
+            i == 0,
+            [0.7, 0.7, 0.7],
+        ));
+    }
+    for i in 0..9usize {
+        let kind = if i % 2 == 0 {
+            MateKind::Rigid {
+                offset_mm: [20.0, 5.0, 0.0],
+            }
+        } else {
+            MateKind::Distance {
+                axis: MateAxis::X,
+                distance_mm: 20.0,
+            }
+        };
+        asm.add_mate(format!("M_{i}"), cids[i], cids[i + 1], kind);
+    }
+    let summary = asm.solve_kinematics_summary();
+    assert!(summary.used_sparse_ldlt);
+    assert!(
+        summary.mate_residual_mm < 1e-5,
+        "Sparse LDLT coupled chain residual too high: {}",
+        summary.mate_residual_mm
+    );
+}

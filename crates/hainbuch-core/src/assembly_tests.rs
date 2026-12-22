@@ -2814,3 +2814,139 @@ fn v17_5_assembly_reports_missing_step_unspecified_material_and_rejects_unknown_
         "Unknown material string in .hcasm JSON must be rejected explicitly"
     );
 }
+
+#[test]
+fn v17_6_sparse_assembly_solver_1000_mated_parts_and_bvh_broadphase_exactness() {
+    // 1. 1,000 mated components:
+    //    - 1 giant coupled serial chain of 60 rigid-mated parts (354 free DOFs -> exercises BOTH
+    //      RCM Sparse LDLT AND Row-Sparse Givens QR with 0 dense N×N allocation!)
+    //    - 235 independent 4-part mated clusters (940 components, 705 mates -> exercises parallel DSU!)
+    let mut asm = AssemblyDocument::empty("V17_6_Sparse_1000_Mated");
+    let dummy_part = PartDocument::empty("KinematicNode");
+
+    // 60-part serial chain anchored at component 0
+    let mut prev_id = asm.add_part_component(
+        "Chain_000",
+        "CH-0",
+        dummy_part.clone(),
+        [0.0, 0.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.6; 3],
+    );
+    for k in 1..60 {
+        let cur = asm.add_part_component(
+            format!("Chain_{k:03}"),
+            format!("CH-{k}"),
+            dummy_part.clone(),
+            // Intentionally perturb initial pose so the sparse LM solver must actually converge!
+            [(k as f64) * 20.0 + 1.5, 0.8, -0.5],
+            [2.0, -1.5, 1.0],
+            false,
+            [0.6; 3],
+        );
+        asm.add_mate(
+            format!("ChainRigid_{k}"),
+            prev_id,
+            cur,
+            MateKind::Rigid {
+                offset_mm: [20.0, 0.0, 0.0],
+            },
+        );
+        prev_id = cur;
+    }
+
+    // 235 independent 4-part clusters (each: 1 fixed anchor + 3 mated free parts = 940 components)
+    for cl in 0..235 {
+        let bx = (cl % 20) as f64 * 120.0;
+        let bz = (cl / 20) as f64 * 120.0 + 200.0;
+        let anc = asm.add_part_component(
+            format!("Cl_{cl}_A"),
+            "CL-A",
+            dummy_part.clone(),
+            [bx, 0.0, bz],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let mut p_prev = anc;
+        for step in 1..=3 {
+            let pid = asm.add_part_component(
+                format!("Cl_{cl}_P{step}"),
+                "CL-P",
+                dummy_part.clone(),
+                [bx + 0.5, (step as f64) * 15.0 - 1.2, bz + 0.4],
+                [1.0, 0.5, -1.0],
+                false,
+                [0.7; 3],
+            );
+            asm.add_mate(
+                format!("Cl_{cl}_M{step}"),
+                p_prev,
+                pid,
+                MateKind::Rigid {
+                    offset_mm: [0.0, 15.0, 0.0],
+                },
+            );
+            p_prev = pid;
+        }
+    }
+    assert_eq!(asm.components.len(), 1000);
+    assert_eq!(asm.mates.len(), 59 + 235 * 3);
+
+    let kin = asm.solve_kinematics_summary();
+    assert_eq!(kin.solve_status, AssemblySolveStatus::FullyConstrained);
+    assert_eq!(kin.total_remaining_dof, 0);
+    assert!(
+        kin.mate_residual_mm < 1e-4,
+        "1,000-part sparse kinematic residual too high: {}",
+        kin.mate_residual_mm
+    );
+    assert!(
+        kin.mate_angular_residual_deg < 1e-3,
+        "1,000-part sparse angular residual too high: {}",
+        kin.mate_angular_residual_deg
+    );
+    assert_eq!(kin.cluster_count, 236);
+    assert!(
+        kin.used_sparse_ldlt && kin.used_sparse_qr,
+        "60-part serial chain (354 DOFs) must activate both RCM Sparse LDLT and Sparse Givens QR"
+    );
+
+    // 2. Hierarchical 3D AABB BVH broad-phase MUST match brute-force O(N^2) pair set 100% identically
+    let mut rng: u64 = 0x1760_AABB_B440_1234;
+    let mut next_f = || -> f64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng as f64) / (u64::MAX as f64)
+    };
+    let mut aabbs = Vec::with_capacity(240);
+    for _ in 0..240 {
+        let cx = next_f() * 300.0;
+        let cy = next_f() * 300.0;
+        let cz = next_f() * 300.0;
+        let hx = 4.0 + next_f() * 12.0;
+        let hy = 4.0 + next_f() * 12.0;
+        let hz = 4.0 + next_f() * 12.0;
+        aabbs.push(([cx - hx, cy - hy, cz - hz], [cx + hx, cy + hy, cz + hz]));
+    }
+    let radius = 8.0_f64;
+    let bvh_pairs: Vec<(usize, usize)> = query_assembly_broadphase_pairs(&aabbs, radius)
+        .into_iter()
+        .map(|(i, j, _)| (i, j))
+        .collect();
+    let mut bf_pairs = Vec::new();
+    for i in 0..aabbs.len() {
+        for j in (i + 1)..aabbs.len() {
+            let (d, _, _) = aabb_closest_points(aabbs[i].0, aabbs[i].1, aabbs[j].0, aabbs[j].1);
+            if d <= radius + 1e-9 {
+                bf_pairs.push((i, j));
+            }
+        }
+    }
+    assert_eq!(
+        bvh_pairs, bf_pairs,
+        "Hierarchical AABB BVH broad-phase must match O(N^2) brute-force exactly"
+    );
+}

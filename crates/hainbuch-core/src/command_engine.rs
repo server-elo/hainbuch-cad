@@ -336,8 +336,7 @@ pub fn execute_domain_command_with_cache(
             None,
         )
     } else {
-        let existing: std::collections::HashSet<u64> =
-            cache.entries.iter().map(|e| e.chain_hash).collect();
+        let existing: std::collections::HashSet<u64> = cache.chain_hashes.iter().copied().collect();
         (
             candidate.rebuild_incremental(cache, opts.deflection_mm),
             Some(existing),
@@ -366,7 +365,14 @@ pub fn execute_domain_command_with_cache(
     let introduced_errors = !errors.is_empty() && errors.len() > prev_err_count;
     if introduced_errors && opts.auto_rollback_on_error && !opts.dry_run {
         if let Some(pre) = pre_cache_hashes {
-            cache.entries.retain(|e| pre.contains(&e.chain_hash));
+            let keep_len = cache
+                .chain_hashes
+                .iter()
+                .take_while(|h| pre.contains(h))
+                .count();
+            cache.chain_hashes.truncate(keep_len);
+            cache.entries.truncate(keep_len);
+            cache.final_artifacts = None;
         }
         return Err(CommandError::RebuildFailed(errors));
     }
