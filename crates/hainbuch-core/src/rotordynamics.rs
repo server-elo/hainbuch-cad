@@ -329,11 +329,16 @@ fn solve_positive_quartic_roots(c4: f64, c3: f64, c2: f64, c1: f64, c0: f64) -> 
     roots
 }
 
-/// Exact closed-form real roots of `a*x^3 + b*x^2 + c*x + d = 0` via depressed-cubic Cardano/trig.
+/// Exact closed-form real roots of `a*x^3 + b*x^2 + c*x + d = 0` via scaled depressed-cubic Cardano/trig.
 fn solve_real_cubic_roots(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
-    if a.abs() <= 1e-18 {
-        if b.abs() <= 1e-18 {
-            return if c.abs() > 1e-18 {
+    let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+    if !scale.is_finite() || scale <= 0.0 {
+        return Vec::new();
+    }
+    let (a, b, c, d) = (a / scale, b / scale, c / scale, d / scale);
+    if a.abs() <= 1e-15 {
+        if b.abs() <= 1e-15 {
+            return if c.abs() > 1e-15 {
                 vec![-d / c]
             } else {
                 Vec::new()
@@ -344,7 +349,15 @@ fn solve_real_cubic_roots(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
             Vec::new()
         } else {
             let sq = disc.sqrt();
-            vec![(-c - sq) / (2.0 * b), (-c + sq) / (2.0 * b)]
+            // Citardauq cancellation-free quadratic roots
+            let q = -0.5 * (c + if c >= 0.0 { sq } else { -sq });
+            if q.abs() > 1e-15 {
+                let mut out = vec![q / b, d / q];
+                out.sort_by(|x, y| x.total_cmp(y));
+                out
+            } else {
+                vec![(-c - sq) / (2.0 * b), (-c + sq) / (2.0 * b)]
+            }
         };
     }
     let p_a = b / a;
@@ -354,8 +367,9 @@ fn solve_real_cubic_roots(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
     let p = p_b - p_a * p_a / 3.0;
     let q = (2.0 * p_a * p_a * p_a) / 27.0 - (p_a * p_b) / 3.0 + p_c;
     let disc = (0.5 * q) * (0.5 * q) + (p / 3.0).powi(3);
+    let disc_scale = (0.25 * q * q + (p / 3.0).abs().powi(3)).max(1.0);
 
-    if disc > 1e-24 {
+    if disc > 1e-15 * disc_scale {
         let sq = disc.sqrt();
         let u = (-0.5 * q + sq).cbrt();
         let v = (-0.5 * q - sq).cbrt();
@@ -624,7 +638,8 @@ impl RotorSi {
         let c = self.k11 * self.k22 - self.k12 * self.k12;
 
         let mut omega_sq_roots = Vec::new();
-        if a.abs() < 1e-18 {
+        let ab_scale = b.abs().max(c.abs().sqrt()).max(1.0);
+        if a.abs() <= 1e-12 * ab_scale {
             if b.abs() > 1e-18 {
                 let x = c / b;
                 if x.is_finite() && x > 0.0 {
@@ -635,7 +650,26 @@ impl RotorSi {
             let disc = b * b - 4.0 * a * c;
             if disc >= 0.0 {
                 let sq = disc.sqrt();
-                for x in [(b - sq) / (2.0 * a), (b + sq) / (2.0 * a)] {
+                // Cancellation-free Citardauq quadratic formula (prevents catastrophic cancellation
+                // when I_p ≈ I_t and a = m * (I_t - I_p) is very small).
+                let (x1, x2) = if b >= 0.0 {
+                    let denom = b + sq;
+                    (
+                        if denom > 1e-30 { 2.0 * c / denom } else { 0.0 },
+                        denom / (2.0 * a),
+                    )
+                } else {
+                    let denom = b - sq;
+                    (
+                        denom / (2.0 * a),
+                        if denom.abs() > 1e-30 {
+                            2.0 * c / denom
+                        } else {
+                            0.0
+                        },
+                    )
+                };
+                for x in [x1, x2] {
                     if x.is_finite() && x > 0.0 {
                         omega_sq_roots.push(x);
                     }
@@ -685,6 +719,42 @@ impl RotorSi {
 
         let w = spin_omega;
         let w2 = w * w;
+
+        // In the strictly isotropic limit (alpha_k == 1), forward 1X unbalance ONLY excites the
+        // forward whirl subspace (q_y = -i q_x, theta_y = -i theta_x); solve the exact decoupled
+        // 2x2 complex forward-whirl system so an undamped backward critical speed never triggers
+        // a false singular resonance in the full 8x8 system.
+        if self.is_isotropic() {
+            let r00 = self.k11 - self.m * w2;
+            let r01 = self.k12;
+            let r11 = self.k22 - (self.it - self.ip) * w2;
+            let i00 = w * beta_c * self.k11;
+            let i01 = w * beta_c * self.k12;
+            let i11 = w * beta_c * self.k22;
+            // Complex determinant: det = (r00 + i i00)(r11 + i i11) - (r01 + i i01)^2
+            let dr = (r00 * r11 - i00 * i11) - (r01 * r01 - i01 * i01);
+            let di = (r00 * i11 + i00 * r11) - 2.0 * r01 * i01;
+            let det_sq = dr * dr + di * di;
+            let scale_sq = (r00.abs() + i00.abs() + self.k11) * (r11.abs() + i11.abs() + self.k22);
+            if !det_sq.is_finite() || det_sq <= (1e-11 * scale_sq).powi(2) {
+                return CoupledOrbitResult::SingularResonance;
+            }
+            // x_hat = (r11 + i i11) * (U * w^2) / (dr + i di)
+            let f_mag = unbalance_kg_m * w2;
+            let num_r = r11 * f_mag;
+            let num_i = i11 * f_mag;
+            let xr = (num_r * dr + num_i * di) / det_sq;
+            let xi = (num_i * dr - num_r * di) / det_sq;
+            let amp_m = xr.hypot(xi);
+            if !amp_m.is_finite() {
+                return CoupledOrbitResult::SingularResonance;
+            }
+            return CoupledOrbitResult::Elliptical {
+                major_um: amp_m * 1.0e6,
+                minor_um: amp_m * 1.0e6,
+                backward_whirl: false,
+            };
+        }
 
         // Real part: R = K - Omega^2 M
         let mut r_mat = [[0.0_f64; 4]; 4];
@@ -1086,11 +1156,15 @@ pub fn compute_campbell_diagram(
     let damped_mode1_forward_hz = operating_point.mode1_forward_hz * damp_root;
 
     let is_exact_undamped_1x_resonance = zeta <= 1e-9
-        && critical_speeds
-            .iter()
-            .any(|c| c.excitation_order == 1 && c.separation_from_operating_pct < 0.05);
+        && cfg.residual_unbalance_g_mm > 0.0
+        && critical_speeds.iter().any(|c| {
+            c.excitation_order == 1
+                && c.separation_from_operating_pct < 0.05
+                && (!rotor.is_isotropic() || c.whirl == WhirlDirection::Forward)
+        });
     let omega_op = 2.0 * PI * cfg.operating_rpm / 60.0;
-    let omega1_ref = 2.0 * PI * static_pt.mode1_forward_hz;
+    // Use true Mode-1 major-axis static natural frequency (immune to anisotropic mode-2 minor sorting)
+    let omega1_ref = rotor.solve_whirl_pair(0.0, 1.0).0;
     let u_kg_m = cfg.residual_unbalance_g_mm * 1.0e-6;
     let (
         orbit_singular_resonance,
@@ -1104,13 +1178,7 @@ pub fn compute_campbell_diagram(
         omega1_ref,
         is_exact_undamped_1x_resonance,
     ) {
-        CoupledOrbitResult::ZeroUnbalance => {
-            if is_exact_undamped_1x_resonance {
-                (true, None, None, false)
-            } else {
-                (false, Some(0.0), Some(0.0), false)
-            }
-        }
+        CoupledOrbitResult::ZeroUnbalance => (false, Some(0.0), Some(0.0), false),
         CoupledOrbitResult::SingularResonance => (true, None, None, false),
         CoupledOrbitResult::Elliptical {
             major_um,

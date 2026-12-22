@@ -1234,12 +1234,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let preset = flag_val(&args, "--preset").unwrap_or("quad");
-            let width: u64 = flag_val(&args, "--width")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(960);
-            let height: u64 = flag_val(&args, "--height")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(720);
+            let width: u64 = match parse_u64_flag(&args, "--width") {
+                Ok(v) => v.unwrap_or(960),
+                Err(e) => return print_result(&e),
+            };
+            let height: u64 = match parse_u64_flag(&args, "--height") {
+                Ok(v) => v.unwrap_or(720),
+                Err(e) => return print_result(&e),
+            };
             let ssaa = !has_flag(&args, "--no-ssaa");
             let annotate_ids = has_flag(&args, "--annotate-ids");
             match open_session(path, ws_root) {
@@ -1262,15 +1264,18 @@ fn main() -> ExitCode {
                 eprintln!("Usage: hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]");
                 return ExitCode::FAILURE;
             };
-            let stock_allow: f64 = flag_val(&args, "--stock-allow")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2.0);
-            let min_wall: f64 = flag_val(&args, "--min-wall")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1.5);
-            let min_fillet: f64 = flag_val(&args, "--min-fillet")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.5);
+            let stock_allow: f64 = match parse_f64_flag(&args, "--stock-allow") {
+                Ok(v) => v.unwrap_or(2.0),
+                Err(e) => return print_result(&e),
+            };
+            let min_wall: f64 = match parse_f64_flag(&args, "--min-wall") {
+                Ok(v) => v.unwrap_or(1.5),
+                Err(e) => return print_result(&e),
+            };
+            let min_fillet: f64 = match parse_f64_flag(&args, "--min-fillet") {
+                Ok(v) => v.unwrap_or(0.5),
+                Err(e) => return print_result(&e),
+            };
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_dfm_check",
@@ -1300,12 +1305,14 @@ fn main() -> ExitCode {
                 eprintln!("Usage: hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]");
                 return ExitCode::FAILURE;
             };
-            let modes: u64 = flag_val(&args, "--modes")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(4);
-            let res: u64 = flag_val(&args, "--res")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(8);
+            let modes: u64 = match parse_u64_flag(&args, "--modes") {
+                Ok(v) => v.unwrap_or(4),
+                Err(e) => return print_result(&e),
+            };
+            let res: u64 = match parse_u64_flag(&args, "--res") {
+                Ok(v) => v.unwrap_or(8),
+                Err(e) => return print_result(&e),
+            };
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_modal_analysis",
@@ -1325,12 +1332,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let controller = flag_val(&args, "--controller").unwrap_or("fanuc");
-            let stock_allow: f64 = flag_val(&args, "--stock-allow")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2.0);
-            let stepdown: f64 = flag_val(&args, "--stepdown")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(6.0);
+            let stock_allow: f64 = match parse_f64_flag(&args, "--stock-allow") {
+                Ok(v) => v.unwrap_or(2.0),
+                Err(e) => return print_result(&e),
+            };
+            let stepdown: f64 = match parse_f64_flag(&args, "--stepdown") {
+                Ok(v) => v.unwrap_or(6.0),
+                Err(e) => return print_result(&e),
+            };
             let mut cam_args = json!({
                 "controller": controller,
                 "stock_allowance_mm": stock_allow,
@@ -1372,18 +1381,22 @@ fn main() -> ExitCode {
                 eprintln!("Usage: hainbuch-cli fem <file.hcad|.hcproj>");
                 return ExitCode::FAILURE;
             };
-            let res: u64 = flag_val(&args, "--res")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(10);
-            let fx: f64 = flag_val(&args, "--fx")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
-            let fy: f64 = flag_val(&args, "--fy")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(-5000.0);
-            let fz: f64 = flag_val(&args, "--fz")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0.0);
+            let res: u64 = match parse_u64_flag(&args, "--res") {
+                Ok(v) => v.unwrap_or(10),
+                Err(e) => return print_result(&e),
+            };
+            let fx: f64 = match parse_f64_flag(&args, "--fx") {
+                Ok(v) => v.unwrap_or(0.0),
+                Err(e) => return print_result(&e),
+            };
+            let fy: f64 = match parse_f64_flag(&args, "--fy") {
+                Ok(v) => v.unwrap_or(-5000.0),
+                Err(e) => return print_result(&e),
+            };
+            let fz: f64 = match parse_f64_flag(&args, "--fz") {
+                Ok(v) => v.unwrap_or(0.0),
+                Err(e) => return print_result(&e),
+            };
             match open_session(path, ws_root) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_run_fem",
@@ -1452,35 +1465,47 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let mut de_args = json!({ "action": action });
-            if let Some(fstr) = flag_val(&args, "--face") {
-                if let Ok(fid) = fstr.parse::<u64>() {
-                    de_args["face_id"] = json!(fid);
-                }
+            match parse_u64_flag(&args, "--face") {
+                Ok(Some(fid)) => de_args["face_id"] = json!(fid),
+                Ok(None) => {}
+                Err(e) => return print_result(&e),
             }
             if let Some(fids_str) = flag_val(&args, "--faces") {
-                let ids: Vec<u64> = fids_str
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<u64>().ok())
-                    .collect();
+                let mut ids: Vec<u64> = Vec::new();
+                for tok in fids_str.split(',') {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    match t.parse::<u64>() {
+                        Ok(id) => ids.push(id),
+                        Err(_) => {
+                            return print_result(&ToolResult::err(
+                                format!("Invalid integer face ID '{t}' in --faces '{fids_str}'"),
+                                json!({ "flag": "--faces", "value": fids_str }),
+                            ));
+                        }
+                    }
+                }
                 de_args["face_ids"] = json!(ids);
             }
-            if let Some(off_str) = flag_val(&args, "--offset") {
-                if let Ok(off) = off_str.parse::<f64>() {
-                    de_args["offset_mm"] = json!(off);
-                }
+            match parse_f64_flag(&args, "--offset") {
+                Ok(Some(off)) => de_args["offset_mm"] = json!(off),
+                Ok(None) => {}
+                Err(e) => return print_result(&e),
             }
             if let Some(plane) = flag_val(&args, "--plane") {
                 de_args["plane"] = json!(plane);
             }
-            if let Some(poff_str) = flag_val(&args, "--plane-offset") {
-                if let Ok(poff) = poff_str.parse::<f64>() {
-                    de_args["plane_offset_mm"] = json!(poff);
-                }
+            match parse_f64_flag(&args, "--plane-offset") {
+                Ok(Some(poff)) => de_args["plane_offset_mm"] = json!(poff),
+                Ok(None) => {}
+                Err(e) => return print_result(&e),
             }
-            if let Some(ang_str) = flag_val(&args, "--angle") {
-                if let Ok(ang) = ang_str.parse::<f64>() {
-                    de_args["angle_deg"] = json!(ang);
-                }
+            match parse_f64_flag(&args, "--angle") {
+                Ok(Some(ang)) => de_args["angle_deg"] = json!(ang),
+                Ok(None) => {}
+                Err(e) => return print_result(&e),
             }
             if let Some(name) = flag_val(&args, "--name") {
                 de_args["name"] = json!(name);

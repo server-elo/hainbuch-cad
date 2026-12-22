@@ -348,6 +348,11 @@ pub struct SolveReport {
     pub conflicting_constraints: Vec<ConstraintId>,
     #[serde(default)]
     pub redundant_constraints: Vec<ConstraintId>,
+    /// True whenever non-finite (`NaN`/`Inf`) entity coordinates, constraint parameters, or
+    /// solver residuals were encountered (allows conflict analysis to report `NumericalFailure`
+    /// even when `max_residual` is capped for JSON serialization).
+    #[serde(default)]
+    pub has_non_finite: bool,
 }
 
 /// Explicit diagnostic classification distinguishing a mathematically proven minimal conflict
@@ -3998,7 +4003,7 @@ impl Sketch2D {
         let mut var_min: Vec<Option<f64>> = vec![None; n];
         for &idx in sys.var_map_rad.values() {
             if idx < n {
-                var_min[idx] = Some(0.05);
+                var_min[idx] = Some(1e-4);
             }
         }
         for &(rx_idx, ry_idx) in sys.var_map_ellipse.values() {
@@ -4209,10 +4214,12 @@ impl Sketch2D {
                 redundant_equations: 0,
                 conflicting_constraints: non_finite_constraints,
                 redundant_constraints: Vec::new(),
+                has_non_finite: true,
             };
         }
-        let has_other_validation_err = !validation_errors.is_empty()
-            && (has_invalid_non_primitive || invalid_primitives.is_empty());
+        let has_structural_validation_err = !validation_errors.is_empty()
+            || !invalid_primitives.is_empty()
+            || has_invalid_non_primitive;
 
         // Decompose the constraint graph into independent connected components of variables.
         let mut dsu = DisjointSet::new(n);
@@ -4264,6 +4271,9 @@ impl Sketch2D {
         let mut total_equations = 0usize;
         let mut max_res = 0.0_f64;
         let mut any_non_finite_residual = false;
+        let mut any_comp_inconsistent = false;
+        let mut any_comp_not_converged = false;
+        let mut any_comp_over_defined = false;
         let mut conflicting_constraints: Vec<ConstraintId> = non_finite_constraints;
         let mut redundant_constraints: Vec<ConstraintId> = Vec::new();
 
@@ -4829,12 +4839,18 @@ impl Sketch2D {
             } else {
                 SolveStatus::UnderDefined
             };
+            match comp_status {
+                SolveStatus::Inconsistent => any_comp_inconsistent = true,
+                SolveStatus::NotConverged => any_comp_not_converged = true,
+                SolveStatus::OverDefined => any_comp_over_defined = true,
+                SolveStatus::FullyDefined | SolveStatus::UnderDefined => {}
+            }
             // Transactional per-component rollback: NEVER leave a failed/inconsistent component
             // with corrupted intermediate or nudged coordinates! Healthy disjoint components still commit.
             if matches!(
                 comp_status,
                 SolveStatus::Inconsistent | SolveStatus::NotConverged
-            ) || has_other_validation_err
+            ) || has_structural_validation_err
             {
                 for (k, &g) in vars.iter().enumerate() {
                     x_vec[g] = x_comp_init[k];
@@ -4849,6 +4865,40 @@ impl Sketch2D {
         if !const_compiled.is_empty() {
             let (r_const, owners_const) = sys.residuals_subset(&x_vec, &const_compiled);
             total_equations += r_const.len();
+            let eval_slot_const = |slot: &PSlot| -> [f64; 2] {
+                match *slot {
+                    PSlot::Fixed(v) => v,
+                    PSlot::Var(i) => [x_vec[i], x_vec[i + 1]],
+                }
+            };
+            let seg_degenerate_const = |a: &PSlot, b: &PSlot| -> bool {
+                let pa = eval_slot_const(a);
+                let pb = eval_slot_const(b);
+                (pb[0] - pa[0]).hypot(pb[1] - pa[1]) < 1e-7
+            };
+            let mut const_inconsistent = false;
+            for &c_idx in &const_compiled {
+                let c_item = &sys.compiled[c_idx];
+                let bad = match &c_item.kind {
+                    CC::Parallel { p0, p1, q0, q1 }
+                    | CC::Perpendicular { p0, p1, q0, q1 }
+                    | CC::Angle { p0, p1, q0, q1, .. } => {
+                        seg_degenerate_const(p0, p1) || seg_degenerate_const(q0, q1)
+                    }
+                    CC::Symmetric { q0, q1, .. } => seg_degenerate_const(q0, q1),
+                    CC::TangentLineCircle { p0, p1, .. } => seg_degenerate_const(p0, p1),
+                    _ => false,
+                };
+                if bad {
+                    const_inconsistent = true;
+                    max_res = max_res.max(1.0);
+                    if let Some(cid) = c_item.id {
+                        if !conflicting_constraints.contains(&cid) {
+                            conflicting_constraints.push(cid);
+                        }
+                    }
+                }
+            }
             for (&val, &owner) in r_const.iter().zip(owners_const.iter()) {
                 if !val.is_finite() {
                     any_non_finite_residual = true;
@@ -4865,10 +4915,20 @@ impl Sketch2D {
                     if !redundant_constraints.contains(&cid) {
                         redundant_constraints.push(cid);
                     }
-                    if val.abs() > tol && !conflicting_constraints.contains(&cid) {
-                        conflicting_constraints.push(cid);
+                    if val.abs() > tol {
+                        const_inconsistent = true;
+                        if !conflicting_constraints.contains(&cid) {
+                            conflicting_constraints.push(cid);
+                        }
                     }
+                } else if val.abs() > tol {
+                    const_inconsistent = true;
                 }
+            }
+            if const_inconsistent {
+                any_comp_inconsistent = true;
+            } else if !r_const.is_empty() {
+                any_comp_over_defined = true;
             }
         }
 
@@ -4884,7 +4944,7 @@ impl Sketch2D {
                         | SolveStatus::OverDefined
                 )
         };
-        if n > 0 && !any_non_finite_residual && !has_other_validation_err {
+        if n > 0 && !any_non_finite_residual && !has_structural_validation_err {
             for ent in &mut self.entities {
                 match ent {
                     SketchEntity::Point { id, x, y, .. } => {
@@ -4905,7 +4965,7 @@ impl Sketch2D {
                                 && x_vec[idx].is_finite()
                                 && x_vec[idx] <= MAX_SKETCH_DIM_MM
                             {
-                                *radius = x_vec[idx].clamp(0.05, MAX_SKETCH_DIM_MM);
+                                *radius = x_vec[idx].clamp(1e-4, MAX_SKETCH_DIM_MM);
                             }
                         }
                     }
@@ -4935,19 +4995,19 @@ impl Sketch2D {
         let dof = (n as i32) - (rank as i32);
         let redundant_equations = m.saturating_sub(rank);
 
+        // Aggregate per-component status strictly so a disjoint OverDefined component + a disjoint
+        // NotConverged component can NEVER be conflated into Inconsistent.
         let status = if any_non_finite_residual {
             max_res = max_res.max(1e9);
             SolveStatus::NotConverged
-        } else if !invalid_primitives.is_empty() || has_other_validation_err {
-            max_res = max_res.max(1.0);
-            SolveStatus::Inconsistent
-        } else if max_res > tol {
-            if redundant_equations > 0 {
-                SolveStatus::Inconsistent
-            } else {
-                SolveStatus::NotConverged
+        } else if has_structural_validation_err || any_comp_inconsistent {
+            if has_structural_validation_err {
+                max_res = max_res.max(1.0);
             }
-        } else if redundant_equations > 0 {
+            SolveStatus::Inconsistent
+        } else if any_comp_not_converged {
+            SolveStatus::NotConverged
+        } else if any_comp_over_defined || redundant_equations > 0 {
             SolveStatus::OverDefined
         } else if dof == 0 {
             SolveStatus::FullyDefined
@@ -5078,6 +5138,7 @@ impl Sketch2D {
             redundant_equations,
             conflicting_constraints,
             redundant_constraints,
+            has_non_finite: any_non_finite_residual,
         }
     }
 
@@ -5266,7 +5327,7 @@ impl Sketch2D {
         }
         let mut base = self.clone();
         let base_report = base.solve();
-        if !base_report.max_residual.is_finite() {
+        if base_report.has_non_finite || !base_report.max_residual.is_finite() {
             return ConflictAnalysis::NumericalFailure;
         }
         if matches!(
@@ -5284,6 +5345,22 @@ impl Sketch2D {
             let mut suspected = base_report.conflicting_constraints;
             suspected.sort_unstable();
             return ConflictAnalysis::SuspectedConflict(suspected);
+        }
+
+        // Guard against entity-level invalidity (e.g. degenerate zero-width Rectangle/Slot or
+        // duplicate EntityId): if removing ALL constraints still leaves the sketch Inconsistent,
+        // the conflict is NOT a constraint MUS and must NEVER return `VerifiedMinimalCore(vec![])`.
+        let mut entity_only = self.clone();
+        entity_only.constraints.clear();
+        let entity_rep = entity_only.solve();
+        if entity_rep.has_non_finite || !entity_rep.max_residual.is_finite() {
+            return ConflictAnalysis::NumericalFailure;
+        }
+        if matches!(
+            entity_rep.status,
+            SolveStatus::Inconsistent | SolveStatus::NotConverged
+        ) {
+            return ConflictAnalysis::SuspectedConflict(Vec::new());
         }
 
         // Order deletion attempts with non-conflicting constraints FIRST so healthy geometry
@@ -5316,7 +5393,7 @@ impl Sketch2D {
             }
             probes += 1;
             let rep = trial.solve();
-            if !rep.max_residual.is_finite() {
+            if rep.has_non_finite || !rep.max_residual.is_finite() {
                 saw_numerical_ambiguity = true;
                 continue;
             }
@@ -5334,7 +5411,7 @@ impl Sketch2D {
         core.sort_unstable();
         if budget_exceeded {
             ConflictAnalysis::BudgetExceeded(core)
-        } else if saw_numerical_ambiguity {
+        } else if saw_numerical_ambiguity || core.is_empty() {
             ConflictAnalysis::SuspectedConflict(core)
         } else {
             ConflictAnalysis::VerifiedMinimalCore(core)

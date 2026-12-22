@@ -271,6 +271,11 @@ impl DocumentController {
         hainbuch_core::command_engine::CommandReceipt,
         hainbuch_core::command_engine::CommandError,
     > {
+        // Flush any open interactive preview transaction BEFORE mutating `self.doc` so
+        // `push_undo_snapshot_labeled` never triggers a redundant post-mutation OCCT rebuild.
+        if !opts.dry_run && self.active_tx.is_some() {
+            self.commit_transaction();
+        }
         let pre_snapshot = self.doc.clone();
         let (receipt, out) = hainbuch_core::command_engine::execute_domain_command_with_cache(
             &mut self.doc,
@@ -445,6 +450,7 @@ impl DocumentController {
             return 0;
         }
         let mut undone = 0usize;
+        let mut popped_committed = 0usize;
         if self.has_modified_transaction() {
             self.rollback_transaction();
             undone += 1;
@@ -461,11 +467,12 @@ impl DocumentController {
                 self.doc = prev;
                 self.dirty = true;
                 undone += 1;
+                popped_committed += 1;
             } else {
                 break;
             }
         }
-        if undone > 0 {
+        if popped_committed > 0 {
             self.rebuild();
         }
         undone
@@ -530,9 +537,9 @@ impl DocumentController {
 
     /// Durable autosave to an explicit target path (records `Saved` or `Failed` visibly, never silently ignored).
     pub fn flush_autosave_to(&mut self, path: &std::path::Path) -> Result<(), String> {
-        self.autosave_dirty_since = None;
         match autosave::save_autosave_to(&self.doc, path) {
             Ok(()) => {
+                self.autosave_dirty_since = None;
                 self.autosave_count += 1;
                 self.autosave_status = AutosaveStatus::Saved {
                     saved_count: self.autosave_count,
@@ -540,6 +547,7 @@ impl DocumentController {
                 Ok(())
             }
             Err(err) => {
+                self.autosave_dirty_since = None;
                 self.autosave_status = AutosaveStatus::Failed(err.clone());
                 Err(err)
             }

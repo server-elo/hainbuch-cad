@@ -148,6 +148,8 @@ pub struct EngineeringScenario {
     pub manufacturer_max_rpm: Option<Rpm>,
     pub delta_temp_k: TemperatureDeltaK,
     pub axial_draw_force: ForceN,
+    #[serde(default = "default_scenario_cone_half_angle_deg")]
+    pub cone_half_angle_deg: f64,
     pub cutting_torque: TorqueNm,
     pub axial_cutting_force: ForceN,
     pub workpiece_od: LengthMm,
@@ -167,6 +169,10 @@ fn default_scenario_friction_uncertainty_pct() -> f64 {
     15.0
 }
 
+fn default_scenario_cone_half_angle_deg() -> f64 {
+    15.0
+}
+
 impl Default for EngineeringScenario {
     fn default() -> Self {
         Self {
@@ -174,6 +180,7 @@ impl Default for EngineeringScenario {
             manufacturer_max_rpm: Some(Rpm(8_000.0)),
             delta_temp_k: TemperatureDeltaK(15.0),
             axial_draw_force: ForceN(42_000.0),
+            cone_half_angle_deg: default_scenario_cone_half_angle_deg(),
             cutting_torque: TorqueNm(110.0),
             axial_cutting_force: ForceN(2_000.0),
             workpiece_od: LengthMm(40.0),
@@ -227,6 +234,7 @@ pub fn evaluate_coupled_engineering_envelope(
     ccfg.workpiece_material = scenario.workpiece_material;
     ccfg.workpiece_friction_mu = scenario.workpiece_friction_mu;
     ccfg.friction_uncertainty_pct = scenario.friction_uncertainty_pct;
+    ccfg.cone_half_angle_deg = scenario.cone_half_angle_deg;
     ccfg.delta_temp_c = scenario.delta_temp_k.0;
     ccfg.operating_rpm = scenario.operating_rpm.0;
     ccfg.manufacturer_max_rpm = scenario.manufacturer_max_rpm.map(|r| r.0);

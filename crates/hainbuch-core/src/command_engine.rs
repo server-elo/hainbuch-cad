@@ -307,6 +307,20 @@ pub fn execute_domain_command_with_cache(
     }
 
     let before_doc_hash = ContentHash::from_json(doc);
+    // Measure pre-edit error baseline on a scratch cache only when `auto_rollback_on_error` is
+    // enabled on a non-dry-run edit, so users are NEVER locked out of fixing/deleting broken
+    // features on a part that already has 2+ pre-existing errors!
+    let prev_err_count = if opts.auto_rollback_on_error && !opts.dry_run {
+        let mut base_cache = RebuildCache::default();
+        let base_build = doc.rebuild_incremental(&mut base_cache, opts.deflection_mm);
+        base_build
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    } else {
+        0
+    };
     let mut candidate = doc.clone();
 
     let summary = apply_single_command(&mut candidate, cmd)?;
@@ -347,7 +361,10 @@ pub fn execute_domain_command_with_cache(
         .map(|d| format!("[{:?}/{:?}] {}", d.severity, d.code, d.message))
         .collect();
 
-    if !errors.is_empty() && opts.auto_rollback_on_error {
+    // Roll back ONLY on non-dry-run edits that introduce NEW errors (or keep >= 1 error when the
+    // part previously had 0 errors), and return an inspectable dry-run `CommandReceipt` when `opts.dry_run`.
+    let introduced_errors = !errors.is_empty() && errors.len() > prev_err_count;
+    if introduced_errors && opts.auto_rollback_on_error && !opts.dry_run {
         if let Some(pre) = pre_cache_hashes {
             cache.entries.retain(|e| pre.contains(&e.chain_hash));
         }

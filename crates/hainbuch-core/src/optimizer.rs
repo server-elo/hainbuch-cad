@@ -235,6 +235,12 @@ pub fn apply_auto_balance_hole(
         cfg.target_grade,
     )?;
 
+    if !before.balancing_g_mm_s.is_finite() || !before.dynamic_g_mm_s.is_finite() {
+        return Err(CoreError::InvalidDocument(
+            "Unwucht-Ausgangszustand enthält nicht-endliche G-Werte — Auto-Auswuchten abgebrochen."
+                .into(),
+        ));
+    }
     let before_eff_g = before.balancing_g_mm_s.max(before.dynamic_g_mm_s);
     let target_g = cfg.target_grade.max_mm_s();
     if before_eff_g <= target_g + 1.0e-9 {
@@ -314,11 +320,19 @@ pub fn apply_auto_balance_hole(
     }
 
     let base_inertia = base_solid.inertia_tensor();
-    let (u_stat_before, c_before) =
-        extract_unbalance_vectors(mp_before, &base_inertia, density, cfg.axis);
+    let Some((u_stat_before, c_before)) =
+        extract_unbalance_vectors(mp_before, &base_inertia, density, cfg.axis)
+    else {
+        return Err(CoreError::InvalidDocument(
+            "Trägheitstensor des Ausgangskörpers ist ungültig — dynamisches Auswuchten nicht möglich."
+                .into(),
+        ));
+    };
     let u_before_g_mm = mass_g_before * e_mm;
 
-    let candidate_fracs: [f64; 8] = [0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.44, 0.38];
+    let candidate_fracs: [f64; 11] = [
+        0.88, 0.84, 0.81, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.44, 0.38,
+    ];
     let mut best: Option<BalanceCandidate> = None;
 
     // ------------------------------------------------------------------------
@@ -703,7 +717,7 @@ pub fn apply_auto_balance_hole(
                 // Split max depth per end safely so opposing holes never meet in the middle
                 let two_plane_max_depth =
                     max_depth.min(((axial_span - wall_margin) * 0.5).max(1.0));
-                let two_plane_fracs: [f64; 6] = [0.78, 0.70, 0.62, 0.54, 0.46, 0.40];
+                let two_plane_fracs: [f64; 8] = [0.86, 0.82, 0.78, 0.70, 0.62, 0.54, 0.46, 0.40];
 
                 for &frac in &two_plane_fracs {
                     let r_min = (wall_margin + 0.5 * min_possible_dia).min(r_outer * 0.5);
@@ -752,10 +766,16 @@ pub fn apply_auto_balance_hole(
                     let plane2 = PlaneRef::new(raw_plane2.base, raw_plane2.offset_mm + shift2);
                     let air1 = (e1 - shift1).max(0.0);
                     let air2 = (e2 - shift2).max(0.0);
-                    let max_d1 =
-                        two_plane_max_depth.min((x1_end - shift1 - wall_margin - 0.25).max(0.0));
-                    let max_d2 =
-                        two_plane_max_depth.min((x2_end - shift2 - wall_margin - 0.25).max(0.0));
+                    // Subtract stepped-flange entry shifts `shift1 + shift2` from the shared axial budget
+                    // so opposing 2-plane holes can NEVER collide or break through into each other!
+                    let shared_axial_budget =
+                        ((axial_span - shift1 - shift2 - wall_margin) * 0.5).max(0.0);
+                    let max_d1 = two_plane_max_depth
+                        .min(shared_axial_budget)
+                        .min((x1_end - shift1 - wall_margin - 0.25).max(0.0));
+                    let max_d2 = two_plane_max_depth
+                        .min(shared_axial_budget)
+                        .min((x2_end - shift2 - wall_margin - 0.25).max(0.0));
                     if max_d1 < 1.0 + air1 || max_d2 < 1.0 + air2 {
                         continue;
                     }
@@ -947,10 +967,13 @@ pub fn apply_auto_balance_hole(
     }
 
     // Final exact OCCT B-Rep local wall ligament + full document rebuild + watertightness audit
-    // runs ONCE on the winning candidate (keeping search 10x-30x faster while guaranteeing full rigor).
-    for h in &winner.holes {
+    // runs ONCE on the winning candidate (checking hole 2 against `base_solid - hole 1` for
+    // 2-plane balancing so opposing holes can NEVER violate inter-hole wall thickness).
+    let mut progressive_solid: Option<hainbuch_kernel::BrepSolid> = None;
+    for (idx, h) in winner.holes.iter().enumerate() {
+        let check_solid = progressive_solid.as_ref().unwrap_or(base_solid);
         if !balance_hole_has_safe_wall_ligament(
-            base_solid,
+            check_solid,
             h.plane,
             h.x_mm,
             h.y_mm,
@@ -969,6 +992,20 @@ pub fn apply_auto_balance_hole(
                 after: before.clone(),
                 before,
             });
+        }
+        if idx + 1 < winner.holes.len() {
+            let cut_cyl = hainbuch_kernel::BrepSolid::extrude_circle(
+                h.plane.to_frame(),
+                [h.x_mm, h.y_mm],
+                (h.diameter_mm * 0.5).max(0.2),
+                h.depth_mm,
+                false,
+            );
+            if let Ok(cyl) = cut_cyl {
+                if let Ok(cut_res) = check_solid.cut(&cyl) {
+                    progressive_solid = Some(cut_res);
+                }
+            }
         }
     }
     let mut verify_doc = base_doc.clone();
@@ -1018,6 +1055,21 @@ pub fn apply_auto_balance_hole(
         });
     }
 
+    // Capture post-optimization snapshot on `verify_doc` BEFORE mutating `*doc` so any fallible
+    // snapshot error leaves `*doc` strictly untouched (transactional guarantee).
+    let after = capture_engineering_snapshot_from_build(
+        &verify_doc,
+        &winner_build,
+        rpm,
+        cfg.axis,
+        cfg.target_grade,
+    )?;
+    if !after.balancing_g_mm_s.is_finite() || !after.dynamic_g_mm_s.is_finite() {
+        return Err(CoreError::InvalidDocument(
+            "Nach-Wucht-Analyse lieferte nicht-endliche G-Werte — Dokument unverändert.".into(),
+        ));
+    }
+
     // Commit winning feature(s) directly into *doc (replacing any prior auto-balance holes cleanly)
     if had_prior_balance_hole {
         doc.features
@@ -1037,13 +1089,6 @@ pub fn apply_auto_balance_hole(
         added_fids.push(fid);
     }
     let primary_fid = added_fids[0];
-    let after = capture_engineering_snapshot_from_build(
-        doc,
-        &winner_build,
-        rpm,
-        cfg.axis,
-        cfg.target_grade,
-    )?;
 
     let after_eff_g = after.balancing_g_mm_s.max(after.dynamic_g_mm_s);
     let improvement_pct = if before_eff_g > 1.0e-9 {
@@ -1151,27 +1196,33 @@ fn extract_unbalance_vectors(
     inertia: &hainbuch_kernel::InertiaTensor,
     density_g_cm3: f64,
     axis: BalancingAxis,
-) -> ([f64; 2], [f64; 2]) {
+) -> Option<([f64; 2], [f64; 2])> {
     let mass_g = mp.volume_mm3 * density_g_cm3 * 1.0e-3;
     let (ea, eb, _) = transverse_cog_and_outer_radius(mp, axis);
     let u_stat = [mass_g * ea, mass_g * eb];
     let mi = inertia.mass_inertia_kg_mm2(density_g_cm3);
-    let couple = if mi.valid {
-        match axis {
-            BalancingAxis::Y => [-mi.ixy * 1000.0, -mi.iyz * 1000.0],
-            BalancingAxis::Z => [-mi.ixz * 1000.0, -mi.iyz * 1000.0],
-            BalancingAxis::X => [-mi.ixy * 1000.0, -mi.ixz * 1000.0],
-        }
-    } else {
-        [0.0, 0.0]
+    if !mi.valid {
+        return None;
+    }
+    let couple = match axis {
+        BalancingAxis::Y => [-mi.ixy * 1000.0, -mi.iyz * 1000.0],
+        BalancingAxis::Z => [-mi.ixz * 1000.0, -mi.iyz * 1000.0],
+        BalancingAxis::X => [-mi.ixy * 1000.0, -mi.ixz * 1000.0],
     };
-    (u_stat, couple)
+    if !u_stat.iter().all(|v| v.is_finite()) || !couple.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((u_stat, couple))
 }
 
-/// Builds the combined `(centerline[N_CL], radial_rings[N_CL * N_AZ], bottom[N_BOTTOM])`
-/// 3D wall-ligament guard probe points for a candidate balance hole.
+/// Builds the combined `(centerline[N_CL], radial_rings[N_CL * N_RINGS * N_AZ], bottom[N_BOTTOM])`
+/// 3D wall-ligament guard probe points for a candidate balance hole, probing the bore wall itself
+/// (`r_hole`), intermediate (`r_hole + 0.5*wall_margin`), and outer (`r_hole + wall_margin`) rings
+/// across 12 azimuths so narrow internal KSS channels or bolt holes can NEVER slip between the
+/// centerline and outer guard ring.
 const LIGAMENT_N_CL: usize = 8;
-const LIGAMENT_N_AZ: usize = 8;
+const LIGAMENT_N_RINGS: usize = 3;
+const LIGAMENT_N_AZ: usize = 12;
 const LIGAMENT_N_BOTTOM: usize = 5;
 
 fn build_balance_hole_ligament_probe_points(
@@ -1219,9 +1270,10 @@ fn build_balance_hole_ligament_probe_points(
     };
 
     let r_hole = 0.5 * diameter_mm;
-    let r_guard = r_hole + wall_margin;
-    let mut pts =
-        Vec::with_capacity(LIGAMENT_N_CL + LIGAMENT_N_CL * LIGAMENT_N_AZ + LIGAMENT_N_BOTTOM);
+    let ring_radii = [r_hole, r_hole + 0.5 * wall_margin, r_hole + wall_margin];
+    let mut pts = Vec::with_capacity(
+        LIGAMENT_N_CL + LIGAMENT_N_CL * LIGAMENT_N_RINGS * LIGAMENT_N_AZ + LIGAMENT_N_BOTTOM,
+    );
     let mut cl_depths = Vec::with_capacity(LIGAMENT_N_CL);
     for i in 0..LIGAMENT_N_CL {
         let t = (i as f64 + 0.5) / (LIGAMENT_N_CL as f64);
@@ -1231,10 +1283,12 @@ fn build_balance_hole_ligament_probe_points(
     }
     for &d in &cl_depths {
         let center = add_scaled(p0, n, d);
-        for a in 0..LIGAMENT_N_AZ {
-            let ang = (a as f64) * (2.0 * PI / (LIGAMENT_N_AZ as f64));
-            let p_u = add_scaled(center, u, r_guard * ang.cos());
-            pts.push(add_scaled(p_u, v, r_guard * ang.sin()));
+        for &r_ring in &ring_radii {
+            for a in 0..LIGAMENT_N_AZ {
+                let ang = (a as f64) * (2.0 * PI / (LIGAMENT_N_AZ as f64));
+                let p_u = add_scaled(center, u, r_ring * ang.cos());
+                pts.push(add_scaled(p_u, v, r_ring * ang.sin()));
+            }
         }
     }
     let bottom_center = add_scaled(p0, n, depth_mm + wall_margin);
@@ -1247,8 +1301,9 @@ fn build_balance_hole_ligament_probe_points(
     Some(pts)
 }
 
-fn evaluate_ligament_classification(inside: &[bool], depth_mm: f64) -> bool {
-    let expected = LIGAMENT_N_CL + LIGAMENT_N_CL * LIGAMENT_N_AZ + LIGAMENT_N_BOTTOM;
+fn evaluate_ligament_classification(inside: &[bool], _depth_mm: f64) -> bool {
+    let station_stride = LIGAMENT_N_RINGS * LIGAMENT_N_AZ;
+    let expected = LIGAMENT_N_CL + LIGAMENT_N_CL * station_stride + LIGAMENT_N_BOTTOM;
     if inside.len() != expected {
         return false;
     }
@@ -1259,21 +1314,16 @@ fn evaluate_ligament_classification(inside: &[bool], depth_mm: f64) -> bool {
     if cl_in[first_in_idx..].iter().any(|&b| !b) {
         return false;
     }
-    let radial_start_idx = if first_in_idx + 1 < LIGAMENT_N_CL && depth_mm >= 3.0 {
-        first_in_idx + 1
-    } else {
-        first_in_idx
-    };
-    for st in radial_start_idx..LIGAMENT_N_CL {
-        let ring_off = LIGAMENT_N_CL + st * LIGAMENT_N_AZ;
-        if inside[ring_off..ring_off + LIGAMENT_N_AZ]
+    for st in first_in_idx..LIGAMENT_N_CL {
+        let ring_off = LIGAMENT_N_CL + st * station_stride;
+        if inside[ring_off..ring_off + station_stride]
             .iter()
             .any(|&b| !b)
         {
             return false;
         }
     }
-    let bot_off = LIGAMENT_N_CL + LIGAMENT_N_CL * LIGAMENT_N_AZ;
+    let bot_off = LIGAMENT_N_CL + LIGAMENT_N_CL * station_stride;
     inside[bot_off..bot_off + LIGAMENT_N_BOTTOM]
         .iter()
         .all(|&b| b)
@@ -1597,9 +1647,12 @@ fn evaluate_two_plane_balance_candidate(
         target_grade,
         None,
     );
-    let (u_stat_rem, c_rem) = extract_unbalance_vectors(&mp, &inertia, density_g_cm3, axis);
+    let (u_stat_rem, c_rem) = extract_unbalance_vectors(&mp, &inertia, density_g_cm3, axis)?;
     let g_stat_mm_s = bal.g_value_mm_s;
     let g_dyn_mm_s = bal.dynamic_g_value_mm_s;
+    if !g_stat_mm_s.is_finite() || !g_dyn_mm_s.is_finite() {
+        return None;
+    }
     let effective_g_mm_s = g_stat_mm_s.max(g_dyn_mm_s);
     let volume_mm3 = mp.volume_mm3;
     Some(TwoPlaneBalanceEval {
@@ -2070,9 +2123,9 @@ pub fn apply_kss_flush_channels(
         });
     }
 
-    let fid = doc.push_feature("KSS_Spuelkanaele_Auto", feat_kind);
     let after =
-        capture_engineering_snapshot_from_build(doc, &build_after, rpm, axis, target_grade)?;
+        capture_engineering_snapshot_from_build(&clone, &build_after, rpm, axis, target_grade)?;
+    let fid = doc.push_feature("KSS_Spuelkanaele_Auto", feat_kind);
 
     let summary_de = format!(
         "{count}× Ø{dia_mm:.1} mm KSS-Spülkanäle auf LK Ø{bcd_mm:.1} mm (Tiefe {depth_mm:.1} mm) eingefügt: KSS-Strom {:.1} -> {:.1} l/min.",
@@ -2199,9 +2252,9 @@ pub fn apply_material_and_parameters(
         });
     }
 
-    *doc = candidate;
     let after =
-        capture_engineering_snapshot_from_build(doc, &build_after, rpm, axis, target_grade)?;
+        capture_engineering_snapshot_from_build(&candidate, &build_after, rpm, axis, target_grade)?;
+    *doc = candidate;
 
     let mass_delta_pct = if before.mass_kg > 1.0e-9 {
         ((after.mass_kg - before.mass_kg) / before.mass_kg) * 100.0
@@ -2357,9 +2410,11 @@ mod tests {
     fn auto_balance_hole_improves_real_toplus_futterkoerper_when_present() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/futterkoerper_toplus_mini_65_ap140_10000747.hcad");
-        if !path.is_file() {
-            return;
-        }
+        assert!(
+            path.is_file(),
+            "Required example fixture missing at {} — missing fixtures must fail loudly",
+            path.display()
+        );
         let mut doc = PartDocument::load_from_file(&path).expect("load TOPlus mini 65");
         // Strip any pre-shipped auto-balance hole so we test balancing from the raw unbalanced chuck body.
         doc.features

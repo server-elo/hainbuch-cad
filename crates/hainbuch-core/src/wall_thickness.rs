@@ -777,17 +777,24 @@ pub fn analyze_wall_thickness_with_brep(
     }
 
     // Re-tessellate at metrology precision only if display mesh is NotVerified, coarse relative
-    // to the tolerance, or falls near the min_allowed_mm guard band.
+    // to the tolerance, or falls near the min_allowed_mm guard band. Preserve `display_mesh`-indexed
+    // vertex heatmaps (`vertex_thickness_mm` / `vertex_samples`) so UI rendering never mismatches indices.
     let fine_mesh_opt = if rep.status == WallThicknessStatus::NotVerified
         || rep.uncertainty_mm > (min_allowed_mm * 0.15).max(0.15)
         || (rep.min_thickness_mm - rep.uncertainty_mm) < min_allowed_mm * 1.15
     {
+        let orig_vertex_thickness = rep.vertex_thickness_mm.clone();
+        let orig_vertex_samples = rep.vertex_samples.clone();
         let fine = solid.tessellate(0.03, 0.18);
         let fine_rep = analyze_wall_thickness(&fine, min_allowed_mm);
         if fine_rep.measured_triangles > 0
             && fine_rep.sampling_coverage_pct >= rep.sampling_coverage_pct - 1e-6
         {
             rep = fine_rep;
+            if orig_vertex_thickness.len() == display_mesh.positions.len() {
+                rep.vertex_thickness_mm = orig_vertex_thickness;
+                rep.vertex_samples = orig_vertex_samples;
+            }
         }
         Some(fine)
     } else {
@@ -827,7 +834,19 @@ pub fn analyze_wall_thickness_with_brep(
         if !n.is_finite() || n < 1e-9 || !r_exact.is_finite() || r_exact <= 1e-4 {
             continue;
         }
-        let axis = [dir[0] / n, dir[1] / n, dir[2] / n];
+        let mut axis = [dir[0] / n, dir[1] / n, dir[2] / n];
+        // Sign-canonicalize cylinder axis so parallel cylinders with OCCT `+axis` vs `-axis`
+        // orientations always project onto the exact same axial coordinate frame!
+        let flip = if axis[0].abs() > 1e-6 {
+            axis[0] < 0.0
+        } else if axis[1].abs() > 1e-6 {
+            axis[1] < 0.0
+        } else {
+            axis[2] < 0.0
+        };
+        if flip {
+            axis = [-axis[0], -axis[1], -axis[2]];
+        }
         // Project all 8 face bbox corners onto axis to determine true axial span
         let xs = [f64::from(f.bbox_min[0]), f64::from(f.bbox_max[0])];
         let ys = [f64::from(f.bbox_min[1]), f64::from(f.bbox_max[1])];
@@ -870,7 +889,12 @@ pub fn analyze_wall_thickness_with_brep(
         }
     }
 
-    let mut analytical_min_mm = rep.min_thickness_mm;
+    let mut analytical_min_mm = if rep.measured_triangles > 0 && rep.min_thickness_mm.is_finite() {
+        rep.min_thickness_mm
+    } else {
+        f64::INFINITY
+    };
+    let mut found_analytical_ligament = false;
     for i in 0..cyls.len() {
         for j in (i + 1)..cyls.len() {
             let a = &cyls[i];
@@ -923,34 +947,12 @@ pub fn analyze_wall_thickness_with_brep(
                 }
                 // Build radial witness points at mid-axial plane and verify material continuity
                 // via exact OCCT BRepClass3d_SolidClassifier so an air pocket is never mistaken
-                // for a solid wall ligament.
-                let dir_ab = if axis_dist > 1e-9 {
-                    let raw = [
-                        perp[0] / axis_dist,
-                        perp[1] / axis_dist,
-                        perp[2] / axis_dist,
-                    ];
-                    if a.is_internal && !b.is_internal {
-                        [-raw[0], -raw[1], -raw[2]]
-                    } else {
-                        raw
-                    }
+                // for a solid wall ligament. For concentric cylinders (e.g. slotted collets),
+                // probe 12 azimuthal directions around `a.axis` so radial slots never hide a real wall.
+                let start_cyl = if !a.is_internal && b.is_internal {
+                    b
                 } else {
-                    // Concentric cylinders: pick any unit vector perpendicular to `a.axis`
-                    let trial = if a.axis[0].abs() < 0.8 {
-                        [1.0, 0.0, 0.0]
-                    } else {
-                        [0.0, 1.0, 0.0]
-                    };
-                    let tp = dot3(trial, a.axis);
-                    let orth = sub3(trial, [a.axis[0] * tp, a.axis[1] * tp, a.axis[2] * tp]);
-                    let on = norm3(orth).max(1e-12);
-                    [orth[0] / on, orth[1] / on, orth[2] / on]
-                };
-                let (start_cyl, start_dir) = if !a.is_internal && b.is_internal {
-                    (b, dir_ab)
-                } else {
-                    (a, dir_ab)
+                    a
                 };
                 let base_start = [
                     start_cyl.center[0]
@@ -960,57 +962,104 @@ pub fn analyze_wall_thickness_with_brep(
                     start_cyl.center[2]
                         + start_cyl.axis[2] * (mid_ax - dot3(start_cyl.center, start_cyl.axis)),
                 ];
-                let pos_a = [
-                    base_start[0] + start_dir[0] * start_cyl.radius,
-                    base_start[1] + start_dir[1] * start_cyl.radius,
-                    base_start[2] + start_dir[2] * start_cyl.radius,
-                ];
-                let pos_b = [
-                    pos_a[0] + start_dir[0] * lig,
-                    pos_a[1] + start_dir[1] * lig,
-                    pos_a[2] + start_dir[2] * lig,
-                ];
-                let probe_pts = [
-                    [
-                        pos_a[0] + 0.25 * (pos_b[0] - pos_a[0]),
-                        pos_a[1] + 0.25 * (pos_b[1] - pos_a[1]),
-                        pos_a[2] + 0.25 * (pos_b[2] - pos_a[2]),
-                    ],
-                    [
-                        0.5 * (pos_a[0] + pos_b[0]),
-                        0.5 * (pos_a[1] + pos_b[1]),
-                        0.5 * (pos_a[2] + pos_b[2]),
-                    ],
-                    [
-                        pos_a[0] + 0.75 * (pos_b[0] - pos_a[0]),
-                        pos_a[1] + 0.75 * (pos_b[1] - pos_a[1]),
-                        pos_a[2] + 0.75 * (pos_b[2] - pos_a[2]),
-                    ],
-                ];
-                let in_solid = solid.classify_points_in_solid(&probe_pts);
-                if in_solid.len() == 3
-                    && in_solid.iter().all(|&inside| inside)
-                    && lig < analytical_min_mm
-                {
-                    analytical_min_mm = lig;
-                    rep.hotspots.insert(
-                        0,
-                        ThinWallHotspot {
-                            position_mm: pos_a,
-                            opposing_point_mm: pos_b,
-                            thickness_mm: lig,
-                            face_id: a.face_id,
-                            opposing_face_id: b.face_id,
-                        },
-                    );
-                    rep.hotspots.truncate(8);
+                let candidate_dirs: Vec<[f64; 3]> = if axis_dist > 1e-9 {
+                    let raw = [
+                        perp[0] / axis_dist,
+                        perp[1] / axis_dist,
+                        perp[2] / axis_dist,
+                    ];
+                    let d = if a.is_internal && !b.is_internal {
+                        [-raw[0], -raw[1], -raw[2]]
+                    } else {
+                        raw
+                    };
+                    vec![d]
+                } else {
+                    let trial = if a.axis[0].abs() < 0.8 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    let tp = dot3(trial, a.axis);
+                    let orth = sub3(trial, [a.axis[0] * tp, a.axis[1] * tp, a.axis[2] * tp]);
+                    let on = norm3(orth).max(1e-12);
+                    let u_hat = [orth[0] / on, orth[1] / on, orth[2] / on];
+                    let v_hat = [
+                        a.axis[1] * u_hat[2] - a.axis[2] * u_hat[1],
+                        a.axis[2] * u_hat[0] - a.axis[0] * u_hat[2],
+                        a.axis[0] * u_hat[1] - a.axis[1] * u_hat[0],
+                    ];
+                    (0..12)
+                        .map(|k| {
+                            let theta = (k as f64) * (std::f64::consts::TAU / 12.0);
+                            let (c, s) = (theta.cos(), theta.sin());
+                            [
+                                c * u_hat[0] + s * v_hat[0],
+                                c * u_hat[1] + s * v_hat[1],
+                                c * u_hat[2] + s * v_hat[2],
+                            ]
+                        })
+                        .collect()
+                };
+                for start_dir in candidate_dirs {
+                    let pos_a = [
+                        base_start[0] + start_dir[0] * start_cyl.radius,
+                        base_start[1] + start_dir[1] * start_cyl.radius,
+                        base_start[2] + start_dir[2] * start_cyl.radius,
+                    ];
+                    let pos_b = [
+                        pos_a[0] + start_dir[0] * lig,
+                        pos_a[1] + start_dir[1] * lig,
+                        pos_a[2] + start_dir[2] * lig,
+                    ];
+                    let probe_pts = [
+                        [
+                            pos_a[0] + 0.25 * (pos_b[0] - pos_a[0]),
+                            pos_a[1] + 0.25 * (pos_b[1] - pos_a[1]),
+                            pos_a[2] + 0.25 * (pos_b[2] - pos_a[2]),
+                        ],
+                        [
+                            0.5 * (pos_a[0] + pos_b[0]),
+                            0.5 * (pos_a[1] + pos_b[1]),
+                            0.5 * (pos_a[2] + pos_b[2]),
+                        ],
+                        [
+                            pos_a[0] + 0.75 * (pos_b[0] - pos_a[0]),
+                            pos_a[1] + 0.75 * (pos_b[1] - pos_a[1]),
+                            pos_a[2] + 0.75 * (pos_b[2] - pos_a[2]),
+                        ],
+                    ];
+                    let in_solid = solid.classify_points_in_solid(&probe_pts);
+                    if in_solid.len() == 3 && in_solid.iter().all(|&inside| inside) {
+                        if lig < analytical_min_mm {
+                            analytical_min_mm = lig;
+                            found_analytical_ligament = true;
+                            rep.hotspots.insert(
+                                0,
+                                ThinWallHotspot {
+                                    position_mm: pos_a,
+                                    opposing_point_mm: pos_b,
+                                    thickness_mm: lig,
+                                    face_id: a.face_id,
+                                    opposing_face_id: b.face_id,
+                                },
+                            );
+                            rep.hotspots.truncate(8);
+                        }
+                        break;
+                    }
                 }
             }
         }
     }
 
-    rep.brep_verified = true;
-    if analytical_min_mm < rep.min_thickness_mm {
+    let has_valid_measurement = rep.measured_triangles > 0 || found_analytical_ligament;
+    rep.brep_verified = has_valid_measurement;
+    if found_analytical_ligament
+        && (!rep.min_thickness_mm.is_finite()
+            || rep.measured_triangles == 0
+            || analytical_min_mm < rep.min_thickness_mm)
+    {
         rep.min_thickness_mm = analytical_min_mm;
         rep.uncertainty_mm = rep.uncertainty_mm.min(0.005);
     }
@@ -1019,13 +1068,32 @@ pub fn analyze_wall_thickness_with_brep(
         .iter()
         .filter(|h| h.thickness_mm < min_allowed_mm)
         .count();
-    if rep.min_thickness_mm + 1e-3 < min_allowed_mm {
-        rep.status = WallThicknessStatus::Fail;
-        rep.passed = false;
-        rep.warnings.push(format!(
-            "B-Rep-Stegkontrolle: kritischer Mindeststeg t_min={:.3} mm < Grenzwert {:.2} mm.",
-            rep.min_thickness_mm, min_allowed_mm
-        ));
+    if has_valid_measurement {
+        if rep.min_thickness_mm + 1e-3 < min_allowed_mm {
+            rep.status = WallThicknessStatus::Fail;
+            rep.passed = false;
+            rep.warnings.push(format!(
+                "B-Rep-Stegkontrolle: kritischer Mindeststeg t_min={:.3} mm < Grenzwert {:.2} mm.",
+                rep.min_thickness_mm, min_allowed_mm
+            ));
+            rep.summary_de = format!(
+                "FAIL: B-Rep-Mindestwandstaerke t_min={:.3} mm < Grenzwert {:.2} mm (Unsicherheit +/-{:.3} mm).",
+                rep.min_thickness_mm, min_allowed_mm, rep.uncertainty_mm
+            );
+        } else if rep.status == WallThicknessStatus::Pass
+            && (rep.min_thickness_mm - rep.uncertainty_mm) < min_allowed_mm
+        {
+            rep.status = WallThicknessStatus::NotVerified;
+            rep.passed = false;
+            rep.warnings.push(format!(
+                "ISO 14253-1 Guard-Band nach B-Rep-Stegkontrolle: t_min={:.3} mm - U={:.3} mm < {:.2} mm.",
+                rep.min_thickness_mm, rep.uncertainty_mm, min_allowed_mm
+            ));
+            rep.summary_de = format!(
+                "NOT_VERIFIED: B-Rep-Steg t_min={:.3} mm liegt innerhalb des Messunsicherheits-Guard-Bands +/-{:.3} mm um {:.2} mm.",
+                rep.min_thickness_mm, rep.uncertainty_mm, min_allowed_mm
+            );
+        }
     }
     rep
 }

@@ -2874,6 +2874,7 @@ fn orthogonal_view_frame(view_name: &str) -> Option<([f64; 3], [f64; 3], [f64; 3
 fn projected_threads_for_view(
     v: &DrawingViewSheet,
     threads: &[DetectedThread],
+    broken_views: &[BrokenViewSpec],
 ) -> Vec<ProjectedThreadSymbol> {
     let Some((vdir, xax, yax)) = orthogonal_view_frame(&v.name) else {
         return Vec::new();
@@ -2893,10 +2894,11 @@ fn projected_threads_for_view(
         if align <= 0.92 {
             continue;
         }
-        let u =
+        let raw_u =
             th.axis_origin[0] * xax[0] + th.axis_origin[1] * xax[1] + th.axis_origin[2] * xax[2];
-        let w =
+        let raw_w =
             th.axis_origin[0] * yax[0] + th.axis_origin[1] * yax[1] + th.axis_origin[2] * yax[2];
+        let (u, w) = remap_uv_for_broken_view(&v.name, raw_u, raw_w, broken_views);
         let (cx_mm, cy_mm) = map_view_pt(v, u as f32, w as f32);
 
         // DIN ISO 6410-1: internal thread 3/4 thin arc sits at nominal_dia/2;
@@ -2938,6 +2940,7 @@ fn compute_section_hatch_lines(
     section_view: &DrawingViewSheet,
     contours: &[[f32; 4]],
     spacing_mm: f64,
+    broken_views: &[BrokenViewSpec],
 ) -> Vec<[f64; 4]> {
     if contours.is_empty() || spacing_mm <= 0.1 {
         return Vec::new();
@@ -2950,8 +2953,12 @@ fn compute_section_hatch_lines(
     let mut v_max = f64::NEG_INFINITY;
 
     for s in contours {
-        let (x0, y0) = map_view_pt(section_view, s[0], s[1]);
-        let (x1, y1) = map_view_pt(section_view, s[2], s[3]);
+        let (u0_b, v0_b) =
+            remap_uv_for_broken_view(&section_view.name, s[0] as f64, s[1] as f64, broken_views);
+        let (u1_b, v1_b) =
+            remap_uv_for_broken_view(&section_view.name, s[2] as f64, s[3] as f64, broken_views);
+        let (x0, y0) = map_view_pt(section_view, u0_b as f32, v0_b as f32);
+        let (x1, y1) = map_view_pt(section_view, u1_b as f32, v1_b as f32);
         // Rotate by -45 deg so 45-deg hatch lines become horizontal lines v = const
         let u0 = (x0 + y0) * inv_sqrt2;
         let v0 = (y0 - x0) * inv_sqrt2;
@@ -3361,11 +3368,15 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
         };
         let cu = spec.center_u_mm;
         let cv = spec.center_v_mm;
+        if !cu.is_finite()
+            || !cv.is_finite()
+            || !spec.radius_mm.is_finite()
+            || !spec.zoom_scale.is_finite()
+        {
+            continue;
+        }
         let r_model = spec.radius_mm.abs().max(1.0);
         let zoom = spec.zoom_scale.abs().max(1.0);
-
-        let (src_cx, src_cy) = map_view_pt(src_view, cu as f32, cv as f32);
-        let src_r = (r_model * src_view.scale).max(2.5);
 
         let base_scale = if src_view.scale.is_finite() && src_view.scale > 0.0 {
             src_view.scale
@@ -3376,6 +3387,11 @@ fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
         let max_det_r = (sw.min(sh) * 0.16).max(16.0);
         let det_r = safe_clamp(r_model * eff_scale, 11.0, max_det_r);
         let r_clip = (det_r / eff_scale.max(1e-6)).max(0.5);
+
+        let (src_cx, src_cy) = map_view_pt(src_view, cu as f32, cv as f32);
+        // Match the source callout circle radius exactly to `r_clip` so clamped detail bubbles
+        // never show a different source boundary than the magnified circle.
+        let src_r = (r_clip * base_scale).max(2.5);
 
         let base_x = (sw - 12.0 - det_r - 4.0).max(bx + det_r + 6.0);
         let base_y = (by + 18.0 + det_r + (idx as f64) * (2.0 * det_r + 14.0))
@@ -3540,7 +3556,12 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
 
         // Section 45-degree ISO hatching (strictly clipped to OCCT section_contours)
         if v.name == "section" && !drw.section_contours.is_empty() {
-            let hatch_lines = compute_section_hatch_lines(v, &drw.section_contours, 2.2);
+            let hatch_lines = compute_section_hatch_lines(
+                v,
+                &drw.section_contours,
+                2.2,
+                &drw.config.broken_views,
+            );
             if !hatch_lines.is_empty() {
                 let _ = write!(
                     svg,
@@ -3568,7 +3589,7 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         }
 
         // DIN ISO 6410-1 thin 270-deg (3/4) thread circles + callouts on aligned orthogonal views
-        for ts in projected_threads_for_view(v, &drw.detected_threads) {
+        for ts in projected_threads_for_view(v, &drw.detected_threads, &drw.config.broken_views) {
             let x_start = ts.cx_mm + ts.r_arc_mm;
             let y_start = ts.cy_mm;
             let x_end = ts.cx_mm;
@@ -4222,7 +4243,9 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             else {
                 continue;
             };
-            let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+            let (hu, hv) =
+                remap_uv_for_broken_view(&tv.name, h.x_mm, h.y_mm, &drw.config.broken_views);
+            let (hx, hy) = map_view_pt(tv, hu as f32, hv as f32);
             let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
             let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
             let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
@@ -4636,7 +4659,12 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
 
         // Real 45-degree ISO section hatch lines
         if v.name == "section" && !drw.section_contours.is_empty() {
-            let hatch_lines = compute_section_hatch_lines(v, &drw.section_contours, 2.2);
+            let hatch_lines = compute_section_hatch_lines(
+                v,
+                &drw.section_contours,
+                2.2,
+                &drw.config.broken_views,
+            );
             if !hatch_lines.is_empty() {
                 let _ = writeln!(content, "0.28 0.33 0.41 RG 0.45 w");
                 for h in &hatch_lines {
@@ -4687,7 +4715,8 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
         }
 
         // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs + callouts in PDF
-        let view_threads = projected_threads_for_view(v, &drw.detected_threads);
+        let view_threads =
+            projected_threads_for_view(v, &drw.detected_threads, &drw.config.broken_views);
         if !view_threads.is_empty() {
             for ts in &view_threads {
                 let _ = writeln!(content, "0.07 0.09 0.13 RG 0.5 w");
@@ -5279,7 +5308,9 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
             else {
                 continue;
             };
-            let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+            let (hu, hv) =
+                remap_uv_for_broken_view(&tv.name, h.x_mm, h.y_mm, &drw.config.broken_views);
+            let (hx, hy) = map_view_pt(tv, hu as f32, hv as f32);
             let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
             let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
             let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);
@@ -5652,7 +5683,9 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
         // 45-degree section hatch lines
         if v.name == "section" && !drw.section_contours.is_empty() {
-            for h in compute_section_hatch_lines(v, &drw.section_contours, 2.2) {
+            for h in
+                compute_section_hatch_lines(v, &drw.section_contours, 2.2, &drw.config.broken_views)
+            {
                 emit_line(&mut dxf, "HATCH", 8, h[0], h[1], h[2], h[3]);
             }
         }
@@ -5671,7 +5704,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         }
 
         // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs (true DXF ARC + TEXT entities)
-        for ts in projected_threads_for_view(v, &drw.detected_threads) {
+        for ts in projected_threads_for_view(v, &drw.detected_threads, &drw.config.broken_views) {
             emit_arc(
                 &mut dxf,
                 "THREADS",
@@ -6115,7 +6148,9 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             else {
                 continue;
             };
-            let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+            let (hu, hv) =
+                remap_uv_for_broken_view(&tv.name, h.x_mm, h.y_mm, &drw.config.broken_views);
+            let (hx, hy) = map_view_pt(tv, hu as f32, hv as f32);
             let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
             let dist = safe_clamp(h.diameter_mm * 0.5 * tv.scale + 5.0, 6.0, 14.0);
             let lx = safe_clamp(hx + dist * ang.cos(), bx + 6.0, bx + bw - 14.0);

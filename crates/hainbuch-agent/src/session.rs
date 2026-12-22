@@ -1123,6 +1123,7 @@ impl AgentSession {
                 "committed": false,
                 "feature_id": created_id,
                 "extra": extra,
+                "evaluated_parameters": test_out.resolved_parameters,
                 "mass_properties": Self::mass_props_json(&test_out),
                 "diagnostics": Self::diagnostics_json(&test_out),
             });
@@ -3721,9 +3722,13 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        // Route rename/move/delete directly through the unified hainbuch_core::command_engine
-        // (shared identically with Desktop & Web /api/command) for consistent validation & receipts.
-        if matches!(action, "rename" | "move" | "delete") {
+        // Route rename/move/delete/suppress/unsuppress directly through the unified
+        // hainbuch_core::command_engine (shared identically with Desktop & Web /api/command)
+        // for consistent validation, receipts, and hash-gated undo hygiene.
+        if matches!(
+            action,
+            "rename" | "move" | "delete" | "suppress" | "unsuppress"
+        ) {
             let cmd = match action {
                 "rename" => {
                     let Some(new_name) = args.get("name").and_then(|v| v.as_str()) else {
@@ -3754,11 +3759,27 @@ impl AgentSession {
                         target_index,
                     }
                 }
+                "suppress" => hainbuch_core::command_engine::DomainCommand::SetFeatureSuppressed {
+                    feature_id: fid,
+                    suppressed: true,
+                },
+                "unsuppress" => {
+                    hainbuch_core::command_engine::DomainCommand::SetFeatureSuppressed {
+                        feature_id: fid,
+                        suppressed: false,
+                    }
+                }
                 _ => {
                     hainbuch_core::command_engine::DomainCommand::DeleteFeature { feature_id: fid }
                 }
             };
             let prev_doc = self.doc.clone();
+            let prev_suppressed: std::collections::HashMap<FeatureId, bool> = self
+                .doc
+                .features
+                .iter()
+                .map(|f| (f.id, f.suppressed))
+                .collect();
             let opts = hainbuch_core::command_engine::CommandExecutionOptions {
                 dry_run,
                 auto_rollback_on_error: auto_rollback,
@@ -3779,8 +3800,24 @@ impl AgentSession {
                 Ok((receipt, build_out)) => {
                     let mass_props_json = Self::mass_props_json(&build_out);
                     let diagnostics_json = Self::diagnostics_json(&build_out);
+                    let cascaded_ids: Vec<FeatureId> =
+                        if matches!(action, "suppress" | "unsuppress") && receipt.committed {
+                            self.doc
+                                .features
+                                .iter()
+                                .filter(|f| {
+                                    f.id != fid
+                                        && prev_suppressed.get(&f.id).copied() != Some(f.suppressed)
+                                })
+                                .map(|f| f.id)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     if receipt.committed {
-                        self.history.push(prev_doc);
+                        if receipt.before_doc_hash != receipt.after_doc_hash {
+                            self.history.push(prev_doc);
+                        }
                         self.last_build = build_out;
                     }
                     ToolResult::ok(json!({
@@ -3790,7 +3827,7 @@ impl AgentSession {
                         "feature_id": Some(fid),
                         "extra": {
                             "action": action,
-                            "cascaded_feature_ids": Vec::<FeatureId>::new(),
+                            "cascaded_feature_ids": cascaded_ids,
                         },
                         "command_receipt": receipt,
                         "mass_properties": mass_props_json,
@@ -3808,36 +3845,8 @@ impl AgentSession {
         let action_str = action.to_string();
 
         match self.run_transactional(dry_run, auto_rollback, move |doc| {
-            let mut cascaded_ids: Vec<FeatureId> = Vec::new();
+            let cascaded_ids: Vec<FeatureId> = Vec::new();
             match action_str.as_str() {
-                "suppress" => {
-                    cascaded_ids = doc.set_feature_suppressed_checked(fid, true)?;
-                }
-                "unsuppress" => {
-                    cascaded_ids = doc.set_feature_suppressed_checked(fid, false)?;
-                }
-                "rename" => {
-                    let new_name = args_cloned
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .ok_or("rename requires 'name'")?;
-                    let f = doc
-                        .feature_mut(fid)
-                        .ok_or_else(|| format!("Feature #{fid} not found"))?;
-                    f.name = new_name.to_string();
-                }
-                "move" => {
-                    let target_index = args_cloned
-                        .get("target_index")
-                        .and_then(|v| v.as_u64())
-                        .filter(|&n| n <= 100_000)
-                        .ok_or("move requires integer 'target_index' in 0..=100000")?
-                        as usize;
-                    doc.move_feature_checked(fid, target_index)?;
-                }
-                "delete" => {
-                    doc.delete_feature_checked(fid)?;
-                }
                 "set_fields" => {
                     let fields = args_cloned
                         .get("fields")
@@ -3924,7 +3933,9 @@ impl AgentSession {
             Ok((None, json!({ "parameter_count": doc.parameters.len() })))
         }) {
             Ok((_, mut payload)) => {
-                payload["evaluated_parameters"] = json!(self.last_build.resolved_parameters);
+                if !dry_run {
+                    payload["evaluated_parameters"] = json!(self.last_build.resolved_parameters);
+                }
                 ToolResult::ok(payload)
             }
             Err(err_res) => err_res,
@@ -4261,7 +4272,7 @@ impl AgentSession {
                     .get("conductivity_w_mk")
                     .and_then(|v| v.as_f64())
                     .unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk());
-                return match hainbuch_core::fem::run_thermal_analysis(
+                return match hainbuch_core::fem::run_thermal_analysis_with_context(
                     solid,
                     &self.last_build.mesh,
                     &self.last_build.mass_props,
@@ -4269,6 +4280,8 @@ impl AgentSession {
                     hot_c,
                     cold_c,
                     k_cond,
+                    Some(&self.last_build.tnp_registry),
+                    &job_ctx,
                 ) {
                     Ok(tres) => ToolResult::ok(json!({
                         "ok": true,
@@ -4306,7 +4319,7 @@ impl AgentSession {
                 if args.get("force_n").is_none() {
                     cfg.force_n = [0.0, 0.0, 0.0];
                 }
-                return match hainbuch_core::fem::run_thermomechanical_analysis(
+                return match hainbuch_core::fem::run_thermomechanical_analysis_with_context(
                     solid,
                     &self.last_build.mesh,
                     &self.last_build.mass_props,
@@ -4316,6 +4329,8 @@ impl AgentSession {
                     ref_c,
                     k_cond,
                     alpha,
+                    Some(&self.last_build.tnp_registry),
+                    &job_ctx,
                 ) {
                     Ok(tm) => ToolResult::ok(json!({
                         "ok": true,
@@ -4356,13 +4371,15 @@ impl AgentSession {
                         return ToolResult::err(msg, json!({ "analysis_type": "elastoplastic" }));
                     }
                 };
-                return match hainbuch_core::fem::run_elastoplastic_analysis(
+                return match hainbuch_core::fem::run_elastoplastic_analysis_with_context(
                     solid,
                     &self.last_build.mesh,
                     &self.last_build.mass_props,
                     &cfg,
                     tangent_modulus_mpa,
                     num_load_steps,
+                    Some(&self.last_build.tnp_registry),
+                    &job_ctx,
                 ) {
                     Ok(ep) => {
                         let within_budget = ep.total_newton_iterations
@@ -4401,12 +4418,14 @@ impl AgentSession {
                         return ToolResult::err(msg, json!({ "analysis_type": "nlgeom" }));
                     }
                 };
-                return match hainbuch_core::fem::run_nlgeom_analysis(
+                return match hainbuch_core::fem::run_nlgeom_analysis_with_context(
                     solid,
                     &self.last_build.mesh,
                     &self.last_build.mass_props,
                     &cfg,
                     num_load_steps,
+                    Some(&self.last_build.tnp_registry),
+                    &job_ctx,
                 ) {
                     Ok(nl) => {
                         let within_budget = nl.total_newton_iterations
@@ -4437,12 +4456,14 @@ impl AgentSession {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(2)
                     .clamp(1, 12) as usize;
-                return match hainbuch_core::fem::run_buckling_analysis(
+                return match hainbuch_core::fem::run_buckling_analysis_with_context(
                     solid,
                     &self.last_build.mesh,
                     &self.last_build.mass_props,
                     &cfg,
                     num_modes,
+                    Some(&self.last_build.tnp_registry),
+                    &job_ctx,
                 ) {
                     Ok(bres) => ToolResult::ok(json!({
                         "ok": true,
@@ -5107,14 +5128,26 @@ impl AgentSession {
                     _ if align_best_fit => hainbuch_core::metrology::CmmAlignmentMode::BestFitIcp,
                     _ => hainbuch_core::metrology::CmmAlignmentMode::FixedNominal,
                 };
-                let rep = hainbuch_core::metrology::inspect_cmm_point_cloud_with_options(
-                    mesh,
-                    &pts,
-                    profile_tol_mm,
-                    &alignment_mode,
-                    max_icp_iters,
-                    probe_uncertainty_um,
-                );
+                let rep = if let Some(ref solid) = self.last_build.solid {
+                    hainbuch_core::metrology::inspect_cmm_point_cloud_on_brep(
+                        solid,
+                        mesh,
+                        &pts,
+                        profile_tol_mm,
+                        &alignment_mode,
+                        max_icp_iters,
+                        probe_uncertainty_um,
+                    )
+                } else {
+                    hainbuch_core::metrology::inspect_cmm_point_cloud_with_options(
+                        mesh,
+                        &pts,
+                        profile_tol_mm,
+                        &alignment_mode,
+                        max_icp_iters,
+                        probe_uncertainty_um,
+                    )
+                };
                 let mut payload = serde_json::to_value(&rep).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
@@ -5564,8 +5597,9 @@ impl AgentSession {
         let density = self.doc.material.density_g_cm3();
         let stock_mass_g = stock_vol * 1e-3 * density;
 
-        // Deduplicate coaxial cylindrical surfaces and distinguish true bores (>= 190° wrap)
-        // from partial concave fillets (e.g. 90° L-bracket fillets or 180° slot ends).
+        // Deduplicate coaxial cylindrical surfaces using exact OCCT B-Rep parametric UV spans
+        // and circular-edge topology (FIX-11) to distinguish true bores (closed circular edge or
+        // >= 190° coaxial wrap) from concave corner fillets (90°) and half-round slot ends (180°).
         struct CylCluster {
             face_ids: Vec<u32>,
             center: [f64; 3],
@@ -5575,6 +5609,10 @@ impl AgentSession {
             min_s: f64,
             max_s: f64,
             total_area_mm2: f64,
+            face_slices: Vec<(f64, f64, f64)>, // (s_min, s_max, u_span_rad) per face
+            brep_u_span_rad: f64,
+            brep_v_span_mm: f64,
+            has_closed_circular_edge: bool,
             is_internal: bool,
             depth_mm: f64,
             sweep_deg: f64,
@@ -5650,6 +5688,17 @@ impl AgentSession {
                 0.0
             };
 
+            let face_u_span = if f.cyl_u_span_rad.is_finite() && f.cyl_u_span_rad > 0.0 {
+                f.cyl_u_span_rad.min(2.0 * std::f64::consts::PI)
+            } else {
+                0.0
+            };
+            let face_v_span = if f.cyl_v_span_mm.is_finite() && f.cyl_v_span_mm > 0.0 {
+                f.cyl_v_span_mm
+            } else {
+                0.0
+            };
+
             if let Some(ex) = cyls.iter_mut().find(|c| {
                 if c.is_internal != f.is_internal || (c.radius_mm - f.radius_mm).abs() >= 0.25 {
                     return false;
@@ -5674,6 +5723,9 @@ impl AgentSession {
                 ex.min_s = ex.min_s.min(s_min);
                 ex.max_s = ex.max_s.max(s_max);
                 ex.total_area_mm2 += face_area;
+                ex.face_slices.push((s_min, s_max, face_u_span));
+                ex.brep_v_span_mm = ex.brep_v_span_mm.max(face_v_span);
+                ex.has_closed_circular_edge |= f.has_closed_circular_edge;
             } else {
                 cyls.push(CylCluster {
                     face_ids: vec![f.id],
@@ -5684,23 +5736,65 @@ impl AgentSession {
                     min_s: s_min,
                     max_s: s_max,
                     total_area_mm2: face_area,
+                    face_slices: vec![(s_min, s_max, face_u_span)],
+                    brep_u_span_rad: face_u_span,
+                    brep_v_span_mm: face_v_span,
+                    has_closed_circular_edge: f.has_closed_circular_edge,
                     is_internal: f.is_internal,
-                    depth_mm: (s_max - s_min).max(0.1),
+                    depth_mm: if face_v_span > 1e-4 {
+                        face_v_span
+                    } else {
+                        (s_max - s_min).max(0.1)
+                    },
                     sweep_deg: 0.0,
                     is_likely_bore: false,
                 });
             }
         }
         for c in &mut cyls {
-            c.depth_mm = (c.max_s - c.min_s).max(0.1);
-            let denom = (c.radius_mm * c.depth_mm).max(1e-9);
-            c.sweep_deg = (c.total_area_mm2 / denom)
-                .clamp(0.0, 2.0 * std::f64::consts::PI)
-                .to_degrees();
-            // A true drilled/turned bore wraps > 190° around its axis (allowing slotted/cross-drilled bores),
-            // whereas concave corner fillets (90°) and half-round slot ends (180°) do not.
-            c.is_likely_bore =
-                c.is_internal && c.radius_mm >= min_fillet_mm && c.sweep_deg >= 190.0;
+            // Compute peak angular wrap at any axial cross-section: sums seam-halves that overlap
+            // at the same axial station (`180° + 180° = 360°`), while NEVER inflating an axially
+            // segmented 90° corner fillet (`90° + 90° + 90°` along different Z slices stays `90°`).
+            let mut max_slice_u_rad = 0.0_f64;
+            for &(a_lo, a_hi, _) in &c.face_slices {
+                let s_mid = 0.5 * (a_lo + a_hi);
+                let mut sum_at_mid = 0.0_f64;
+                for &(b_lo, b_hi, b_u) in &c.face_slices {
+                    if s_mid >= b_lo - 0.05 && s_mid <= b_hi + 0.05 {
+                        sum_at_mid += b_u;
+                    }
+                }
+                max_slice_u_rad = max_slice_u_rad.max(sum_at_mid);
+            }
+            c.brep_u_span_rad = max_slice_u_rad.min(2.0 * std::f64::consts::PI);
+
+            let bbox_depth = (c.max_s - c.min_s).max(0.1);
+            // Prefer exact OCCT B-Rep V-span on single-face cylinders (avoids tilted-AABB inflation),
+            // and projected span for axially chained multi-face bores.
+            c.depth_mm = if c.face_ids.len() == 1 && c.brep_v_span_mm > 1e-4 {
+                c.brep_v_span_mm.max(0.1)
+            } else if c.brep_v_span_mm > 1e-4 {
+                c.brep_v_span_mm.max(bbox_depth)
+            } else {
+                bbox_depth
+            };
+            c.sweep_deg = if c.brep_u_span_rad > 1e-4 {
+                c.brep_u_span_rad
+                    .clamp(0.0, 2.0 * std::f64::consts::PI)
+                    .to_degrees()
+            } else {
+                let denom = (c.radius_mm * c.depth_mm).max(1e-9);
+                (c.total_area_mm2 / denom)
+                    .clamp(0.0, 2.0 * std::f64::consts::PI)
+                    .to_degrees()
+            };
+            // Exact topological criterion:
+            // - Internal cylinder with a closed 360° circular boundary edge is ALWAYS a true bore
+            //   (even micro-bores with `r < min_fillet_mm` so SMALL_BORE_DIAMETER fires honestly!).
+            // - Otherwise require `radius >= min_fillet_mm && sweep_deg >= 190°` to exclude 90° fillets & 180° slot ends.
+            c.is_likely_bore = c.is_internal
+                && (c.has_closed_circular_edge
+                    || (c.radius_mm >= min_fillet_mm && c.sweep_deg >= 190.0));
         }
 
         let mut risk_flags: Vec<Value> = Vec::new();
@@ -5880,6 +5974,7 @@ impl AgentSession {
                 "depth_mm": c.depth_mm,
                 "depth_to_diameter_ratio": aspect,
                 "sweep_deg": c.sweep_deg,
+                "has_closed_circular_edge": c.has_closed_circular_edge,
                 "axis": c.axis,
                 "center_mm": c.center,
                 "is_likely_bore": c.is_likely_bore,
@@ -9196,10 +9291,37 @@ impl AgentSession {
                 sc,
             )
         });
+        let validation_policy_name = args
+            .get("validation_policy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        // Validate policy name unconditionally and auto-enable Evidence Graph whenever a policy is requested
+        // so `validation_policy` can NEVER be silently ignored when `build_evidence_graph` is omitted!
+        let selected_policy = match validation_policy_name.as_deref() {
+            None => None,
+            Some("concept_design") => {
+                Some(hainbuch_core::evidence::ValidationPolicy::concept_design())
+            }
+            Some("industrial_release") => {
+                Some(hainbuch_core::evidence::ValidationPolicy::industrial_release())
+            }
+            Some("safety_critical_production") => {
+                Some(hainbuch_core::evidence::ValidationPolicy::safety_critical_production())
+            }
+            Some(other) => {
+                return ToolResult::err(
+                    format!(
+                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production)"
+                    ),
+                    json!({}),
+                );
+            }
+        };
         let build_evidence_graph = args
             .get("build_evidence_graph")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || selected_policy.is_some();
         let evidence_graph = if build_evidence_graph {
             let sc = parsed_scenario.unwrap_or_default();
             Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
@@ -9210,28 +9332,8 @@ impl AgentSession {
         } else {
             None
         };
-        let validation_policy_name = args
-            .get("validation_policy")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase());
-        let release_decision = match (&evidence_graph, validation_policy_name.as_deref()) {
-            (Some(eg), Some("concept_design")) => Some(
-                eg.evaluate_release(&hainbuch_core::evidence::ValidationPolicy::concept_design()),
-            ),
-            (Some(eg), Some("industrial_release")) => Some(eg.evaluate_release(
-                &hainbuch_core::evidence::ValidationPolicy::industrial_release(),
-            )),
-            (Some(eg), Some("safety_critical_production")) => Some(eg.evaluate_release(
-                &hainbuch_core::evidence::ValidationPolicy::safety_critical_production(),
-            )),
-            (Some(_), Some(other)) => {
-                return ToolResult::err(
-                    format!(
-                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production)"
-                    ),
-                    json!({}),
-                );
-            }
+        let release_decision = match (&evidence_graph, &selected_policy) {
+            (Some(eg), Some(policy)) => Some(eg.evaluate_release(policy)),
             _ => None,
         };
         let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
@@ -10574,6 +10676,8 @@ impl AgentSession {
                         self.cache.clear();
                         self.doc = new_doc;
                         self.last_build = new_build;
+                        self.last_drawing = None;
+                        self.hcproj_temp_dir = None;
                         committed = true;
                     }
                 }

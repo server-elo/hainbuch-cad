@@ -23,6 +23,9 @@ mod ffi {
         is_cylindrical: bool,
         is_internal: bool,
         radius: f64,
+        cyl_u_span_rad: f64,
+        cyl_v_span_mm: f64,
+        has_closed_circular_edge: bool,
         axis_ox: f32,
         axis_oy: f32,
         axis_oz: f32,
@@ -69,6 +72,19 @@ mod ffi {
         edge_segment_ids: Vec<u32>,
         faces: Vec<FaceMeta>,
         edges: Vec<EdgeMeta>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BrepPointProjectionFfi {
+        closest_x: f64,
+        closest_y: f64,
+        closest_z: f64,
+        normal_x: f64,
+        normal_y: f64,
+        normal_z: f64,
+        signed_distance_mm: f64,
+        face_id: u32,
+        valid: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -862,6 +878,12 @@ mod ffi {
         fn export_iges_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_ascii(shape: &ShapeHandle) -> Result<String>;
+        fn project_points_to_brep_faces(
+            shape: &ShapeHandle,
+            pts_xyz: &[f64],
+            cand_face_ids: &[u32],
+            cand_offsets: &[u32],
+        ) -> Vec<BrepPointProjectionFfi>;
     }
 }
 
@@ -1394,6 +1416,15 @@ pub struct FaceInfo {
     #[serde(default)]
     pub is_internal: bool,
     pub radius_mm: f64,
+    /// Exact OCCT B-Rep parametric angular span of a cylindrical face in radians (`[0, 2*PI]`).
+    #[serde(default)]
+    pub cyl_u_span_rad: f64,
+    /// Exact OCCT B-Rep axial V-parameter length of a cylindrical face in mm.
+    #[serde(default)]
+    pub cyl_v_span_mm: f64,
+    /// True if this cylindrical B-Rep face possesses a closed (>= 355 deg) coaxial circular boundary edge.
+    #[serde(default)]
+    pub has_closed_circular_edge: bool,
     #[serde(default)]
     pub axis_origin: [f32; 3],
     #[serde(default)]
@@ -1404,6 +1435,16 @@ pub struct FaceInfo {
     pub bbox_max: [f32; 3],
     #[serde(default)]
     pub adjacency_hash: u64,
+}
+
+/// Exact double-precision projection of a 3D point onto the closest trimmed B-Rep face via OCCT.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct BrepPointProjection {
+    pub closest_mm: [f64; 3],
+    pub normal: [f64; 3],
+    pub signed_distance_mm: f64,
+    pub face_id: u32,
+    pub valid: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2738,6 +2779,9 @@ impl BrepSolid {
                 is_cylindrical: f.is_cylindrical,
                 is_internal: f.is_internal,
                 radius_mm: f.radius,
+                cyl_u_span_rad: f.cyl_u_span_rad,
+                cyl_v_span_mm: f.cyl_v_span_mm,
+                has_closed_circular_edge: f.has_closed_circular_edge,
                 axis_origin: [f.axis_ox, f.axis_oy, f.axis_oz],
                 surface_type: SurfaceKind::from_u8(f.surface_type),
                 bbox_min: [f.bmin_x, f.bmin_y, f.bmin_z],
@@ -3117,6 +3161,42 @@ impl BrepSolid {
         let s = path.to_string_lossy();
         ffi::export_stl_file(&self.inner, &s, deflection)?;
         Ok(())
+    }
+
+    /// Projects each 3D point onto the closest trimmed analytical OCCT B-Rep face among its
+    /// candidate 1-based face IDs (or all faces if a point's candidate slice is empty).
+    /// Returns exact double-precision closest point, outward surface normal, and signed distance.
+    pub fn project_points_to_faces(
+        &self,
+        points_mm: &[[f64; 3]],
+        candidate_face_ids: &[Vec<u32>],
+    ) -> Vec<BrepPointProjection> {
+        if points_mm.is_empty() {
+            return Vec::new();
+        }
+        let mut pts_xyz = Vec::with_capacity(points_mm.len() * 3);
+        let mut flat_cands = Vec::new();
+        let mut offsets = Vec::with_capacity(points_mm.len() + 1);
+        offsets.push(0u32);
+        for (idx, p) in points_mm.iter().enumerate() {
+            pts_xyz.push(p[0]);
+            pts_xyz.push(p[1]);
+            pts_xyz.push(p[2]);
+            if let Some(cands) = candidate_face_ids.get(idx) {
+                flat_cands.extend_from_slice(cands);
+            }
+            offsets.push(flat_cands.len() as u32);
+        }
+        ffi::project_points_to_brep_faces(&self.inner, &pts_xyz, &flat_cands, &offsets)
+            .into_iter()
+            .map(|r| BrepPointProjection {
+                closest_mm: [r.closest_x, r.closest_y, r.closest_z],
+                normal: [r.normal_x, r.normal_y, r.normal_z],
+                signed_distance_mm: r.signed_distance_mm,
+                face_id: r.face_id,
+                valid: r.valid,
+            })
+            .collect()
     }
 
     pub fn export_iges(&self, path: &Path) -> Result<(), KernelError> {
@@ -8839,5 +8919,68 @@ mod tests {
         let cmesh = comp.tessellate(0.5, 0.5);
         assert!(!cmesh.positions.is_empty());
         assert_eq!(bx.mass_properties().num_solids, 1);
+    }
+
+    #[test]
+    fn brep_point_projection_and_cylindrical_topology_bounds_are_exact() {
+        // 1. Exact B-Rep point projection onto curved cylinder (FIX-02 FFI) achieves sub-nanometer
+        //    precision even when the tessellation is coarse.
+        let cyl =
+            BrepSolid::make_cylinder(25.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+        let pts = vec![
+            [25.0, 20.0, 0.0],
+            [25.0 * 0.5_f64.sqrt(), 10.0, 25.0 * 0.5_f64.sqrt()],
+            [25.05, 30.0, 0.0], // +50 um outside
+            [24.97, 15.0, 0.0], // -30 um inside
+        ];
+        let cands = vec![Vec::new(); pts.len()];
+        let projs = cyl.project_points_to_faces(&pts, &cands);
+        assert_eq!(projs.len(), 4);
+        assert!(projs[0].valid && projs[0].signed_distance_mm.abs() < 1e-9);
+        assert!(projs[1].valid && projs[1].signed_distance_mm.abs() < 1e-9);
+        assert!(projs[2].valid && (projs[2].signed_distance_mm - 0.05).abs() < 1e-6);
+        assert!(projs[3].valid && (projs[3].signed_distance_mm + 0.03).abs() < 1e-6);
+
+        // 2. Exact topological cylinder bounds (FIX-11): 360° through-bore vs 90° concave fillet.
+        let base = BrepSolid::make_box([40.0, 10.0, 40.0], [0.0, 0.0, 0.0]).expect("base");
+        let wall = BrepSolid::make_box([40.0, 30.0, 10.0], [0.0, 0.0, 30.0]).expect("wall");
+        let l_bracket = base.fuse(&wall).expect("fuse L");
+        let hole =
+            BrepSolid::make_cylinder(4.0, 20.0, [20.0, -5.0, 15.0], [0.0, 1.0, 0.0]).expect("hole");
+        let holed = l_bracket.cut(&hole).expect("cut hole");
+        let pre_mesh = holed.tessellate(0.25, 0.35);
+        // Inner 90° L-corner edge at Y=10, Z=30, length=40
+        let inner_edge = pre_mesh
+            .edges
+            .iter()
+            .find(|e| {
+                (e.length_mm - 40.0).abs() < 0.2
+                    && (e.midpoint[1] - 10.0).abs() < 0.2
+                    && (e.midpoint[2] - 30.0).abs() < 0.2
+            })
+            .expect("inner L edge");
+        let filleted = holed.fillet(&[inner_edge.id], 3.0).expect("fillet R3");
+        let mesh = filleted.tessellate(0.25, 0.35);
+        let bore_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal && (f.radius_mm - 4.0).abs() < 0.1)
+            .expect("drilled bore face");
+        let fillet_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal && (f.radius_mm - 3.0).abs() < 0.1)
+            .expect("concave fillet face");
+        assert!(
+            bore_face.has_closed_circular_edge
+                && (bore_face.cyl_u_span_rad - 2.0 * std::f64::consts::PI).abs() < 0.05,
+            "360° drilled hole must report closed circular edge & 2*PI U-span: {bore_face:?}"
+        );
+        assert!(
+            !fillet_face.has_closed_circular_edge
+                && (fillet_face.cyl_u_span_rad - std::f64::consts::FRAC_PI_2).abs() < 0.05
+                && (fillet_face.cyl_v_span_mm - 40.0).abs() < 0.2,
+            "90° concave fillet must report PI/2 U-span, 40 mm V-span & no closed circle: {fillet_face:?}"
+        );
     }
 }

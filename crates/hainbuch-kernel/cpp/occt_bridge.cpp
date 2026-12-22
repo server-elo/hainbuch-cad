@@ -21,6 +21,7 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
@@ -7590,6 +7591,9 @@ TessellationResult tessellate_shape(
             fmeta.is_cylindrical = false;
             fmeta.is_internal = false;
             fmeta.radius = 0.0;
+            fmeta.cyl_u_span_rad = 0.0;
+            fmeta.cyl_v_span_mm = 0.0;
+            fmeta.has_closed_circular_edge = false;
             fmeta.axis_ox = 0.0f;
             fmeta.axis_oy = 0.0f;
             fmeta.axis_oz = 0.0f;
@@ -7648,6 +7652,10 @@ TessellationResult tessellate_shape(
                 BRepTools::UVBounds(face, umin, umax, vmin, vmax);
                 if (std::isfinite(umin) && std::isfinite(umax) &&
                     std::isfinite(vmin) && std::isfinite(vmax)) {
+                    const double du_span = std::abs(umax - umin);
+                    const double dv_span = std::abs(vmax - vmin);
+                    fmeta.cyl_u_span_rad = std::min(du_span, 2.0 * M_PI);
+                    fmeta.cyl_v_span_mm = dv_span;
                     double umid = 0.5 * (umin + umax);
                     double vmid = 0.5 * (vmin + vmax);
                     try {
@@ -7668,6 +7676,33 @@ TessellationResult tessellate_shape(
                         }
                     } catch (const Standard_Failure&) {
                     }
+                }
+                // Exact topological check: does this cylinder face possess a closed coaxial circular
+                // boundary edge (>= 355 deg) or coaxial circular arcs on the same end (>= 190 deg)?
+                try {
+                    double max_single_circ_rad = 0.0;
+                    for (TopExp_Explorer eexp(face, TopAbs_EDGE); eexp.More(); eexp.Next()) {
+                        const TopoDS_Edge& te = TopoDS::Edge(eexp.Current());
+                        if (BRep_Tool::Degenerated(te)) {
+                            continue;
+                        }
+                        BRepAdaptor_Curve ac(te);
+                        if (ac.GetType() != GeomAbs_Circle) {
+                            continue;
+                        }
+                        gp_Circ circ = ac.Circle();
+                        const double r_diff = std::abs(circ.Radius() - cyl.Radius());
+                        const double dir_dot = std::abs(
+                            gp_Vec(circ.Axis().Direction()).Dot(ax_vec));
+                        if (r_diff <= std::max(0.05, 0.02 * cyl.Radius()) && dir_dot > 0.995) {
+                            const double e_span = std::abs(ac.LastParameter() - ac.FirstParameter());
+                            if (std::isfinite(e_span)) {
+                                max_single_circ_rad = std::max(max_single_circ_rad, e_span);
+                            }
+                        }
+                    }
+                    fmeta.has_closed_circular_edge = (max_single_circ_rad >= (355.0 * M_PI / 180.0));
+                } catch (const Standard_Failure&) {
                 }
             } else if (surf.GetType() == GeomAbs_Cone) {
                 gp_Dir dir = surf.Cone().Axis().Direction();
@@ -7976,14 +8011,60 @@ TessellationResult tessellate_shape(
 }
 
 namespace {
-// Self-verifying adaptive volume/CG/inertia integration:
+bool inertia_tensor_physically_valid(const gp_Mat& mat, double sign) {
+    const double ixx = sign * mat(1, 1);
+    const double iyy = sign * mat(2, 2);
+    const double izz = sign * mat(3, 3);
+    const double ixy = sign * 0.5 * (mat(1, 2) + mat(2, 1));
+    const double ixz = sign * 0.5 * (mat(1, 3) + mat(3, 1));
+    const double iyz = sign * 0.5 * (mat(2, 3) + mat(3, 2));
+    if (!std::isfinite(ixx) || !std::isfinite(iyy) || !std::isfinite(izz) ||
+        !std::isfinite(ixy) || !std::isfinite(ixz) || !std::isfinite(iyz)) {
+        return false;
+    }
+    const double trace = ixx + iyy + izz;
+    const double eps = 1e-5 * std::max(std::abs(trace), 1.0);
+    if (ixx < -eps || iyy < -eps || izz < -eps) {
+        return false;
+    }
+    // Rigid-body principal/diagonal triangle inequalities: Ixx + Iyy >= Izz, etc.
+    if (ixx + iyy + eps < izz || iyy + izz + eps < ixx || izz + ixx + eps < iyy) {
+        return false;
+    }
+    return true;
+}
+
+double inertia_frobenius_norm(const gp_Mat& mat) {
+    double s = 0.0;
+    for (int r = 1; r <= 3; ++r) {
+        for (int c = 1; c <= 3; ++c) {
+            const double v = mat(r, c);
+            s += v * v;
+        }
+    }
+    return std::sqrt(s);
+}
+
+double inertia_diff_frobenius(const gp_Mat& a, double sign_a, const gp_Mat& b, double sign_b) {
+    double s = 0.0;
+    for (int r = 1; r <= 3; ++r) {
+        for (int c = 1; c <= 3; ++c) {
+            const double d = sign_a * a(r, c) - sign_b * b(r, c);
+            s += d * d;
+        }
+    }
+    return std::sqrt(s);
+}
+
+// Self-verifying adaptive volume, center-of-mass, and inertia integration (FIX-10):
 // 1. Runs OCCT's fast adaptive 2D Gauss integrator (Eps = 1e-6) to eliminate ~1e-5
 //    non-adaptive quadrature drift on obliquely trimmed curved faces (critical for
 //    sub-micron ISO 21940-11 dynamic balancing).
-// 2. Cross-checks against OCCT's span-aware fixed Gauss integrator (~2 ms): on closed
-//    periodic multi-span B-Spline faces (where VolumeProperties(S, VProps, Eps) does
-//    not split knot spans and can diverge), the volume cross-check immediately catches
-//    any > 0.1% discrepancy and upgrades to VolumePropertiesGK with IsUseSpan = True.
+// 2. Independently validates VOLUME, CENTER OF MASS, and INERTIA TENSOR against OCCT's
+//    span-aware fixed Gauss integrator (~2 ms): any discrepancy in volume (> 0.1%), CG
+//    (> 1% of characteristic length), inertia Frobenius norm (> 0.5%), or rigid-body
+//    triangle-inequality violation triggers VolumePropertiesGK(IsUseSpan = True) with
+//    explicit CG/inertia control and independent validation before acceptance.
 void compute_volume_props_accurate(
     const TopoDS_Shape& shape,
     GProp_GProps& vprops,
@@ -7993,31 +8074,81 @@ void compute_volume_props_accurate(
     GProp_GProps base_props(ref_pt);
     BRepGProp::VolumeProperties(shape, base_props);
     const double v_base = base_props.Mass();
+    const double sign_base = (v_base < 0.0) ? -1.0 : 1.0;
 
     GProp_GProps adapt_props(ref_pt);
-    BRepGProp::VolumeProperties(shape, adapt_props, 1e-6);
-    const double v_adapt = adapt_props.Mass();
+    bool adapt_ok = false;
+    try {
+        BRepGProp::VolumeProperties(shape, adapt_props, 1e-6);
+        const double v_adapt = adapt_props.Mass();
+        const double sign_adapt = (v_adapt < 0.0) ? -1.0 : 1.0;
 
-    const bool adapt_ok = std::isfinite(v_adapt) && std::isfinite(v_base) &&
-        (std::abs(v_adapt - v_base) <= 1e-3 * std::max(std::abs(v_base), 1.0));
+        adapt_ok = std::isfinite(v_adapt) && std::isfinite(v_base) &&
+            (v_base * v_adapt >= 0.0) &&
+            (std::abs(v_adapt - v_base) <= 1e-3 * std::max(std::abs(v_base), 1.0));
+
+        if (adapt_ok && need_cg && std::abs(v_base) > 1e-12) {
+            gp_Pnt cg_base = base_props.CentreOfMass();
+            gp_Pnt cg_adapt = adapt_props.CentreOfMass();
+            const bool cg_finite =
+                std::isfinite(cg_base.X()) && std::isfinite(cg_base.Y()) && std::isfinite(cg_base.Z()) &&
+                std::isfinite(cg_adapt.X()) && std::isfinite(cg_adapt.Y()) && std::isfinite(cg_adapt.Z());
+            const double l_char = std::max(std::cbrt(std::abs(v_base)), 1.0);
+            if (!cg_finite || cg_adapt.Distance(cg_base) > 1e-2 * l_char) {
+                adapt_ok = false;
+            }
+        }
+
+        if (adapt_ok && need_inertia && std::abs(v_base) > 1e-12) {
+            const gp_Mat m_base = base_props.MatrixOfInertia();
+            const gp_Mat m_adapt = adapt_props.MatrixOfInertia();
+            if (!inertia_tensor_physically_valid(m_adapt, sign_adapt)) {
+                adapt_ok = false;
+            } else if (inertia_tensor_physically_valid(m_base, sign_base)) {
+                const double norm_base = std::max(inertia_frobenius_norm(m_base), 1.0);
+                const double diff_frob = inertia_diff_frobenius(m_adapt, sign_adapt, m_base, sign_base);
+                if (!std::isfinite(diff_frob) || diff_frob > 5e-3 * norm_base) {
+                    adapt_ok = false;
+                }
+            }
+        }
+    } catch (const Standard_Failure&) {
+        adapt_ok = false;
+    }
+
     if (adapt_ok) {
         vprops = adapt_props;
         return;
     }
 
-    GProp_GProps gk_props(ref_pt);
-    const Standard_Real err = BRepGProp::VolumePropertiesGK(
-        shape,
-        gk_props,
-        1e-5,
-        Standard_False,
-        Standard_True,
-        need_cg ? Standard_True : Standard_False,
-        need_inertia ? Standard_True : Standard_False,
-        Standard_False);
-    if (err >= 0.0 && std::isfinite(gk_props.Mass())) {
-        vprops = gk_props;
-        return;
+    try {
+        GProp_GProps gk_props(ref_pt);
+        const Standard_Real err = BRepGProp::VolumePropertiesGK(
+            shape,
+            gk_props,
+            1e-5,
+            Standard_False,
+            Standard_True,
+            need_cg ? Standard_True : Standard_False,
+            need_inertia ? Standard_True : Standard_False,
+            Standard_False);
+        const double v_gk = gk_props.Mass();
+        if (err >= 0.0 && err <= 1e-2 && std::isfinite(v_gk) && (v_base * v_gk >= 0.0)) {
+            bool gk_ok = true;
+            if (need_cg && std::abs(v_gk) > 1e-12) {
+                gp_Pnt cg_gk = gk_props.CentreOfMass();
+                gk_ok = std::isfinite(cg_gk.X()) && std::isfinite(cg_gk.Y()) && std::isfinite(cg_gk.Z());
+            }
+            if (gk_ok && need_inertia && std::abs(v_gk) > 1e-12) {
+                const double sign_gk = (v_gk < 0.0) ? -1.0 : 1.0;
+                gk_ok = inertia_tensor_physically_valid(gk_props.MatrixOfInertia(), sign_gk);
+            }
+            if (gk_ok) {
+                vprops = gk_props;
+                return;
+            }
+        }
+    } catch (const Standard_Failure&) {
     }
     vprops = base_props;
 }
@@ -8030,8 +8161,26 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
         if (shape.shape.IsNull()) {
             return out;
         }
+        Bnd_Box bbox;
+        // Use exact tight B-Rep extrema (AddOptimal, ignoring stale triangulation & control-polygon hulls)
+        // so mass_properties bounding boxes are accurate to sub-micron precision before & after STEP round-trips.
+        BRepBndLib::AddOptimal(shape.shape, bbox, Standard_False, Standard_False);
+        if (bbox.IsVoid()) {
+            BRepBndLib::Add(shape.shape, bbox);
+        }
+        gp_Pnt ref_pt(0.0, 0.0, 0.0);
+        if (!bbox.IsVoid()) {
+            double bx0 = 0.0, by0 = 0.0, bz0 = 0.0, bx1 = 0.0, by1 = 0.0, bz1 = 0.0;
+            bbox.Get(bx0, by0, bz0, bx1, by1, bz1);
+            const double cx = 0.5 * (bx0 + bx1);
+            const double cy = 0.5 * (by0 + by1);
+            const double cz = 0.5 * (bz0 + bz1);
+            if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+                ref_pt = gp_Pnt(cx, cy, cz);
+            }
+        }
         GProp_GProps vprops;
-        compute_volume_props_accurate(shape.shape, vprops, gp_Pnt(0.0, 0.0, 0.0), true, false);
+        compute_volume_props_accurate(shape.shape, vprops, ref_pt, true, false);
         out.volume_mm3 = std::isfinite(vprops.Mass()) ? std::abs(vprops.Mass()) : 0.0;
         gp_Pnt com = vprops.CentreOfMass();
         out.com_x = std::isfinite(com.X()) ? com.X() : 0.0;
@@ -8042,13 +8191,6 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
         BRepGProp::SurfaceProperties(shape.shape, sprops);
         out.surface_area_mm2 = std::isfinite(sprops.Mass()) ? std::abs(sprops.Mass()) : 0.0;
 
-        Bnd_Box bbox;
-        // Use exact tight B-Rep extrema (AddOptimal, ignoring stale triangulation & control-polygon hulls)
-        // so mass_properties bounding boxes are accurate to sub-micron precision before & after STEP round-trips.
-        BRepBndLib::AddOptimal(shape.shape, bbox, Standard_False, Standard_False);
-        if (bbox.IsVoid()) {
-            BRepBndLib::Add(shape.shape, bbox);
-        }
         if (!bbox.IsVoid()) {
             bbox.Get(
                 out.bbox_min_x, out.bbox_min_y, out.bbox_min_z,
@@ -11078,8 +11220,24 @@ GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape) {
                 "Short edge(s) (< 0.05 mm) detected: " + std::to_string(out.short_edge_ids.size())));
         }
 
+        Bnd_Box v_bbox;
+        BRepBndLib::AddOptimal(shape.shape, v_bbox, Standard_False, Standard_False);
+        if (v_bbox.IsVoid()) {
+            BRepBndLib::Add(shape.shape, v_bbox);
+        }
+        gp_Pnt v_ref_pt(0.0, 0.0, 0.0);
+        if (!v_bbox.IsVoid()) {
+            double bx0 = 0.0, by0 = 0.0, bz0 = 0.0, bx1 = 0.0, by1 = 0.0, bz1 = 0.0;
+            v_bbox.Get(bx0, by0, bz0, bx1, by1, bz1);
+            const double cx = 0.5 * (bx0 + bx1);
+            const double cy = 0.5 * (by0 + by1);
+            const double cz = 0.5 * (bz0 + bz1);
+            if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+                v_ref_pt = gp_Pnt(cx, cy, cz);
+            }
+        }
         GProp_GProps vprops;
-        compute_volume_props_accurate(shape.shape, vprops, gp_Pnt(0.0, 0.0, 0.0), false, false);
+        compute_volume_props_accurate(shape.shape, vprops, v_ref_pt, false, false);
         bool volume_positive = std::isfinite(vprops.Mass()) && vprops.Mass() > 1e-6;
         out.volume_mm3 = std::isfinite(vprops.Mass()) ? std::abs(vprops.Mass()) : 0.0;
         if (!volume_positive) {
@@ -11211,6 +11369,180 @@ rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape) {
         return out;
     } catch (...) {
         return rust::Vec<EdgeAdjacencyFfi>();
+    }
+}
+
+rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
+    const ShapeHandle& shape,
+    rust::Slice<const double> pts_xyz,
+    rust::Slice<const uint32_t> cand_face_ids,
+    rust::Slice<const uint32_t> cand_offsets) {
+    rust::Vec<BrepPointProjectionFfi> out;
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        const size_t n_pts = pts_xyz.size() / 3;
+        out.reserve(n_pts);
+        if (shape.shape.IsNull() || n_pts == 0 || cand_offsets.size() != n_pts + 1) {
+            return out;
+        }
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        const int n_faces = face_map.Extent();
+        if (n_faces == 0) {
+            return out;
+        }
+
+        for (size_t i = 0; i < n_pts; ++i) {
+            BrepPointProjectionFfi res{};
+            res.closest_x = 0.0;
+            res.closest_y = 0.0;
+            res.closest_z = 0.0;
+            res.normal_x = 0.0;
+            res.normal_y = 1.0;
+            res.normal_z = 0.0;
+            res.signed_distance_mm = 0.0;
+            res.face_id = 0;
+            res.valid = false;
+
+            const double px = pts_xyz[i * 3];
+            const double py = pts_xyz[i * 3 + 1];
+            const double pz = pts_xyz[i * 3 + 2];
+            if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+                out.push_back(res);
+                continue;
+            }
+            const gp_Pnt p_pt(px, py, pz);
+            const TopoDS_Vertex vtx = BRepBuilderAPI_MakeVertex(p_pt);
+
+            const size_t start = static_cast<size_t>(cand_offsets[i]);
+            const size_t end = std::min(static_cast<size_t>(cand_offsets[i + 1]), cand_face_ids.size());
+
+            double best_dist = std::numeric_limits<double>::infinity();
+            gp_Pnt best_q = p_pt;
+            uint32_t best_fid = 0;
+            bool best_in_face_interior = false;
+
+            auto eval_face = [&](uint32_t fid) {
+                if (!valid_map_id(fid, face_map)) {
+                    return;
+                }
+                try {
+                    const TopoDS_Face& f = TopoDS::Face(face_map(static_cast<int>(fid)));
+                    BRepExtrema_DistShapeShape dist(vtx, f);
+                    if (dist.IsDone() && dist.NbSolution() > 0) {
+                        const double d = dist.Value();
+                        if (std::isfinite(d) && d < best_dist) {
+                            gp_Pnt q = dist.PointOnShape2(1);
+                            if (std::isfinite(q.X()) && std::isfinite(q.Y()) && std::isfinite(q.Z())) {
+                                best_dist = d;
+                                best_q = q;
+                                best_fid = fid;
+                                best_in_face_interior =
+                                    (dist.SupportTypeShape2(1) == BRepExtrema_IsInFace);
+                            }
+                        }
+                    }
+                } catch (const Standard_Failure&) {
+                }
+            };
+
+            if (start < end) {
+                for (size_t k = start; k < end; ++k) {
+                    eval_face(cand_face_ids[k]);
+                }
+                // Fall back to full face scan if every candidate ID was invalid or failed extrema.
+                if (best_fid == 0) {
+                    for (int fi = 1; fi <= n_faces; ++fi) {
+                        eval_face(static_cast<uint32_t>(fi));
+                    }
+                }
+            } else {
+                for (int fi = 1; fi <= n_faces; ++fi) {
+                    eval_face(static_cast<uint32_t>(fi));
+                }
+            }
+
+            if (best_fid == 0 || !std::isfinite(best_dist)) {
+                out.push_back(res);
+                continue;
+            }
+
+            // Evaluate exact analytical outward unit normal at closest point Q on winning face.
+            gp_Vec n_out(0.0, 1.0, 0.0);
+            bool have_normal = false;
+            try {
+                const TopoDS_Face& wf = TopoDS::Face(face_map(static_cast<int>(best_fid)));
+                Handle(Geom_Surface) gsurf = BRep_Tool::Surface(wf);
+                if (!gsurf.IsNull()) {
+                    double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+                    BRepTools::UVBounds(wf, umin, umax, vmin, vmax);
+                    GeomAPI_ProjectPointOnSurf proj(best_q, gsurf, umin, umax, vmin, vmax);
+                    double u = 0.0, v = 0.0;
+                    bool got_uv = false;
+                    if (proj.NbPoints() > 0) {
+                        proj.LowerDistanceParameters(u, v);
+                        got_uv = std::isfinite(u) && std::isfinite(v);
+                    } else {
+                        GeomAPI_ProjectPointOnSurf proj_unbounded(best_q, gsurf);
+                        if (proj_unbounded.NbPoints() > 0) {
+                            proj_unbounded.LowerDistanceParameters(u, v);
+                            got_uv = std::isfinite(u) && std::isfinite(v);
+                        }
+                    }
+                    if (got_uv) {
+                        BRepAdaptor_Surface asurf(wf, Standard_False);
+                        gp_Pnt spt;
+                        gp_Vec du, dv;
+                        asurf.D1(u, v, spt, du, dv);
+                        gp_Vec n = du.Crossed(dv);
+                        if (wf.Orientation() == TopAbs_REVERSED) {
+                            n.Reverse();
+                        }
+                        const double mag = n.Magnitude();
+                        if (std::isfinite(mag) && mag > 1e-12) {
+                            n_out = n * (1.0 / mag);
+                            have_normal = true;
+                        }
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+
+            const gp_Vec diff(best_q, p_pt);
+            double sign = (have_normal && diff.Dot(n_out) < 0.0) ? -1.0 : 1.0;
+            // On edges/vertices (acute convex/concave dihedrals) or degenerate UV poles,
+            // dot(diff, face_normal) is ambiguous: classify strictly with BRepClass3d_SolidClassifier.
+            if ((!best_in_face_interior || !have_normal) && best_dist > 1e-12) {
+                try {
+                    BRepClass3d_SolidClassifier cls(shape.shape, p_pt, 1e-7);
+                    const TopAbs_State st = cls.State();
+                    if (st == TopAbs_IN) {
+                        sign = -1.0;
+                    } else if (st == TopAbs_OUT) {
+                        sign = 1.0;
+                    }
+                } catch (const Standard_Failure&) {
+                }
+            }
+            if (!have_normal && best_dist > 1e-12) {
+                n_out = diff * (sign / best_dist);
+                have_normal = true;
+            }
+
+            res.closest_x = best_q.X();
+            res.closest_y = best_q.Y();
+            res.closest_z = best_q.Z();
+            res.normal_x = n_out.X();
+            res.normal_y = n_out.Y();
+            res.normal_z = n_out.Z();
+            res.signed_distance_mm = sign * best_dist;
+            res.face_id = best_fid;
+            res.valid = true;
+            out.push_back(res);
+        }
+        return out;
+    } catch (...) {
+        return out;
     }
 }
 

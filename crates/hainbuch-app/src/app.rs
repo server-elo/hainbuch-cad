@@ -6537,6 +6537,11 @@ impl eframe::App for HainbuchCadApp {
                         }
                     }
                 }
+                BackgroundResult::WorkerAborted { label } => {
+                    self.status_toast = format!(
+                        "Hintergrund-Job '{label}' unerwartet abgebrochen (Worker-Fehler)."
+                    );
+                }
             }
         }
         if self.worker.is_busy() {

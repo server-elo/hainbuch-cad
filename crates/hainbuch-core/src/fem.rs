@@ -64,6 +64,8 @@ pub enum FemStatus {
     NotConverged,
     MeshingFailed,
     Cancelled,
+    /// Post-mesh actual DOF count or estimated sparse-matrix/LDLT memory exceeded the active budget.
+    ResourceBudgetExceeded,
 }
 
 fn default_surface_kind_other() -> hainbuch_kernel::SurfaceKind {
@@ -785,7 +787,8 @@ pub(crate) enum PcgError {
 /// Normalizes `rhs` to unit norm before iteration and guards every iterate against `NaN`/`Inf`
 /// and relative curvature breakdown so tiny loads (e.g. `1e-3 N`) converge cleanly while
 /// non-finite iterates can never silently report convergence.
-pub(crate) fn solve_pcg_linear(
+#[cfg(test)]
+fn solve_pcg_linear(
     csr_cols: &[Vec<(usize, f64)>],
     inv_diag: &[f64],
     rhs: &[f64],
@@ -906,13 +909,25 @@ pub(crate) fn solve_pcg_linear_ctx(
         }
         let ref_scale = *pap_ref.get_or_insert(pap.max(rz0));
         if pap <= 1e-30 * ref_scale || rz_old <= 1e-30 * rz0 {
-            let r_cur = r.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if r_cur.is_finite() && r_cur < rel_tol && u.iter().all(|v| v.is_finite()) {
-                for v in &mut u {
-                    *v *= rhs_norm;
+            if u.iter().all(|v| v.is_finite()) {
+                // Verify TRUE residual `||b - K*u|| / ||b||` rather than drifted recursive `r`
+                let mut true_r_sq = 0.0_f64;
+                for i in 0..ndof {
+                    let mut ku_i = 0.0;
+                    for &(c, v) in &csr_cols[i] {
+                        ku_i += v * u[c];
+                    }
+                    let diff = rhs[i] * inv_rhs_norm - ku_i;
+                    true_r_sq += diff * diff;
                 }
-                if u.iter().all(|v| v.is_finite()) {
-                    return Ok((u, it));
+                let true_rel = true_r_sq.sqrt();
+                if true_rel.is_finite() && true_rel <= rel_tol * 5.0 {
+                    for v in &mut u {
+                        *v *= rhs_norm;
+                    }
+                    if u.iter().all(|v| v.is_finite()) {
+                        return Ok((u, it));
+                    }
                 }
             }
             return Err(PcgError::NotConverged(it));
@@ -960,6 +975,19 @@ pub(crate) fn solve_pcg_linear_ctx(
                 }
                 r[i] = rhs[i] * inv_rhs_norm - ku_i;
             }
+            // True-residual restart: MUST reset search direction `p = z` (`beta = 0`) so we never
+            // divide true `rz_new` by tiny drifted `rz_old` (which would blow up `beta ~ 1e8`!).
+            let mut rz_restart = 0.0;
+            for i in 0..ndof {
+                z[i] = r[i] * inv_diag[i];
+                p[i] = z[i];
+                rz_restart += r[i] * z[i];
+            }
+            if !rz_restart.is_finite() || rz_restart < 0.0 {
+                return Err(PcgError::NotConverged(it));
+            }
+            rz_old = rz_restart;
+            continue;
         }
         let mut rz_new = 0.0;
         for i in 0..ndof {
@@ -2043,6 +2071,20 @@ fn run_conformal_tet4_gmsh(
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
+    let actual_bytes = estimate_actual_fem_solver_bytes(ndof, tets.len(), 4);
+    if let Err(msg) = ctx.check_mesh_budget(ndof, actual_bytes) {
+        return Ok(fail_fem(
+            FemStatus::ResourceBudgetExceeded,
+            "Conformal Tet4 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            msg,
+            warnings,
+        ));
+    }
     let mut amin = [f64::INFINITY; 3];
     let mut amax = [f64::NEG_INFINITY; 3];
     for p in &node_coords {
@@ -2273,6 +2315,24 @@ fn run_conformal_tet4_gmsh(
         }
     }
 
+    if valid_tets < tets.len() {
+        return Ok(fail_fem(
+            FemStatus::NotConverged,
+            "Conformal Tet4 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: {} von {} Tet4-Elementen sind invertiert oder degeneriert.",
+                tets.len() - valid_tets,
+                tets.len()
+            ),
+            warnings,
+        ));
+    }
+
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     for i in 0..ndof {
@@ -2462,10 +2522,20 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
-    if equilibrium_error_rel > 0.05 {
-        warnings.push(format!(
-            "Statisches Gleichgewicht weicht um {:.2}% ab (Reaktion vs. Last).",
-            equilibrium_error_rel * 100.0
+    if !equilibrium_error_rel.is_finite() || equilibrium_error_rel > 0.05 {
+        return Ok(fail_fem(
+            FemStatus::NotConverged,
+            "Conformal Tet4 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: Statisches Gleichgewicht (Tet4) verletzt (Abweichung {:.2}% > 5%).",
+                equilibrium_error_rel * 100.0
+            ),
+            warnings,
         ));
     }
     let quality =
@@ -2774,6 +2844,20 @@ fn run_conformal_tet10_gmsh(
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
+    let actual_bytes = estimate_actual_fem_solver_bytes(ndof, tets.len(), 10);
+    if let Err(msg) = ctx.check_mesh_budget(ndof, actual_bytes) {
+        return Ok(fail_fem(
+            FemStatus::ResourceBudgetExceeded,
+            "Conformal Tet10 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            msg,
+            warnings,
+        ));
+    }
     let mut amin = [f64::INFINITY; 3];
     let mut amax = [f64::NEG_INFINITY; 3];
     for p in &node_coords {
@@ -3062,6 +3146,24 @@ fn run_conformal_tet10_gmsh(
         }
     }
 
+    if valid_tets < tets.len() {
+        return Ok(fail_fem(
+            FemStatus::NotConverged,
+            "Conformal Tet10 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: {} von {} Tet10-Elementen sind lokal invertiert oder degeneriert.",
+                tets.len() - valid_tets,
+                tets.len()
+            ),
+            warnings,
+        ));
+    }
+
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     for i in 0..ndof {
@@ -3282,10 +3384,20 @@ fn run_conformal_tet10_gmsh(
     let quality =
         crate::fem_direct::compute_tet4_quality_and_zz_error(&node_coords, &corner_tets, &[]);
     warnings.extend(quality.warnings.iter().cloned());
-    if equilibrium_error_rel > 0.05 {
-        warnings.push(format!(
-            "Statisches Gleichgewicht (Tet10) weicht um {:.2}% ab.",
-            equilibrium_error_rel * 100.0
+    if !equilibrium_error_rel.is_finite() || equilibrium_error_rel > 0.05 {
+        return Ok(fail_fem(
+            FemStatus::NotConverged,
+            "Conformal Tet10 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: Statisches Gleichgewicht (Tet10) verletzt (Abweichung {:.2}% > 5%).",
+                equilibrium_error_rel * 100.0
+            ),
+            warnings,
         ));
     }
 
@@ -3601,6 +3713,19 @@ pub fn run_fem_analysis_with_tnp(
         }
     }
     let inside = solid.classify_points_in_solid(&centers);
+    if inside.len() != centers.len() {
+        return fail_fem(
+            FemStatus::InvalidEmptyMesh,
+            "Voxel Hex8",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            "Abbruch: OCCT-Punktklassifizierung lieferte inkonsistente Voxel-Anzahl.",
+            warnings,
+        );
+    }
     let mut raw_elems: Vec<[usize; 3]> = Vec::new();
     let mut idx = 0;
     for ix in 0..nx {
@@ -3753,6 +3878,20 @@ pub fn run_fem_analysis_with_tnp(
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
+    let actual_bytes = estimate_actual_fem_solver_bytes(ndof, elem_nodes.len(), 8);
+    if let Err(msg) = ctx.check_mesh_budget(ndof, actual_bytes) {
+        return fail_fem(
+            FemStatus::ResourceBudgetExceeded,
+            "Voxel Hex8",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            msg,
+            warnings,
+        );
+    }
     amin = [f64::INFINITY; 3];
     amax = [f64::NEG_INFINITY; 3];
     for p in &node_coords {
@@ -4018,7 +4157,20 @@ pub fn run_fem_analysis_with_tnp(
         } else {
             let diag = rows[i].get(&i).copied().unwrap_or(0.0);
             if !diag.is_finite() || diag <= 1e-12 {
-                elim_dof[i] = true;
+                // NEVER silently clamp an invalid free DOF to u = 0 / rhs = 0!
+                return fail_fem(
+                    FemStatus::NotConverged,
+                    "Voxel Hex8",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    format!(
+                        "Abbruch: Nicht-positive oder nicht-endliche Steifigkeitsdiagonale (DOF {i}, diag={diag:.3e})."
+                    ),
+                    warnings,
+                );
             }
         }
     }
@@ -4266,6 +4418,22 @@ pub fn run_fem_analysis_with_tnp(
         + (reaction_force_n[2] + config.force_n[2]).powi(2))
     .sqrt();
     let equilibrium_error_rel = eq_err_abs / f_mag.max(1e-12);
+    if !equilibrium_error_rel.is_finite() || equilibrium_error_rel > 0.05 {
+        return fail_fem(
+            FemStatus::NotConverged,
+            "Voxel Hex8",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: Statisches Gleichgewicht (Voxel Hex8) verletzt (Abweichung {:.2}% > 5%).",
+                equilibrium_error_rel * 100.0
+            ),
+            warnings,
+        );
+    }
 
     ctx.set_progress(1.0);
     FemResult {
@@ -4561,15 +4729,45 @@ pub enum ConvergenceVerdict {
     Failed,
 }
 
-/// Quantified Richardson-extrapolation & Roache Grid Convergence Index (GCI) discretization estimate.
+/// Classification of 3-grid Richardson convergence behavior (ASME V&V 20-2009 / Roache GCI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GciConvergenceStatus {
+    /// Monotonic convergence inside the asymptotic range (`0.85 <= AR <= 1.15`).
+    AsymptoticMonotonic,
+    /// Monotonic error decrease, but outside the verified asymptotic range (conservative `Fs = 3.0`).
+    NonAsymptoticMonotonic,
+    /// Alternating sign between consecutive mesh refinements (`e12 * e23 < 0`).
+    Oscillatory,
+    /// Error magnitude increased upon mesh refinement (`|e23| >= |e12|`).
+    Divergent,
+    /// Insufficient refinement ratio or fewer than 3 valid grids.
+    #[default]
+    InsufficientRefinement,
+}
+
+/// Quantified Richardson-extrapolation & Roache Grid Convergence Index (GCI) discretization estimate
+/// with independent observed orders for displacement and strain energy, exact non-uniform refinement
+/// root-finding (Celik / ASME V&V 20-2009), uncapped GCI uncertainty, and asymptotic-range audit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscretizationEstimate {
     pub observed_order_disp: f64,
+    #[serde(default)]
+    pub observed_order_energy: f64,
     pub extrapolated_displacement_mm: f64,
     pub gci_disp_fine_pct: f64,
     pub extrapolated_strain_energy_mj: f64,
     pub gci_energy_fine_pct: f64,
     pub monotonic_convergence: bool,
+    #[serde(default)]
+    pub asymptotic_ratio_disp: Option<f64>,
+    #[serde(default)]
+    pub asymptotic_ratio_energy: Option<f64>,
+    #[serde(default)]
+    pub disp_status: GciConvergenceStatus,
+    #[serde(default)]
+    pub energy_status: GciConvergenceStatus,
+    #[serde(default)]
+    pub asymptotic_range_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4644,7 +4842,182 @@ pub fn estimate_fem_dofs_and_memory_bytes(
     (est_dofs, est_bytes)
 }
 
-fn compute_richardson_gci(
+/// Stage-2 post-mesh solver memory estimate computed directly from actual generated mesh
+/// topology (`ndof`, `num_elements`, `nodes_per_elem`) BEFORE allocating sparse stiffness
+/// matrices, assembly triplets, or LDLT factorization buffers.
+pub fn estimate_actual_fem_solver_bytes(
+    ndof: usize,
+    num_elements: usize,
+    nodes_per_elem: usize,
+) -> usize {
+    let local_dofs = nodes_per_elem.saturating_mul(3);
+    let mesh_and_vec_bytes = ndof
+        .saturating_mul(64)
+        .saturating_add(num_elements.saturating_mul(nodes_per_elem.saturating_mul(16)));
+    let elem_upper_entries = local_dofs.saturating_mul(local_dofs + 1) / 2;
+    let coo_bytes = num_elements
+        .saturating_mul(elem_upper_entries)
+        .saturating_mul(24);
+    let csr_and_factor_bytes = match nodes_per_elem {
+        10 => ndof.saturating_mul(3_200),
+        8 => ndof.saturating_mul(1_600),
+        _ => ndof.saturating_mul(1_800),
+    };
+    mesh_and_vec_bytes
+        .saturating_add(coo_bytes)
+        .saturating_add(csr_and_factor_bytes)
+}
+
+/// Exact root-finder for the general non-uniform Richardson convergence equation (Celik / ASME V&V 20):
+/// `(r23^p * (r12^p - 1)) / (r23^p - 1) = |e12| / |e23|`
+/// Returns `Some(p)` when a unique positive observed order exists (`|e12|/|e23| > ln(r12)/ln(r23)`).
+fn solve_richardson_order_nonuniform(r12: f64, r23: f64, abs_ratio: f64) -> Option<f64> {
+    if !r12.is_finite()
+        || !r23.is_finite()
+        || !abs_ratio.is_finite()
+        || r12 <= 1.0
+        || r23 <= 1.0
+        || abs_ratio <= 0.0
+    {
+        return None;
+    }
+    let lim_zero = r12.ln() / r23.ln();
+    if abs_ratio <= lim_zero + 1e-12 {
+        return None;
+    }
+    let eval = |p: f64| -> f64 {
+        let a = r23.powf(p);
+        let b = r12.powf(p) - 1.0;
+        let denom = a - 1.0;
+        if denom.abs() < 1e-15 {
+            lim_zero
+        } else {
+            (a * b) / denom
+        }
+    };
+    let mut lo = 1e-4_f64;
+    let mut hi = 1.0_f64;
+    while hi < 25.0 && eval(hi) < abs_ratio {
+        hi *= 2.0;
+    }
+    if eval(hi) < abs_ratio {
+        return Some(hi.min(25.0));
+    }
+    for _ in 0..90 {
+        let mid = 0.5 * (lo + hi);
+        if eval(mid) < abs_ratio {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+struct QuantityGci {
+    order: f64,
+    extrapolated: f64,
+    gci_fine_pct: f64,
+    asymptotic_ratio: Option<f64>,
+    status: GciConvergenceStatus,
+}
+
+fn evaluate_quantity_gci(
+    f1: f64,
+    f2: f64,
+    f3: f64,
+    r12: f64,
+    r23: f64,
+    formal_p: f64,
+) -> QuantityGci {
+    let e12 = f2 - f1;
+    let e23 = f3 - f2;
+    let scale = f3.abs().max(f2.abs()).max(f1.abs()).max(1e-9);
+    if e23.abs() <= 1e-12 * scale && e12.abs() <= 1e-12 * scale {
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 0.0,
+            asymptotic_ratio: Some(1.0),
+            status: GciConvergenceStatus::AsymptoticMonotonic,
+        };
+    }
+
+    let rel23_pct = relative_change_pct(f2, f3, 1e-9).unwrap_or(f64::INFINITY);
+    let rel12_pct = relative_change_pct(f1, f2, 1e-9).unwrap_or(f64::INFINITY);
+
+    if e12.abs() <= 1e-15 * scale {
+        let denom = (r23.powf(formal_p) - 1.0).max(1e-6);
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 3.0 * rel23_pct / denom,
+            asymptotic_ratio: None,
+            status: GciConvergenceStatus::Divergent,
+        };
+    }
+    let ratio_signed = e23 / e12;
+    if ratio_signed < 0.0 {
+        let denom = (r23.powf(formal_p) - 1.0).max(1e-6);
+        let status = if ratio_signed.abs() >= 1.0 {
+            GciConvergenceStatus::Divergent
+        } else {
+            GciConvergenceStatus::Oscillatory
+        };
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 3.0 * rel23_pct / denom,
+            asymptotic_ratio: None,
+            status,
+        };
+    }
+    if e23.abs() >= e12.abs() {
+        let denom = (r23.powf(formal_p) - 1.0).max(1e-6);
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 3.0 * rel23_pct / denom,
+            asymptotic_ratio: None,
+            status: GciConvergenceStatus::Divergent,
+        };
+    }
+
+    let abs_ratio = e12.abs() / e23.abs().max(1e-30);
+    let solved_p = solve_richardson_order_nonuniform(r12, r23, abs_ratio);
+    let (p_obs, has_valid_order) = match solved_p {
+        Some(p) if p.is_finite() && p >= 0.05 => (p, true),
+        _ => (formal_p.min(0.5), false),
+    };
+    let denom23 = (r23.powf(p_obs) - 1.0).max(1e-6);
+    let denom12 = (r12.powf(p_obs) - 1.0).max(1e-6);
+
+    let raw_gci_fine = rel23_pct / denom23;
+    let raw_gci_coarse = rel12_pct / denom12;
+    let asymp_ratio = if raw_gci_fine > 1e-12 && raw_gci_coarse.is_finite() {
+        Some(raw_gci_coarse / (r23.powf(p_obs) * raw_gci_fine))
+    } else {
+        None
+    };
+    let in_asymptotic_range = has_valid_order
+        && asymp_ratio.is_some_and(|ar| ar.is_finite() && (0.85..=1.15).contains(&ar));
+    let fs = if in_asymptotic_range { 1.25 } else { 3.0 };
+    let status = if in_asymptotic_range {
+        GciConvergenceStatus::AsymptoticMonotonic
+    } else {
+        GciConvergenceStatus::NonAsymptoticMonotonic
+    };
+    let ext = f3 + e23 / denom23;
+    QuantityGci {
+        order: p_obs,
+        extrapolated: ext,
+        gci_fine_pct: fs * raw_gci_fine,
+        asymptotic_ratio: asymp_ratio,
+        status,
+    }
+}
+
+pub fn compute_richardson_gci(
     steps: &[AdaptiveConvergenceStep],
     mesher: FemMesherKind,
 ) -> Option<DiscretizationEstimate> {
@@ -4670,37 +5043,46 @@ fn compute_richardson_gci(
         _ => 1.0_f64,
     };
 
-    let e12_u = s2.max_displacement_mm - s1.max_displacement_mm;
-    let e23_u = s3.max_displacement_mm - s2.max_displacement_mm;
-    let monotonic = e12_u * e23_u > 0.0 && e12_u.abs() > e23_u.abs() && e23_u.abs() > 1e-12;
-    let p_obs = if monotonic {
-        let ratio = (e12_u.abs() / e23_u.abs()).ln();
-        let r_avg = 0.5 * (r12 + r23);
-        (ratio / r_avg.ln()).clamp(0.5, 4.0)
-    } else {
-        formal_p
-    };
-    let fs = if monotonic { 1.25 } else { 3.0 };
-    let denom = (r23.powf(p_obs) - 1.0).max(0.05);
+    let q_u = evaluate_quantity_gci(
+        s1.max_displacement_mm,
+        s2.max_displacement_mm,
+        s3.max_displacement_mm,
+        r12,
+        r23,
+        formal_p,
+    );
+    let q_e = evaluate_quantity_gci(
+        s1.strain_energy_mj,
+        s2.strain_energy_mj,
+        s3.strain_energy_mj,
+        r12,
+        r23,
+        formal_p,
+    );
 
-    let ext_u = s3.max_displacement_mm + e23_u / denom;
-    let rel_u =
-        relative_change_pct(s2.max_displacement_mm, s3.max_displacement_mm, 1e-9).unwrap_or(100.0);
-    let gci_u = (fs * rel_u / denom).min(100.0);
-
-    let e23_e = s3.strain_energy_mj - s2.strain_energy_mj;
-    let ext_e = s3.strain_energy_mj + e23_e / denom;
-    let rel_e =
-        relative_change_pct(s2.strain_energy_mj, s3.strain_energy_mj, 1e-9).unwrap_or(100.0);
-    let gci_e = (fs * rel_e / denom).min(100.0);
+    let monotonic = matches!(
+        q_u.status,
+        GciConvergenceStatus::AsymptoticMonotonic | GciConvergenceStatus::NonAsymptoticMonotonic
+    ) && matches!(
+        q_e.status,
+        GciConvergenceStatus::AsymptoticMonotonic | GciConvergenceStatus::NonAsymptoticMonotonic
+    );
+    let asymptotic_range_verified = q_u.status == GciConvergenceStatus::AsymptoticMonotonic
+        && q_e.status == GciConvergenceStatus::AsymptoticMonotonic;
 
     Some(DiscretizationEstimate {
-        observed_order_disp: p_obs,
-        extrapolated_displacement_mm: ext_u,
-        gci_disp_fine_pct: gci_u,
-        extrapolated_strain_energy_mj: ext_e,
-        gci_energy_fine_pct: gci_e,
+        observed_order_disp: q_u.order,
+        observed_order_energy: q_e.order,
+        extrapolated_displacement_mm: q_u.extrapolated,
+        gci_disp_fine_pct: q_u.gci_fine_pct,
+        extrapolated_strain_energy_mj: q_e.extrapolated,
+        gci_energy_fine_pct: q_e.gci_fine_pct,
         monotonic_convergence: monotonic,
+        asymptotic_ratio_disp: q_u.asymptotic_ratio,
+        asymptotic_ratio_energy: q_e.asymptotic_ratio,
+        disp_status: q_u.status,
+        energy_status: q_e.status,
+        asymptotic_range_verified,
     })
 }
 
@@ -4738,7 +5120,7 @@ fn closest_point_on_triangle_bary(
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3).max(1e-30);
+        let v = (d1 / (d1 - d3).max(1e-30)).clamp(0.0, 1.0);
         return dist_sq_bary([1.0 - v, v, 0.0]);
     }
     let cp = sub(p, c);
@@ -4749,18 +5131,29 @@ fn closest_point_on_triangle_bary(
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6).max(1e-30);
+        let w = (d2 / (d2 - d6).max(1e-30)).clamp(0.0, 1.0);
         return dist_sq_bary([1.0 - w, 0.0, w]);
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-30);
+        let w = ((d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-30)).clamp(0.0, 1.0);
         return dist_sq_bary([0.0, 1.0 - w, w]);
     }
-    let denom = (va + vb + vc).max(1e-30);
-    let v = vb / denom;
-    let w = vc / denom;
-    dist_sq_bary([(1.0 - v - w).max(0.0), v.max(0.0), w.max(0.0)])
+    let sum_area = va + vb + vc;
+    if !sum_area.is_finite() || sum_area <= 1e-30 {
+        let cand = [
+            dist_sq_bary([1.0, 0.0, 0.0]),
+            dist_sq_bary([0.0, 1.0, 0.0]),
+            dist_sq_bary([0.0, 0.0, 1.0]),
+        ];
+        return cand
+            .into_iter()
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .unwrap_or((f64::INFINITY, [1.0, 0.0, 0.0]));
+    }
+    let v = (vb / sum_area).clamp(0.0, 1.0);
+    let w = (vc / sum_area).clamp(0.0, 1.0 - v);
+    dist_sq_bary([(1.0 - v - w).max(0.0), v, w])
 }
 
 /// Automatically refines the FEM mesh until displacement, Clapeyron strain energy, and stresses
@@ -4777,7 +5170,7 @@ pub fn run_adaptive_mesh_convergence(
     ctx: &crate::job::JobContext,
 ) -> AdaptiveConvergenceReport {
     let start_res = adaptive_cfg.start_resolution.clamp(4, 18);
-    let max_res = adaptive_cfg.max_resolution.clamp(start_res, 20);
+    let max_res = adaptive_cfg.max_resolution.clamp(start_res, 18);
     let step_res = adaptive_cfg.resolution_step.max(1);
     let max_dofs = adaptive_cfg.max_dofs.max(300);
     let max_mem = adaptive_cfg.max_memory_bytes.max(1_048_576);
@@ -4889,7 +5282,8 @@ pub fn run_adaptive_mesh_convergence(
 
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = cur_res;
-        let res = run_fem_analysis_with_tnp(solid, mesh, mass_props, &cfg, registry, ctx);
+        let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
+        let res = run_fem_analysis_with_tnp(solid, mesh, mass_props, &cfg, registry, &step_ctx);
         if res.status == FemStatus::Cancelled {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
@@ -4900,6 +5294,10 @@ pub fn run_adaptive_mesh_convergence(
                 summary_de: "Adaptive FEM-Netzkonvergenz wurde abgebrochen.".into(),
                 warnings,
             };
+        }
+        if res.status == FemStatus::ResourceBudgetExceeded {
+            warnings.extend(res.errors.clone());
+            break;
         }
         if res.status != FemStatus::Valid || !res.converged {
             warnings.extend(res.errors.clone());
@@ -5009,25 +5407,49 @@ pub fn run_adaptive_mesh_convergence(
                 && probes_ok
             {
                 let disc = compute_richardson_gci(&steps, base_cfg.mesher);
-                let gci_suffix = disc
-                    .as_ref()
-                    .map(|g| format!(", GCI_u={:.2}%", g.gci_disp_fine_pct))
-                    .unwrap_or_default();
-                ctx.set_progress(1.0);
-                return AdaptiveConvergenceReport {
-                    verdict: ConvergenceVerdict::Converged,
-                    summary_de: format!(
-                        "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
-                        steps.len(),
-                        last.grid_resolution,
-                        last.num_elements
-                    ),
-                    discretization_estimate: disc,
-                    steps,
-                    final_result,
-                    singularity_suspected: false,
-                    warnings,
-                };
+                let non_convergent_3grid = disc.as_ref().is_some_and(|g| {
+                    matches!(
+                        g.disp_status,
+                        GciConvergenceStatus::Oscillatory | GciConvergenceStatus::Divergent
+                    ) || matches!(
+                        g.energy_status,
+                        GciConvergenceStatus::Oscillatory | GciConvergenceStatus::Divergent
+                    )
+                });
+                if non_convergent_3grid {
+                    warnings.push(
+                        "3-Netz-Richardson-Pruefung zeigt oszillierendes oder divergierendes Verhalten (kein gesichertes Konvergenz-PASS)."
+                            .into(),
+                    );
+                } else {
+                    let gci_suffix = disc
+                        .as_ref()
+                        .map(|g| {
+                            format!(
+                                ", GCI_u={:.2}% (p={:.2}), GCI_E={:.2}% (p={:.2})",
+                                g.gci_disp_fine_pct,
+                                g.observed_order_disp,
+                                g.gci_energy_fine_pct,
+                                g.observed_order_energy
+                            )
+                        })
+                        .unwrap_or_default();
+                    ctx.set_progress(1.0);
+                    return AdaptiveConvergenceReport {
+                        verdict: ConvergenceVerdict::Converged,
+                        summary_de: format!(
+                            "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
+                            steps.len(),
+                            last.grid_resolution,
+                            last.num_elements
+                        ),
+                        discretization_estimate: disc,
+                        steps,
+                        final_result,
+                        singularity_suspected: false,
+                        warnings,
+                    };
+                }
             }
 
             // Stress singularity detection: >= 3 levels, global displacement & strain energy converged,
@@ -5121,28 +5543,28 @@ fn fail_modal(
     }
 }
 
-/// Scale-invariant Jacobi-preconditioned Conjugate Gradient solver for `K * x = rhs`.
+/// Scale-invariant Jacobi-preconditioned Conjugate Gradient solver for `K * x = rhs` with
+/// cooperative `JobContext` cancellation and deadline checks.
 fn solve_pcg_modal(
     csr_cols: &[Vec<(usize, f64)>],
     inv_diag: &[f64],
     rhs: &[f64],
     rel_tol: f64,
     max_iters: usize,
-) -> Option<Vec<f64>> {
+    ctx: &crate::job::JobContext,
+) -> Result<Vec<f64>, PcgError> {
     let ndof = rhs.len();
     if rhs.iter().any(|v| !v.is_finite()) {
-        return None;
+        return Err(PcgError::NotConverged(0));
     }
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !rhs_norm.is_finite() {
-        return None;
+        return Err(PcgError::NotConverged(0));
     }
     if rhs_norm < 1e-30 {
-        return Some(vec![0.0_f64; ndof]);
+        return Ok(vec![0.0_f64; ndof]);
     }
-    solve_pcg_linear(csr_cols, inv_diag, rhs, rel_tol, max_iters)
-        .ok()
-        .map(|(u, _)| u)
+    solve_pcg_linear_ctx(csr_cols, inv_diag, rhs, rel_tol, max_iters, ctx).map(|(u, _)| u)
 }
 
 /// Cyclic Jacobi symmetric eigenvalue solver for small dense `q x q` Rayleigh-Ritz matrices.
@@ -5846,6 +6268,13 @@ fn assemble_modal_hex8(
         }
     }
     let inside = solid.classify_points_in_solid(&centers);
+    if inside.len() != centers.len() {
+        return Err((
+            FemStatus::InvalidEmptyMesh,
+            "Abbruch: OCCT-Punktklassifizierung lieferte inkonsistente Voxel-Anzahl fuer Modalanalyse.".into(),
+            warnings,
+        ));
+    }
     let mut raw_elems: Vec<[usize; 3]> = Vec::new();
     let mut idx = 0;
     for ix in 0..nx {
@@ -6297,6 +6726,16 @@ pub fn run_modal_analysis_with_context(
 
     let num_nodes = asm.node_coords.len();
     let ndof = num_nodes * 3;
+    let est_modal_bytes = estimate_actual_fem_solver_bytes(ndof, asm.num_elements, 8);
+    if let Err(err) = ctx.check_mesh_budget(ndof, est_modal_bytes) {
+        return fail_modal(
+            FemStatus::ResourceBudgetExceeded,
+            asm.mesher_used,
+            t0,
+            asm.warnings,
+            format!("Modalanalyse abgebrochen (Ressourcenlimit): {err}"),
+        );
+    }
     let n_free = asm.free_dofs.len();
     if n_free == 0 {
         return fail_modal(
@@ -6536,18 +6975,28 @@ pub fn run_modal_analysis_with_context(
                 }
                 sol
             } else {
-                let Some(y) =
-                    solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters)
-                else {
-                    return fail_modal(
-                        FemStatus::NotConverged,
-                        asm.mesher_used,
-                        t0,
-                        warnings,
-                        "PCG-Loesung waehrend der Modalanalyse (K y = M v) fehlgeschlagen.",
-                    );
-                };
-                y
+                match solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters, ctx)
+                {
+                    Ok(y) => y,
+                    Err(PcgError::Cancelled(err)) => {
+                        return fail_modal(
+                            FemStatus::Cancelled,
+                            asm.mesher_used,
+                            t0,
+                            warnings,
+                            format!("Modalanalyse abgebrochen: {err}"),
+                        );
+                    }
+                    Err(PcgError::NotConverged(_)) => {
+                        return fail_modal(
+                            FemStatus::NotConverged,
+                            asm.mesher_used,
+                            t0,
+                            warnings,
+                            "PCG-Loesung waehrend der Modalanalyse (K y = M v) fehlgeschlagen.",
+                        );
+                    }
+                }
             };
             y_vecs.push(y);
         }
@@ -6933,7 +7382,11 @@ pub fn run_thermal_analysis_with_context(
 
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
-    ctx.check().map_err(|e| e.to_string())?;
+    ctx.check_mesh_budget(
+        nodes.len(),
+        estimate_actual_fem_solver_bytes(nodes.len(), tets.len(), 4),
+    )
+    .map_err(|e| e.to_string())?;
     ctx.set_progress(0.5);
     let cold_nodes = select_multiphysics_bc_nodes(
         &nodes,
@@ -7023,7 +7476,11 @@ pub fn run_buckling_analysis_with_context(
 
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
-    ctx.check().map_err(|e| e.to_string())?;
+    ctx.check_mesh_budget(
+        nodes.len() * 3,
+        estimate_actual_fem_solver_bytes(nodes.len() * 3, tets.len(), 4),
+    )
+    .map_err(|e| e.to_string())?;
     ctx.set_progress(0.5);
     let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
@@ -7145,7 +7602,11 @@ pub fn run_thermomechanical_analysis_with_context(
 
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
-    ctx.check().map_err(|e| e.to_string())?;
+    ctx.check_mesh_budget(
+        nodes.len() * 3,
+        estimate_actual_fem_solver_bytes(nodes.len() * 3, tets.len(), 4),
+    )
+    .map_err(|e| e.to_string())?;
     ctx.set_progress(0.5);
     let cold_fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
@@ -7279,7 +7740,11 @@ pub fn run_elastoplastic_analysis_with_context(
 
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
-    ctx.check().map_err(|e| e.to_string())?;
+    ctx.check_mesh_budget(
+        nodes.len() * 3,
+        estimate_actual_fem_solver_bytes(nodes.len() * 3, tets.len(), 4),
+    )
+    .map_err(|e| e.to_string())?;
     ctx.set_progress(0.5);
     let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
@@ -7472,7 +7937,11 @@ pub fn run_nlgeom_analysis_with_context(
     }
     let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics_ctx(solid, mass_props, config.grid_resolution, ctx)?;
-    ctx.check().map_err(|e| e.to_string())?;
+    ctx.check_mesh_budget(
+        nodes.len() * 3,
+        estimate_actual_fem_solver_bytes(nodes.len() * 3, tets.len(), 4),
+    )
+    .map_err(|e| e.to_string())?;
     ctx.set_progress(0.5);
     let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
@@ -7594,6 +8063,10 @@ pub fn run_nbody_assembly_contact_analysis(
             poissons_ratio: mat.poissons_ratio(),
             yield_strength_mpa: mat.yield_strength_mpa(),
         });
+    }
+    if fixed_body_index == loaded_body_index {
+        let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
+        load_nodes.retain(|nid| !fixed_set.contains(nid));
     }
     if fixed_nodes.is_empty() || load_nodes.is_empty() {
         return Err("N-body assembly contact fixed or load boundary has no mesh nodes".into());

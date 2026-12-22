@@ -316,6 +316,24 @@ fn validate_requirements(req: &WorkholdingRequirements) -> Result<(), String> {
     {
         return Err("workpiece_id muss in [0, workpiece_od - 0.5 mm) liegen".into());
     }
+    if !req.cutting_torque.0.is_finite() || req.cutting_torque.0 < 0.0 {
+        return Err("cutting_torque muss endlich und >= 0 sein".into());
+    }
+    if !req.delta_temp_k.0.is_finite() || req.delta_temp_k.0.abs() > 250.0 {
+        return Err("delta_temp_k muss endlich und in [-250, +250] K liegen".into());
+    }
+    if !req.workpiece_friction_mu.is_finite() || !(0.01..=1.2).contains(&req.workpiece_friction_mu)
+    {
+        return Err("workpiece_friction_mu muss endlich und in [0.01, 1.2] liegen".into());
+    }
+    if !req.friction_uncertainty_pct.is_finite()
+        || !(0.0..=80.0).contains(&req.friction_uncertainty_pct)
+    {
+        return Err("friction_uncertainty_pct muss endlich und in [0, 80]% liegen".into());
+    }
+    if !req.bearing_stiffness_n_mm.is_finite() || req.bearing_stiffness_n_mm <= 0.0 {
+        return Err("bearing_stiffness_n_mm muss endlich und > 0 sein".into());
+    }
     Ok(())
 }
 
@@ -485,6 +503,7 @@ pub fn optimize_workholding_system(
     for cand in stage2_ranked.into_iter().take(top_k) {
         let doc = build_workholding_part_document(&cand.params, req.chuck_material);
         let build = doc.rebuild(0.2);
+        let solid_ok = build.solid.is_some() && !build.has_errors();
         let exact_mass_kg = build.mass_props.volume_mm3 * req.chuck_material.density_g_cm3() * 1e-6;
 
         let scenario = EngineeringScenario {
@@ -492,6 +511,7 @@ pub fn optimize_workholding_system(
             manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
             delta_temp_k: req.delta_temp_k,
             axial_draw_force: ForceN(cand.params.axial_draw_force_kn * 1_000.0),
+            cone_half_angle_deg: cand.params.wedge_angle_deg,
             cutting_torque: req.cutting_torque,
             axial_cutting_force: ForceN(2_000.0),
             workpiece_od: req.workpiece_od,
@@ -506,6 +526,15 @@ pub fn optimize_workholding_system(
             spin_axis: BalancingAxis::Y, // Y-axis matches ExtrudeBoss on BasePlane::Top
         };
         let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &scenario);
+
+        if !solid_ok {
+            graph.release_allowed = false;
+            graph.overall_verdict = VerificationVerdict::Fail;
+            graph
+                .limiting_factors
+                .push("Stage-3 B-Rep-Rebuild fehlgeschlagen oder fehlerhaft.".into());
+            graph.recompute_certificate();
+        }
 
         // Enforce exact OCCT mass budget and min clamping force on top of Evidence Graph verdict
         let radial_kn = graph
@@ -544,7 +573,7 @@ pub fn optimize_workholding_system(
             .get(NODE_ROTORDYNAMICS)
             .is_some_and(|n| n.verdict == VerificationVerdict::Pass);
 
-        if exact_mass_kg > req.max_mass_kg {
+        if !exact_mass_kg.is_finite() || exact_mass_kg <= 0.0 || exact_mass_kg > req.max_mass_kg {
             graph.release_allowed = false;
             graph.overall_verdict = VerificationVerdict::Fail;
             graph.limiting_factors.push(format!(
@@ -553,7 +582,7 @@ pub fn optimize_workholding_system(
             ));
             graph.recompute_certificate();
         }
-        if radial_kn < req.min_clamping_force_kn {
+        if !radial_kn.is_finite() || radial_kn < req.min_clamping_force_kn {
             graph.release_allowed = false;
             graph.overall_verdict = VerificationVerdict::Fail;
             graph.limiting_factors.push(format!(
@@ -584,12 +613,16 @@ pub fn optimize_workholding_system(
         };
         let (worst_case_grip_sf, worst_case_crush_sf, worst_case_corner_label, wc_ok) =
             match evaluate_multicorner_worst_case(&stage3_clamping_cfg) {
-                Some(wc) => (
-                    wc.min_grip_sf.min(cons_grip_sf),
-                    wc.min_crush_sf.min(crush_sf),
-                    wc.governing_corner,
-                    wc.all_windows_valid && wc.min_grip_sf >= 1.25 && wc.min_crush_sf >= 1.25,
-                ),
+                Some(wc) => {
+                    let comb_grip = wc.min_grip_sf.min(cons_grip_sf);
+                    let comb_crush = wc.min_crush_sf.min(crush_sf);
+                    let ok = wc.all_windows_valid
+                        && comb_grip.is_finite()
+                        && comb_crush.is_finite()
+                        && comb_grip >= 1.25
+                        && comb_crush >= 1.25;
+                    (comb_grip, comb_crush, wc.governing_corner, ok)
+                }
                 None => (0.0, 0.0, "Stage-3 Worst-Case-Fehler".into(), false),
             };
         let exact_worst_wall_mm = min_wall_mm - 0.15;

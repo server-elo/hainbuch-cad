@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.2.0] - 2026-12-22
+
+### Neu in v17.2.0 — Exact B-Rep Metrology, Numerical Integrity Deep Audit & 6-Crate Bug-Hunt Hardening (`FIX-01`–`FIX-12`, `bench37`, `bench38`, unverändert 36 MCP-Tools)
+- **FEM Richardson-GCI, PCG-Robustheit, Gleichgewichtsprüfung & Budgets (`crates/hainbuch-core/src/fem.rs`, `fem_direct.rs`, `fem_physics.rs`, `job.rs`)**:
+  - Löst die exakte nicht-uniforme Richardson-Fixpunktgleichung getrennt für Verschiebung und Dehnungsenergie ohne künstliches 100-%-Cap, klassifiziert `MonotonicAsymptotic` / `Oscillatory` / `Divergent`, prüft Vorab-DOF- und Speicherbudgets (inkl. Modal- & Multiphysik-Solver), repariert den PCG-True-Residual-Restart und lehnt degenerierte/invertierte Elemente sowie Gleichgewichtsfehler `> 5 %` strikt als `NotConverged` ab.
+- **Exakte B-Rep-CMM-Projektion, ISO-5459-Datum-A/B, Direkte Jacobi-SVD & ICP-Status (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-core/src/metrology.rs`, `wall_thickness.rs`)**:
+  - BVH-Kandidatensuche mit exakter OCCT-B-Rep-Flächenprojektion (`ReferenceGeometry = ExactBRep`) und `BRepClass3d_SolidClassifier`-Vorzeichen an Kanten/Ecken; vollständiger 3D-Zylinderachsen-Fit für Datum B inkl. Orthogonalitätsprüfung zu Ebene A und Ausweis verbleibender rotatorischer Freiheitsgrade; direkte 3×3-Jacobi-SVD im Kabsch-Solver (ohne $H^T H$-Konditionsquadrierung); verbindlicher `RegistrationStatus` (`Converged`, `RankDeficient`, `Stagnated`, `IterationLimit`, `InvalidCorrespondences`, `NumericalFailure`) — ohne gültige Registrierung niemals `PASS`; echte Koaxialitätsauswertung über die tatsächlichen Zylinder-Endpunkte `[s_min, s_max]` sowie korrekte Auto-Datum-Prüfung (`datum_axis_face_id_out`).
+- **Auto-Auswuchten 3-Ring-Wandstärken-Guard & Außenflansch-Radien (`crates/hainbuch-core/src/optimizer.rs`)**:
+  - Erweitert den 3D-Ligament-Guard auf 3 radiale Ringe (`[r_hole, r_hole + 0.5*wall_margin, r_hole + wall_margin]` × 12 Azimute), verhindert das Überspringen schmaler Spindel-/KSS-Bohrungen (z. B. M10-Lochkreis am TOPlus mini 65), erweitert die Suchradien auf den massiven Außenflansch (`0.81..0.88 * r_outer`), zieht `shift1 + shift2` vom 2-Ebenen-Tiefenbudget ab und sichert alle Optimierer-Snapshots transaktional vor Dokumentmutationen.
+- **Spannkraft-Beulprüfung, Evidence-Graph-Härtung & TNP-Split-Geschwister (`clamping.rs`, `workholding.rs`, `evidence.rs`, `engineering.rs`, `tnp.rs`)**:
+  - Integriert elastisches Dünnwand-Ringbeulen (`p_cr`) in `crush_safety_factor` und `max_allowable_radial_crush_n`; verhindert falsche `[0..0] rpm`-Fenster bei statischem Grip-Fehler; hasht `axial_cutting_force_n` & `cone_half_angle_deg`, bindet `NODE_CLAMPING_LOADS` an `NODE_MONTE_CARLO`, prüft HMAC-Signaturen kryptografisch (`evaluate_release_with_key`), normalisiert/validiert physische Unsicherheitseinheiten und liefert in TNP bei `split_index == 0` sämtliche Split-Nachfolger für Flächen und Kanten.
+- **Cache-Diagnosen, OpenFOAM/CalculiX, Sketch-MUS, Command Engine, Baugruppen & Desktop-App (`cache.rs`, `disk_cache.rs`, `openfoam.rs`, `tolerance_scan.rs`, `assembly.rs`, `command_engine.rs`, `sheet_metal.rs`, `cam.rs`, `drawing.rs`, `hainbuch-sketch`, `hainbuch-agent`, `hainbuch-app`, `examples/hainbuch_toplus_mini_65_*.hcasm`)**:
+  - Bewahrt Rebuild-Diagnosen im In-Memory- & Disk-Cache (Schema v3), härtet OpenFOAM-Log-Parsing gegen NaN/Non-Orthogonal-Corrector-Schritte und fehlende Kontinuität, expandiert NSETs im CalculiX-Validator für `*EQUATION`/`*BOUNDARY`-Konflikte, behebt Sketch-MUS `NumericalFailure`/Entity-Invalidität, ermöglicht Multi-Error-Recovery im Command-Engine, korrigiert DFM-90°-Verrundungserkennung (`CylCluster`), repariert alle 3 TOPlus-mini-65-`.hcasm`-Baugruppen (Übernahme der ignorierten Schatten-`"part"`-Blöcke in `source.EmbeddedPart` + 11,1-mm-Gummi-Mates mit 0 Kollisionen und `< 1 µm` Mate-Residuum), und härtet Worker-Panic-Propagation (`WorkerAborted`) sowie atomares `fsync`-Autosave (`.tmp`/`.prev`).
+  - Dauerhaft abgesichert durch `bench37_deep_refinement_12_regression_gates` und `bench38_deep_proactive_bug_hunt_regression_gates` (inkl. Aufnahme ins CI-`release-gate`, alle 680 Workspace-Release-Tests inkl. `geometry_regression_corpus` 100 % grün).
+
+---
+
 ## [v17.1.0] - 2026-12-22
 
 ### Neu in v17.1.0 — Numerical Integrity & Engineering Correctness (`FIX-01` bis `FIX-12`, `bench35`, unverändert 36 MCP-Tools)

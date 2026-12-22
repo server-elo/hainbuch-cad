@@ -244,7 +244,11 @@ pub fn lookup_din6935_bend_table(
     material: SheetMetalMaterial,
     thickness_mm: f64,
 ) -> Din6935BendEntry {
-    let t = thickness_mm.clamp(0.5, 20.0);
+    let t = if thickness_mm.is_finite() {
+        thickness_mm.clamp(0.5, 20.0)
+    } else {
+        2.0
+    };
     let (v_mult, k_base) = match material {
         SheetMetalMaterial::SteelS235 => (8.0, 0.44),
         SheetMetalMaterial::Stainless14301 => (10.0, 0.46),
@@ -271,6 +275,18 @@ pub fn hem_flat_addition_mm(thickness_mm: f64, hem_leg_mm: f64, k_factor: f64) -
     hem_flat_addition_with_gap_mm(thickness_mm, hem_leg_mm, 0.0, k_factor)
 }
 
+/// Shared effective inner bend radius for a 180-degree Hem (Umschlag), kept identical across
+/// DIN 6935 flat-pattern allowance, 3D B-Rep extrusion, validation, and DXF bend-line emission.
+#[inline]
+fn effective_hem_gap_mm(gap_mm: f64, thickness_mm: f64) -> f64 {
+    let g = if gap_mm.is_finite() {
+        gap_mm.max(0.0)
+    } else {
+        0.0
+    };
+    g.max(0.15 * thickness_mm.max(0.0))
+}
+
 /// Computes exact DIN 6935 flat-pattern length addition for a 180-degree Hem (Umschlag) with clear `gap_mm`.
 pub fn hem_flat_addition_with_gap_mm(
     thickness_mm: f64,
@@ -283,11 +299,7 @@ pub fn hem_flat_addition_with_gap_mm(
     } else {
         0.0
     };
-    let g = if gap_mm.is_finite() {
-        gap_mm.max(0.0)
-    } else {
-        0.0
-    };
+    let g = effective_hem_gap_mm(gap_mm, t);
     let k = if k_factor.is_finite() {
         k_factor.clamp(MIN_K_FACTOR, MAX_K_FACTOR)
     } else {
@@ -585,31 +597,58 @@ pub fn convert_solid_to_sheet_metal(
     let cu = 0.5 * (u_min + u_max);
     let cv = 0.5 * (v_min + v_max);
 
-    // 2. Detect cylindrical through-holes oriented perpendicular to the sheet plane
-    let mut holes = Vec::new();
+    // 2. Detect INTERNAL cylindrical through-holes oriented strictly perpendicular to the sheet plane,
+    //    grouping coaxial OCCT seam-halves (180-degree split cylinders) by `(hx, hz, radius)` before
+    //    comparing total cylindrical wall area against `2*pi*R*t`.
+    let n_sheet = [
+        u_ax[1] * v_ax[2] - u_ax[2] * v_ax[1],
+        u_ax[2] * v_ax[0] - u_ax[0] * v_ax[2],
+        u_ax[0] * v_ax[1] - u_ax[1] * v_ax[0],
+    ];
+    let mut hole_clusters: Vec<(f64, f64, f64, f64)> = Vec::new(); // (hx, hz, radius, area_sum)
     for f in &mesh.faces {
         if f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder
+            && f.is_internal
             && f.radius_mm > 0.2
             && f.radius_mm < 0.45 * base_width_mm.min(base_depth_mm)
         {
-            let expected_area = 2.0 * PI * f.radius_mm * thickness_mm;
-            if (f.area_mm2 - expected_area).abs() / expected_area.max(1e-6) < 0.35 {
-                let fcx = f.centroid[0] as f64;
-                let fcy = f.centroid[1] as f64;
-                let fcz = f.centroid[2] as f64;
-                let hx = (fcx * u_ax[0] + fcy * u_ax[1] + fcz * u_ax[2]) - cu;
-                let hz = (fcx * v_ax[0] + fcy * v_ax[1] + fcz * v_ax[2]) - cv;
-                let duplicate = holes
-                    .iter()
-                    .any(|h: &SheetHoleSpec| (h.x_mm - hx).hypot(h.z_mm - hz) < 0.5);
-                if !duplicate && holes.len() < MAX_SHEET_HOLES {
-                    holes.push(SheetHoleSpec {
-                        x_mm: hx,
-                        z_mm: hz,
-                        diameter_mm: 2.0 * f.radius_mm,
-                    });
-                }
+            let fnx = f.normal[0] as f64;
+            let fny = f.normal[1] as f64;
+            let fnz = f.normal[2] as f64;
+            let fn_len = (fnx * fnx + fny * fny + fnz * fnz).sqrt();
+            if fn_len <= 1e-9 {
+                continue;
             }
+            let align = ((fnx * n_sheet[0] + fny * n_sheet[1] + fnz * n_sheet[2]) / fn_len).abs();
+            if align < 0.95 {
+                continue;
+            }
+            let orig_x = f.axis_origin[0] as f64;
+            let orig_y = f.axis_origin[1] as f64;
+            let orig_z = f.axis_origin[2] as f64;
+            let hx = (orig_x * u_ax[0] + orig_y * u_ax[1] + orig_z * u_ax[2]) - cu;
+            let hz = (orig_x * v_ax[0] + orig_y * v_ax[1] + orig_z * v_ax[2]) - cv;
+            if let Some(ex) = hole_clusters
+                .iter_mut()
+                .find(|c| (c.0 - hx).hypot(c.1 - hz) < 0.5 && (c.2 - f.radius_mm).abs() < 0.1)
+            {
+                ex.3 += f.area_mm2;
+            } else {
+                hole_clusters.push((hx, hz, f.radius_mm, f.area_mm2));
+            }
+        }
+    }
+    let mut holes = Vec::new();
+    for (hx, hz, r, total_area) in hole_clusters {
+        let expected_area = 2.0 * PI * r * thickness_mm;
+        if (total_area - expected_area).abs() / expected_area.max(1e-6) < 0.35
+            && holes.len() < MAX_SHEET_HOLES
+        {
+            holes.push(SheetHoleSpec {
+                x_mm: hx,
+                z_mm: hz,
+                diameter_mm: 2.0 * r,
+            });
         }
     }
 
@@ -899,17 +938,19 @@ pub fn validate_sheet_metal_part(part: &SheetMetalPart) -> Result<(), String> {
                 hem.edge.label_de()
             ));
         }
-        if !is_pos_finite(hem.leg_length_mm) || hem.leg_length_mm < p.thickness_mm {
-            return Err(format!(
-                "Umschlag-Schenkellaenge an {} muss >= Blechdicke ({:.2} mm) sein",
-                hem.edge.label_de(),
-                p.thickness_mm
-            ));
-        }
         if !is_nonneg_finite(hem.gap_mm) {
             return Err(format!(
                 "Umschlag-Spalt an {} muss endlich und >= 0 sein",
                 hem.edge.label_de()
+            ));
+        }
+        let g_eff = effective_hem_gap_mm(hem.gap_mm, p.thickness_mm);
+        let min_leg = 0.5 * g_eff + p.thickness_mm + 0.2;
+        if !is_pos_finite(hem.leg_length_mm) || hem.leg_length_mm < min_leg {
+            return Err(format!(
+                "Umschlag-Schenkellaenge an {} muss >= {:.2} mm (R_aussen + 0.2 mm) sein",
+                hem.edge.label_de(),
+                min_leg
             ));
         }
     }
@@ -1441,7 +1482,7 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
     // Build and fuse 3D 180-degree folded Hems (Umschlaege) flush with base outer mold line (u = 0)
     for hem in &part.hems {
         let (frame, span) = edge_profile_frame(hem.edge, hem.direction);
-        let g_eff = hem.gap_mm.max(0.15 * t);
+        let g_eff = effective_hem_gap_mm(hem.gap_mm, t);
         let r_in = 0.5 * g_eff;
         let r_out = r_in + t;
         let leg = hem.leg_length_mm.max(r_out + 0.2);
@@ -2064,15 +2105,17 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         });
     }
 
-    // Emit DIN 6935 press-brake bend lines for Hems (180 deg Umschlag) & Jogs (double bend Abkroepfung)
+    // Emit DIN 6935 press-brake bend lines for Hems (180 deg Umschlag) & Jogs (double bend Abkroepfung),
+    // clipped strictly to the base core span `[core_x_neg..core_x_pos]` / `[core_y_neg..core_y_pos]`
+    // so bend lines never protrude into empty space past adjacent flange reliefs!
     for hem in &part.hems {
-        let r_hem = 0.5 * hem.gap_mm.max(0.2 * p_sm.thickness_mm);
+        let r_hem = 0.5 * effective_hem_gap_mm(hem.gap_mm, p_sm.thickness_mm);
         let ba = PI * (r_hem + p_sm.k_factor * p_sm.thickness_mm);
         let (start, end) = match hem.edge {
-            FlangeEdge::PosX => ([hx, -hy], [hx, hy]),
-            FlangeEdge::NegX => ([-hx, -hy], [-hx, hy]),
-            FlangeEdge::PosZ => ([-hx, hy], [hx, hy]),
-            FlangeEdge::NegZ => ([-hx, -hy], [hx, -hy]),
+            FlangeEdge::PosX => ([hx, core_y_neg], [hx, core_y_pos]),
+            FlangeEdge::NegX => ([-hx, core_y_neg], [-hx, core_y_pos]),
+            FlangeEdge::PosZ => ([core_x_neg, hy], [core_x_pos, hy]),
+            FlangeEdge::NegZ => ([core_x_neg, -hy], [core_x_pos, -hy]),
         };
         bend_lines.push(BendLine2D {
             start,
@@ -2109,19 +2152,29 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             BendDirection::Down => BendDirection::Up,
         };
         let (s1, e1, s2, e2) = match jog.edge {
-            FlangeEdge::PosX => ([hx, -hy], [hx, hy], [hx + step_2, -hy], [hx + step_2, hy]),
-            FlangeEdge::NegX => (
-                [-hx, -hy],
-                [-hx, hy],
-                [-hx - step_2, -hy],
-                [-hx - step_2, hy],
+            FlangeEdge::PosX => (
+                [hx, core_y_neg],
+                [hx, core_y_pos],
+                [hx + step_2, core_y_neg],
+                [hx + step_2, core_y_pos],
             ),
-            FlangeEdge::PosZ => ([-hx, hy], [hx, hy], [-hx, hy + step_2], [hx, hy + step_2]),
+            FlangeEdge::NegX => (
+                [-hx, core_y_neg],
+                [-hx, core_y_pos],
+                [-hx - step_2, core_y_neg],
+                [-hx - step_2, core_y_pos],
+            ),
+            FlangeEdge::PosZ => (
+                [core_x_neg, hy],
+                [core_x_pos, hy],
+                [core_x_neg, hy + step_2],
+                [core_x_pos, hy + step_2],
+            ),
             FlangeEdge::NegZ => (
-                [-hx, -hy],
-                [hx, -hy],
-                [-hx, -hy - step_2],
-                [hx, -hy - step_2],
+                [core_x_neg, -hy],
+                [core_x_pos, -hy],
+                [core_x_neg, -hy - step_2],
+                [core_x_pos, -hy - step_2],
             ),
         };
         bend_lines.push(BendLine2D {

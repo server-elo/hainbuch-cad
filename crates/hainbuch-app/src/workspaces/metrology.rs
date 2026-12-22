@@ -20,12 +20,12 @@ use crate::workspaces::{
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
-    inspect_cmm_point_cloud, iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm,
-    iso2768_flatness_straightness_mm, iso2768_linear_limit_mm, iso2768_perpendicularity_mm,
-    iso2768_runout_mm, iso2768_symmetry_mm, parse_cmm_xyz_csv, run_3d_tolerance_monte_carlo,
-    BalancingAxis, BrepMetrologyReport, CmmInspectionReport, Iso14253Zone, Iso1940Grade,
-    Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport,
-    ToleranceChainLink,
+    inspect_cmm_point_cloud, inspect_cmm_point_cloud_on_brep, iso2768_angular_limit_deg,
+    iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm, iso2768_linear_limit_mm,
+    iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm, parse_cmm_xyz_csv,
+    run_3d_tolerance_monte_carlo, BalancingAxis, BrepMetrologyReport, CmmAlignmentMode,
+    CmmInspectionReport, Iso14253Zone, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass,
+    MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport, ToleranceChainLink,
 };
 use hainbuch_core::rotordynamics::{
     compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
@@ -615,12 +615,23 @@ fn draw_runout_and_gdt_tab(
                         &ctrl.doc.pmi_gdt,
                         datum_a_face_hint,
                     );
+                    let overall_tag = if rep.overall_passed {
+                        "PASS"
+                    } else if rep
+                        .gdt_checks
+                        .iter()
+                        .any(|c| c.status == hainbuch_core::metrology::MetrologyStatus::Fail)
+                    {
+                        "FAIL"
+                    } else {
+                        "NOT_VERIFIED / INDET."
+                    };
                     *status_toast = format!(
                         "3D-B-Rep vermessen: {} Flaechen, Max Radial-TIR {:.2} um, {} PMI-Pruefungen ({})",
                         rep.faces.len(),
                         rep.max_radial_runout_um,
                         rep.gdt_checks.len(),
-                        if rep.overall_passed { "PASS" } else { "FAIL" }
+                        overall_tag
                     );
                     state.brep_report = Some(rep);
                     state.brep_mesh_rev = ctrl.mesh_revision;
@@ -746,10 +757,16 @@ fn draw_runout_and_gdt_tab(
                         .color(CAD_MUTED),
                     );
                 } else {
+                    let any_pmi_fail = rep
+                        .gdt_checks
+                        .iter()
+                        .any(|c| c.status == hainbuch_core::metrology::MetrologyStatus::Fail);
                     let (ov_txt, ov_col) = if rep.overall_passed {
                         ("PMI GESAMTBEWERTUNG: PASS", CAD_GREEN)
-                    } else {
+                    } else if any_pmi_fail {
                         ("PMI GESAMTBEWERTUNG: FAIL", HAINBUCH_RED)
+                    } else {
+                        ("PMI GESAMTBEWERTUNG: NOT_VERIFIED / INDET.", CAD_AMBER)
                     };
                     ui.colored_label(ov_col, RichText::new(ov_txt).strong());
                     ui.add_space(4.0);
@@ -1605,13 +1622,30 @@ fn draw_rotordynamics_and_cmm_tab(
                     {
                         match parse_cmm_xyz_csv(&state.cmm_csv_input) {
                             Ok(pts) => {
-                                let rep = inspect_cmm_point_cloud(
-                                    &ctrl.mesh,
-                                    &pts,
-                                    state.cmm_profile_tol_mm,
-                                    state.cmm_align_best_fit,
-                                    25,
-                                );
+                                let mode = if state.cmm_align_best_fit {
+                                    CmmAlignmentMode::BestFitIcp
+                                } else {
+                                    CmmAlignmentMode::FixedNominal
+                                };
+                                let rep = if let Some(ref solid) = ctrl.solid {
+                                    inspect_cmm_point_cloud_on_brep(
+                                        solid,
+                                        &ctrl.mesh,
+                                        &pts,
+                                        state.cmm_profile_tol_mm,
+                                        &mode,
+                                        25,
+                                        0.0,
+                                    )
+                                } else {
+                                    inspect_cmm_point_cloud(
+                                        &ctrl.mesh,
+                                        &pts,
+                                        state.cmm_profile_tol_mm,
+                                        state.cmm_align_best_fit,
+                                        25,
+                                    )
+                                };
                                 *status_toast = sanitize_ui_text(&rep.summary_de);
                                 state.cmm_report = Some(rep);
                                 state.cmm_error = None;

@@ -30,15 +30,20 @@ pub fn rotating_backup_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}.prev.{ext}"))
 }
 
-/// Writes `bytes` durably to `path` via temp file -> `sync_all()` (`fsync`) -> rotating `.prev`
-/// backup of previous valid file -> atomic `rename`.
+/// Writes `bytes` durably to `path` via per-file temp file -> `sync_all()` (`fsync`) ->
+/// atomic `.prev` backup rotation -> atomic `rename` -> parent directory `fsync` on Unix.
 fn atomic_durable_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Autosave-Verzeichnis: {e}"))?;
         }
     }
-    let tmp = path.with_extension("hcpart.tmp");
+    // Use per-file `<filename>.tmp` so `.hcpart` and `.hcsess` never collide on the same temp file!
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("autosave");
+    let tmp = path.with_file_name(format!("{fname}.tmp"));
     {
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("Autosave-Datei: {e}"))?;
         f.write_all(bytes)
@@ -46,14 +51,57 @@ fn atomic_durable_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         f.sync_all()
             .map_err(|e| format!("Autosave-Fsync fehlgeschlagen: {e}"))?;
     }
+    // Atomically rotate previous file into `.prev` via temp+fsync+rename so `.prev` is never left half-written.
     if path.is_file() {
-        let prev = rotating_backup_path(path);
-        let _ = std::fs::copy(path, &prev);
+        if let Ok(old_bytes) = std::fs::read(path) {
+            if !old_bytes.is_empty() {
+                let prev = rotating_backup_path(path);
+                let prev_fname = prev
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("autosave.prev");
+                let prev_tmp = prev.with_file_name(format!("{prev_fname}.tmp"));
+                if let Ok(mut pf) = std::fs::File::create(&prev_tmp) {
+                    if pf.write_all(&old_bytes).is_ok() && pf.sync_all().is_ok() {
+                        drop(pf);
+                        #[cfg(windows)]
+                        {
+                            let _ = std::fs::remove_file(&prev);
+                        }
+                        if std::fs::rename(&prev_tmp, &prev).is_err() {
+                            let _ = std::fs::remove_file(&prev_tmp);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&prev_tmp);
+                    }
+                }
+            }
+        }
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Autosave-Rename fehlgeschlagen: {e}")
-    })?;
+    #[cfg(windows)]
+    {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("Autosave-Rename fehlgeschlagen: {e}")
+            })?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Autosave-Rename fehlgeschlagen: {e}")
+        })?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir_f) = std::fs::File::open(parent) {
+                    let _ = dir_f.sync_all();
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -111,7 +159,9 @@ pub fn process_is_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
+        // Force LC_ALL=C so stderr messages are locale-independent (never broken on de_DE.UTF-8!).
         match std::process::Command::new("kill")
+            .env("LC_ALL", "C")
             .args(["-0", &pid.to_string()])
             .output()
         {
@@ -120,7 +170,9 @@ pub fn process_is_alive(pid: u32) -> bool {
                     true
                 } else {
                     let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-                    stderr.contains("operation not permitted") || stderr.contains("eperm")
+                    stderr.contains("operation not permitted")
+                        || stderr.contains("eperm")
+                        || stderr.contains("not permitted")
                 }
             }
             Err(_) => false,
@@ -128,11 +180,18 @@ pub fn process_is_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
+        let pid_s = pid.to_string();
         match std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output()
         {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
+            Ok(out) => String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                // CSV columns: "Image Name","PID","Session Name","Session#","Mem Usage"
+                line.split(',')
+                    .nth(1)
+                    .map(|col| col.trim().trim_matches('"') == pid_s)
+                    .unwrap_or(false)
+            }),
             Err(_) => false,
         }
     }
@@ -202,13 +261,18 @@ pub fn clear_autosave() {
     let _ = std::fs::remove_file(rotating_backup_path(&s));
 }
 
-/// Removes crashed/stale recovery autosave files in `dir` while preserving active running PIDs.
+/// Removes crashed/stale recovery autosave files (plus companion `.prev.hcpart`, `.hcsess`,
+/// and `.prev.hcsess` files) in `dir` while preserving active running PIDs.
 pub fn clear_recovery_autosaves_in<F>(dir: &Path, exclude_pid: Option<u32>, is_alive: F) -> usize
 where
     F: Fn(u32) -> bool,
 {
     let mut removed = 0usize;
     for p in scan_recovery_autosaves_with_liveness(dir, exclude_pid, is_alive) {
+        let _ = std::fs::remove_file(rotating_backup_path(&p));
+        let sess_p = p.with_extension("hcsess");
+        let _ = std::fs::remove_file(rotating_backup_path(&sess_p));
+        let _ = std::fs::remove_file(&sess_p);
         if std::fs::remove_file(p).is_ok() {
             removed += 1;
         }
@@ -288,8 +352,19 @@ pub fn load_autosave_session() -> Option<AutosaveSession> {
     let dir = autosave_dir();
     for p in scan_recovery_autosaves_in(&dir, Some(std::process::id())) {
         let sess_p = p.with_extension("hcsess");
-        if let Some(sess) = load_autosave_session_from(&sess_p) {
-            return Some(sess);
+        // Prefer `.hcsess` ONLY if it is at least as recent as `.hcpart` (prevents stale `.hcsess`
+        // from shadowing a newer `.hcpart` after PID reuse or partial session-write failure).
+        let part_mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+        let sess_mtime = std::fs::metadata(&sess_p).and_then(|m| m.modified()).ok();
+        let sess_is_fresh = match (sess_mtime, part_mtime) {
+            (Some(sm), Some(pm)) => sm + std::time::Duration::from_secs(2) >= pm,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if sess_is_fresh {
+            if let Some(sess) = load_autosave_session_from(&sess_p) {
+                return Some(sess);
+            }
         }
         if let Some(part) = load_autosave_from(&p) {
             return Some(AutosaveSession {

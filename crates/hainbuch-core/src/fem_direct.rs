@@ -743,6 +743,20 @@ pub fn solve_modal_shift_invert_ldlt(
         if !m_norm2.is_finite() || m_norm2 <= 1e-24 {
             continue;
         }
+        // Verify eigenpair residual `||K*phi - omega^2 * M*phi|| / ||K*phi||` so unconverged
+        // clustered eigenmodes are never returned silently as converged modal frequencies.
+        let k_phi = k.matvec(&shape);
+        let mut res_sq = 0.0_f64;
+        let mut kphi_sq = 0.0_f64;
+        for &i in &active_dofs {
+            let r_i = k_phi[i] - omega2 * mass_diag[i] * shape[i];
+            res_sq += r_i * r_i;
+            kphi_sq += k_phi[i] * k_phi[i];
+        }
+        let rel_res = (res_sq / kphi_sq.max(1e-30)).sqrt();
+        if !rel_res.is_finite() || rel_res > 0.15 {
+            continue;
+        }
         modes.push((freq_hz, shape));
     }
     modes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -810,10 +824,17 @@ pub fn assemble_cylindrical_support_triplets(
     support_node_indices: &[usize],
     triplets: &mut Vec<(usize, usize, f64)>,
 ) {
-    let ax_len =
-        (support.axis_dir[0].powi(2) + support.axis_dir[1].powi(2) + support.axis_dir[2].powi(2))
-            .sqrt();
-    if ax_len < 1e-12 || !support.penalty_n_per_mm.is_finite() || support.penalty_n_per_mm <= 0.0 {
+    if !support.axis_origin.iter().all(|v| v.is_finite())
+        || !support.axis_dir.iter().all(|v| v.is_finite())
+        || !support.penalty_n_per_mm.is_finite()
+        || support.penalty_n_per_mm <= 0.0
+    {
+        return;
+    }
+    let ax_len = support.axis_dir[0]
+        .hypot(support.axis_dir[1])
+        .hypot(support.axis_dir[2]);
+    if !ax_len.is_finite() || ax_len < 1e-12 {
         return;
     }
     let a = [
@@ -942,9 +963,10 @@ pub fn assemble_remote_torque_nodal_forces(
     {
         return;
     }
-    let ax_len =
-        (load.axis_dir[0].powi(2) + load.axis_dir[1].powi(2) + load.axis_dir[2].powi(2)).sqrt();
-    if ax_len < 1e-12 {
+    let ax_len = load.axis_dir[0]
+        .hypot(load.axis_dir[1])
+        .hypot(load.axis_dir[2]);
+    if !ax_len.is_finite() || ax_len < 1e-12 {
         return;
     }
     let a = [

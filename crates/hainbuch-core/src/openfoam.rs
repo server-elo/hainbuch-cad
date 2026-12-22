@@ -636,6 +636,24 @@ pub fn compute_kss_windage_analysis(cfg: &OpenFoamConfig) -> OpenFoamQuickResult
         18.0
     };
 
+    if let CoolantFluid::Custom {
+        density_kg_m3,
+        kinematic_viscosity_m2_s,
+        ..
+    } = &cfg.fluid
+    {
+        if !density_kg_m3.is_finite() || *density_kg_m3 <= 0.0 {
+            input_warnings.push(format!(
+                "Ersatzwert verwendet: custom fluid density_kg_m3 ({density_kg_m3}) -> 995.0 kg/m³"
+            ));
+        }
+        if !kinematic_viscosity_m2_s.is_finite() || *kinematic_viscosity_m2_s <= 0.0 {
+            input_warnings.push(format!(
+                "Ersatzwert verwendet: custom fluid kinematic_viscosity_m2_s ({kinematic_viscosity_m2_s}) -> 1.2e-6 m²/s"
+            ));
+        }
+    }
+
     let valid = ValidatedOpenFoamConfig {
         fluid_name: cfg.fluid.label_de(),
         rho_kg_m3: cfg.fluid.density_kg_m3().max(1e-3),
@@ -713,23 +731,28 @@ fn compute_kss_windage_from_validated(
     };
 
     let bore_area_m2 = 0.25 * PI * d_m * d_m;
-    let total_flow_m3_s = (bore_count as f64) * bore_area_m2 * jet_velocity_m_s;
+    let total_flow_m3_s = if bore_count == 0 || jet_velocity_m_s == 0.0 {
+        0.0
+    } else {
+        (bore_count as f64) * bore_area_m2 * jet_velocity_m_s
+    };
     let total_flow_l_min = total_flow_m3_s * 60_000.0;
 
-    // Consistent hydraulic energy balance:
+    // Consistent hydraulic energy balance from UNCLAMPED physical loss terms so conservation
+    // violations are NEVER masked by cascading `.min(supply_pressure_bar)` clamps!
     // supply_pressure_bar == friction_loss_bar + entrance_loss_bar + exit_jet_dynamic_pressure_bar
     // where K_TOTAL = K_ENTRANCE (0.5) + K_EXIT (1.0) = 1.5.
     const K_EXIT: f64 = 1.0;
     let q_dyn_pa = 0.5 * rho * jet_velocity_m_s * jet_velocity_m_s;
-    let friction_loss_bar = (f_darcy * l_over_d * q_dyn_pa * 1.0e-5).min(supply_pressure_bar);
-    let entrance_loss_bar =
-        (K_ENTRANCE * q_dyn_pa * 1.0e-5).min((supply_pressure_bar - friction_loss_bar).max(0.0));
-    let pressure_drop_bar = (friction_loss_bar + entrance_loss_bar).min(supply_pressure_bar);
-    let exit_jet_dynamic_pressure_bar =
-        (K_EXIT * q_dyn_pa * 1.0e-5).min((supply_pressure_bar - pressure_drop_bar).max(0.0));
+    let raw_friction_loss_bar = f_darcy * l_over_d * q_dyn_pa * 1.0e-5;
+    let raw_entrance_loss_bar = K_ENTRANCE * q_dyn_pa * 1.0e-5;
+    let raw_exit_jet_bar = K_EXIT * q_dyn_pa * 1.0e-5;
+    let total_loss_balance_bar = raw_friction_loss_bar + raw_entrance_loss_bar + raw_exit_jet_bar;
+    let friction_loss_bar = raw_friction_loss_bar.max(0.0);
+    let entrance_loss_bar = raw_entrance_loss_bar.max(0.0);
+    let pressure_drop_bar = friction_loss_bar + entrance_loss_bar;
+    let exit_jet_dynamic_pressure_bar = raw_exit_jet_bar.max(0.0);
     let outlet_pressure_bar = (supply_pressure_bar - pressure_drop_bar).max(0.0);
-    let total_loss_balance_bar =
-        friction_loss_bar + entrance_loss_bar + exit_jet_dynamic_pressure_bar;
     let energy_balance_error_rel = if supply_pressure_bar > 1e-9 && bore_count > 0 {
         (total_loss_balance_bar - supply_pressure_bar).abs() / supply_pressure_bar
     } else {
@@ -960,6 +983,11 @@ pub fn export_openfoam_case(
         }
     };
 
+    // Validate config strictly BEFORE creating directories or exporting STL files so invalid
+    // configs never leave partial case artifacts on disk.
+    let quick_analysis =
+        compute_kss_windage_analysis_strict(cfg).map_err(CoreError::InvalidDocument)?;
+
     let dir_0 = case_dir.join("0");
     let dir_const = case_dir.join("constant");
     let dir_tri = dir_const.join("triSurface");
@@ -975,9 +1003,6 @@ pub fn export_openfoam_case(
     // snappyHexMesh (`locationInMesh`), and 0/U (`origin`) operate in SI meters. Scale STL in place
     // by 1e-3 so snappyHexMesh intersects the exact chuck surface.
     let stl_triangle_count = scale_stl_mm_to_meters(&stl_path)?;
-
-    let quick_analysis =
-        compute_kss_windage_analysis_strict(cfg).map_err(CoreError::InvalidDocument)?;
     let mp = solid.mass_properties();
     let pad = if cfg.domain_padding_factor.is_finite() {
         cfg.domain_padding_factor.clamp(1.15, 5.0)
@@ -2134,7 +2159,9 @@ pub fn run_openfoam_case_with_context(
     let p_in = parse_latest_surface_scalar(&case_dir.join("postProcessing/inletPressure"));
     let p_out = parse_latest_surface_scalar(&case_dir.join("postProcessing/outletPressure"));
     let pressure_drop_bar = match (p_in, p_out) {
-        (Some(pi), Some(po)) => Some(((pi - po) * rho_inf * 1.0e-5).abs()),
+        (Some(pi), Some(po)) if pi.is_finite() && po.is_finite() => {
+            Some((pi - po) * rho_inf * 1.0e-5)
+        }
         _ => None,
     };
     let drag_torque_nm = parse_latest_drag_torque_y(&case_dir.join("postProcessing/forces"));
@@ -2262,6 +2289,9 @@ fn parse_openfoam_solver_log(
     let mut iterations = 0usize;
     let mut final_residuals: std::collections::BTreeMap<String, f64> =
         std::collections::BTreeMap::new();
+    let mut seen_fields_in_step: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut residual_non_finite = false;
     let mut final_local_continuity_error: Option<f64> = None;
     let mut final_continuity_error: Option<f64> = None;
     let mut continuity_non_finite = false;
@@ -2288,6 +2318,7 @@ fn parse_openfoam_solver_log(
             }
         }
         if let Some(rest) = line.strip_prefix("Time = ") {
+            seen_fields_in_step.clear();
             if let Some(tok) = rest.split_whitespace().next() {
                 if let Ok(n) = tok.parse::<usize>() {
                     iterations = iterations.max(n);
@@ -2327,17 +2358,31 @@ fn parse_openfoam_solver_log(
         }
         // Standard OpenFOAM linear solver line:
         // "smoothSolver:  Solving for Ux, Initial residual = 0.00012, Final residual = 1.2e-06, No Iterations 3"
-        // In OpenFOAM simpleControl, `residualControl` checks the outer-iteration Initial residual.
+        // In OpenFOAM simpleControl, `residualControl` checks ONLY the FIRST outer-iteration
+        // Initial residual per field per Time step (ignoring subsequent non-orthogonal corrector solves).
+        // Any non-finite (`nan`/`inf`) or negative residual MUST poison the field and force failure.
         if let Some(sf_pos) = line.find("Solving for ") {
             let after_sf = &line[sf_pos + "Solving for ".len()..];
             if let Some(comma_pos) = after_sf.find(',') {
                 let field = after_sf[..comma_pos].trim();
-                if let Some(ir_pos) = after_sf.find("Initial residual = ") {
-                    let after_ir = &after_sf[ir_pos + "Initial residual = ".len()..];
-                    let val_str = after_ir.split([',', ' ', '\t']).next().unwrap_or("");
-                    if let Ok(val) = val_str.parse::<f64>() {
-                        if val.is_finite() && val >= 0.0 && !field.is_empty() {
-                            final_residuals.insert(field.to_string(), val);
+                if !field.is_empty() {
+                    if let Some(ir_pos) = after_sf.find("Initial residual = ") {
+                        let after_ir = &after_sf[ir_pos + "Initial residual = ".len()..];
+                        let val_str = after_ir.split([',', ' ', '\t']).next().unwrap_or("");
+                        let is_explicit_non_finite = val_str.eq_ignore_ascii_case("nan")
+                            || val_str.eq_ignore_ascii_case("-nan")
+                            || val_str.eq_ignore_ascii_case("inf")
+                            || val_str.eq_ignore_ascii_case("-inf");
+                        if is_explicit_non_finite {
+                            residual_non_finite = true;
+                            final_residuals.insert(field.to_string(), f64::NAN);
+                        } else if let Ok(val) = val_str.parse::<f64>() {
+                            if !val.is_finite() || val < 0.0 {
+                                residual_non_finite = true;
+                                final_residuals.insert(field.to_string(), f64::NAN);
+                            } else if seen_fields_in_step.insert(field.to_string()) {
+                                final_residuals.insert(field.to_string(), val);
+                            }
                         }
                     }
                 }
@@ -2349,7 +2394,7 @@ fn parse_openfoam_solver_log(
     const MAX_CUMULATIVE_CONTINUITY_ERR: f64 = 1.0e-2;
     let conservation_status = if continuity_non_finite {
         ConservationStatus::Invalid
-    } else if final_continuity_error.is_none() && final_local_continuity_error.is_none() {
+    } else if final_continuity_error.is_none() || final_local_continuity_error.is_none() {
         ConservationStatus::Missing
     } else {
         let local_bad = final_local_continuity_error
@@ -2436,14 +2481,18 @@ fn parse_openfoam_solver_log(
             Some(_) => {}
         }
     }
-    let residuals_converged = saw_simple_converged
-        || (iterations > 0
-            && !residual_targets.is_empty()
-            && missing_fields.is_empty()
-            && failing_fields.is_empty());
+    let residuals_converged = !residual_non_finite
+        && (saw_simple_converged
+            || (iterations > 0
+                && !residual_targets.is_empty()
+                && missing_fields.is_empty()
+                && failing_fields.is_empty()));
 
     if !residuals_converged {
         let mut reasons: Vec<String> = Vec::new();
+        if residual_non_finite {
+            reasons.push("non-finite (NaN/Inf) or negative residual detected".to_string());
+        }
         if iterations == 0 {
             reasons.push("0 solver iterations parsed".to_string());
         }
@@ -3231,6 +3280,53 @@ End
             ConservationStatus::Verified
         );
         assert!((r_good_mass.final_continuity_error.unwrap() - 3.4e-5).abs() < 1e-9);
+
+        // 8. Non-orthogonal corrector 2nd `p` solve MUST NOT overwrite unconverged outer SIMPLE `p` residual
+        let non_orth_log = "\
+Time = 150
+smoothSolver:  Solving for Ux, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+smoothSolver:  Solving for Uy, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+smoothSolver:  Solving for Uz, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+GAMG:  Solving for p, Initial residual = 0.05, Final residual = 1.0e-04, No Iterations 12
+GAMG:  Solving for p, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+smoothSolver:  Solving for k, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+smoothSolver:  Solving for omega, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+time step continuity errors : sum local = 1.0e-07, global = 0.0, cumulative = 1.0e-05
+End
+";
+        let r_non_orth = parse_openfoam_solver_log(non_orth_log, 0, &targets);
+        assert!(
+            !r_non_orth.converged,
+            "2nd non-orthogonal corrector p residual must NOT mask unconverged outer p=0.05"
+        );
+        assert!((r_non_orth.final_residuals["p"] - 0.05).abs() < 1e-9);
+
+        // 9. NaN residual MUST poison earlier finite residual and prevent false convergence
+        let nan_res_log = "\
+Time = 10
+GAMG:  Solving for p, Initial residual = 1.0e-05, Final residual = 1.0e-07, No Iterations 2
+Time = 11
+GAMG:  Solving for p, Initial residual = nan, Final residual = nan, No Iterations 1
+time step continuity errors : sum local = 1.0e-07, global = 0.0, cumulative = 1.0e-05
+SIMPLE solution converged in 11 iterations
+End
+";
+        let r_nan_res = parse_openfoam_solver_log(nan_res_log, 0, &targets);
+        assert!(!r_nan_res.converged, "NaN residual MUST block convergence");
+
+        // 10. Partial continuity log missing `sum local` MUST report ConservationStatus::Missing
+        let partial_cont_log = "\
+Time = 100
+time step continuity errors : cumulative = 1.0e-06
+SIMPLE solution converged in 100 iterations
+End
+";
+        let r_partial_cont = parse_openfoam_solver_log(partial_cont_log, 0, &targets);
+        assert_eq!(
+            r_partial_cont.conservation_status,
+            ConservationStatus::Missing
+        );
+        assert!(!r_partial_cont.converged);
     }
 
     #[test]

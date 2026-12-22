@@ -1054,6 +1054,8 @@ pub fn tool_definitions() -> Value {
                     "points_xyz": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Measured 3D CMM point cloud [[x,y,z], ...] in mm for mode='cmm_compare'" },
                     "points_csv": { "type": "string", "description": "ASCII XYZ/CSV measured CMM points in mm for mode='cmm_compare'" },
                     "profile_tolerance_mm": { "type": "number", "default": 0.05, "description": "ISO 1101 bilateral surface profile tolerance width T (±T/2) in mm for mode='cmm_compare'" },
+                    "probe_uncertainty_um": { "type": "number", "default": 2.0, "description": "Expanded CMM probing uncertainty U (k=2) in µm for ISO 14253-1 guard-band conformance in mode='cmm_compare'" },
+                    "datum_frame": { "type": "object", "description": "Optional ISO 5459 Datum A/B frame alignment spec for mode='cmm_compare'" },
                     "align_best_fit": { "type": "boolean", "default": true, "description": "Run rigid SO(3) Kabsch + Point-to-Plane ICP alignment before measuring deviations in mode='cmm_compare'" },
                     "max_icp_iters": { "type": "integer", "default": 25, "description": "Maximum ICP alignment iterations for mode='cmm_compare'" },
                     "face_a": { "type": "integer", "description": "First face ID (from cad_inspect_topology or annotated render)" },
@@ -1766,7 +1768,8 @@ pub fn tool_definitions() -> Value {
                     "fem_thermal": { "type": "object", "description": "{ cold_side? (bottom|top|left|right|back|front or PascalCase), hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
                     "fem_buckling": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or PascalCase), load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" },
                     "coupled_scenario": { "type": "object", "description": "Optional unified EngineeringScenario JSON synchronizing RPM, manufacturer_max_rpm, delta_temp_k, draw force, cutting torque, min_wall, overhang, and target_max_tir_um across Clamping, B-Rep Wall Thickness, Campbell Rotordynamics, and 3D TIR Monte-Carlo" },
-                    "build_evidence_graph": { "type": "boolean", "default": false, "description": "Build and attach the full EngineeringEvidenceGraph (SHA-256 per-node provenance, dependency DAG, ValidationLevel, UncertaintyBudget, ModelAssumptions, documented limitations & graph_certificate_sha256)" }
+                    "build_evidence_graph": { "type": "boolean", "default": false, "description": "Build and attach the full EngineeringEvidenceGraph (SHA-256 per-node provenance, dependency DAG, ValidationLevel, UncertaintyBudget, ModelAssumptions, documented limitations & graph_certificate_sha256)" },
+                    "validation_policy": { "type": "string", "enum": ["concept_design", "industrial_release", "safety_critical_production"], "description": "Optional strict release validation policy evaluated on the EngineeringEvidenceGraph (auto-enables build_evidence_graph)" }
                 }
             }
         }),

@@ -772,7 +772,10 @@ pub fn solve_linear_buckling(
             input.nodes_mm[tet[3]],
         ];
         let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-            continue;
+            return Err(
+                "Degenerate or inverted Tet4 element encountered in linear buckling analysis"
+                    .into(),
+            );
         };
         let b = tet4_b_matrix(&grads);
         // Compute DB = D * B (6x12)

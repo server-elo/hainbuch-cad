@@ -505,11 +505,15 @@ fn validate_toolpath_safety_with_tool_nums(
 
     for (idx, seg) in segments.iter().enumerate() {
         // Exact convex AABB machine-envelope check: a line segment lies inside a convex box iff both endpoints do.
+        // Reject non-finite (`NaN`/`Inf`) toolpath coordinates explicitly (NaN bypasses `<` / `>` checks!).
         for pt in [seg.from_cad, seg.to_cad] {
             let mc_x = pt[0] as f64;
             let mc_y = -(pt[2] as f64);
             let mc_z = pt[1] as f64;
-            if mc_x < env.x_min
+            if !mc_x.is_finite()
+                || !mc_y.is_finite()
+                || !mc_z.is_finite()
+                || mc_x < env.x_min
                 || mc_x > env.x_max
                 || mc_y < env.y_min
                 || mc_y > env.y_max
@@ -518,7 +522,7 @@ fn validate_toolpath_safety_with_tool_nums(
             {
                 if travel_violations.len() < 12 {
                     travel_violations.push(format!(
-                        "Seg #{idx}: Verfahrweg überschritten (X={mc_x:.1}, Y={mc_y:.1}, Z={mc_z:.1})"
+                        "Seg #{idx}: Verfahrweg überschritten oder nicht-endlich (X={mc_x:.1}, Y={mc_y:.1}, Z={mc_z:.1})"
                     ));
                 }
                 break;
@@ -1408,6 +1412,7 @@ struct TapOp {
     mc_y: f64,
     mc_z: f64,
     top_z_mc: f64,
+    local_clear_z_mm: f64,
     euler: TiltedEulerAngles,
     rpm: u32,
     feed_mm_min: f64,
@@ -1955,6 +1960,7 @@ pub fn generate_cam_program(
                 mc_y,
                 mc_z,
                 top_z_mc,
+                local_clear_z_mm: 25.0,
                 euler,
                 rpm,
                 feed_mm_min,
@@ -2040,6 +2046,9 @@ pub fn generate_cam_program(
                         25.0,
                         tap_radial_margin,
                     );
+                    if let Some(emitted_last) = emitted_tap_ops.last_mut() {
+                        emitted_last.local_clear_z_mm = local_clear_z;
+                    }
                     let p_clear_f = [
                         p_entry_f[0] + tap.cad_dir[0] * local_clear_z,
                         p_entry_f[1] + tap.cad_dir[1] * local_clear_z,
@@ -2117,13 +2126,13 @@ pub fn generate_cam_program(
                         p_bottom_f[2] as f32,
                     ];
                     // G84 rapids from local_clear_z to R2.0 along cleared bore mouth, taps to -depth, feeds back to R2.0
-                    em.push_seg(p_clear, p_r, false, 3);
+                    em.push_seg(p_clear, p_r, true, 3);
                     em.push_seg(p_r, p_bottom, false, 3);
                     em.push_seg(p_bottom, p_r, false, 3);
                     em.cur_cad = p_r_f;
                     // Safe clearance retract along tilted tool axis BEFORE cancelling G69 / homing rotaries
                     let _ = writeln!(em.gcode, "G00 Z{:.3}", local_clear_z);
-                    em.push_seg(p_r, p_clear, false, 3);
+                    em.push_seg(p_r, p_clear, true, 3);
                     em.cur_cad = p_clear_f;
                     let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", tap_idx_global);
                     if bottom_up_only {
@@ -2544,7 +2553,7 @@ fn postprocess_gcode(
                 } else if t.starts_with("G84 ") || t.starts_with("G74 ") {
                     if let Some(tap) = tap_ops.get(tap_idx) {
                         let (tx, ty, rtp, rfp, dp) = if tap.is_tilted {
-                            (0.0, 0.0, 10.0, 0.0, -tap.depth_mm)
+                            (0.0, 0.0, tap.local_clear_z_mm.max(10.0), 0.0, -tap.depth_mm)
                         } else {
                             (
                                 tap.mc_x,
@@ -2753,7 +2762,7 @@ fn postprocess_gcode(
                 } else if t.starts_with("G84 ") || t.starts_with("G74 ") {
                     if let Some(tap) = tap_ops.get(tap_idx) {
                         let (tx, ty, rfp, retract) = if tap.is_tilted {
-                            (0.0, 0.0, 0.0, 10.0)
+                            (0.0, 0.0, 0.0, tap.local_clear_z_mm.max(10.0))
                         } else {
                             (
                                 tap.mc_x,

@@ -44,8 +44,14 @@ impl ContentHash {
     }
 
     pub fn from_json<T: Serialize>(value: &T) -> Self {
-        let bytes = serde_json::to_vec(value).unwrap_or_default();
-        Self::from_bytes(&bytes)
+        if let Ok(canon) = crate::cache::canonical_serde::to_canonical_value(value) {
+            let mut out = String::new();
+            crate::cache::write_canonical_json(&canon, &mut out);
+            Self::from_bytes(out.as_bytes())
+        } else {
+            let bytes = serde_json::to_vec(value).unwrap_or_default();
+            Self::from_bytes(&bytes)
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -386,7 +392,9 @@ fn compute_root_hashes(
     });
     let loads_payload = serde_json::json!({
         "axial_draw_force_n": scenario.axial_draw_force.0,
+        "cone_half_angle_deg": scenario.cone_half_angle_deg,
         "cutting_torque_nm": scenario.cutting_torque.0,
+        "axial_cutting_force_n": scenario.axial_cutting_force.0,
         "workpiece_od_mm": scenario.workpiece_od.0,
         "workpiece_id_mm": scenario.workpiece_id.0,
         "workpiece_material": scenario.workpiece_material,
@@ -679,11 +687,12 @@ impl EngineeringEvidenceGraph {
             self.artifacts.clamping = art;
         }
 
-        // 5. 3D TIR Monte-Carlo node (depends on material + thermal + kinematics + requirements!)
+        // 5. 3D TIR Monte-Carlo node (depends on material + thermal + kinematics + clamping_loads(workpiece_od) + requirements!)
         let mc_input = combine_hashes(&[
             (NODE_MATERIAL, &roots.material),
             (NODE_THERMAL, &roots.thermal),
             (NODE_KINEMATICS, &roots.kinematics),
+            (NODE_CLAMPING_LOADS, &roots.clamping_loads),
             (NODE_REQUIREMENTS, &roots.requirements),
         ]);
         if can_reuse(self, NODE_MONTE_CARLO, &mc_input) && self.artifacts.monte_carlo_3d.is_some() {
@@ -964,21 +973,72 @@ impl EngineeringEvidenceGraph {
             ));
         }
 
-        let eff_unit = unit
+        let baseline_unit = node.uncertainty.unit.trim().to_string();
+        let requested_unit = unit
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(node.uncertainty.unit.as_str())
+            .unwrap_or(baseline_unit.as_str())
             .to_string();
+        // Normalize/validate measured_uncertainty into a compatible unit so recording e.g.
+        // `0.1 kN` on an `N` node never bypasses `policy.max_node_uncertainty`, while still
+        // permitting CMM linear TIR uncertainties (`um`/`µm`/`mm`) on `NODE_MONTE_CARLO`.
+        let (normalized_uncertainty, eff_unit) = match measured_uncertainty {
+            Some(u) if !baseline_unit.is_empty() && requested_unit != baseline_unit => {
+                if node_id == NODE_MONTE_CARLO {
+                    match requested_unit.as_str() {
+                        "ppm" | "ppm (95% upper bound)" => (Some(u), baseline_unit.clone()),
+                        "um" | "µm" => (Some(u), "um".to_string()),
+                        "mm" => (Some(u * 1_000.0), "um".to_string()),
+                        _ => {
+                            return Err(format!(
+                                "Inkompatible Unsicherheitseinheit '{}' fuer Evidenzknoten '{}' (erwartet '{}' oder 'um'/'mm').",
+                                requested_unit, node_id, baseline_unit
+                            ));
+                        }
+                    }
+                } else {
+                    let scale = match (requested_unit.as_str(), baseline_unit.as_str()) {
+                        ("kN", "N") => Some(1_000.0),
+                        ("N", "kN") => Some(1e-3),
+                        ("mm", "um") | ("mm", "µm") => Some(1_000.0),
+                        ("um", "mm") | ("µm", "mm") => Some(1e-3),
+                        ("um", "µm") | ("µm", "um") => Some(1.0),
+                        ("m", "mm") => Some(1_000.0),
+                        ("mm", "m") => Some(1e-3),
+                        ("Hz", "rpm") => Some(60.0),
+                        ("rpm", "Hz") => Some(1.0 / 60.0),
+                        _ => None,
+                    };
+                    match scale {
+                        Some(f) => (Some(u * f), baseline_unit.clone()),
+                        None => {
+                            return Err(format!(
+                                "Inkompatible Unsicherheitseinheit '{}' fuer Evidenzknoten '{}' (erwartet '{}').",
+                                requested_unit, node_id, baseline_unit
+                            ));
+                        }
+                    }
+                }
+            }
+            other => (
+                other,
+                if baseline_unit.is_empty() {
+                    requested_unit
+                } else {
+                    baseline_unit
+                },
+            ),
+        };
 
         // Store immutable physical test record SEPARATELY without erasing solver_verdict!
         node.physical_validation = Some(PhysicalValidationRecord {
             test_report_ref: report_ref.to_string(),
             passed_physical_test,
-            measured_uncertainty,
+            measured_uncertainty: normalized_uncertainty,
             unit: eff_unit.clone(),
             bound_input_hash: node.input_hash.clone(),
         });
-        if let Some(u) = measured_uncertainty {
+        if let Some(u) = normalized_uncertainty {
             node.uncertainty.expanded_uncertainty = Some(u);
         }
         node.uncertainty.unit = eff_unit;
@@ -1081,7 +1141,18 @@ impl EngineeringEvidenceGraph {
     /// Single authoritative release evaluator unifying policy governance, solver errors, physical
     /// validation discrepancies, staleness, and cryptographic certificate integrity.
     pub fn evaluate_release(&self, policy: &ValidationPolicy) -> ReleaseDecision {
-        let policy_report = self.evaluate_policy(policy);
+        self.evaluate_release_with_key(policy, None)
+    }
+
+    /// Release evaluator with optional cryptographic HMAC-SHA256 verification key. When
+    /// `policy.require_signed_certificate` is enabled and `hmac_key` is supplied, the stored
+    /// signature is cryptographically verified via [`Self::verify_hmac_signature`].
+    pub fn evaluate_release_with_key(
+        &self,
+        policy: &ValidationPolicy,
+        hmac_key: Option<&[u8]>,
+    ) -> ReleaseDecision {
+        let policy_report = self.evaluate_policy_with_key(policy, hmac_key);
         let verdict = if self.overall_verdict == VerificationVerdict::SolverError
             || policy_report
                 .violations
@@ -1114,6 +1185,16 @@ impl EngineeringEvidenceGraph {
     /// certificate integrity, optional HMAC signature, staleness, preserved solver errors,
     /// physical test consistency, pass status, per-node validation rigor, and uncertainty caps.
     pub fn evaluate_policy(&self, policy: &ValidationPolicy) -> PolicyEvaluationReport {
+        self.evaluate_policy_with_key(policy, None)
+    }
+
+    /// Audits this Evidence Graph against [`ValidationPolicy`], optionally verifying the HMAC-SHA256
+    /// certificate signature cryptographically when `hmac_key` is provided.
+    pub fn evaluate_policy_with_key(
+        &self,
+        policy: &ValidationPolicy,
+        hmac_key: Option<&[u8]>,
+    ) -> PolicyEvaluationReport {
         let mut violations = Vec::new();
         let certificate_intact = self.verify_certificate_integrity();
         if policy.require_valid_certificate && !certificate_intact {
@@ -1123,12 +1204,34 @@ impl EngineeringEvidenceGraph {
                 message_de: "SHA-256-Evidenzzertifikat stimmt nicht mit dem aktuellen Graph-Zustand ueberein (Manipulation oder unversiegelte Aenderung).".into(),
             });
         }
-        if policy.require_signed_certificate && self.certificate_hmac_sha256.is_none() {
-            violations.push(PolicyViolation {
-                node_id: NODE_RELEASE_GATE.into(),
-                code: "SIGNATURE_MISSING".into(),
-                message_de: "Policy verlangt eine kryptografische HMAC-SHA256-Signatur auf dem Evidenzzertifikat.".into(),
-            });
+        if policy.require_signed_certificate {
+            match self.certificate_hmac_sha256.as_deref() {
+                None => {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_RELEASE_GATE.into(),
+                        code: "SIGNATURE_MISSING".into(),
+                        message_de: "Policy verlangt eine kryptografische HMAC-SHA256-Signatur auf dem Evidenzzertifikat.".into(),
+                    });
+                }
+                Some(sig) if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_RELEASE_GATE.into(),
+                        code: "SIGNATURE_INVALID".into(),
+                        message_de: "HMAC-SHA256-Signatur hat ein ungueltiges Format (erwartet 64 Hex-Zeichen).".into(),
+                    });
+                }
+                Some(_) => {
+                    if let Some(key) = hmac_key {
+                        if !self.verify_certificate_signature(key) {
+                            violations.push(PolicyViolation {
+                                node_id: NODE_RELEASE_GATE.into(),
+                                code: "SIGNATURE_INVALID".into(),
+                                message_de: "Kryptografische HMAC-SHA256-Signaturpruefung fehlgeschlagen (Schluessel oder Inhalt stimmt nicht ueberein).".into(),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         let analysis_ids = [
@@ -1674,6 +1777,7 @@ fn compute_clamping_evidence(
     ];
     let ccfg = ClampingSystemConfig {
         axial_draw_force_n: scenario.axial_draw_force.0,
+        cone_half_angle_deg: scenario.cone_half_angle_deg,
         operating_rpm: scenario.operating_rpm.0,
         manufacturer_max_rpm: scenario.manufacturer_max_rpm.map(|r| r.0),
         max_rpm: scenario
@@ -1803,6 +1907,7 @@ fn compute_monte_carlo_evidence(
         EvidenceId::new(NODE_MATERIAL),
         EvidenceId::new(NODE_THERMAL),
         EvidenceId::new(NODE_KINEMATICS),
+        EvidenceId::new(NODE_CLAMPING_LOADS),
         EvidenceId::new(NODE_REQUIREMENTS),
     ];
     let solver = SolverIdentity {

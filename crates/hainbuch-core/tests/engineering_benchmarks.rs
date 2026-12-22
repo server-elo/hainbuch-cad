@@ -5128,9 +5128,11 @@ fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
     use std::path::PathBuf;
 
     let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    if !examples_dir.is_dir() {
-        return;
-    }
+    assert!(
+        examples_dir.is_dir(),
+        "Required examples directory missing at {} — missing test fixtures must never silently pass",
+        examples_dir.display()
+    );
 
     // 1. Verify every rotating TOPlus mini 65 component & ISO 702 chuck achieves PASS + ISO 21940-11 G 0.4
     let rotating_parts: &[(&str, f64, Iso1940Grade)] = &[
@@ -5545,5 +5547,900 @@ fn bench36_toplus_mini_65_chucks_full_engineering_verification() {
                 ccx_rep.bolt_pretension_sections
             );
         }
+    }
+}
+
+/// Benchmark 37: Deep Refinement 12-Gate Regression Suite (`FIX-01`..`FIX-12`).
+///
+/// Covers: uncapped GCI > 100%, non-uniform refinement ratios & separate energy order,
+/// oscillatory & divergent FEM convergence rejection, exact B-Rep CMM projection on coarse
+/// cylinder, collinear CMM cloud `RankDeficient`, tilted Datum B cylinder axis detection,
+/// non-perpendicular nominal Datum A/B rejection, ICP `Stagnated` & `IterationLimit` status,
+/// cache diagnostic preservation on errored partial solids, single-flight concurrent rebuild
+/// deduplication, memory-weighted O(1) LRU byte-budget eviction, and post-mesh FEM DOF/RAM
+/// budget enforcement (`ResourceBudgetExceeded`) before matrix assembly.
+#[test]
+fn bench37_deep_refinement_12_regression_gates() {
+    use hainbuch_core::cache::{
+        cache_clear, cache_get, cache_set_memory_budget_bytes, cache_stats, rebuild_cached,
+        rebuild_cached_strict, DEFAULT_CACHE_MEMORY_BUDGET_BYTES,
+    };
+    use hainbuch_core::fem::{
+        compute_richardson_gci, run_fem_analysis_with_tnp, AdaptiveConvergenceStep, FemConfig,
+        FemMesherKind, FemStatus, GciConvergenceStatus,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud_on_brep, inspect_cmm_point_cloud_with_options, CmmAlignmentMode,
+        CmmDatumFrame, MetrologyStatus, RegistrationStatus,
+    };
+    use std::sync::{Arc, Barrier};
+
+    let mk_step = |elems: usize, disp: f64, energy: f64| AdaptiveConvergenceStep {
+        grid_resolution: 6,
+        num_elements: elems,
+        num_dofs: elems * 3,
+        max_displacement_mm: disp,
+        strain_energy_mj: energy,
+        max_von_mises_mpa: 100.0,
+        probe_von_mises_mpa: Vec::new(),
+        disp_delta_pct: None,
+        energy_delta_pct: None,
+        stress_delta_pct: None,
+        equilibrium_error_rel: 1e-9,
+        elapsed_ms: 1.0,
+    };
+
+    // 1. GCI > 100% must NEVER be artificially capped at 100.0% (FIX-01)
+    let r = 1.20_f64;
+    let n1 = 1_000usize;
+    let n2 = (n1 as f64 * r.powi(3)).round() as usize;
+    let n3 = (n2 as f64 * r.powi(3)).round() as usize;
+    // Exact p=1.0 convergence f(h) = f_exact - C * h with rel23 = 25%:
+    // f3 = 1.0, f2 = 0.75 -> e23 = 0.25, e12 = 0.25 * r = 0.30 -> f1 = 0.45
+    // GCI_fine = 1.25 * 25% / (1.20 - 1) = 156.25% (or with Fs=3.0 if non-asymptotic -> even higher!)
+    let gci_high = compute_richardson_gci(
+        &[
+            mk_step(n1, 0.45, 0.45),
+            mk_step(n2, 0.75, 0.75),
+            mk_step(n3, 1.00, 1.00),
+        ],
+        FemMesherKind::VoxelHex8,
+    )
+    .expect("3-grid high GCI");
+    assert!(
+        gci_high.gci_disp_fine_pct > 120.0,
+        "GCI must never be capped at 100.0%, got {:.2}%",
+        gci_high.gci_disp_fine_pct
+    );
+
+    // 2. Non-uniform refinement ratios (r12 = 1.5, r23 = 1.25) & independent disp/energy orders (FIX-01)
+    let r12 = 1.5_f64;
+    let r23 = 1.25_f64;
+    let h3 = 1.0_f64;
+    let h2 = h3 * r23;
+    let h1 = h2 * r12;
+    let ne1 = 1_000usize;
+    let ne2 = ((ne1 as f64) * r12.powi(3)).round() as usize;
+    let ne3 = ((ne2 as f64) * r23.powi(3)).round() as usize;
+    let f_u = |h: f64| 10.0 - 0.12 * h.powf(2.0); // exact p_u = 2.0
+    let f_e = |h: f64| 50.0 - 0.80 * h.powf(1.35); // exact p_e = 1.35
+    let gci_nu = compute_richardson_gci(
+        &[
+            mk_step(ne1, f_u(h1), f_e(h1)),
+            mk_step(ne2, f_u(h2), f_e(h2)),
+            mk_step(ne3, f_u(h3), f_e(h3)),
+        ],
+        FemMesherKind::ConformalTet10Gmsh,
+    )
+    .expect("non-uniform Richardson GCI");
+    assert!(
+        (gci_nu.observed_order_disp - 2.0).abs() < 0.02,
+        "expected p_u ~ 2.0, got {:.4}",
+        gci_nu.observed_order_disp
+    );
+    assert!(
+        (gci_nu.observed_order_energy - 1.35).abs() < 0.02,
+        "expected independent p_e ~ 1.35, got {:.4}",
+        gci_nu.observed_order_energy
+    );
+    assert!(
+        (gci_nu.extrapolated_displacement_mm - 10.0).abs() < 0.01
+            && (gci_nu.extrapolated_strain_energy_mj - 50.0).abs() < 0.05
+            && gci_nu.asymptotic_range_verified,
+        "asymptotic non-uniform Richardson failed: {gci_nu:?}"
+    );
+
+    // 3. Oscillatory & divergent FEM convergence sequences (FIX-01)
+    let gci_osc = compute_richardson_gci(
+        &[
+            mk_step(1_000, 1.00, 10.0),
+            mk_step(2_000, 1.10, 10.5),
+            mk_step(4_000, 1.05, 10.2),
+        ],
+        FemMesherKind::VoxelHex8,
+    )
+    .expect("oscillatory GCI");
+    assert_eq!(gci_osc.disp_status, GciConvergenceStatus::Oscillatory);
+    assert_eq!(gci_osc.energy_status, GciConvergenceStatus::Oscillatory);
+    assert!(!gci_osc.monotonic_convergence);
+
+    let gci_div = compute_richardson_gci(
+        &[
+            mk_step(1_000, 1.00, 10.0),
+            mk_step(2_000, 1.05, 10.5),
+            mk_step(4_000, 1.20, 12.0),
+        ],
+        FemMesherKind::VoxelHex8,
+    )
+    .expect("divergent GCI");
+    assert_eq!(gci_div.disp_status, GciConvergenceStatus::Divergent);
+    assert!(!gci_div.monotonic_convergence);
+
+    // 4. CMM on exact analytical cylinder with coarse tessellation (FIX-02)
+    let cyl =
+        BrepSolid::make_cylinder(25.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cylinder");
+    let coarse_mesh = cyl.tessellate(0.35, 0.55);
+    let mut exact_cyl_pts = Vec::new();
+    for k in 0..36 {
+        let ang = (k as f64) * 2.0 * std::f64::consts::PI / 36.0 + 0.037;
+        let y = 5.0 + 30.0 * ((k % 3) as f64) / 2.0;
+        exact_cyl_pts.push([25.0 * ang.cos(), y, 25.0 * ang.sin()]);
+    }
+    let mesh_only_rep = inspect_cmm_point_cloud_with_options(
+        &coarse_mesh,
+        &exact_cyl_pts,
+        0.010, // ±5 um
+        &CmmAlignmentMode::FixedNominal,
+        1,
+        0.0,
+    );
+    let brep_rep = inspect_cmm_point_cloud_on_brep(
+        &cyl,
+        &coarse_mesh,
+        &exact_cyl_pts,
+        0.010, // ±5 um
+        &CmmAlignmentMode::FixedNominal,
+        1,
+        0.0,
+    );
+    assert_eq!(mesh_only_rep.reference_geometry, "RenderMesh");
+    assert!(
+        mesh_only_rep.max_abs_deviation_um > 20.0,
+        "coarse mesh should exhibit >20 um chord error, got {:.2} um",
+        mesh_only_rep.max_abs_deviation_um
+    );
+    assert_eq!(brep_rep.reference_geometry, "ExactBRep");
+    assert!(
+        brep_rep.max_abs_deviation_um < 0.05 && brep_rep.status == MetrologyStatus::Pass,
+        "exact B-Rep CMM must have ~0 um deviation on analytical cylinder, got {:.4} um ({:?})",
+        brep_rep.max_abs_deviation_um,
+        brep_rep.status
+    );
+
+    // 5. Collinear CMM point cloud -> RankDeficient & NotVerified (FIX-04 + FIX-06)
+    let collinear_pts = vec![
+        [25.0, 5.0, 0.0],
+        [25.0, 15.0, 0.0],
+        [25.0, 25.0, 0.0],
+        [25.0, 35.0, 0.0],
+    ];
+    let rep_collinear = inspect_cmm_point_cloud_on_brep(
+        &cyl,
+        &coarse_mesh,
+        &collinear_pts,
+        0.05,
+        &CmmAlignmentMode::BestFitIcp,
+        15,
+        0.0,
+    );
+    assert_eq!(
+        rep_collinear.registration_status,
+        RegistrationStatus::RankDeficient
+    );
+    assert_eq!(rep_collinear.status, MetrologyStatus::NotVerified);
+    assert!(!rep_collinear.passed);
+    assert!(rep_collinear.observable_dof < 6);
+
+    // 6. Tilted Datum B cylinder axis detected & remaining rotational DOF documented (FIX-03)
+    let tilt_rad = 2.0_f64.to_radians();
+    let mut tilted_axis_pts = Vec::new();
+    for &y in &[6.0, 18.0, 30.0] {
+        for k in 0..8 {
+            let th = (k as f64) * 2.0 * std::f64::consts::PI / 8.0;
+            // Cylinder axis tilted by +2 deg in X-Y plane
+            let cx = y * tilt_rad.sin();
+            let cy_off = 0.0;
+            tilted_axis_pts.push([
+                cx + 25.0 * th.cos() * tilt_rad.cos(),
+                y + cy_off - 25.0 * th.cos() * tilt_rad.sin(),
+                25.0 * th.sin(),
+            ]);
+        }
+    }
+    let datum_tilted = CmmDatumFrame {
+        nominal_plane_origin_mm: [0.0, 0.0, 0.0],
+        nominal_plane_normal: [0.0, 1.0, 0.0],
+        nominal_axis_origin_mm: [0.0, 0.0, 0.0],
+        nominal_axis_dir: [0.0, 1.0, 0.0],
+        measured_plane_points_mm: vec![
+            [15.0, 0.0, 0.0],
+            [-15.0, 0.0, 15.0],
+            [-15.0, 0.0, -15.0],
+            [0.0, 0.0, 20.0],
+        ],
+        measured_axis_points_mm: tilted_axis_pts,
+    };
+    let rep_tilted = inspect_cmm_point_cloud_on_brep(
+        &cyl,
+        &coarse_mesh,
+        &exact_cyl_pts,
+        0.05,
+        &CmmAlignmentMode::DatumPlaneAndAxis(datum_tilted),
+        1,
+        0.0,
+    );
+    assert_eq!(
+        rep_tilted.registration_status,
+        RegistrationStatus::DatumConstrained
+    );
+    assert_eq!(rep_tilted.observable_dof, 5);
+    assert!(!rep_tilted.free_dof_notes.is_empty());
+    let detected_tilt = rep_tilted
+        .datum_axis_tilt_deg
+        .expect("must report measured 3D cylinder axis tilt");
+    assert!(
+        (detected_tilt - 2.0).abs() < 0.2,
+        "expected ~2.0 deg axis tilt, got {:.3} deg",
+        detected_tilt
+    );
+
+    // 7. Non-perpendicular nominal Datum A/B configuration explicitly rejected (FIX-03)
+    let datum_nonperp = CmmDatumFrame {
+        nominal_plane_origin_mm: [0.0, 0.0, 0.0],
+        nominal_plane_normal: [0.0, 1.0, 0.0],
+        nominal_axis_origin_mm: [0.0, 0.0, 0.0],
+        nominal_axis_dir: [1.0, 0.0, 0.0], // Parallel to plane A (90 deg wrong!)
+        measured_plane_points_mm: vec![[10.0, 0.0, 0.0], [-10.0, 0.0, 10.0], [-10.0, 0.0, -10.0]],
+        measured_axis_points_mm: vec![[0.0, 10.0, 10.0], [0.0, 10.0, -10.0], [0.0, 20.0, 0.0]],
+    };
+    let rep_nonperp = inspect_cmm_point_cloud_on_brep(
+        &cyl,
+        &coarse_mesh,
+        &exact_cyl_pts,
+        0.05,
+        &CmmAlignmentMode::DatumPlaneAndAxis(datum_nonperp),
+        1,
+        0.0,
+    );
+    assert_eq!(rep_nonperp.status, MetrologyStatus::NotVerified);
+    assert!(!rep_nonperp.passed);
+    assert_eq!(
+        rep_nonperp.registration_status,
+        RegistrationStatus::RankDeficient
+    );
+
+    // 8. ICP explicit non-converged status (IterationLimit / Stagnated) (FIX-04)
+    let shifted_pts: Vec<[f64; 3]> = exact_cyl_pts
+        .iter()
+        .map(|p| [p[0] + 15.0, p[1] + 8.0, p[2] - 12.0])
+        .collect();
+    let rep_iter_lim = inspect_cmm_point_cloud_with_options(
+        &coarse_mesh,
+        &shifted_pts,
+        0.05,
+        &CmmAlignmentMode::BestFitIcp,
+        1, // Force iteration limit after 1 step on large misalignment
+        0.0,
+    );
+    assert!(
+        matches!(
+            rep_iter_lim.registration_status,
+            RegistrationStatus::IterationLimit | RegistrationStatus::Stagnated
+        ),
+        "ICP must report IterationLimit or Stagnated when unable to converge in 1 step, got {:?}",
+        rep_iter_lim.registration_status
+    );
+
+    // 9. Rebuild with feature error + partial solid preserves diagnostics & skips clean cache (FIX-05)
+    cache_clear();
+    let mut bad_doc = PartDocument::empty("Bench37_PartialSolidWithError");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+    let sk_id = bad_doc.push_feature(
+        "BaseSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    bad_doc.push_feature(
+        "BaseBox",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    bad_doc.push_feature(
+        "ImpossibleFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![1],
+            edge_signatures: Vec::new(),
+            radius_mm: 500.0, // Impossible radius -> feature error, partial box solid remains!
+            radius_end_mm: None,
+        },
+    );
+    let art_bad = rebuild_cached(&bad_doc, 0.3).expect("partial solid returned");
+    assert!(
+        art_bad.has_errors && !art_bad.diagnostics.is_empty(),
+        "errored rebuild must retain diagnostics on CachedSolidArtifact"
+    );
+    assert!(
+        cache_get(&art_bad.content_key).is_none(),
+        "errored partial solid must NEVER be cached in clean shared cache"
+    );
+    assert!(
+        rebuild_cached_strict(&bad_doc, 0.3).is_err(),
+        "rebuild_cached_strict must reject errored rebuild with diagnostics"
+    );
+
+    // 10. Concurrent identical rebuild_cached calls coalesce via Single-Flight (FIX-08)
+    cache_clear();
+    let mut sf_doc = PartDocument::empty("Bench37_SingleFlight");
+    let mut ssk = Sketch2D::new();
+    ssk.add_circle(0.0, 0.0, 18.0, false);
+    let ssk_id = sf_doc.push_feature(
+        "DiskSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: ssk,
+        },
+    );
+    sf_doc.push_feature(
+        "DiskBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: ssk_id,
+            depth_mm: 14.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let shared_doc = Arc::new(sf_doc);
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let d = Arc::clone(&shared_doc);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            rebuild_cached(&d, 0.2).expect("single-flight rebuild")
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for r in &results[1..] {
+        assert!(
+            Arc::ptr_eq(&results[0].solid, &r.solid) && results[0].revision == r.revision,
+            "all concurrent threads must share the exact same single-flight artifact"
+        );
+    }
+    let sf_stats = cache_stats();
+    assert!(
+        sf_stats.single_flight_coalesced + sf_stats.hits >= 5,
+        "expected >=5 coalesced/hit threads out of 6, got {sf_stats:?}"
+    );
+
+    // 11. Memory-weighted O(1) LRU byte budget strictly enforced (FIX-07)
+    cache_clear();
+    let first_bytes = results[0].estimated_bytes;
+    let tight_budget = (first_bytes * 2).max(64 * 1024);
+    cache_set_memory_budget_bytes(tight_budget);
+    for i in 0..6usize {
+        let mut d = PartDocument::empty(format!("Bench37_LruPart_{i}"));
+        let mut sk_i = Sketch2D::new();
+        sk_i.add_rectangle(0.0, 0.0, 15.0 + i as f64 * 3.0, 15.0, false);
+        let sid = d.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_i,
+            },
+        );
+        d.push_feature(
+            "Ex",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 12.0 + i as f64,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let _ = rebuild_cached(&d, 0.25).expect("lru build");
+    }
+    let lru_stats = cache_stats();
+    assert!(
+        lru_stats.memory_bytes <= lru_stats.memory_budget_bytes,
+        "cache must never exceed byte budget: {} > {}",
+        lru_stats.memory_bytes,
+        lru_stats.memory_budget_bytes
+    );
+    assert!(
+        lru_stats.evictions >= 2,
+        "expected byte-budget LRU evictions >= 2, got {}",
+        lru_stats.evictions
+    );
+    cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+
+    // 12. Post-mesh FEM DOF and RAM resource limits enforced BEFORE matrix assembly (FIX-09)
+    let fem_box = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("fem box");
+    let fem_mesh = fem_box.tessellate(0.25, 0.35);
+    let fem_mp = fem_box.mass_properties();
+    let fem_cfg = FemConfig {
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 6,
+        force_n: [0.0, -500.0, 0.0],
+        ..FemConfig::default()
+    };
+    let ctx_dof_cap = JobContext::new().with_resource_limits(Some(12), None);
+    let r_dof =
+        run_fem_analysis_with_tnp(&fem_box, &fem_mesh, &fem_mp, &fem_cfg, None, &ctx_dof_cap);
+    assert_eq!(
+        r_dof.status,
+        FemStatus::ResourceBudgetExceeded,
+        "expected ResourceBudgetExceeded on tight post-mesh DOF limit, got {:?}",
+        r_dof.status
+    );
+    assert_eq!(r_dof.num_dofs, 0);
+
+    let ctx_mem_cap = JobContext::new().with_resource_limits(None, Some(1024));
+    let r_mem =
+        run_fem_analysis_with_tnp(&fem_box, &fem_mesh, &fem_mp, &fem_cfg, None, &ctx_mem_cap);
+    assert_eq!(
+        r_mem.status,
+        FemStatus::ResourceBudgetExceeded,
+        "expected ResourceBudgetExceeded on tight post-mesh RAM limit, got {:?}",
+        r_mem.status
+    );
+    assert_eq!(r_mem.num_dofs, 0);
+}
+
+/// Benchmark 38: Proactive Deep Bug-Hunt 12-Gate Regression Suite verifying every P0/P1 fix:
+/// thin-wall elastic ring buckling gate, static clamping window infeasibility, EvidenceGraph hash
+/// completeness & cryptographic HMAC verification + unit normalization, TNP split-sibling
+/// resolution, balancing NaN/invalid-inertia rejection, tilted cylinder endpoint coaxiality,
+/// CalculiX NSET-expanded `*EQUATION` vs `*BOUNDARY` conflict detection, Sketch MUS
+/// `NumericalFailure` & entity-invalidity guard, Command Engine multi-error recovery, and clean
+/// `.hcasm` assembly mate/source parity across all 3 TOPlus mini 65 chucks.
+#[test]
+fn bench38_deep_proactive_bug_hunt_regression_gates() {
+    use hainbuch_core::assembly::AssemblyDocument;
+    use hainbuch_core::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
+    use hainbuch_core::command_engine::{
+        execute_domain_command, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::{EngineeringScenario, ForceN, LengthMm};
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, ValidationPolicy, NODE_CLAMPING, NODE_MONTE_CARLO,
+    };
+    use hainbuch_core::metrology::{
+        compute_balancing_report, inspect_brep_metrology, BalancingAxis, Iso1940Grade,
+        MetrologyStatus,
+    };
+    use hainbuch_core::openfoam::{
+        compute_kss_windage_analysis, compute_kss_windage_analysis_strict, CoolantFluid,
+        OpenFoamConfig,
+    };
+    use hainbuch_core::tnp::{
+        TnpEdgeKey, TnpFaceKey, TnpRegistry, TnpResolutionOutcome, TnpResolutionPolicy, TnpRole,
+    };
+    use hainbuch_core::tolerance_scan::validate_calculix_inp;
+    use hainbuch_kernel::{BrepSolid, InertiaTensor};
+    use hainbuch_sketch::{
+        ConflictAnalysis, Sketch2D, SketchConstraint, SketchEntity, SolveStatus,
+    };
+    use std::path::PathBuf;
+
+    // 1. Clamping thin-wall elastic ring buckling collapse MUST fail (never PASS!)
+    let thin_tube_cfg = ClampingSystemConfig {
+        axial_draw_force_n: 20_000.0,
+        workpiece_od_mm: 100.0,
+        workpiece_id_mm: 98.0, // 1.0 mm wall -> p_cr ~ 0.47 MPa vs p_contact ~ 5 MPa
+        clamping_length_mm: 35.0,
+        workpiece_material: MaterialKind::AlloySteel42CrMo4,
+        chuck_material: MaterialKind::AlloySteel42CrMo4,
+        operating_rpm: 1_500.0,
+        cutting_torque_nm: 40.0,
+        ..ClampingSystemConfig::default()
+    };
+    let rep_buck = analyze_clamping_system(&thin_tube_cfg).expect("thin tube eval");
+    assert_eq!(rep_buck.verdict, ClampingVerdict::Fail);
+    assert!(!rep_buck.passed);
+    assert!(
+        rep_buck.operating_point.crush_safety_factor < 1.0,
+        "buckling collapse must pull crush_safety_factor < 1.0, got {}",
+        rep_buck.operating_point.crush_safety_factor
+    );
+
+    // 2. Statically insufficient grip (0 < base_radial < required) MUST NOT claim valid [0..0] window!
+    let weak_grip_cfg = ClampingSystemConfig {
+        axial_draw_force_n: 5_000.0,
+        cutting_torque_nm: 600.0,
+        operating_rpm: 0.0,
+        ..ClampingSystemConfig::default()
+    };
+    let rep_weak = analyze_clamping_system(&weak_grip_cfg).expect("weak grip eval");
+    assert!(!rep_weak.operating_envelope.has_valid_window);
+    assert!(rep_weak.operating_envelope.max_safe_envelope_rpm.is_none());
+
+    // 3. EvidenceGraph hashes axial_cutting_force + workpiece_od, rejects forged HMAC, normalizes units
+    let flange = PartDocument::sample_hainbuch_flange();
+    let fbuild = flange.rebuild(0.25);
+    let mut sc = EngineeringScenario::default();
+    let mut eg = EngineeringEvidenceGraph::build(&flange, &fbuild, &sc);
+    sc.axial_cutting_force = ForceN(85_000.0);
+    let r_ax = eg.refresh_incremental(&flange, &fbuild, &sc);
+    assert!(
+        r_ax.recomputed_ids.contains(&NODE_CLAMPING.to_string()),
+        "axial_cutting_force change MUST invalidate NODE_CLAMPING"
+    );
+    sc.workpiece_od = LengthMm(60.0);
+    let r_od = eg.refresh_incremental(&flange, &fbuild, &sc);
+    assert!(
+        r_od.recomputed_ids.contains(&NODE_MONTE_CARLO.to_string()),
+        "workpiece_od change MUST invalidate NODE_MONTE_CARLO"
+    );
+    let mut pol = ValidationPolicy::concept_design();
+    pol.require_signed_certificate = true;
+    eg.certificate_hmac_sha256 = Some("forged_not_hex".into());
+    assert!(!eg.evaluate_release(&pol).release_allowed);
+    let signing_key = b"hainbuch-audit-hmac-secret-key-01";
+    eg.sign_certificate_hmac("audit-k1", signing_key)
+        .expect("HMAC signing must succeed");
+    assert!(eg
+        .evaluate_release_with_key(&pol, Some(signing_key))
+        .policy_report
+        .violations
+        .iter()
+        .all(|v| v.code != "SIGNATURE_INVALID"));
+    assert!(eg
+        .evaluate_release_with_key(&pol, Some(b"wrong-audit-hmac-secret-key-0000"))
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "SIGNATURE_INVALID"));
+    assert!(
+        eg.record_physical_validation(NODE_CLAMPING, "TEST-UNIT-BAD", Some(0.1), Some("deg"), true)
+            .is_err(),
+        "incompatible physical uncertainty unit must be rejected"
+    );
+    eg.record_physical_validation(NODE_CLAMPING, "TEST-UNIT-KN", Some(0.1), Some("kN"), true)
+        .expect("kN -> N conversion");
+    assert!(
+        (eg.nodes[NODE_CLAMPING]
+            .uncertainty
+            .expanded_uncertainty
+            .unwrap()
+            - 100.0)
+            .abs()
+            < 1e-6,
+        "0.1 kN must normalize to 100.0 N"
+    );
+
+    // 4. TNP split-face & split-edge sibling preservation (split_index 0 & 1 both returned!)
+    let mut reg = TnpRegistry::default();
+    let k0 = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 0,
+    };
+    let k1 = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 1,
+    };
+    reg.face_id_to_key.insert(10, k0.clone());
+    reg.key_to_face_ids.insert(k0.clone(), vec![10]);
+    reg.face_id_to_key.insert(11, k1.clone());
+    reg.key_to_face_ids.insert(k1.clone(), vec![11]);
+    assert_eq!(
+        reg.resolve_face_with_policy(&k0, TnpResolutionPolicy::ExactOne),
+        TnpResolutionOutcome::AmbiguousSplit(vec![10, 11])
+    );
+    assert_eq!(
+        reg.resolve_face_with_policy(&k0, TnpResolutionPolicy::AllDescendants),
+        TnpResolutionOutcome::Resolved(vec![10, 11])
+    );
+    let side = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::Side,
+        local_index: 0,
+        split_index: 0,
+    };
+    let ek0 = TnpEdgeKey::canonical(k0.clone(), side.clone(), 0);
+    let ek1 = TnpEdgeKey::canonical(k1, side, 0);
+    reg.edge_id_to_key.insert(20, ek0.clone());
+    reg.key_to_edge_ids.insert(ek0.clone(), vec![20]);
+    reg.edge_id_to_key.insert(21, ek1.clone());
+    reg.key_to_edge_ids.insert(ek1, vec![21]);
+    assert_eq!(
+        reg.resolve_edge_with_policy(&ek0, TnpResolutionPolicy::ExactOne),
+        TnpResolutionOutcome::AmbiguousSplit(vec![20, 21])
+    );
+    assert_eq!(
+        reg.resolve_edge_with_policy(&ek0, TnpResolutionPolicy::AllDescendants),
+        TnpResolutionOutcome::Resolved(vec![20, 21])
+    );
+
+    // 5. Balancing invalid density / invalid inertia -> NotVerified (never Pass!)
+    let cyl = BrepSolid::make_cylinder(30.0, 50.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    let cmp = cyl.mass_properties();
+    let cin = cyl.inertia_tensor();
+    let bad_den = compute_balancing_report(
+        &cmp,
+        &cin,
+        f64::NAN,
+        BalancingAxis::Y,
+        [0.0; 3],
+        6_000.0,
+        Iso1940Grade::G2_5,
+        None,
+    );
+    assert_eq!(bad_den.status, MetrologyStatus::NotVerified);
+    assert!(!bad_den.passed);
+    let bad_in = compute_balancing_report(
+        &cmp,
+        &InertiaTensor::default(),
+        7.85,
+        BalancingAxis::Y,
+        [0.0; 3],
+        6_000.0,
+        Iso1940Grade::G2_5,
+        None,
+    );
+    assert_eq!(bad_in.status, MetrologyStatus::NotVerified);
+    assert!(!bad_in.passed);
+
+    // 6. Tilted cylinder coaxiality evaluated across ACTUAL endpoints [s_min, s_max], not origin!
+    let datum_cyl = BrepSolid::make_cylinder(40.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let tilt_rad = 2.0_f64.to_radians();
+    let tilt_dir = [tilt_rad.sin(), tilt_rad.cos(), 0.0];
+    // Tilted boss starts at s = 40 mm along tilted axis (line passes right through origin (0,0,0)!)
+    let tilted_boss = BrepSolid::make_cylinder(
+        12.0,
+        40.0,
+        [40.0 * tilt_dir[0], 40.0 * tilt_dir[1], 0.0],
+        tilt_dir,
+    )
+    .unwrap();
+    let tilted_part = datum_cyl.fuse(&tilted_boss).unwrap();
+    let tmesh = tilted_part.tessellate(0.05, 0.15);
+    let trep = inspect_brep_metrology(&tilted_part, &tmesh, &[], &[], None);
+    let boss_entry = trep
+        .faces
+        .iter()
+        .find(|e| e.radius_mm.is_some_and(|r| (r - 12.0).abs() < 0.5))
+        .expect("tilted boss cylindrical face");
+    // True worst endpoint distance at s=80 mm: 2 * 80 * sin(2 deg) ~ 5,584 um (NEVER 0 um!)
+    assert!(
+        boss_entry.concentricity_um.unwrap_or(0.0) > 4_000.0,
+        "tilted cylinder pivoting through origin must report full endpoint coaxiality, got {:?}",
+        boss_entry.concentricity_um
+    );
+
+    // 7. OpenFOAM: bore_count=0 + dia=inf never leaks NaN; invalid Custom fluid records fallback warning
+    let of_zero = OpenFoamConfig {
+        flush_bore_count: 0,
+        flush_bore_dia_mm: f64::INFINITY,
+        ..OpenFoamConfig::default()
+    };
+    let of_zero_res = compute_kss_windage_analysis_strict(&of_zero).expect("bore_count=0 valid");
+    assert!(of_zero_res.total_flow_l_min.is_finite() && of_zero_res.total_flow_l_min == 0.0);
+    let of_bad_custom = OpenFoamConfig {
+        fluid: CoolantFluid::Custom {
+            name: "Bad".into(),
+            density_kg_m3: -5.0,
+            kinematic_viscosity_m2_s: f64::NAN,
+        },
+        ..OpenFoamConfig::default()
+    };
+    let of_cust_res = compute_kss_windage_analysis(&of_bad_custom);
+    assert!(of_cust_res.used_fallback_defaults);
+    assert!(of_cust_res.input_warnings.len() >= 2);
+
+    // 8. CalculiX validator expands NSET boundaries to catch *EQUATION vs *BOUNDARY conflicts
+    let conflict_deck = "\
+*NODE, NSET=N_SPINDLE_FIX
+1, 0.0, 0.0, 0.0
+2, 10.0, 0.0, 0.0
+3, 0.0, 10.0, 0.0
+4, 0.0, 0.0, 10.0
+*ELEMENT, TYPE=C3D4, ELSET=E_ALL
+1, 1, 2, 3, 4
+*MATERIAL, NAME=STEEL
+*ELASTIC
+210000.0, 0.3
+*SOLID SECTION, ELSET=E_ALL, MATERIAL=STEEL
+*EQUATION
+2
+1, 1, 1.0, 2, 1, -1.0
+*STEP
+*STATIC
+*BOUNDARY
+N_SPINDLE_FIX, 1, 3
+*CLOAD
+2, 2, NaN
+*END STEP
+";
+    let ccx_errs = validate_calculix_inp(conflict_deck);
+    assert!(
+        ccx_errs
+            .iter()
+            .any(|e| e.contains("conflicts with *BOUNDARY")),
+        "validator must detect NSET *BOUNDARY vs *EQUATION conflict: {ccx_errs:?}"
+    );
+    assert!(
+        ccx_errs.iter().any(|e| e.contains("non-finite magnitude")),
+        "validator must detect non-finite *CLOAD: {ccx_errs:?}"
+    );
+
+    // 9. Sketch MUS NumericalFailure + no VerifiedMinimalCore(vec![]) + micro-circle r=0.02 solves
+    let mut sk_nan = Sketch2D::new();
+    let p0 = sk_nan.add_point(0.0, 0.0, true);
+    let p1 = sk_nan.add_point(f64::NAN, 10.0, false);
+    sk_nan.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: p0,
+        b: p1,
+        value: 10.0,
+    });
+    assert_eq!(
+        sk_nan.analyze_conflicts(),
+        ConflictAnalysis::NumericalFailure
+    );
+
+    let mut sk_inv_rect = Sketch2D::new();
+    let r_p0 = sk_inv_rect.add_point(0.0, 0.0, true);
+    let r_p1 = sk_inv_rect.add_point(10.0, 0.0, false);
+    sk_inv_rect.entities.push(SketchEntity::Rectangle {
+        id: 99,
+        cx: 0.0,
+        cy: 0.0,
+        width: 0.0, // invalid zero-width rectangle!
+        height: 10.0,
+        construction: false,
+    });
+    sk_inv_rect.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: r_p0,
+        b: r_p1,
+        value: 10.0,
+    });
+    assert!(
+        !matches!(
+            sk_inv_rect.analyze_conflicts(),
+            ConflictAnalysis::VerifiedMinimalCore(ref v) if v.is_empty()
+        ),
+        "entity invalidity must NEVER claim VerifiedMinimalCore([])"
+    );
+
+    let mut sk_micro = Sketch2D::new();
+    let cid = sk_micro.add_circle(0.0, 0.0, 1.0, false);
+    sk_micro.add_constraint(SketchConstraint::Radius {
+        id: 0,
+        circle: cid,
+        value: 0.02,
+    });
+    let rep_micro = sk_micro.solve();
+    assert!(
+        matches!(
+            rep_micro.status,
+            SolveStatus::FullyDefined | SolveStatus::UnderDefined
+        ) && rep_micro.max_residual < 1e-6,
+        "micro-circle r=0.02 mm must solve cleanly, got {:?}",
+        rep_micro.status
+    );
+
+    // 10. Command Engine multi-error recovery & dry-run receipt
+    let mut err_doc = PartDocument::empty("Bench38_MultiErr");
+    let mut sk_b = Sketch2D::new();
+    sk_b.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+    let sk_fid = err_doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_b,
+        },
+    );
+    err_doc.push_feature(
+        "BaseBox",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_fid,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let _bad_f1 = err_doc.push_feature(
+        "BadFillet1",
+        FeatureKind::Fillet {
+            edge_ids: vec![1],
+            edge_signatures: Vec::new(),
+            radius_mm: 500.0,
+            radius_end_mm: None,
+        },
+    );
+    let bad_f2 = err_doc.push_feature(
+        "BadFillet2",
+        FeatureKind::Fillet {
+            edge_ids: vec![2],
+            edge_signatures: Vec::new(),
+            radius_mm: 500.0,
+            radius_end_mm: None,
+        },
+    );
+    let (dry_rcpt, _) = execute_domain_command(
+        &mut err_doc,
+        &DomainCommand::DeleteFeature { feature_id: bad_f2 },
+        &CommandExecutionOptions {
+            dry_run: true,
+            auto_rollback_on_error: true,
+            deflection_mm: 0.3,
+        },
+    )
+    .expect("dry_run must return receipt even when remaining errors exist");
+    assert!(!dry_rcpt.committed && dry_rcpt.dry_run);
+    let (fix_rcpt, _) = execute_domain_command(
+        &mut err_doc,
+        &DomainCommand::DeleteFeature { feature_id: bad_f2 },
+        &CommandExecutionOptions {
+            dry_run: false,
+            auto_rollback_on_error: true,
+            deflection_mm: 0.3,
+        },
+    )
+    .expect("deleting 1 of 2 broken features MUST NOT roll back");
+    assert!(fix_rcpt.committed);
+    assert!(err_doc.feature(bad_f2).is_none());
+
+    // 11. All 3 TOPlus mini 65 `.hcasm` assemblies have zero shadow `"part"` keys and 11.1 mm rubber mates
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for fname in [
+        "hainbuch_toplus_mini_65_ap140_10000747.hcasm",
+        "hainbuch_toplus_mini_65_evo_pro.hcasm",
+        "hainbuch_toplus_mini_65_evo_serie.hcasm",
+    ] {
+        let p = repo_root.join("examples").join(fname);
+        let raw = std::fs::read_to_string(&p).expect("read hcasm");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("parse hcasm json");
+        for comp in val["components"].as_array().expect("components array") {
+            assert!(
+                comp.get("part").is_none(),
+                "{fname} still contains ignored shadow 'part' key on component {:?}",
+                comp.get("name")
+            );
+        }
+        let asm = AssemblyDocument::from_json_str(&raw).expect("load hcasm");
+        let out = asm.solve_and_build(0.35);
+        assert!(
+            out.mate_residual_mm < 1e-3,
+            "{fname} mate residual too high: {:.4} mm",
+            out.mate_residual_mm
+        );
+        let interfering: Vec<_> = out
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .collect();
+        assert!(
+            interfering.is_empty(),
+            "{fname} has unexpected interferences after merging upgraded Spannkopf + 11.1 mm rubber mates: {interfering:?}"
+        );
     }
 }

@@ -2605,6 +2605,10 @@ impl AssemblyDocument {
                 if m == 0 {
                     break;
                 }
+                let any_nan_r = r_cur.iter().any(|v| !v.is_finite());
+                if any_nan_r {
+                    break;
+                }
                 let max_r = r_cur.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                 if max_r < 1e-8 {
                     break;
@@ -2677,11 +2681,17 @@ impl AssemblyDocument {
         let mut mate_residual_mm = 0.0_f64;
         let mut mate_angular_residual_deg = 0.0_f64;
         for row in 0..m_total {
-            if is_ang_final[row] {
-                mate_angular_residual_deg =
-                    mate_angular_residual_deg.max(r_raw_final[row].abs().to_degrees());
+            let rv = r_raw_final[row];
+            if !rv.is_finite() {
+                if is_ang_final[row] {
+                    mate_angular_residual_deg = f64::INFINITY;
+                } else {
+                    mate_residual_mm = f64::INFINITY;
+                }
+            } else if is_ang_final[row] {
+                mate_angular_residual_deg = mate_angular_residual_deg.max(rv.abs().to_degrees());
             } else {
-                mate_residual_mm = mate_residual_mm.max(r_raw_final[row].abs());
+                mate_residual_mm = mate_residual_mm.max(rv.abs());
             }
         }
 
@@ -2719,11 +2729,20 @@ impl AssemblyDocument {
             let (start, cnt) = mate_spans[mi];
             let mut m_lin_mm = 0.0_f64;
             let mut m_ang_deg = 0.0_f64;
+            let mut m_non_finite = false;
             for idx in start..start + cnt {
-                if is_ang_final[idx] {
-                    m_ang_deg = m_ang_deg.max(r_raw_final[idx].abs().to_degrees());
+                let rv = r_raw_final[idx];
+                if !rv.is_finite() {
+                    m_non_finite = true;
+                    if is_ang_final[idx] {
+                        m_ang_deg = f64::INFINITY;
+                    } else {
+                        m_lin_mm = f64::INFINITY;
+                    }
+                } else if is_ang_final[idx] {
+                    m_ang_deg = m_ang_deg.max(rv.abs().to_degrees());
                 } else {
-                    m_lin_mm = m_lin_mm.max(r_raw_final[idx].abs());
+                    m_lin_mm = m_lin_mm.max(rv.abs());
                 }
             }
 
@@ -2749,7 +2768,9 @@ impl AssemblyDocument {
                 .copied()
                 .unwrap_or(("Komponente B", false));
 
-            let (status, severity, cause_de, suggestion_de) = if m_lin_mm > 1e-2 || m_ang_deg > 0.1
+            let (status, severity, cause_de, suggestion_de) = if m_non_finite
+                || m_lin_mm > 1e-2
+                || m_ang_deg > 0.1
             {
                 any_conflicting = true;
                 diagnostics.push(format!(
@@ -4054,12 +4075,20 @@ impl AssemblyDocument {
                         crate::disk_cache::load_cached_mesh_entry(dir, &fp_str, linear_deflection)
                     {
                         disk_hits += 1;
+                        for msg in &hit.diagnostics {
+                            diagnostics.push(format!("{}: {}", comp.display_name, msg));
+                        }
                         (std::sync::Arc::new(hit.mesh), hit.mass_props)
                     } else {
                         disk_misses += 1;
                         let part_out = part.rebuild(linear_deflection);
-                        for d in &part_out.diagnostics {
-                            diagnostics.push(format!("{}: {}", comp.display_name, d.message));
+                        let part_diags: Vec<String> = part_out
+                            .diagnostics
+                            .iter()
+                            .map(|d| d.message.clone())
+                            .collect();
+                        for msg in &part_diags {
+                            diagnostics.push(format!("{}: {}", comp.display_name, msg));
                         }
                         let cacheable = !part_out.has_errors()
                             && part_out.solid.is_some()
@@ -4068,12 +4097,13 @@ impl AssemblyDocument {
                             continue;
                         }
                         if cacheable {
-                            let _ = crate::disk_cache::store_cached_mesh_entry(
+                            let _ = crate::disk_cache::store_cached_mesh_entry_with_diagnostics(
                                 dir,
                                 &fp_str,
                                 linear_deflection,
                                 part_out.mass_props,
                                 &part_out.mesh,
+                                part_diags,
                             );
                         }
                         (std::sync::Arc::new(part_out.mesh), part_out.mass_props)
@@ -5166,8 +5196,11 @@ pub fn infer_mate_from_picked_faces(
             format!("Deckungsgleich F{face_a_id}-F{face_b_id}"),
         ))
     } else if (fa.is_cylindrical && fb.is_planar) || (fa.is_planar && fb.is_cylindrical) {
+        // For a cylinder, `FaceInfo.normal` is the cylinder AXIS; for a plane, it is the plane NORMAL.
+        // Aligning the cylinder perpendicular to the plane surface requires `cyl_axis || plane_normal`
+        // (i.e., `MateKind::Parallel`), whereas `MateKind::Perpendicular` would lay the cylinder flat on the plane!
         Ok((
-            MateKind::Perpendicular { axis },
+            MateKind::Parallel { axis },
             anchor_a,
             anchor_b,
             format!("Senkrecht F{face_a_id}-F{face_b_id}"),
@@ -5826,6 +5859,9 @@ fn solve_kinematic_poses_lm(
         if m == 0 {
             break;
         }
+        if r_cur.iter().any(|v| !v.is_finite()) {
+            break;
+        }
         let max_r = r_cur.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if max_r < 1e-8 {
             break;
@@ -5917,8 +5953,14 @@ fn solve_kinematic_poses_lm(
     let (_, r_raw, is_ang) = eval_residuals_with_bases(&free_poses, None);
     let mut lin_res_mm = 0.0_f64;
     let mut ang_res_deg = 0.0_f64;
-    for (v, &ang) in r_raw.iter().zip(is_ang.iter()) {
-        if ang {
+    for (&v, &ang) in r_raw.iter().zip(is_ang.iter()) {
+        if !v.is_finite() {
+            if ang {
+                ang_res_deg = f64::INFINITY;
+            } else {
+                lin_res_mm = f64::INFINITY;
+            }
+        } else if ang {
             ang_res_deg = ang_res_deg.max(v.abs().to_degrees());
         } else {
             lin_res_mm = lin_res_mm.max(v.abs());
@@ -5952,6 +5994,7 @@ pub fn run_motion_study(
         || !end_val.is_finite()
         || axis_origin.iter().any(|v| !v.is_finite())
         || axis_dir.iter().any(|v| !v.is_finite())
+        || v3_dot(axis_dir, axis_dir) <= 1e-12
     {
         warnings.push("Ungültige (nicht-finite) Bewegungsachsen- oder Bereichsparameter.".into());
         return MotionStudyReport {
@@ -7688,6 +7731,14 @@ impl AssemblyDocument {
                 ComponentSource::EmbeddedPart(doc) => {
                     let eff_mat = comp.material.unwrap_or(doc.material);
                     if let Some(art) = crate::cache::rebuild_cached(doc, deflection_mm) {
+                        if art.has_errors {
+                            for fd in art.diagnostics.iter() {
+                                diagnostics.push(format!(
+                                    "Komponente '{}': Feature #{} ({:?}): {}",
+                                    comp.display_name, fd.feature_id, fd.severity, fd.message
+                                ));
+                            }
+                        }
                         let mass_g = art.mass_props.volume_mm3 * 1e-3 * eff_mat.density_g_cm3();
                         let (w_min, w_max) = transform_aabb(
                             art.mass_props.bbox_min,

@@ -5,80 +5,309 @@
 //! repeatedly inside large assemblies or re-evaluated at identical parameter states.
 
 use crate::drawing::sha256_hex;
-use crate::PartDocument;
+use crate::{FeatureDiagnostic, PartDocument};
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// Cached immutable artifact for a content-addressed CAD solid + mesh + mass properties.
+/// Default memory budget for the process-wide content-addressable solid cache (256 MiB).
+pub const DEFAULT_CACHE_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Cached immutable artifact for a content-addressed CAD solid + mesh + mass properties + diagnostics.
+/// Preserves rebuild diagnostics and error state (FIX-05), tracks heap memory footprint (FIX-07),
+/// and carries a monotonic revision counter for provenance tracking (FIX-08).
 #[derive(Clone)]
 pub struct CachedSolidArtifact {
     pub content_key: String,
     pub solid: Arc<Mutex<BrepSolid>>,
     pub mesh: Arc<RenderMesh>,
     pub mass_props: MassProperties,
+    pub diagnostics: Arc<Vec<FeatureDiagnostic>>,
+    pub has_errors: bool,
+    pub estimated_bytes: usize,
+    pub revision: u64,
 }
 
-/// Statistics for inspecting cache efficiency in profiling and CI tests.
+/// Estimates heap memory footprint (bytes) of a tessellated `RenderMesh`, B-Rep handle overhead,
+/// and feature diagnostic vector for byte-budgeted LRU accounting (FIX-07).
+pub fn estimate_artifact_bytes(
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    diagnostics: &[FeatureDiagnostic],
+) -> usize {
+    let mesh_bytes = mesh.positions.len() * std::mem::size_of::<[f32; 3]>()
+        + mesh.normals.len() * std::mem::size_of::<[f32; 3]>()
+        + mesh.vert_face_ids.len() * std::mem::size_of::<u32>()
+        + mesh.indices.len() * std::mem::size_of::<u32>()
+        + mesh.edge_positions.len() * std::mem::size_of::<[f32; 3]>()
+        + mesh.edge_segment_ids.len() * std::mem::size_of::<u32>()
+        + mesh.faces.len() * std::mem::size_of::<hainbuch_kernel::FaceInfo>()
+        + mesh.edges.len() * (std::mem::size_of::<hainbuch_kernel::EdgeInfo>() + 64);
+    // Conservative OCCT B-Rep topology footprint (~4 KiB per B-Rep face + 1 KiB per edge)
+    let brep_bytes =
+        (mass_props.num_faces as usize) * 4_096 + (mass_props.num_edges as usize) * 1_024 + 8_192;
+    let diag_bytes: usize = diagnostics.iter().map(|d| d.message.len() + 64).sum();
+    mesh_bytes
+        .saturating_add(brep_bytes)
+        .saturating_add(diag_bytes)
+        .max(1_024)
+}
+
+/// Statistics for inspecting cache efficiency, memory usage, evictions, and single-flight
+/// coalescing in profiling and CI tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub entries: usize,
+    pub memory_bytes: usize,
+    pub memory_budget_bytes: usize,
+    pub evictions: u64,
+    pub single_flight_coalesced: u64,
 }
 
+struct LruNode {
+    key: String,
+    val: Option<CachedSolidArtifact>,
+    prev: Option<usize>,
+    next: Option<usize>,
+    occupied: bool,
+}
+
+/// Memory-weighted O(1) LRU cache backed by an arena doubly-linked list + hash index (FIX-07).
 struct ContentCacheInner {
-    capacity: usize,
-    map: HashMap<String, CachedSolidArtifact>,
-    lru: VecDeque<String>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    index: HashMap<String, usize>,
+    nodes: Vec<LruNode>,
+    free_slots: Vec<usize>,
+    /// Oldest (least-recently-used) entry index.
+    head: Option<usize>,
+    /// Newest (most-recently-used) entry index.
+    tail: Option<usize>,
     hits: u64,
     misses: u64,
+    evictions: u64,
+    single_flight_coalesced: u64,
 }
 
 impl ContentCacheInner {
-    fn new(capacity: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            capacity: capacity.max(8),
-            map: HashMap::new(),
-            lru: VecDeque::new(),
+            max_entries: max_entries.max(8),
+            max_bytes: max_bytes.max(64 * 1024),
+            total_bytes: 0,
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
             hits: 0,
             misses: 0,
+            evictions: 0,
+            single_flight_coalesced: 0,
+        }
+    }
+
+    /// Unlinks `idx` from the doubly-linked list in O(1).
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+
+    /// Appends an unlinked node `idx` to the MRU tail in O(1).
+    fn push_tail(&mut self, idx: usize) {
+        self.nodes[idx].prev = self.tail;
+        self.nodes[idx].next = None;
+        match self.tail {
+            Some(t) => self.nodes[t].next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) {
+        self.unlink(idx);
+        let key = std::mem::take(&mut self.nodes[idx].key);
+        if let Some(old) = self.nodes[idx].val.take() {
+            self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes.max(1));
+        }
+        self.nodes[idx].occupied = false;
+        self.index.remove(&key);
+        self.free_slots.push(idx);
+    }
+
+    fn evict_lru_one(&mut self) -> bool {
+        if let Some(oldest) = self.head {
+            self.remove_slot(oldest);
+            self.evictions += 1;
+            true
+        } else {
+            false
         }
     }
 
     fn get(&mut self, key: &str) -> Option<CachedSolidArtifact> {
-        if let Some(entry) = self.map.get(key).cloned() {
+        if let Some(&idx) = self.index.get(key) {
             self.hits += 1;
-            if let Some(pos) = self.lru.iter().position(|k| k == key) {
-                self.lru.remove(pos);
+            if self.tail != Some(idx) {
+                self.unlink(idx);
+                self.push_tail(idx);
             }
-            self.lru.push_back(key.to_string());
-            Some(entry)
+            self.nodes[idx].val.clone()
         } else {
             self.misses += 1;
             None
         }
     }
 
+    fn peek(&self, key: &str) -> Option<CachedSolidArtifact> {
+        self.index
+            .get(key)
+            .and_then(|&idx| self.nodes[idx].val.clone())
+    }
+
     fn insert(&mut self, key: String, val: CachedSolidArtifact) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.lru.iter().position(|k| k == &key) {
-                self.lru.remove(pos);
-            }
-        } else if self.map.len() >= self.capacity {
-            if let Some(oldest) = self.lru.pop_front() {
-                self.map.remove(&oldest);
+        // Never cache errored artifacts in the shared clean cache (FIX-05)
+        if val.has_errors {
+            return;
+        }
+        let item_bytes = val.estimated_bytes.max(1);
+        // If a single artifact exceeds the entire cache byte budget, skip caching rather than
+        // flushing the cache and overflowing the budget.
+        if item_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(&existing_idx) = self.index.get(&key) {
+            self.remove_slot(existing_idx);
+        }
+        while self.index.len() >= self.max_entries
+            || self.total_bytes.saturating_add(item_bytes) > self.max_bytes
+        {
+            if !self.evict_lru_one() {
+                break;
             }
         }
-        self.lru.push_back(key.clone());
-        self.map.insert(key, val);
+        let idx = if let Some(slot) = self.free_slots.pop() {
+            self.nodes[slot] = LruNode {
+                key: key.clone(),
+                val: Some(val),
+                prev: None,
+                next: None,
+                occupied: true,
+            };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(LruNode {
+                key: key.clone(),
+                val: Some(val),
+                prev: None,
+                next: None,
+                occupied: true,
+            });
+            slot
+        };
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        self.index.insert(key, idx);
+        self.push_tail(idx);
+    }
+
+    fn set_memory_budget(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(4 * 1024);
+        while self.total_bytes > self.max_bytes {
+            if !self.evict_lru_one() {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.head = None;
+        self.tail = None;
+        self.total_bytes = 0;
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.single_flight_coalesced = 0;
     }
 }
 
 static GLOBAL_SOLID_CACHE: OnceLock<Mutex<ContentCacheInner>> = OnceLock::new();
+static NEXT_CACHE_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn global_cache() -> &'static Mutex<ContentCacheInner> {
-    GLOBAL_SOLID_CACHE.get_or_init(|| Mutex::new(ContentCacheInner::new(256)))
+    GLOBAL_SOLID_CACHE.get_or_init(|| {
+        Mutex::new(ContentCacheInner::new(
+            256,
+            DEFAULT_CACHE_MEMORY_BUDGET_BYTES,
+        ))
+    })
+}
+
+enum InFlightState {
+    Running,
+    Ready(Option<CachedSolidArtifact>),
+}
+
+struct InFlightSlot {
+    state: Mutex<InFlightState>,
+    cv: Condvar,
+}
+
+static IN_FLIGHT_BUILDS: OnceLock<Mutex<HashMap<String, Arc<InFlightSlot>>>> = OnceLock::new();
+
+fn in_flight_map() -> &'static Mutex<HashMap<String, Arc<InFlightSlot>>> {
+    IN_FLIGHT_BUILDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Panic-safe RAII guard ensuring single-flight waiters are always woken even on unwind (FIX-08).
+struct InFlightGuard {
+    key: String,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, result: Option<CachedSolidArtifact>) {
+        if let Ok(mut map) = in_flight_map().lock() {
+            map.remove(&self.key);
+        }
+        if let Ok(mut st) = self.slot.state.lock() {
+            *st = InFlightState::Ready(result);
+            self.slot.cv.notify_all();
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut map) = in_flight_map().lock() {
+                map.remove(&self.key);
+            }
+            if let Ok(mut st) = self.slot.state.lock() {
+                *st = InFlightState::Ready(None);
+                self.slot.cv.notify_all();
+            }
+        }
+    }
 }
 
 /// Canonical JSON serializer that preserves non-finite floats (`NaN`, `+Inf`, `-Inf`) as distinct
@@ -492,45 +721,131 @@ pub fn cache_insert(artifact: CachedSolidArtifact) {
     }
 }
 
-/// Returns global cache hit/miss/size statistics.
+/// Returns global cache hit/miss/memory/eviction/single-flight statistics.
 pub fn cache_stats() -> CacheStats {
     global_cache()
         .lock()
         .map(|g| CacheStats {
             hits: g.hits,
             misses: g.misses,
-            entries: g.map.len(),
+            entries: g.index.len(),
+            memory_bytes: g.total_bytes,
+            memory_budget_bytes: g.max_bytes,
+            evictions: g.evictions,
+            single_flight_coalesced: g.single_flight_coalesced,
         })
         .unwrap_or_default()
 }
 
-/// Clears all entries and resets hit/miss counters (useful in deterministic benchmarks/tests).
+/// Adjusts the process-wide memory budget (bytes) of the solid cache, immediately evicting
+/// least-recently-used entries in O(1) per eviction until usage is within budget (FIX-07).
+pub fn cache_set_memory_budget_bytes(max_bytes: usize) {
+    if let Ok(mut guard) = global_cache().lock() {
+        guard.set_memory_budget(max_bytes);
+    }
+}
+
+/// Clears all entries and resets hit/miss/eviction counters (useful in deterministic benchmarks/tests).
 pub fn cache_clear() {
     if let Ok(mut guard) = global_cache().lock() {
-        guard.map.clear();
-        guard.lru.clear();
-        guard.hits = 0;
-        guard.misses = 0;
+        guard.clear();
     }
 }
 
 /// Builds (or retrieves from the SHA-256 content-addressable cache) a `PartDocument`'s
-/// B-Rep solid, tessellated mesh, and mass properties.
+/// B-Rep solid, tessellated mesh, mass properties, and full rebuild diagnostics.
+///
+/// Guarantees:
+/// - **Single-flight deduplication (FIX-08)**: concurrent calls with identical `(doc, deflection)`
+///   coalesce onto a single OCCT rebuild instead of computing duplicate geometry.
+/// - **Diagnostic preservation (FIX-05)**: `diagnostics` and `has_errors` are always retained on
+///   the returned artifact, and builds with feature errors are NEVER inserted into the shared
+///   clean cache so subsequent lookups cannot silently lose error diagnostics.
 pub fn rebuild_cached(doc: &PartDocument, deflection_mm: f64) -> Option<CachedSolidArtifact> {
     let key = part_content_key(doc, deflection_mm);
     if let Some(hit) = cache_get(&key) {
         return Some(hit);
     }
-    let out = doc.rebuild(deflection_mm);
-    let solid = out.solid?;
-    let artifact = CachedSolidArtifact {
-        content_key: key,
-        solid: Arc::new(Mutex::new(solid)),
-        mesh: Arc::new(out.mesh),
-        mass_props: out.mass_props,
+
+    // Single-flight coordination: either join an active build for `key` or become the leader.
+    let leader_slot = {
+        let mut inflight = in_flight_map().lock().ok()?;
+        // Double-check cache after acquiring single-flight lock (avoid racing with a leader finishing)
+        if let Ok(c) = global_cache().lock() {
+            if let Some(hit) = c.peek(&key) {
+                drop(c);
+                drop(inflight);
+                return cache_get(&key).or(Some(hit));
+            }
+        }
+        if let Some(existing_slot) = inflight.get(&key).cloned() {
+            drop(inflight);
+            let mut st = existing_slot.state.lock().ok()?;
+            while let InFlightState::Running = *st {
+                st = existing_slot.cv.wait(st).ok()?;
+            }
+            if let Ok(mut c) = global_cache().lock() {
+                c.single_flight_coalesced += 1;
+            }
+            return match &*st {
+                InFlightState::Ready(res) => res.clone(),
+                InFlightState::Running => None,
+            };
+        }
+        let slot = Arc::new(InFlightSlot {
+            state: Mutex::new(InFlightState::Running),
+            cv: Condvar::new(),
+        });
+        inflight.insert(key.clone(), Arc::clone(&slot));
+        slot
     };
-    cache_insert(artifact.clone());
-    Some(artifact)
+
+    let guard = InFlightGuard {
+        key: key.clone(),
+        slot: leader_slot,
+        completed: false,
+    };
+
+    let out = doc.rebuild(deflection_mm);
+    let has_errors = out.has_errors();
+    let result = out.solid.map(|solid| {
+        let estimated_bytes = estimate_artifact_bytes(&out.mesh, &out.mass_props, &out.diagnostics);
+        let revision = NEXT_CACHE_REVISION.fetch_add(1, Ordering::Relaxed);
+        CachedSolidArtifact {
+            content_key: key,
+            solid: Arc::new(Mutex::new(solid)),
+            mesh: Arc::new(out.mesh),
+            mass_props: out.mass_props,
+            diagnostics: Arc::new(out.diagnostics),
+            has_errors,
+            estimated_bytes,
+            revision,
+        }
+    });
+
+    if let Some(ref artifact) = result {
+        if !artifact.has_errors {
+            cache_insert(artifact.clone());
+        }
+    }
+    guard.finish(result.clone());
+    result
+}
+
+/// Strict variant of [`rebuild_cached`] that rejects rebuilds containing feature errors and
+/// returns the complete diagnostic list instead of a partial solid (FIX-05).
+pub fn rebuild_cached_strict(
+    doc: &PartDocument,
+    deflection_mm: f64,
+) -> Result<CachedSolidArtifact, Vec<FeatureDiagnostic>> {
+    match rebuild_cached(doc, deflection_mm) {
+        Some(art) if !art.has_errors => Ok(art),
+        Some(art) => Err((*art.diagnostics).clone()),
+        None => {
+            let out = doc.rebuild(deflection_mm);
+            Err(out.diagnostics)
+        }
+    }
 }
 
 #[cfg(test)]

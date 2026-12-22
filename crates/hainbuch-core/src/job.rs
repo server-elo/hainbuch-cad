@@ -37,6 +37,7 @@ impl CancellationToken {
 pub enum JobError {
     Cancelled,
     DeadlineExceeded,
+    ResourceBudgetExceeded,
 }
 
 impl fmt::Display for JobError {
@@ -44,6 +45,9 @@ impl fmt::Display for JobError {
         match self {
             Self::Cancelled => f.write_str("Berechnung wurde durch Benutzer abgebrochen"),
             Self::DeadlineExceeded => f.write_str("Zeitlimit der Berechnung ueberschritten"),
+            Self::ResourceBudgetExceeded => {
+                f.write_str("Ressourcenbudget (DOFs / Speicher) der Berechnung ueberschritten")
+            }
         }
     }
 }
@@ -57,6 +61,10 @@ pub struct JobContext {
     pub deadline: Option<Instant>,
     /// Atomic progress counter in permille (`0..=1000`).
     pub progress: Arc<AtomicU32>,
+    /// Optional hard ceiling on actual post-mesh solver DOFs (enforced before matrix assembly).
+    pub max_dofs: Option<usize>,
+    /// Optional hard ceiling on estimated post-mesh solver RAM bytes (enforced before matrix assembly).
+    pub memory_budget_bytes: Option<usize>,
 }
 
 impl Default for JobContext {
@@ -71,6 +79,8 @@ impl JobContext {
             cancellation: CancellationToken::new(),
             deadline: None,
             progress: Arc::new(AtomicU32::new(0)),
+            max_dofs: None,
+            memory_budget_bytes: None,
         }
     }
 
@@ -79,7 +89,50 @@ impl JobContext {
             cancellation: CancellationToken::new(),
             deadline: Some(deadline),
             progress: Arc::new(AtomicU32::new(0)),
+            max_dofs: None,
+            memory_budget_bytes: None,
         }
+    }
+
+    /// Returns a cloned context sharing the same cancellation token, deadline, and progress
+    /// counter, with explicit post-mesh DOF and memory ceilings enforced before solver assembly.
+    pub fn with_resource_limits(
+        &self,
+        max_dofs: Option<usize>,
+        memory_budget_bytes: Option<usize>,
+    ) -> Self {
+        Self {
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            progress: Arc::clone(&self.progress),
+            max_dofs,
+            memory_budget_bytes,
+        }
+    }
+
+    /// Enforces actual post-mesh DOF and solver memory limits before allocating sparse matrices.
+    pub fn check_mesh_budget(
+        &self,
+        actual_dofs: usize,
+        estimated_solver_bytes: usize,
+    ) -> Result<(), String> {
+        if let Some(limit_dofs) = self.max_dofs {
+            if actual_dofs > limit_dofs {
+                return Err(format!(
+                    "Ressourcenlimit ueberschritten (Post-Mesh): tatsaechliche {actual_dofs} DOFs > Limit {limit_dofs} DOFs — kontrollierter Abbruch vor Matrix-Assemblierung."
+                ));
+            }
+        }
+        if let Some(limit_bytes) = self.memory_budget_bytes {
+            if estimated_solver_bytes > limit_bytes {
+                return Err(format!(
+                    "Speicherlimit ueberschritten (Post-Mesh): tatsaechlich benoetigt ~{:.1} MiB ({actual_dofs} DOFs) > Budget {:.1} MiB — kontrollierter Abbruch vor Matrix-Assemblierung.",
+                    estimated_solver_bytes as f64 / (1024.0 * 1024.0),
+                    limit_bytes as f64 / (1024.0 * 1024.0),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Triggers cooperative cancellation of this job.

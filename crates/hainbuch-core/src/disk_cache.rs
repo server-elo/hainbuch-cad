@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SCHEMA_VERSION: u32 = 3;
 const MAX_DECOMPRESSED_CACHE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety cap
 const DEFAULT_ANGULAR_DEFLECTION_RAD: f64 = 0.25;
 pub const MAX_DISK_CACHE_ENTRIES: usize = 256;
@@ -31,6 +31,8 @@ pub struct CachedMeshEntry {
     pub deflection_mm: f64,
     pub mass_props: MassProperties,
     pub mesh: RenderMesh,
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
 }
 
 /// Live telemetry snapshot of the persistent SHA-256 disk mesh cache.
@@ -82,8 +84,10 @@ pub fn compute_disk_cache_key_with_angular(
 
 fn is_valid_mesh_and_mass_props(mesh: &RenderMesh, mp: &MassProperties) -> bool {
     if mesh.positions.is_empty()
+        || mesh.indices.is_empty()
         || mesh.positions.len() != mesh.normals.len()
         || !mesh.indices.len().is_multiple_of(3)
+        || (!mesh.vert_face_ids.is_empty() && mesh.vert_face_ids.len() != mesh.positions.len())
     {
         return false;
     }
@@ -104,10 +108,13 @@ fn is_valid_mesh_and_mass_props(mesh: &RenderMesh, mp: &MassProperties) -> bool 
         return false;
     }
     mp.volume_mm3.is_finite()
+        && mp.volume_mm3 >= 0.0
         && mp.surface_area_mm2.is_finite()
+        && mp.surface_area_mm2 >= 0.0
         && mp.center_of_mass.iter().all(|v| v.is_finite())
         && mp.bbox_min.iter().all(|v| v.is_finite())
         && mp.bbox_max.iter().all(|v| v.is_finite())
+        && (0..3).all(|k| mp.bbox_min[k] <= mp.bbox_max[k] + 1e-9)
 }
 
 fn is_valid_cached_mesh_entry(entry: &CachedMeshEntry, expected_deflection: f64) -> bool {
@@ -124,11 +131,21 @@ fn is_cache_entry_file(path: &Path) -> bool {
         .is_some_and(|name| !name.starts_with('.') && name.ends_with(".hmesh.gz"))
 }
 
-fn evict_disk_cache_if_needed(cache_dir: &Path) {
-    evict_disk_cache_with_limits(cache_dir, MAX_DISK_CACHE_ENTRIES, MAX_DISK_CACHE_BYTES);
+fn evict_disk_cache_if_needed(cache_dir: &Path, protect_path: Option<&Path>) {
+    evict_disk_cache_with_limits(
+        cache_dir,
+        MAX_DISK_CACHE_ENTRIES,
+        MAX_DISK_CACHE_BYTES,
+        protect_path,
+    );
 }
 
-fn evict_disk_cache_with_limits(cache_dir: &Path, max_entries: usize, max_bytes: u64) {
+fn evict_disk_cache_with_limits(
+    cache_dir: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    protect_path: Option<&Path>,
+) {
     let Ok(rd) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -149,12 +166,15 @@ fn evict_disk_cache_with_limits(cache_dir: &Path, max_entries: usize, max_bytes:
     if entries.len() <= max_entries && total_bytes <= max_bytes {
         return;
     }
-    // Evict oldest-mtime files first
+    // Evict oldest-mtime files first, never evicting the just-written `protect_path`.
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     let mut rem_count = entries.len();
     for (_mtime, len, path) in entries {
         if rem_count <= max_entries && total_bytes <= max_bytes {
             break;
+        }
+        if protect_path.is_some_and(|prot| prot == path.as_path()) {
+            continue;
         }
         if std::fs::remove_file(&path).is_ok() {
             rem_count = rem_count.saturating_sub(1);
@@ -221,6 +241,26 @@ pub fn store_cached_mesh_entry(
     mass_props: MassProperties,
     mesh: &RenderMesh,
 ) -> Result<PathBuf, String> {
+    store_cached_mesh_entry_with_diagnostics(
+        cache_dir,
+        source_fingerprint,
+        linear_deflection,
+        mass_props,
+        mesh,
+        Vec::new(),
+    )
+}
+
+/// Atomically stores a gzip-compressed `CachedMeshEntry` together with non-error rebuild diagnostics
+/// so disk-cache hits never silently drop part warnings.
+pub fn store_cached_mesh_entry_with_diagnostics(
+    cache_dir: &Path,
+    source_fingerprint: &str,
+    linear_deflection: f64,
+    mass_props: MassProperties,
+    mesh: &RenderMesh,
+    diagnostics: Vec<String>,
+) -> Result<PathBuf, String> {
     if !linear_deflection.is_finite() || linear_deflection <= 0.0 {
         return Err("invalid non-positive or non-finite linear_deflection".into());
     }
@@ -241,6 +281,7 @@ pub fn store_cached_mesh_entry(
         deflection_mm: linear_deflection,
         mass_props,
         mesh: mesh.clone(),
+        diagnostics,
     };
     let json_bytes =
         serde_json::to_vec(&entry).map_err(|e| format!("cache serialize failed: {e}"))?;
@@ -285,10 +326,21 @@ pub fn store_cached_mesh_entry(
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("atomic rename failed: {e}"));
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&final_path);
+            if let Err(e2) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("atomic rename failed: {e} / {e2}"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("atomic rename failed: {e}"));
+        }
     }
-    evict_disk_cache_if_needed(cache_dir);
+    evict_disk_cache_if_needed(cache_dir, Some(&final_path));
     Ok(final_path)
 }
 
@@ -389,6 +441,7 @@ mod tests {
             deflection_mm: 0.25,
             mass_props: mp,
             mesh: bad_mesh,
+            diagnostics: Vec::new(),
         };
         let f = std::fs::File::create(&saved_path).unwrap();
         let mut enc = GzEncoder::new(f, Compression::fast());
@@ -426,10 +479,10 @@ mod tests {
         }
         assert_eq!(disk_cache_stats(&dir).entry_count, 5);
 
-        evict_disk_cache_with_limits(&dir, 2, u64::MAX);
+        evict_disk_cache_with_limits(&dir, 2, u64::MAX, None);
         assert_eq!(disk_cache_stats(&dir).entry_count, 2);
 
-        evict_disk_cache_with_limits(&dir, 10, 1);
+        evict_disk_cache_with_limits(&dir, 10, 1, None);
         assert_eq!(disk_cache_stats(&dir).entry_count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

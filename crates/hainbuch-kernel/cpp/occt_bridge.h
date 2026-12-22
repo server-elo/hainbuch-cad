@@ -26,6 +26,7 @@ struct DeepHealFfiResult;
 struct FaceHistoryEntryFfi;
 struct ShapeHistoryFfi;
 struct EdgeAdjacencyFfi;
+struct BrepPointProjectionFfi;
 struct PmiDatumFfi;
 struct PmiGdtFfi;
 
@@ -425,6 +426,11 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
 GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape);
 ShapeHistoryFfi get_shape_history(const ShapeHandle& shape);
 rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape);
+rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
+    const ShapeHandle& shape,
+    rust::Slice<const double> pts_xyz,
+    rust::Slice<const uint32_t> cand_face_ids,
+    rust::Slice<const uint32_t> cand_offsets);
 
 struct AssemblyStepPartEntry {
     TopoDS_Shape shape;

@@ -2211,6 +2211,7 @@ mod tests {
             bbox_min: [-3.4, 6.6, 0.0],
             bbox_max: [3.4, 13.4, 20.0],
             adjacency_hash: 0,
+            ..Default::default()
         });
 
         let cmd = PendingFeatureCmd::start_with_mesh(
@@ -2945,6 +2946,7 @@ mod tests {
             bbox_min: [0.0, 0.0, 0.0],
             bbox_max: [20.0, 20.0, 20.0],
             adjacency_hash: 0,
+            ..Default::default()
         };
         let mut cmd2 = PendingFeatureCmd::start_with_mesh(
             PendingFeatureType::HoleWizard,

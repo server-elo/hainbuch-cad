@@ -2391,6 +2391,7 @@ fn tnp_max_score_cutoff_routes_deleted_topology_to_missing() {
         bbox_min: [-10.0, 0.0, -10.0],
         bbox_max: [10.0, 20.0, 10.0],
         adjacency_hash: 0,
+        ..Default::default()
     });
     let res = resolve_faces(&fake_mesh, &[7], &[ext_cyl_sig]);
     assert!(res.ids.is_empty() && res.missing == vec![0]);
@@ -2827,6 +2828,7 @@ fn face_signature_adjacency_hash_breaks_ties_deterministically() {
         bbox_min: [-10.0, 20.0, -10.0],
         bbox_max: [10.0, 20.0, 10.0],
         adjacency_hash: 0x1111_2222_3333_4444,
+        ..Default::default()
     };
     let face_b = hainbuch_kernel::FaceInfo {
         id: 22,

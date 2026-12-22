@@ -2293,7 +2293,12 @@ fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
         "live auto_balance must drop G below 2.5 mm/s, got {after_g} ({})",
         live.payload["summary_de"]
     );
-    assert_eq!(sess.doc.features.len(), feat_count_before + 1);
+    assert!(
+        (feat_count_before + 1..=feat_count_before + 2).contains(&sess.doc.features.len()),
+        "auto_balance must add 1 (single-plane) or 2 (ISO 21940-11 2-plane) balance holes, got {} -> {}",
+        feat_count_before,
+        sess.doc.features.len()
+    );
     assert!(sess.history.can_undo());
 
     // 4. Undo cleanly reverts the balancing hole

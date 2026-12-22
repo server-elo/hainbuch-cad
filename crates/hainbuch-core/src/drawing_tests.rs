@@ -596,8 +596,8 @@ fn wave1_drawing_iso_first_angle_scale_pdf_escape_dxf_tables_and_hatch_dedup() {
         [10.0, 10.0, -10.0, 10.0],
         [-10.0, 10.0, -10.0, -10.0],
     ];
-    let h_clean = compute_section_hatch_lines(&dummy_view, &clean_square, 2.0);
-    let h_dup = compute_section_hatch_lines(&dummy_view, &dup_square, 2.0);
+    let h_clean = compute_section_hatch_lines(&dummy_view, &clean_square, 2.0, &[]);
+    let h_dup = compute_section_hatch_lines(&dummy_view, &dup_square, 2.0, &[]);
     assert!(!h_clean.is_empty());
     assert_eq!(
         h_clean.len(),

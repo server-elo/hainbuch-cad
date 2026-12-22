@@ -498,15 +498,6 @@ pub fn analyze_clamping_system(
     let required_radial_force_conservative_n =
         cfg.min_safety_factor * resultant_cutting_friction_demand_n / mu_wp_conservative;
 
-    // Maximum radial force permitted before hollow/solid workpiece hits crush safety limit (S_crush >= 1.25)
-    let lame_stress_per_mpa = if a > 1e-6 { 2.0 * b2 / (b2 - a2) } else { 1.0 };
-    let max_allowable_radial_crush_n = (yield_wp / 1.25) * contact_area_mm2 / lame_stress_per_mpa;
-
-    // Centrifugal coefficient K_cf such that F_cf(omega) = K_cf * omega^2
-    let k_cf_n_s2 =
-        (cfg.segment_count as f64) * cfg.segment_mass_kg * (cfg.segment_cg_radius_mm * 1.0e-3);
-    let base_radial_n = (static_radial_force_n + thermal_radial_shift_n).max(0.0);
-
     // Optional thin-wall elastic ring buckling pressure check (Bresse/Timoshenko p_cr = E/(4*(1-nu^2))*(t/R_m)^3)
     let thin_wall_buckling_p_cr_mpa = if a > 1e-6 {
         let wall_t = b - a;
@@ -519,6 +510,20 @@ pub fn analyze_clamping_system(
     } else {
         None
     };
+
+    // Maximum radial force permitted before hollow/solid workpiece hits yield OR elastic ring
+    // buckling safety limit (S_crush = min(S_yield, S_buckling) >= 1.25).
+    let lame_stress_per_mpa = if a > 1e-6 { 2.0 * b2 / (b2 - a2) } else { 1.0 };
+    let max_allowable_radial_yield_n = (yield_wp / 1.25) * contact_area_mm2 / lame_stress_per_mpa;
+    let max_allowable_radial_crush_n = match thin_wall_buckling_p_cr_mpa {
+        Some(p_cr) => max_allowable_radial_yield_n.min((p_cr / 1.25) * contact_area_mm2),
+        None => max_allowable_radial_yield_n,
+    };
+
+    // Centrifugal coefficient K_cf such that F_cf(omega) = K_cf * omega^2
+    let k_cf_n_s2 =
+        (cfg.segment_count as f64) * cfg.segment_mass_kg * (cfg.segment_cg_radius_mm * 1.0e-3);
+    let base_radial_n = (static_radial_force_n + thermal_radial_shift_n).max(0.0);
 
     let eval_point = |rpm: f64| -> ClampingSpeedPoint {
         let omega = 2.0 * PI * rpm / 60.0;
@@ -546,11 +551,16 @@ pub fn analyze_clamping_system(
             0.0
         };
         let conservative_grip_safety_factor = grip_safety_factor * mu_unc_factor;
-        let crush_safety_factor = if von_mises_mpa > 1e-9 {
+        let yield_safety_factor = if von_mises_mpa > 1e-9 {
             yield_wp / von_mises_mpa
         } else {
             999.0
         };
+        let buckling_safety_factor = match thin_wall_buckling_p_cr_mpa {
+            Some(p_cr) if contact_pressure_mpa > 1e-9 => p_cr / contact_pressure_mpa,
+            _ => 999.0,
+        };
+        let crush_safety_factor = yield_safety_factor.min(buckling_safety_factor);
         let within_mfg_limit = cfg.manufacturer_max_rpm.is_none_or(|lim| rpm <= lim);
         let safe = grip_safety_factor >= cfg.min_safety_factor
             && crush_safety_factor >= 1.25
@@ -576,23 +586,33 @@ pub fn analyze_clamping_system(
         }
     };
 
-    // 5. Analytical centrifugal grip limit, crush lower-RPM bound, and unified operating envelope
-    let estimated_grip_limit_rpm = if base_radial_n <= required_radial_force_n {
-        0.0
+    // 5. Analytical centrifugal grip limit, crush lower-RPM bound, and unified operating envelope.
+    //    Use `Option<f64>` (`None` when static 0 rpm clamping cannot meet required grip force)
+    //    so statically infeasible setups NEVER produce a fake `[0..0] rpm` valid window!
+    let grip_limit_opt = if base_radial_n < required_radial_force_n || base_radial_n <= 0.0 {
+        None
     } else if k_cf_n_s2 <= 1e-12 {
-        cfg.max_rpm
+        Some(cfg.max_rpm)
     } else {
-        let omega_safe = ((base_radial_n - required_radial_force_n) / k_cf_n_s2).sqrt();
-        (omega_safe * 60.0 / (2.0 * PI)).max(0.0)
+        let omega_safe = ((base_radial_n - required_radial_force_n) / k_cf_n_s2)
+            .max(0.0)
+            .sqrt();
+        Some((omega_safe * 60.0 / (2.0 * PI)).max(0.0))
     };
-    let conservative_grip_limit_rpm = if base_radial_n <= required_radial_force_conservative_n {
-        0.0
-    } else if k_cf_n_s2 <= 1e-12 {
-        cfg.max_rpm
-    } else {
-        let omega_c = ((base_radial_n - required_radial_force_conservative_n) / k_cf_n_s2).sqrt();
-        (omega_c * 60.0 / (2.0 * PI)).max(0.0)
-    };
+    let conservative_grip_limit_opt =
+        if base_radial_n < required_radial_force_conservative_n || base_radial_n <= 0.0 {
+            None
+        } else if k_cf_n_s2 <= 1e-12 {
+            Some(cfg.max_rpm)
+        } else {
+            let omega_c = ((base_radial_n - required_radial_force_conservative_n) / k_cf_n_s2)
+                .max(0.0)
+                .sqrt();
+            Some((omega_c * 60.0 / (2.0 * PI)).max(0.0))
+        };
+    let estimated_grip_limit_rpm = grip_limit_opt.unwrap_or(0.0);
+    let conservative_grip_limit_rpm = conservative_grip_limit_opt.unwrap_or(0.0);
+
     let min_crush_safe_rpm = if base_radial_n <= max_allowable_radial_crush_n {
         Some(0.0)
     } else if k_cf_n_s2 <= 1e-12 {
@@ -602,25 +622,43 @@ pub fn analyze_clamping_system(
         Some((omega_min * 60.0 / (2.0 * PI)).max(0.0))
     };
 
-    let (upper_bound_rpm, limiting_factor) = match cfg.manufacturer_max_rpm {
-        Some(mfg) if mfg < estimated_grip_limit_rpm => {
-            (mfg, "Hersteller-Grenzdrehzahl (Typenschild)".to_string())
-        }
-        _ => (
-            estimated_grip_limit_rpm,
+    // Bound upper operating-envelope speed conservatively by friction uncertainty whenever
+    // `friction_uncertainty_pct > 0`, as well as manufacturer speed limits.
+    let (effective_grip_opt, grip_limiter_label) = if cfg.friction_uncertainty_pct > 0.0 {
+        (
+            conservative_grip_limit_opt,
+            "Konservative Fliehkraft-Griffsicherheit (S_grip inkl. Reibunsicherheit)".to_string(),
+        )
+    } else {
+        (
+            grip_limit_opt,
             "Fliehkraft-Griffsicherheit (S_grip)".to_string(),
+        )
+    };
+    let (upper_bound_opt, limiting_factor) = match effective_grip_opt {
+        Some(grip_hi) => match cfg.manufacturer_max_rpm {
+            Some(mfg) if mfg < grip_hi => (
+                Some(mfg),
+                "Hersteller-Grenzdrehzahl (Typenschild)".to_string(),
+            ),
+            _ => (Some(grip_hi), grip_limiter_label),
+        },
+        None => (
+            None,
+            "Statische Spannkraft unzureichend (S_grip < Ziel bei 0 rpm)".to_string(),
         ),
     };
     let (min_safe_rpm, max_safe_envelope_rpm, has_valid_window, env_limiter) =
-        match min_crush_safe_rpm {
-            Some(lo) if lo <= upper_bound_rpm && base_radial_n > 0.0 => {
-                (Some(lo), Some(upper_bound_rpm), true, limiting_factor)
+        match (min_crush_safe_rpm, upper_bound_opt) {
+            (Some(lo), Some(hi)) if lo <= hi && base_radial_n > 0.0 => {
+                (Some(lo), Some(hi), true, limiting_factor)
             }
+            (_, None) => (None, None, false, limiting_factor),
             _ => (
                 None,
                 None,
                 false,
-                "Werkstueck-Quetschgrenze (Lame) / kein gueltiges Betriebsfenster".to_string(),
+                "Werkstueck-Quetsch-/Beulgrenze / kein gueltiges Betriebsfenster".to_string(),
             ),
         };
     let manufacturer_limit_exceeded = cfg
@@ -849,11 +887,9 @@ pub fn calibrate_clamping_from_measurements(
         );
     }
 
-    // Account for deterministic thermal interference shift from base_cfg so static wedge inversion
-    // matches `analyze_clamping_system` even when `delta_temp_c != 0`.
-    let base_thermal_shift_n = analyze_clamping_system(base_cfg)
-        .map(|r| r.thermal_radial_shift_n)
-        .unwrap_or(0.0);
+    // Validate base_cfg upfront and capture deterministic thermal interference shift so invalid
+    // base configurations are never silently swallowed.
+    let base_thermal_shift_n = analyze_clamping_system(base_cfg)?.thermal_radial_shift_n;
 
     // Count distinct speed stations (tolerance 1e-3 rpm)
     let mut distinct_rpms: Vec<f64> = Vec::new();
@@ -941,14 +977,19 @@ pub fn calibrate_clamping_from_measurements(
     // `analyze_clamping_system()` model so fit residuals & R^2 ALWAYS reflect true physical output!
     let mut calibrated_config = base_cfg.clone();
     calibrated_config.cone_friction_mu = mu_cone_cal;
-    if distinct_speed_count >= 2
+    let k_cf_calibrated = distinct_speed_count >= 2
         && sxx > 1e-6
         && !physically_invalid
         && base_cfg.segment_count > 0
-        && base_cfg.segment_cg_radius_mm > 1e-3
-    {
+        && base_cfg.segment_cg_radius_mm > 1e-3;
+    if k_cf_calibrated {
         calibrated_config.segment_mass_kg =
             k_cf_fit / ((base_cfg.segment_count as f64) * (base_cfg.segment_cg_radius_mm * 1.0e-3));
+    } else if distinct_speed_count >= 2 && !physically_invalid {
+        warnings.push(
+            "Teilkalibrierung: segment_count == 0 oder segment_cg_radius_mm <= 1e-3 mm — Fliehkraftkoeffizient K_cf konnte nicht kalibriert werden."
+                .into(),
+        );
     }
 
     let mut ss_res_actual = 0.0_f64;
@@ -1026,7 +1067,7 @@ pub fn calibrate_clamping_from_measurements(
 
     let (status, accepted) = if physically_invalid {
         (CalibrationStatus::PhysicallyInvalid, false)
-    } else if distinct_speed_count < 2 {
+    } else if distinct_speed_count < 2 || !k_cf_calibrated {
         (CalibrationStatus::Partial, true)
     } else {
         (CalibrationStatus::Full, true)

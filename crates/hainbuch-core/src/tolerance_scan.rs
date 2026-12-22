@@ -1066,6 +1066,12 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
     if lc.bolts.is_empty() {
         return (10.0, 0.0);
     }
+    if !lc.radial_cutting_force_n.is_finite()
+        || !lc.cutting_overhang_mm.is_finite()
+        || !lc.axial_cutting_force_n.is_finite()
+    {
+        return (0.0, f64::INFINITY);
+    }
     let m_cut_n_mm = lc.radial_cutting_force_n.abs() * lc.cutting_overhang_mm.max(0.0);
     let f_ax_ext_n = lc.axial_cutting_force_n.max(0.0);
 
@@ -1073,6 +1079,13 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
     let mut max_gap_um = 0.0_f64;
 
     for bolt in &lc.bolts {
+        if !bolt.bolt_circle_dia_mm.is_finite()
+            || !bolt.bolt_stiffness_n_per_mm.is_finite()
+            || !bolt.flange_stiffness_n_per_mm.is_finite()
+            || !bolt.preload_per_bolt_n.is_finite()
+        {
+            return (0.0, f64::INFINITY);
+        }
         let n_bolts = bolt.bolt_count.max(1) as f64;
         let r_b = (bolt.bolt_circle_dia_mm * 0.5).max(5.0);
         let k_s = bolt.bolt_stiffness_n_per_mm.max(1_000.0);
@@ -1086,6 +1099,9 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
 
         let unload = (1.0 - phi) * f_ext_bolt;
         let f_preload = bolt.preload_per_bolt_n.max(1.0);
+        if !unload.is_finite() || !f_preload.is_finite() {
+            return (0.0, f64::INFINITY);
+        }
         let sf = if unload > 1e-6 {
             (f_preload / unload).min(999.0)
         } else {
@@ -1104,6 +1120,9 @@ fn evaluate_bolted_joint_gap(lc: &ScanLoadCase) -> (f64, f64) {
         } else {
             0.0
         };
+        if !gap_um.is_finite() {
+            return (0.0, f64::INFINITY);
+        }
         if gap_um > max_gap_um {
             max_gap_um = gap_um;
         }
@@ -1926,7 +1945,8 @@ pub fn export_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v17.1.0 CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v{} CalculiX Deck - {} (Units: mm, N, MPa, tonne, s)",
+        env!("CARGO_PKG_VERSION"),
         work_doc.name
     );
     let _ = writeln!(
@@ -2372,7 +2392,7 @@ fn find_strict_opposing_contact_pair(
     }
 
     let min_n_gap = overlaps.iter().map(|o| o.2).fold(f64::INFINITY, f64::min);
-    let gap_tol = (min_n_gap + 0.50).clamp(0.35, 1.50).min(MAX_NORMAL_GAP_MM);
+    let gap_tol = (min_n_gap + 0.50).clamp(0.35, MAX_NORMAL_GAP_MM);
 
     let mut master_used: HashSet<usize> = HashSet::new();
     let mut slave_used: HashSet<usize> = HashSet::new();
@@ -2466,8 +2486,8 @@ pub fn export_assembly_calculix_inp(
         }
     }
 
-    // Rank built solids by volume descending and select up to 4 main structural bodies,
-    // explicitly recording every omitted component in both the .inp header and CalculixExportReport.
+    // Rank built solids with grounded/fixed components FIRST, then by volume descending,
+    // so grounded spindle flanges are never dropped or replaced as Body 1 by larger free bodies.
     let mut ranked: Vec<(usize, f64, MassProperties)> = build
         .component_parts
         .iter()
@@ -2481,7 +2501,19 @@ pub fn export_assembly_calculix_inp(
             }
         })
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.sort_by(|a, b| {
+        let fix_a = comp_meta_by_name
+            .get(&build.component_parts[a.0].name)
+            .or_else(|| comp_meta_by_name.get(&build.component_parts[a.0].part_number))
+            .map(|m| m.1)
+            .unwrap_or(false);
+        let fix_b = comp_meta_by_name
+            .get(&build.component_parts[b.0].name)
+            .or_else(|| comp_meta_by_name.get(&build.component_parts[b.0].part_number))
+            .map(|m| m.1)
+            .unwrap_or(false);
+        fix_b.cmp(&fix_a).then_with(|| b.1.total_cmp(&a.1))
+    });
     let mut omitted_components: Vec<String> = Vec::new();
     let mut export_warnings: Vec<String> = Vec::new();
     const MAX_CCX_ASSEMBLY_BODIES: usize = 4;
@@ -2872,13 +2904,18 @@ pub fn export_assembly_calculix_inp(
             let mut added = 0usize;
             for (i, p) in b.nodes.iter().enumerate() {
                 let gid = b.node_offset + i + 1;
-                if p[1] <= b.bmin[1] + tol_b {
+                if p[1] <= b.bmin[1] + tol_b && !all_slave_contact_nodes.contains(&gid) {
                     n_aux_body_fix.push(gid);
                     added += 1;
                 }
             }
             if added == 0 && !b.nodes.is_empty() {
-                n_aux_body_fix.push(b.node_offset + 1);
+                if let Some(gid) = (0..b.nodes.len())
+                    .map(|i| b.node_offset + i + 1)
+                    .find(|g| !all_slave_contact_nodes.contains(g))
+                {
+                    n_aux_body_fix.push(gid);
+                }
             }
             export_warnings.push(format!(
                 "Body {} ('{}') besitzt keinen gültigen Kontakt zu einem gelagerten Körper — mit Hilfslagerung (N_AUX_BODY_FIX) stabilisiert.",
@@ -2970,7 +3007,8 @@ pub fn export_assembly_calculix_inp(
     let _ = writeln!(inp, "*HEADING");
     let _ = writeln!(
         inp,
-        "Hainbuch CAD v17.1.0 Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
+        "Hainbuch CAD v{} Multi-Body CalculiX Assembly Deck - {} (Units: mm, N, MPa, tonne, s)",
+        env!("CARGO_PKG_VERSION"),
         asm.name
     );
     let _ = writeln!(
@@ -3392,7 +3430,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
     let mut nodes: HashSet<usize> = HashSet::new();
     let mut elem_nodes: HashSet<usize> = HashSet::new();
     let mut elements: HashMap<usize, String> = HashMap::new();
-    let mut nsets: HashSet<String> = HashSet::new();
+    let mut nsets: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut elsets: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut materials: HashSet<String> = HashSet::new();
     let mut interactions: HashSet<String> = HashSet::new();
@@ -3400,7 +3438,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
     let mut solid_beam_refs: Vec<(usize, String, String)> = Vec::new();
     let mut contact_pairs: Vec<(usize, String, String, String, bool)> = Vec::new();
     let mut pretension_checks: Vec<(usize, Option<String>, Option<usize>, usize)> = Vec::new();
-    let mut boundary_nsets_or_nodes: HashSet<(String, usize)> = HashSet::new();
+    let mut boundary_entries: Vec<(usize, String, usize)> = Vec::new();
     let mut equation_dep_dofs: Vec<(usize, usize, usize)> = Vec::new();
     let mut cload_targets: Vec<(usize, String)> = Vec::new();
 
@@ -3446,7 +3484,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                 "*NODE" => {
                     let nset = parse_kv(trimmed, "NSET");
                     if let Some(ref ns) = nset {
-                        nsets.insert(ns.clone());
+                        nsets.entry(ns.clone()).or_default();
                     }
                     active = ActiveCard::Node { nset };
                 }
@@ -3466,7 +3504,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                     if name.is_empty() {
                         errors.push(format!("Line {line_no}: *NSET missing NSET="));
                     } else {
-                        nsets.insert(name.clone());
+                        nsets.entry(name.clone()).or_default();
                     }
                     active = ActiveCard::Nset(name);
                 }
@@ -3602,7 +3640,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
 
         // Data line processing
         match &mut active {
-            ActiveCard::Node { .. } => {
+            ActiveCard::Node { nset } => {
                 let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
                 if parts.len() < 4 {
                     errors.push(format!("Line {line_no}: malformed *NODE line '{trimmed}'"));
@@ -3611,6 +3649,8 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                         errors.push(format!(
                             "Line {line_no}: invalid or duplicate node ID {nid}"
                         ));
+                    } else if let Some(ref ns) = nset {
+                        nsets.entry(ns.clone()).or_default().insert(nid);
                     }
                     for coord in &parts[1..4] {
                         if coord.parse::<f64>().map_or(true, |v| !v.is_finite()) {
@@ -3668,19 +3708,30 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                     errors.push(format!("Line {line_no}: invalid element ID '{}'", parts[0]));
                 }
             }
-            ActiveCard::Nset(_) => {
+            ActiveCard::Nset(name) => {
+                let mut collected = Vec::new();
                 for tok in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     if let Ok(nid) = tok.parse::<usize>() {
                         if !nodes.contains(&nid) {
                             errors.push(format!(
-                                "Line {line_no}: *NSET references undefined node {nid}"
+                                "Line {line_no}: *NSET '{name}' references undefined node {nid}"
+                            ));
+                        } else {
+                            collected.push(nid);
+                        }
+                    } else {
+                        let ref_u = tok.to_ascii_uppercase();
+                        if let Some(sub) = nsets.get(&ref_u) {
+                            collected.extend(sub.iter().copied());
+                        } else {
+                            errors.push(format!(
+                                "Line {line_no}: *NSET '{name}' references undefined member '{tok}'"
                             ));
                         }
-                    } else if !nsets.contains(&tok.to_ascii_uppercase()) {
-                        errors.push(format!(
-                            "Line {line_no}: *NSET references undefined member '{tok}'"
-                        ));
                     }
+                }
+                if !name.is_empty() {
+                    nsets.entry(name.clone()).or_default().extend(collected);
                 }
             }
             ActiveCard::Elset(name) => {
@@ -3802,7 +3853,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(d1);
                     for d in d1..=d2 {
-                        boundary_nsets_or_nodes.insert((target.clone(), d));
+                        boundary_entries.push((line_no, target.clone(), d));
                     }
                 }
             }
@@ -3864,6 +3915,12 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                 if parts.len() < 3 {
                     errors.push(format!("Line {line_no}: malformed *CLOAD line '{trimmed}'"));
                 } else {
+                    if parts[2].parse::<f64>().map_or(true, |v| !v.is_finite()) {
+                        errors.push(format!(
+                            "Line {line_no}: *CLOAD has non-finite magnitude '{}'",
+                            parts[2]
+                        ));
+                    }
                     cload_targets.push((line_no, parts[0].to_ascii_uppercase()));
                 }
             }
@@ -4004,8 +4061,37 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
         }
     }
 
+    // Expand *BOUNDARY targets (both explicit node IDs AND NSET members) so *EQUATION vs *BOUNDARY
+    // overconstraints are caught even when SPCs are defined via NSETs (e.g. N_SPINDLE_FIX).
+    let mut constrained_node_dofs: HashSet<(usize, usize)> = HashSet::new();
+    for (line_no, target, dof) in boundary_entries {
+        if let Ok(nid) = target.parse::<usize>() {
+            if !nodes.contains(&nid) {
+                errors.push(format!(
+                    "Line {line_no}: *BOUNDARY references undefined node {nid}"
+                ));
+            } else {
+                constrained_node_dofs.insert((nid, dof));
+            }
+        } else if let Some(members) = nsets.get(&target) {
+            for &nid in members {
+                constrained_node_dofs.insert((nid, dof));
+            }
+        } else {
+            errors.push(format!(
+                "Line {line_no}: *BOUNDARY references undefined NSET '{target}'"
+            ));
+        }
+    }
+
+    let mut seen_eq_dep_dofs: HashSet<(usize, usize)> = HashSet::new();
     for (line_no, dep_nid, dof) in equation_dep_dofs {
-        if boundary_nsets_or_nodes.contains(&(dep_nid.to_string(), dof)) {
+        if !seen_eq_dep_dofs.insert((dep_nid, dof)) {
+            errors.push(format!(
+                "Line {line_no}: duplicate *EQUATION dependent node {dep_nid} DOF {dof}"
+            ));
+        }
+        if constrained_node_dofs.contains(&(dep_nid, dof)) {
             errors.push(format!(
                 "Line {line_no}: *EQUATION dependent node {dep_nid} DOF {dof} conflicts with *BOUNDARY"
             ));
@@ -4019,7 +4105,7 @@ pub fn validate_calculix_inp(deck: &str) -> Vec<String> {
                     "Line {line_no}: *CLOAD references undefined node {nid}"
                 ));
             }
-        } else if !nsets.contains(&tgt) {
+        } else if !nsets.contains_key(&tgt) {
             errors.push(format!(
                 "Line {line_no}: *CLOAD references undefined NSET '{tgt}'"
             ));
@@ -4218,6 +4304,15 @@ pub fn run_calculix_solver_with_context(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+
+    // Remove stale solver output artifacts before spawning `ccx` so a failed/aborted run can
+    // NEVER silently parse and return results from an earlier run of the same job_stem.
+    for ext in ["frd", "dat", "sta", "cvg"] {
+        let stale = work_dir.join(format!("{job_stem}.{ext}"));
+        if stale.is_file() {
+            let _ = std::fs::remove_file(&stale);
+        }
+    }
 
     let t0 = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.clamp(5, 3600));
@@ -5330,9 +5425,11 @@ mod tests {
     fn infer_scan_params_from_example_chuck_assembly_and_run_scan() {
         let asm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/hainbuch_toplus_mini_65_ap140_10000747.hcasm");
-        if !asm_path.exists() {
-            return;
-        }
+        assert!(
+            asm_path.is_file(),
+            "Required example assembly fixture missing at {} — missing fixtures must fail loudly",
+            asm_path.display()
+        );
         let asm = AssemblyDocument::load_from_file(&asm_path).expect("load example hcasm");
         let build = asm.solve_and_build(0.5);
         let (lc, specs) = infer_scan_params_from_assembly(&asm, Some(&build));

@@ -342,12 +342,19 @@ impl TnpRegistry {
         key: &TnpFaceKey,
         policy: TnpResolutionPolicy,
     ) -> TnpResolutionOutcome {
-        if let Some(exact) = self.key_to_face_ids.get(key) {
-            if !exact.is_empty() {
-                if exact.len() == 1 || matches!(policy, TnpResolutionPolicy::AllDescendants) {
-                    return TnpResolutionOutcome::Resolved(exact.clone());
+        // When resolving an original/unsplit key (`split_index == 0`), collect ALL descendants
+        // sharing `(feature_id, role, local_index)` first: because `propagate_operation` reuses
+        // `split_index = 0` for the first split child and assigns `1, 2, ...` to siblings,
+        // returning early from `key_to_face_ids.get(key)` would silently hide split siblings
+        // and defeat both `ExactOne`/`RequireUserSelection` and `AllDescendants`.
+        if key.split_index != 0 {
+            if let Some(exact) = self.key_to_face_ids.get(key) {
+                if !exact.is_empty() {
+                    if exact.len() == 1 || matches!(policy, TnpResolutionPolicy::AllDescendants) {
+                        return TnpResolutionOutcome::Resolved(exact.clone());
+                    }
+                    return TnpResolutionOutcome::AmbiguousSplit(exact.clone());
                 }
-                return TnpResolutionOutcome::AmbiguousSplit(exact.clone());
             }
         }
         let mut splits: Vec<u32> = self
@@ -364,16 +371,12 @@ impl TnpRegistry {
         if splits.is_empty() {
             return TnpResolutionOutcome::Missing;
         }
+        if splits.len() == 1 {
+            return TnpResolutionOutcome::Resolved(splits);
+        }
         match policy {
             TnpResolutionPolicy::AllDescendants => TnpResolutionOutcome::Resolved(splits),
-            TnpResolutionPolicy::ExactOne => {
-                if splits.len() == 1 {
-                    TnpResolutionOutcome::Resolved(splits)
-                } else {
-                    TnpResolutionOutcome::AmbiguousSplit(splits)
-                }
-            }
-            TnpResolutionPolicy::RequireUserSelection => {
+            TnpResolutionPolicy::ExactOne | TnpResolutionPolicy::RequireUserSelection => {
                 TnpResolutionOutcome::AmbiguousSplit(splits)
             }
         }
@@ -396,12 +399,17 @@ impl TnpRegistry {
         key: &TnpEdgeKey,
         policy: TnpResolutionPolicy,
     ) -> TnpResolutionOutcome {
-        if let Some(exact) = self.key_to_edge_ids.get(key) {
-            if !exact.is_empty() {
-                if exact.len() == 1 || matches!(policy, TnpResolutionPolicy::AllDescendants) {
-                    return TnpResolutionOutcome::Resolved(exact.clone());
+        // Same split-sibling invariant as faces: when either adjacent face has `split_index == 0`,
+        // gather all descendant edges matching the parent `(feature_id, role, local_index)` pair
+        // first so split edge segments are never silently dropped or falsely resolved as unique.
+        if key.face_a.split_index != 0 && key.face_b.split_index != 0 {
+            if let Some(exact) = self.key_to_edge_ids.get(key) {
+                if !exact.is_empty() {
+                    if exact.len() == 1 || matches!(policy, TnpResolutionPolicy::AllDescendants) {
+                        return TnpResolutionOutcome::Resolved(exact.clone());
+                    }
+                    return TnpResolutionOutcome::AmbiguousSplit(exact.clone());
                 }
-                return TnpResolutionOutcome::AmbiguousSplit(exact.clone());
             }
         }
         let mut matched: Vec<u32> = self
@@ -422,16 +430,12 @@ impl TnpRegistry {
         if matched.is_empty() {
             return TnpResolutionOutcome::Missing;
         }
+        if matched.len() == 1 {
+            return TnpResolutionOutcome::Resolved(matched);
+        }
         match policy {
             TnpResolutionPolicy::AllDescendants => TnpResolutionOutcome::Resolved(matched),
-            TnpResolutionPolicy::ExactOne => {
-                if matched.len() == 1 {
-                    TnpResolutionOutcome::Resolved(matched)
-                } else {
-                    TnpResolutionOutcome::AmbiguousSplit(matched)
-                }
-            }
-            TnpResolutionPolicy::RequireUserSelection => {
+            TnpResolutionPolicy::ExactOne | TnpResolutionPolicy::RequireUserSelection => {
                 TnpResolutionOutcome::AmbiguousSplit(matched)
             }
         }

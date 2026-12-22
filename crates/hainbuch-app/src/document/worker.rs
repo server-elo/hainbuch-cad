@@ -39,6 +39,15 @@ impl Drop for WorkerThreadGuard {
     }
 }
 
+struct PdmTempGuard(Option<PathBuf>);
+impl Drop for PdmTempGuard {
+    fn drop(&mut self) {
+        if let Some(ref tp) = self.0 {
+            cleanup_pdm_temp_file(tp);
+        }
+    }
+}
+
 #[allow(clippy::enum_variant_names)]
 pub enum BackgroundResult {
     FemAnalysis {
@@ -96,6 +105,9 @@ pub enum BackgroundResult {
         mesh_revision: u64,
         result: Result<VisualDiffState, String>,
     },
+    WorkerAborted {
+        label: String,
+    },
 }
 
 pub struct BackgroundWorker {
@@ -117,6 +129,12 @@ impl Default for BackgroundWorker {
             live_threads: Arc::new(AtomicUsize::new(0)),
             rx: None,
         }
+    }
+}
+
+impl Drop for BackgroundWorker {
+    fn drop(&mut self) {
+        self.cancel_current();
     }
 }
 
@@ -590,14 +608,18 @@ impl BackgroundWorker {
         mass_grams: f64,
         cfg: DrawingDocument,
     ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         let doc_name = doc.name.clone();
         let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("2D-Zeichnung (OCCT HLR)".into());
         self.rx = Some(rx);
+        let thread_guard = WorkerThreadGuard::enter(&threads_arc);
         std::thread::spawn(move || {
-            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let _guard = thread_guard;
             if job_ctx.is_cancelled() {
                 return;
             }
@@ -617,7 +639,7 @@ impl BackgroundWorker {
     }
 
     /// Runs a 3D OCCT boolean revision diff off the UI thread and automatically removes any
-    /// private Git-PDM temporary checkout file once loaded.
+    /// private Git-PDM temporary checkout file via RAII guard (even on worker panic or cancellation).
     #[allow(clippy::too_many_arguments)]
     pub fn submit_visual_3d_diff(
         &mut self,
@@ -629,32 +651,21 @@ impl BackgroundWorker {
         diff_revision: u64,
         cleanup_temp_path: Option<PathBuf>,
     ) -> Result<(), String> {
-        if self.is_busy() && self.active_label.as_deref() != Some("3D-Revisionsvergleich") {
-            if let Some(ref tp) = cleanup_temp_path {
-                cleanup_pdm_temp_file(tp);
-            }
+        let temp_guard = PdmTempGuard(cleanup_temp_path);
+        if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
-        let solid_copy = match current_solid.deep_copy() {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(ref tp) = cleanup_temp_path {
-                    cleanup_pdm_temp_file(tp);
-                }
-                return Err(e.to_string());
-            }
-        };
+        let solid_copy = current_solid.deep_copy().map_err(|e| e.to_string())?;
         let doc_name = current_doc.name.clone();
         let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("3D-Revisionsvergleich".into());
         self.rx = Some(rx);
+        let thread_guard = WorkerThreadGuard::enter(&threads_arc);
         std::thread::spawn(move || {
-            let _guard = WorkerThreadGuard::enter(&threads_arc);
+            let _guard = thread_guard;
+            let _pdm_guard = temp_guard;
             if job_ctx.is_cancelled() {
-                if let Some(ref tp) = cleanup_temp_path {
-                    cleanup_pdm_temp_file(tp);
-                }
                 return;
             }
             let result = compute_visual_3d_diff_with_solid(
@@ -664,9 +675,6 @@ impl BackgroundWorker {
                 baseline_label,
                 diff_revision,
             );
-            if let Some(ref tp) = cleanup_temp_path {
-                cleanup_pdm_temp_file(tp);
-            }
             if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
@@ -707,10 +715,21 @@ impl BackgroundWorker {
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
+                let was_cancelled = self
+                    .active_job
+                    .as_ref()
+                    .is_some_and(JobContext::is_cancelled);
+                let label = self
+                    .active_label
+                    .take()
+                    .unwrap_or_else(|| "Hintergrund-Job".into());
                 self.rx = None;
-                self.active_label = None;
                 self.active_job = None;
-                None
+                if was_cancelled {
+                    None
+                } else {
+                    Some(BackgroundResult::WorkerAborted { label })
+                }
             }
         }
     }
