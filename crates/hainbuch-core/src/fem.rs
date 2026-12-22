@@ -4845,6 +4845,11 @@ pub struct AdaptiveConvergenceConfig {
     /// reporting `ConvergenceVerdict::Converged` (default `true`; prevents premature 2-grid PASS).
     #[serde(default = "default_true_adaptive")]
     pub require_3grid_richardson: bool,
+    /// Require at least 4 refined meshes with a passed non-circular independent 4th-grid check
+    /// (`fourth_grid_verified == Some(true)`) before reporting `ConvergenceVerdict::Converged`.
+    /// Note: even when `false`, an explicit failed 4-grid check (`Some(false)`) ALWAYS blocks `Converged`!
+    #[serde(default)]
+    pub require_4grid_verification: bool,
     /// Optional explicit upper bound on 3-grid fine-mesh displacement GCI (%).
     /// When `None`, defaults tightly to `(2.0 * target_disp_rel_pct).max(0.5)` (no 10% floor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4870,11 +4875,30 @@ impl Default for AdaptiveConvergenceConfig {
             target_energy_rel_pct: 3.0,
             target_stress_rel_pct: 5.0,
             require_3grid_richardson: true,
+            require_4grid_verification: false,
             max_gci_disp_pct: None,
             max_gci_energy_pct: None,
             probe_points_mm: Vec::new(),
         }
     }
+}
+
+/// Explicit discretization verification maturity tier distinguishing pure step-delta numerical
+/// convergence from verified 3-grid Richardson GCI and independent 4-grid verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FemVerificationLevel {
+    /// Not converged, failed, cancelled, or blocked by GCI / 4-grid / probe / singularity gates.
+    #[default]
+    Unverified,
+    /// Step-to-step displacement/energy/stress deltas met targets without Richardson GCI proof.
+    NumericalConvergence,
+    /// 3-grid non-uniform Richardson/GCI verified within configured GCI limits.
+    ThreeGridVerified,
+    /// Non-circular independent 4th-grid verification confirmed the 3-grid Richardson limit.
+    FourGridVerified,
+    /// Cross-validated against an independent analytical or external solver benchmark.
+    IndependentlyValidated,
 }
 
 /// Engineering release verdict returned by [`run_adaptive_mesh_convergence`].
@@ -4991,6 +5015,8 @@ pub struct AdaptiveConvergenceStep {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveConvergenceReport {
     pub verdict: ConvergenceVerdict,
+    #[serde(default)]
+    pub verification_level: FemVerificationLevel,
     pub steps: Vec<AdaptiveConvergenceStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_result: Option<FemResult>,
@@ -5587,6 +5613,7 @@ pub fn run_adaptive_mesh_convergence(
         if let Err(je) = ctx.check() {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
+                verification_level: FemVerificationLevel::Unverified,
                 discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result,
@@ -5622,6 +5649,7 @@ pub fn run_adaptive_mesh_convergence(
         if res.status == FemStatus::Cancelled {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
+                verification_level: FemVerificationLevel::Unverified,
                 discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result,
@@ -5638,6 +5666,7 @@ pub fn run_adaptive_mesh_convergence(
             warnings.extend(res.errors.clone());
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Failed,
+                verification_level: FemVerificationLevel::Unverified,
                 discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result: Some(res),
@@ -5727,6 +5756,7 @@ pub fn run_adaptive_mesh_convergence(
             ctx.set_progress(1.0);
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::NotVerified,
+                verification_level: FemVerificationLevel::Unverified,
                 discretization_estimate: compute_richardson_gci(&steps, base_cfg.mesher),
                 steps,
                 final_result,
@@ -5782,6 +5812,8 @@ pub fn run_adaptive_mesh_convergence(
                 let disc = compute_richardson_gci(&steps, base_cfg.mesher);
                 // P0 guard: when 3-grid Richardson verification is required (default), NEVER emit
                 // `ConvergenceVerdict::Converged` after only 2 grids or when `disc` is `None`!
+                // Likewise, when `require_4grid_verification` is enabled, require >= 4 grids with
+                // `fourth_grid_verified == Some(true)`.
                 if adaptive_cfg.require_3grid_richardson && (steps.len() < 3 || disc.is_none()) {
                     if steps.len() >= 3 {
                         warnings.push(
@@ -5790,6 +5822,19 @@ pub fn run_adaptive_mesh_convergence(
                         );
                     }
                     // Continue refining to at least a 3rd grid so Richardson/GCI can be verified.
+                } else if adaptive_cfg.require_4grid_verification
+                    && (steps.len() < 4
+                        || disc
+                            .as_ref()
+                            .is_none_or(|g| g.fourth_grid_verified != Some(true)))
+                {
+                    if steps.len() >= 4 {
+                        warnings.push(
+                            "Verpflichtende unabhaengige 4-Netz-Pruefung nicht bestanden (fourth_grid_verified != true) — kein Konvergenz-PASS."
+                                .into(),
+                        );
+                    }
+                    // Continue refining to obtain verified 4th grid.
                 } else {
                     let max_gci_disp = adaptive_cfg
                         .max_gci_disp_pct
@@ -5822,8 +5867,20 @@ pub fn run_adaptive_mesh_convergence(
                             || g.gci_disp_fine_pct > max_gci_disp
                             || g.gci_energy_fine_pct > max_gci_energy
                     });
-                    if unverified_or_non_convergent_3grid || excessive_gci_3grid {
-                        if disc.as_ref().is_some_and(|g| {
+                    // P0 guard: even when `require_4grid_verification == false`, an explicitly
+                    // FAILED 4th-grid verification (`Some(false)`) MUST ALWAYS block `Converged`!
+                    let failed_4grid = disc
+                        .as_ref()
+                        .is_some_and(|g| g.fourth_grid_verified == Some(false));
+                    if unverified_or_non_convergent_3grid || excessive_gci_3grid || failed_4grid {
+                        if failed_4grid {
+                            warnings.push(format!(
+                                "Unabhaengige 4-Netz-Pruefung fehlgeschlagen (4.-Netz-Abweichung {:.2}% ausserhalb der 3-Netz-Richardson-Vorhersage) — Konvergenz-PASS blockiert.",
+                                disc.as_ref()
+                                    .and_then(|g| g.fourth_grid_relative_error_pct)
+                                    .unwrap_or(f64::NAN)
+                            ));
+                        } else if disc.as_ref().is_some_and(|g| {
                             g.disp_status == GciConvergenceStatus::StationaryUnverified
                                 || g.energy_status == GciConvergenceStatus::StationaryUnverified
                         }) {
@@ -5850,6 +5907,16 @@ pub fn run_adaptive_mesh_convergence(
                             );
                         }
                     } else {
+                        let verification_level = if disc
+                            .as_ref()
+                            .is_some_and(|g| g.fourth_grid_verified == Some(true))
+                        {
+                            FemVerificationLevel::FourGridVerified
+                        } else if disc.is_some() {
+                            FemVerificationLevel::ThreeGridVerified
+                        } else {
+                            FemVerificationLevel::NumericalConvergence
+                        };
                         let gci_suffix = disc
                             .as_ref()
                             .map(|g| {
@@ -5865,8 +5932,9 @@ pub fn run_adaptive_mesh_convergence(
                         ctx.set_progress(1.0);
                         return AdaptiveConvergenceReport {
                             verdict: ConvergenceVerdict::Converged,
+                            verification_level,
                             summary_de: format!(
-                                "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
+                                "Konvergiert ({verification_level:?}) nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
                                 steps.len(),
                                 last.grid_resolution,
                                 last.num_elements
@@ -5896,6 +5964,7 @@ pub fn run_adaptive_mesh_convergence(
                     ctx.set_progress(1.0);
                     return AdaptiveConvergenceReport {
                         verdict: ConvergenceVerdict::StressSingularityDetected,
+                        verification_level: FemVerificationLevel::Unverified,
                         summary_de: format!(
                             "Globale Steifigkeit konvergiert (dU={dd:.2}%, dE={ed:.2}%), aber lokale Spannungssingularitaet erkannt ({s0:.1} -> {s1:.1} -> {s2:.1} MPa)."
                         ),
@@ -5932,6 +6001,7 @@ pub fn run_adaptive_mesh_convergence(
     };
     AdaptiveConvergenceReport {
         verdict: ConvergenceVerdict::BudgetExhausted,
+        verification_level: FemVerificationLevel::Unverified,
         discretization_estimate: disc,
         steps,
         final_result,

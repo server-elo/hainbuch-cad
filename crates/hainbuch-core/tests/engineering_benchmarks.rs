@@ -7715,3 +7715,179 @@ fn bench42_v17_6_core_hardening_sparse_solver_branch_policy_and_quality_lab() {
         assert_eq!(est.fourth_grid_verified, Some(true));
     }
 }
+
+/// Bench 43 — V17.7 Geometry & Numerical Excellence Release Gate:
+/// 1) Assembly exact local DOFs (`rem > 64` never false `FullyConstrained`) + bounded worker pool (`<= 16`),
+/// 2) TNP fail-closed deleted-edge guard (`Missing`) & dimensionless scale-invariant fingerprints,
+/// 3) FEM strict 4-grid convergence gate & explicit `FemVerificationLevel`,
+/// 4) Sketch `ExploreAlternatives` original-branch flip tracking & orthogonal Sparse Givens QR,
+/// 5) Exact OCCT G0/G1/G2 surface continuity audit & zero-copy `rebuild_shared_mesh`.
+#[test]
+fn bench43_v17_7_geometry_and_numerical_excellence() {
+    use hainbuch_core::assembly::{AssemblyDocument, ComponentDofStatus, MateAxis, MateKind};
+    use hainbuch_core::fem::{
+        run_adaptive_mesh_convergence, AdaptiveConvergenceConfig, BoundarySide, ConvergenceVerdict,
+        FemConfig, FemMesherKind, FemVerificationLevel,
+    };
+    use hainbuch_core::tnp::{
+        TnpEdgeKey, TnpFaceKey, TnpRegistry, TnpResolutionOutcome, TnpResolutionPolicy, TnpRole,
+    };
+    use hainbuch_core::{PartDocument, RebuildCache};
+    use hainbuch_kernel::BrepSolid;
+    use hainbuch_sketch::{BranchPolicy, Sketch2D, SketchConstraint};
+    use std::sync::Arc;
+
+    // Gate 1: Large-nullspace assembly DOF safety + bounded worker pool
+    {
+        let mut asm = AssemblyDocument::empty("Bench43_Asm");
+        let dummy = PartDocument::empty("P");
+        let mut ids = Vec::new();
+        for i in 0..22usize {
+            ids.push(asm.add_part_component(
+                format!("C{i}"),
+                "C",
+                dummy.clone(),
+                [i as f64 * 10.0, 0.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7, 0.7, 0.7],
+            ));
+        }
+        for i in 0..21usize {
+            asm.add_mate(
+                format!("D{i}"),
+                ids[i],
+                ids[i + 1],
+                MateKind::Distance {
+                    axis: MateAxis::X,
+                    distance_mm: 10.0,
+                },
+            );
+        }
+        let s = asm.solve_kinematics_summary();
+        assert!(s.used_sparse_qr && s.total_remaining_dof > 64 && s.worker_threads_used <= 16);
+        assert!(ids
+            .iter()
+            .all(|cid| s.dof_status.get(cid) == Some(&ComponentDofStatus::Unverified)));
+    }
+
+    // Gate 2: TNP fail-closed deleted-edge guard
+    {
+        let mut reg = TnpRegistry::new();
+        let fa = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 0,
+        };
+        let fb = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::Side,
+            local_index: 0,
+            split_index: 0,
+        };
+        reg.key_to_face_ids.insert(fa.clone(), vec![1]);
+        reg.key_to_face_ids.insert(fb.clone(), vec![2]);
+        reg.key_to_edge_ids
+            .insert(TnpEdgeKey::canonical(fa.clone(), fb.clone(), 0), vec![1]);
+        assert_eq!(
+            reg.resolve_edge_with_policy(
+                &TnpEdgeKey::canonical(fa, fb, 1),
+                TnpResolutionPolicy::ExactOne
+            ),
+            TnpResolutionOutcome::Missing
+        );
+    }
+
+    // Gate 3: FEM 4-grid enforcement & FemVerificationLevel
+    {
+        use hainbuch_core::job::JobContext;
+        let bar = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0; 3]).unwrap();
+        let m = bar.tessellate(0.5, 0.35);
+        let mp = bar.mass_properties();
+        let cfg = FemConfig {
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -500.0, 0.0],
+            grid_resolution: 4,
+            mesher: FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        };
+        let job = JobContext::default();
+        let rep4 = run_adaptive_mesh_convergence(
+            &bar,
+            &m,
+            &mp,
+            &cfg,
+            &AdaptiveConvergenceConfig {
+                start_resolution: 4,
+                max_resolution: 16,
+                resolution_step: 4,
+                target_disp_rel_pct: 10.0,
+                target_energy_rel_pct: 10.0,
+                target_stress_rel_pct: 25.0,
+                require_3grid_richardson: true,
+                require_4grid_verification: true,
+                max_gci_disp_pct: Some(15.0),
+                max_gci_energy_pct: Some(15.0),
+                ..AdaptiveConvergenceConfig::default()
+            },
+            None,
+            &job,
+        );
+        assert_eq!(rep4.verdict, ConvergenceVerdict::Converged);
+        assert_eq!(
+            rep4.verification_level,
+            FemVerificationLevel::FourGridVerified
+        );
+    }
+
+    // Gate 4: Sketch ExploreAlternatives original-branch flip tracking
+    {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(40.0, 0.0, true);
+        let p2 = sk.add_point(20.0, 30.0, false);
+        sk.add_line(p0, p1, false);
+        sk.add_line(p1, p2, false);
+        sk.add_line(p2, p0, false);
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p0,
+            b: p2,
+            value: 36.055_512_754_639_89,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 36.055_512_754_639_89,
+        });
+        sk.add_constraint(SketchConstraint::VerticalDistance {
+            id: 0,
+            a: p0,
+            b: p2,
+            value: -30.0,
+        });
+        let rep = sk
+            .solve_with_policy(BranchPolicy::ExploreAlternatives)
+            .expect("ExploreAlternatives forced flip");
+        assert!(!rep.branch_preserved && rep.branch_flips_detected >= 1);
+    }
+
+    // Gate 5: OCCT G0/G1/G2 continuity audit & zero-copy `rebuild_shared_mesh`
+    {
+        let bx = BrepSolid::make_box([30.0, 30.0, 20.0], [0.0; 3]).unwrap();
+        let m = bx.tessellate(0.5, 0.35);
+        let fil = bx.fillet(&[m.edges[0].id], 3.0).unwrap();
+        let c = fil.audit_surface_continuity();
+        assert_eq!(c.g1_edge_count, 2);
+        assert!(c.max_g1_angle_deg < 0.25 && c.max_edge_tol_mm < 1e-3);
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let mut cache = RebuildCache::default();
+        let a1 = doc.rebuild_shared_mesh(&mut cache, 0.25).unwrap();
+        let a2 = doc.rebuild_shared_mesh(&mut cache, 0.25).unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2));
+    }
+}

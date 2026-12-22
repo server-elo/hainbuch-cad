@@ -1987,7 +1987,7 @@ impl PartDocument {
     }
 
     pub fn rebuild(&self, linear_deflection: f64) -> RebuildOutput {
-        self.rebuild_impl(None, linear_deflection)
+        self.rebuild_impl(None, linear_deflection, true)
     }
 
     /// Evaluates the feature tree incrementally using a prefix `RebuildCache`.
@@ -1996,13 +1996,64 @@ impl PartDocument {
         cache: &mut RebuildCache,
         linear_deflection: f64,
     ) -> RebuildOutput {
-        self.rebuild_impl(Some(cache), linear_deflection)
+        self.rebuild_impl(Some(cache), linear_deflection, true)
+    }
+
+    /// Evaluates the feature tree and returns a zero-copy shared `Arc<RenderMesh>` directly from
+    /// Cache 2.0. On an exact warm cache hit this bypasses both OCCT `EvalState` cloning and
+    /// `RenderMesh` vertex/index cloning (`O(1)` atomic refcount bump); on a cold build it
+    /// tessellates once and shares the `Arc` without cloning vertex buffers.
+    pub fn rebuild_shared_mesh(
+        &self,
+        cache: &mut RebuildCache,
+        linear_deflection: f64,
+    ) -> Option<std::sync::Arc<RenderMesh>> {
+        let deflection_bits = linear_deflection.to_bits();
+        if let Some(fa) = cache.final_artifacts.as_ref() {
+            if fa.deflection_bits == deflection_bits {
+                let (resolved_parameters, _) = resolve_parameters(&self.parameters);
+                let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
+                    self.features.clone()
+                } else {
+                    let mut cloned = self.features.clone();
+                    for b in &self.parameter_bindings {
+                        if let Ok(val) = eval_expression(&b.expr, &resolved_parameters) {
+                            if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
+                                let _ = apply_feature_field(&mut node.kind, &b.field, val);
+                            }
+                        }
+                    }
+                    cloned
+                };
+                let limit = self
+                    .rollback_count
+                    .unwrap_or(eval_features.len())
+                    .min(eval_features.len());
+                let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+                for feat in &eval_features[..limit] {
+                    prev_hash = prev_hash.and_then(|ph| {
+                        compute_feature_chain_hash(
+                            ph,
+                            feat,
+                            self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                            self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        )
+                    });
+                }
+                if limit > 0 && prev_hash == Some(fa.chain_hash) {
+                    return Some(std::sync::Arc::clone(&fa.mesh));
+                }
+            }
+        }
+        self.rebuild_impl(Some(cache), linear_deflection, false)
+            .mesh_arc
     }
 
     fn rebuild_impl(
         &self,
         mut cache: Option<&mut RebuildCache>,
         linear_deflection: f64,
+        materialize_owned_mesh: bool,
     ) -> RebuildOutput {
         let t0 = Instant::now();
         let dag = DependencyGraph::build_with_tnp(
@@ -2280,14 +2331,22 @@ impl PartDocument {
 
         let (mesh_arc_opt, mesh, mass_props, geometry_audit) =
             if let Some((m_arc, mp, ga)) = cached_hit {
-                let m_clone = (*m_arc).clone();
-                (Some(m_arc), m_clone, mp, ga)
+                let m_owned = if materialize_owned_mesh {
+                    (*m_arc).clone()
+                } else {
+                    RenderMesh::default()
+                };
+                (Some(m_arc), m_owned, mp, ga)
             } else if let Some(ref solid) = state.current_solid {
                 let m_raw = solid.tessellate(linear_deflection, 0.25);
                 let mp = solid.mass_properties();
                 let ga = Some(solid.validate_geometry_report());
                 let m_arc = std::sync::Arc::new(m_raw);
-                let m_clone = (*m_arc).clone();
+                let m_owned = if materialize_owned_mesh {
+                    (*m_arc).clone()
+                } else {
+                    RenderMesh::default()
+                };
                 if let (Some(c), Some(fin_ch)) = (cache, final_chain_hash) {
                     let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
                     c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
@@ -2302,7 +2361,7 @@ impl PartDocument {
                     });
                     c.enforce_memory_budget();
                 }
-                (Some(m_arc), m_clone, mp, ga)
+                (Some(m_arc), m_owned, mp, ga)
             } else {
                 if let Some(c) = cache {
                     c.final_artifacts = None;

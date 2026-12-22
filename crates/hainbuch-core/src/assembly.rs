@@ -436,6 +436,9 @@ pub enum ComponentDofStatus {
     Fixed,
     FullyConstrained,
     UnderConstrained(u8),
+    /// Component depends on free nullspace coordinates in a large coupled cluster (`rem > 64`),
+    /// so it is guaranteed NOT fixed, but exact local DOF projection exceeded the sparse basis cap.
+    Unverified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1296,6 +1299,7 @@ struct SolvedKinematics {
     mate_residual_mm: f64,
     mate_angular_residual_deg: f64,
     cluster_count: usize,
+    worker_threads_used: usize,
     used_sparse_ldlt: bool,
     used_sparse_qr: bool,
 }
@@ -1308,6 +1312,7 @@ pub struct AssemblyKinematicsSummary {
     pub mate_residual_mm: f64,
     pub mate_angular_residual_deg: f64,
     pub cluster_count: usize,
+    pub worker_threads_used: usize,
     pub used_sparse_ldlt: bool,
     pub used_sparse_qr: bool,
     pub mate_diagnostics: Vec<MateDiagnostic>,
@@ -2332,6 +2337,7 @@ impl AssemblyDocument {
             mate_residual_mm: solved.mate_residual_mm,
             mate_angular_residual_deg: solved.mate_angular_residual_deg,
             cluster_count: solved.cluster_count,
+            worker_threads_used: solved.worker_threads_used,
             used_sparse_ldlt: solved.used_sparse_ldlt,
             used_sparse_qr: solved.used_sparse_qr,
             mate_diagnostics: solved.mate_diagnostics,
@@ -3012,7 +3018,7 @@ impl AssemblyDocument {
                 let rem = n_vars.saturating_sub(rk);
                 let mut d_status = HashMap::with_capacity(n_free_cl);
                 let small_nb = if rem > 0 {
-                    qr.nullspace_basis_if_small(24)
+                    qr.nullspace_basis_if_small(64)
                 } else {
                     None
                 };
@@ -3038,14 +3044,17 @@ impl AssemblyDocument {
                         d_status.insert(cid, st);
                     }
                 } else {
+                    // Exact O(nnz(R)) reverse dependency propagation through upper-triangular R:
+                    // a coordinate is fixed ONLY if no free variable reaches it via back-substitution.
+                    // Any component coupled to >= 1 movable coordinate when rem > 64 is honestly
+                    // classified as `Unverified` (NEVER false `FullyConstrained`!).
+                    let movable = qr.movable_coordinates();
                     for (k, &cid) in free_ids.iter().enumerate() {
-                        let free_cols_in_comp =
-                            (0..6).filter(|&r| qr.rows[6 * k + r].is_empty()).count();
-                        let cd = free_cols_in_comp.min(rem).min(6);
-                        let st = if cd == 0 {
+                        let any_movable = (0..6).any(|r| movable[6 * k + r]);
+                        let st = if !any_movable {
                             ComponentDofStatus::FullyConstrained
                         } else {
-                            ComponentDofStatus::UnderConstrained(cd as u8)
+                            ComponentDofStatus::Unverified
                         };
                         d_status.insert(cid, st);
                     }
@@ -3070,20 +3079,53 @@ impl AssemblyDocument {
             }
         };
 
-        let cluster_outputs: Vec<ClusterOutput> = if clusters.len() >= 4 {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = clusters
-                    .iter()
-                    .map(|cl| s.spawn(|| solve_one_cluster(cl)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("kinematic cluster solver thread"))
-                    .collect()
-            })
-        } else {
-            clusters.iter().map(&solve_one_cluster).collect()
-        };
+        // Bounded work-stealing worker pool capped at min(available_parallelism, 16, clusters.len()):
+        // eliminates unbounded OS thread creation on large assemblies with hundreds/thousands of clusters.
+        let (cluster_outputs, worker_threads_used): (Vec<ClusterOutput>, usize) =
+            if clusters.len() >= 4 {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 16)
+                    .min(clusters.len());
+                let next_idx = AtomicUsize::new(0);
+                let chunks: Vec<Vec<(usize, ClusterOutput)>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..n_workers)
+                        .map(|_| {
+                            let next_ref = &next_idx;
+                            let clusters_ref = &clusters;
+                            let solve_ref = &solve_one_cluster;
+                            s.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= clusters_ref.len() {
+                                        break;
+                                    }
+                                    local.push((idx, solve_ref(&clusters_ref[idx])));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("kinematic cluster worker thread"))
+                        .collect()
+                });
+                let mut ordered: Vec<Option<ClusterOutput>> =
+                    (0..clusters.len()).map(|_| None).collect();
+                for chunk in chunks {
+                    for (idx, out) in chunk {
+                        ordered[idx] = Some(out);
+                    }
+                }
+                let outputs: Vec<ClusterOutput> = ordered.into_iter().flatten().collect();
+                (outputs, n_workers)
+            } else {
+                (clusters.iter().map(&solve_one_cluster).collect(), 1)
+            };
 
         let cluster_count = clusters.len();
         let mut total_remaining_dof = unmated_free_dof;
@@ -3227,17 +3269,24 @@ impl AssemblyDocument {
                             coupled_sub_dof += dense_rank(sub, rows, d_null, 1e-6);
                         }
                     }
+                    let mut any_child_unverified = false;
                     for cid in child_ids {
                         if !unmated_free_ids.contains(cid) && !accounted.contains(cid) {
-                            if let Some(ComponentDofStatus::UnderConstrained(d)) =
-                                dof_status.get(cid)
-                            {
-                                coupled_sub_dof += *d as usize;
+                            match dof_status.get(cid) {
+                                Some(ComponentDofStatus::UnderConstrained(d)) => {
+                                    coupled_sub_dof += *d as usize;
+                                }
+                                Some(ComponentDofStatus::Unverified) => {
+                                    any_child_unverified = true;
+                                }
+                                _ => {}
                             }
                         }
                     }
                     let sub_dof = coupled_sub_dof + unmated_child_dof;
-                    if sub_dof == 0 {
+                    if sub_dof == 0 && any_child_unverified {
+                        ComponentDofStatus::Unverified
+                    } else if sub_dof == 0 {
                         ComponentDofStatus::FullyConstrained
                     } else {
                         ComponentDofStatus::UnderConstrained(sub_dof.min(255) as u8)
@@ -3264,6 +3313,7 @@ impl AssemblyDocument {
             mate_residual_mm,
             mate_angular_residual_deg,
             cluster_count,
+            worker_threads_used,
             used_sparse_ldlt,
             used_sparse_qr,
         }
@@ -8391,6 +8441,26 @@ impl SparseGivensQr {
             row = new_x;
         }
         false
+    }
+
+    /// Exact `O(nnz(R))` reverse dependency propagation through upper-triangular `R`.
+    /// Marks every coordinate `col` that is either a free column (`rows[col].is_empty()`) or
+    /// depends transitively on a free column during back-substitution (`R[col, c] != 0` for `c > col`
+    /// with `movable[c] == true`). Any coordinate with `movable[col] == false` is mathematically
+    /// proven identically zero across the entire nullspace `ker(R)`.
+    fn movable_coordinates(&self) -> Vec<bool> {
+        let mut movable = vec![false; self.n_cols];
+        for col in (0..self.n_cols).rev() {
+            if self.rows[col].is_empty()
+                || self.rows[col]
+                    .iter()
+                    .skip(1)
+                    .any(|&(c, v)| v.abs() > 1e-12 && movable[c])
+            {
+                movable[col] = true;
+            }
+        }
+        movable
     }
 
     fn nullspace_basis_if_small(&self, max_dim: usize) -> Option<Vec<Vec<f64>>> {

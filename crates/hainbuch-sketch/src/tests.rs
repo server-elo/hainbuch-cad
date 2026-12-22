@@ -3339,3 +3339,112 @@ fn v17_6_sparse_1000_constraint_coupled_sketch_solves_accurately_and_fast() {
         "1,000-constraint coupled sketch took {elapsed_ms:.1} ms (limit {max_budget_ms:.0} ms)"
     );
 }
+
+#[test]
+fn v17_7_explore_alternatives_reports_flips_vs_original_and_sparse_qr_matches_dense() {
+    // Part A: ExploreAlternatives must compare every alternative branch against the ORIGINAL
+    // unmodified sketch (NOT against the reflected starting point).
+    let mut sk = Sketch2D::new();
+    let p0 = sk.add_point(0.0, 0.0, true);
+    let p1 = sk.add_point(40.0, 0.0, true);
+    let p2 = sk.add_point(20.0, 30.0, false); // Original CCW triangle (y > 0)
+    sk.add_line(p0, p1, false);
+    sk.add_line(p1, p2, false);
+    sk.add_line(p2, p0, false);
+    sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: p0,
+        b: p2,
+        value: 36.055_512_754_639_89,
+    });
+    sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: p1,
+        b: p2,
+        value: 36.055_512_754_639_89,
+    });
+
+    // Construct the exact reflected (flipped) solution manually and verify count_branch_flips_vs
+    // flags it relative to the original CCW triangle.
+    let mut sk_flipped = sk.clone();
+    for e in &mut sk_flipped.entities {
+        if let SketchEntity::Point { id, y, .. } = e {
+            if *id == p2 {
+                *y = -30.0;
+            }
+        }
+    }
+    let rep_flipped = sk_flipped.solve();
+    assert_eq!(rep_flipped.status, SolveStatus::FullyDefined);
+    assert!(
+        sk.count_branch_flips_vs(&sk_flipped) >= 1,
+        "Reflected triangle MUST register >= 1 branch flip vs original CCW triangle"
+    );
+    assert_eq!(
+        sk.count_branch_flips_vs(&sk),
+        0,
+        "Unmodified original triangle must have 0 branch flips vs itself"
+    );
+
+    // Verify solve_with_policy(ExploreAlternatives) preserves the original unflipped branch
+    // when available AND when forced onto a reflected branch reports branch_preserved == false.
+    let mut sk_pol = sk.clone();
+    let rep_pol = sk_pol
+        .solve_with_policy(BranchPolicy::ExploreAlternatives)
+        .expect("ExploreAlternatives must succeed");
+    assert!(rep_pol.branch_preserved);
+    assert_eq!(rep_pol.branch_flips_detected, 0);
+
+    // Construct a sketch whose ONLY consistent branch is flipped (y < 0 via VerticalDistance = -30
+    // while starting at y = +30): ExploreAlternatives must find it AND still report
+    // branch_flips_detected >= 1, branch_preserved == false vs the original y > 0 geometry!
+    let mut sk_forced_flip = sk.clone();
+    sk_forced_flip.add_constraint(SketchConstraint::VerticalDistance {
+        id: 0,
+        a: p0,
+        b: p2,
+        value: -30.0,
+    });
+    let orig_forced = sk_forced_flip.clone();
+    let rep_forced = sk_forced_flip
+        .solve_with_policy(BranchPolicy::ExploreAlternatives)
+        .expect("ExploreAlternatives must converge to the forced flipped branch");
+    assert!(
+        !rep_forced.branch_preserved && rep_forced.branch_flips_detected >= 1,
+        "Reflected alternative MUST be flagged as flipped vs original: {:?}",
+        rep_forced
+    );
+    assert!(orig_forced.count_branch_flips_vs(&sk_forced_flip) >= 1);
+
+    // Part B: Direct differential comparison between Row-Sparse Givens QR (`solve_damped_sparse_qr`)
+    // and dense Householder QR (`solve_damped_dense_qr`) on an ill-conditioned 100-variable system
+    // (kappa(J) ~ 1e5, where normal equations J^T J would square to kappa ~ 1e10).
+    let nc = 100usize;
+    let mut jac_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(nc);
+    let mut r_vec = Vec::with_capacity(nc);
+    for i in 0..nc {
+        let scale = if i % 2 == 0 { 1.0 } else { 1e-5 };
+        if i == 0 {
+            jac_rows.push(vec![(0, scale)]);
+        } else {
+            jac_rows.push(vec![(i - 1, -scale), (i, scale)]);
+        }
+        r_vec.push(((i as f64) * 0.37).sin() * scale);
+    }
+    let lambda = 1e-10;
+    let dx_sparse =
+        solve_damped_sparse_qr(nc, &jac_rows, &r_vec, lambda).expect("sparse Givens QR must solve");
+    let dx_dense =
+        solve_damped_dense_qr(nc, nc, &jac_rows, &r_vec, lambda).expect("dense Householder QR");
+    assert_eq!(dx_sparse.len(), nc);
+    assert_eq!(dx_dense.len(), nc);
+    let max_diff = dx_sparse
+        .iter()
+        .zip(dx_dense.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < 1e-9,
+        "Row-sparse Givens QR diverged from dense Householder QR on ill-conditioned 100-var system: max_diff={max_diff:e}"
+    );
+}

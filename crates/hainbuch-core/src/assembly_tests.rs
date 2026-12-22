@@ -2950,3 +2950,101 @@ fn v17_6_sparse_assembly_solver_1000_mated_parts_and_bvh_broadphase_exactness() 
         "Hierarchical AABB BVH broad-phase must match O(N^2) brute-force exactly"
     );
 }
+
+#[test]
+fn v17_7_large_nullspace_coupled_movable_never_false_fully_constrained_and_bounded_pool() {
+    // 1. P0 Counterexample: Single coupled cluster with n_vars = 25*6 = 150 (> 120 -> SparseGivensQr)
+    //    and rem > 64 free DOFs (exceeds nullspace_basis_if_small(64) cap):
+    //    - 25 components connected in one chain by 24 Distance(X) mates (each removes 1 DOF, leaving
+    //      5 DOFs/link => 150 - 24 = 126 remaining DOFs > 64!).
+    //    - Plus a rigid link `A --Rigid-- B` at the start of the ungrounded chain: `A`'s columns are
+    //      pivot columns in R depending on free columns of `B` (exactly the x_A - x_B = 0 failure mode!).
+    //    - Neither A nor B may EVER be misclassified as `FullyConstrained`!
+    let mut asm = AssemblyDocument::empty("V17_7_LargeNullspaceDof");
+    let dummy = PartDocument::empty("Link");
+    let mut ids = Vec::with_capacity(26);
+    for i in 0..26usize {
+        ids.push(asm.add_part_component(
+            format!("Free_{i}"),
+            "FL",
+            dummy.clone(),
+            [i as f64 * 12.0 + 0.3, 0.1, 0.0],
+            [0.0; 3],
+            false, // NONE fixed -> entire coupled chain floats!
+            [0.6, 0.65, 0.7],
+        ));
+    }
+    // Pivot-coupled pair A (ids[0]) --Rigid-- B (ids[1]) at start of the floating chain
+    asm.add_mate(
+        "Rigid_AB",
+        ids[0],
+        ids[1],
+        MateKind::Rigid {
+            offset_mm: [12.0, 0.0, 0.0],
+        },
+    );
+    for i in 1..25usize {
+        asm.add_mate(
+            format!("Dist_{i}"),
+            ids[i],
+            ids[i + 1],
+            MateKind::Distance {
+                axis: MateAxis::X,
+                distance_mm: 12.0,
+            },
+        );
+    }
+    let kin = asm.solve_kinematics_summary();
+    assert!(kin.used_sparse_qr);
+    assert!(
+        kin.total_remaining_dof > 64,
+        "Test must exercise large nullspace rem > 64, got {}",
+        kin.total_remaining_dof
+    );
+    for &cid in &ids {
+        assert_ne!(
+            kin.dof_status.get(&cid),
+            Some(&ComponentDofStatus::FullyConstrained),
+            "P0 VIOLATION: ungrounded movable component #{cid} was falsely marked FullyConstrained!"
+        );
+    }
+
+    // 2. P1 Bounded Worker Pool: 64 independent clusters must NEVER spawn 64 OS threads (<= 16 workers!)
+    let mut many = AssemblyDocument::empty("V17_7_BoundedPool");
+    for cl in 0..64usize {
+        let a = many.add_part_component(
+            format!("A_{cl}"),
+            "A",
+            dummy.clone(),
+            [cl as f64 * 20.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let b = many.add_part_component(
+            format!("B_{cl}"),
+            "B",
+            dummy.clone(),
+            [cl as f64 * 20.0 + 10.5, 0.2, 0.0],
+            [0.0; 3],
+            false,
+            [0.7; 3],
+        );
+        many.add_mate(
+            format!("R_{cl}"),
+            a,
+            b,
+            MateKind::Rigid {
+                offset_mm: [10.0, 0.0, 0.0],
+            },
+        );
+    }
+    let many_kin = many.solve_kinematics_summary();
+    assert_eq!(many_kin.cluster_count, 64);
+    assert!(
+        many_kin.worker_threads_used >= 1 && many_kin.worker_threads_used <= 16,
+        "Bounded worker pool must cap threads <= 16, got {}",
+        many_kin.worker_threads_used
+    );
+    assert!(many_kin.mate_residual_mm < 1e-5);
+}

@@ -214,6 +214,21 @@ mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    struct SurfaceContinuityFfiResult {
+        evaluated_edge_count: u32,
+        g0_edge_count: u32,
+        g1_edge_count: u32,
+        g2_edge_count: u32,
+        max_normal_angle_deg: f64,
+        max_g1_angle_deg: f64,
+        max_curvature_jump_rel: f64,
+        max_edge_gap_mm: f64,
+        max_vertex_tol_mm: f64,
+        max_edge_tol_mm: f64,
+        max_face_tol_mm: f64,
+    }
+
+    #[derive(Debug, Clone)]
     struct DeepHealFfiResult {
         before_faces: u32,
         after_faces: u32,
@@ -842,6 +857,7 @@ mod ffi {
         ) -> Vec<ProjectedCurveFfi>;
 
         fn validate_geometry_report(shape: &ShapeHandle) -> GeometryAuditFfiResult;
+        fn audit_surface_continuity(shape: &ShapeHandle) -> SurfaceContinuityFfiResult;
         fn get_shape_history(shape: &ShapeHandle) -> ShapeHistoryFfi;
         fn get_edge_face_adjacency(shape: &ShapeHandle) -> Vec<EdgeAdjacencyFfi>;
 
@@ -3676,6 +3692,26 @@ impl BrepSolid {
         }
     }
 
+    /// Evaluates exact analytical G0 (position/gap), G1 (tangent normal angle), and G2 (mean &
+    /// Gaussian curvature continuity) across every interior B-Rep edge, alongside local OCCT
+    /// vertex, edge, and face tolerances (`BRep_Tool::Tolerance`).
+    pub fn audit_surface_continuity(&self) -> SurfaceContinuityReport {
+        let r = ffi::audit_surface_continuity(&self.inner);
+        SurfaceContinuityReport {
+            evaluated_edge_count: r.evaluated_edge_count,
+            g0_edge_count: r.g0_edge_count,
+            g1_edge_count: r.g1_edge_count,
+            g2_edge_count: r.g2_edge_count,
+            max_normal_angle_deg: r.max_normal_angle_deg,
+            max_g1_angle_deg: r.max_g1_angle_deg,
+            max_curvature_jump_rel: r.max_curvature_jump_rel,
+            max_edge_gap_mm: r.max_edge_gap_mm,
+            max_vertex_tol_mm: r.max_vertex_tol_mm,
+            max_edge_tol_mm: r.max_edge_tol_mm,
+            max_face_tol_mm: r.max_face_tol_mm,
+        }
+    }
+
     /// Produces a structured [`OperationQualityReport`] auditing post-operation topology validity,
     /// watertightness, volume delta, sliver faces, short edges, self-intersection risk, and TNP completeness.
     pub fn audit_operation_quality(
@@ -3812,6 +3848,33 @@ pub struct GeometryAuditReport {
     pub volume_mm3: f64,
     pub surface_area_mm2: f64,
     pub issues: Vec<String>,
+}
+
+/// Exact analytical B-Rep surface continuity (G0/G1/G2) and local entity tolerance report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SurfaceContinuityReport {
+    /// Number of interior B-Rep edges shared by two distinct faces that were evaluated.
+    pub evaluated_edge_count: u32,
+    /// Edges with sharp normal discontinuity (`dihedral angle > 1.0 deg`, position-only G0).
+    pub g0_edge_count: u32,
+    /// Edges tangent-continuous (`angle <= 1.0 deg`) with curvature jump (`> 5%`, e.g. fillet blend).
+    pub g1_edge_count: u32,
+    /// Edges curvature-continuous (`angle <= 1.0 deg` and relative mean/Gaussian curvature jump `<= 5%`).
+    pub g2_edge_count: u32,
+    /// Maximum dihedral normal angle across all evaluated interior edges (degrees).
+    pub max_normal_angle_deg: f64,
+    /// Maximum residual normal angle across tangent-continuous (G1/G2) edges (degrees).
+    pub max_g1_angle_deg: f64,
+    /// Maximum relative mean/Gaussian curvature jump across G1/G2 edges.
+    pub max_curvature_jump_rel: f64,
+    /// Maximum 3D positional gap between adjacent face pcurves at edge midpoints (mm).
+    pub max_edge_gap_mm: f64,
+    /// Maximum local OCCT vertex tolerance (`BRep_Tool::Tolerance`, mm).
+    pub max_vertex_tol_mm: f64,
+    /// Maximum local OCCT edge tolerance (`BRep_Tool::Tolerance`, mm).
+    pub max_edge_tol_mm: f64,
+    /// Maximum local OCCT face tolerance (`BRep_Tool::Tolerance`, mm).
+    pub max_face_tol_mm: f64,
 }
 
 /// Structured post-operation B-Rep quality telemetry (topology validity, watertightness, volume
@@ -9142,5 +9205,65 @@ mod tests {
                 && (fillet_face.cyl_v_span_mm - 40.0).abs() < 0.2,
             "90° concave fillet must report PI/2 U-span, 40 mm V-span & no closed circle: {fillet_face:?}"
         );
+    }
+
+    #[test]
+    fn v17_7_surface_continuity_g0_g1_g2_and_local_tolerances() {
+        // 1. Sharp axis-aligned box: 12 interior 90° edges -> 12 G0, 0 G1, 0 G2, tight tolerances.
+        let bx = BrepSolid::make_box([40.0, 30.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
+        let rep_box = bx.audit_surface_continuity();
+        assert_eq!(rep_box.evaluated_edge_count, 12);
+        assert_eq!(rep_box.g0_edge_count, 12);
+        assert_eq!(rep_box.g1_edge_count, 0);
+        assert_eq!(rep_box.g2_edge_count, 0);
+        assert!(
+            (rep_box.max_normal_angle_deg - 90.0).abs() < 1e-4,
+            "Box dihedral angle must be 90 deg, got {}",
+            rep_box.max_normal_angle_deg
+        );
+        assert!(rep_box.max_edge_gap_mm < 1e-6);
+        assert!(rep_box.max_vertex_tol_mm < 1e-4 && rep_box.max_edge_tol_mm < 1e-4);
+
+        // 2. Filleted box (single R3 edge): creates 2 plane-to-cylinder tangent transitions (G1!)
+        let mesh = bx.tessellate(0.5, 0.35);
+        let top_edge = mesh
+            .edges
+            .iter()
+            .find(|e| (e.length_mm - 40.0).abs() < 0.1 && e.midpoint[2] > 19.0)
+            .expect("top 40 mm edge");
+        let filleted = bx.fillet(&[top_edge.id], 3.0).expect("fillet R3");
+        let rep_fil = filleted.audit_surface_continuity();
+        assert_eq!(
+            rep_fil.g1_edge_count, 2,
+            "Single R3 fillet must produce exactly 2 G1 tangent edges (plane-to-cylinder), got {rep_fil:?}"
+        );
+        assert!(
+            rep_fil.max_g1_angle_deg < 0.25,
+            "Fillet G1 tangent error must be < 0.25 deg, got {}",
+            rep_fil.max_g1_angle_deg
+        );
+        assert!(
+            rep_fil.max_curvature_jump_rel > 0.9,
+            "Plane-to-cylinder fillet must report curvature discontinuity (~1.0), got {}",
+            rep_fil.max_curvature_jump_rel
+        );
+        assert!(rep_fil.max_edge_gap_mm < 1e-4);
+
+        // 3. Split planar face: interior split seam between two coplanar faces is G2 continuous.
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.normal[2] > 0.95)
+            .expect("top face");
+        let split_plane = PlaneFrame::right().offset(20.0);
+        let split_solid = bx
+            .split_face(top_face.id, &split_plane)
+            .expect("split top face");
+        let rep_split = split_solid.audit_surface_continuity();
+        assert!(
+            rep_split.g2_edge_count >= 1,
+            "Coplanar split seam must be classified as G2 curvature-continuous, got {rep_split:?}"
+        );
+        assert!(rep_split.max_g1_angle_deg < 1e-3);
     }
 }

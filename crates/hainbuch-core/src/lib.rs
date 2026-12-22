@@ -89,7 +89,7 @@ use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame, RenderMesh};
 pub use hainbuch_kernel::{
     CurveKind, DeepHealReport, GeometryAuditReport, InertiaTensor, KernelErrorCode,
     MassInertiaKgMm2, MeshQualityGrade, MeshQualityReport, OperationQualityReport,
-    ProjectedCurve2D, SurfaceKind,
+    ProjectedCurve2D, SurfaceContinuityReport, SurfaceKind,
 };
 pub use hainbuch_sketch::{Sketch3D, Sketch3DEntity};
 use serde::{Deserialize, Serialize};

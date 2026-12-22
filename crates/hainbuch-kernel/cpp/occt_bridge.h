@@ -22,6 +22,7 @@ struct FaceFrameResult;
 struct FaceMeasureFfiResult;
 struct ProjectedCurveFfi;
 struct GeometryAuditFfiResult;
+struct SurfaceContinuityFfiResult;
 struct DeepHealFfiResult;
 struct FaceHistoryEntryFfi;
 struct ShapeHistoryFfi;
@@ -424,6 +425,7 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
     double nx, double ny, double nz);
 
 GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape);
+SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape);
 ShapeHistoryFfi get_shape_history(const ShapeHandle& shape);
 rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape);
 rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(

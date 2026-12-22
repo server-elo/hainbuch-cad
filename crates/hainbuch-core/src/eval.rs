@@ -141,6 +141,17 @@ pub struct RebuildOutput {
     pub evaluated_features: usize,
 }
 
+impl RebuildOutput {
+    /// Returns a zero-copy shared `Arc<RenderMesh>` handle when Cache 2.0 populated `mesh_arc`,
+    /// or wraps a clone of `self.mesh` as fallback.
+    pub fn shared_mesh(&self) -> std::sync::Arc<RenderMesh> {
+        self.mesh_arc
+            .as_ref()
+            .map(std::sync::Arc::clone)
+            .unwrap_or_else(|| std::sync::Arc::new(self.mesh.clone()))
+    }
+}
+
 pub(crate) const CACHE_FORMAT: u64 = 3;
 pub(crate) const MAX_CACHE_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_CACHE_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -637,11 +648,15 @@ impl EvalState {
                 match op_res {
                     Ok(res) => {
                         let mp = res.mass_properties();
-                        if !mp.volume_mm3.is_finite() || mp.volume_mm3 <= 0.0 {
+                        if !mp.volume_mm3.is_finite()
+                            || mp.volume_mm3 <= 0.0
+                            || mp.num_solids == 0
+                            || mp.num_faces == 0
+                        {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat_id,
                                 DiagCode::Kernel,
-                                "Boolesche Operation ergab einen ungültigen Körper mit Volumen <= 0 — vorheriger Zustand atomar wiederhergestellt.",
+                                "Boolesche Operation ergab einen ungültigen/offenen Körper (Volumen <= 0 oder kein Volumenkörper) — vorheriger Zustand atomar wiederhergestellt.",
                             ));
                             self.restore_solid_unchanged(prev);
                         } else {

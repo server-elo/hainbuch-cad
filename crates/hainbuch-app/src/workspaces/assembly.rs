@@ -1343,6 +1343,9 @@ pub fn ui_assembly(
                     Some(ComponentDofStatus::UnderConstrained(d)) => {
                         format!("Unterbestimmt ({d} DOF)")
                     }
+                    Some(ComponentDofStatus::Unverified) => {
+                        "Beweglich (lokale DOF nicht verifiziert)".to_string()
+                    }
                     None => "-".to_string(),
                 };
                 cols[0].label(

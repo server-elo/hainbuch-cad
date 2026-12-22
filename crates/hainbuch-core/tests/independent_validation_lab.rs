@@ -1361,3 +1361,270 @@ fn val14_v17_6_fem_moment_equilibrium_4grid_and_sparse_assembly_exactness() {
         summary.mate_residual_mm
     );
 }
+
+/// VAL-15 (V17.7 Geometry & Numerical Excellence):
+/// Independently validates:
+/// A. Exact local component DOF safety for large nullspaces (`rem > 64`) + bounded worker pool (`<= 16`),
+/// B. Fail-closed TNP deleted-edge guard (`Missing`) & `1000x` scale-invariant TNP 3.0 fingerprints,
+/// C. Strict 4-Grid FEM convergence gate (`require_4grid_verification`) & `FemVerificationLevel`, and
+/// D. Exact analytical OCCT G0/G1/G2 surface continuity & local B-Rep tolerance audit.
+#[test]
+fn val15_v17_7_assembly_local_dof_tnp_edges_4grid_gate_and_continuity() {
+    use hainbuch_core::assembly::{AssemblyDocument, ComponentDofStatus, MateAxis, MateKind};
+    use hainbuch_core::fem::{
+        run_adaptive_mesh_convergence, AdaptiveConvergenceConfig, BoundarySide, ConvergenceVerdict,
+        FemConfig, FemMesherKind, FemVerificationLevel,
+    };
+    use hainbuch_core::tnp::{
+        TnpEdgeKey, TnpFaceKey, TnpGeometryFingerprint, TnpRegistry, TnpResolutionOutcome,
+        TnpResolutionPolicy, TnpRole, TnpSplitLink,
+    };
+    use hainbuch_core::PartDocument;
+    use hainbuch_kernel::{BrepSolid, PlaneFrame, SurfaceKind};
+
+    // A. Large nullspace (`rem > 64`): coupled floating pair (x_A - x_B = 0) MUST NEVER be
+    //    classified as `FullyConstrained`, while grounded Rigid subchain IS `FullyConstrained`,
+    //    and parallel cluster execution stays bounded by `<= 16` worker threads.
+    let mut asm = AssemblyDocument::empty("Val15_LargeNullspace");
+    let dummy = PartDocument::empty("P");
+    let mut chain = Vec::new();
+    for i in 0..22usize {
+        chain.push(asm.add_part_component(
+            format!("F{i}"),
+            "F",
+            dummy.clone(),
+            [i as f64 * 12.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.7, 0.7, 0.7],
+        ));
+    }
+    for i in 0..21usize {
+        asm.add_mate(
+            format!("DX_{i}"),
+            chain[i],
+            chain[i + 1],
+            MateKind::Distance {
+                axis: MateAxis::X,
+                distance_mm: 12.0,
+            },
+        );
+    }
+    let gnd = asm.add_part_component(
+        "Ground",
+        "G",
+        dummy.clone(),
+        [0.0, 50.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.5, 0.5, 0.5],
+    );
+    let locked = asm.add_part_component(
+        "Locked",
+        "L",
+        dummy.clone(),
+        [10.0, 50.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.5, 0.5, 0.5],
+    );
+    asm.add_mate(
+        "LockRigid",
+        gnd,
+        locked,
+        MateKind::Rigid {
+            offset_mm: [10.0, 0.0, 0.0],
+        },
+    );
+    let sum = asm.solve_kinematics_summary();
+    assert!(sum.total_remaining_dof > 64);
+    assert!(sum.worker_threads_used <= 16);
+    assert_eq!(
+        sum.dof_status.get(&locked).copied(),
+        Some(ComponentDofStatus::FullyConstrained)
+    );
+    for cid in &chain {
+        let st = sum.dof_status.get(cid).copied();
+        assert_eq!(
+            st,
+            Some(ComponentDofStatus::Unverified),
+            "Movable floating component {cid} in rem>64 cluster must be Unverified, got {st:?}"
+        );
+    }
+
+    // B. Fail-closed TNP deleted edge + 1000x scale-invariant dimensionless fingerprint matching
+    let mut reg = TnpRegistry::new();
+    let fa = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 0,
+    };
+    let fb = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::Side,
+        local_index: 0,
+        split_index: 0,
+    };
+    reg.key_to_face_ids.insert(fa.clone(), vec![1]);
+    reg.key_to_face_ids.insert(fb.clone(), vec![2]);
+    reg.key_to_edge_ids
+        .insert(TnpEdgeKey::canonical(fa.clone(), fb.clone(), 0), vec![7]);
+    // Deleted second intersection edge #1 between the same unsplit faces MUST return Missing
+    assert_eq!(
+        reg.resolve_edge_with_policy(
+            &TnpEdgeKey::canonical(fa.clone(), fb, 1),
+            TnpResolutionPolicy::ExactOne
+        ),
+        TnpResolutionOutcome::Missing
+    );
+    // Scale-invariant dimensionless fingerprint at 2,000 mm machine-bed scale
+    let mut reg2m = TnpRegistry::new();
+    reg2m.characteristic_length_mm = 2_000.0;
+    let fa1 = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 1,
+    };
+    let fa2 = TnpFaceKey {
+        feature_id: 1,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 2,
+    };
+    reg2m.split_ancestry.push(TnpSplitLink {
+        parent: fa.clone(),
+        children: vec![fa1.clone(), fa2.clone()],
+    });
+    reg2m.key_to_face_ids.insert(fa1.clone(), vec![1]);
+    reg2m.key_to_face_ids.insert(fa2.clone(), vec![3]);
+    reg2m.face_id_to_key.insert(1, fa1.clone());
+    reg2m.face_id_to_key.insert(3, fa2.clone());
+    reg2m.face_fingerprints.insert(
+        fa1,
+        TnpGeometryFingerprint {
+            surface_kind: SurfaceKind::Plane,
+            area_mm2: 1_000_000.0,
+            centroid_mm: [0.0, 0.0, 1_000.0],
+            normal: [0.0, 0.0, 1.0],
+            adjacency_hash: 0x11,
+        },
+    );
+    reg2m.face_fingerprints.insert(
+        fa2,
+        TnpGeometryFingerprint {
+            surface_kind: SurfaceKind::Plane,
+            area_mm2: 2_500_000.0,
+            centroid_mm: [1_200.0, 0.0, 1_000.0],
+            normal: [0.0, 0.0, 1.0],
+            adjacency_hash: 0x22,
+        },
+    );
+    let hint_2m = TnpGeometryFingerprint {
+        surface_kind: SurfaceKind::Plane,
+        area_mm2: 2_480_000.0,
+        centroid_mm: [1_210.0, 0.0, 1_000.0],
+        normal: [0.0, 0.0, 1.0],
+        adjacency_hash: 0x22,
+    };
+    assert_eq!(
+        reg2m.resolve_face_with_full_fingerprint_hint(&fa, &hint_2m, TnpResolutionPolicy::ExactOne),
+        TnpResolutionOutcome::Resolved(vec![3])
+    );
+
+    // C. Strict 4-Grid FEM Verification Gate & Honest `FemVerificationLevel`
+    use hainbuch_core::job::JobContext;
+    let bar = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0; 3]).unwrap();
+    let bar_mesh = bar.tessellate(0.5, 0.35);
+    let bar_mp = bar.mass_properties();
+    let fem_cfg = FemConfig {
+        fixed_side: BoundarySide::LeftX,
+        load_side: BoundarySide::RightX,
+        force_n: [0.0, -500.0, 0.0], // Cantilever bending -> monotonic O(h^2) convergence across uniform grids
+        grid_resolution: 4,
+        mesher: FemMesherKind::VoxelHex8,
+        ..FemConfig::default()
+    };
+    let job = JobContext::default();
+    // 3-grid budget (res 4, 8, 12) with require_4grid_verification = true MUST NOT claim Converged or FourGridVerified!
+    let rep_3_blocked = run_adaptive_mesh_convergence(
+        &bar,
+        &bar_mesh,
+        &bar_mp,
+        &fem_cfg,
+        &AdaptiveConvergenceConfig {
+            start_resolution: 4,
+            max_resolution: 12,
+            resolution_step: 4,
+            target_disp_rel_pct: 10.0,
+            target_energy_rel_pct: 10.0,
+            target_stress_rel_pct: 25.0,
+            require_3grid_richardson: true,
+            require_4grid_verification: true,
+            max_gci_disp_pct: Some(15.0),
+            max_gci_energy_pct: Some(15.0),
+            ..AdaptiveConvergenceConfig::default()
+        },
+        None,
+        &job,
+    );
+    assert_eq!(rep_3_blocked.steps.len(), 3);
+    assert_ne!(
+        rep_3_blocked.verdict,
+        ConvergenceVerdict::Converged,
+        "3-grid run MUST NOT converge when require_4grid_verification=true: {:?}",
+        rep_3_blocked.verdict
+    );
+    assert_ne!(
+        rep_3_blocked.verification_level,
+        FemVerificationLevel::FourGridVerified
+    );
+
+    // 4-grid budget (res 4, 8, 12, 16) verifies 4th grid independently -> FourGridVerified!
+    let rep_4 = run_adaptive_mesh_convergence(
+        &bar,
+        &bar_mesh,
+        &bar_mp,
+        &fem_cfg,
+        &AdaptiveConvergenceConfig {
+            start_resolution: 4,
+            max_resolution: 16,
+            resolution_step: 4,
+            target_disp_rel_pct: 10.0,
+            target_energy_rel_pct: 10.0,
+            target_stress_rel_pct: 25.0,
+            require_3grid_richardson: true,
+            require_4grid_verification: true,
+            max_gci_disp_pct: Some(15.0),
+            max_gci_energy_pct: Some(15.0),
+            ..AdaptiveConvergenceConfig::default()
+        },
+        None,
+        &job,
+    );
+    assert_eq!(rep_4.steps.len(), 4);
+    assert_eq!(
+        rep_4.verdict,
+        ConvergenceVerdict::Converged,
+        "4-grid cantilever must converge cleanly: {:?}",
+        rep_4
+    );
+    assert_eq!(
+        rep_4.verification_level,
+        FemVerificationLevel::FourGridVerified
+    );
+
+    // D. Exact Analytical OCCT G0/G1/G2 Surface Continuity & Local Tolerances
+    let cont_box = bar.audit_surface_continuity();
+    assert_eq!(cont_box.evaluated_edge_count, 12);
+    assert_eq!(cont_box.g0_edge_count, 12);
+    assert_eq!(cont_box.g1_edge_count, 0);
+    assert!(cont_box.max_vertex_tol_mm < 1e-4 && cont_box.max_edge_tol_mm < 1e-4);
+
+    let top_face = bar_mesh.faces.iter().find(|f| f.normal[2] > 0.95).unwrap();
+    let split_bar = bar
+        .split_face(top_face.id, &PlaneFrame::right().offset(20.0))
+        .unwrap();
+    assert!(split_bar.audit_surface_continuity().g2_edge_count >= 1);
+}

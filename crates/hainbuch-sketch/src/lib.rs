@@ -5670,10 +5670,15 @@ impl Sketch2D {
                             *y = pivot[1] + (*y - pivot[1]) * sy;
                         }
                     }
-                    let rep = alt.solve();
+                    let mut rep = alt.solve();
                     if !is_consistent(&rep) {
                         continue;
                     }
+                    // P0: Always measure branch inversions relative to the ORIGINAL unmodified
+                    // sketch `self` — never relative to the artificially mirrored start `alt`!
+                    let flips_vs_orig = self.count_branch_flips_vs(&alt);
+                    rep.branch_flips_detected = flips_vs_orig;
+                    rep.branch_preserved = flips_vs_orig == 0;
                     let better = match &best {
                         None => true,
                         Some((_, cur)) => {
@@ -5681,6 +5686,9 @@ impl Sketch2D {
                             let new_clean = rep.branch_preserved && rep.branch_flips_detected == 0;
                             (new_clean && !cur_clean)
                                 || (new_clean == cur_clean
+                                    && rep.branch_flips_detected < cur.branch_flips_detected)
+                                || (new_clean == cur_clean
+                                    && rep.branch_flips_detected == cur.branch_flips_detected
                                     && rep.max_residual + 1e-12 < cur.max_residual)
                         }
                     };
@@ -5697,6 +5705,152 @@ impl Sketch2D {
                 }
             }
         }
+    }
+
+    /// Counts geometric solution-branch inversions in `candidate` relative to the original
+    /// configuration `self` (topological corners, non-angle-driven line directions, and
+    /// tangent-line/circle half-planes). Used so alternative/reflected start explorations always
+    /// report `branch_preserved` honestly against the user's original geometry.
+    pub fn count_branch_flips_vs(&self, candidate: &Sketch2D) -> usize {
+        let mut orig_pts: HashMap<EntityId, [f64; 2]> = HashMap::new();
+        for e in &self.entities {
+            if let SketchEntity::Point { id, x, y, .. } = *e {
+                if x.is_finite() && y.is_finite() {
+                    orig_pts.insert(id, [x, y]);
+                }
+            }
+        }
+        let mut cand_pts: HashMap<EntityId, [f64; 2]> = HashMap::new();
+        for e in &candidate.entities {
+            if let SketchEntity::Point { id, x, y, .. } = *e {
+                if x.is_finite() && y.is_finite() {
+                    cand_pts.insert(id, [x, y]);
+                }
+            }
+        }
+        let mut angle_lines: HashSet<EntityId> = HashSet::new();
+        for c in &self.constraints {
+            if let SketchConstraint::Angle { line_a, line_b, .. } = *c {
+                angle_lines.insert(line_a);
+                angle_lines.insert(line_b);
+            }
+        }
+        let mut point_neighbors: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+        let mut line_endpoints: HashMap<EntityId, (EntityId, EntityId)> = HashMap::new();
+        let mut flips = 0usize;
+
+        for e in &self.entities {
+            if let SketchEntity::Line { id, start, end, .. } = *e {
+                line_endpoints.insert(id, (start, end));
+                point_neighbors.entry(start).or_default().push(end);
+                point_neighbors.entry(end).or_default().push(start);
+                if !angle_lines.contains(&id) {
+                    if let (Some(&pa0), Some(&pb0), Some(&pa1), Some(&pb1)) = (
+                        orig_pts.get(&start),
+                        orig_pts.get(&end),
+                        cand_pts.get(&start),
+                        cand_pts.get(&end),
+                    ) {
+                        let d0 = [pb0[0] - pa0[0], pb0[1] - pa0[1]];
+                        let d1 = [pb1[0] - pa1[0], pb1[1] - pa1[1]];
+                        let l0 = d0[0].hypot(d0[1]);
+                        let l1 = d1[0].hypot(d1[1]);
+                        if l0 > 1e-3 && l1 > 1e-4 {
+                            let dot = (d0[0] * d1[0] + d0[1] * d1[1]) / (l0 * l1);
+                            if dot < -std::f64::consts::FRAC_1_SQRT_2 {
+                                flips += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (pivot, nbrs) in &point_neighbors {
+            if nbrs.len() < 2 {
+                continue;
+            }
+            let (Some(&p0), Some(&p1)) = (orig_pts.get(pivot), cand_pts.get(pivot)) else {
+                continue;
+            };
+            let m = nbrs.len().min(12);
+            for i in 0..m {
+                let a_id = nbrs[i];
+                let (Some(&a0), Some(&a1)) = (orig_pts.get(&a_id), cand_pts.get(&a_id)) else {
+                    continue;
+                };
+                for &c_id in &nbrs[(i + 1)..m] {
+                    let (Some(&c0), Some(&c1)) = (orig_pts.get(&c_id), cand_pts.get(&c_id)) else {
+                        continue;
+                    };
+                    let va0 = [a0[0] - p0[0], a0[1] - p0[1]];
+                    let vc0 = [c0[0] - p0[0], c0[1] - p0[1]];
+                    let la0 = va0[0].hypot(va0[1]);
+                    let lc0 = vc0[0].hypot(vc0[1]);
+                    if la0 <= 1e-3 || lc0 <= 1e-3 {
+                        continue;
+                    }
+                    let cr0 = va0[0] * vc0[1] - va0[1] * vc0[0];
+                    if cr0.abs() <= 0.02 * la0 * lc0 {
+                        continue;
+                    }
+                    let va1 = [a1[0] - p1[0], a1[1] - p1[1]];
+                    let vc1 = [c1[0] - p1[0], c1[1] - p1[1]];
+                    let la1 = va1[0].hypot(va1[1]);
+                    let lc1 = vc1[0].hypot(vc1[1]);
+                    if la1 > 1e-4 && lc1 > 1e-4 {
+                        let cr1 = va1[0] * vc1[1] - va1[1] * vc1[0];
+                        if cr1 * cr0.signum() < -0.01 * la1 * lc1 {
+                            flips += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for c in &self.constraints {
+            if let SketchConstraint::TangentLineCircle { line, circle, .. } = *c {
+                let Some(&(s_id, e_id)) = line_endpoints.get(&line) else {
+                    continue;
+                };
+                let center_id = self.entities.iter().find_map(|ent| match *ent {
+                    SketchEntity::Circle { id, center, .. }
+                    | SketchEntity::Arc { id, center, .. }
+                        if id == circle =>
+                    {
+                        Some(center)
+                    }
+                    _ => None,
+                });
+                let Some(cid) = center_id else {
+                    continue;
+                };
+                if let (Some(&a0), Some(&b0), Some(&c0), Some(&a1), Some(&b1), Some(&c1)) = (
+                    orig_pts.get(&s_id),
+                    orig_pts.get(&e_id),
+                    orig_pts.get(&cid),
+                    cand_pts.get(&s_id),
+                    cand_pts.get(&e_id),
+                    cand_pts.get(&cid),
+                ) {
+                    let dx0 = b0[0] - a0[0];
+                    let dy0 = b0[1] - a0[1];
+                    let l0 = dx0.hypot(dy0);
+                    let dx1 = b1[0] - a1[0];
+                    let dy1 = b1[1] - a1[1];
+                    let l1 = dx1.hypot(dy1);
+                    if l0 > 1e-3 && l1 > 1e-4 {
+                        let sd0 = ((c0[0] - a0[0]) * dy0 - (c0[1] - a0[1]) * dx0) / l0;
+                        let sd1 = ((c1[0] - a1[0]) * dy1 - (c1[1] - a1[1]) * dx1) / l1;
+                        if sd0.abs() > 1e-3 && sd1 * sd0.signum() < -1e-4 {
+                            flips += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        flips
     }
 
     /// All-or-nothing transactional sketch solve under [`BranchPolicy::Preserve`]: evaluates on a
@@ -7388,7 +7542,8 @@ fn solve_damped_sparse_ldlt(
     flag.fill(usize::MAX);
 
     let pivot_floor = 1e-14 * max_diag.max(1.0);
-    // 5. Numeric sparse LDL^T factorization.
+    let mut min_pivot = f64::INFINITY;
+    // 5. Numeric sparse LDL^T factorization with pivot-conditioning guard.
     for k in 0..nc {
         y[k] = 0.0;
         let mut top = nc;
@@ -7428,7 +7583,15 @@ fn solve_damped_sparse_ldlt(
         if !d_k.is_finite() || d_k <= pivot_floor {
             return None;
         }
+        if d_k < min_pivot {
+            min_pivot = d_k;
+        }
         d_vec[k] = d_k;
+    }
+    // Conditioning gate: if normal-equation pivot spread exceeds 1e10 (kappa(J) >= ~1e5),
+    // reject normal equations and switch to orthogonal Sparse Givens QR to avoid kappa(J)^2 loss!
+    if !min_pivot.is_finite() || max_diag / min_pivot.max(1e-30) > 1e10 {
+        return None;
     }
 
     let solve_permuted = |b_p: &[f64]| -> Vec<f64> {
@@ -7501,10 +7664,130 @@ fn solve_damped_sparse_ldlt(
     Some(dx)
 }
 
-/// Solves the damped least-squares step `min ||J dx + r||^2 + lambda ||dx||^2`.
-/// Uses RCM-reordered sparse `LDL^T` with iterative refinement for large coupled components
-/// (`nc > 80`) and falls back to exact column-major Householder QR on `[J; sqrt(lambda) * I]`
-/// for small or ill-conditioned systems.
+/// Orthogonal Row-Sparse Givens QR solver on the augmented damped least-squares system
+/// `[J; sqrt(lambda) * I] dx ≈ [-r; 0]`. Avoids `J^T J` condition-number squaring AND avoids
+/// dense `(mc + nc) * nc` allocation for ill-conditioned large coupled components (`nc > 80`).
+fn solve_damped_sparse_qr(
+    nc: usize,
+    jac_rows: &[Vec<(usize, f64)>],
+    r: &[f64],
+    lambda: f64,
+) -> Option<Vec<f64>> {
+    let mu = lambda.max(1e-18).sqrt();
+    let mut r_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nc];
+    let mut q_rhs = vec![0.0_f64; nc];
+
+    let mut insert_row = |mut row: Vec<(usize, f64)>, mut b: f64| -> bool {
+        row.retain(|&(c, v)| c < nc && v.is_finite() && v.abs() > 1e-16);
+        row.sort_unstable_by_key(|&(c, _)| c);
+        if !b.is_finite() {
+            return false;
+        }
+        while let Some(&(piv_col, x_piv)) = row.first() {
+            if x_piv.abs() <= 1e-16 {
+                row.remove(0);
+                continue;
+            }
+            if r_rows[piv_col].is_empty() {
+                r_rows[piv_col] = row;
+                q_rhs[piv_col] = b;
+                return true;
+            }
+            let r_piv = r_rows[piv_col][0].1;
+            let hyp = r_piv.hypot(x_piv);
+            if !hyp.is_finite() || hyp <= 1e-30 {
+                return false;
+            }
+            let c = r_piv / hyp;
+            let s = x_piv / hyp;
+            let r_old = &r_rows[piv_col];
+            let mut new_r = Vec::with_capacity(r_old.len() + row.len());
+            let mut new_x = Vec::with_capacity(r_old.len() + row.len());
+            let (mut ir, mut ix) = (0usize, 0usize);
+            while ir < r_old.len() || ix < row.len() {
+                let (col, rv, xv) = match (r_old.get(ir), row.get(ix)) {
+                    (Some(&(cr, vr)), Some(&(cx, vx))) if cr == cx => {
+                        ir += 1;
+                        ix += 1;
+                        (cr, vr, vx)
+                    }
+                    (Some(&(cr, vr)), Some(&(cx, _))) if cr < cx => {
+                        ir += 1;
+                        (cr, vr, 0.0)
+                    }
+                    (Some(&(cr, vr)), None) => {
+                        ir += 1;
+                        (cr, vr, 0.0)
+                    }
+                    (_, Some(&(cx, vx))) => {
+                        ix += 1;
+                        (cx, 0.0, vx)
+                    }
+                    (None, None) => break,
+                };
+                if col == piv_col {
+                    new_r.push((col, hyp));
+                } else {
+                    let nr = c * rv + s * xv;
+                    let nx = -s * rv + c * xv;
+                    if nr.abs() > 1e-15 {
+                        new_r.push((col, nr));
+                    }
+                    if nx.abs() > 1e-15 {
+                        new_x.push((col, nx));
+                    }
+                }
+            }
+            let nb_r = c * q_rhs[piv_col] + s * b;
+            let nb_x = -s * q_rhs[piv_col] + c * b;
+            r_rows[piv_col] = new_r;
+            q_rhs[piv_col] = nb_r;
+            row = new_x;
+            b = nb_x;
+        }
+        true
+    };
+
+    for (jrow, &ri) in jac_rows.iter().zip(r.iter()) {
+        if !insert_row(jrow.clone(), -ri) {
+            return None;
+        }
+    }
+    for j in 0..nc {
+        if !insert_row(vec![(j, mu)], 0.0) {
+            return None;
+        }
+    }
+
+    let mut dx = vec![0.0_f64; nc];
+    for k in (0..nc).rev() {
+        let row = &r_rows[k];
+        if row.is_empty() {
+            return None;
+        }
+        let diag = row[0].1;
+        if !diag.is_finite() || diag.abs() < 1e-14 {
+            return None;
+        }
+        let mut sum = q_rhs[k];
+        for &(col, val) in &row[1..] {
+            sum -= val * dx[col];
+        }
+        let v = sum / diag;
+        if !v.is_finite() {
+            return None;
+        }
+        dx[k] = v;
+    }
+    Some(dx)
+}
+
+/// Hybrid condition-aware damped least-squares solver for `min ||J dx + r||^2 + lambda ||dx||^2`:
+/// - `nc <= 80`: exact column-major Householder QR on `[J; sqrt(lambda) * I]` (`kappa(J)` accuracy).
+/// - `nc > 80` well-conditioned: RCM-reordered sparse `LDL^T` with iterative refinement & pivot-spread gate.
+/// - `nc > 80` ill-conditioned (`kappa(J^T J) > 1e10`): orthogonal Row-Sparse Givens QR directly on
+///   `[J; sqrt(lambda) * I]` (no `J^T J` condition squaring, no dense matrix allocation), falling back
+///   to Householder QR only on numerical singularity.
 fn solve_damped_qr(
     mc: usize,
     nc: usize,
@@ -7519,6 +7802,23 @@ fn solve_damped_qr(
         if let Some(dx) = solve_damped_sparse_ldlt(mc, nc, jac_rows, r, lambda) {
             return Some(dx);
         }
+        if let Some(dx) = solve_damped_sparse_qr(nc, jac_rows, r, lambda) {
+            return Some(dx);
+        }
+    }
+    solve_damped_dense_qr(mc, nc, jac_rows, r, lambda)
+}
+
+/// Exact column-major Householder QR solver for `min ||J dx + r||^2 + lambda ||dx||^2`.
+fn solve_damped_dense_qr(
+    mc: usize,
+    nc: usize,
+    jac_rows: &[Vec<(usize, f64)>],
+    r: &[f64],
+    lambda: f64,
+) -> Option<Vec<f64>> {
+    if nc == 0 {
+        return Some(Vec::new());
     }
     let rows = mc + nc;
     let mu = lambda.max(1e-18).sqrt();

@@ -33,6 +33,7 @@
 #include <BRepGProp.hxx>
 #include <BRepGProp_Face.hxx>
 #include <BRepLib.hxx>
+#include <BRepLProp_SLProps.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepOffsetAPI_MakeFilling.hxx>
@@ -11725,6 +11726,185 @@ uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape) {
         return total;
     } catch (...) {
         return 0;
+    }
+}
+
+SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
+    SurfaceContinuityFfiResult out{};
+    out.evaluated_edge_count = 0;
+    out.g0_edge_count = 0;
+    out.g1_edge_count = 0;
+    out.g2_edge_count = 0;
+    out.max_normal_angle_deg = 0.0;
+    out.max_g1_angle_deg = 0.0;
+    out.max_curvature_jump_rel = 0.0;
+    out.max_edge_gap_mm = 0.0;
+    out.max_vertex_tol_mm = 0.0;
+    out.max_edge_tol_mm = 0.0;
+    out.max_face_tol_mm = 0.0;
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        if (shape.shape.IsNull()) {
+            return out;
+        }
+        TopTools_IndexedMapOfShape vertices;
+        TopTools_IndexedMapOfShape edges;
+        TopTools_IndexedMapOfShape faces;
+        TopExp::MapShapes(shape.shape, TopAbs_VERTEX, vertices);
+        TopExp::MapShapes(shape.shape, TopAbs_EDGE, edges);
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, faces);
+
+        for (int i = 1; i <= vertices.Extent(); ++i) {
+            double t = BRep_Tool::Tolerance(TopoDS::Vertex(vertices(i)));
+            if (std::isfinite(t) && t > out.max_vertex_tol_mm) {
+                out.max_vertex_tol_mm = t;
+            }
+        }
+        for (int i = 1; i <= edges.Extent(); ++i) {
+            double t = BRep_Tool::Tolerance(TopoDS::Edge(edges(i)));
+            if (std::isfinite(t) && t > out.max_edge_tol_mm) {
+                out.max_edge_tol_mm = t;
+            }
+        }
+        for (int i = 1; i <= faces.Extent(); ++i) {
+            double t = BRep_Tool::Tolerance(TopoDS::Face(faces(i)));
+            if (std::isfinite(t) && t > out.max_face_tol_mm) {
+                out.max_face_tol_mm = t;
+            }
+        }
+
+        TopTools_IndexedDataMapOfShapeListOfShape edge_to_faces;
+        TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_to_faces);
+        constexpr double RAD_TO_DEG = 180.0 / 3.14159265358979323846;
+
+        for (int ei = 1; ei <= edge_to_faces.Extent(); ++ei) {
+            try {
+                const TopoDS_Edge& te = TopoDS::Edge(edge_to_faces.FindKey(ei));
+                if (BRep_Tool::Degenerated(te)) {
+                    continue;
+                }
+                const TopTools_ListOfShape& flist = edge_to_faces.FindFromIndex(ei);
+                TopoDS_Face fa, fb;
+                int fa_idx = 0;
+                int fb_idx = 0;
+                for (TopTools_ListOfShape::Iterator it(flist); it.More(); it.Next()) {
+                    const TopoDS_Face& cand = TopoDS::Face(it.Value());
+                    int fid = faces.FindIndex(cand);
+                    if (fid >= 1) {
+                        if (fa_idx == 0) {
+                            fa_idx = fid;
+                            fa = cand;
+                        } else if (fb_idx == 0 && fid != fa_idx) {
+                            fb_idx = fid;
+                            fb = cand;
+                        }
+                    }
+                }
+                if (fa_idx == 0 || fb_idx == 0) {
+                    continue; // Seam or boundary edge with < 2 distinct incident faces
+                }
+
+                double pf_a = 0.0, pl_a = 0.0;
+                double pf_b = 0.0, pl_b = 0.0;
+                Handle(Geom2d_Curve) pc_a = BRep_Tool::CurveOnSurface(te, fa, pf_a, pl_a);
+                Handle(Geom2d_Curve) pc_b = BRep_Tool::CurveOnSurface(te, fb, pf_b, pl_b);
+                if (pc_a.IsNull() || pc_b.IsNull()
+                    || !std::isfinite(pf_a) || !std::isfinite(pl_a)
+                    || !std::isfinite(pf_b) || !std::isfinite(pl_b)) {
+                    continue;
+                }
+
+                gp_Pnt2d uv_a = pc_a->Value(0.5 * (pf_a + pl_a));
+                gp_Pnt2d uv_b = pc_b->Value(0.5 * (pf_b + pl_b));
+                BRepAdaptor_Surface sa(fa, Standard_False);
+                BRepAdaptor_Surface sb(fb, Standard_False);
+                gp_Pnt pt_a = sa.Value(uv_a.X(), uv_a.Y());
+                gp_Pnt pt_b = sb.Value(uv_b.X(), uv_b.Y());
+                double gap_mm = pt_a.Distance(pt_b);
+                if (std::isfinite(gap_mm) && gap_mm > 1e-2) {
+                    // Re-project pt_a onto surface B when pcurve parameterizations differ nonlinearly.
+                    Handle(Geom_Surface) gs_b = BRep_Tool::Surface(fb);
+                    if (!gs_b.IsNull()) {
+                        ShapeAnalysis_Surface sas_b(gs_b);
+                        gp_Pnt2d proj_uv = sas_b.ValueOfUV(pt_a, 1e-6);
+                        gp_Pnt proj_pt = sb.Value(proj_uv.X(), proj_uv.Y());
+                        double proj_gap = pt_a.Distance(proj_pt);
+                        if (std::isfinite(proj_gap) && proj_gap < gap_mm) {
+                            uv_b = proj_uv;
+                            gap_mm = proj_gap;
+                        }
+                    }
+                }
+                if (std::isfinite(gap_mm) && gap_mm > out.max_edge_gap_mm) {
+                    out.max_edge_gap_mm = gap_mm;
+                }
+
+                BRepLProp_SLProps pa(sa, uv_a.X(), uv_a.Y(), 2, 1e-6);
+                BRepLProp_SLProps pb(sb, uv_b.X(), uv_b.Y(), 2, 1e-6);
+                if (!pa.IsNormalDefined() || !pb.IsNormalDefined()) {
+                    continue;
+                }
+                gp_Dir na = pa.Normal();
+                gp_Dir nb = pb.Normal();
+                if (fa.Orientation() == TopAbs_REVERSED) {
+                    na.Reverse();
+                }
+                if (fb.Orientation() == TopAbs_REVERSED) {
+                    nb.Reverse();
+                }
+                double cos_a = std::clamp(na.Dot(nb), -1.0, 1.0);
+                double angle_deg = std::acos(cos_a) * RAD_TO_DEG;
+                if (!std::isfinite(angle_deg)) {
+                    continue;
+                }
+
+                double curv_jump = 0.0;
+                if (pa.IsCurvatureDefined() && pb.IsCurvatureDefined()) {
+                    double ha = pa.MeanCurvature();
+                    double hb = pb.MeanCurvature();
+                    if (fa.Orientation() == TopAbs_REVERSED) ha = -ha;
+                    if (fb.Orientation() == TopAbs_REVERSED) hb = -hb;
+                    double ka = pa.GaussianCurvature();
+                    double kb = pb.GaussianCurvature();
+                    if (std::isfinite(ha) && std::isfinite(hb)) {
+                        double h_scale = std::max(std::abs(ha), std::abs(hb));
+                        if (h_scale > 1e-6) {
+                            curv_jump = std::max(curv_jump, std::abs(ha - hb) / h_scale);
+                        }
+                    }
+                    if (std::isfinite(ka) && std::isfinite(kb)) {
+                        double k_scale = std::max(std::abs(ka), std::abs(kb));
+                        if (k_scale > 1e-9) {
+                            curv_jump = std::max(curv_jump, std::abs(ka - kb) / k_scale);
+                        }
+                    }
+                }
+
+                out.evaluated_edge_count += 1;
+                if (angle_deg > out.max_normal_angle_deg) {
+                    out.max_normal_angle_deg = angle_deg;
+                }
+                if (angle_deg > 1.0) {
+                    out.g0_edge_count += 1;
+                } else {
+                    if (angle_deg > out.max_g1_angle_deg) {
+                        out.max_g1_angle_deg = angle_deg;
+                    }
+                    if (curv_jump > out.max_curvature_jump_rel) {
+                        out.max_curvature_jump_rel = curv_jump;
+                    }
+                    if (curv_jump > 0.05) {
+                        out.g1_edge_count += 1;
+                    } else {
+                        out.g2_edge_count += 1;
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+        return out;
+    } catch (...) {
+        return out;
     }
 }
 

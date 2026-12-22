@@ -124,9 +124,24 @@ pub struct TnpGeometryFingerprint {
     pub normal: [f64; 3],
 }
 
+/// Multi-factor geometric fingerprint captured per named B-Rep edge for TNP 3.0 persistent
+/// edge verification across parametric rebuilds and split tie-breaking (strictly fail-closed on
+/// deleted edges).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TnpEdgeFingerprint {
+    pub curve_kind: hainbuch_kernel::CurveKind,
+    pub length_mm: f64,
+    pub midpoint_mm: [f64; 3],
+    pub tangent: [f64; 3],
+    pub bbox_min_mm: [f64; 3],
+    pub bbox_max_mm: [f64; 3],
+    pub is_circular: bool,
+    pub radius_mm: f64,
+}
+
 /// Live TNP registry mapping current B-Rep `face_id` / `edge_id` (1-based OCCT indices)
 /// to/from stable [`TnpFaceKey`] and [`TnpEdgeKey`] descriptors, plus persistent split ancestry
-/// and TNP 3.0 multi-factor geometric fingerprints.
+/// and TNP 3.0 dimensionless multi-factor geometric fingerprints.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TnpRegistry {
     pub face_id_to_key: HashMap<u32, TnpFaceKey>,
@@ -138,9 +153,15 @@ pub struct TnpRegistry {
     /// parent ancestry and resolution policy.
     #[serde(default)]
     pub split_ancestry: Vec<TnpSplitLink>,
-    /// TNP 3.0 multi-factor geometric fingerprints keyed by persistent [`TnpFaceKey`].
+    /// TNP 3.0 multi-factor geometric face fingerprints keyed by persistent [`TnpFaceKey`].
     #[serde(default)]
     pub face_fingerprints: HashMap<TnpFaceKey, TnpGeometryFingerprint>,
+    /// TNP 3.0 multi-factor geometric edge fingerprints keyed by persistent [`TnpEdgeKey`].
+    #[serde(default)]
+    pub edge_fingerprints: HashMap<TnpEdgeKey, TnpEdgeFingerprint>,
+    /// Characteristic bounding diagonal of the solid (mm) for scale-invariant dimensionless scoring.
+    #[serde(default)]
+    pub characteristic_length_mm: f64,
 }
 
 impl TnpRegistry {
@@ -640,9 +661,10 @@ impl TnpRegistry {
         }
     }
 
-    /// Populates TNP 3.0 multi-factor geometric fingerprints (`surface_kind`, sorted neighbor-key
-    /// `adjacency_hash`, `area_mm2`, `centroid_mm`, `normal`) from an already-tessellated `RenderMesh`
-    /// and its source `BrepSolid`. Zero extra tessellation overhead.
+    /// Populates TNP 3.0 multi-factor geometric face & edge fingerprints (`surface_kind`, sorted
+    /// neighbor-key `adjacency_hash`, `area_mm2`, `centroid_mm`, `normal`, `curve_kind`, `length_mm`,
+    /// `midpoint_mm`, `tangent`) and part `characteristic_length_mm` from an already-tessellated
+    /// `RenderMesh` and its source `BrepSolid`. Zero extra tessellation overhead.
     pub fn populate_fingerprints_from_mesh(
         &mut self,
         mesh: &hainbuch_kernel::RenderMesh,
@@ -651,6 +673,30 @@ impl TnpRegistry {
         use std::hash::{Hash, Hasher};
 
         self.face_fingerprints.clear();
+        self.edge_fingerprints.clear();
+
+        // Compute scale-invariant characteristic length L_char = solid bounding diagonal (mm).
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for p in &mesh.positions {
+            for k in 0..3 {
+                let v = f64::from(p[k]);
+                if v.is_finite() {
+                    bmin[k] = bmin[k].min(v);
+                    bmax[k] = bmax[k].max(v);
+                }
+            }
+        }
+        self.characteristic_length_mm = if bmin[0].is_finite() && bmax[0].is_finite() {
+            ((bmax[0] - bmin[0]).powi(2)
+                + (bmax[1] - bmin[1]).powi(2)
+                + (bmax[2] - bmin[2]).powi(2))
+            .sqrt()
+            .max(1e-3)
+        } else {
+            1.0
+        };
+
         let adj = solid.edge_face_adjacency();
         let mut neighbors: HashMap<u32, Vec<TnpFaceKey>> = HashMap::new();
         for a in adj {
@@ -695,16 +741,101 @@ impl TnpRegistry {
                 },
             );
         }
+
+        for e in &mesh.edges {
+            let Some(ek) = self.edge_id_to_key.get(&e.id).cloned() else {
+                continue;
+            };
+            self.edge_fingerprints.insert(
+                ek,
+                TnpEdgeFingerprint {
+                    curve_kind: e.curve_type,
+                    length_mm: e.length_mm,
+                    midpoint_mm: [
+                        f64::from(e.midpoint[0]),
+                        f64::from(e.midpoint[1]),
+                        f64::from(e.midpoint[2]),
+                    ],
+                    tangent: [
+                        f64::from(e.tangent[0]),
+                        f64::from(e.tangent[1]),
+                        f64::from(e.tangent[2]),
+                    ],
+                    bbox_min_mm: [
+                        f64::from(e.bbox_min[0]),
+                        f64::from(e.bbox_min[1]),
+                        f64::from(e.bbox_min[2]),
+                    ],
+                    bbox_max_mm: [
+                        f64::from(e.bbox_max[0]),
+                        f64::from(e.bbox_max[1]),
+                        f64::from(e.bbox_max[2]),
+                    ],
+                    is_circular: e.is_circular,
+                    radius_mm: e.radius_mm,
+                },
+            );
+        }
     }
 
-    /// TNP 3.0 resolution with multi-factor geometric fingerprint tie-breaking for split children.
+    fn effective_char_length_mm(&self, cands: &[u32]) -> f64 {
+        if self.characteristic_length_mm.is_finite() && self.characteristic_length_mm > 1e-6 {
+            return self.characteristic_length_mm;
+        }
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut max_area = 0.0_f64;
+        for &fid in cands {
+            if let Some(fp) = self
+                .face_id_to_key
+                .get(&fid)
+                .and_then(|fk| self.face_fingerprints.get(fk))
+            {
+                max_area = max_area.max(fp.area_mm2.abs());
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(fp.centroid_mm[k]);
+                    bmax[k] = bmax[k].max(fp.centroid_mm[k]);
+                }
+            }
+        }
+        let span = if bmin[0].is_finite() && bmax[0].is_finite() {
+            ((bmax[0] - bmin[0]).powi(2)
+                + (bmax[1] - bmin[1]).powi(2)
+                + (bmax[2] - bmin[2]).powi(2))
+            .sqrt()
+        } else {
+            0.0
+        };
+        span.max(max_area.sqrt()).max(1e-3)
+    }
+
+    /// Dimensionless, scale-invariant TNP 3.0 face resolution using all 5 fingerprint factors
+    /// (`surface_kind`, normal angle, normalized centroid distance `d / L_char`, relative area ratio,
+    /// and topological `adjacency_hash`). Strictly fail-closed on `Missing` keys and symmetric splits.
+    pub fn resolve_face_with_full_fingerprint_hint(
+        &self,
+        key: &TnpFaceKey,
+        hint: &TnpGeometryFingerprint,
+        policy: TnpResolutionPolicy,
+    ) -> TnpResolutionOutcome {
+        self.resolve_face_dimensionless_inner(
+            key,
+            Some(hint.centroid_mm),
+            Some(hint.normal),
+            Some(hint.surface_kind),
+            (hint.area_mm2.is_finite() && hint.area_mm2 > 0.0).then_some(hint.area_mm2),
+            (hint.adjacency_hash != 0).then_some(hint.adjacency_hash),
+            policy,
+        )
+    }
+
+    /// TNP 3.0 resolution with scale-invariant geometric fingerprint tie-breaking for split children.
     ///
     /// Strictly fail-closed:
     /// - Deleted keys (`Missing`) ALWAYS remain `Missing` (never hijack surviving unrelated faces).
     /// - Under `ExactOne`, if a parent face split into 2+ descendants, tie-breaks ONLY when one
-    ///   descendant's geometric fingerprint matches the caller hint decisively better than every
-    ///   other descendant (`best_score < 0.25 * second_score && best_score < 5.0`); symmetric
-    ///   ambiguous splits remain `AmbiguousSplit`.
+    ///   descendant's dimensionless score matches the caller hint decisively better than every
+    ///   other descendant (`best_score < 0.25 && best_score < 0.25 * second_score`).
     pub fn resolve_face_with_fingerprint_hint(
         &self,
         key: &TnpFaceKey,
@@ -713,15 +844,42 @@ impl TnpRegistry {
         hint_surface: Option<hainbuch_kernel::SurfaceKind>,
         policy: TnpResolutionPolicy,
     ) -> TnpResolutionOutcome {
+        self.resolve_face_dimensionless_inner(
+            key,
+            hint_centroid_mm,
+            hint_normal,
+            hint_surface,
+            None,
+            None,
+            policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_face_dimensionless_inner(
+        &self,
+        key: &TnpFaceKey,
+        hint_centroid_mm: Option<[f64; 3]>,
+        hint_normal: Option<[f64; 3]>,
+        hint_surface: Option<hainbuch_kernel::SurfaceKind>,
+        hint_area_mm2: Option<f64>,
+        hint_adjacency_hash: Option<u64>,
+        policy: TnpResolutionPolicy,
+    ) -> TnpResolutionOutcome {
         let base = self.resolve_face_with_policy(key, policy);
         let TnpResolutionOutcome::AmbiguousSplit(ref cands) = base else {
             return base;
         };
         if policy != TnpResolutionPolicy::ExactOne
-            || (hint_centroid_mm.is_none() && hint_normal.is_none() && hint_surface.is_none())
+            || (hint_centroid_mm.is_none()
+                && hint_normal.is_none()
+                && hint_surface.is_none()
+                && hint_area_mm2.is_none()
+                && hint_adjacency_hash.is_none())
         {
             return base;
         }
+        let l_char = self.effective_char_length_mm(cands);
         let mut scored: Vec<(f64, u32)> = Vec::with_capacity(cands.len());
         for &fid in cands {
             let Some(fk) = self.face_id_to_key.get(&fid) else {
@@ -733,18 +891,35 @@ impl TnpRegistry {
             let mut score = 0.0_f64;
             if let Some(surf) = hint_surface {
                 if fp.surface_kind != surf {
-                    score += 50.0;
+                    score += 2.0;
                 }
             }
             if let Some(hn) = hint_normal {
-                let dot = hn[0] * fp.normal[0] + hn[1] * fp.normal[1] + hn[2] * fp.normal[2];
-                score += (1.0 - dot.clamp(-1.0, 1.0)) * 20.0;
+                let n1 = (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]).sqrt();
+                let n2 = (fp.normal[0] * fp.normal[0]
+                    + fp.normal[1] * fp.normal[1]
+                    + fp.normal[2] * fp.normal[2])
+                    .sqrt();
+                if n1 > 1e-12 && n2 > 1e-12 {
+                    let dot = (hn[0] * fp.normal[0] + hn[1] * fp.normal[1] + hn[2] * fp.normal[2])
+                        / (n1 * n2);
+                    score += 1.0 - dot.clamp(-1.0, 1.0);
+                }
             }
             if let Some(hc) = hint_centroid_mm {
                 let dx = hc[0] - fp.centroid_mm[0];
                 let dy = hc[1] - fp.centroid_mm[1];
                 let dz = hc[2] - fp.centroid_mm[2];
-                score += (dx * dx + dy * dy + dz * dz).sqrt();
+                score += (dx * dx + dy * dy + dz * dz).sqrt() / l_char;
+            }
+            if let Some(ha) = hint_area_mm2 {
+                let denom = ha.abs().max(fp.area_mm2.abs()).max(1e-9);
+                score += 0.5 * ((ha - fp.area_mm2).abs() / denom);
+            }
+            if let Some(hh) = hint_adjacency_hash {
+                if fp.adjacency_hash != hh {
+                    score += 0.35;
+                }
             }
             if score.is_finite() {
                 scored.push((score, fid));
@@ -756,8 +931,75 @@ impl TnpRegistry {
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let (best_score, best_fid) = scored[0];
         let (second_score, _) = scored[1];
-        if best_score < 5.0 && best_score < 0.25 * second_score {
+        if best_score < 0.25 && best_score < 0.25 * second_score {
             TnpResolutionOutcome::Resolved(vec![best_fid])
+        } else {
+            base
+        }
+    }
+
+    /// TNP 3.0 dimensionless edge resolution with persistent edge-fingerprint tie-breaking on split
+    /// edges. Strictly fail-closed on deleted (`Missing`) edges and symmetric splits.
+    pub fn resolve_edge_with_fingerprint_hint(
+        &self,
+        key: &TnpEdgeKey,
+        hint: &TnpEdgeFingerprint,
+        policy: TnpResolutionPolicy,
+    ) -> TnpResolutionOutcome {
+        let base = self.resolve_edge_with_policy(key, policy);
+        let TnpResolutionOutcome::AmbiguousSplit(ref cands) = base else {
+            return base;
+        };
+        if policy != TnpResolutionPolicy::ExactOne {
+            return base;
+        }
+        let l_char =
+            if self.characteristic_length_mm.is_finite() && self.characteristic_length_mm > 1e-6 {
+                self.characteristic_length_mm
+            } else {
+                hint.length_mm.abs().max(1e-3)
+            };
+        let mut scored: Vec<(f64, u32)> = Vec::with_capacity(cands.len());
+        for &eid in cands {
+            let Some(ek) = self.edge_id_to_key.get(&eid) else {
+                continue;
+            };
+            let Some(efp) = self.edge_fingerprints.get(ek) else {
+                continue;
+            };
+            let mut score = 0.0_f64;
+            if efp.curve_kind != hint.curve_kind {
+                score += 2.0;
+            }
+            let len_denom = hint.length_mm.abs().max(efp.length_mm.abs()).max(1e-6);
+            score += 0.5 * ((hint.length_mm - efp.length_mm).abs() / len_denom);
+            let dx = hint.midpoint_mm[0] - efp.midpoint_mm[0];
+            let dy = hint.midpoint_mm[1] - efp.midpoint_mm[1];
+            let dz = hint.midpoint_mm[2] - efp.midpoint_mm[2];
+            score += (dx * dx + dy * dy + dz * dz).sqrt() / l_char;
+            let t1 = (hint.tangent[0].powi(2) + hint.tangent[1].powi(2) + hint.tangent[2].powi(2))
+                .sqrt();
+            let t2 =
+                (efp.tangent[0].powi(2) + efp.tangent[1].powi(2) + efp.tangent[2].powi(2)).sqrt();
+            if t1 > 1e-12 && t2 > 1e-12 {
+                let dot = (hint.tangent[0] * efp.tangent[0]
+                    + hint.tangent[1] * efp.tangent[1]
+                    + hint.tangent[2] * efp.tangent[2])
+                    / (t1 * t2);
+                score += 1.0 - dot.abs().clamp(0.0, 1.0);
+            }
+            if score.is_finite() {
+                scored.push((score, eid));
+            }
+        }
+        if scored.len() < 2 {
+            return base;
+        }
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let (best_score, best_eid) = scored[0];
+        let (second_score, _) = scored[1];
+        if best_score < 0.25 && best_score < 0.25 * second_score {
+            TnpResolutionOutcome::Resolved(vec![best_eid])
         } else {
             base
         }
@@ -804,9 +1046,10 @@ impl TnpRegistry {
             }
         }
 
-        // 2. Match edges whose adjacent faces are `key.face_a` / `key.face_b` or their exact
-        //    persistent split-ancestry descendants (falling back to parent family only for
-        //    `split_index == 0` queries when no explicit ancestry links exist).
+        // 2. Match split-descendant edges ONLY when at least one adjacent face actually split into
+        //    descendants! P0 Fail-Closed Guard: if neither `face_a` nor `face_b` split and exact
+        //    `key` (including `intersection_index`) is missing from `key_to_edge_ids`, that edge
+        //    was deleted — NEVER silently hijack another surviving edge of the same unsplit face pair!
         let desc_a: std::collections::HashSet<TnpFaceKey> = self
             .collect_descendant_face_keys(&key.face_a)
             .into_iter()
@@ -815,6 +1058,11 @@ impl TnpRegistry {
             .collect_descendant_face_keys(&key.face_b)
             .into_iter()
             .collect();
+        let face_a_split = !desc_a.is_empty() || has_legacy_edge_siblings(&key.face_a);
+        let face_b_split = !desc_b.is_empty() || has_legacy_edge_siblings(&key.face_b);
+        if !face_a_split && !face_b_split {
+            return TnpResolutionOutcome::Missing;
+        }
         let matches_face = |cand: &TnpFaceKey,
                             target: &TnpFaceKey,
                             desc: &std::collections::HashSet<TnpFaceKey>|
@@ -1027,6 +1275,42 @@ mod tests {
             reg_edge_ambig
                 .resolve_edge_with_policy(&parent_edge_key, TnpResolutionPolicy::AllDescendants),
             TnpResolutionOutcome::Resolved(vec![21, 22])
+        );
+
+        // 6. V17.7 P0 Fail-Closed Edge Guard: if an unsplit face pair originally had 2 intersection
+        //    edges (index 0 and index 1) and edge #1 was deleted, resolving edge #1 MUST return
+        //    `Missing` and NEVER hijack surviving edge #0!
+        let mut reg_deleted_edge = TnpRegistry::new();
+        let fa = TnpFaceKey {
+            feature_id: 2,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 0,
+        };
+        let fb = TnpFaceKey {
+            feature_id: 2,
+            role: TnpRole::Side,
+            local_index: 1,
+            split_index: 0,
+        };
+        let e0 = TnpEdgeKey::canonical(fa.clone(), fb.clone(), 0);
+        let e1_deleted = TnpEdgeKey::canonical(fa, fb, 1);
+        reg_deleted_edge.edge_id_to_key.insert(40, e0.clone());
+        reg_deleted_edge
+            .key_to_edge_ids
+            .insert(e0.clone(), vec![40]);
+        assert_eq!(
+            reg_deleted_edge.resolve_edge_with_policy(&e0, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Resolved(vec![40])
+        );
+        assert_eq!(
+            reg_deleted_edge.resolve_edge_with_policy(&e1_deleted, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Missing
+        );
+        assert_eq!(
+            reg_deleted_edge
+                .resolve_edge_with_policy(&e1_deleted, TnpResolutionPolicy::AllDescendants),
+            TnpResolutionOutcome::Missing
         );
     }
 }

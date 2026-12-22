@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.7.0] - 2026-12-22
+
+### Neu in v17.7.0 — Geometry & Numerical Excellence: Exakte lokale Baugruppen-FHG, begrenzter Work-Stealing-Pool, Fail-Closed-TNP-Kanten, striktes 4-Netz-FEM-Gate, Hybrid-Sparse-QR-Skizzierer, OCCT-G0/G1/G2-Flächenstetigkeit & Zero-Copy-Mesh-Share (`val15`, `bench43`, `qlab06`, unverändert 36 MCP-Tools)
+- **P0 — Exakte lokale Baugruppen-FHG (`rem > 64`) & begrenzter Work-Stealing-Worker-Pool (`crates/hainbuch-core/src/assembly.rs`, `assembly_tests.rs`, `hainbuch-app/src/workspaces/assembly.rs`)**:
+  - Behebt das False-`FullyConstrained`-Risiko bei großen gekoppelten Nullräumen (`rem > 64`, z. B. schwimmende gekoppelte Paare `x_A - x_B = 0`): `SparseGivensQr::movable_coordinates()` propagiert freie Spalten rückwärts in `O(nnz(R))` durch die obere Dreiecksmatrix `R`, erhöht das exakte Nullraum-Limit auf `64` FHG und markiert bewegliche gekoppelte Komponenten bei `rem > 64` ehrlich als `ComponentDofStatus::Unverified` (durchgängig in der Desktop-Baugruppen-FHG-Tabelle).
+  - Ersetzt unbegrenztes Thread-Spawning pro Cluster durch einen begrenzten **Work-Stealing-Worker-Pool** (`<= 16` Threads, `worker_threads_used` in `AssemblyKinematicsSummary`), der 1.000 verknüpfte Komponenten um **27 % schneller** löst (`3,09 ms` P50 statt `4,22 ms`).
+- **P0 — Fail-Closed-TNP-Kantenschutz & 1.000× skaleninvariante dimensionslose TNP-3.0-Fingerabdrücke (`crates/hainbuch-core/src/tnp.rs`)**:
+  - Schließt das Kanten-Hijacking in `resolve_edge_with_policy()`: Wurde keine der beiden angrenzenden Flächen gespalten und der exakte Schlüssel inkl. `intersection_index` existiert nicht mehr, liefert der Resolver zwingend `TnpResolutionOutcome::Missing` statt auf eine überlebende Geschwisterkante zurückzufallen.
+  - Führt `TnpEdgeFingerprint`, `edge_fingerprints`, `characteristic_length_mm`, `resolve_face_with_full_fingerprint_hint()` und `resolve_edge_with_fingerprint_hint()` mit vollständig dimensionslosen 5-Faktor-Scores (`d / L_char`, relative Fläche `|A1 - A2| / max(A1, A2)`, `adjacency_hash`, Normalen-/Tangentenwinkel, Kurven-/Flächentyp) ein — 1.000× skaleninvariant vom 2-mm-Mikroteil bis zum 2.000-mm-Maschinenbett.
+- **P0 — Striktes 4-Netz-FEM-Verifikationsgate & explizite `FemVerificationLevel`-Hierarchie (`crates/hainbuch-core/src/fem.rs`)**:
+  - Führt `FemVerificationLevel::{Unverified, NumericalConvergence, ThreeGridVerified, FourGridVerified, IndependentlyValidated}` auf `AdaptiveConvergenceReport` und `require_4grid_verification: bool` auf `AdaptiveConvergenceConfig` ein.
+  - Ein fehlgeschlagener unabhängiger 4-Netz-Check (`fourth_grid_verified == Some(false)`) blockiert `ConvergenceVerdict::Converged` ab sofort **bedingungslos** (auch wenn `require_4grid_verification == false`); bei `require_4grid_verification == true` sind >= 4 Netze mit bestandenem 4-Netz-Check zwingend erforderlich.
+- **P0 — Original-bezogene Sketch-`ExploreAlternatives`-Prüfung & Hybrid-Konditionierung mit orthogonalem Sparse-Givens-QR (`crates/hainbuch-sketch/src/lib.rs`, `tests.rs`)**:
+  - `Sketch2D::count_branch_flips_vs()` bewertet in `BranchPolicy::ExploreAlternatives` jede Alternativlösung strikt relativ zur **unveränderten Original-Skizze** (nie gegen den künstlich gespiegelten Startwert).
+  - Ein Pivot-Spread-Konditionsgate (`max_diag / min_pivot > 1e10`) in `solve_damped_sparse_ldlt` schaltet bei schlecht konditionierten großen Skizzen (`nc > 80`) automatisch auf einen neuen orthogonalen **Row-Sparse-Givens-QR-Löser (`solve_damped_sparse_qr`)** direkt auf `[J; sqrt(lambda) I]` um — ohne `J^T J`-Konditionsquadrierung ($\kappa(J)^2$) und ohne dichte Matrixallokation.
+- **P1 — Analytische OCCT-G0/G1/G2-Flächenstetigkeit, lokale B-Rep-Toleranzen, wasserdichter Boolean-Rollback & echtes Zero-Copy-`rebuild_shared_mesh` (`occt_bridge.cpp`, `hainbuch-kernel`, `eval.rs`, `document.rs`, `qlab06`, `val15`, `bench43`)**:
+  - `BrepSolid::audit_surface_continuity()` (`SurfaceContinuityReport`) wertet per OCCT `BRepLProp_SLProps` & `BRep_Tool::Tolerance` an jeder Innenkante Diederwinkel (`G0`), Tangentenfehler (`G1`), mittlere & Gaußsche Krümmungssprünge (`G2`), 3D-Kanten-Spalt sowie maximale Vertex-/Edge-/Face-Toleranzen aus.
+  - `apply_boolean_or_restore()` prüft zusätzlich `mp.num_solids > 0 && mp.num_faces > 0` mit atomarem Rollback bei offenen Schalen; `PartDocument::rebuild_shared_mesh()` + `RebuildOutput::shared_mesh()` liefern warme Cache-2.0-Meshes als `Arc<RenderMesh>` in **`7,0 µs` P50** ohne OCCT- oder Vertex-Buffer-Klon!
+  - Erweitert das CAD Quality Lab (`qlab06`) um einen geschlossenen 4-Gelenk-Kinematik-Loop (exakt 1 FHG), differenziellen Sparse-LDLT-vs.-Dense-Pose-Abgleich (`< 1e-6 mm`) und einen optionalen `#[ignore]`-1.000-Schritte-Fuzz-Harness (`qlab_nightly_`).
+- **Gemessene `--release`-Benchmarks (Apple M1 Max, macOS 26.4 arm64, `--test-threads=1`):**
+  - **Zero-Copy `rebuild_shared_mesh` Warm-Hit (`O(1)` `Arc`-Share):** **`P50 = 0,0070 ms` (`7,0 µs`)** | `P95 = 0,0085 ms` | `P99 = 0,0266 ms`
+  - **1.000-Teile verknüpfte 3D-Baugruppe (begrenzter Work-Stealing-Pool):** **`P50 = 3,09 ms`** (**27 % schneller als v17.6!**) | `P95 = 3,51 ms` | `P99 = 3,51 ms`
+  - **1.000-Constraint gekoppelte 2D-Skizze (`BranchPolicy::Preserve`):** **`P50 = 2,43 ms`** | `P95 = 2,65 ms` | `P99 = 2,65 ms`
+  - **1.000-Box-3D-BVH-Broad-Phase (2.700 exakte Paare):** **`P50 = 0,243 ms`** | `P95 = 0,378 ms` | `P99 = 0,382 ms`
+  - **Warm-Cache-2.0-`rebuild_incremental`:** **`P50 = 0,839 ms`** | `P95 = 1,079 ms` | `P99 = 1,115 ms`; Trailing-Non-Solid-Fast-Path: **`P50 = 1,563 ms`**; OS-RSS-Delta: **`+5,44 MiB`**.
+
+---
+
 ## [v17.6.0] - 2026-12-22
 
 ### Neu in v17.6.0 — Core Hardening, Sparse Assembly & Sketch Solvers, Unified BranchPolicy, Cache 2.0, Geometry Quality Engine, TNP 3.0, FEM 6-DOF Moment & 4-Grid Verification, GPU Floating-Origin & Automated CAD Quality Lab (`val14`, `bench42`, `cad_quality_lab`, unverändert 36 MCP-Tools)
