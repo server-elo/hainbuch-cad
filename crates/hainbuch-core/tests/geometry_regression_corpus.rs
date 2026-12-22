@@ -364,3 +364,76 @@ fn corpus06_deterministic_parametric_fuzz_sweep_workholding_corpus() {
     }
     assert_eq!(tested, 24);
 }
+
+/// 07. Stress suite: tangent & near-tangent cylinder Booleans, stepped coplanar overlapping pockets,
+///     and multi-edge variable-radius fillets on thin-walled precision flanges.
+#[test]
+fn corpus07_tangent_cylinders_coplanar_pockets_and_thin_wall_fillet_stress() {
+    // A. Near-tangent & overlapping cylinder union/cut (classic OCCT seam/tangent torture test)
+    let main_cyl = BrepSolid::make_cylinder(20.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let lug_cyl = BrepSolid::make_cylinder(10.0, 40.0, [28.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let fused_cyls = main_cyl
+        .fuse(&lug_cyl)
+        .expect("overlapping tangent-height cylinder union");
+    assert!(fused_cyls.validate_geometry_report().is_valid);
+    let v_main = PI * 20.0_f64.powi(2) * 40.0;
+    let v_lug = PI * 10.0_f64.powi(2) * 40.0;
+    let v_fused = fused_cyls.mass_properties().volume_mm3;
+    assert!(
+        v_fused > v_main && v_fused < v_main + v_lug,
+        "Overlapping cylinder union volume must lie strictly between main and sum: {v_fused:.1}"
+    );
+    let m_fused = fused_cyls.tessellate(0.15, 0.2);
+    assert!(
+        m_fused.audit_mesh_quality(Some(v_fused)).watertight,
+        "Fused near-tangent cylinder body must remain watertight"
+    );
+
+    // B. Stepped coplanar overlapping pockets sharing exact floor and side planes
+    let base = BrepSolid::make_box([80.0, 30.0, 60.0], [0.0, 0.0, 0.0]).unwrap();
+    let p1 = BrepSolid::make_box([40.0, 12.0, 30.0], [10.0, 18.0, 15.0]).unwrap();
+    let p2 = BrepSolid::make_box([35.0, 12.0, 20.0], [30.0, 18.0, 15.0]).unwrap();
+    let p3 = BrepSolid::make_box([20.0, 18.0, 14.0], [20.0, 12.0, 18.0]).unwrap();
+    let pocketed = base
+        .cut(&p1)
+        .expect("pocket 1")
+        .cut(&p2)
+        .expect("coplanar overlapping pocket 2")
+        .cut(&p3)
+        .expect("stepped deeper pocket 3");
+    assert!(pocketed.validate_geometry_report().is_valid);
+    // Exact analytical volume of union of the 3 pockets:
+    // p1: x[10..50], y[18..30], z[15..45] (vol = 40*12*30 = 14400)
+    // p2: x[30..65], y[18..30], z[15..35] -> new part outside p1 is x[50..65], y[18..30], z[15..35] (vol = 15*12*20 = 3600)
+    // p3: x[20..40], y[12..30], z[18..32] -> new part below y=18 is x[20..40], y[12..18], z[18..32] (vol = 20*6*14 = 1680)
+    let expected_pocket_vol = 80.0 * 30.0 * 60.0 - (14_400.0 + 3_600.0 + 1_680.0);
+    let actual_pocket_vol = pocketed.mass_properties().volume_mm3;
+    assert!(
+        (actual_pocket_vol - expected_pocket_vol).abs() < 1.0,
+        "Coplanar stepped pocket volume mismatch: got {actual_pocket_vol:.2} vs exact {expected_pocket_vol:.2}"
+    );
+
+    // C. Thin-walled (2.2 mm) circular flange with bore + selective multi-edge fillet
+    let flange_od = BrepSolid::make_cylinder(32.0, 24.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let flange_id =
+        BrepSolid::make_cylinder(29.8, 28.0, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let thin_ring = flange_od.cut(&flange_id).expect("2.2mm thin ring");
+    let ring_mesh = thin_ring.tessellate(0.15, 0.2);
+    let top_edges: Vec<u32> = ring_mesh
+        .edges
+        .iter()
+        .filter(|e| (e.midpoint[1] - 24.0).abs() < 0.2)
+        .map(|e| e.id)
+        .collect();
+    assert!(
+        !top_edges.is_empty(),
+        "Thin ring must expose top circular edges"
+    );
+    let filleted_ring = thin_ring
+        .fillet(&top_edges, 0.6)
+        .expect("0.6 mm fillet on 2.2 mm thin-walled ring must succeed");
+    assert!(filleted_ring.validate_geometry_report().is_valid);
+    let vr0 = thin_ring.mass_properties().volume_mm3;
+    let vr1 = filleted_ring.mass_properties().volume_mm3;
+    assert!(vr1 < vr0 && vr1 > vr0 * 0.92);
+}

@@ -320,6 +320,10 @@ pub enum ClosedProfile2D {
     },
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolveReport {
     pub status: SolveStatus,
@@ -344,6 +348,14 @@ pub struct SolveReport {
     /// even when `max_residual` is capped for JSON serialization).
     #[serde(default)]
     pub has_non_finite: bool,
+    /// Number of geometric orientation/solution-branch inversions detected relative to the
+    /// pre-solve sketch configuration (e.g. mirrored triangle corners, flipped tangent sides,
+    /// or reversed non-angle-driven line segments).
+    #[serde(default)]
+    pub branch_flips_detected: usize,
+    /// True when no unexpected geometric solution-branch inversion occurred during solving.
+    #[serde(default = "default_true_bool")]
+    pub branch_preserved: bool,
 }
 
 /// Explicit diagnostic classification distinguishing a mathematically proven minimal conflict
@@ -4169,6 +4181,8 @@ impl Sketch2D {
                 conflicting_constraints: non_finite_constraints,
                 redundant_constraints: Vec::new(),
                 has_non_finite: true,
+                branch_flips_detected: 0,
+                branch_preserved: true,
             };
         }
         let has_structural_validation_err = !validation_errors.is_empty()
@@ -4219,6 +4233,69 @@ impl Sketch2D {
             }
         }
 
+        // Pre-index point slots & geometric edges for connected-component solution-branch tracking.
+        let mut pt_slot_map: HashMap<EntityId, PSlot> = HashMap::new();
+        for ent in &self.entities {
+            if let SketchEntity::Point {
+                id, x, y, fixed, ..
+            } = *ent
+            {
+                if fixed {
+                    pt_slot_map.insert(id, PSlot::Fixed([x, y]));
+                } else if let Some(&idx) = sys.var_map_pt.get(&id) {
+                    pt_slot_map.insert(id, PSlot::Var(idx));
+                }
+            }
+        }
+        let mut angle_driven_lines: HashSet<EntityId> = HashSet::new();
+        for c in &self.constraints {
+            if let SketchConstraint::Angle { line_a, line_b, .. } = *c {
+                angle_driven_lines.insert(line_a);
+                angle_driven_lines.insert(line_b);
+            }
+        }
+        // Adjacency list for topological corner-orientation invariants (Lines, Arcs, Distance pairs).
+        let mut point_neighbors: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+        let mut add_undirected_edge = |u: EntityId, v: EntityId| {
+            if u != v {
+                let nu = point_neighbors.entry(u).or_default();
+                if !nu.contains(&v) {
+                    nu.push(v);
+                }
+                let nv = point_neighbors.entry(v).or_default();
+                if !nv.contains(&u) {
+                    nv.push(u);
+                }
+            }
+        };
+        let mut non_angle_line_slots: Vec<(PSlot, PSlot)> = Vec::new();
+        for ent in &self.entities {
+            match *ent {
+                SketchEntity::Line { id, start, end, .. } => {
+                    add_undirected_edge(start, end);
+                    if !angle_driven_lines.contains(&id) {
+                        if let (Some(&sa), Some(&sb)) =
+                            (pt_slot_map.get(&start), pt_slot_map.get(&end))
+                        {
+                            non_angle_line_slots.push((sa, sb));
+                        }
+                    }
+                }
+                SketchEntity::Arc {
+                    center, start, end, ..
+                } => {
+                    add_undirected_edge(center, start);
+                    add_undirected_edge(center, end);
+                }
+                _ => {}
+            }
+        }
+        for c in &self.constraints {
+            if let SketchConstraint::Distance { a, b, .. } = *c {
+                add_undirected_edge(a, b);
+            }
+        }
+
         let mut var_status = vec![SolveStatus::UnderDefined; n];
         let mut iterations = 0usize;
         let mut total_rank = 0usize;
@@ -4228,10 +4305,12 @@ impl Sketch2D {
         let mut any_comp_inconsistent = false;
         let mut any_comp_not_converged = false;
         let mut any_comp_over_defined = false;
+        let mut total_branch_flips = 0usize;
         let mut conflicting_constraints: Vec<ConstraintId> = non_finite_constraints;
         let mut redundant_constraints: Vec<ConstraintId> = Vec::new();
 
-        // Solve each connected component independently with damped Householder QR.
+        // Solve each connected component independently with damped Householder QR
+        // + residual homotopy continuation guard to preserve geometric solution branches.
         for comp_id in 0..comp_vars.len() {
             let vars = &comp_vars[comp_id];
             let c_indices = &comp_compiled[comp_id];
@@ -4244,7 +4323,18 @@ impl Sketch2D {
             }
 
             let x_comp_init: Vec<f64> = vars.iter().map(|&g| x_vec[g]).collect();
+            let comp_var_set: HashSet<usize> = vars.iter().copied().collect();
+            let invariants = BranchInvariants::build_for_component(
+                &x_vec,
+                &comp_var_set,
+                &pt_slot_map,
+                &point_neighbors,
+                &non_angle_line_slots,
+                &sys,
+                c_indices,
+            );
             let (mut r_comp, _) = sys.residuals_subset(&x_vec, c_indices);
+            let r_comp_init = r_comp.clone();
             let mc = r_comp.len();
             let initial_cost: f64 = r_comp.iter().map(|v| v * v).sum();
             let initial_max_res = max_abs_residual(&r_comp);
@@ -4662,6 +4752,77 @@ impl Sketch2D {
                     }
                 }
 
+                // Residual Homotopy Continuation guard:
+                // When direct Gauss-Newton jumped to a mirrored/flipped solution branch (`flips > 0`)
+                // OR stalled on a large parameter jump (`direct_max > tol`), trace the continuous
+                // manifold H(x, t) = r(x) - (1 - t)*r(x_0) = 0 from t = 0 to t = 1 using the exact
+                // AD Jacobian J(x). Adopt the homotopy branch whenever it strictly reduces branch
+                // flips (or rescues convergence without adding flips).
+                let direct_max_opt = max_abs_residual(&r_comp);
+                let direct_flips = if !comp_non_finite {
+                    invariants.count_flips(&x_vec)
+                } else {
+                    0
+                };
+                let needs_homotopy = initial_max_res.is_some_and(|im| im > tol)
+                    && ((direct_max_opt.is_some_and(|dm| dm <= tol) && direct_flips > 0)
+                        || direct_max_opt.is_none_or(|dm| dm > tol));
+                if needs_homotopy {
+                    if let Some((x_hom_comp, r_hom, hom_iters)) = solve_component_homotopy(
+                        &sys,
+                        c_indices,
+                        vars,
+                        &global_to_local,
+                        &var_min,
+                        &x_vec,
+                        &x_comp_init,
+                        &r_comp_init,
+                        &invariants,
+                    ) {
+                        let mut x_probe = x_vec.clone();
+                        for (k, &g) in vars.iter().enumerate() {
+                            x_probe[g] = x_hom_comp[k];
+                        }
+                        let hom_max_opt = max_abs_residual(&r_hom);
+                        let hom_flips = invariants.count_flips(&x_probe);
+                        let direct_disp: f64 = vars
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &g)| (x_vec[g] - x_comp_init[k]).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        let hom_disp: f64 = vars
+                            .iter()
+                            .enumerate()
+                            .map(|(k, _)| (x_hom_comp[k] - x_comp_init[k]).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        let adopt_homotopy = match (direct_max_opt, hom_max_opt) {
+                            (Some(dm), Some(hm)) if dm <= tol => {
+                                hm <= tol
+                                    && (hom_flips < direct_flips
+                                        || (hom_flips == direct_flips
+                                            && hom_disp + 1e-6 < direct_disp))
+                            }
+                            (Some(dm), Some(hm)) => {
+                                (hm <= tol && dm > tol)
+                                    || (hm < dm - 1e-6 && hom_flips <= direct_flips)
+                            }
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if adopt_homotopy {
+                            for (k, &g) in vars.iter().enumerate() {
+                                x_vec[g] = x_hom_comp[k];
+                            }
+                            cost_cur = r_hom.iter().map(|v| v * v).sum();
+                            r_comp = r_hom;
+                            comp_iters = comp_iters.max(hom_iters);
+                            comp_non_finite = false;
+                        }
+                    }
+                }
+
                 // Roll back if the trajectory produced non-finite / out-of-bounds values
                 // (> MAX_SKETCH_DIM_MM) or genuinely diverged in both max residual AND unscaled
                 // L2 cost (avoiding false rollbacks when row equilibration improves mixed-unit
@@ -4809,6 +4970,8 @@ impl Sketch2D {
                 for (k, &g) in vars.iter().enumerate() {
                     x_vec[g] = x_comp_init[k];
                 }
+            } else {
+                total_branch_flips += invariants.count_flips(&x_vec);
             }
             for &g in vars {
                 var_status[g] = comp_status;
@@ -5093,6 +5256,8 @@ impl Sketch2D {
             conflicting_constraints,
             redundant_constraints,
             has_non_finite: any_non_finite_residual,
+            branch_flips_detected: total_branch_flips,
+            branch_preserved: total_branch_flips == 0,
         }
     }
 
@@ -5396,6 +5561,30 @@ impl Sketch2D {
         ) && report.max_residual.is_finite()
             && report.max_residual <= 1e-6
             && report.conflicting_constraints.is_empty();
+        if ok {
+            *self = candidate;
+            Ok(report)
+        } else {
+            Err(Box::new(report))
+        }
+    }
+
+    /// Branch-preserving transactional sketch solve: evaluates on a clone and commits to `self`
+    /// ONLY if the sketch converges cleanly with zero conflicts, finite residual `<= 1e-6`, AND
+    /// zero geometric solution-branch inversions (`report.branch_preserved && report.branch_flips_detected == 0`).
+    /// Otherwise rolls back completely and returns `Err(report)` so downstream parametric features
+    /// are never silently mirrored or inverted.
+    pub fn solve_preserving_branch(&mut self) -> Result<SolveReport, Box<SolveReport>> {
+        let mut candidate = self.clone();
+        let report = candidate.solve();
+        let ok = matches!(
+            report.status,
+            SolveStatus::FullyDefined | SolveStatus::UnderDefined | SolveStatus::OverDefined
+        ) && report.max_residual.is_finite()
+            && report.max_residual <= 1e-6
+            && report.conflicting_constraints.is_empty()
+            && report.branch_preserved
+            && report.branch_flips_detected == 0;
         if ok {
             *self = candidate;
             Ok(report)
@@ -7835,6 +8024,366 @@ fn seg_circle_intersections(a: [f64; 2], b: [f64; 2], c: [f64; 2], r: f64) -> Ve
         }
     }
     out
+}
+
+struct BranchInvariants {
+    /// Topological corners `(a, pivot, c, initial_sign)` where initial signed area was well away from 0.
+    corners: Vec<(PSlot, PSlot, PSlot, f64)>,
+    /// Directed non-angle-driven line segments `(start, end, initial_unit_dir)`.
+    segments: Vec<(PSlot, PSlot, [f64; 2])>,
+    /// Circle/line half-plane invariants `(line_p0, line_p1, circle_center, initial_sign)`.
+    tangent_sides: Vec<(PSlot, PSlot, PSlot, f64)>,
+}
+
+impl BranchInvariants {
+    fn eval_slot(slot: PSlot, x: &[f64]) -> [f64; 2] {
+        match slot {
+            PSlot::Fixed(v) => v,
+            PSlot::Var(i) => [x[i], x[i + 1]],
+        }
+    }
+
+    fn slot_in_comp(slot: PSlot, comp_vars: &HashSet<usize>) -> bool {
+        match slot {
+            PSlot::Fixed(_) => false,
+            PSlot::Var(i) => comp_vars.contains(&i),
+        }
+    }
+
+    fn build_for_component(
+        x_init: &[f64],
+        comp_vars: &HashSet<usize>,
+        pt_slot_map: &HashMap<EntityId, PSlot>,
+        point_neighbors: &HashMap<EntityId, Vec<EntityId>>,
+        non_angle_line_slots: &[(PSlot, PSlot)],
+        sys: &System,
+        c_indices: &[usize],
+    ) -> Self {
+        let mut corners = Vec::new();
+        for (&pivot_id, nbrs) in point_neighbors {
+            if nbrs.len() < 2 {
+                continue;
+            }
+            let Some(&p_slot) = pt_slot_map.get(&pivot_id) else {
+                continue;
+            };
+            let p = Self::eval_slot(p_slot, x_init);
+            // Cap pairwise combinations per hub to keep large star graphs fast.
+            let m = nbrs.len().min(12);
+            for i in 0..m {
+                let Some(&a_slot) = pt_slot_map.get(&nbrs[i]) else {
+                    continue;
+                };
+                for &nbr_j in &nbrs[(i + 1)..m] {
+                    let Some(&c_slot) = pt_slot_map.get(&nbr_j) else {
+                        continue;
+                    };
+                    if !Self::slot_in_comp(p_slot, comp_vars)
+                        && !Self::slot_in_comp(a_slot, comp_vars)
+                        && !Self::slot_in_comp(c_slot, comp_vars)
+                    {
+                        continue;
+                    }
+                    let a = Self::eval_slot(a_slot, x_init);
+                    let c = Self::eval_slot(c_slot, x_init);
+                    let va = [a[0] - p[0], a[1] - p[1]];
+                    let vc = [c[0] - p[0], c[1] - p[1]];
+                    let la = va[0].hypot(va[1]);
+                    let lc = vc[0].hypot(vc[1]);
+                    if la > 1e-3 && lc > 1e-3 {
+                        let cross = va[0] * vc[1] - va[1] * vc[0];
+                        if cross.abs() > 0.02 * la * lc {
+                            corners.push((a_slot, p_slot, c_slot, cross.signum()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut segments = Vec::new();
+        for &(sa, sb) in non_angle_line_slots {
+            if !Self::slot_in_comp(sa, comp_vars) && !Self::slot_in_comp(sb, comp_vars) {
+                continue;
+            }
+            let pa = Self::eval_slot(sa, x_init);
+            let pb = Self::eval_slot(sb, x_init);
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let len = dx.hypot(dy);
+            if len > 1e-3 {
+                segments.push((sa, sb, [dx / len, dy / len]));
+            }
+        }
+
+        let mut tangent_sides = Vec::new();
+        for &c_idx in c_indices {
+            if let CC::TangentLineCircle { p0, p1, c, .. } = sys.compiled[c_idx].kind {
+                let a = Self::eval_slot(p0, x_init);
+                let b = Self::eval_slot(p1, x_init);
+                let cp = Self::eval_slot(c, x_init);
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len = dx.hypot(dy);
+                if len > 1e-3 {
+                    let sd = ((cp[0] - a[0]) * dy - (cp[1] - a[1]) * dx) / len;
+                    if sd.abs() > 1e-3 {
+                        tangent_sides.push((p0, p1, c, sd.signum()));
+                    }
+                }
+            }
+        }
+
+        Self {
+            corners,
+            segments,
+            tangent_sides,
+        }
+    }
+
+    fn count_flips(&self, x: &[f64]) -> usize {
+        let mut flips = 0usize;
+        for &(a_slot, p_slot, c_slot, init_sign) in &self.corners {
+            let a = Self::eval_slot(a_slot, x);
+            let p = Self::eval_slot(p_slot, x);
+            let c = Self::eval_slot(c_slot, x);
+            let va = [a[0] - p[0], a[1] - p[1]];
+            let vc = [c[0] - p[0], c[1] - p[1]];
+            let la = va[0].hypot(va[1]);
+            let lc = vc[0].hypot(vc[1]);
+            if la > 1e-4 && lc > 1e-4 {
+                let cross = va[0] * vc[1] - va[1] * vc[0];
+                if cross * init_sign < -0.01 * la * lc {
+                    flips += 1;
+                }
+            }
+        }
+        for &(sa, sb, u0) in &self.segments {
+            let pa = Self::eval_slot(sa, x);
+            let pb = Self::eval_slot(sb, x);
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let len = dx.hypot(dy);
+            if len > 1e-4 {
+                let dot = (dx * u0[0] + dy * u0[1]) / len;
+                if dot < -std::f64::consts::FRAC_1_SQRT_2 {
+                    flips += 1;
+                }
+            }
+        }
+        for &(p0, p1, c, init_sign) in &self.tangent_sides {
+            let a = Self::eval_slot(p0, x);
+            let b = Self::eval_slot(p1, x);
+            let cp = Self::eval_slot(c, x);
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len > 1e-4 {
+                let sd = ((cp[0] - a[0]) * dy - (cp[1] - a[1]) * dx) / len;
+                if sd * init_sign < -1e-4 {
+                    flips += 1;
+                }
+            }
+        }
+        flips
+    }
+}
+
+/// Solves a connected component along the continuous residual homotopy
+/// `H(x, t) = r(x) - (1 - t) * r(x_0) = 0` from `t = 0` to `t = 1` using the exact AD Jacobian
+/// `J(x)` and branch-aware backtracking, preserving the physical solution branch across large
+/// parametric dimension jumps.
+#[allow(clippy::too_many_arguments)]
+fn solve_component_homotopy(
+    sys: &System,
+    c_indices: &[usize],
+    vars: &[usize],
+    global_to_local: &[usize],
+    var_min: &[Option<f64>],
+    x_template: &[f64],
+    x_comp_init: &[f64],
+    r0: &[f64],
+    invariants: &BranchInvariants,
+) -> Option<(Vec<f64>, Vec<f64>, usize)> {
+    let mc = r0.len();
+    let nc = vars.len();
+    if mc == 0 || nc == 0 {
+        return None;
+    }
+    let mut x_work = x_template.to_vec();
+    for (k, &g) in vars.iter().enumerate() {
+        x_work[g] = x_comp_init[k];
+    }
+    let mut x_stage_best = x_comp_init.to_vec();
+    let mut total_iters = 0usize;
+
+    // Adaptive homotopy schedule: start with 12 uniform steps and subdivide if a stage stalls.
+    let mut t_cur = 0.0_f64;
+    let mut dt = 1.0 / 12.0;
+    let mut stage_count = 0usize;
+
+    while t_cur < 1.0 - 1e-12 && stage_count < 48 {
+        stage_count += 1;
+        let t_next = (t_cur + dt).min(1.0);
+        let one_minus_t = 1.0 - t_next;
+        let is_final = (1.0 - t_next) <= 1e-12;
+        let stage_tol = if is_final { 1e-9 } else { 1e-4 };
+        let max_stage_iters = if is_final { 50 } else { 20 };
+
+        let x_saved = x_stage_best.clone();
+        for (k, &g) in vars.iter().enumerate() {
+            x_work[g] = x_stage_best[k];
+        }
+        let mut x_cur = x_stage_best.clone();
+        let (r_raw0, _) = sys.residuals_subset(&x_work, c_indices);
+        let mut r_hom: Vec<f64> = r_raw0
+            .iter()
+            .zip(r0.iter())
+            .map(|(&ri, &r0i)| ri - one_minus_t * r0i)
+            .collect();
+        let mut lambda = 1e-3_f64;
+        let mut cur_flips = invariants.count_flips(&x_work);
+
+        for _ in 0..max_stage_iters {
+            let Some(cur_max) = max_abs_residual(&r_hom) else {
+                break;
+            };
+            if cur_max < stage_tol {
+                break;
+            }
+            total_iters += 1;
+            let jac_local = sys.jacobian_subset_local(&x_work, c_indices, global_to_local);
+            let row_weights: Vec<f64> = jac_local
+                .iter()
+                .map(|row| {
+                    let rn = sparse_dot(row, row).sqrt();
+                    if rn.is_finite() && rn > 1e-9 {
+                        (1.0 / rn).clamp(1e-6, 1e6)
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            let jac_scaled: Vec<Vec<(usize, f64)>> = jac_local
+                .iter()
+                .zip(row_weights.iter())
+                .map(|(row, &w)| row.iter().map(|&(c, v)| (c, v * w)).collect())
+                .collect();
+            let r_scaled: Vec<f64> = r_hom
+                .iter()
+                .zip(row_weights.iter())
+                .map(|(&ri, &w)| ri * w)
+                .collect();
+            let merit_cur: f64 = r_scaled.iter().map(|v| v * v).sum();
+            if !merit_cur.is_finite() {
+                break;
+            }
+            let Some(dx) = solve_damped_qr(mc, nc, &jac_scaled, &r_scaled, lambda) else {
+                lambda = (lambda * 10.0).min(1e6);
+                continue;
+            };
+            if dx.iter().any(|v| !v.is_finite()) {
+                lambda = (lambda * 10.0).min(1e6);
+                continue;
+            }
+
+            // Two-pass line search: first pass strictly forbids introducing new branch flips;
+            // fallback pass allows it only if no non-flipping descent exists (e.g. forced inversion).
+            let mut accepted = false;
+            for forbid_new_flips in [true, false] {
+                if accepted {
+                    break;
+                }
+                let mut alpha = 1.0_f64;
+                for _ls in 0..8 {
+                    let mut in_bounds = true;
+                    for (k, &g) in vars.iter().enumerate() {
+                        let mut cand = x_cur[k] + alpha * dx[k];
+                        if let Some(min_v) = var_min[g] {
+                            if cand < min_v {
+                                cand = min_v;
+                            }
+                        }
+                        if !cand.is_finite() || cand.abs() > MAX_SKETCH_DIM_MM {
+                            in_bounds = false;
+                            break;
+                        }
+                        x_work[g] = cand;
+                    }
+                    if !in_bounds {
+                        alpha *= 0.5;
+                        continue;
+                    }
+                    let cand_flips = invariants.count_flips(&x_work);
+                    if forbid_new_flips && cand_flips > cur_flips {
+                        alpha *= 0.5;
+                        continue;
+                    }
+                    let (r_try_raw, _) = sys.residuals_subset(&x_work, c_indices);
+                    let r_try_hom: Vec<f64> = r_try_raw
+                        .iter()
+                        .zip(r0.iter())
+                        .map(|(&ri, &r0i)| ri - one_minus_t * r0i)
+                        .collect();
+                    if max_abs_residual(&r_try_hom).is_none() {
+                        alpha *= 0.5;
+                        continue;
+                    }
+                    let merit_new: f64 = r_try_hom
+                        .iter()
+                        .zip(row_weights.iter())
+                        .map(|(&ri, &w)| (ri * w).powi(2))
+                        .sum();
+                    if merit_new.is_finite() && merit_new < merit_cur {
+                        for (k, &g) in vars.iter().enumerate() {
+                            x_cur[k] = x_work[g];
+                        }
+                        r_hom = r_try_hom;
+                        cur_flips = cand_flips;
+                        lambda = if alpha >= 1.0 {
+                            (lambda * 0.35).max(1e-12)
+                        } else {
+                            (lambda * 0.6).max(1e-12)
+                        };
+                        accepted = true;
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+            }
+            if !accepted {
+                for (k, &g) in vars.iter().enumerate() {
+                    x_work[g] = x_cur[k];
+                }
+                lambda = (lambda * 5.0).min(1e6);
+            }
+        }
+
+        let stage_ok = max_abs_residual(&r_hom).is_some_and(|m| m <= (stage_tol * 100.0).max(1e-2));
+        if stage_ok || dt <= 1.0 / 64.0 {
+            x_stage_best = x_cur;
+            t_cur = t_next;
+            if stage_ok && dt < 1.0 / 12.0 {
+                dt = (dt * 1.5).min(1.0 / 12.0);
+            }
+        } else {
+            // Subdivide homotopy step when crossing a curved/stiff region.
+            x_stage_best = x_saved;
+            dt *= 0.5;
+        }
+    }
+
+    for (k, &g) in vars.iter().enumerate() {
+        x_work[g] = x_stage_best[k];
+    }
+    if x_stage_best
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > MAX_SKETCH_DIM_MM)
+    {
+        return None;
+    }
+    let (r_final, _) = sys.residuals_subset(&x_work, c_indices);
+    max_abs_residual(&r_final)?;
+    Some((x_stage_best, r_final, total_iters))
 }
 
 #[cfg(test)]

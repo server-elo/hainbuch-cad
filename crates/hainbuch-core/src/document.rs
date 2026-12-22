@@ -2001,7 +2001,7 @@ impl PartDocument {
 
     fn rebuild_impl(
         &self,
-        cache: Option<&mut RebuildCache>,
+        mut cache: Option<&mut RebuildCache>,
         linear_deflection: f64,
     ) -> RebuildOutput {
         let t0 = Instant::now();
@@ -2067,149 +2067,185 @@ impl PartDocument {
             .unwrap_or(eval_features.len())
             .min(eval_features.len());
 
-        let (mut state, feature_timings, reused_features, evaluated_features) = if let Some(c) =
-            cache
-        {
-            let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
-            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
-            for feat in &eval_features {
-                let h = prev_hash.and_then(|ph| {
-                    compute_feature_chain_hash(
-                        ph,
-                        feat,
-                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
-                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
-                    )
-                });
-                chain_hashes.push(h);
-                prev_hash = h;
-            }
-
-            let mut k = 0usize;
-            while k < c.entries.len()
-                && k < chain_hashes.len()
-                && chain_hashes[k] == Some(c.entries[k].chain_hash)
-            {
-                k += 1;
-            }
-            c.entries.truncate(k);
-
-            let mut start = k.min(limit);
-            let mut st = if start > 0 {
-                match c.entries[start - 1].state.try_clone() {
-                    Ok(mut cloned) => {
-                        cloned.tnp_face_refs = self.tnp_face_refs.clone();
-                        cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
-                        cloned
-                    }
-                    Err(_) => {
-                        c.clear();
-                        start = 0;
-                        EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
-                    }
+        let (mut state, feature_timings, reused_features, evaluated_features, final_chain_hash) =
+            if let Some(c) = cache.as_deref_mut() {
+                let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
+                let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+                for feat in &eval_features {
+                    let h = prev_hash.and_then(|ph| {
+                        compute_feature_chain_hash(
+                            ph,
+                            feat,
+                            self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                            self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        )
+                    });
+                    chain_hashes.push(h);
+                    prev_hash = h;
                 }
-            } else {
-                EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
-            };
 
-            let mut timings = Vec::with_capacity(limit);
-            for i in 0..start {
-                let feat = &eval_features[i];
-                let entry_state = &c.entries[i].state;
-                timings.push(FeatureTiming {
-                    feature_id: feat.id,
-                    name: feat.name.clone(),
-                    icon: feat.icon().to_string(),
-                    elapsed_ms: 0.0,
-                    from_cache: true,
-                    face_count: entry_state.last_face_count,
-                    edge_count: entry_state.last_edge_count,
-                });
-            }
-
-            let mut snapshot_ok = true;
-            for i in start..limit {
-                let feat = &eval_features[i];
-                let prev_gen = st.solid_generation;
-                let prev_had_solid = st.current_solid.is_some();
-                st.tnp_advanced_inline = false;
-                let ft0 = Instant::now();
-                st.apply_feature(feat);
-                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                if st.solid_generation != prev_gen {
-                    if !st.tnp_advanced_inline {
-                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
-                    }
-                    st.refresh_topology_counts();
+                let mut k = 0usize;
+                while k < c.entries.len()
+                    && k < chain_hashes.len()
+                    && chain_hashes[k] == Some(c.entries[k].chain_hash)
+                {
+                    k += 1;
                 }
-                timings.push(FeatureTiming {
-                    feature_id: feat.id,
-                    name: feat.name.clone(),
-                    icon: feat.icon().to_string(),
-                    elapsed_ms: felapsed,
-                    from_cache: false,
-                    face_count: st.last_face_count,
-                    edge_count: st.last_edge_count,
-                });
-                if let Some(ch) = chain_hashes[i] {
-                    if snapshot_ok && i == c.entries.len() && c.entries.len() < MAX_CACHE_ENTRIES {
-                        match st.try_clone() {
-                            Ok(cloned) => c.entries.push(CacheEntry {
-                                chain_hash: ch,
-                                state: cloned,
-                            }),
-                            Err(_) => {
-                                c.clear();
-                                snapshot_ok = false;
-                            }
+                c.entries.truncate(k);
+
+                let mut start = k.min(limit);
+                let mut st = if start > 0 {
+                    match c.entries[start - 1].state.try_clone() {
+                        Ok(mut cloned) => {
+                            cloned.tnp_face_refs = self.tnp_face_refs.clone();
+                            cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                            cloned
+                        }
+                        Err(_) => {
+                            c.clear();
+                            start = 0;
+                            EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
                         }
                     }
                 } else {
-                    snapshot_ok = false;
+                    EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
+                };
+
+                let mut timings = Vec::with_capacity(limit);
+                for i in 0..start {
+                    let feat = &eval_features[i];
+                    let entry_state = &c.entries[i].state;
+                    timings.push(FeatureTiming {
+                        feature_id: feat.id,
+                        name: feat.name.clone(),
+                        icon: feat.icon().to_string(),
+                        elapsed_ms: 0.0,
+                        from_cache: true,
+                        face_count: entry_state.last_face_count,
+                        edge_count: entry_state.last_edge_count,
+                    });
                 }
-            }
-            (st, timings, start, limit.saturating_sub(start))
-        } else {
-            let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
-            let mut timings = Vec::with_capacity(limit);
-            for feat in &eval_features[..limit] {
-                let prev_gen = st.solid_generation;
-                let prev_had_solid = st.current_solid.is_some();
-                st.tnp_advanced_inline = false;
-                let ft0 = Instant::now();
-                st.apply_feature(feat);
-                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                if st.solid_generation != prev_gen {
-                    if !st.tnp_advanced_inline {
-                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
+
+                let mut snapshot_ok = true;
+                for i in start..limit {
+                    let feat = &eval_features[i];
+                    let prev_gen = st.solid_generation;
+                    let prev_had_solid = st.current_solid.is_some();
+                    st.tnp_advanced_inline = false;
+                    let ft0 = Instant::now();
+                    st.apply_feature(feat);
+                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                    if st.solid_generation != prev_gen {
+                        if !st.tnp_advanced_inline {
+                            st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                        }
+                        st.refresh_topology_counts();
                     }
-                    st.refresh_topology_counts();
+                    timings.push(FeatureTiming {
+                        feature_id: feat.id,
+                        name: feat.name.clone(),
+                        icon: feat.icon().to_string(),
+                        elapsed_ms: felapsed,
+                        from_cache: false,
+                        face_count: st.last_face_count,
+                        edge_count: st.last_edge_count,
+                    });
+                    if let Some(ch) = chain_hashes[i] {
+                        if snapshot_ok
+                            && i == c.entries.len()
+                            && c.entries.len() < MAX_CACHE_ENTRIES
+                        {
+                            match st.try_clone() {
+                                Ok(cloned) => c.entries.push(CacheEntry {
+                                    chain_hash: ch,
+                                    state: cloned,
+                                }),
+                                Err(_) => {
+                                    c.clear();
+                                    snapshot_ok = false;
+                                }
+                            }
+                        }
+                    } else {
+                        snapshot_ok = false;
+                    }
                 }
-                timings.push(FeatureTiming {
-                    feature_id: feat.id,
-                    name: feat.name.clone(),
-                    icon: feat.icon().to_string(),
-                    elapsed_ms: felapsed,
-                    from_cache: false,
-                    face_count: st.last_face_count,
-                    edge_count: st.last_edge_count,
-                });
-            }
-            (st, timings, 0, limit)
-        };
+                let fin_ch = if limit > 0 {
+                    chain_hashes[limit - 1]
+                } else {
+                    None
+                };
+                (st, timings, start, limit.saturating_sub(start), fin_ch)
+            } else {
+                let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+                let mut timings = Vec::with_capacity(limit);
+                for feat in &eval_features[..limit] {
+                    let prev_gen = st.solid_generation;
+                    let prev_had_solid = st.current_solid.is_some();
+                    st.tnp_advanced_inline = false;
+                    let ft0 = Instant::now();
+                    st.apply_feature(feat);
+                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                    if st.solid_generation != prev_gen {
+                        if !st.tnp_advanced_inline {
+                            st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                        }
+                        st.refresh_topology_counts();
+                    }
+                    timings.push(FeatureTiming {
+                        feature_id: feat.id,
+                        name: feat.name.clone(),
+                        icon: feat.icon().to_string(),
+                        elapsed_ms: felapsed,
+                        from_cache: false,
+                        face_count: st.last_face_count,
+                        edge_count: st.last_edge_count,
+                    });
+                }
+                (st, timings, 0, limit, None)
+            };
 
         if !pre_diagnostics.is_empty() {
             pre_diagnostics.extend(state.diagnostics);
             state.diagnostics = pre_diagnostics;
         }
 
-        let (mesh, mass_props, geometry_audit) = if let Some(ref solid) = state.current_solid {
-            (
+        let deflection_bits = linear_deflection.to_bits();
+        let cached_hit = if evaluated_features == 0 {
+            if let (Some(c), Some(fin_ch)) = (cache.as_deref(), final_chain_hash) {
+                c.final_artifacts
+                    .as_ref()
+                    .filter(|fa| fa.chain_hash == fin_ch && fa.deflection_bits == deflection_bits)
+                    .map(|fa| (fa.mesh.clone(), fa.mass_props, fa.geometry_audit.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (mesh, mass_props, geometry_audit) = if let Some(hit) = cached_hit {
+            hit
+        } else if let Some(ref solid) = state.current_solid {
+            let computed = (
                 solid.tessellate(linear_deflection, 0.25),
                 solid.mass_properties(),
                 Some(solid.validate_geometry_report()),
-            )
+            );
+            if let (Some(c), Some(fin_ch)) = (cache, final_chain_hash) {
+                c.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                    chain_hash: fin_ch,
+                    deflection_bits,
+                    mesh: computed.0.clone(),
+                    mass_props: computed.1,
+                    geometry_audit: computed.2.clone(),
+                });
+            }
+            computed
         } else {
+            if let Some(c) = cache {
+                c.final_artifacts = None;
+            }
             (RenderMesh::default(), MassProperties::default(), None)
         };
 

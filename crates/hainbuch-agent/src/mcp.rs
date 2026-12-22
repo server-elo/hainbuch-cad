@@ -1137,6 +1137,9 @@ pub fn tool_definitions() -> Value {
                     "adaptive_convergence": { "type": "boolean", "default": false, "description": "Run automatic multi-step adaptive mesh convergence study with strain energy & stress-singularity detection" },
                     "target_disp_pct": { "type": "number", "default": 2.0, "description": "Target relative displacement convergence tolerance (%) for adaptive_convergence" },
                     "target_stress_pct": { "type": "number", "default": 5.0, "description": "Target relative von Mises stress convergence tolerance (%) for adaptive_convergence" },
+                    "require_3grid_richardson": { "type": "boolean", "default": true, "description": "Require >= 3 refined grids with verified Richardson/GCI discretization estimate before emitting Converged" },
+                    "max_gci_disp_pct": { "type": "number", "description": "Optional explicit maximum allowable fine-grid displacement GCI (%) for adaptive_convergence (defaults to max(2*target_disp_pct, 0.5%))" },
+                    "max_gci_energy_pct": { "type": "number", "description": "Optional explicit maximum allowable fine-grid strain-energy GCI (%) for adaptive_convergence (defaults to max(2*target_energy_pct, 0.5%))" },
                     "probe_points_mm": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Optional 3D stress probe coordinates [[x,y,z], ...] away from singularities for adaptive_convergence (missing/out-of-domain probes yield NotVerified)" },
                     "max_dofs": { "type": "integer", "default": 60000, "description": "Pre-solve DOF budget cap for adaptive_convergence (checked BEFORE invoking solver)" },
                     "max_memory_mb": { "type": "integer", "default": 512, "description": "Pre-solve RAM budget cap in MiB for adaptive_convergence (checked BEFORE invoking solver)" },
@@ -4994,6 +4997,44 @@ DN140_Big,140,24,Aluminum6061
                 .unwrap()
                 .len(),
             1
+        );
+
+        // 6. V17.5: unknown workpiece_material MUST be explicitly rejected (never silently defaulted)
+        let (r_bad_mat, _) = call_json(
+            &mut srv,
+            7,
+            "cad_tolerance_scan",
+            json!({
+                "mode": "clamping_curve",
+                "workpiece_material": "Unobtainium999"
+            }),
+        );
+        assert_eq!(
+            r_bad_mat["result"]["isError"], true,
+            "Unknown workpiece_material must fail explicitly instead of defaulting to steel"
+        );
+
+        // 7. V17.5: cad_run_fem honors require_3grid_richardson=true on 2-grid run (never false Converged)
+        let (r_fem2, p_fem2) = call_json(
+            &mut srv,
+            8,
+            "cad_run_fem",
+            json!({
+                "adaptive_convergence": true,
+                "mesher": "hex8",
+                "start_resolution": 5,
+                "max_resolution": 7,
+                "resolution_step": 2,
+                "target_disp_pct": 20.0,
+                "target_stress_pct": 30.0,
+                "require_3grid_richardson": true,
+                "max_gci_disp_pct": 1.0
+            }),
+        );
+        assert_eq!(r_fem2["result"]["isError"], false);
+        assert_ne!(
+            p_fem2["verdict"], "Converged",
+            "2-grid adaptive FEM with require_3grid_richardson=true must not report Converged"
         );
     }
 }

@@ -3073,3 +3073,131 @@ fn minimal_conflict_core_isolates_exact_contradictory_pair_in_large_sketch() {
         "Truncated probe budget must return ConflictAnalysis::BudgetExceeded, got {budgeted:?}"
     );
 }
+
+#[test]
+fn v17_5_solution_branch_homotopy_prevents_triangle_mirror_flip_across_50_step_sweep() {
+    // Classic CAD mirror-flip trap: fixed base A=(0,0), B=(40,0), apex C initially at (20, +18).
+    // Driving large & sequential leg-length edits must keep C strictly on the +Y solution branch!
+    let mut sk = Sketch2D::new();
+    let pa = sk.add_point(0.0, 0.0, true);
+    let pb = sk.add_point(40.0, 0.0, true);
+    let pc = sk.add_point(20.0, 18.0, false);
+    sk.add_line(pa, pb, false);
+    sk.add_line(pb, pc, false);
+    sk.add_line(pc, pa, false);
+    let cid_ac = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: pa,
+        b: pc,
+        value: 28.0,
+    });
+    let cid_bc = sk.add_constraint(SketchConstraint::Distance {
+        id: 0,
+        a: pb,
+        b: pc,
+        value: 28.0,
+    });
+
+    // Helper to update the two leg lengths cleanly.
+    let set_legs = |sketch: &mut Sketch2D, d_ac: f64, d_bc: f64| {
+        for c in &mut sketch.constraints {
+            match c {
+                SketchConstraint::Distance { id, value, .. } if *id == cid_ac => *value = d_ac,
+                SketchConstraint::Distance { id, value, .. } if *id == cid_bc => *value = d_bc,
+                _ => {}
+            }
+        }
+    };
+    let apex_xy = |sketch: &Sketch2D| -> [f64; 2] {
+        sketch
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Point { id, x, y, .. } if id == pc => Some([x, y]),
+                _ => None,
+            })
+            .expect("apex point")
+    };
+
+    // 1. Large single-step jump (28/28 -> 82/56) where undamped Gauss-Newton can overshoot y=0.
+    set_legs(&mut sk, 82.0, 56.0);
+    let rep_jump = sk
+        .solve_preserving_branch()
+        .expect("large jump must preserve +Y solution branch");
+    assert_eq!(rep_jump.status, SolveStatus::FullyDefined);
+    assert!(rep_jump.max_residual < 1e-6);
+    assert!(rep_jump.branch_preserved);
+    assert_eq!(rep_jump.branch_flips_detected, 0);
+    let p_jump = apex_xy(&sk);
+    assert!(
+        p_jump[1] > 20.0,
+        "Apex C flipped below base after large jump: {p_jump:?}"
+    );
+
+    // 2. 50-step sequential parametric sweep (including shallow triangles near y=6 mm and tall obtuse shapes)
+    for step in 0..50 {
+        let phase = (step as f64) * 0.24;
+        let d_ac = 24.0 + 35.0 * (0.5 + 0.5 * phase.sin());
+        let d_bc = 24.0 + 30.0 * (0.5 + 0.5 * (phase * 1.3 + 0.7).cos());
+        // Guarantee strict triangle inequality with base = 40 mm and altitude >= 5 mm.
+        let d_ac = d_ac.max(22.0);
+        let d_bc = d_bc.max((42.0 - d_ac).max(22.0));
+        set_legs(&mut sk, d_ac, d_bc);
+        let rep = sk.solve_preserving_branch().unwrap_or_else(|e| {
+            panic!("Step {step} (d_ac={d_ac:.2}, d_bc={d_bc:.2}) failed or flipped: {e:?}")
+        });
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert!(rep.max_residual < 1e-6);
+        assert!(rep.branch_preserved);
+        assert_eq!(rep.branch_flips_detected, 0);
+        let p = apex_xy(&sk);
+        assert!(
+            p[1] > 1.0,
+            "Step {step}: apex C flipped to negative Y ({p:?}) for d_ac={d_ac:.2}, d_bc={d_bc:.2}"
+        );
+    }
+}
+
+#[test]
+fn v17_5_solve_preserving_branch_rejects_forced_inversion_and_rolls_back() {
+    let mut sk = Sketch2D::new();
+    let pa = sk.add_point(0.0, 0.0, true);
+    let pb = sk.add_point(40.0, 0.0, true);
+    let pc = sk.add_point(20.0, 25.0, false);
+    sk.add_line(pa, pb, false);
+    sk.add_line(pb, pc, false);
+    sk.add_line(pc, pa, false);
+    // Explicitly force apex C to the mirrored side y = -25 mm
+    sk.add_constraint(SketchConstraint::Fixed {
+        id: 0,
+        point: pc,
+        x: 20.0,
+        y: -25.0,
+    });
+
+    // Strict branch-preserving transactional solve MUST reject and roll back C to (20, +25)
+    let err_rep = sk
+        .solve_preserving_branch()
+        .expect_err("forced mirror inversion must be rejected by solve_preserving_branch");
+    assert!(!err_rep.branch_preserved);
+    assert!(err_rep.branch_flips_detected > 0);
+    let pc_after_rollback = sk
+        .entities
+        .iter()
+        .find_map(|e| match *e {
+            SketchEntity::Point { id, x, y, .. } if id == pc => Some([x, y]),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        (pc_after_rollback[1] - 25.0).abs() < 1e-9,
+        "Rejected branch flip must roll back C cleanly, got {pc_after_rollback:?}"
+    );
+
+    // Regular solve() still satisfies the explicit Fixed constraint AND honestly flags the flip
+    let ok_rep = sk.solve();
+    assert_eq!(ok_rep.status, SolveStatus::FullyDefined);
+    assert!(ok_rep.max_residual < 1e-6);
+    assert!(!ok_rep.branch_preserved);
+    assert!(ok_rep.branch_flips_detected > 0);
+}

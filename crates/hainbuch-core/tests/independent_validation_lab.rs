@@ -1077,3 +1077,139 @@ fn val12_v17_4_independent_asymptotic_gci_rotor_double_root_and_rendermesh_rank(
     );
     assert_eq!(mesh_cmm.status, MetrologyStatus::NotVerified);
 }
+
+/// 13. V17.5 Independent Audit Verification:
+///     - A. Adaptive FEM 2-grid run with `require_3grid_richardson = true` NEVER emits `Converged`
+///     - B. Explicit tight `max_gci_disp_pct` blocks `Converged` without the old 10% floor
+///     - C. `ManufacturerSpecBinding::validate_integrity()` cryptographically detects field tampering
+///       even when `spec_sha256` remains 64 valid hex characters
+///     - D. Wall-thickness Stage-2 fine re-tessellation NEVER silently overwrites a genuine Stage-1 `Fail`
+#[test]
+fn val13_v17_5_fem_3grid_gci_wall_brep_disproof_and_spec_sha256_integrity() {
+    use hainbuch_core::engineering::{ForceN, LengthMm, ManufacturerSpecBinding, Rpm};
+    use hainbuch_core::fem::{
+        run_adaptive_mesh_convergence, AdaptiveConvergenceConfig, ConvergenceVerdict,
+    };
+    use hainbuch_core::job::JobContext;
+
+    // A. P0: Only 2 grids (res=5, 7) MUST NOT emit Converged when require_3grid_richardson = true
+    let bar = BrepSolid::make_box([60.0, 15.0, 15.0], [0.0, 0.0, 0.0]).unwrap();
+    let bar_mesh = bar.tessellate(0.5, 0.3);
+    let bar_mp = bar.mass_properties();
+    let fem_cfg = FemConfig {
+        fixed_side: BoundarySide::LeftX,
+        load_side: BoundarySide::RightX,
+        force_n: [1000.0, 0.0, 0.0],
+        mesher: FemMesherKind::VoxelHex8,
+        ..FemConfig::default()
+    };
+    let two_grid_cfg = AdaptiveConvergenceConfig {
+        start_resolution: 5,
+        max_resolution: 7,
+        resolution_step: 2,
+        target_disp_rel_pct: 20.0,
+        target_energy_rel_pct: 20.0,
+        target_stress_rel_pct: 30.0,
+        require_3grid_richardson: true,
+        ..AdaptiveConvergenceConfig::default()
+    };
+    let rep_2g = run_adaptive_mesh_convergence(
+        &bar,
+        &bar_mesh,
+        &bar_mp,
+        &fem_cfg,
+        &two_grid_cfg,
+        None,
+        &JobContext::new(),
+    );
+    assert_eq!(rep_2g.steps.len(), 2);
+    assert!(rep_2g.discretization_estimate.is_none());
+    assert_ne!(
+        rep_2g.verdict,
+        ConvergenceVerdict::Converged,
+        "2-grid FEM without Richardson GCI MUST NEVER emit Converged when require_3grid_richardson=true"
+    );
+
+    // B. P1: Tight explicit max_gci_disp_pct blocks Converged even when GCI < 10%
+    let bend_cfg = FemConfig {
+        fixed_side: BoundarySide::LeftX,
+        load_side: BoundarySide::RightX,
+        force_n: [0.0, -500.0, 0.0],
+        mesher: FemMesherKind::VoxelHex8,
+        ..FemConfig::default()
+    };
+    let tight_gci_cfg = AdaptiveConvergenceConfig {
+        start_resolution: 5,
+        max_resolution: 11,
+        resolution_step: 3,
+        target_disp_rel_pct: 20.0,
+        target_energy_rel_pct: 20.0,
+        target_stress_rel_pct: 30.0,
+        require_3grid_richardson: true,
+        max_gci_disp_pct: Some(0.01),
+        max_gci_energy_pct: Some(0.01),
+        ..AdaptiveConvergenceConfig::default()
+    };
+    let rep_tight = run_adaptive_mesh_convergence(
+        &bar,
+        &bar_mesh,
+        &bar_mp,
+        &bend_cfg,
+        &tight_gci_cfg,
+        None,
+        &JobContext::new(),
+    );
+    assert_eq!(rep_tight.steps.len(), 3);
+    assert_ne!(
+        rep_tight.verdict,
+        ConvergenceVerdict::Converged,
+        "Strict max_gci_disp_pct=0.01% must block Converged on cantilever bending without 10% floor"
+    );
+
+    // C. P1: ManufacturerSpecBinding canonical SHA-256 catches field tampering despite valid 64-hex hash
+    let mut binding = ManufacturerSpecBinding {
+        manufacturer: "Hainbuch GmbH".into(),
+        product_family: "TOPlus".into(),
+        product_code: "TP-65-VAL13".into(),
+        product_revision: "Rev.2026".into(),
+        datasheet_ref: "DS-VAL13".into(),
+        spec_sha256: String::new(),
+        max_rpm: Rpm(8_000.0),
+        max_axial_draw_force_n: ForceN(55_000.0),
+        max_clamping_force_n: Some(ForceN(180_000.0)),
+        min_workpiece_od_mm: Some(LengthMm(4.0)),
+        max_workpiece_od_mm: Some(LengthMm(65.0)),
+    }
+    .with_computed_hash();
+    assert!(
+        binding.validate_integrity().is_empty(),
+        "Unmodified canonical ManufacturerSpecBinding must pass integrity check"
+    );
+    // Tamper rated max_rpm while preserving the original valid 64-char hex hash!
+    binding.max_rpm = Rpm(25_000.0);
+    assert!(
+        !binding.validate_integrity().is_empty(),
+        "Tampered max_rpm MUST fail cryptographic SHA-256 integrity verification"
+    );
+
+    // D. P1: Wall-thickness Stage-2 MUST preserve genuine Stage-1 Fail (0.80 mm < 1.00 mm)
+    let od = BrepSolid::make_cylinder(15.0, 30.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    let id_thin = BrepSolid::make_cylinder(14.2, 34.0, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let thin_sleeve = od.cut(&id_thin).expect("0.80 mm thin sleeve");
+    let wt_fail =
+        analyze_wall_thickness_with_brep(&thin_sleeve, &thin_sleeve.tessellate(0.2, 0.25), 1.0);
+    assert_eq!(
+        wt_fail.status,
+        WallThicknessStatus::Fail,
+        "Genuine 0.80 mm wall vs 1.00 mm minimum MUST remain Fail across Stage-2"
+    );
+    assert!((wt_fail.min_thickness_mm - 0.8).abs() < 0.08);
+
+    // Healthy 2.0 mm wall vs 1.0 mm minimum cleanly passes
+    let id_ok = BrepSolid::make_cylinder(13.0, 34.0, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let ok_sleeve = od.cut(&id_ok).expect("2.0 mm healthy sleeve");
+    let wt_pass =
+        analyze_wall_thickness_with_brep(&ok_sleeve, &ok_sleeve.tessellate(0.1, 0.2), 1.0);
+    assert_eq!(wt_pass.status, WallThicknessStatus::Pass);
+    assert!((wt_pass.min_thickness_mm - 2.0).abs() < 0.08);
+}

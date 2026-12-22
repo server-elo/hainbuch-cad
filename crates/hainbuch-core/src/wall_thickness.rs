@@ -786,7 +786,7 @@ pub fn analyze_wall_thickness_with_brep(
         let orig_vertex_thickness = rep.vertex_thickness_mm.clone();
         let orig_vertex_samples = rep.vertex_samples.clone();
         let fine = solid.tessellate(0.03, 0.18);
-        let fine_rep = analyze_wall_thickness(&fine, min_allowed_mm);
+        let mut fine_rep = analyze_wall_thickness(&fine, min_allowed_mm);
         // Never discard a genuine thin-wall `Fail` discovered on the finer metrology mesh solely
         // because large meshes (> 250k tris) activate triangle striding and report lower coverage!
         let fine_found_worse_fail = fine_rep.measured_triangles > 0
@@ -795,11 +795,62 @@ pub fn analyze_wall_thickness_with_brep(
                 || fine_rep.min_thickness_mm < rep.min_thickness_mm);
         let fine_better_coverage = fine_rep.measured_triangles > 0
             && fine_rep.sampling_coverage_pct >= rep.sampling_coverage_pct - 1e-6;
-        if fine_found_worse_fail || fine_better_coverage {
+        if fine_found_worse_fail {
             rep = fine_rep;
             if orig_vertex_thickness.len() == display_mesh.positions.len() {
                 rep.vertex_thickness_mm = orig_vertex_thickness;
                 rep.vertex_samples = orig_vertex_samples;
+            }
+        } else if fine_better_coverage {
+            // P1 guard: NEVER silently overwrite a Stage-1 `Fail` with a Stage-2 `Pass` unless
+            // EVERY Stage-1 thin hotspot is mathematically disproved by exact OCCT B-Rep face
+            // distance (`measure_faces_distance >= min_allowed_mm + uncertainty_mm`).
+            let can_safely_replace_stage1_fail = if rep.status == WallThicknessStatus::Fail
+                && fine_rep.status != WallThicknessStatus::Fail
+            {
+                let failing_hotspots: Vec<&ThinWallHotspot> = rep
+                    .hotspots
+                    .iter()
+                    .filter(|h| h.thickness_mm < min_allowed_mm)
+                    .collect();
+                !failing_hotspots.is_empty()
+                    && failing_hotspots.iter().all(|h| {
+                        h.face_id != 0
+                            && h.opposing_face_id != 0
+                            && h.face_id != h.opposing_face_id
+                            && solid
+                                .measure_faces_distance(h.face_id, h.opposing_face_id)
+                                .is_some_and(|m| {
+                                    m.min_distance_mm.is_finite()
+                                        && m.min_distance_mm
+                                            >= min_allowed_mm + fine_rep.uncertainty_mm
+                                })
+                    })
+            } else {
+                true
+            };
+
+            if can_safely_replace_stage1_fail {
+                if rep.status == WallThicknessStatus::Fail
+                    && fine_rep.status != WallThicknessStatus::Fail
+                {
+                    fine_rep.warnings.push(
+                        "Stufe-1-Grobnetz-Unterschreitung wurde per exakter OCCT-B-Rep-Flaechendistanz als Sehnenfehler widerlegt."
+                            .into(),
+                    );
+                }
+                rep = fine_rep;
+                if orig_vertex_thickness.len() == display_mesh.positions.len() {
+                    rep.vertex_thickness_mm = orig_vertex_thickness;
+                    rep.vertex_samples = orig_vertex_samples;
+                }
+            } else {
+                // Stage-1 reported a thin wall that exact B-Rep face distance could NOT disprove:
+                // NEVER downgrade Fail -> Pass; preserve Fail or escalate to conservative NotVerified.
+                rep.warnings.push(format!(
+                    "Stufe-1-Grobnetz meldete Duennstelle (t_min={:.3} mm < {:.2} mm), die im Feinnetz ({:.3} mm) nicht durch exakte B-Rep-Flaechendistanz widerlegt werden konnte — FAIL wird nicht ueberschrieben.",
+                    rep.min_thickness_mm, min_allowed_mm, fine_rep.min_thickness_mm
+                ));
             }
         }
         Some(fine)

@@ -2347,6 +2347,8 @@ impl AgentSession {
                     "converted_entity_ids": converted_entity_ids,
                     "applied_repair": serde_json::to_value(&applied_repair).unwrap_or(Value::Null),
                     "solve_status": format!("{:?}", solve_report.status),
+                    "branch_preserved": solve_report.branch_preserved,
+                    "branch_flips_detected": solve_report.branch_flips_detected,
                     "conflict_analysis": conflict_analysis,
                     "entity_count": sketch.entities.len(),
                     "constraint_count": sketch.constraints.len(),
@@ -4254,6 +4256,22 @@ impl AgentSession {
             if let Some(v) = args.get("target_stress_pct").and_then(|v| v.as_f64()) {
                 if v.is_finite() && v > 0.0 {
                     acfg.target_stress_rel_pct = v.clamp(0.2, 30.0);
+                }
+            }
+            if let Some(req3) = args
+                .get("require_3grid_richardson")
+                .and_then(|v| v.as_bool())
+            {
+                acfg.require_3grid_richardson = req3;
+            }
+            if let Some(v) = args.get("max_gci_disp_pct").and_then(|v| v.as_f64()) {
+                if v.is_finite() && v > 0.0 {
+                    acfg.max_gci_disp_pct = Some(v.clamp(0.05, 50.0));
+                }
+            }
+            if let Some(v) = args.get("max_gci_energy_pct").and_then(|v| v.as_f64()) {
+                if v.is_finite() && v > 0.0 {
+                    acfg.max_gci_energy_pct = Some(v.clamp(0.05, 50.0));
                 }
             }
             if let Some(v) = args.get("max_memory_mb").and_then(|v| v.as_u64()) {
@@ -6616,6 +6634,9 @@ impl AgentSession {
             "saved_hcasm_path": saved_hcasm_path,
             "exported_step_path": exported_step_path,
             "urdf_export": urdf_export,
+            "missing_components": build.missing_components,
+            "material_warnings": build.material_warnings,
+            "has_blocking_errors": build.has_blocking_errors(),
             "diagnostics": build.diagnostics,
             "elapsed_ms": build.elapsed_ms,
         });
@@ -9600,6 +9621,13 @@ impl AgentSession {
             if let Some(mat_s) = args.get("workpiece_material").and_then(|v| v.as_str()) {
                 if let Some(mk) = MaterialKind::from_str_alias(mat_s) {
                     ccfg.workpiece_material = mk;
+                } else {
+                    return ToolResult::err(
+                        format!(
+                            "Unbekanntes Werkstück-Material '{mat_s}'. Unterstützte Materialien: 42CrMo4, Aluminum6061, Stainless304, TitaniumTi6Al4V, BrassCuZn39Pb3, PomDelrin, CarbonFiberCFRP, Inconel718, MagnesiumAZ91D, CarbonCeramicCCMR, RubberMotorsport."
+                        ),
+                        json!({ "workpiece_material": mat_s }),
+                    );
                 }
             }
             if let Some(v) = args.get("workpiece_friction_mu").and_then(|v| v.as_f64()) {

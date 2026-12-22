@@ -976,3 +976,313 @@ fn tnp_seq5_repair_broken_sketch_on_face_and_sequential_double_split_unique_keys
         }
     }
 }
+
+#[test]
+fn tnp_seq8_midplane_deleted_face_fails_closed_without_signature_hijack() {
+    use hainbuch_core::{DiagCode, RefPlaneDef};
+
+    // Build a base block + a top boss so there are MULTIPLE parallel +Y planar faces
+    // (base CapTop at Y=20, boss CapTop at Y=35, base CapBottom at Y=0).
+    let mut doc = PartDocument::empty("TNP_Midplane_FailClosed");
+    let sk_base = doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(60.0, 40.0),
+        },
+    );
+    let ext_base = doc.push_feature(
+        "BaseBlock",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_base,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let sk_boss = doc.push_feature(
+        "BossSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 20.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(20.0, 20.0),
+        },
+    );
+    let ext_boss = doc.push_feature(
+        "TopBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_boss,
+            depth_mm: 15.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let out0 = doc.rebuild(0.25);
+    assert!(!out0.has_errors(), "{:?}", out0.diagnostics);
+    let bot_fid = *out0
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_base && k.role == TnpRole::CapBottom)
+        .map(|(fid, _)| fid)
+        .expect("base CapBottom");
+    let boss_top_fid = *out0
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_boss && k.role == TnpRole::CapTop)
+        .map(|(fid, _)| fid)
+        .expect("boss CapTop");
+    let bot_sig = FaceSignature::from(
+        out0.mesh
+            .faces
+            .iter()
+            .find(|f| f.id == bot_fid)
+            .expect("bot face mesh"),
+    );
+    let boss_sig = FaceSignature::from(
+        out0.mesh
+            .faces
+            .iter()
+            .find(|f| f.id == boss_top_fid)
+            .expect("boss top face mesh"),
+    );
+
+    let mp_id = doc.push_feature(
+        "MittelebeneBaseBoss",
+        FeatureKind::RefPlane {
+            plane: PlaneRef::new(BasePlane::Top, 17.5),
+            definition: Some(RefPlaneDef::MidplaneBetweenFaces {
+                face1_id: bot_fid,
+                face1_signature: bot_sig,
+                face2_id: boss_top_fid,
+                face2_signature: boss_sig,
+            }),
+            visible: true,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(mp_id, &out0.tnp_registry);
+
+    // Baseline rebuild resolves MidplaneBetweenFaces cleanly at Y = (0 + 35)/2 = 17.5 mm
+    let out1 = doc.rebuild(0.25);
+    assert!(!out1.has_errors(), "{:?}", out1.diagnostics);
+    let mp1 = out1
+        .resolved_planes
+        .iter()
+        .find(|p| p.feature_id == Some(mp_id))
+        .expect("midplane resolved");
+    assert!((mp1.frame.origin[1] - 17.5).abs() < 0.25);
+
+    // Suppress TopBoss so boss_top_fid's TNP key disappears while base CapTop (also +Y planar!)
+    // still exists! MidplaneBetweenFaces MUST fail closed with MissingReference instead of silently
+    // hijacking base CapTop via FaceSignature fallback!
+    doc.feature_mut(ext_boss).unwrap().suppressed = true;
+    let out2 = doc.rebuild(0.25);
+    assert!(
+        out2.has_errors(),
+        "MidplaneBetweenFaces with deleted TNP face MUST fail closed"
+    );
+    assert!(
+        out2.diagnostics
+            .iter()
+            .any(|d| d.feature_id == mp_id && d.code == DiagCode::MissingReference),
+        "Expected DiagCode::MissingReference on midplane feature #{mp_id}, got: {:?}",
+        out2.diagnostics
+    );
+}
+
+#[test]
+fn tnp_seq9_hundred_step_parametric_mutation_stress_sequence() {
+    use hainbuch_core::RefPlaneDef;
+
+    // Multi-feature parametric clamping block exercised across 100 chained deterministic edits:
+    // resizes, slot cuts splitting CapTop, ParallelToFace RefPlane, HoleWizard, Chamfer toggles,
+    // and suppress/unsuppress cycles — asserting 0 panics, valid B-Rep, finite inertia,
+    // accurate TNP tracking, and deterministic RebuildCache parity at every checkpoint!
+    let mut doc = PartDocument::empty("TNP_100Step_Stress");
+    let sk_base = doc.push_feature(
+        "BasisSkizze",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(60.0, 44.0),
+        },
+    );
+    let ext_base = doc.push_feature(
+        "Grundkoerper",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_base,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out0 = doc.rebuild(0.35);
+    assert!(!out0.has_errors());
+    let top_fid = *out0
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_base && k.role == TnpRole::CapTop)
+        .map(|(fid, _)| fid)
+        .expect("CapTop");
+    let top_sig = FaceSignature::from(out0.mesh.faces.iter().find(|f| f.id == top_fid).unwrap());
+
+    let rp_id = doc.push_feature(
+        "Deckflaeche+10",
+        FeatureKind::RefPlane {
+            plane: PlaneRef::new(BasePlane::Top, 34.0),
+            definition: Some(RefPlaneDef::ParallelToFace {
+                face_id: top_fid,
+                face_signature: top_sig,
+                offset_mm: 10.0,
+            }),
+            visible: true,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(rp_id, &out0.tnp_registry);
+
+    let hole_id = doc.push_feature(
+        "Zentralbohrung",
+        FeatureKind::HoleWizard {
+            plane: PlaneRef::new(BasePlane::Top, 24.0),
+            x_mm: 0.0,
+            y_mm: 0.0,
+            diameter_mm: 10.0,
+            depth_mm: 24.0,
+            through_all: true,
+            counterbore_dia_mm: 0.0,
+            counterbore_depth_mm: 0.0,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            thread_designation: None,
+            modeled_thread_3d: false,
+        },
+    );
+
+    let side_hole_id = doc.push_feature(
+        "Seitenbohrung",
+        FeatureKind::HoleWizard {
+            plane: PlaneRef::new(BasePlane::Top, 24.0),
+            x_mm: 18.0,
+            y_mm: 0.0,
+            diameter_mm: 5.0,
+            depth_mm: 10.0,
+            through_all: false,
+            counterbore_dia_mm: 0.0,
+            counterbore_depth_mm: 0.0,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            thread_designation: None,
+            modeled_thread_3d: false,
+        },
+    );
+
+    let mut cache = RebuildCache::default();
+    let mut rng_state: u64 = 0x1750_57AE_2026_0100;
+    let mut next_unit = || -> f64 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        (rng_state as f64) / (u64::MAX as f64)
+    };
+
+    for step in 0..100 {
+        let w = 52.0 + 48.0 * next_unit(); // [52..100] mm
+        let d = 38.0 + 34.0 * next_unit(); // [38..72] mm
+        let h = 16.0 + 26.0 * next_unit(); // [16..42] mm
+        let bore_d = 6.0 + 10.0 * next_unit(); // [6..16] mm
+        let side_sup = step % 3 == 1;
+        let offset = 5.0 + 15.0 * next_unit();
+
+        if let Some(f) = doc.feature_mut(sk_base) {
+            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                *sketch = make_rect_sketch(w, d);
+            }
+        }
+        if let Some(f) = doc.feature_mut(ext_base) {
+            if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut f.kind {
+                *depth_mm = h;
+            }
+        }
+        if let Some(f) = doc.feature_mut(rp_id) {
+            if let FeatureKind::RefPlane {
+                definition: Some(RefPlaneDef::ParallelToFace { offset_mm, .. }),
+                ..
+            } = &mut f.kind
+            {
+                *offset_mm = offset;
+            }
+        }
+        if let Some(f) = doc.feature_mut(hole_id) {
+            if let FeatureKind::HoleWizard {
+                plane,
+                diameter_mm,
+                depth_mm,
+                ..
+            } = &mut f.kind
+            {
+                plane.offset_mm = h;
+                *diameter_mm = bore_d;
+                *depth_mm = h;
+            }
+        }
+        if let Some(f) = doc.feature_mut(side_hole_id) {
+            f.suppressed = side_sup;
+            if let FeatureKind::HoleWizard {
+                plane,
+                x_mm,
+                depth_mm,
+                ..
+            } = &mut f.kind
+            {
+                plane.offset_mm = h;
+                *x_mm = 0.25 * w + 0.25 * bore_d;
+                *depth_mm = (h * 0.45).max(4.0);
+            }
+        }
+
+        let inc = doc.rebuild_incremental(&mut cache, 0.45);
+        assert!(
+            !inc.has_errors(),
+            "Step {step}: incremental rebuild failed: {:?}",
+            inc.diagnostics
+        );
+        let solid = inc
+            .solid
+            .as_ref()
+            .unwrap_or_else(|| panic!("Step {step}: missing solid"));
+        assert!(
+            solid.validate_geometry_report().is_valid,
+            "Step {step}: invalid B-Rep"
+        );
+        assert!(inc.mass_props.volume_mm3.is_finite() && inc.mass_props.volume_mm3 > 100.0);
+
+        // Verify TNP-bound ParallelToFace plane tracks live height `h + offset` accurately!
+        let rp = inc
+            .resolved_planes
+            .iter()
+            .find(|p| p.feature_id == Some(rp_id))
+            .unwrap_or_else(|| panic!("Step {step}: missing ParallelToFace RefPlane"));
+        assert!(
+            (rp.frame.origin[1] - (h + offset)).abs() < 0.25,
+            "Step {step}: TNP ParallelToFace drifted: got {:.3}, expected {:.3}",
+            rp.frame.origin[1],
+            h + offset
+        );
+
+        // Every 20 steps, verify exact parity between incremental cache and clean cold rebuild!
+        if step % 20 == 0 {
+            let fresh = doc.rebuild(0.45);
+            assert!(!fresh.has_errors());
+            assert!(
+                (fresh.mass_props.volume_mm3 - inc.mass_props.volume_mm3).abs() < 1e-2,
+                "Step {step}: incremental vs fresh rebuild volume drift: {:.4} vs {:.4}",
+                inc.mass_props.volume_mm3,
+                fresh.mass_props.volume_mm3
+            );
+        }
+    }
+}

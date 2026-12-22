@@ -809,7 +809,22 @@ pub struct AssemblyBuildOutput {
     pub component_parts: Vec<BuiltAssemblyPart>,
     pub in_context_resolved: Vec<InContextResolvedLink>,
     pub diagnostics: Vec<String>,
+    /// Active components that failed to build or whose external STEP/IGES/BREP files were missing
+    /// or invalid (never silently dropped from mass/BOM/collision results).
+    pub missing_components: Vec<String>,
+    /// Explicit material assumption warnings (e.g. external STEP component with unspecified
+    /// material falling back to default 42CrMo4 steel density).
+    pub material_warnings: Vec<String>,
     pub elapsed_ms: f64,
+}
+
+impl AssemblyBuildOutput {
+    /// Returns `true` when any active component is missing/unbuildable or the mate solver is
+    /// geometrically inconsistent — blocking silent release sign-off.
+    pub fn has_blocking_errors(&self) -> bool {
+        !self.missing_components.is_empty()
+            || self.solve_status == AssemblySolveStatus::Inconsistent
+    }
 }
 
 pub type AssemblySolveOutput = AssemblyBuildOutput;
@@ -2291,32 +2306,53 @@ impl AssemblyDocument {
     ) -> SolvedKinematics {
         let solved_comps = &flattened.components;
         let solved_mates = &flattened.mates;
-        let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::new();
-        let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::new();
-        let mut active_ids: std::collections::HashSet<ComponentId> =
-            std::collections::HashSet::new();
+        let active_ids: std::collections::HashSet<ComponentId> =
+            solved_comps.iter().map(|c| c.id).collect();
+        let active_mates: Vec<(usize, &AssemblyMate)> = solved_mates
+            .iter()
+            .filter(|(_, m)| {
+                !m.suppressed && active_ids.contains(&m.comp_a) && active_ids.contains(&m.comp_b)
+            })
+            .map(|(orig_idx, m)| (*orig_idx, m))
+            .collect();
+        let mut mated_ids: std::collections::HashSet<ComponentId> =
+            std::collections::HashSet::with_capacity(active_mates.len() * 2);
+        for &(_, m) in &active_mates {
+            mated_ids.insert(m.comp_a);
+            mated_ids.insert(m.comp_b);
+        }
+
+        let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::with_capacity(solved_comps.len());
+        let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::with_capacity(solved_comps.len());
         let mut fixed_poses: HashMap<ComponentId, Pose3D> = HashMap::new();
         let mut free_index: HashMap<ComponentId, usize> = HashMap::new();
         let mut free_ids: Vec<ComponentId> = Vec::new();
         let mut free_poses: Vec<Pose3D> = Vec::new();
+        let mut unmated_free_ids: std::collections::HashSet<ComponentId> =
+            std::collections::HashSet::new();
         for c in solved_comps {
             pos.insert(c.id, c.translation_mm);
             rot.insert(c.id, c.rotation_deg);
-            active_ids.insert(c.id);
             let p3 = Pose3D {
                 t: c.translation_mm,
                 q: Quat::from_euler_xyz_deg(c.rotation_deg),
             };
-            if !c.fixed {
+            if c.fixed {
+                fixed_poses.insert(c.id, p3);
+            } else if mated_ids.contains(&c.id) {
                 let idx = free_ids.len();
                 free_index.insert(c.id, idx);
                 free_ids.push(c.id);
                 free_poses.push(p3);
             } else {
-                fixed_poses.insert(c.id, p3);
+                // Unmated free components are decoupled from all active mate equations and
+                // analytically carry 6 independent DOF — excluding them avoids O(N^2) dense
+                // Jacobian / nullspace allocation on 1,000+ part assemblies.
+                unmated_free_ids.insert(c.id);
             }
         }
         let n_vars = free_ids.len() * 6;
+        let unmated_free_dof = unmated_free_ids.len() * 6;
 
         // 2. Real SE(3) Quaternion Tangent-Space Levenberg-Marquardt Jacobian Constraint Solver
         // Characteristic length L_CHAR scales angular residuals (rad) into mm-equivalent units
@@ -2325,13 +2361,6 @@ impl AssemblyDocument {
         let comp_meta: HashMap<ComponentId, (&str, bool)> = solved_comps
             .iter()
             .map(|c| (c.id, (c.display_name.as_str(), c.fixed)))
-            .collect();
-        let active_mates: Vec<(usize, &AssemblyMate)> = solved_mates
-            .iter()
-            .filter(|(_, m)| {
-                !m.suppressed && active_ids.contains(&m.comp_a) && active_ids.contains(&m.comp_b)
-            })
-            .map(|(orig_idx, m)| (*orig_idx, m))
             .collect();
 
         let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
@@ -2666,7 +2695,11 @@ impl AssemblyDocument {
         // 2b. Jacobian Rank-Based DOF, Redundancy & Separated Linear/Angular Conflict Diagnostics
         let (_r_final_scaled, r_raw_final, is_ang_final, mate_spans) = eval_residuals(&free_poses);
         let m_total = r_raw_final.len();
-        let jac_final = compute_jacobian(&free_poses, m_total);
+        let jac_final = if m_total > 0 && n_vars > 0 {
+            compute_jacobian(&free_poses, m_total)
+        } else {
+            Vec::new()
+        };
 
         let mut mate_residual_mm = 0.0_f64;
         let mut mate_angular_residual_deg = 0.0_f64;
@@ -2693,20 +2726,25 @@ impl AssemblyDocument {
 
         // Filter out strictly-zero inactive rows (e.g. LimitDistance inside valid window) for rank analysis
         let mut active_row_indices: Vec<usize> = Vec::new();
-        for row in 0..m_total {
-            let row_norm2: f64 = (0..n_vars)
-                .map(|c| {
-                    let v = jac_final[row * n_vars + c];
-                    v * v
-                })
-                .sum();
-            if row_norm2 > 1e-12 {
-                active_row_indices.push(row);
+        if n_vars > 0 && !jac_final.is_empty() {
+            for row in 0..m_total {
+                let row_norm2: f64 = (0..n_vars)
+                    .map(|c| {
+                        let v = jac_final[row * n_vars + c];
+                        v * v
+                    })
+                    .sum();
+                if row_norm2 > 1e-12 {
+                    active_row_indices.push(row);
+                }
             }
         }
-        let (jac_rank, null_basis) =
-            dense_nullspace_subset(&jac_final, n_vars, &active_row_indices, 1e-6);
-        let total_remaining_dof = n_vars.saturating_sub(jac_rank);
+        let (jac_rank, null_basis) = if n_vars > 0 && !active_row_indices.is_empty() {
+            dense_nullspace_subset(&jac_final, n_vars, &active_row_indices, 1e-6)
+        } else {
+            (0usize, Vec::new())
+        };
+        let total_remaining_dof = n_vars.saturating_sub(jac_rank) + unmated_free_dof;
 
         // Per-mate status (Conflicting / Redundant / Satisfied) with separate mm & deg residuals
         let mut mate_diagnostics = Vec::with_capacity(active_mates.len());
@@ -2862,11 +2900,14 @@ impl AssemblyDocument {
         // chains (e.g. two unfixed rigidly-mated parts each have 6 remaining DOF, not 0).
         let mut dof_status = HashMap::new();
         let d_null = null_basis.len();
+        let no_active_mate_rows = active_row_indices.is_empty();
         for c in solved_comps {
             let st = if c.fixed {
                 ComponentDofStatus::Fixed
             } else if let Some(&k) = free_index.get(&c.id) {
-                if d_null == 0 {
+                if no_active_mate_rows {
+                    ComponentDofStatus::UnderConstrained(6)
+                } else if d_null == 0 {
                     ComponentDofStatus::FullyConstrained
                 } else {
                     let mut sub = vec![0.0_f64; 6 * d_null];
@@ -2894,21 +2935,33 @@ impl AssemblyDocument {
                     .iter()
                     .filter_map(|cid| free_index.get(cid).copied())
                     .collect();
-                let st = if free_ks.is_empty() {
+                let unmated_child_dof = child_ids
+                    .iter()
+                    .filter(|cid| unmated_free_ids.contains(cid))
+                    .count()
+                    * 6;
+                let st = if free_ks.is_empty() && unmated_child_dof == 0 {
                     ComponentDofStatus::Fixed
-                } else if d_null == 0 {
-                    ComponentDofStatus::FullyConstrained
                 } else {
-                    let rows = free_ks.len() * 6;
-                    let mut sub = vec![0.0_f64; rows * d_null];
-                    for (ci, &k) in free_ks.iter().enumerate() {
-                        for (j, vec_j) in null_basis.iter().enumerate() {
-                            for r in 0..6 {
-                                sub[(ci * 6 + r) * d_null + j] = vec_j[6 * k + r];
+                    let mated_sub_dof = if free_ks.is_empty() {
+                        0
+                    } else if no_active_mate_rows {
+                        free_ks.len() * 6
+                    } else if d_null == 0 {
+                        0
+                    } else {
+                        let rows = free_ks.len() * 6;
+                        let mut sub = vec![0.0_f64; rows * d_null];
+                        for (ci, &k) in free_ks.iter().enumerate() {
+                            for (j, vec_j) in null_basis.iter().enumerate() {
+                                for r in 0..6 {
+                                    sub[(ci * 6 + r) * d_null + j] = vec_j[6 * k + r];
+                                }
                             }
                         }
-                    }
-                    let sub_dof = dense_rank(sub, rows, d_null, 1e-6);
+                        dense_rank(sub, rows, d_null, 1e-6)
+                    };
+                    let sub_dof = mated_sub_dof + unmated_child_dof;
                     if sub_dof == 0 {
                         ComponentDofStatus::FullyConstrained
                     } else {
@@ -3001,6 +3054,8 @@ impl AssemblyDocument {
         }
 
         let mut built: Vec<BuiltComp> = Vec::new();
+        let mut missing_components: Vec<String> = Vec::new();
+        let mut material_warnings: Vec<String> = Vec::new();
         let active_count = solved_comps.len();
         let exp_f = active_asm.exploded_factor.clamp(0.0, 2.5);
         let deflection_bits = linear_deflection.to_bits();
@@ -3035,6 +3090,13 @@ impl AssemblyDocument {
                                         Some((deflection_bits, out.mesh.clone())),
                                         raw_diags,
                                     );
+                                } else {
+                                    let msg = format!(
+                                        "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
+                                        comp.display_name, comp.id
+                                    );
+                                    diagnostics.push(msg.clone());
+                                    missing_components.push(msg);
                                 }
                                 (
                                     out.solid,
@@ -3050,6 +3112,14 @@ impl AssemblyDocument {
                             for d in &out.diagnostics {
                                 diagnostics.push(format!("{}: {}", comp.display_name, d.message));
                             }
+                            if out.solid.is_none() {
+                                let msg = format!(
+                                    "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
+                                    comp.display_name, comp.id
+                                );
+                                diagnostics.push(msg.clone());
+                                missing_components.push(msg);
+                            }
                             (
                                 out.solid,
                                 Some(out.mass_props),
@@ -3061,7 +3131,18 @@ impl AssemblyDocument {
                         }
                     }
                     ComponentSource::StepFile { path } => {
-                        let step_mat = comp.material.unwrap_or(MaterialKind::AlloySteel42CrMo4);
+                        let step_mat = match comp.material {
+                            Some(m) => m,
+                            None => {
+                                let warn = format!(
+                                    "{}: kein Material angegeben — Standarddichte 42CrMo4 (7,85 g/cm³) fuer Masse/Schwerpunkt angenommen",
+                                    comp.display_name
+                                );
+                                material_warnings.push(warn.clone());
+                                diagnostics.push(warn);
+                                MaterialKind::AlloySteel42CrMo4
+                            }
+                        };
                         let key_opt = step_file_cache_key(path);
                         if let Some(ref key) = key_opt {
                             if let Some((solid, mp, mesh, _)) =
@@ -3077,10 +3158,13 @@ impl AssemblyDocument {
                                         (Some(s), Some(mp), None, step_mat, None, key_opt)
                                     }
                                     Err(e) => {
-                                        diagnostics.push(format!(
-                                            "{}: STEP-Import fehlgeschlagen ({})",
-                                            comp.display_name, e
-                                        ));
+                                        let msg = format!(
+                                            "{}: STEP-Import fehlgeschlagen ('{}': {e})",
+                                            comp.display_name,
+                                            path.display()
+                                        );
+                                        diagnostics.push(msg.clone());
+                                        missing_components.push(msg);
                                         (None, None, None, step_mat, None, None)
                                     }
                                 }
@@ -3092,10 +3176,13 @@ impl AssemblyDocument {
                                     (Some(s), Some(mp), None, step_mat, None, None)
                                 }
                                 Err(e) => {
-                                    diagnostics.push(format!(
-                                        "{}: STEP-Import fehlgeschlagen ({})",
-                                        comp.display_name, e
-                                    ));
+                                    let msg = format!(
+                                        "{}: STEP-Import fehlgeschlagen ('{}': {e})",
+                                        comp.display_name,
+                                        path.display()
+                                    );
+                                    diagnostics.push(msg.clone());
+                                    missing_components.push(msg);
                                     (None, None, None, step_mat, None, None)
                                 }
                             }
@@ -3105,6 +3192,26 @@ impl AssemblyDocument {
                         let sub_out = sub.solve_and_build(linear_deflection);
                         for d in sub_out.diagnostics {
                             diagnostics.push(format!("{} > {}", comp.display_name, d));
+                        }
+                        for mc in sub_out.missing_components {
+                            missing_components.push(format!("{} > {}", comp.display_name, mc));
+                        }
+                        for mw in sub_out.material_warnings {
+                            material_warnings.push(format!("{} > {}", comp.display_name, mw));
+                        }
+                        if sub_out.compound_solid.is_none()
+                            && sub.components.iter().any(|c| !c.suppressed)
+                        {
+                            let msg = format!(
+                                "{}: Unterbaugruppe erzeugte keinen gueltigen Volumenkoerper",
+                                comp.display_name
+                            );
+                            if !missing_components
+                                .iter()
+                                .any(|m| m.starts_with(&comp.display_name))
+                            {
+                                missing_components.push(msg);
+                            }
                         }
                         let sub_vol_mm3: f64 = sub_out
                             .bom
@@ -3923,6 +4030,8 @@ impl AssemblyDocument {
             component_parts,
             in_context_resolved,
             diagnostics,
+            missing_components,
+            material_warnings,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }
@@ -4029,6 +4138,8 @@ impl AssemblyDocument {
         let mut disk_hits = 0usize;
         let mut disk_misses = 0usize;
         let mut built: Vec<LwBuiltComp> = Vec::new();
+        let mut missing_components: Vec<String> = Vec::new();
+        let mut material_warnings: Vec<String> = Vec::new();
         let active_count = solved_comps.len();
         let exp_f = active_asm.exploded_factor.clamp(0.0, 2.5);
 
@@ -4084,6 +4195,12 @@ impl AssemblyDocument {
                             && part_out.solid.is_some()
                             && !part_out.mesh.positions.is_empty();
                         if part_out.solid.is_none() || part_out.mesh.positions.is_empty() {
+                            let msg = format!(
+                                "{} (ID {}): eingebettetes Bauteil erzeugte kein gueltiges Netz",
+                                comp.display_name, comp.id
+                            );
+                            diagnostics.push(msg.clone());
+                            missing_components.push(msg);
                             continue;
                         }
                         if cacheable {
@@ -4133,7 +4250,18 @@ impl AssemblyDocument {
                     });
                 }
                 ComponentSource::StepFile { path } => {
-                    let mat = comp.material.unwrap_or(MaterialKind::AlloySteel42CrMo4);
+                    let mat = match comp.material {
+                        Some(m) => m,
+                        None => {
+                            let warn = format!(
+                                "{}: kein Material angegeben — Standarddichte 42CrMo4 (7,85 g/cm³) fuer Masse/Schwerpunkt angenommen",
+                                comp.display_name
+                            );
+                            material_warnings.push(warn.clone());
+                            diagnostics.push(warn);
+                            MaterialKind::AlloySteel42CrMo4
+                        }
+                    };
                     let sha = step_file_geometry_sha256(path);
                     let fp_str = format!("step_sha256:{sha}");
                     let geom_key = u64_from_sha256_hex(&sha);
@@ -4152,6 +4280,13 @@ impl AssemblyDocument {
                                 let mp = s.mass_properties();
                                 let m = s.tessellate(linear_deflection, 0.25);
                                 if m.positions.is_empty() {
+                                    let msg = format!(
+                                        "{}: STEP-Datei '{}' erzeugte kein gueltiges Netz",
+                                        comp.display_name,
+                                        path.display()
+                                    );
+                                    diagnostics.push(msg.clone());
+                                    missing_components.push(msg);
                                     continue;
                                 }
                                 let _ = crate::disk_cache::store_cached_mesh_entry(
@@ -4164,8 +4299,13 @@ impl AssemblyDocument {
                                 (std::sync::Arc::new(m), mp)
                             }
                             Err(e) => {
-                                diagnostics
-                                    .push(format!("{}: STEP-Fehler ({e})", comp.display_name));
+                                let msg = format!(
+                                    "{}: STEP-Fehler ('{}': {e})",
+                                    comp.display_name,
+                                    path.display()
+                                );
+                                diagnostics.push(msg.clone());
+                                missing_components.push(msg);
                                 continue;
                             }
                         }
@@ -4219,6 +4359,12 @@ impl AssemblyDocument {
                         if !d.starts_with("Lightweight LDR-Cache:") {
                             diagnostics.push(format!("{} > {}", comp.display_name, d));
                         }
+                    }
+                    for mc in sub_out.missing_components {
+                        missing_components.push(format!("{} > {}", comp.display_name, mc));
+                    }
+                    for mw in sub_out.material_warnings {
+                        material_warnings.push(format!("{} > {}", comp.display_name, mw));
                     }
                     if sub_out.components.is_empty() {
                         continue;
@@ -4712,6 +4858,8 @@ impl AssemblyDocument {
                 component_parts: Vec::new(),
                 in_context_resolved,
                 diagnostics,
+                missing_components,
+                material_warnings,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             },
             disk_hits,
@@ -7651,6 +7799,10 @@ pub struct LightweightAssemblySummary {
     pub instances: Vec<LightweightInstanceDesc>,
     pub unique_mesh_keys: usize,
     pub total_mass_grams: f64,
+    #[serde(default)]
+    pub missing_components: Vec<String>,
+    #[serde(default)]
+    pub material_warnings: Vec<String>,
     pub elapsed_ms: f64,
 }
 
@@ -7688,6 +7840,8 @@ impl AssemblyDocument {
                 instances,
                 unique_mesh_keys: unique_keys.len(),
                 total_mass_grams: out.total_mass_grams,
+                missing_components: out.missing_components,
+                material_warnings: out.material_warnings,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             };
         }
@@ -7714,6 +7868,8 @@ impl AssemblyDocument {
         }
 
         let mut seeds: Vec<LwInstSeed> = Vec::new();
+        let mut missing_components: Vec<String> = Vec::new();
+        let mut material_warnings: Vec<String> = Vec::new();
         for comp in &flattened.components {
             let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
             let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
@@ -7752,40 +7908,69 @@ impl AssemblyDocument {
                                 mass_grams: mass_g,
                             },
                         });
+                    } else {
+                        missing_components.push(format!(
+                            "{} (ID {}): eingebettetes Bauteil erzeugte keinen gueltigen Volumenkoerper",
+                            comp.display_name, comp.id
+                        ));
                     }
                 }
                 ComponentSource::StepFile { path } => {
-                    let mat = comp.material.unwrap_or(MaterialKind::AlloySteel42CrMo4);
+                    let mat = match comp.material {
+                        Some(m) => m,
+                        None => {
+                            material_warnings.push(format!(
+                                "{}: kein Material angegeben — Standarddichte 42CrMo4 (7,85 g/cm³) angenommen",
+                                comp.display_name
+                            ));
+                            MaterialKind::AlloySteel42CrMo4
+                        }
+                    };
                     let key_str = step_file_cache_key(path)
                         .map(|sk| format!("step:{sk:?}:{:.6}", deflection_mm))
                         .unwrap_or_else(|| {
                             format!("step_path:{}:{:.6}", path.display(), deflection_mm)
                         });
-                    if let Ok(s) = crate::import_cad_file(path) {
-                        let mp = s.mass_properties();
-                        let mass_g = mp.volume_mm3 * 1e-3 * mat.density_g_cm3();
-                        let (w_min, w_max) =
-                            transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
-                        seeds.push(LwInstSeed {
-                            id: comp.id,
-                            root_comp_id: comp.root_comp_id,
-                            group_tags: comp.group_tags.clone(),
-                            last_pattern_depth: None,
-                            desc: LightweightInstanceDesc {
-                                component_id: comp.id,
-                                name: comp.display_name.clone(),
-                                content_key: key_str,
-                                translation_mm: solved_t,
-                                rotation_deg: solved_r,
-                                bbox_min: w_min,
-                                bbox_max: w_max,
-                                mass_grams: mass_g,
-                            },
-                        });
+                    match crate::import_cad_file(path) {
+                        Ok(s) => {
+                            let mp = s.mass_properties();
+                            let mass_g = mp.volume_mm3 * 1e-3 * mat.density_g_cm3();
+                            let (w_min, w_max) =
+                                transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
+                            seeds.push(LwInstSeed {
+                                id: comp.id,
+                                root_comp_id: comp.root_comp_id,
+                                group_tags: comp.group_tags.clone(),
+                                last_pattern_depth: None,
+                                desc: LightweightInstanceDesc {
+                                    component_id: comp.id,
+                                    name: comp.display_name.clone(),
+                                    content_key: key_str,
+                                    translation_mm: solved_t,
+                                    rotation_deg: solved_r,
+                                    bbox_min: w_min,
+                                    bbox_max: w_max,
+                                    mass_grams: mass_g,
+                                },
+                            });
+                        }
+                        Err(e) => {
+                            missing_components.push(format!(
+                                "{}: STEP-Import fehlgeschlagen ('{}': {e})",
+                                comp.display_name,
+                                path.display()
+                            ));
+                        }
                     }
                 }
                 ComponentSource::SubAssembly(sub) => {
                     let sub_lw = sub.build_lightweight(deflection_mm);
+                    for mc in sub_lw.missing_components {
+                        missing_components.push(format!("{} > {}", comp.display_name, mc));
+                    }
+                    for mw in sub_lw.material_warnings {
+                        material_warnings.push(format!("{} > {}", comp.display_name, mw));
+                    }
                     let q_parent = Quat::from_euler_xyz_deg(solved_r);
                     for inst in sub_lw.instances {
                         let child_t = v3_add(solved_t, q_parent.rot_vec(inst.translation_mm));
@@ -8063,6 +8248,8 @@ impl AssemblyDocument {
             instances,
             unique_mesh_keys: unique_keys.len(),
             total_mass_grams: total_mass,
+            missing_components,
+            material_warnings,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }

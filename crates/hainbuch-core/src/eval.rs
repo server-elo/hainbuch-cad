@@ -144,9 +144,19 @@ pub(crate) struct CacheEntry {
     pub(crate) state: EvalState,
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedFinalArtifacts {
+    pub(crate) chain_hash: u64,
+    pub(crate) deflection_bits: u64,
+    pub(crate) mesh: RenderMesh,
+    pub(crate) mass_props: MassProperties,
+    pub(crate) geometry_audit: Option<GeometryAuditReport>,
+}
+
 #[derive(Default)]
 pub struct RebuildCache {
     pub(crate) entries: Vec<CacheEntry>,
+    pub(crate) final_artifacts: Option<CachedFinalArtifacts>,
 }
 
 impl RebuildCache {
@@ -160,6 +170,7 @@ impl RebuildCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.final_artifacts = None;
     }
 }
 
@@ -2247,12 +2258,19 @@ impl EvalState {
                                             }
                                             return Err(DiagCode::AmbiguousReference);
                                         }
-                                        crate::tnp::TnpResolutionOutcome::Missing
-                                            if sigs.is_empty() =>
-                                        {
+                                        crate::tnp::TnpResolutionOutcome::Missing => {
+                                            // Strict TNP invariant: when an explicit TNP key exists AND TNP history
+                                            // is active, a deleted face MUST fail closed with MissingReference rather
+                                            // than silently jumping to an unrelated planar face via FaceSignature.
+                                            if !st.tnp_registry.face_id_to_key.is_empty()
+                                                || sigs.is_empty()
+                                            {
+                                                return Err(DiagCode::MissingReference);
+                                            }
+                                        }
+                                        crate::tnp::TnpResolutionOutcome::Resolved(_) => {
                                             return Err(DiagCode::MissingReference);
                                         }
-                                        _ => {}
                                     }
                                 }
                                 let mesh = st

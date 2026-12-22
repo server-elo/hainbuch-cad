@@ -27,8 +27,9 @@ jobs:
 
       - name: Install OpenCASCADE & GTK3 (Linux)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::="--force-confold" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
             libocct-data-exchange-dev \
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \
@@ -52,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, ubuntu-latest, windows-latest]
+        os: [macos-15, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     steps:
@@ -69,8 +70,9 @@ jobs:
       - name: Install OpenCASCADE, Gmsh & CalculiX (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::="--force-confold" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
             libocct-data-exchange-dev \
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \

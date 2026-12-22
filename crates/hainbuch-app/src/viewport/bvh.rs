@@ -458,4 +458,39 @@ mod tests {
             .raycast(&all_invalid, Vec3::ZERO, Vec3::Z)
             .is_none());
     }
+
+    #[test]
+    fn v17_5_bvh_1000_ray_picking_benchmark_on_complex_flange() {
+        let doc = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.12);
+        assert!(!out.has_errors());
+        let mesh = &out.mesh;
+        let tri_count = mesh.indices.len() / 3;
+        let t_build = std::time::Instant::now();
+        let bvh = MeshBvh::build(mesh, 1);
+        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let t_rays = std::time::Instant::now();
+        let mut hits = 0usize;
+        for ix in 0..40 {
+            for iy in 0..25 {
+                let x = -70.0 + (ix as f32) * 3.5;
+                let y = -10.0 + (iy as f32) * 3.0;
+                if bvh
+                    .raycast(mesh, Vec3::new(x, y, 160.0), Vec3::new(0.0, 0.0, -1.0))
+                    .is_some()
+                {
+                    hits += 1;
+                }
+            }
+        }
+        let rays_ms = t_rays.elapsed().as_secs_f64() * 1000.0;
+        let us_per_ray = (rays_ms * 1000.0) / 1000.0;
+        assert!(hits > 100, "Expected >100 ray hits on flange, got {hits}");
+        println!(
+            "=== BVH PICKING BENCHMARK (V17.5) ===\n\
+             Mesh: {tri_count} tris | BVH build: {build_ms:.2} ms ({} nodes) | 1,000 rays: {rays_ms:.2} ms ({us_per_ray:.2} us/ray, {hits} hits)",
+            bvh.node_count()
+        );
+    }
 }

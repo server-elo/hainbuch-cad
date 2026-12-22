@@ -202,6 +202,15 @@ impl ManufacturerSpecBinding {
                 "Ungueltiger spec_sha256-Hash (erwartet 64 Hex-Zeichen fuer Herstellerdatenblatt)."
                     .into(),
             );
+        } else {
+            let expected_sha = self.compute_canonical_spec_sha256();
+            if !self.spec_sha256.eq_ignore_ascii_case(&expected_sha) {
+                errs.push(format!(
+                    "Herstellerspezifikation spec_sha256 stimmt nicht mit den kanonischen Datenblattwerten ueberein (erwartet {}..., erhalten {}...) — Datenblattbindung moeglicherweise manipuliert.",
+                    &expected_sha[..16],
+                    &self.spec_sha256[..16]
+                ));
+            }
         }
         if !self.max_rpm.0.is_finite() || self.max_rpm.0 <= 0.0 {
             errs.push("Hersteller-Grenzdrehzahl max_rpm muss endlich und > 0 sein.".into());

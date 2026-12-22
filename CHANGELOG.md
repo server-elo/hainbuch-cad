@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.5.0] - 2026-12-22
+
+### Neu in v17.5.0 — Hardened Verification Gates, Homotopy Branch Stability, 1,000-Part Assembly & Warm-Cache Speedups, 100-Step Stress Corpus & Measured Release Benchmarks (`val13`, `bench41`, unverändert 36 MCP-Tools)
+- **P0 & P1 — Alle 5 verifizierten V17.4-Audit-Befunde geschlossen (`fem.rs`, `wall_thickness.rs`, `engineering.rs`, `eval.rs`)**:
+  - **FEM 3-Netz-Richardson-Pflicht, enge GCI-Grenzen & schlanke Voxel-Zellgröße (`fem.rs`):** `AdaptiveConvergenceConfig` erzwingt standardmäßig `require_3grid_richardson = true` (niemals mehr `ConvergenceVerdict::Converged` nach nur 2 Netzen oder bei `discretization_estimate == None`), ersetzt die alte 10-%-GCI-Untergrenze durch konfigurierbare Grenzen `max_gci_disp_pct` / `max_gci_energy_pct` (Default `max(2 × target, 0.5 %)`, inkl. MCP-Verdrahtung in `cad_run_fem`), schließt `GciConvergenceStatus::InsufficientRefinement` aus `Converged` aus und korrigiert `characteristic_h_mm` für schlanke `VoxelHex8`-Netze auf das exakte geometrische Zellmittel $(h_x h_y h_z)^{1/3}$ aus `compute_adaptive_hex8_grid()`.
+  - **Wandstärken-Stage-2-Gegenbeweis-Schutz (`wall_thickness.rs`):** `analyze_wall_thickness_with_brep()` überschreibt ein Stage-1-`Fail` niemals mehr still durch ein Stage-2-`Pass`/`NotVerified`, es sei denn, jeder dünne Stage-1-Hotspot wird durch exakte OCCT-B-Rep-Flächendistanz (`measure_faces_distance >= min_allowed_mm + uncertainty_mm`) mathematisch widerlegt.
+  - **Kryptografische Herstellerdaten-Integrität (`engineering.rs`):** `ManufacturerSpecBinding::validate_integrity()` prüft `spec_sha256` nun kryptografisch gegen `compute_canonical_spec_sha256()` (erkennt manipulierte `max_rpm`, `max_axial_draw_force_n`, `max_clamping_force_n` oder Revisionen selbst bei formal gültigem 64-Zeichen-Hex-Hash).
+  - **TNP-Fail-Closed für Mittelebenen (`eval.rs`):** `RefPlaneDef::MidplaneBetweenFaces` bricht bei gelöschter TNP-Flächenreferenz (`Missing`) in aktiver TNP-Historie hart mit `DiagCode::MissingReference` ab, statt per globalem `FaceSignature`-Fallback eine unbeteiligte parallele Ebene zu kapern.
+- **2D-Skizzierer Lösungszweig-Stabilität via Residual-Homotopie (`hainbuch-sketch/src/lib.rs`, `tests.rs`):**
+  - Verfolgt topologische Eckenorientierungen, nicht-winkelgetriebene Liniensegmente und Tangenten-Halbebenen (`BranchInvariants`) und führt bei erkanntem Lösungszweig-Sprung oder Nicht-Konvergenz eine adaptive Residual-Homotopie $H(x, t) = r(x) - (1 - t)\,r(x_0) = 0$ mit exakter AD-Jacobi-Matrix $J(x)$ aus.
+  - Ergänzt `branch_flips_detected` & `branch_preserved` auf `SolveReport` (inkl. MCP `cad_edit_sketch`) sowie `Sketch2D::solve_preserving_branch()` (transaktionaler Rollback bei erzwungener Spiegelung/Inversion).
+- **Baugruppen-Härtung & 1.000-Teile-Kinematik-/Cache-Optimierung (`assembly.rs`, `document.rs`, `eval.rs`, `workspaces/assembly.rs`, `session.rs`):**
+  - Neue strukturierte Baugruppen-Diagnosen `missing_components`, `material_warnings` und `has_blocking_errors()` über `solve_and_build`, `solve_and_build_lightweight`, `build_lightweight`, MCP `cad_assembly_run` und die Desktop-Baugruppen-Toolbar (fehlende externe STEP-Dateien und fehlende STEP-Materialangaben gehen nie mehr still verloren; unbekanntes `workpiece_material` im MCP wird explizit abgelehnt).
+  - **Performance- & Speicher-Durchbrüche (aufgedeckt durch reale Benchmarks):**
+    - Dekopplung unverküpfter freier Komponenten in `solve_flattened_kinematics` eliminiert $O(N^2)$-Nullraum-Allokationen (1.000-Teile-Baugruppe: **+267 MiB → +0,91 MiB OS-RSS-Delta**, **2.572 ms → 69,1 ms**!).
+    - Terminales `CachedFinalArtifacts`-Caching in `RebuildCache` (gekeyt über `(chain_hash, linear_deflection)`) eliminiert redundante OCCT-Re-Tessellation und `BRepCheck_Analyzer`-Läufe bei unverändertem Warm-Rebuild (**698 ms → 0,73 ms** — **954× schneller**!).
+- **Geometrie-/TNP-Stresskorpus & Reproduzierbare Release-Benchmarks (`tnp_edit_sequences`, `geometry_regression_corpus`, `property_step_and_perf`, `bvh.rs`, `val13`, `bench41`):**
+  - Neue Stresstests: `tnp_seq8` (Midplane Fail-Closed), `tnp_seq9` (100 deterministische verkettete Parametrik-Mutationen mit `RebuildCache`-Parität), `corpus07` (tangentiale Zylinder-Booleans, koplanare Stufentaschen & dünnwandige 2,2-mm-Verrundungen), `val13` und `bench41` (inkl. CI-`release-gate` + Upgrade auf `macos-15`).
+  - **Reproduzierbare gemessene `--release`-Benchmarks (Apple M1 Max, macOS 26.4 arm64):**
+    - Flansch Cold-Rebuild: `1.150 ms` | Warm-`RebuildCache`: **`0,73 ms`**
+    - TOPlus-Spannfutterkörper Voll-Rebuild + Tessellation (10 Flächen, 1.656 Dreiecke): **`65,2 ms`**
+    - 1.000-Instanzen-Baugruppe (`DIN 912 M8×25`, `unique_mesh_keys = 1`): **`69,1 ms`**, **`+0,91 MiB` OS-RSS-Delta** (`76,9 MiB` Gesamt-RSS, `0,05 MiB` OCCT-Cache)
+    - 3D-BVH-Picking (29.844 Dreiecke): BVH-Bau **`2,46 ms`**, 1.000 Strahlen **`0,13 ms`** (**`0,13 µs/Strahl`**)
+    - CMM-BVH (1.000 Messpunkte): **`0,81 ms`** (**`0,8 µs/Punkt`**)
+    - 2D-Skizzierer (151 Elemente / 150 Constraints): **`5,68 ms`** (`Residuum = 4,62e-13`, 4 Iterationen)
+    - CLI-Start (`hainbuch-cli --version`): `693 ms` kalt / **`69,9 ms` warm Median** (`new sample_flange`: `1.632 ms`, `inspect`: `1.890 ms`).
+
+---
+
 ## [v17.4.0] - 2026-12-22
 
 ### Neu in v17.4.0 — Full End-to-End Wiring, CAM 2.0 Integration, Deep Numerical Bug-Sweep & Dead-Code Cleanup (`val12`, `bench40`, unverändert 36 MCP-Tools)

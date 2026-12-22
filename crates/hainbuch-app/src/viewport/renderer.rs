@@ -2818,6 +2818,8 @@ mod tests {
             component_parts: Vec::new(),
             in_context_resolved: Vec::new(),
             diagnostics: Vec::new(),
+            missing_components: Vec::new(),
+            material_warnings: Vec::new(),
             elapsed_ms: 0.0,
         };
         let asm = AssemblyDocument::empty("Large1000Asm");
@@ -2899,6 +2901,8 @@ mod tests {
             component_parts: Vec::new(),
             in_context_resolved: Vec::new(),
             diagnostics: Vec::new(),
+            missing_components: Vec::new(),
+            material_warnings: Vec::new(),
             elapsed_ms: 0.0,
         };
         let asm = AssemblyDocument::empty("RotCullTest");

@@ -4665,6 +4665,10 @@ fn default_adaptive_max_memory_bytes() -> usize {
     512 * 1024 * 1024 // 512 MiB pre-solve safety cap
 }
 
+fn default_true_adaptive() -> bool {
+    true
+}
+
 /// Configuration for automatic adaptive FEM mesh convergence refinement with singularity detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveConvergenceConfig {
@@ -4678,6 +4682,18 @@ pub struct AdaptiveConvergenceConfig {
     pub target_disp_rel_pct: f64,
     pub target_energy_rel_pct: f64,
     pub target_stress_rel_pct: f64,
+    /// Require at least 3 refined meshes and a valid Richardson/GCI discretization estimate before
+    /// reporting `ConvergenceVerdict::Converged` (default `true`; prevents premature 2-grid PASS).
+    #[serde(default = "default_true_adaptive")]
+    pub require_3grid_richardson: bool,
+    /// Optional explicit upper bound on 3-grid fine-mesh displacement GCI (%).
+    /// When `None`, defaults tightly to `(2.0 * target_disp_rel_pct).max(0.5)` (no 10% floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gci_disp_pct: Option<f64>,
+    /// Optional explicit upper bound on 3-grid fine-mesh strain-energy GCI (%).
+    /// When `None`, defaults tightly to `(2.0 * target_energy_rel_pct).max(0.5)` (no 10% floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gci_energy_pct: Option<f64>,
     /// Optional 3D stress probe coordinates (mm) away from sharp re-entrant corners/supports.
     #[serde(default)]
     pub probe_points_mm: Vec<[f64; 3]>,
@@ -4694,6 +4710,9 @@ impl Default for AdaptiveConvergenceConfig {
             target_disp_rel_pct: 2.0,
             target_energy_rel_pct: 3.0,
             target_stress_rel_pct: 5.0,
+            require_3grid_richardson: true,
+            max_gci_disp_pct: None,
+            max_gci_energy_pct: None,
             probe_points_mm: Vec::new(),
         }
     }
@@ -5462,12 +5481,21 @@ pub fn run_adaptive_mesh_convergence(
         let cur_elems = res.num_elements;
         let characteristic_h_mm = match base_cfg.mesher {
             FemMesherKind::VoxelHex8 => {
-                let max_span = (mass_props.bbox_max[0] - mass_props.bbox_min[0])
-                    .abs()
-                    .max((mass_props.bbox_max[1] - mass_props.bbox_min[1]).abs())
-                    .max((mass_props.bbox_max[2] - mass_props.bbox_min[2]).abs());
-                (max_span.is_finite() && max_span > 1e-6 && cur_res > 0)
-                    .then_some(max_span / (cur_res as f64))
+                let span = [
+                    (mass_props.bbox_max[0] - mass_props.bbox_min[0])
+                        .abs()
+                        .max(1e-3),
+                    (mass_props.bbox_max[1] - mass_props.bbox_min[1])
+                        .abs()
+                        .max(1e-3),
+                    (mass_props.bbox_max[2] - mass_props.bbox_min[2])
+                        .abs()
+                        .max(1e-3),
+                ];
+                let [nx, ny, nz] = compute_adaptive_hex8_grid(span, cur_res);
+                let h_eff =
+                    ((span[0] / nx as f64) * (span[1] / ny as f64) * (span[2] / nz as f64)).cbrt();
+                (h_eff.is_finite() && h_eff > 1e-9).then_some(h_eff)
             }
             _ => {
                 (mass_props.volume_mm3.is_finite() && mass_props.volume_mm3 > 1e-9 && cur_elems > 0)
@@ -5556,83 +5584,104 @@ pub fn run_adaptive_mesh_convergence(
                 && probes_ok
             {
                 let disc = compute_richardson_gci(&steps, base_cfg.mesher);
-                let unverified_or_non_convergent_3grid = disc.as_ref().is_some_and(|g| {
-                    matches!(
-                        g.disp_status,
-                        GciConvergenceStatus::Oscillatory
-                            | GciConvergenceStatus::Divergent
-                            | GciConvergenceStatus::StationaryUnverified
-                            | GciConvergenceStatus::OrderUnresolved
-                    ) || matches!(
-                        g.energy_status,
-                        GciConvergenceStatus::Oscillatory
-                            | GciConvergenceStatus::Divergent
-                            | GciConvergenceStatus::StationaryUnverified
-                            | GciConvergenceStatus::OrderUnresolved
-                    )
-                });
-                let excessive_gci_3grid = disc.as_ref().is_some_and(|g| {
-                    !g.gci_disp_fine_pct.is_finite()
-                        || !g.gci_energy_fine_pct.is_finite()
-                        || g.gci_disp_fine_pct > (target_disp * 5.0).max(10.0)
-                        || g.gci_energy_fine_pct > (target_energy * 5.0).max(10.0)
-                });
-                if unverified_or_non_convergent_3grid || excessive_gci_3grid {
-                    if disc.as_ref().is_some_and(|g| {
-                        g.disp_status == GciConvergenceStatus::StationaryUnverified
-                            || g.energy_status == GciConvergenceStatus::StationaryUnverified
-                    }) {
+                // P0 guard: when 3-grid Richardson verification is required (default), NEVER emit
+                // `ConvergenceVerdict::Converged` after only 2 grids or when `disc` is `None`!
+                if adaptive_cfg.require_3grid_richardson && (steps.len() < 3 || disc.is_none()) {
+                    if steps.len() >= 3 {
                         warnings.push(
-                            "3-Netz-Richardson-Pruefung meldet StationaryUnverified (identische Werte ueber 3 Netze — kein automatisches Konvergenz-PASS)."
-                                .into(),
-                        );
-                    } else if disc.as_ref().is_some_and(|g| {
-                        g.disp_status == GciConvergenceStatus::OrderUnresolved
-                            || g.energy_status == GciConvergenceStatus::OrderUnresolved
-                    }) {
-                        warnings.push(
-                            "3-Netz-Richardson-Ordnung nicht eindeutig verifiziert (OrderUnresolved — kein automatisches Konvergenz-PASS)."
-                                .into(),
-                        );
-                    } else if excessive_gci_3grid {
-                        warnings.push(
-                            "3-Netz-GCI-Diskretisierungsunsicherheit ueberschreitet zulaessiges Konvergenzband trotz kleinem Stufenschritt — weitere Verfeinerung erforderlich."
-                                .into(),
-                        );
-                    } else {
-                        warnings.push(
-                            "3-Netz-Richardson-Pruefung zeigt oszillierendes oder divergierendes Verhalten (kein gesichertes Konvergenz-PASS)."
+                            "3-Netz-Richardson-GCI konnte nicht berechnet werden — kein Konvergenz-PASS ohne GCI-Nachweis."
                                 .into(),
                         );
                     }
+                    // Continue refining to at least a 3rd grid so Richardson/GCI can be verified.
                 } else {
-                    let gci_suffix = disc
-                        .as_ref()
-                        .map(|g| {
-                            format!(
-                                ", GCI_u={:.2}% (p={:.2}), GCI_E={:.2}% (p={:.2})",
-                                g.gci_disp_fine_pct,
-                                g.observed_order_disp,
-                                g.gci_energy_fine_pct,
-                                g.observed_order_energy
-                            )
-                        })
-                        .unwrap_or_default();
-                    ctx.set_progress(1.0);
-                    return AdaptiveConvergenceReport {
-                        verdict: ConvergenceVerdict::Converged,
-                        summary_de: format!(
-                            "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
-                            steps.len(),
-                            last.grid_resolution,
-                            last.num_elements
-                        ),
-                        discretization_estimate: disc,
-                        steps,
-                        final_result,
-                        singularity_suspected: false,
-                        warnings,
-                    };
+                    let max_gci_disp = adaptive_cfg
+                        .max_gci_disp_pct
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or_else(|| (target_disp * 2.0).max(0.5));
+                    let max_gci_energy = adaptive_cfg
+                        .max_gci_energy_pct
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or_else(|| (target_energy * 2.0).max(0.5));
+                    let unverified_or_non_convergent_3grid = disc.as_ref().is_some_and(|g| {
+                        matches!(
+                            g.disp_status,
+                            GciConvergenceStatus::Oscillatory
+                                | GciConvergenceStatus::Divergent
+                                | GciConvergenceStatus::StationaryUnverified
+                                | GciConvergenceStatus::OrderUnresolved
+                                | GciConvergenceStatus::InsufficientRefinement
+                        ) || matches!(
+                            g.energy_status,
+                            GciConvergenceStatus::Oscillatory
+                                | GciConvergenceStatus::Divergent
+                                | GciConvergenceStatus::StationaryUnverified
+                                | GciConvergenceStatus::OrderUnresolved
+                                | GciConvergenceStatus::InsufficientRefinement
+                        )
+                    });
+                    let excessive_gci_3grid = disc.as_ref().is_some_and(|g| {
+                        !g.gci_disp_fine_pct.is_finite()
+                            || !g.gci_energy_fine_pct.is_finite()
+                            || g.gci_disp_fine_pct > max_gci_disp
+                            || g.gci_energy_fine_pct > max_gci_energy
+                    });
+                    if unverified_or_non_convergent_3grid || excessive_gci_3grid {
+                        if disc.as_ref().is_some_and(|g| {
+                            g.disp_status == GciConvergenceStatus::StationaryUnverified
+                                || g.energy_status == GciConvergenceStatus::StationaryUnverified
+                        }) {
+                            warnings.push(
+                                "3-Netz-Richardson-Pruefung meldet StationaryUnverified (identische Werte ueber 3 Netze — kein automatisches Konvergenz-PASS)."
+                                    .into(),
+                            );
+                        } else if disc.as_ref().is_some_and(|g| {
+                            g.disp_status == GciConvergenceStatus::OrderUnresolved
+                                || g.energy_status == GciConvergenceStatus::OrderUnresolved
+                        }) {
+                            warnings.push(
+                                "3-Netz-Richardson-Ordnung nicht eindeutig verifiziert (OrderUnresolved — kein automatisches Konvergenz-PASS)."
+                                    .into(),
+                            );
+                        } else if excessive_gci_3grid {
+                            warnings.push(format!(
+                                "3-Netz-GCI-Diskretisierungsunsicherheit ueberschreitet zulaessiges Limit (GCI_u <= {max_gci_disp:.2}%, GCI_E <= {max_gci_energy:.2}%) trotz kleinem Stufenschritt — weitere Verfeinerung erforderlich."
+                            ));
+                        } else {
+                            warnings.push(
+                                "3-Netz-Richardson-Pruefung zeigt oszillierendes, divergierendes oder unzureichend verfeinertes Verhalten (kein gesichertes Konvergenz-PASS)."
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        let gci_suffix = disc
+                            .as_ref()
+                            .map(|g| {
+                                format!(
+                                    ", GCI_u={:.2}% (p={:.2}), GCI_E={:.2}% (p={:.2})",
+                                    g.gci_disp_fine_pct,
+                                    g.observed_order_disp,
+                                    g.gci_energy_fine_pct,
+                                    g.observed_order_energy
+                                )
+                            })
+                            .unwrap_or_default();
+                        ctx.set_progress(1.0);
+                        return AdaptiveConvergenceReport {
+                            verdict: ConvergenceVerdict::Converged,
+                            summary_de: format!(
+                                "Konvergiert nach {} Stufen (res={}, {} Elemente, dU={dd:.2}%, dE={ed:.2}%, dSigma={sd:.2}%{gci_suffix}).",
+                                steps.len(),
+                                last.grid_resolution,
+                                last.num_elements
+                            ),
+                            discretization_estimate: disc,
+                            steps,
+                            final_result,
+                            singularity_suspected: false,
+                            warnings,
+                        };
+                    }
                 }
             }
 

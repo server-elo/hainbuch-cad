@@ -7267,3 +7267,235 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
         );
     }
 }
+
+/// Benchmark 41: V17.5 Stability, Strict Audit Gates, Homotopy Branch Guard & Assembly Diagnostics.
+#[test]
+fn bench41_v17_5_stability_assembly_safety_and_perf_gates() {
+    use hainbuch_core::engineering::{ForceN, LengthMm, ManufacturerSpecBinding, Rpm};
+    use hainbuch_core::fem::{
+        compute_adaptive_hex8_grid, run_adaptive_mesh_convergence, AdaptiveConvergenceConfig,
+        ConvergenceVerdict, FemMesherKind,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_core::{DiagCode, FaceSignature, RefPlaneDef};
+    use hainbuch_sketch::{SketchConstraint, SketchEntity, SolveStatus};
+
+    // Gate 1: 2D Sketch Residual Homotopy preserves triangle orientation across 20-step sweep
+    //         and `solve_preserving_branch` rejects forced inversion with full rollback!
+    {
+        let mut sk = Sketch2D::new();
+        let pa = sk.add_point(0.0, 0.0, true);
+        let pb = sk.add_point(50.0, 0.0, true);
+        let pc = sk.add_point(25.0, 22.0, false);
+        sk.add_line(pa, pb, false);
+        sk.add_line(pb, pc, false);
+        sk.add_line(pc, pa, false);
+        let c1 = sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: pa,
+            b: pc,
+            value: 35.0,
+        });
+        let c2 = sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: pb,
+            b: pc,
+            value: 35.0,
+        });
+        for k in 0..20 {
+            let d1 = 30.0 + (k as f64) * 2.5;
+            let d2 = 30.0 + ((19 - k) as f64) * 2.0;
+            for c in &mut sk.constraints {
+                if let SketchConstraint::Distance { id, value, .. } = c {
+                    if *id == c1 {
+                        *value = d1;
+                    } else if *id == c2 {
+                        *value = d2;
+                    }
+                }
+            }
+            let rep = sk
+                .solve_preserving_branch()
+                .expect("branch must stay on +Y side across 20-step sweep");
+            assert_eq!(rep.status, SolveStatus::FullyDefined);
+            assert!(rep.branch_preserved);
+            assert_eq!(rep.branch_flips_detected, 0);
+            let cy = sk
+                .entities
+                .iter()
+                .find_map(|e| match *e {
+                    SketchEntity::Point { id, y, .. } if id == pc => Some(y),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(cy > 1.0, "Step {k}: apex flipped to y={cy:.3}");
+        }
+    }
+
+    // Gate 2: Assembly missing external STEP + unspecified material warnings surface cleanly
+    {
+        let mut asm = AssemblyDocument::empty("Bench41_AsmDiagnostics");
+        asm.add_part_component(
+            "Flange",
+            "FL-01",
+            PartDocument::sample_hainbuch_flange(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.65; 3],
+        );
+        asm.add_step_component(
+            "GhostStep",
+            "ST-404",
+            std::env::temp_dir().join("hainbuch_bench41_does_not_exist.step"),
+            [0.0, 50.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8, 0.2, 0.2],
+        );
+        let out = asm.solve_and_build(0.35);
+        assert!(out.has_blocking_errors());
+        assert_eq!(out.missing_components.len(), 1);
+        assert_eq!(out.material_warnings.len(), 1);
+        let lw = asm.build_lightweight(0.35);
+        assert_eq!(lw.missing_components.len(), 1);
+        assert_eq!(lw.material_warnings.len(), 1);
+    }
+
+    // Gate 3: MidplaneBetweenFaces fails closed on deleted TNP face (no FaceSignature hijack)
+    {
+        let mut doc = PartDocument::empty("Bench41_MidplaneFailClosed");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_constrained_rect(-25.0, -25.0, 50.0, 50.0);
+        let sk1_id = doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        );
+        let base_ext = doc.push_feature(
+            "Base",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk2 = Sketch2D::new();
+        sk2.add_constrained_rect(-8.0, -8.0, 16.0, 16.0);
+        let sk2_id = doc.push_feature(
+            "BossSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 20.0),
+                plane_feature_id: None,
+                sketch: sk2,
+            },
+        );
+        let boss_ext = doc.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk2_id,
+                depth_mm: 12.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out0 = doc.rebuild(0.3);
+        let f1 = *out0
+            .tnp_registry
+            .face_id_to_key
+            .iter()
+            .find(|(_, k)| k.feature_id == base_ext && k.role == TnpRole::CapBottom)
+            .map(|(fid, _)| fid)
+            .unwrap();
+        let f2 = *out0
+            .tnp_registry
+            .face_id_to_key
+            .iter()
+            .find(|(_, k)| k.feature_id == boss_ext && k.role == TnpRole::CapTop)
+            .map(|(fid, _)| fid)
+            .unwrap();
+        let s1 = FaceSignature::from(out0.mesh.faces.iter().find(|f| f.id == f1).unwrap());
+        let s2 = FaceSignature::from(out0.mesh.faces.iter().find(|f| f.id == f2).unwrap());
+        let mp_id = doc.push_feature(
+            "Mid",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 16.0),
+                definition: Some(RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id: f1,
+                    face1_signature: s1,
+                    face2_id: f2,
+                    face2_signature: s2,
+                }),
+                visible: true,
+            },
+        );
+        doc.auto_bind_tnp_for_feature(mp_id, &out0.tnp_registry);
+        doc.feature_mut(boss_ext).unwrap().suppressed = true;
+        let out_missing = doc.rebuild(0.3);
+        assert!(out_missing.has_errors());
+        assert!(out_missing
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == mp_id && d.code == DiagCode::MissingReference));
+    }
+
+    // Gate 4: ManufacturerSpecBinding canonical SHA-256 verification blocks forged specs
+    {
+        let mut spec = ManufacturerSpecBinding {
+            manufacturer: "Hainbuch GmbH".into(),
+            product_family: "TOPlus".into(),
+            product_code: "TP-65-B41".into(),
+            product_revision: "Rev.2026".into(),
+            datasheet_ref: "DS-B41".into(),
+            spec_sha256: String::new(),
+            max_rpm: Rpm(8_000.0),
+            max_axial_draw_force_n: ForceN(55_000.0),
+            max_clamping_force_n: Some(ForceN(180_000.0)),
+            min_workpiece_od_mm: Some(LengthMm(4.0)),
+            max_workpiece_od_mm: Some(LengthMm(65.0)),
+        }
+        .with_computed_hash();
+        assert!(spec.validate_integrity().is_empty());
+        spec.max_axial_draw_force_n = ForceN(999_000.0);
+        assert!(!spec.validate_integrity().is_empty());
+    }
+
+    // Gate 5: Adaptive FEM uses true voxel geometric mean `h_eff` on slender bars and enforces 3-grid GCI
+    {
+        let bar = BrepSolid::make_box([60.0, 15.0, 15.0], [0.0; 3]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let cfg = FemConfig {
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [1000.0, 0.0, 0.0],
+            mesher: FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        };
+        let acfg = AdaptiveConvergenceConfig {
+            start_resolution: 5,
+            max_resolution: 11,
+            resolution_step: 3,
+            target_disp_rel_pct: 15.0,
+            target_energy_rel_pct: 15.0,
+            target_stress_rel_pct: 25.0,
+            require_3grid_richardson: true,
+            ..AdaptiveConvergenceConfig::default()
+        };
+        let rep =
+            run_adaptive_mesh_convergence(&bar, &mesh, &mp, &cfg, &acfg, None, &JobContext::new());
+        assert_eq!(rep.verdict, ConvergenceVerdict::Converged);
+        assert_eq!(rep.steps.len(), 3);
+        assert!(rep.discretization_estimate.is_some());
+        let [nx0, ny0, nz0] = compute_adaptive_hex8_grid([60.0, 15.0, 15.0], 5);
+        let expected_h0 = ((60.0 / nx0 as f64) * (15.0 / ny0 as f64) * (15.0 / nz0 as f64)).cbrt();
+        assert!(
+            (rep.steps[0].characteristic_h_mm.unwrap() - expected_h0).abs() < 1e-6,
+            "Slender Hex8 characteristic_h_mm must match true geometric voxel size"
+        );
+    }
+}

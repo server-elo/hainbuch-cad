@@ -546,6 +546,28 @@ pub fn ui_assembly(
             } else {
                 ui.colored_label(HAINBUCH_RED, format!("[!] {hits} Kollision(en) erkannt!"));
             }
+            if !out.missing_components.is_empty() {
+                ui.separator();
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    format!(
+                        "[!] {} fehlende Komponente(n)",
+                        out.missing_components.len()
+                    ),
+                )
+                .on_hover_text(out.missing_components.join("\n"));
+            }
+            if !out.material_warnings.is_empty() {
+                ui.separator();
+                ui.colored_label(
+                    CAD_AMBER,
+                    format!(
+                        "[!] {} Material-Hinweis(e)",
+                        out.material_warnings.len()
+                    ),
+                )
+                .on_hover_text(out.material_warnings.join("\n"));
+            }
             if state.instancing_stats.total_instances > 0 {
                 ui.separator();
                 ui.colored_label(

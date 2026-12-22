@@ -2718,3 +2718,99 @@ fn face_pick_flush_planar_concentric_coincident_non_redundant_flex_patterns_and_
         v50 - v25
     );
 }
+
+#[test]
+fn v17_5_assembly_reports_missing_step_unspecified_material_and_rejects_unknown_material_json() {
+    let make_box_doc = |name: &str, w: f64, d: f64, h: f64| -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_constrained_rect(-0.5 * w, -0.5 * d, w, d);
+        let sk_id = doc.push_feature(
+            "Skizze",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Block",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: h,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    };
+    // 1. Missing external STEP file MUST populate `missing_components` and `has_blocking_errors()`
+    //    across full build, lightweight LDR build, and lightweight instancing summary!
+    let mut asm = AssemblyDocument::empty("MissingAndMaterialDiagnostics");
+    asm.add_part_component(
+        "ValidBase",
+        "BASE-01",
+        make_box_doc("Base", 30.0, 20.0, 20.0),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.65; 3],
+    );
+    let missing_path = std::env::temp_dir().join("hainbuch_v17_5_nonexistent_ghost_part.step");
+    let _ = std::fs::remove_file(&missing_path);
+    asm.add_step_component(
+        "MissingSpindle",
+        "STEP-404",
+        missing_path,
+        [0.0, 40.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.8, 0.2, 0.2],
+    );
+
+    let full_out = asm.solve_and_build(0.35);
+    assert!(
+        full_out.has_blocking_errors(),
+        "Missing external STEP component must trigger has_blocking_errors()"
+    );
+    assert_eq!(full_out.missing_components.len(), 1);
+    assert!(full_out.missing_components[0].contains("MissingSpindle"));
+    assert_eq!(
+        full_out.material_warnings.len(),
+        1,
+        "STEP component with unspecified material must emit an explicit material warning"
+    );
+
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "hainbuch_v17_5_asm_diag_cache_{}",
+        std::process::id()
+    ));
+    let ldr_out = asm.solve_and_build_lightweight(0.35, Some(&tmp_cache));
+    assert!(ldr_out.has_blocking_errors());
+    assert_eq!(ldr_out.missing_components.len(), 1);
+    assert_eq!(ldr_out.material_warnings.len(), 1);
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+
+    let lw_sum = asm.build_lightweight(0.35);
+    assert_eq!(lw_sum.missing_components.len(), 1);
+    assert_eq!(lw_sum.material_warnings.len(), 1);
+
+    // 2. Unknown material identifier in assembly JSON MUST fail explicitly instead of silently falling back
+    let mut good_asm = AssemblyDocument::empty("JsonMatCheck");
+    good_asm.add_part_component(
+        "P1",
+        "P-1",
+        make_box_doc("P1", 10.0, 10.0, 10.0),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.5; 3],
+    );
+    good_asm.components[0].material = Some(MaterialKind::Aluminum6061);
+    let good_json = serde_json::to_string(&good_asm).unwrap();
+    let forged_json = good_json.replace("\"Aluminum6061\"", "\"Unobtainium999\"");
+    assert!(
+        AssemblyDocument::from_json_str(&forged_json).is_err(),
+        "Unknown material string in .hcasm JSON must be rejected explicitly"
+    );
+}
