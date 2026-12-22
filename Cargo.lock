@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-agent"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "glam",
  "hainbuch-core",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-app"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-core"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "criterion",
  "flate2",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-kernel"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -1875,17 +1875,16 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-sketch"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "hainbuch-web"
-version = "17.3.0"
+version = "17.4.0"
 dependencies = [
  "hainbuch-core",
  "hainbuch-kernel",

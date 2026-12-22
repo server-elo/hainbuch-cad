@@ -270,19 +270,6 @@ impl DependencyGraph {
         self.children.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    pub fn descendants_of(&self, id: FeatureId) -> HashSet<FeatureId> {
-        let mut out = HashSet::new();
-        let mut stack = vec![id];
-        while let Some(cur) = stack.pop() {
-            for &ch in self.children_of(cur) {
-                if out.insert(ch) {
-                    stack.push(ch);
-                }
-            }
-        }
-        out
-    }
-
     pub fn ancestors_of(&self, id: FeatureId) -> HashSet<FeatureId> {
         let mut out = HashSet::new();
         let mut stack = vec![id];

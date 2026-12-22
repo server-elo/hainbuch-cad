@@ -994,12 +994,22 @@ fn simulate_360_elastic_ensemble(
         let bearing_pct = bearing_frac * 100.0;
         bearing_sum += bearing_pct;
 
+        let radial_cut_n = if lc.radial_cutting_force_n.is_finite() {
+            lc.radial_cutting_force_n.max(0.0)
+        } else {
+            0.0
+        };
+        let rpm_clean = if lc.spindle_rpm.is_finite() && lc.spindle_rpm >= 0.0 {
+            lc.spindle_rpm
+        } else {
+            0.0
+        };
+
         // Edge-loading loss of bearing length amplifies workpiece tilt under cutting load & misalignment
         let edge_tilt_um = if bearing_frac < 0.999 {
             let loss = 1.0 - bearing_frac;
             let cone_dir = angle(13);
-            let amp =
-                loss * loss * g_cone_um * 0.35 + loss * (lc.radial_cutting_force_n / 2500.0) * 1.4;
+            let amp = loss * loss * g_cone_um * 0.35 + loss * (radial_cut_n / 2500.0) * 1.4;
             ex_um += amp * cone_dir.cos();
             ey_um += amp * cone_dir.sin();
             amp
@@ -1038,7 +1048,7 @@ fn simulate_360_elastic_ensemble(
         ey_um += guide_radial_um * guide_az.sin();
 
         // 5. Non-functional pockets: tiny centrifugal unbalance force / spindle stiffness (~500 kN/mm)
-        let pocket_unbal_n = p.non_func_pocket_mm * 0.8 * (lc.spindle_rpm / 6_000.0).powi(2);
+        let pocket_unbal_n = p.non_func_pocket_mm * 0.8 * (rpm_clean / 6_000.0).powi(2);
         let pocket_radial_um = (pocket_unbal_n / 500_000.0) * 1000.0;
         ex_um += pocket_radial_um * z(12);
 

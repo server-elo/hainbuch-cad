@@ -1,3 +1,9 @@
+use crate::cam_advanced::{
+    generate_adaptive_trochoidal_pocket, generate_rest_machining_corners,
+    validate_5axis_kinematics, verify_nc_program_syntax, AdaptiveClearingParams,
+    KinematicsCheckReport, MachineKinematicsKind, MachineKinematicsModel, RtcpController,
+    ToolAssemblyEnvelope, ToolpathMove5Ax, TriDexelStock, TriDexelVerificationReport,
+};
 use crate::threads::{recognize_threads_from_mesh, DetectedThread, ThreadDetectionSource};
 use crate::{collect_resolved_explicit_threads_and_knurls, MaterialKind, PartDocument};
 use hainbuch_kernel::{MassProperties, RenderMesh};
@@ -222,6 +228,14 @@ pub struct CamSafetyReport {
     pub gouge_warnings: Vec<String>,
     #[serde(default)]
     pub postprocessor_warnings: Vec<String>,
+    #[serde(default)]
+    pub nc_syntax_verified_blocks: usize,
+    #[serde(default)]
+    pub nc_syntax_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinematics_5axis: Option<KinematicsCheckReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tridexel_verification: Option<TriDexelVerificationReport>,
     #[serde(default)]
     pub removed_volume_cm3: f64,
     pub envelope_checks_passed: bool,
@@ -663,6 +677,10 @@ fn validate_toolpath_safety_with_tool_nums(
         fixture_collisions,
         gouge_warnings: Vec::new(),
         postprocessor_warnings: Vec::new(),
+        nc_syntax_verified_blocks: 0,
+        nc_syntax_errors: Vec::new(),
+        kinematics_5axis: None,
+        tridexel_verification: None,
         removed_volume_cm3,
     }
 }
@@ -769,6 +787,8 @@ pub struct CamConfig {
     #[serde(default = "default_true")]
     pub enable_5axis_indexed: bool,
     #[serde(default)]
+    pub enable_adaptive_trochoidal: bool,
+    #[serde(default)]
     pub post_processor: PostProcessor,
     #[serde(default)]
     pub machine_envelope: MachineEnvelope,
@@ -804,6 +824,7 @@ impl Default for CamConfig {
             enable_drilling: true,
             enable_3axis_surface: true,
             enable_5axis_indexed: true,
+            enable_adaptive_trochoidal: false,
             post_processor: PostProcessor::IsoFanuc,
             machine_envelope: MachineEnvelope::default(),
             fixtures: Vec::new(),
@@ -1530,7 +1551,9 @@ pub fn generate_cam_program(
         gcode: String,
         segments: Vec<ToolpathSegment>,
         seg_tool_nums: Vec<u32>,
+        seg_axes_mc: Vec<[f64; 3]>,
         active_tool_num: u32,
+        active_axis_mc: [f64; 3],
         cur_cad: [f64; 3],
         cut_len: f64,
         rapid_len: f64,
@@ -1545,6 +1568,7 @@ pub fn generate_cam_program(
                 op_index,
             });
             self.seg_tool_nums.push(self.active_tool_num);
+            self.seg_axes_mc.push(self.active_axis_mc);
         }
         fn move_to(&mut self, to_cad: [f64; 3], rapid: bool, feed: f64, op_idx: u8) {
             let d = ((to_cad[0] - self.cur_cad[0]).powi(2)
@@ -1638,7 +1662,9 @@ pub fn generate_cam_program(
         gcode: String::with_capacity(16 * 1024),
         segments: Vec::new(),
         seg_tool_nums: Vec::new(),
+        seg_axes_mc: Vec::new(),
         active_tool_num: 1,
+        active_axis_mc: [0.0, 0.0, 1.0],
         cur_cad: [stock_min[0], safe_y, stock_min[2]],
         cut_len: 0.0,
         rapid_len: 0.0,
@@ -1729,6 +1755,118 @@ pub fn generate_cam_program(
                 break;
             }
             y = (y - stepdown).max(mp.bbox_min[1]);
+        }
+    }
+
+    // OP 2B (optional CAM 2.0): Constant-Engagement Adaptive Trochoidal Clearing + Corner Rest-Machining + Tri-Dexel Verification
+    let mut tridexel_verification: Option<TriDexelVerificationReport> = None;
+    if config.enable_adaptive_trochoidal {
+        let t_rough = &tools[1];
+        let t_fin = &tools[2];
+        let pocket_floor = mesh
+            .faces
+            .iter()
+            .filter(|f| {
+                f.is_planar
+                    && f.normal[1] > 0.95
+                    && (f.centroid[1] as f64) < mp.bbox_max[1] - 0.5
+                    && (f.centroid[1] as f64) > mp.bbox_min[1] + 0.5
+                    && (f.bbox_max[0] - f.bbox_min[0]) as f64 > t_rough.diameter_mm + 2.0
+                    && (f.bbox_max[2] - f.bbox_min[2]) as f64 > t_rough.diameter_mm + 2.0
+            })
+            .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2));
+
+        let (px0, px1, py0, py1, z_top, z_bot) = if let Some(pf) = pocket_floor {
+            (
+                pf.bbox_min[0] as f64,
+                pf.bbox_max[0] as f64,
+                -(pf.bbox_max[2] as f64),
+                -(pf.bbox_min[2] as f64),
+                stock_max[1],
+                pf.centroid[1] as f64,
+            )
+        } else {
+            (
+                stock_min[0],
+                stock_max[0],
+                -stock_max[2],
+                -stock_min[2],
+                stock_max[1],
+                mp.bbox_max[1].min(stock_max[1] - 0.5),
+            )
+        };
+
+        let clear_params = AdaptiveClearingParams {
+            pocket_min_x: px0,
+            pocket_max_x: px1,
+            pocket_min_y: py0,
+            pocket_max_y: py1,
+            top_z_mm: z_top,
+            bottom_z_mm: z_bot,
+            cutter_dia_mm: t_rough.diameter_mm,
+            max_engagement_deg: 50.0,
+            axial_stepdown_mm: config.stepdown_mm.clamp(1.0, 20.0),
+            helix_ramp_deg: 3.0,
+            feed_mm_min: t_rough.feed_mm_min,
+            safe_z_mm: safe_y,
+        };
+        if let Ok(mut adaptive_moves) = generate_adaptive_trochoidal_pocket(&clear_params) {
+            em.active_tool_num = t_rough.number;
+            let _ = writeln!(
+                em.gcode,
+                "\n(OP2B: ADAPTIVES TROCHOIDAL-TASCHENFRAESEN - {})",
+                t_rough.name
+            );
+            let _ = writeln!(em.gcode, "T{:02} M06", t_rough.number);
+            let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t_rough.number, safe_y);
+            let _ = writeln!(em.gcode, "S{} M03", t_rough.rpm);
+            for mv in &adaptive_moves {
+                em.move_to([mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2);
+            }
+            if t_fin.diameter_mm < t_rough.diameter_mm - 0.5 {
+                if let Ok(rest_moves) = generate_rest_machining_corners(
+                    [px0, py0],
+                    [px1, py1],
+                    t_rough.diameter_mm,
+                    t_fin.diameter_mm,
+                    z_bot,
+                    safe_y,
+                    t_fin.feed_mm_min,
+                ) {
+                    em.active_tool_num = t_fin.number;
+                    let _ = writeln!(
+                        em.gcode,
+                        "\n(OP2C: ECKEN-RESTMATERIALFRAESEN - {})",
+                        t_fin.name
+                    );
+                    let _ = writeln!(em.gcode, "T{:02} M06", t_fin.number);
+                    let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t_fin.number, safe_y);
+                    let _ = writeln!(em.gcode, "S{} M03", t_fin.rpm);
+                    for mv in &rest_moves {
+                        em.move_to([mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2);
+                    }
+                    adaptive_moves.extend(rest_moves);
+                }
+            }
+            let span_max = (stock_max[0] - stock_min[0])
+                .max(stock_max[2] - stock_min[2])
+                .max(stock_max[1] - stock_min[1])
+                .max(10.0);
+            let dexel_pitch = (span_max / 48.0).clamp(0.5, 4.0);
+            let mut stock = TriDexelStock::new_box(
+                [stock_min[0], -stock_max[2], stock_min[1]],
+                [stock_max[0], -stock_min[2], stock_max[1]],
+                dexel_pitch,
+            );
+            let env_tool = ToolAssemblyEnvelope {
+                cutter_radius_mm: 0.5 * t_rough.diameter_mm,
+                flute_length_mm: t_rough.flute_length_mm,
+                shank_radius_mm: 0.5 * t_rough.diameter_mm,
+                shank_length_mm: (t_rough.stickout_mm - t_rough.flute_length_mm).max(8.0),
+                holder_radius_mm: 0.5 * t_rough.holder_diameter_mm,
+                holder_length_mm: 40.0,
+            };
+            tridexel_verification = Some(stock.simulate_toolpath(&adaptive_moves, &env_tool, None));
         }
     }
 
@@ -2096,6 +2234,7 @@ pub fn generate_cam_program(
                         tap_idx_global
                     );
                     let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
+                    em.active_axis_mc = [tap.cad_dir[0], -tap.cad_dir[2], tap.cad_dir[1]];
                     em.move_tilted(
                         p_clear_f,
                         [0.0, 0.0, local_clear_z],
@@ -2135,6 +2274,7 @@ pub fn generate_cam_program(
                     em.push_seg(p_r, p_clear, true, 3);
                     em.cur_cad = p_clear_f;
                     let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", tap_idx_global);
+                    em.active_axis_mc = [0.0, 0.0, 1.0];
                     if bottom_up_only {
                         em.move_to(
                             [stock_min[0] - tap_radial_margin, p_clear_f[1], p_clear_f[2]],
@@ -2391,6 +2531,7 @@ pub fn generate_cam_program(
                 f.id
             );
             let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
+            em.active_axis_mc = [mn_x, mn_y, mn_z];
 
             // While G68.2 / CYCLE800 / PLANE SPATIAL is active, emit strictly LOCAL tilted-plane (lu, lv, ln)
             // coordinates to G-code (origin at face centroid, local Z = face normal), while storing exact
@@ -2417,6 +2558,7 @@ pub fn generate_cam_program(
                 5,
             );
             let _ = writeln!(em.gcode, "G69 (ENDE ANSTELLUNG {})", idx + 1);
+            em.active_axis_mc = [0.0, 0.0, 1.0];
             if (em.cur_cad[1] - top_safe_y).abs() > 1e-4 {
                 em.retract(top_safe_y, t5.feed_mm_min, 5);
             } else {
@@ -2468,6 +2610,67 @@ pub fn generate_cam_program(
         validate_postprocessor_output(&final_gcode, config.post_processor);
     if !safety.postprocessor_warnings.is_empty() {
         safety.envelope_checks_passed = false;
+    }
+
+    // CAM 2.0 postprocessor syntax verification + 5-axis kinematics & pole-singularity validation
+    let rtcp_ctrl = match config.post_processor {
+        PostProcessor::IsoFanuc => RtcpController::FanucG434,
+        PostProcessor::Siemens840D => RtcpController::SiemensTraori,
+        PostProcessor::HeidenhainTnc => RtcpController::HeidenhainM128,
+    };
+    match verify_nc_program_syntax(&final_gcode, rtcp_ctrl) {
+        Ok(blocks) => {
+            safety.nc_syntax_verified_blocks = blocks;
+        }
+        Err(errs) => {
+            safety.nc_syntax_errors = errs;
+            safety.envelope_checks_passed = false;
+        }
+    }
+    if !em.segments.is_empty() {
+        let kin_model = MachineKinematicsModel {
+            name: "Hainbuch 5-Achs Kinematik (Envelope-gekoppelt)".into(),
+            kind: MachineKinematicsKind::TableTableBC,
+            controller: rtcp_ctrl,
+            x_limits_mm: [config.machine_envelope.x_min, config.machine_envelope.x_max],
+            y_limits_mm: [config.machine_envelope.y_min, config.machine_envelope.y_max],
+            z_limits_mm: [config.machine_envelope.z_min, config.machine_envelope.z_max],
+            tilt_limits_deg: [-120.0, 120.0],
+            rotary_limits_deg: [-360.0, 360.0],
+        };
+        let mut kin_moves = Vec::with_capacity(em.segments.len() + 1);
+        for (i, seg) in em.segments.iter().enumerate() {
+            let axis = em.seg_axes_mc.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+            if i == 0 {
+                kin_moves.push(ToolpathMove5Ax {
+                    rapid: seg.rapid,
+                    x: seg.from_cad[0] as f64,
+                    y: -(seg.from_cad[2] as f64),
+                    z: seg.from_cad[1] as f64,
+                    axis,
+                    feed_mm_min: 1000.0,
+                });
+            }
+            kin_moves.push(ToolpathMove5Ax {
+                rapid: seg.rapid,
+                x: seg.to_cad[0] as f64,
+                y: -(seg.to_cad[2] as f64),
+                z: seg.to_cad[1] as f64,
+                axis,
+                feed_mm_min: 1000.0,
+            });
+        }
+        let kin_rep = validate_5axis_kinematics(&kin_model, &kin_moves);
+        if !kin_rep.passed {
+            safety.envelope_checks_passed = false;
+        }
+        safety.kinematics_5axis = Some(kin_rep);
+    }
+    if let Some(tri_rep) = tridexel_verification {
+        if !tri_rep.safe_for_simulation {
+            safety.envelope_checks_passed = false;
+        }
+        safety.tridexel_verification = Some(tri_rep);
     }
 
     CamResult {

@@ -2318,10 +2318,18 @@ fn parse_openfoam_solver_log(
             }
         }
         if let Some(rest) = line.strip_prefix("Time = ") {
+            // Reset `saw_end_marker` on every new solver time step so pre-processing utilities
+            // (`blockMesh`, `snappyHexMesh`, `checkMesh`) emitting `End` in a shared `Allrun` log
+            // NEVER falsely mark `simpleFoam` as finished.
+            saw_end_marker = false;
             seen_fields_in_step.clear();
             if let Some(tok) = rest.split_whitespace().next() {
                 if let Ok(n) = tok.parse::<usize>() {
                     iterations = iterations.max(n);
+                } else if let Ok(t) = tok.parse::<f64>() {
+                    if t.is_finite() && t > 0.0 {
+                        iterations = iterations.saturating_add(1);
+                    }
                 }
             }
         }
@@ -2382,6 +2390,25 @@ fn parse_openfoam_solver_log(
                                 final_residuals.insert(field.to_string(), f64::NAN);
                             } else if seen_fields_in_step.insert(field.to_string()) {
                                 final_residuals.insert(field.to_string(), val);
+                            }
+                        }
+                    }
+                    // Also inspect `Final residual = ` so an inner linear solver diverging to NaN/Inf
+                    // during a step can never pass unnoticed behind a finite Initial residual.
+                    if let Some(fr_pos) = after_sf.find("Final residual = ") {
+                        let after_fr = &after_sf[fr_pos + "Final residual = ".len()..];
+                        let val_str = after_fr.split([',', ' ', '\t']).next().unwrap_or("");
+                        let is_explicit_non_finite = val_str.eq_ignore_ascii_case("nan")
+                            || val_str.eq_ignore_ascii_case("-nan")
+                            || val_str.eq_ignore_ascii_case("inf")
+                            || val_str.eq_ignore_ascii_case("-inf");
+                        if is_explicit_non_finite {
+                            residual_non_finite = true;
+                            final_residuals.insert(field.to_string(), f64::NAN);
+                        } else if let Ok(val) = val_str.parse::<f64>() {
+                            if !val.is_finite() || val < 0.0 {
+                                residual_non_finite = true;
+                                final_residuals.insert(field.to_string(), f64::NAN);
                             }
                         }
                     }
@@ -3327,6 +3354,48 @@ End
             ConservationStatus::Missing
         );
         assert!(!r_partial_cont.converged);
+
+        // 11. Shared Allrun log: blockMesh emits `End`, then simpleFoam starts `Time = 1` and aborts without `End`!
+        let allrun_aborted_log = "\
+Writing polyMesh
+End
+Time = 1.0
+Solving for Ux, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for Uy, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for Uz, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for p, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for k, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for omega, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+time step continuity errors : sum local = 1.0e-08, global = 1.0e-09, cumulative = 1.0e-08
+";
+        let r_allrun_abort = parse_openfoam_solver_log(allrun_aborted_log, 0, &targets);
+        assert!(
+            !r_allrun_abort.completed && !r_allrun_abort.converged,
+            "Prior blockMesh End before Time = 1.0 must NOT count as solver completion (completed={}, converged={}, status={:?})",
+            r_allrun_abort.completed,
+            r_allrun_abort.converged,
+            r_allrun_abort.status
+        );
+        assert_eq!(r_allrun_abort.iterations, 1);
+
+        // 12. Valid Initial residual but NaN Final residual MUST poison convergence
+        let nan_final_log = "\
+Time = 10
+Solving for Ux, Initial residual = 1e-6, Final residual = NaN, No Iterations 1
+Solving for Uy, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for Uz, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for p, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for k, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+Solving for omega, Initial residual = 1e-6, Final residual = 1e-7, No Iterations 1
+time step continuity errors : sum local = 1.0e-08, global = 1.0e-09, cumulative = 1.0e-08
+SIMPLE solution converged in 10 iterations
+End
+";
+        let r_nan_final = parse_openfoam_solver_log(nan_final_log, 0, &targets);
+        assert!(
+            !r_nan_final.converged,
+            "NaN Final residual MUST block convergence even with valid Initial residual"
+        );
     }
 
     #[test]

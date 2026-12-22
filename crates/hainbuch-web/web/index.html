@@ -3139,6 +3139,32 @@ async function pushDocNow() {
   return true;
 }
 
+async function executeDomainCommand(command, opts = {}) {
+  if (!currentState) return false;
+  femReqSeq++;
+  const reqSeq = ++docReqSeq;
+  const r = await fetch('/api/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      command,
+      dry_run: Boolean(opts.dry_run),
+      auto_rollback_on_error: opts.auto_rollback_on_error !== false,
+    }),
+  });
+  if (!r.ok) {
+    try {
+      const err = await r.json();
+      if (err?.message) document.getElementById('pick-hud').textContent = `Fehler: ${err.message}`;
+    } catch {}
+    return false;
+  }
+  const data = await r.json();
+  if (reqSeq !== docReqSeq) return true;
+  if (data?.state) updateScene(data.state, false);
+  return Boolean(data?.ok);
+}
+
 function featureIconSvg(kind) {
   const k = featureKindKey(kind);
   const map = {
@@ -3275,7 +3301,19 @@ function renderUI() {
     const grip = document.createElement('span'); grip.className = 'drag-grip'; grip.textContent = '⋮⋮'; grip.title = 'Ziehen zum Umordnen';
     const cb = document.createElement('input');
     cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
-    cb.onclick = (e) => { e.stopPropagation(); pushUndoSnapshot(); f.suppressed = !cb.checked; pushDocNow(); };
+    cb.onclick = async (e) => {
+      e.stopPropagation();
+      pushUndoSnapshot();
+      const targetSup = !cb.checked;
+      const ok = await executeDomainCommand({
+        type: 'set_feature_suppressed',
+        feature_id: f.id,
+        suppressed: targetSup,
+      });
+      if (!ok) {
+        cb.checked = !targetSup;
+      }
+    };
     const code = document.createElement('span'); code.className = 'feat-ico'; code.innerHTML = featureIconSvg(f.kind); code.title = kindLabelDe(featureKindKey(f.kind));
     const lbl = document.createElement('span'); lbl.textContent = f.name; lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
     lbl.ondblclick = (e) => {

@@ -237,11 +237,6 @@ impl HainbuchCadApp {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_with_file(cc, None)
-    }
-
     pub fn new_with_file(
         cc: &eframe::CreationContext<'_>,
         initial_file: Option<std::path::PathBuf>,
@@ -781,10 +776,36 @@ impl HainbuchCadApp {
             }
             OptimizeAction::RefreshEvidenceGraph => {
                 let build = self.ctrl.doc.rebuild(0.2);
-                let req = &self.workspaces.optimize.workholding_req;
+                let opt = &mut self.workspaces.optimize;
+                let req = &opt.workholding_req;
+                let mfr_spec = if opt.use_manufacturer_spec {
+                    Some(
+                        hainbuch_core::engineering::ManufacturerSpecBinding {
+                            manufacturer: opt.mfr_vendor.clone(),
+                            product_family: "TOPlus".into(),
+                            product_code: opt.mfr_catalog_id.clone(),
+                            product_revision: "Rev. 2026".into(),
+                            datasheet_ref: format!("DS-{}", opt.mfr_catalog_id),
+                            spec_sha256: String::new(),
+                            max_rpm: req.manufacturer_max_rpm,
+                            max_axial_draw_force_n: hainbuch_core::engineering::ForceN(
+                                opt.mfr_max_force_kn * 400.0,
+                            ),
+                            max_clamping_force_n: Some(hainbuch_core::engineering::ForceN(
+                                opt.mfr_max_force_kn * 1000.0,
+                            )),
+                            min_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(4.0)),
+                            max_workpiece_od_mm: Some(hainbuch_core::engineering::LengthMm(120.0)),
+                        }
+                        .with_computed_hash(),
+                    )
+                } else {
+                    None
+                };
                 let scenario = hainbuch_core::engineering::EngineeringScenario {
                     operating_rpm: req.operating_rpm,
                     manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
+                    manufacturer_spec: mfr_spec,
                     delta_temp_k: req.delta_temp_k,
                     cutting_torque: req.cutting_torque,
                     workpiece_od: req.workpiece_od,
@@ -797,22 +818,48 @@ impl HainbuchCadApp {
                     bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
                     ..Default::default()
                 };
-                let graph = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
-                    &self.ctrl.doc,
-                    &build,
-                    &scenario,
-                );
-                self.status_toast = format!(
-                    "Evidence Graph: {:?} (Freigabe: {})",
-                    graph.overall_verdict,
-                    if graph.release_allowed {
-                        "JA"
+                let refresh_note = if let Some(ref mut existing) = opt.evidence_graph {
+                    if existing.part_name == self.ctrl.doc.name {
+                        let rep = existing.refresh_incremental(&self.ctrl.doc, &build, &scenario);
+                        format!(
+                            "Inkrementell: {} wiederverwendet, {} neu berechnet",
+                            rep.reused_ids.len(),
+                            rep.recomputed_ids.len()
+                        )
                     } else {
-                        "BLOCKIERT"
+                        *existing = hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                            &self.ctrl.doc,
+                            &build,
+                            &scenario,
+                        );
+                        "Vollstaendig neu aufgebaut".into()
                     }
-                );
-                self.workspaces.optimize.evidence_graph = Some(graph);
-                self.workspaces.optimize.last_error = None;
+                } else {
+                    opt.evidence_graph =
+                        Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
+                            &self.ctrl.doc,
+                            &build,
+                            &scenario,
+                        ));
+                    "Erstaufbau abgeschlossen".into()
+                };
+                let policy = opt.selected_validation_policy();
+                if let Some(ref graph) = opt.evidence_graph {
+                    let decision = graph.evaluate_release(&policy);
+                    self.status_toast = format!(
+                        "Evidence Graph: {:?} | Policy '{}': {} ({refresh_note})",
+                        graph.overall_verdict,
+                        policy.name,
+                        if decision.release_allowed {
+                            "FREIGEGEBEN"
+                        } else {
+                            "BLOCKIERT"
+                        }
+                    );
+                    opt.release_decision = Some(decision);
+                }
+                opt.last_refresh_summary = Some(refresh_note);
+                opt.last_error = None;
             }
             OptimizeAction::RunWorkholdingMultiFidelity => {
                 let req = self.workspaces.optimize.workholding_req.clone();
@@ -1633,12 +1680,15 @@ impl HainbuchCadApp {
             }
         }
 
-        // Clear any stale TNP binding before re-hosting; re-bind cleanly if targeting a planar face
+        // Clear any stale TNP binding before re-hosting; re-bind strictly against the pre-feature
+        // upstream solid (never downstream split face IDs from the final solid!).
         self.ctrl.doc.tnp_face_refs.remove(&fid);
         if matches!(target, SketchPlaneTarget::PlanarFace(_)) {
-            self.ctrl
-                .doc
-                .auto_bind_tnp_for_feature(fid, &self.ctrl.tnp_registry);
+            crate::ui::property_manager::rebind_feature_topo_refs_pre_fid(
+                &mut self.ctrl.doc,
+                fid,
+                &self.ctrl.mesh,
+            );
         }
 
         self.ctrl

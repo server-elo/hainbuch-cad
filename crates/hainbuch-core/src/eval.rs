@@ -316,7 +316,14 @@ impl EvalState {
                 }
             }
         }
-        let mesh = self.get_or_build_resolve_mesh().unwrap();
+        let Some(mesh) = self.get_or_build_resolve_mesh() else {
+            return Resolution {
+                ids: Vec::new(),
+                uncertain: Vec::new(),
+                ambiguous: Vec::new(),
+                missing: (0..raw_ids.len().max(sigs.len()).max(1)).collect(),
+            };
+        };
         resolve_faces(mesh, raw_ids, sigs)
     }
 
@@ -477,7 +484,14 @@ impl EvalState {
                 }
             }
         }
-        let mesh = self.get_or_build_resolve_mesh().unwrap();
+        let Some(mesh) = self.get_or_build_resolve_mesh() else {
+            return Resolution {
+                ids: Vec::new(),
+                uncertain: Vec::new(),
+                ambiguous: Vec::new(),
+                missing: (0..raw_ids.len().max(sigs.len()).max(1)).collect(),
+            };
+        };
         resolve_edges(mesh, raw_ids, sigs)
     }
 
@@ -2196,12 +2210,17 @@ impl EvalState {
                                 .get(&feat.id)
                                 .filter(|v| v.len() >= 2)
                                 .cloned();
-                            let resolve_single = |st: &mut Self,
-                                                  key_opt: Option<&crate::tnp::TnpFaceKey>,
-                                                  raw_id: u32,
-                                                  sigs: &[FaceSignature],
-                                                  idx: usize|
-                             -> Resolution {
+                            type MidplaneEndResult = (Option<u32>, PlaneFrame, Vec<(usize, f64)>);
+                            let resolve_midplane_frame = |st: &mut Self,
+                                                          key_opt: Option<
+                                &crate::tnp::TnpFaceKey,
+                            >,
+                                                          raw_id: u32,
+                                                          sigs: &[FaceSignature]|
+                             -> Result<
+                                MidplaneEndResult,
+                                DiagCode,
+                            > {
                                 if let Some(k) = key_opt {
                                     match st.tnp_registry.resolve_face_with_policy(
                                         k,
@@ -2210,103 +2229,112 @@ impl EvalState {
                                         crate::tnp::TnpResolutionOutcome::Resolved(hits)
                                             if !hits.is_empty() =>
                                         {
-                                            return Resolution {
-                                                ids: hits,
-                                                uncertain: Vec::new(),
-                                                ambiguous: Vec::new(),
-                                                missing: Vec::new(),
-                                            };
+                                            let fid = hits[0];
+                                            let frame = st
+                                                .current_solid
+                                                .as_ref()
+                                                .and_then(|s| s.planar_face_frame(fid))
+                                                .ok_or(DiagCode::MissingReference)?;
+                                            return Ok((Some(fid), frame, Vec::new()));
                                         }
-                                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_)
-                                            if sigs.is_empty() =>
-                                        {
-                                            return Resolution {
-                                                ids: Vec::new(),
-                                                uncertain: Vec::new(),
-                                                ambiguous: vec![idx],
-                                                missing: Vec::new(),
-                                            };
+                                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(cands) => {
+                                            if let Some(solid) = st.current_solid.as_ref() {
+                                                if let Some(frame) =
+                                                    Self::coplanar_split_plane_frame(solid, &cands)
+                                                {
+                                                    return Ok((None, frame, Vec::new()));
+                                                }
+                                            }
+                                            return Err(DiagCode::AmbiguousReference);
                                         }
                                         crate::tnp::TnpResolutionOutcome::Missing
                                             if sigs.is_empty() =>
                                         {
-                                            return Resolution {
-                                                ids: Vec::new(),
-                                                uncertain: Vec::new(),
-                                                ambiguous: Vec::new(),
-                                                missing: vec![idx],
-                                            };
+                                            return Err(DiagCode::MissingReference);
                                         }
                                         _ => {}
                                     }
                                 }
-                                let mesh = st.get_or_build_resolve_mesh().unwrap();
-                                resolve_faces(mesh, &[raw_id], sigs)
+                                let mesh = st
+                                    .get_or_build_resolve_mesh()
+                                    .ok_or(DiagCode::MissingReference)?;
+                                let res = resolve_faces(mesh, &[raw_id], sigs);
+                                if !res.ambiguous.is_empty() {
+                                    return Err(DiagCode::AmbiguousReference);
+                                }
+                                if !res.missing.is_empty() || res.ids.is_empty() {
+                                    return Err(DiagCode::MissingReference);
+                                }
+                                let fid = res.ids[0];
+                                let frame = st
+                                    .current_solid
+                                    .as_ref()
+                                    .and_then(|s| s.planar_face_frame(fid))
+                                    .ok_or(DiagCode::MissingReference)?;
+                                Ok((Some(fid), frame, res.uncertain))
                             };
-                            let r1 = resolve_single(
+                            let r1 = resolve_midplane_frame(
                                 self,
                                 keys_opt.as_ref().map(|k| &k[0]),
                                 *face1_id,
                                 sig1,
-                                0,
                             );
-                            let r2 = resolve_single(
+                            let r2 = resolve_midplane_frame(
                                 self,
                                 keys_opt.as_ref().map(|k| &k[1]),
                                 *face2_id,
                                 sig2,
-                                1,
                             );
-                            if !r1.ambiguous.is_empty() || !r2.ambiguous.is_empty() {
-                                Err(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::AmbiguousReference,
-                                    "Flächenreferenz für Mittelebene mehrdeutig – bitte Flächen neu wählen",
-                                ))
-                            } else if !r1.missing.is_empty()
-                                || r1.ids.is_empty()
-                                || !r2.missing.is_empty()
-                                || r2.ids.is_empty()
-                            {
-                                Err(FeatureDiagnostic::error(
+                            match (r1, r2) {
+                                (Err(DiagCode::AmbiguousReference), _)
+                                | (_, Err(DiagCode::AmbiguousReference)) => {
+                                    Err(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::AmbiguousReference,
+                                        "Flächenreferenz für Mittelebene mehrdeutig – bitte Flächen neu wählen",
+                                    ))
+                                }
+                                (Err(_), _) | (_, Err(_)) => Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::MissingReference,
-                                    "Mindestens eine der beiden Flächen für die Mittelebene nicht mehr gefunden",
-                                ))
-                            } else if r1.ids[0] == r2.ids[0] {
-                                Err(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::InvalidParameter,
-                                    "Mittelebene benötigt zwei unterschiedliche Planflächen",
-                                ))
-                            } else {
-                                for (idx, diff) in r1.uncertain.into_iter().chain(r2.uncertain) {
-                                    self.diagnostics.push(FeatureDiagnostic::warning(
-                                        feat.id,
-                                        DiagCode::ReferenceUncertain,
-                                        format!(
-                                            "Mittelebene-Flächenreferenz #{idx} mit Abweichung ({diff:.1} mm) aufgelöst"
-                                        ),
-                                    ));
-                                }
-                                let base_solid = self.current_solid.as_ref().unwrap();
-                                match (
-                                    base_solid.planar_face_frame(r1.ids[0]),
-                                    base_solid.planar_face_frame(r2.ids[0]),
-                                ) {
-                                    (Some(f1), Some(f2)) => match PlaneFrame::midplane(&f1, &f2) {
-                                        Some(mid) => Ok((mid, 0.0)),
-                                        None => Err(FeatureDiagnostic::error(
+                                    "Mindestens eine der beiden Flächen für die Mittelebene nicht mehr gefunden oder nicht planar",
+                                )),
+                                (Ok((id1, f1, u1)), Ok((id2, f2, u2))) => {
+                                    let same_plane = {
+                                        let dn = f1.normal[0] * f2.normal[0]
+                                            + f1.normal[1] * f2.normal[1]
+                                            + f1.normal[2] * f2.normal[2];
+                                        let gap = ((f1.origin[0] - f2.origin[0]) * f1.normal[0]
+                                            + (f1.origin[1] - f2.origin[1]) * f1.normal[1]
+                                            + (f1.origin[2] - f2.origin[2]) * f1.normal[2])
+                                            .abs();
+                                        dn.abs() > 0.9999 && gap < 1e-4
+                                    };
+                                    if (id1.is_some() && id1 == id2) || same_plane {
+                                        Err(FeatureDiagnostic::error(
                                             feat.id,
                                             DiagCode::InvalidParameter,
-                                            "Mittelebene konnte nicht berechnet werden",
-                                        )),
-                                    },
-                                    _ => Err(FeatureDiagnostic::error(
-                                        feat.id,
-                                        DiagCode::MissingReference,
-                                        "Beide Referenzen der Mittelebene müssen planar sein",
-                                    )),
+                                            "Mittelebene benötigt zwei unterschiedliche Planflächen",
+                                        ))
+                                    } else {
+                                        for (idx, diff) in u1.into_iter().chain(u2) {
+                                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                                feat.id,
+                                                DiagCode::ReferenceUncertain,
+                                                format!(
+                                                    "Mittelebene-Flächenreferenz #{idx} mit Abweichung ({diff:.1} mm) aufgelöst"
+                                                ),
+                                            ));
+                                        }
+                                        match PlaneFrame::midplane(&f1, &f2) {
+                                            Some(mid) => Ok((mid, 0.0)),
+                                            None => Err(FeatureDiagnostic::error(
+                                                feat.id,
+                                                DiagCode::InvalidParameter,
+                                                "Mittelebene konnte nicht berechnet werden",
+                                            )),
+                                        }
+                                    }
                                 }
                             }
                         } else {

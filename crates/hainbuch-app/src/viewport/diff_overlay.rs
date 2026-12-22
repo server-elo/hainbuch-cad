@@ -448,7 +448,7 @@ pub fn compute_visual_3d_diff_with_solid(
 
 /// Loads a baseline `.hcad`, `.hcpart`, `.hcproj`, or `.step` file from disk and runs both
 /// semantic feature diff and true OCCT 3D boolean geometric diff against `current_doc` & `current_solid`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn compute_visual_3d_diff_from_path(
     current_doc: &PartDocument,
     current_solid: &BrepSolid,

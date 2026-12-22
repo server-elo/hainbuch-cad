@@ -822,6 +822,16 @@ pub fn draw_property_manager_contents(
                         RichText::new("TNP Referenz-Reparatur-Assistent").strong(),
                     );
                     ui.label(RichText::new(bmsg).small());
+                    let splits_n = ctrl.tnp_registry.split_ancestry.len();
+                    if splits_n > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "TNP-Abstammung aktiv: {splits_n} geteilte Flaechen-Verzweigung(en) nachverfolgt."
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
                     let can_repair = !selection.selected_faces.is_empty()
                         || !selection.selected_edges.is_empty();
                     if ui
@@ -833,17 +843,25 @@ pub fn draw_property_manager_contents(
                             "Bitte Ersatz-Flaeche(n) oder Ersatz-Kante(n) im 3D-Viewport anklicken",
                         )
                         .clicked()
-                        && ctrl
-                            .doc
-                            .repair_broken_reference(
-                                fid,
-                                &selection.selected_faces,
-                                &selection.selected_edges,
-                            )
-                            .is_ok()
                     {
-                        rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
-                        mutated = true;
+                        match ctrl.doc.repair_broken_reference(
+                            fid,
+                            &selection.selected_faces,
+                            &selection.selected_edges,
+                        ) {
+                            Ok(summary) => {
+                                rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
+                                mutated = true;
+                                action = PropertyAction::Toast(format!(
+                                    "TNP-Referenz repariert (#{fid}): {summary}"
+                                ));
+                            }
+                            Err(err) => {
+                                action = PropertyAction::Toast(format!(
+                                    "TNP-Reparatur fehlgeschlagen: {err}"
+                                ));
+                            }
+                        }
                     }
                 });
             ui.add_space(4.0);

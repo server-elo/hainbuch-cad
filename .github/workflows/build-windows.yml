@@ -88,6 +88,7 @@ jobs:
           cargo test -p hainbuch-core --test engineering_benchmarks bench37_
           cargo test -p hainbuch-core --test engineering_benchmarks bench38_
           cargo test -p hainbuch-core --test engineering_benchmarks bench39_
+          cargo test -p hainbuch-core --test engineering_benchmarks bench40_
 
   build-windows:
     runs-on: windows-latest
@@ -370,7 +371,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "17.3.0"
+              $ver = "17.4.0"
             }
           }
 
@@ -423,7 +424,7 @@ jobs:
             dist/Hainbuch-CAD-Portable-Win64.zip
 
   build-macos:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -499,7 +500,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "17.3.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "17.4.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -1201,7 +1202,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "17.3.0")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "17.4.0")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
@@ -1267,7 +1268,13 @@ jobs:
 
   release:
     needs: [release-gate, build-windows, build-macos, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.release-gate.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'cancelled')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -1309,14 +1316,20 @@ jobs:
               body = (
                   f"## Hainbuch CAD {tag}\n\n"
                   "Cross-platform release artifacts for Windows (Setup + Portable), "
-                  "macOS (arm64 DMG), Linux (x86_64 tar.gz), and SHA256SUMS.txt.\n"
+                  "macOS (arm64 DMG), Linux (x86_64 tar.gz + deb), and SHA256SUMS.txt.\n"
               )
 
+          has_macos = os.path.exists("release-assets/Hainbuch-CAD-macOS-arm64.dmg")
           body += (
               "\n---\n\n"
               "### Release Assets\n"
               "- **Windows x64:** `Hainbuch-CAD-Setup.exe` & `Hainbuch-CAD-Portable-Win64.zip`\n"
-              "- **macOS Apple Silicon:** `Hainbuch-CAD-macOS-arm64.dmg`\n"
+          )
+          if has_macos:
+              body += "- **macOS Apple Silicon:** `Hainbuch-CAD-macOS-arm64.dmg`\n"
+          else:
+              body += "- **macOS Apple Silicon:** *(hosted runner capacity unavailable during tag build — build locally with `./build-macos.sh`)*\n"
+          body += (
               "- **Linux x86_64:** `Hainbuch-CAD-Linux-x86_64.tar.gz` & `Hainbuch-CAD-Linux-x86_64.deb`\n"
               "- **Checksums:** `SHA256SUMS.txt`\n"
           )

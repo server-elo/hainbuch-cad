@@ -13,8 +13,8 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::{FeatureId, FeatureKind, PartDocument, ResolvedRefPlane};
 use hainbuch_kernel::{BrepSolid, PlaneFrame, ProjectedCurve2D, RenderMesh};
 use hainbuch_sketch::{
-    evaluate_spline_2d, sample_ellipse_points, EntityId, ProjectedInput2D, Sketch2D,
-    SketchConstraint, SketchEntity, SolveStatus,
+    evaluate_spline_2d, sample_ellipse_points, ConflictAnalysis, EntityId, ProjectedInput2D,
+    Sketch2D, SketchConstraint, SketchEntity, SolveStatus,
 };
 
 /// Projects 3D B-Rep face boundary or selected edges onto `frame` and imports them into `sk`
@@ -552,18 +552,26 @@ pub fn ui_sketch_canvas(
         }
     });
 
-    // SketchXpert Auto-Repair Banner whenever sketch is OverDefined or Inconsistent
+    // SketchXpert Auto-Repair Banner whenever sketch is OverDefined, Inconsistent, or NotConverged
     if matches!(
         report.status,
-        SolveStatus::OverDefined | SolveStatus::Inconsistent
+        SolveStatus::OverDefined | SolveStatus::Inconsistent | SolveStatus::NotConverged
     ) {
-        let is_conflict = report.status == SolveStatus::Inconsistent;
+        let is_conflict = matches!(
+            report.status,
+            SolveStatus::Inconsistent | SolveStatus::NotConverged
+        );
         let bg = if is_conflict {
             Color32::from_rgb(254, 242, 242)
         } else {
             Color32::from_rgb(255, 251, 235)
         };
         let accent = if is_conflict { HAINBUCH_RED } else { CAD_AMBER };
+        let conflict_analysis = if is_conflict {
+            Some(sk.analyze_conflicts())
+        } else {
+            None
+        };
         let suggestions = sk.suggest_repairs(3);
         let mut apply_auto = false;
         let mut apply_cids: Option<Vec<u32>> = None;
@@ -573,10 +581,14 @@ pub fn ui_sketch_canvas(
             .stroke(Stroke::new(1.0_f32, accent))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let hdr = if is_conflict {
-                        "Skizzen-Diagnose: Widerspruechliche Bedingungen erkannt!"
-                    } else {
-                        "Skizzen-Diagnose: Ueberbestimmte (redundante) Skizze erkannt!"
+                    let hdr = match report.status {
+                        SolveStatus::Inconsistent => {
+                            "Skizzen-Diagnose: Widerspruechliche Bedingungen erkannt!"
+                        }
+                        SolveStatus::NotConverged => {
+                            "Skizzen-Diagnose: Solver nicht konvergiert (numerische Pruefung)!"
+                        }
+                        _ => "Skizzen-Diagnose: Ueberbestimmte (redundante) Skizze erkannt!",
                     };
                     ui.label(RichText::new(hdr).strong().color(accent));
                     if ui
@@ -590,6 +602,29 @@ pub fn ui_sketch_canvas(
                         apply_auto = true;
                     }
                 });
+                if let Some(ref ca) = conflict_analysis {
+                    let msg = match ca {
+                        ConflictAnalysis::VerifiedMinimalCore(ids) => format!(
+                            "Bewiesener minimaler Konfliktkern (MUS): Constraints {:?} (nicht gemeinsam erfuellbar)",
+                            ids
+                        ),
+                        ConflictAnalysis::BudgetExceeded(ids) => format!(
+                            "Konflikt-Kandidatensatz (Probe-Limit erreicht): {:?}",
+                            ids
+                        ),
+                        ConflictAnalysis::SuspectedConflict(ids) => format!(
+                            "Numerische Nicht-Konvergenz (kein bewiesener Widerspruch, verdaechtige Constraints: {:?})",
+                            ids
+                        ),
+                        ConflictAnalysis::NumericalFailure => {
+                            "Numerischer Solver-Fehler (nicht-endliche Residuen).".into()
+                        }
+                        ConflictAnalysis::Consistent => {
+                            "System bei erneuter Analyse konsistent.".into()
+                        }
+                    };
+                    ui.label(RichText::new(msg).small().color(CAD_NAVY));
+                }
                 for (idx, s) in suggestions.iter().enumerate() {
                     let clean_reason = s.reason_de.replace('\u{2192}', "->");
                     ui.horizontal(|ui| {

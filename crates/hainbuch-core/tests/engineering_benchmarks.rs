@@ -7052,3 +7052,218 @@ fn bench39_v17_3_deep_audit_12_regression_gates() {
         assert!(!dt_eg.release_allowed);
     }
 }
+
+/// Benchmark 40: V17.4 Full End-to-End Wiring, CAM 2.0 Integration & Deep Bug-Sweep Gates.
+#[test]
+fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
+    use hainbuch_core::cam::{generate_cam_program, CamConfig};
+    use hainbuch_core::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
+    use hainbuch_core::drawing::{GdtCallout, GdtSymbol};
+    use hainbuch_core::engineering::{
+        evaluate_coupled_engineering_envelope, EngineeringScenario, ForceN, LengthMm,
+        ManufacturerSpecBinding, Rpm,
+    };
+    use hainbuch_core::evidence::{EngineeringEvidenceGraph, NODE_CLAMPING, NODE_GEOMETRY};
+    use hainbuch_core::metrology::{inspect_brep_metrology, MetrologyStatus};
+    use hainbuch_core::workholding::{optimize_workholding_system, WorkholdingRequirements};
+    use hainbuch_core::PartDocument;
+
+    // Gate 1: Clamping conservative grip & operating_envelope consistency (no Pass when !has_valid_window)
+    {
+        let cfg = ClampingSystemConfig {
+            operating_rpm: 6_000.0,
+            max_rpm: 10_000.0,
+            manufacturer_max_rpm: Some(8_000.0),
+            axial_draw_force_n: 12_000.0,
+            cutting_torque_nm: 380.0,
+            workpiece_od_mm: 40.0,
+            workpiece_friction_mu: 0.20,
+            friction_uncertainty_pct: 25.0,
+            min_safety_factor: 2.0,
+            ..Default::default()
+        };
+        let rep = analyze_clamping_system(&cfg).expect("clamping analysis");
+        if !rep.operating_envelope.has_valid_window {
+            assert_ne!(
+                rep.verdict,
+                ClampingVerdict::Pass,
+                "verdict=Pass must NEVER contradict operating_envelope.has_valid_window=false"
+            );
+            assert!(!rep.passed);
+        }
+        if rep.operating_point.conservative_grip_safety_factor < cfg.min_safety_factor {
+            assert!(
+                !rep.operating_point.safe,
+                "operating_point.safe must honor conservative_grip_safety_factor under friction uncertainty"
+            );
+        }
+    }
+
+    // Gate 2: GD&T Angularity without nominal TED angle returns honest NotVerified (never 0 um false Pass)
+    {
+        let cone = hainbuch_kernel::BrepSolid::loft_circles(
+            hainbuch_kernel::PlaneFrame::top(),
+            &[0.0, 50.0],
+            &[40.0, 25.0],
+            true,
+        )
+        .expect("cone frustum");
+        let mesh = cone.tessellate(0.05, 0.15);
+        let callouts = vec![GdtCallout {
+            symbol: GdtSymbol::Angularity,
+            tolerance_mm: 0.02,
+            datum: "A".into(),
+            note: "Spannkegel".into(),
+        }];
+        let rep = inspect_brep_metrology(&cone, &mesh, &[], &callouts, None);
+        assert_eq!(rep.gdt_checks.len(), 1);
+        assert_eq!(
+            rep.gdt_checks[0].status,
+            MetrologyStatus::NotVerified,
+            "Angularity without explicit nominal TED angle must report NotVerified: {:?}",
+            rep.gdt_checks[0]
+        );
+    }
+
+    // Gate 3: Evidence Graph clamping matches coupled envelope (part-inferred geometry) + catches
+    //         static 0 rpm peak clamping overload & single-bound NaN OD in ManufacturerSpecBinding
+    {
+        let bad_spec = ManufacturerSpecBinding {
+            manufacturer: "Hainbuch GmbH".into(),
+            product_family: "TOPlus".into(),
+            product_code: "TP-65".into(),
+            product_revision: "Rev.A".into(),
+            datasheet_ref: "DS-1".into(),
+            spec_sha256: String::new(),
+            max_rpm: Rpm(8_000.0),
+            max_axial_draw_force_n: ForceN(50_000.0),
+            max_clamping_force_n: Some(ForceN(100_000.0)),
+            min_workpiece_od_mm: Some(LengthMm(f64::NAN)),
+            max_workpiece_od_mm: None,
+        }
+        .with_computed_hash();
+        assert!(
+            !bad_spec.validate_integrity().is_empty(),
+            "Single-bound NaN min_workpiece_od_mm must fail validate_integrity!"
+        );
+
+        let flange = PartDocument::sample_hainbuch_flange();
+        let build = flange.rebuild(0.2);
+        let strict_force_spec = ManufacturerSpecBinding {
+            manufacturer: "Hainbuch GmbH".into(),
+            product_family: "TOPlus".into(),
+            product_code: "TP-65".into(),
+            product_revision: "Rev.A".into(),
+            datasheet_ref: "DS-1".into(),
+            spec_sha256: String::new(),
+            max_rpm: Rpm(10_000.0),
+            max_axial_draw_force_n: ForceN(60_000.0),
+            max_clamping_force_n: Some(ForceN(40_000.0)), // Exceeded by 44 kN draw -> ~140 kN radial peak!
+            min_workpiece_od_mm: Some(LengthMm(4.0)),
+            max_workpiece_od_mm: Some(LengthMm(65.0)),
+        }
+        .with_computed_hash();
+        let sc = EngineeringScenario {
+            operating_rpm: Rpm(6_000.0),
+            axial_draw_force: ForceN(44_000.0),
+            manufacturer_spec: Some(strict_force_spec),
+            ..Default::default()
+        };
+        let env = evaluate_coupled_engineering_envelope(&flange, &build, &sc);
+        let eg = EngineeringEvidenceGraph::build(&flange, &build, &sc);
+        assert!(
+            !env.passed,
+            "Static/operating peak radial force > max_clamping_force_n must block"
+        );
+        assert!(!eg.release_allowed);
+        let eg_clamp = eg.artifacts.clamping.as_ref().expect("clamping artifact");
+        let env_clamp = env.clamping.as_ref().expect("env clamping");
+        assert!(
+            (eg_clamp.result.static_radial_force_n - env_clamp.static_radial_force_n).abs() < 1e-6,
+            "EvidenceGraph clamping must use exact infer_clamping_config_from_part parity with coupled envelope"
+        );
+        assert!(eg.nodes[NODE_CLAMPING]
+            .dependencies
+            .iter()
+            .any(|d| d.0 == NODE_GEOMETRY));
+    }
+
+    // Gate 4: WorkholdingRequirements propagates manufacturer_spec & accepts friction_uncertainty_pct up to 80%
+    {
+        let mut req = WorkholdingRequirements {
+            friction_uncertainty_pct: 60.0,
+            max_brep_finalists: 1,
+            manufacturer_spec: Some(
+                ManufacturerSpecBinding {
+                    manufacturer: "Hainbuch GmbH".into(),
+                    product_family: "TOPlus".into(),
+                    product_code: "TP-65-WH".into(),
+                    product_revision: "Rev.2026".into(),
+                    datasheet_ref: "DS-WH-65".into(),
+                    spec_sha256: String::new(),
+                    max_rpm: Rpm(10_000.0),
+                    max_axial_draw_force_n: ForceN(60_000.0),
+                    max_clamping_force_n: Some(ForceN(220_000.0)),
+                    min_workpiece_od_mm: Some(LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(LengthMm(65.0)),
+                }
+                .with_computed_hash(),
+            ),
+            ..Default::default()
+        };
+        let rep = optimize_workholding_system(&req).expect("workholding with 60% unc & mfr spec");
+        assert!(!rep.finalists.is_empty());
+        assert_eq!(
+            rep.finalists[0]
+                .evidence_graph
+                .manufacturer_spec
+                .as_ref()
+                .map(|s| s.product_code.as_str()),
+            Some("TP-65-WH")
+        );
+        req.friction_uncertainty_pct = 85.0;
+        assert!(
+            optimize_workholding_system(&req).is_err(),
+            "friction_uncertainty_pct >= 80% must be rejected"
+        );
+    }
+
+    // Gate 5: CAM 2.0 (cam_advanced.rs) fully wired into generate_cam_program
+    {
+        let flange = PartDocument::sample_hainbuch_flange();
+        let out = flange.rebuild(0.25);
+        let cfg = CamConfig {
+            enable_adaptive_trochoidal: true,
+            ..CamConfig::default()
+        };
+        let cam = generate_cam_program(&flange, &out.mesh, &out.mass_props, &cfg);
+        assert!(
+            cam.safety.nc_syntax_verified_blocks > 10,
+            "NC syntax verifier must count real motion blocks: {:?}",
+            cam.safety
+        );
+        assert!(
+            cam.safety.nc_syntax_errors.is_empty(),
+            "Generated G-code must have zero syntax errors: {:?}",
+            cam.safety.nc_syntax_errors
+        );
+        let kin = cam
+            .safety
+            .kinematics_5axis
+            .as_ref()
+            .expect("5-axis kinematics report must be wired");
+        assert!(
+            kin.passed,
+            "Kinematics violations: {:?}",
+            kin.travel_violations
+        );
+        let tri = cam.safety.tridexel_verification.as_ref().expect(
+            "Tri-Dexel volumetric verification must run when enable_adaptive_trochoidal=true",
+        );
+        assert!(tri.removed_volume_mm3 > 0.0);
+        assert!(
+            tri.safe_for_simulation,
+            "Adaptive trochoidal path must be collision-free: {tri:?}"
+        );
+    }
+}

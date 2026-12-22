@@ -767,24 +767,6 @@ pub fn solve_modal_shift_invert_ldlt(
     Ok(modes)
 }
 
-/// Mechanical engineering cylindrical bearing support (Zylindrische Lagerung: radial fix, axial/tangential konfigurierbar).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CylindricalSupport {
-    pub face_id: u32,
-    pub axis_origin: [f64; 3],
-    pub axis_dir: [f64; 3],
-    pub fix_radial: bool,
-    pub fix_axial: bool,
-    pub fix_tangential: bool,
-    /// Penalty stiffness `k_p` in N/mm (default `1e9`).
-    #[serde(default = "default_penalty_stiffness")]
-    pub penalty_n_per_mm: f64,
-}
-
-fn default_penalty_stiffness() -> f64 {
-    1.0e9
-}
-
 /// Remote force and/or torque moment load distributed cleanly over a cylindrical/planar face (RBE3-equivalent).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteTorqueLoad {
@@ -796,97 +778,6 @@ pub struct RemoteTorqueLoad {
     /// Optional remote force vector `[Fx, Fy, Fz]` in N.
     #[serde(default)]
     pub force_n: [f64; 3],
-}
-
-/// Bolt preload (Schraubenvorspannung) acting axially across a bolted flange face.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BoltPreload {
-    pub face_id: u32,
-    pub axis_dir: [f64; 3],
-    pub preload_n: f64,
-}
-
-/// Bonded or frictionless contact pair between two assembly faces.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContactPair {
-    pub master_face_id: u32,
-    pub slave_face_id: u32,
-    pub bonded: bool,
-    #[serde(default = "default_penalty_stiffness")]
-    pub penalty_n_per_mm: f64,
-}
-
-/// Adds cylindrical bearing support penalty stiffness matrices (`k_p * n * n^T`) onto `triplets`
-/// for all nodes on the cylindrical bore/shaft surface.
-pub fn assemble_cylindrical_support_triplets(
-    support: &CylindricalSupport,
-    nodes: &[[f64; 3]],
-    support_node_indices: &[usize],
-    triplets: &mut Vec<(usize, usize, f64)>,
-) {
-    if !support.axis_origin.iter().all(|v| v.is_finite())
-        || !support.axis_dir.iter().all(|v| v.is_finite())
-        || !support.penalty_n_per_mm.is_finite()
-        || support.penalty_n_per_mm <= 0.0
-    {
-        return;
-    }
-    let ax_len = support.axis_dir[0]
-        .hypot(support.axis_dir[1])
-        .hypot(support.axis_dir[2]);
-    if !ax_len.is_finite() || ax_len < 1e-12 {
-        return;
-    }
-    let a = [
-        support.axis_dir[0] / ax_len,
-        support.axis_dir[1] / ax_len,
-        support.axis_dir[2] / ax_len,
-    ];
-    let kp = support.penalty_n_per_mm;
-
-    for &ni in support_node_indices {
-        if ni >= nodes.len() {
-            continue;
-        }
-        let p = nodes[ni];
-        let d = [
-            p[0] - support.axis_origin[0],
-            p[1] - support.axis_origin[1],
-            p[2] - support.axis_origin[2],
-        ];
-        let proj = d[0] * a[0] + d[1] * a[1] + d[2] * a[2];
-        let rv = [d[0] - proj * a[0], d[1] - proj * a[1], d[2] - proj * a[2]];
-        let rlen = (rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]).sqrt();
-        let r_hat = if rlen > 1e-9 {
-            [rv[0] / rlen, rv[1] / rlen, rv[2] / rlen]
-        } else {
-            continue;
-        };
-        // Tangential unit vector t = a x r_hat
-        let t_hat = [
-            a[1] * r_hat[2] - a[2] * r_hat[1],
-            a[2] * r_hat[0] - a[0] * r_hat[2],
-            a[0] * r_hat[1] - a[1] * r_hat[0],
-        ];
-
-        let mut add_dir = |u: [f64; 3]| {
-            let base = 3 * ni;
-            for r in 0..3 {
-                for c in r..3 {
-                    triplets.push((base + r, base + c, kp * u[r] * u[c]));
-                }
-            }
-        };
-        if support.fix_radial {
-            add_dir(r_hat);
-        }
-        if support.fix_axial {
-            add_dir(a);
-        }
-        if support.fix_tangential {
-            add_dir(t_hat);
-        }
-    }
 }
 
 /// Solves `J * alpha = m_vec` for a symmetric positive semi-definite 3x3 inertia matrix `J`

@@ -7,14 +7,14 @@
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
 //!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
-//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
-//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
-//!   hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--export-dir <dir>] [--run-solver] [--json]
-//!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]
+//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
+//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
+//!   hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--json]
+//!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
-//!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
-//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
-//!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]
+//!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]
+//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fx 0 --fy -5000 --fz 0]
+//!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]
 //!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
 //!   hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]
 //!   hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]
@@ -384,6 +384,10 @@ fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
         Ok(v) => v,
         Err(e) => return e,
     };
+    let bore_roughness = match parse_f64_flag(args, "--bore-roughness-um") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let timeout = match parse_u64_flag(args, "--timeout") {
         Ok(v) => v,
         Err(e) => return e,
@@ -429,6 +433,9 @@ fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     }
     if let Some(v) = bore_len {
         cfd_args["flush_bore_length_mm"] = json!(v);
+    }
+    if let Some(v) = bore_roughness {
+        cfd_args["bore_roughness_um"] = json!(v);
     }
     if let Some(v) = timeout {
         cfd_args["timeout_secs"] = json!(v);
@@ -576,10 +583,13 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
         "add-kss" | "add_kss" | "add-kss-channels" | "add_kss_channels" => "add_kss_channels",
         "apply-tolerances" | "apply_tolerances" => "apply_tolerances",
         "tune" | "tune-parameters" | "tune_parameters" => "tune_parameters",
+        "workholding-multifidelity" | "workholding_multifidelity" | "workholding" => {
+            "workholding_multifidelity"
+        }
         other => {
             return ToolResult::err(
                 format!("Unknown optimize action '{other}'"),
-                json!({ "valid": ["auto-balance", "add-kss", "apply-tolerances", "tune", "snapshot"] }),
+                json!({ "valid": ["auto-balance", "add-kss", "apply-tolerances", "tune", "snapshot", "workholding-multifidelity"] }),
             );
         }
     };
@@ -624,6 +634,23 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
         Ok(v) => v,
         Err(e) => return e,
     };
+    let operating_rpm = match parse_f64_flag(args, "--operating-rpm") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_runout = match parse_f64_flag(args, "--max-runout") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let min_clamping_kn = match parse_f64_flag(args, "--min-clamping-kn") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_mass_kg = match parse_f64_flag(args, "--max-mass-kg") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let commit_best = has_flag(args, "--commit-best");
     let dry_run = has_flag(args, "--dry-run");
     let out_path = flag_val(args, "--out");
 
@@ -734,6 +761,21 @@ fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult
     }
     if let Some(v) = samples {
         opt_args["sample_count"] = json!(v);
+    }
+    if let Some(v) = operating_rpm {
+        opt_args["operating_rpm"] = json!(v);
+    }
+    if let Some(v) = max_runout {
+        opt_args["max_runout_um"] = json!(v);
+    }
+    if let Some(v) = min_clamping_kn {
+        opt_args["min_clamping_force_kn"] = json!(v);
+    }
+    if let Some(v) = max_mass_kg {
+        opt_args["max_mass_kg"] = json!(v);
+    }
+    if commit_best {
+        opt_args["commit_best_candidate"] = json!(true);
     }
 
     let mut res = sess.call_tool("cad_optimize_part", &opt_args);
@@ -1090,14 +1132,14 @@ fn print_usage() {
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
-           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
-           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
-           openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--export-dir <dir>] [--run-solver] [--json]\n  \
-           optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]\n  \
+           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--evidence-graph] [--validation-policy concept_design|industrial_release|safety_critical_production|digital_twin_release] [--coupled-scenario FILE_OR_JSON] [--hmac-key-id ID] [--hmac-secret-env VAR] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
+           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full|clamping_curve|monte_carlo_3d] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
+           openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--bore-roughness-um 3.2] [--export-dir <dir>] [--run-solver] [--json]\n  \
+           optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot|workholding-multifidelity> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
-           cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
-           fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
-           modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]\n  \
+           cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0] [--adaptive-trochoidal]\n  \
+           fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--analysis-type static|thermal|buckling|thermomechanical] [--adaptive] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
+           modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom] [--campbell] [--campbell-only] [--operating-rpm 8000] [--damping 0.02] [--anisotropy 1.0] [--unbalance 0]\n  \
            drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
            heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]\n  \
            direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]\n  \
@@ -1313,16 +1355,44 @@ fn main() -> ExitCode {
                 Ok(v) => v.unwrap_or(8),
                 Err(e) => return print_result(&e),
             };
+            let op_rpm = match parse_f64_flag(&args, "--operating-rpm") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let damping = match parse_f64_flag(&args, "--damping") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let anisotropy = match parse_f64_flag(&args, "--anisotropy") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let unbalance = match parse_f64_flag(&args, "--unbalance") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let mut modal_args = json!({
+                "num_modes": modes,
+                "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
+                "grid_resolution": res,
+                "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
+                "include_campbell": has_flag(&args, "--campbell"),
+                "campbell_only": has_flag(&args, "--campbell-only"),
+            });
+            if let Some(v) = op_rpm {
+                modal_args["operating_rpm"] = json!(v);
+            }
+            if let Some(v) = damping {
+                modal_args["bearing_damping_ratio"] = json!(v);
+            }
+            if let Some(v) = anisotropy {
+                modal_args["bearing_anisotropy_ratio"] = json!(v);
+            }
+            if let Some(v) = unbalance {
+                modal_args["residual_unbalance_g_mm"] = json!(v);
+            }
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_modal_analysis",
-                    &json!({
-                        "num_modes": modes,
-                        "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
-                        "grid_resolution": res,
-                        "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
-                    }),
-                )),
+                Ok(mut s) => print_result(&s.call_tool("cad_modal_analysis", &modal_args)),
                 Err(e) => print_result(&e),
             }
         }
@@ -1344,6 +1414,7 @@ fn main() -> ExitCode {
                 "controller": controller,
                 "stock_allowance_mm": stock_allow,
                 "stepdown_mm": stepdown,
+                "enable_adaptive_trochoidal": has_flag(&args, "--adaptive-trochoidal"),
             });
             if let Some(out_nc) = flag_val(&args, "--out") {
                 cam_args["output_path"] = json!(out_nc);
@@ -1397,17 +1468,19 @@ fn main() -> ExitCode {
                 Ok(v) => v.unwrap_or(0.0),
                 Err(e) => return print_result(&e),
             };
+            let mut fem_args = json!({
+                "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
+                "grid_resolution": res,
+                "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
+                "load_side": flag_val(&args, "--load").unwrap_or("top"),
+                "force_n": [fx, fy, fz],
+                "adaptive_convergence": has_flag(&args, "--adaptive"),
+            });
+            if let Some(at) = flag_val(&args, "--analysis-type") {
+                fem_args["analysis_type"] = json!(at);
+            }
             match open_session(path, ws_root) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_run_fem",
-                    &json!({
-                        "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
-                        "grid_resolution": res,
-                        "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
-                        "load_side": flag_val(&args, "--load").unwrap_or("top"),
-                        "force_n": [fx, fy, fz],
-                    }),
-                )),
+                Ok(mut s) => print_result(&s.call_tool("cad_run_fem", &fem_args)),
                 Err(e) => print_result(&e),
             }
         }
@@ -1600,6 +1673,51 @@ fn main() -> ExitCode {
             }
             if let Some(me) = max_mesh_vol_err {
                 v_args["max_mesh_volume_error_pct"] = json!(me);
+            }
+            if has_flag(&args, "--evidence-graph") {
+                v_args["build_evidence_graph"] = json!(true);
+            }
+            if let Some(vp) = flag_val(&args, "--validation-policy") {
+                v_args["validation_policy"] = json!(vp);
+            }
+            if let Some(kid) = flag_val(&args, "--hmac-key-id") {
+                v_args["hmac_key_id"] = json!(kid);
+            }
+            if let Some(senv) = flag_val(&args, "--hmac-secret-env") {
+                v_args["hmac_secret_env"] = json!(senv);
+            }
+            if let Some(sc_raw) = flag_val(&args, "--coupled-scenario") {
+                let sc_json_str = if sc_raw.trim_start().starts_with('{') {
+                    sc_raw.to_string()
+                } else {
+                    let resolved = match sess.resolve_sandboxed_path(sc_raw) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return print_result(&ToolResult::err(
+                                e,
+                                json!({ "coupled_scenario": sc_raw }),
+                            ));
+                        }
+                    };
+                    match std::fs::read_to_string(&resolved) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return print_result(&ToolResult::err(
+                                format!("Failed to read coupled_scenario file '{sc_raw}': {e}"),
+                                json!({ "coupled_scenario": sc_raw }),
+                            ));
+                        }
+                    }
+                };
+                match serde_json::from_str::<Value>(&sc_json_str) {
+                    Ok(v) => v_args["coupled_scenario"] = v,
+                    Err(e) => {
+                        return print_result(&ToolResult::err(
+                            format!("Invalid coupled_scenario JSON: {e}"),
+                            json!({}),
+                        ));
+                    }
+                }
             }
             let res = sess.call_tool("cad_verify_engineering", &v_args);
             let exit_fail =

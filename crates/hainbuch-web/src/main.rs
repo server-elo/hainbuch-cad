@@ -14,7 +14,7 @@ use hainbuch_core::{
     drawing::{
         export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
     },
-    fem::{run_fem_analysis, FemConfig},
+    fem::{run_fem_analysis_with_tnp, FemConfig},
     import_cad_file, BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId,
     FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
 };
@@ -1814,11 +1814,23 @@ fn handle_client_with_timeout_and_token(
             );
         }
         ("GET", "/api/health") => {
+            let cstats = hainbuch_core::cache::cache_stats();
             let payload = serde_json::json!({
                 "status": "ok",
                 "version": VERSION,
                 "engine": "Hainbuch CAD + OpenCASCADE 7.9",
                 "offline": true,
+                "memory_telemetry": {
+                    "cache_entries": cstats.entries,
+                    "memory_bytes": cstats.memory_bytes,
+                    "native_occt_bytes": cstats.native_occt_bytes,
+                    "memory_budget_bytes": cstats.memory_budget_bytes,
+                    "evicted_pinned_count": cstats.evicted_pinned_count,
+                    "evicted_pinned_bytes": cstats.evicted_pinned_bytes,
+                    "process_rss_bytes": cstats.process_rss_bytes,
+                    "cache_hits": cstats.hits,
+                    "cache_misses": cstats.misses,
+                },
             });
             let json = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
             send_response(
@@ -2695,7 +2707,7 @@ fn handle_client_with_timeout_and_token(
                 );
                 return;
             }
-            let (solid_opt, mesh, mp) = {
+            let (solid_opt, mesh, mp, tnp_reg) = {
                 let guard = lock_state(&state);
                 (
                     guard
@@ -2705,6 +2717,7 @@ fn handle_client_with_timeout_and_token(
                         .and_then(|s| s.deep_copy().ok()),
                     guard.last_build.mesh.clone(),
                     guard.last_build.mass_props,
+                    guard.last_build.tnp_registry.clone(),
                 )
             };
             let Some(solid) = solid_opt else {
@@ -2717,7 +2730,8 @@ fn handle_client_with_timeout_and_token(
                 );
                 return;
             };
-            let res = run_fem_analysis(&solid, &mesh, &mp, &cfg);
+            let job_ctx = hainbuch_core::job::JobContext::new();
+            let res = run_fem_analysis_with_tnp(&solid, &mesh, &mp, &cfg, Some(&tnp_reg), &job_ctx);
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }

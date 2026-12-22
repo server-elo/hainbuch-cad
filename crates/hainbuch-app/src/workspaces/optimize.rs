@@ -15,7 +15,7 @@ use crate::ui::theme::{
 use crate::ui::CenterMode;
 use crate::workspaces::{draw_studio_header, sanitize_ui_text, studio_card, StudioNavAction};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
-use hainbuch_core::evidence::EngineeringEvidenceGraph;
+use hainbuch_core::evidence::{EngineeringEvidenceGraph, ReleaseDecision, ValidationPolicy};
 use hainbuch_core::metrology::BalancingAxis;
 use hainbuch_core::optimizer::{
     AutoBalanceConfig, OptimizationActionResult, PartEngineeringSnapshot,
@@ -23,6 +23,35 @@ use hainbuch_core::optimizer::{
 use hainbuch_core::tolerance_scan::{ToleranceScanReport, TrafficLight};
 use hainbuch_core::workholding::{WorkholdingOptimizationReport, WorkholdingRequirements};
 use hainbuch_core::MaterialKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvidencePolicyChoice {
+    #[default]
+    ConceptDesign,
+    IndustrialRelease,
+    SafetyCriticalProduction,
+    DigitalTwinRelease,
+}
+
+impl EvidencePolicyChoice {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::ConceptDesign => "Konzept (concept_design)",
+            Self::IndustrialRelease => "Industrie-Freigabe (industrial_release)",
+            Self::SafetyCriticalProduction => "Sicherheitskritisch (safety_critical)",
+            Self::DigitalTwinRelease => "Digital Twin (digital_twin_release)",
+        }
+    }
+
+    pub fn to_policy(self) -> ValidationPolicy {
+        match self {
+            Self::ConceptDesign => ValidationPolicy::concept_design(),
+            Self::IndustrialRelease => ValidationPolicy::industrial_release(),
+            Self::SafetyCriticalProduction => ValidationPolicy::safety_critical_production(),
+            Self::DigitalTwinRelease => ValidationPolicy::digital_twin_release(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OptimizeLabState {
@@ -43,10 +72,17 @@ pub struct OptimizeLabState {
     pub snapshot_mesh_rev: u64,
     pub last_result: Option<OptimizationActionResult>,
     pub last_error: Option<String>,
-    // v16 Multi-Fidelity Precision Workholding & Engineering Evidence Graph state
+    // v17.4 Multi-Fidelity Precision Workholding & Engineering Evidence Graph state
     pub workholding_req: WorkholdingRequirements,
     pub workholding_report: Option<WorkholdingOptimizationReport>,
     pub evidence_graph: Option<EngineeringEvidenceGraph>,
+    pub policy_choice: EvidencePolicyChoice,
+    pub release_decision: Option<ReleaseDecision>,
+    pub last_refresh_summary: Option<String>,
+    pub use_manufacturer_spec: bool,
+    pub mfr_vendor: String,
+    pub mfr_catalog_id: String,
+    pub mfr_max_force_kn: f64,
 }
 
 impl Default for OptimizeLabState {
@@ -69,11 +105,21 @@ impl Default for OptimizeLabState {
             workholding_req: WorkholdingRequirements::default(),
             workholding_report: None,
             evidence_graph: None,
+            policy_choice: EvidencePolicyChoice::IndustrialRelease,
+            release_decision: None,
+            last_refresh_summary: None,
+            use_manufacturer_spec: false,
+            mfr_vendor: "Hainbuch GmbH".into(),
+            mfr_catalog_id: "TOPlus-mini-65".into(),
+            mfr_max_force_kn: 110.0,
         }
     }
 }
 
 impl OptimizeLabState {
+    pub fn selected_validation_policy(&self) -> ValidationPolicy {
+        self.policy_choice.to_policy()
+    }
     /// Syncs material and editable numeric parameter drafts whenever the active document or mesh changes.
     pub fn sync_from_controller(&mut self, ctrl: &DocumentController) {
         if self.synced_mesh_rev == ctrl.mesh_revision && self.synced_doc_name == ctrl.doc.name {
@@ -125,6 +171,8 @@ impl OptimizeLabState {
         self.last_error = None;
         self.workholding_report = None;
         self.evidence_graph = None;
+        self.release_decision = None;
+        self.last_refresh_summary = None;
         self.synced_mesh_rev = u64::MAX;
         self.synced_doc_name.clear();
     }
@@ -722,10 +770,44 @@ pub fn ui_optimize_lab(
                 ui.add_space(6.0);
                 ui.strong(
                     RichText::new(
-                        "v16 Engineering Evidence Graph & Multi-Fidelity Spannmittel-Optimierung",
+                        "v17.4 Engineering Evidence Graph & Multi-Fidelity Spannmittel-Optimierung",
                     )
                     .color(CAD_NAVY),
                 );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Freigabe-Policy:");
+                    egui::ComboBox::from_id_salt("opt_evidence_policy_cb")
+                        .selected_text(state.policy_choice.label_de())
+                        .show_ui(ui, |ui| {
+                            for p in [
+                                EvidencePolicyChoice::ConceptDesign,
+                                EvidencePolicyChoice::IndustrialRelease,
+                                EvidencePolicyChoice::SafetyCriticalProduction,
+                                EvidencePolicyChoice::DigitalTwinRelease,
+                            ] {
+                                ui.selectable_value(&mut state.policy_choice, p, p.label_de());
+                            }
+                        });
+                    ui.checkbox(&mut state.use_manufacturer_spec, "Hersteller-Datenblatt binden");
+                });
+                if state.use_manufacturer_spec {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Hersteller:");
+                        ui.add(egui::TextEdit::singleline(&mut state.mfr_vendor).desired_width(110.0));
+                        ui.label("Katalog-Nr:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.mfr_catalog_id)
+                                .desired_width(110.0),
+                        );
+                        ui.label("Max. Spannkraft:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.mfr_max_force_kn)
+                                .range(10.0..=500.0)
+                                .speed(5.0)
+                                .suffix(" kN"),
+                        );
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Drehzahl [rpm]:");
                     ui.add(
@@ -757,7 +839,7 @@ pub fn ui_optimize_lab(
                     if ui
                         .add_enabled(
                             has_solid,
-                            egui::Button::new("Evidence Graph pruefen (SHA-256)"),
+                            egui::Button::new("Evidence Graph pruefen (Inkrementell + SHA-256)"),
                         )
                         .clicked()
                     {
@@ -790,23 +872,88 @@ pub fn ui_optimize_lab(
                 });
                 if let Some(ref eg) = state.evidence_graph {
                     ui.add_space(4.0);
-                    let col = if eg.release_allowed {
+                    let cert_ok = eg.verify_certificate_integrity();
+                    let col = if eg.release_allowed && cert_ok {
                         CAD_GREEN
                     } else {
                         HAINBUCH_RED
                     };
-                    let short_cert = &eg.graph_certificate_sha256[..eg.graph_certificate_sha256.len().min(16)];
+                    let short_cert =
+                        &eg.graph_certificate_sha256[..eg.graph_certificate_sha256.len().min(16)];
                     ui.colored_label(
                         col,
                         RichText::new(format!(
-                            "Evidence Graph: {:?} | Freigabe={} | Knoten={} | SHA-256={}...",
+                            "Evidence Graph: {:?} | Freigabe={} | Knoten={} | Artefakte={} | Zertifikat={} ({short_cert}...)",
                             eg.overall_verdict,
                             if eg.release_allowed { "JA" } else { "BLOCKIERT" },
                             eg.nodes.len(),
-                            short_cert
+                            eg.artifact_manifest.len(),
+                            if cert_ok { "INTAKT" } else { "MANIPULIERT" },
                         ))
                         .strong(),
                     );
+                    if let Some(ref note) = state.last_refresh_summary {
+                        ui.label(RichText::new(note).small().color(CAD_MUTED));
+                    }
+                    if let Some(ref rd) = state.release_decision {
+                        let pcol = if rd.release_allowed {
+                            CAD_GREEN
+                        } else {
+                            CAD_AMBER
+                        };
+                        ui.colored_label(
+                            pcol,
+                            RichText::new(format!(
+                                "Policy '{}': {} ({} Verstoess(e))",
+                                rd.policy_report.policy_name,
+                                if rd.release_allowed {
+                                    "KONFORM"
+                                } else {
+                                    "BLOCKIERT"
+                                },
+                                rd.policy_report.violations.len()
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        for v in rd.policy_report.violations.iter().take(4) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "  [{}] {}: {}",
+                                    v.code,
+                                    v.node_id,
+                                    sanitize_ui_text(&v.message_de)
+                                ))
+                                .small()
+                                .color(HAINBUCH_RED),
+                            );
+                        }
+                    }
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Evidenzknoten-Details ({})", eg.nodes.len())).small(),
+                    )
+                    .show(ui, |ui| {
+                        for node in eg.nodes.values() {
+                            let phys_n = node.physical_validation_history.len();
+                            let phys_txt = if phys_n > 0 {
+                                format!(" | {phys_n}x Physisch")
+                            } else {
+                                String::new()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "- {} [{:?} / {:?} / {:?}{phys_txt}]: {}",
+                                    node.id.0,
+                                    node.verdict,
+                                    node.status,
+                                    node.validation,
+                                    sanitize_ui_text(&node.summary_de)
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        }
+                    });
                     for lim in eg.limiting_factors.iter().take(3) {
                         ui.label(
                             RichText::new(format!("- {}", sanitize_ui_text(lim)))
@@ -818,6 +965,38 @@ pub fn ui_optimize_lab(
                 if let Some(ref wr) = state.workholding_report {
                     ui.add_space(4.0);
                     ui.label(RichText::new(sanitize_ui_text(&wr.summary_de)).small());
+                    if !wr.finalists.is_empty() {
+                        egui::Grid::new("opt_workholding_finalists")
+                            .striped(true)
+                            .spacing([8.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.strong("Kandidat");
+                                ui.strong("Masse");
+                                ui.strong("F_rad");
+                                ui.strong("WC-Grip SF");
+                                ui.strong("Pareto / Status");
+                                ui.end_row();
+                                for fin in wr.finalists.iter().take(4) {
+                                    ui.label(&fin.params.candidate_id);
+                                    ui.label(format!("{:.2} kg", fin.exact_mass_kg));
+                                    ui.label(format!("{:.1} kN", fin.radial_clamping_force_kn));
+                                    ui.label(format!("{:.2}", fin.worst_case_grip_sf));
+                                    ui.colored_label(
+                                        if fin.evidence_graph.release_allowed {
+                                            CAD_GREEN
+                                        } else {
+                                            CAD_AMBER
+                                        },
+                                        format!(
+                                            "{}{:?}",
+                                            if fin.is_pareto_optimal { "Pareto | " } else { "" },
+                                            fin.evidence_graph.overall_verdict
+                                        ),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    }
                 }
             },
         );

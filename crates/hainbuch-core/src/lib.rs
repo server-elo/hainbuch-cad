@@ -210,10 +210,6 @@ impl BasePlane {
             BasePlane::Left => [0.88, 0.44, 0.20],
         }
     }
-
-    pub fn default_visible(self) -> bool {
-        matches!(self, BasePlane::Front | BasePlane::Top | BasePlane::Right)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -420,14 +416,6 @@ impl RefPlaneDef {
                 PlaneFrame::from_three_points(*p1, *p2, *p3)
             }
         }
-    }
-
-    pub fn resolve_preview(
-        &self,
-        resolved_planes: &[ResolvedRefPlane],
-        solid: Option<&BrepSolid>,
-    ) -> Option<PlaneFrame> {
-        self.resolve_preview_with_mesh(resolved_planes, solid, None)
     }
 }
 

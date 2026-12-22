@@ -246,19 +246,16 @@ pub fn sturm_distinct_real_root_count(coeffs_desc: &[f64], a: f64, b: f64) -> Op
     if p0.len() <= 1 {
         return Some(0);
     }
-    // Check that neither endpoint is an exact root of p0 (otherwise shift endpoint slightly if needed)
+    // Check that neither endpoint is an exact root of p0 (scale perturbation strictly by (b - a)
+    // so tiny intervals never overshoot `a_eval >= b_eval`).
     let (fa, ma) = eval_poly_and_scale(&p0, a);
     let (fb, mb) = eval_poly_and_scale(&p0, b);
-    let a_eval = if fa.abs() <= 1e-13 * ma {
-        a + 1e-11 * (b - a).max(1.0)
-    } else {
-        a
-    };
-    let b_eval = if fb.abs() <= 1e-13 * mb {
-        b + 1e-11 * (b - a).max(1.0)
-    } else {
-        b
-    };
+    let eps = 1e-11 * (b - a);
+    let a_eval = if fa.abs() <= 1e-13 * ma { a + eps } else { a };
+    let b_eval = if fb.abs() <= 1e-13 * mb { b + eps } else { b };
+    if a_eval >= b_eval {
+        return None;
+    }
 
     // Build normalized Sturm chain: P_0, P_1 = P_0', P_{k+1} = -rem(P_{k-1}, P_k)
     let deg0 = p0.len() - 1;
@@ -275,7 +272,7 @@ pub fn sturm_distinct_real_root_count(coeffs_desc: &[f64], a: f64, b: f64) -> Op
     }
 
     let mut chain: Vec<Vec<f64>> = vec![p0, p1];
-    while chain.last().is_some_and(|p| p.len() > 1) && chain.len() <= 8 {
+    while chain.last().is_some_and(|p| p.len() > 1) && chain.len() <= deg0 + 1 {
         let prev = &chain[chain.len() - 2];
         let curr = &chain[chain.len() - 1];
         if curr[0].abs() <= 1e-14 {
@@ -298,7 +295,7 @@ pub fn sturm_distinct_real_root_count(coeffs_desc: &[f64], a: f64, b: f64) -> Op
         if !rem_scale.is_finite() {
             return None;
         }
-        if rem_scale <= 1e-12 {
+        if rem_scale <= 1e-14 {
             // Exact divisor found (repeated root -> GCD stops Sturm chain; V(a) - V(b) still exact!)
             break;
         }
@@ -377,27 +374,52 @@ fn solve_positive_quartic_roots_checked(
         false
     };
     if quartic_degenerate {
-        let roots = solve_positive_cubic_roots(c3, c2, c1, c0);
+        let raw_roots = solve_positive_cubic_roots(c3, c2, c1, c0);
+        let mut distinct_roots: Vec<f64> = Vec::with_capacity(raw_roots.len());
+        for &r in &raw_roots {
+            if !distinct_roots
+                .iter()
+                .any(|&p| (p - r).abs() <= 1e-9 * r.max(1.0))
+            {
+                distinct_roots.push(r);
+            }
+        }
         let coeffs = [c3, c2, c1, c0];
-        let residuals_ok = roots.iter().all(|&r| {
+        let residuals_ok = distinct_roots.iter().all(|&r| {
             let (v, m) = eval_poly_and_scale(&coeffs, r);
             v.is_finite() && v.abs() <= 1e-6 * m
         });
         let sturm_ok = if let Some(umax) = window_max_t {
-            let s3 = (c2 / c3.abs().max(1e-30))
-                .abs()
-                .max((c1 / c3.abs().max(1e-30)).abs().sqrt())
-                .max((c0 / c3.abs().max(1e-30)).abs().cbrt())
-                .max(1.0);
-            let sc = [c3, c2 / s3, c1 / (s3 * s3), c0 / (s3 * s3 * s3)];
-            let found_in_win = roots.iter().filter(|&&r| r > 0.0 && r <= umax).count();
-            sturm_distinct_real_root_count(&sc, 0.0, umax / s3)
+            let (sc, s_scale): (Vec<f64>, f64) = if c3.abs() > 1e-30 {
+                let s3 = (c2 / c3)
+                    .abs()
+                    .max((c1 / c3).abs().sqrt())
+                    .max((c0 / c3).abs().cbrt())
+                    .max(1.0);
+                (vec![c3, c2 / s3, c1 / (s3 * s3), c0 / (s3 * s3 * s3)], s3)
+            } else if c2.abs() > 1e-30 {
+                let s2 = (c1 / c2).abs().max((c0 / c2).abs().sqrt()).max(1.0);
+                (vec![c2, c1 / s2, c0 / (s2 * s2)], s2)
+            } else {
+                let s1 = (c0 / c1.abs().max(1e-30)).abs().max(1.0);
+                (vec![c1, c0 / s1], s1)
+            };
+            let found_in_win = distinct_roots
+                .iter()
+                .filter(|&&r| r > 0.0 && r <= umax + 1e-10 * umax.max(1.0))
+                .count();
+            sturm_distinct_real_root_count(&sc, 0.0, umax / s_scale)
                 .is_some_and(|exp| exp == found_in_win)
         } else {
             true
         };
+        let roots_out = if include_double_root_multiplicity {
+            raw_roots
+        } else {
+            distinct_roots
+        };
         return CheckedQuarticRoots {
-            roots,
+            roots: roots_out,
             complete_and_verified: residuals_ok && sturm_ok,
         };
     }
@@ -440,16 +462,28 @@ fn solve_positive_quartic_roots_checked(
     let mut distinct_taus = Vec::with_capacity(4);
     let mut roots_with_mult = Vec::with_capacity(4);
     let push_root = |distinct: &mut Vec<f64>, with_mult: &mut Vec<f64>, tau: f64, mult: usize| {
-        if tau.is_finite()
-            && tau > 0.0
-            && !distinct
-                .iter()
-                .any(|&prev| (prev - tau).abs() <= 1e-9 * tau.max(1.0))
-        {
-            distinct.push(tau);
-            for _ in 0..mult {
-                with_mult.push(tau);
+        if !tau.is_finite() || tau <= 0.0 {
+            return;
+        }
+        let tol = 1e-8 * tau.max(1.0);
+        if let Some(prev_idx) = distinct.iter().position(|&prev| (prev - tau).abs() <= tol) {
+            // Allow Pass-2 tangential double-root detector to upgrade an existing single entry
+            // from multiplicity 1 -> 2 when floating-point zero/opposite-sign noise triggered Pass 1.
+            if mult > 1 {
+                let prev_tau = distinct[prev_idx];
+                let existing_count = with_mult
+                    .iter()
+                    .filter(|&&v| (v - prev_tau).abs() <= tol)
+                    .count();
+                for _ in existing_count..mult {
+                    with_mult.push(prev_tau);
+                }
             }
+            return;
+        }
+        distinct.push(tau);
+        for _ in 0..mult {
+            with_mult.push(tau);
         }
     };
 
@@ -484,16 +518,17 @@ fn solve_positive_quartic_roots_checked(
         }
     }
 
-    // Pass 2: check interior extrema for tangential even-multiplicity (double) roots.
+    // Pass 2: check interior extrema for tangential even-multiplicity (double) roots — handles
+    // both exact zero `eval_p(r) == 0.0` and tiny opposite-sign floating-point roundoff at `r`
+    // where adjacent neighbors `f_prev` and `f_next` share the same sign!
     if roots_with_mult.len() < 4 {
         for k in 1..(brackets.len() - 1) {
             let r = brackets[k];
             let f_prev = eval_p(brackets[k - 1]);
             let f_curr = eval_p(r);
             let f_next = eval_p(brackets[k + 1]);
-            let crosses_left = (f_prev > 0.0 && f_curr < 0.0) || (f_prev < 0.0 && f_curr > 0.0);
-            let crosses_right = (f_curr > 0.0 && f_next < 0.0) || (f_curr < 0.0 && f_next > 0.0);
-            if !crosses_left && !crosses_right {
+            let same_outer_sign = (f_prev > 0.0 && f_next > 0.0) || (f_prev < 0.0 && f_next < 0.0);
+            if same_outer_sign {
                 let p2 = (12.0 * r * r + 6.0 * a1 * r + 2.0 * b1).abs() * r * r;
                 if f_curr.abs() <= 1e-10 * p2.max(1e-12) {
                     let mult = if include_double_root_multiplicity {
@@ -506,6 +541,7 @@ fn solve_positive_quartic_roots_checked(
             }
         }
     }
+    roots_with_mult.sort_by(|x, y| x.total_cmp(y));
 
     // Verify polynomial residual for every found root
     let residuals_ok = distinct_taus.iter().all(|&tau| {
@@ -901,9 +937,9 @@ impl RotorSi {
             return (Vec::new(), false);
         }
         let mut omega_sq_roots = Vec::new();
-        let ab_scale = b.abs().max(c.abs().sqrt()).max(1.0);
-        if a.abs() <= 1e-12 * ab_scale {
-            if b.abs() > 1e-18 {
+        // Exact dimensionless quadratic degeneracy criterion: 4*|a*c| <= 1e-12 * b^2 (unit-invariant!).
+        if a == 0.0 || (b != 0.0 && 4.0 * (a * c).abs() <= 1e-12 * b * b) {
+            if b.abs() > 1e-30 {
                 let x = c / b;
                 if x.is_finite() && x > 0.0 {
                     omega_sq_roots.push(x);

@@ -34,21 +34,6 @@ pub struct IsoThreadSpec {
 }
 
 impl IsoThreadSpec {
-    /// Pitch diameter `d2 = d - 0.649519 * P` (ISO 724).
-    pub fn pitch_diameter_mm(&self) -> f64 {
-        self.nominal_dia_mm - 0.649_519 * self.pitch_mm
-    }
-
-    /// External thread profile depth `h3 = 0.613434 * P` (ISO 68-1).
-    pub fn thread_depth_mm(&self) -> f64 {
-        0.613_434 * self.pitch_mm
-    }
-
-    /// Radial depth of the DIN 76-1 Form A undercut groove from nominal diameter.
-    pub fn din76_undercut_depth_mm(&self) -> f64 {
-        (0.5 * (self.nominal_dia_mm - self.din76_undercut_dia_mm)).max(0.1)
-    }
-
     /// Returns `true` if this entry is an ISO 228 cylindrical pipe thread (`G...`).
     pub fn is_pipe(&self) -> bool {
         self.designation.starts_with('G')

@@ -10,7 +10,6 @@ pub use sketch3d::{evaluate_spline_3d, Sketch3D, Sketch3DEntity};
 use ad::{Dual, Real, NV};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use thiserror::Error;
 
 pub type EntityId = u32;
 pub type ConstraintId = u32;
@@ -30,14 +29,6 @@ pub enum SolveStatus {
     Inconsistent,
     /// Numerical solver did not converge despite non-redundant constraints.
     NotConverged,
-}
-
-#[derive(Debug, Error)]
-pub enum SketchError {
-    #[error("Referenced entity {0} not found")]
-    MissingEntity(EntityId),
-    #[error("No closed 2D profiles found in sketch")]
-    NoClosedProfiles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1915,43 +1906,6 @@ impl Sketch2D {
                 if *id == eid {
                     *w = width;
                     *h = height;
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Validated geometry update on a `SketchEntity::Slot` for parametric bindings.
-    pub fn set_slot_dims(
-        &mut self,
-        eid: EntityId,
-        x1: f64,
-        y1: f64,
-        x2: f64,
-        y2: f64,
-        width: f64,
-    ) -> bool {
-        if !is_valid_slot(x1, y1, x2, y2, width) {
-            return false;
-        }
-        for e in &mut self.entities {
-            if let SketchEntity::Slot {
-                id,
-                x1: sx1,
-                y1: sy1,
-                x2: sx2,
-                y2: sy2,
-                width: sw,
-                ..
-            } = e
-            {
-                if *id == eid {
-                    *sx1 = x1;
-                    *sy1 = y1;
-                    *sx2 = x2;
-                    *sy2 = y2;
-                    *sw = width;
                     return true;
                 }
             }

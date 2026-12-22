@@ -736,11 +736,6 @@ impl AgentSession {
         Ok(())
     }
 
-    /// Clears stale cached assembly build output (e.g. after external assembly updates).
-    pub fn clear_assembly_build_cache(&mut self) {
-        self.last_assembly_build = None;
-    }
-
     /// Clears all assembly/project state tied to a previous document.
     pub fn clear_auxiliary_session_caches(&mut self) {
         self.last_assembly = None;
@@ -972,6 +967,21 @@ impl AgentSession {
             .map(|c| c.name.clone())
             .collect();
 
+        let cstats = hainbuch_core::cache::cache_stats();
+        let memory_telemetry = json!({
+            "cache_entries": cstats.entries,
+            "memory_bytes": cstats.memory_bytes,
+            "native_occt_bytes": cstats.native_occt_bytes,
+            "memory_budget_bytes": cstats.memory_budget_bytes,
+            "evicted_pinned_count": cstats.evicted_pinned_count,
+            "evicted_pinned_bytes": cstats.evicted_pinned_bytes,
+            "process_rss_bytes": cstats.process_rss_bytes,
+            "cache_hits": cstats.hits,
+            "cache_misses": cstats.misses,
+            "cache_evictions": cstats.evictions,
+            "single_flight_coalesced": cstats.single_flight_coalesced,
+        });
+
         json!({
             "ok": !self.last_build.has_errors(),
             "part_name": self.doc.name,
@@ -981,6 +991,7 @@ impl AgentSession {
             "mass_properties": Self::mass_props_json(&self.last_build),
             "mesh_quality": mesh_quality,
             "inertia_kg_mm2": inertia_kg_mm2,
+            "memory_telemetry": memory_telemetry,
             "features": features,
             "feature_timings": feature_timings,
             "geometry_audit": geometry_audit,
@@ -1495,8 +1506,16 @@ impl AgentSession {
                 })
                 .take(limit)
                 .map(|f| {
+                    let tnp_key = self
+                        .last_build
+                        .tnp_registry
+                        .face_id_to_key
+                        .get(&f.id)
+                        .and_then(|k| serde_json::to_value(k).ok())
+                        .unwrap_or(Value::Null);
                     json!({
                         "id": f.id,
+                        "tnp_key": tnp_key,
                         "surface_type": format!("{:?}", f.surface_type),
                         "is_planar": f.is_planar,
                         "is_cylindrical": f.is_cylindrical,
@@ -1565,6 +1584,8 @@ impl AgentSession {
             "matched_edges": edges.len(),
             "faces": faces,
             "edges": edges,
+            "split_ancestry": serde_json::to_value(&self.last_build.tnp_registry.split_ancestry)
+                .unwrap_or_else(|_| json!([])),
             "detected_threads": Self::detected_threads_json(&self.last_build),
             "detected_knurls": Self::detected_knurls_json(&self.last_build),
         }))
@@ -2304,6 +2325,17 @@ impl AgentSession {
                 ));
             }
 
+            let solve_report = sketch.solve();
+            let conflict_analysis = if matches!(
+                solve_report.status,
+                hainbuch_sketch::SolveStatus::Inconsistent
+                    | hainbuch_sketch::SolveStatus::NotConverged
+            ) {
+                serde_json::to_value(sketch.analyze_conflicts()).ok()
+            } else {
+                None
+            };
+
             Ok((
                 Some(fid),
                 json!({
@@ -2314,6 +2346,8 @@ impl AgentSession {
                     "added_constraints": added_constraints,
                     "converted_entity_ids": converted_entity_ids,
                     "applied_repair": serde_json::to_value(&applied_repair).unwrap_or(Value::Null),
+                    "solve_status": format!("{:?}", solve_report.status),
+                    "conflict_analysis": conflict_analysis,
                     "entity_count": sketch.entities.len(),
                     "constraint_count": sketch.constraints.len(),
                 }),
@@ -5108,7 +5142,33 @@ impl AgentSession {
                 let probe_uncertainty_um = args
                     .get("probe_uncertainty_um")
                     .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
+                    .unwrap_or(2.0);
+                let uncertainty_cfg = match args.get("uncertainty_config") {
+                    Some(uc_val) if !uc_val.is_null() => {
+                        match serde_json::from_value::<hainbuch_core::metrology::CmmUncertaintyConfig>(
+                            uc_val.clone(),
+                        ) {
+                            Ok(mut uc) => {
+                                if uc_val.get("probe_uncertainty_um").is_none()
+                                    && args.get("probe_uncertainty_um").is_some()
+                                {
+                                    uc.probe_uncertainty_um = probe_uncertainty_um;
+                                }
+                                uc
+                            }
+                            Err(e) => {
+                                return ToolResult::err(
+                                    format!("Invalid 'uncertainty_config': {e}"),
+                                    json!({}),
+                                );
+                            }
+                        }
+                    }
+                    _ => hainbuch_core::metrology::CmmUncertaintyConfig {
+                        probe_uncertainty_um,
+                        ..Default::default()
+                    },
+                };
                 let alignment_mode = match args.get("datum_frame") {
                     Some(df_val) if !df_val.is_null() => {
                         match serde_json::from_value::<hainbuch_core::metrology::CmmDatumFrame>(
@@ -5129,14 +5189,14 @@ impl AgentSession {
                     _ => hainbuch_core::metrology::CmmAlignmentMode::FixedNominal,
                 };
                 let rep = if let Some(ref solid) = self.last_build.solid {
-                    hainbuch_core::metrology::inspect_cmm_point_cloud_on_brep(
+                    hainbuch_core::metrology::inspect_cmm_point_cloud_on_brep_with_budget(
                         solid,
                         mesh,
                         &pts,
                         profile_tol_mm,
                         &alignment_mode,
                         max_icp_iters,
-                        probe_uncertainty_um,
+                        uncertainty_cfg,
                     )
                 } else {
                     hainbuch_core::metrology::inspect_cmm_point_cloud_with_options(
@@ -5145,7 +5205,7 @@ impl AgentSession {
                         profile_tol_mm,
                         &alignment_mode,
                         max_icp_iters,
-                        probe_uncertainty_um,
+                        uncertainty_cfg.probe_uncertainty_um,
                     )
                 };
                 let mut payload = serde_json::to_value(&rep).unwrap_or_default();
@@ -6620,6 +6680,12 @@ impl AgentSession {
         if let Some(v) = args.get("enable_5axis_indexed").and_then(|v| v.as_bool()) {
             cfg.enable_5axis_indexed = v;
         }
+        if let Some(v) = args
+            .get("enable_adaptive_trochoidal")
+            .and_then(|v| v.as_bool())
+        {
+            cfg.enable_adaptive_trochoidal = v;
+        }
 
         let res = generate_cam_program(
             &self.doc,
@@ -6721,7 +6787,12 @@ impl AgentSession {
                 "rapid_collisions": res.safety.rapid_collisions,
                 "holder_collisions": res.safety.holder_collisions,
                 "fixture_collisions": res.safety.fixture_collisions,
+                "gouge_warnings": res.safety.gouge_warnings,
                 "postprocessor_warnings": res.safety.postprocessor_warnings,
+                "nc_syntax_verified_blocks": res.safety.nc_syntax_verified_blocks,
+                "nc_syntax_errors": res.safety.nc_syntax_errors,
+                "kinematics_5axis": res.safety.kinematics_5axis,
+                "tridexel_verification": res.safety.tridexel_verification,
                 "removed_volume_cm3": res.safety.removed_volume_cm3,
             },
             "gcode_lines": gcode_lines,
@@ -9308,21 +9379,60 @@ impl AgentSession {
             Some("safety_critical_production") => {
                 Some(hainbuch_core::evidence::ValidationPolicy::safety_critical_production())
             }
+            Some("digital_twin_release") => {
+                Some(hainbuch_core::evidence::ValidationPolicy::digital_twin_release())
+            }
             Some(other) => {
                 return ToolResult::err(
                     format!(
-                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production)"
+                        "Unknown 'validation_policy': '{other}' (expected concept_design | industrial_release | safety_critical_production | digital_twin_release)"
                     ),
                     json!({}),
                 );
             }
         };
+        let has_physical_validations = args
+            .get("physical_validations")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let hmac_key_id = args
+            .get("hmac_key_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hmac_secret_env = args
+            .get("hmac_secret_env")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hmac_secret_bytes: Option<Vec<u8>> = match hmac_secret_env {
+            Some(env_name) => match std::env::var(env_name) {
+                Ok(val) if val.len() >= 16 => Some(val.into_bytes()),
+                Ok(_) => {
+                    return ToolResult::err(
+                        format!(
+                            "Environment variable '{env_name}' for HMAC signing must contain at least 16 bytes"
+                        ),
+                        json!({ "hmac_secret_env": env_name }),
+                    );
+                }
+                Err(_) => {
+                    return ToolResult::err(
+                        format!("Environment variable '{env_name}' for HMAC signing is not set"),
+                        json!({ "hmac_secret_env": env_name }),
+                    );
+                }
+            },
+            None => None,
+        };
         let build_evidence_graph = args
             .get("build_evidence_graph")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-            || selected_policy.is_some();
-        let evidence_graph = if build_evidence_graph {
+            || selected_policy.is_some()
+            || has_physical_validations
+            || hmac_secret_bytes.is_some();
+        let mut evidence_graph = if build_evidence_graph {
             let sc = parsed_scenario.unwrap_or_default();
             Some(hainbuch_core::evidence::EngineeringEvidenceGraph::build(
                 &self.doc,
@@ -9332,8 +9442,60 @@ impl AgentSession {
         } else {
             None
         };
+        if let Some(ref mut eg) = evidence_graph {
+            if let Some(arr) = args.get("physical_validations").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let Some(node_id) = item.get("node_id").and_then(|v| v.as_str()) else {
+                        return ToolResult::err(
+                            "Each entry in 'physical_validations' requires string 'node_id'",
+                            json!({}),
+                        );
+                    };
+                    let Some(report_ref) = item.get("test_report_ref").and_then(|v| v.as_str())
+                    else {
+                        return ToolResult::err(
+                            "Each entry in 'physical_validations' requires string 'test_report_ref'",
+                            json!({}),
+                        );
+                    };
+                    let Some(passed_phys) =
+                        item.get("passed_physical_test").and_then(|v| v.as_bool())
+                    else {
+                        return ToolResult::err(
+                            "Each entry in 'physical_validations' requires boolean 'passed_physical_test'",
+                            json!({}),
+                        );
+                    };
+                    let meas_u = item.get("measured_uncertainty").and_then(|v| v.as_f64());
+                    let unit = item.get("unit").and_then(|v| v.as_str());
+                    if let Err(e) = eg.record_physical_validation(
+                        node_id,
+                        report_ref,
+                        meas_u,
+                        unit,
+                        passed_phys,
+                    ) {
+                        return ToolResult::err(
+                            format!("Invalid physical validation record for '{node_id}': {e}"),
+                            json!({ "node_id": node_id }),
+                        );
+                    }
+                }
+            }
+            if let Some(ref secret) = hmac_secret_bytes {
+                let key_id = hmac_key_id.unwrap_or("hainbuch-mcp-hmac-v1");
+                if let Err(e) = eg.sign_certificate_hmac(key_id, secret) {
+                    return ToolResult::err(
+                        format!("Failed to sign Evidence Graph certificate: {e}"),
+                        json!({}),
+                    );
+                }
+            }
+        }
         let release_decision = match (&evidence_graph, &selected_policy) {
-            (Some(eg), Some(policy)) => Some(eg.evaluate_release(policy)),
+            (Some(eg), Some(policy)) => {
+                Some(eg.evaluate_release_with_key(policy, hmac_secret_bytes.as_deref()))
+            }
             _ => None,
         };
         let coupled_ok = coupled_envelope.as_ref().is_none_or(|c| c.passed);
@@ -10344,6 +10506,12 @@ impl AgentSession {
             Err(e) => return e,
         } {
             cfg.flush_bore_length_mm = v;
+        }
+        if let Some(v) = match parse_f64_opt("bore_roughness_um", 0.0, 500.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.bore_roughness_um = v;
         }
         if let Some(v) = match parse_f64_opt("joint_gap_um", 0.0, 5_000.0) {
             Ok(v) => v,

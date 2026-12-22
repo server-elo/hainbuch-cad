@@ -3448,17 +3448,6 @@ pub fn run_fem_analysis(
     )
 }
 
-/// Runs 3D linear-elastic FEM with cooperative [`crate::job::JobContext`] cancellation.
-pub fn run_fem_analysis_with_context(
-    solid: &BrepSolid,
-    mesh: &RenderMesh,
-    mass_props: &MassProperties,
-    config: &FemConfig,
-    ctx: &crate::job::JobContext,
-) -> FemResult {
-    run_fem_analysis_with_tnp(solid, mesh, mass_props, config, None, ctx)
-}
-
 /// Runs 3D linear-elastic FEM resolving persistent TNP [`BoundaryReference`] entries via `registry`
 /// (blocking on missing/ambiguous/type-changed faces) and honoring [`crate::job::JobContext`].
 pub fn run_fem_analysis_with_tnp(
@@ -5017,6 +5006,17 @@ fn evaluate_quantity_gci(
             status: GciConvergenceStatus::Divergent,
         };
     }
+    if e23.abs() <= 1e-12 * scale {
+        // Fine-grid step stagnated while coarse step changed: observed order cannot be resolved cleanly.
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 0.0,
+            asymptotic_ratio: None,
+            richardson_residual: None,
+            status: GciConvergenceStatus::OrderUnresolved,
+        };
+    }
     let ratio_signed = e23 / e12;
     let lim_zero = r12.ln() / r23.ln();
     if ratio_signed < 0.0 {
@@ -5061,17 +5061,25 @@ fn evaluate_quantity_gci(
         _ => (formal_p.min(0.5), None, false),
     };
     let denom23 = (r23.powf(p_obs) - 1.0).max(1e-6);
-    let denom12 = (r12.powf(p_obs) - 1.0).max(1e-6);
-
     let raw_gci_fine = rel23_pct / denom23;
-    let raw_gci_coarse = rel12_pct / denom12;
-    let asymp_ratio = if has_valid_order && raw_gci_fine > 1e-12 && raw_gci_coarse.is_finite() {
-        Some(raw_gci_coarse / (r23.powf(p_obs) * raw_gci_fine))
+
+    // Evaluate Roache's asymptotic range ratio against the FORMAL element order `formal_p`
+    // (NEVER substituting `p_obs` back into its own defining equation, which is an algebraic
+    // tautology collapsing to ~1.0 even for arbitrarily slow garbage orders like p_obs = 0.07!).
+    let formal_denom23 = (r23.powf(formal_p) - 1.0).max(1e-6);
+    let formal_denom12 = (r12.powf(formal_p) - 1.0).max(1e-6);
+    let formal_gci_fine = rel23_pct / formal_denom23;
+    let formal_gci_coarse = rel12_pct / formal_denom12;
+    let asymp_ratio = if has_valid_order && formal_gci_fine > 1e-12 && formal_gci_coarse.is_finite()
+    {
+        Some(formal_gci_coarse / (r23.powf(formal_p) * formal_gci_fine))
     } else {
         None
     };
-    let in_asymptotic_range = has_valid_order
-        && asymp_ratio.is_some_and(|ar| ar.is_finite() && (0.85..=1.15).contains(&ar));
+    let order_consistent_with_formal =
+        has_valid_order && p_obs >= 0.5 * formal_p && p_obs <= 1.5 * formal_p;
+    let in_asymptotic_range = order_consistent_with_formal
+        && asymp_ratio.is_some_and(|ar| ar.is_finite() && (0.75..=1.25).contains(&ar));
     let fs = if in_asymptotic_range { 1.25 } else { 3.0 };
     let status = if !has_valid_order {
         GciConvergenceStatus::OrderUnresolved
@@ -5101,6 +5109,15 @@ pub fn compute_richardson_gci(
     let s1 = &steps[steps.len() - 3];
     let s2 = &steps[steps.len() - 2];
     let s3 = &steps[steps.len() - 1];
+    if !s1.max_displacement_mm.is_finite()
+        || !s2.max_displacement_mm.is_finite()
+        || !s3.max_displacement_mm.is_finite()
+        || !s1.strain_energy_mj.is_finite()
+        || !s2.strain_energy_mj.is_finite()
+        || !s3.strain_energy_mj.is_finite()
+    {
+        return None;
+    }
 
     // Prefer explicit spatial characteristic mesh sizes `h1 > h2 > h3 > 0` when recorded;
     // fall back to global `(N_{k+1} / N_k)^(1/3)` only when spatial sizes are unavailable.
@@ -5495,11 +5512,25 @@ pub fn run_adaptive_mesh_convergence(
             };
         }
 
-        // Evaluate stopping criteria once >= 2 strictly refined levels exist
+        // Evaluate stopping criteria once >= 2 meaningfully refined levels exist (r > 1.02)
         if steps.len() >= 2 {
             let prev = &steps[steps.len() - 2];
             let last = &steps[steps.len() - 1];
-            let refined = last.num_elements > prev.num_elements;
+            let step_refinement_ratio = match (prev.characteristic_h_mm, last.characteristic_h_mm) {
+                (Some(h_prev), Some(h_last))
+                    if h_prev.is_finite() && h_last.is_finite() && h_last > 0.0 =>
+                {
+                    h_prev / h_last
+                }
+                _ => {
+                    if prev.num_elements > 0 && last.num_elements > prev.num_elements {
+                        (last.num_elements as f64 / prev.num_elements as f64).cbrt()
+                    } else {
+                        1.0
+                    }
+                }
+            };
+            let refined = last.num_elements > prev.num_elements && step_refinement_ratio > 1.02;
             let dd = last.disp_delta_pct.unwrap_or(f64::INFINITY);
             let ed = last.energy_delta_pct.unwrap_or(f64::INFINITY);
             let sd = last.stress_delta_pct.unwrap_or(f64::INFINITY);
@@ -5525,39 +5556,56 @@ pub fn run_adaptive_mesh_convergence(
                 && probes_ok
             {
                 let disc = compute_richardson_gci(&steps, base_cfg.mesher);
-                let non_convergent_3grid = disc.as_ref().is_some_and(|g| {
+                let unverified_or_non_convergent_3grid = disc.as_ref().is_some_and(|g| {
                     matches!(
                         g.disp_status,
-                        GciConvergenceStatus::Oscillatory | GciConvergenceStatus::Divergent
+                        GciConvergenceStatus::Oscillatory
+                            | GciConvergenceStatus::Divergent
+                            | GciConvergenceStatus::StationaryUnverified
+                            | GciConvergenceStatus::OrderUnresolved
                     ) || matches!(
                         g.energy_status,
-                        GciConvergenceStatus::Oscillatory | GciConvergenceStatus::Divergent
+                        GciConvergenceStatus::Oscillatory
+                            | GciConvergenceStatus::Divergent
+                            | GciConvergenceStatus::StationaryUnverified
+                            | GciConvergenceStatus::OrderUnresolved
                     )
                 });
-                if non_convergent_3grid {
-                    warnings.push(
-                        "3-Netz-Richardson-Pruefung zeigt oszillierendes oder divergierendes Verhalten (kein gesichertes Konvergenz-PASS)."
-                            .into(),
-                    );
-                } else {
+                let excessive_gci_3grid = disc.as_ref().is_some_and(|g| {
+                    !g.gci_disp_fine_pct.is_finite()
+                        || !g.gci_energy_fine_pct.is_finite()
+                        || g.gci_disp_fine_pct > (target_disp * 5.0).max(10.0)
+                        || g.gci_energy_fine_pct > (target_energy * 5.0).max(10.0)
+                });
+                if unverified_or_non_convergent_3grid || excessive_gci_3grid {
                     if disc.as_ref().is_some_and(|g| {
                         g.disp_status == GciConvergenceStatus::StationaryUnverified
                             || g.energy_status == GciConvergenceStatus::StationaryUnverified
                     }) {
                         warnings.push(
-                            "3-Netz-Richardson-Pruefung meldet StationaryUnverified (identische Werte ueber 3 Netze — kann exaktes lineares Feld oder stagnierende Netzverfeinerung sein; Referenzpruefung empfohlen)."
+                            "3-Netz-Richardson-Pruefung meldet StationaryUnverified (identische Werte ueber 3 Netze — kein automatisches Konvergenz-PASS)."
                                 .into(),
                         );
-                    }
-                    if disc.as_ref().is_some_and(|g| {
+                    } else if disc.as_ref().is_some_and(|g| {
                         g.disp_status == GciConvergenceStatus::OrderUnresolved
                             || g.energy_status == GciConvergenceStatus::OrderUnresolved
                     }) {
                         warnings.push(
-                            "3-Netz-Richardson-Ordnung konnte nicht eindeutig geloest/verifiziert werden (OrderUnresolved — konservativer Sicherheitsfaktor Fs=3.0 angewendet)."
+                            "3-Netz-Richardson-Ordnung nicht eindeutig verifiziert (OrderUnresolved — kein automatisches Konvergenz-PASS)."
+                                .into(),
+                        );
+                    } else if excessive_gci_3grid {
+                        warnings.push(
+                            "3-Netz-GCI-Diskretisierungsunsicherheit ueberschreitet zulaessiges Konvergenzband trotz kleinem Stufenschritt — weitere Verfeinerung erforderlich."
+                                .into(),
+                        );
+                    } else {
+                        warnings.push(
+                            "3-Netz-Richardson-Pruefung zeigt oszillierendes oder divergierendes Verhalten (kein gesichertes Konvergenz-PASS)."
                                 .into(),
                         );
                     }
+                } else {
                     let gci_suffix = disc
                         .as_ref()
                         .map(|g| {
@@ -8032,24 +8080,6 @@ pub fn run_multibody_contact_analysis(
 
 /// Runs live 3D large-deformation geometrically nonlinear (`NLGEOM`, Total-Lagrangian Green-Lagrange
 /// finite strain + stress-stiffening tangent) FEM on a B-Rep solid using Gmsh conformal `Tet4` meshing.
-pub fn run_nlgeom_analysis(
-    solid: &BrepSolid,
-    mesh: &RenderMesh,
-    mass_props: &MassProperties,
-    config: &FemConfig,
-    num_load_steps: usize,
-) -> Result<crate::fem_physics::NlgeomResult, String> {
-    run_nlgeom_analysis_with_context(
-        solid,
-        mesh,
-        mass_props,
-        config,
-        num_load_steps,
-        None,
-        &crate::job::JobContext::new(),
-    )
-}
-
 pub fn run_nlgeom_analysis_with_context(
     solid: &BrepSolid,
     mesh: &RenderMesh,

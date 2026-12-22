@@ -202,6 +202,10 @@ pub fn ui_cam(
             &mut state.cam_cfg.enable_5axis_indexed,
             crate::ui::i18n::t("5-Achs 3+2", "5-Axis 3+2"),
         );
+        ui.checkbox(
+            &mut state.cam_cfg.enable_adaptive_trochoidal,
+            crate::ui::i18n::t("Adaptiv Trochoidal", "Adaptive Trochoidal"),
+        );
 
         if ui.button("NC-Programm & Vorschau erzeugen").clicked() {
             state.cam_out = Some(generate_cam_program(doc, mesh, mass_props, &state.cam_cfg));
@@ -376,17 +380,49 @@ pub fn ui_cam(
             if cam.safety.envelope_checks_passed {
                 ui.colored_label(
                     CAD_GREEN,
-                    "Vorpruefung (Swept-Capsule + Halter + Spannmittel): OK (keine vollst. 5-Achs-Kinematik!)",
+                    format!(
+                        "Vorpruefung OK | NC-Syntax: {} Verfahrsaetze geprueft{}",
+                        cam.safety.nc_syntax_verified_blocks,
+                        cam.safety
+                            .kinematics_5axis
+                            .as_ref()
+                            .map(|k| format!(" | 5-Achs RTCP: {}", k.rtcp_on_command))
+                            .unwrap_or_default()
+                    ),
                 );
             } else {
                 ui.colored_label(
                     HAINBUCH_RED,
                     format!(
-                        "[!] {} Verfahrweg- / {} Eilgang- / {} Halter- / {} Spannmittel-Konflikte!",
+                        "[!] {} Verfahrweg / {} Eilgang / {} Halter / {} Spannmittel / {} Syntax / {} Kinematik-Konflikte!",
                         cam.safety.travel_violations.len(),
                         cam.safety.rapid_collisions.len(),
                         cam.safety.holder_collisions.len(),
-                        cam.safety.fixture_collisions.len()
+                        cam.safety.fixture_collisions.len(),
+                        cam.safety.nc_syntax_errors.len(),
+                        cam.safety
+                            .kinematics_5axis
+                            .as_ref()
+                            .map(|k| k.travel_violations.len())
+                            .unwrap_or(0)
+                    ),
+                );
+            }
+            if let Some(ref tri) = cam.safety.tridexel_verification {
+                ui.separator();
+                let tcol = if tri.safe_for_simulation {
+                    CAD_GREEN
+                } else {
+                    HAINBUCH_RED
+                };
+                ui.colored_label(
+                    tcol,
+                    format!(
+                        "Tri-Dexel: {:.1} cm^3 Abtrag (Rapid {}, Halter {}, Gouge {})",
+                        tri.removed_volume_mm3 / 1000.0,
+                        tri.rapid_stock_collisions,
+                        tri.holder_shank_collisions,
+                        tri.finish_part_gouges
                     ),
                 );
             }

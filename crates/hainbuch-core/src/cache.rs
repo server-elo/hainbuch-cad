@@ -166,20 +166,6 @@ pub fn measure_artifact_bytes(
     (total, native_occt_bytes)
 }
 
-/// Fallback heuristic memory estimator when only `RenderMesh` + `MassProperties` are available
-/// without a live `BrepSolid` handle.
-pub fn estimate_artifact_bytes(
-    mesh: &RenderMesh,
-    mass_props: &MassProperties,
-    diagnostics: &[FeatureDiagnostic],
-) -> usize {
-    let brep_bytes =
-        (mass_props.num_faces as usize) * 4_096 + (mass_props.num_edges as usize) * 1_024 + 8_192;
-    estimate_mesh_and_diag_bytes(mesh, diagnostics)
-        .saturating_add(brep_bytes)
-        .max(1_024)
-}
-
 /// Statistics for inspecting cache efficiency, measured Rust + native OCCT memory usage,
 /// externally pinned evicted `Arc` handles, live OS process RSS, evictions, and single-flight coalescing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -301,6 +287,11 @@ impl ContentCacheInner {
             if Arc::strong_count(&old.solid) > 1 {
                 self.evicted_live_refs
                     .push((Arc::downgrade(&old.solid), bytes));
+                // Amortized O(1) pruning so long-running sessions never leak dead Weak entries
+                // even when `cache_stats()` is never called.
+                if self.evicted_live_refs.len() >= 64 {
+                    let _ = self.prune_evicted_refs();
+                }
             }
         }
         self.nodes[idx].occupied = false;

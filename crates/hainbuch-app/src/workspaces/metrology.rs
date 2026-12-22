@@ -20,12 +20,13 @@ use crate::workspaces::{
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::metrology::{
     compute_balancing_report, compute_tolerance_stackup, inspect_brep_metrology_adaptive,
-    inspect_cmm_point_cloud, inspect_cmm_point_cloud_on_brep, iso2768_angular_limit_deg,
-    iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm, iso2768_linear_limit_mm,
-    iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm, parse_cmm_xyz_csv,
-    run_3d_tolerance_monte_carlo, BalancingAxis, BrepMetrologyReport, CmmAlignmentMode,
-    CmmInspectionReport, Iso14253Zone, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass,
-    MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport, ToleranceChainLink,
+    inspect_cmm_point_cloud_on_brep_with_budget, inspect_cmm_point_cloud_with_options,
+    iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
+    iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
+    parse_cmm_xyz_csv, run_3d_tolerance_monte_carlo, BalancingAxis, BrepMetrologyReport,
+    CmmAlignmentMode, CmmInspectionReport, CmmUncertaintyConfig, Iso14253Zone, Iso1940Grade,
+    Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport,
+    RegistrationStatus, ToleranceChainLink,
 };
 use hainbuch_core::rotordynamics::{
     compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
@@ -77,6 +78,7 @@ pub struct MetrologyLabState {
     pub cmm_csv_input: String,
     pub cmm_profile_tol_mm: f64,
     pub cmm_align_best_fit: bool,
+    pub cmm_uncertainty_cfg: CmmUncertaintyConfig,
     pub cmm_report: Option<CmmInspectionReport>,
     pub cmm_error: Option<String>,
 }
@@ -109,6 +111,13 @@ impl Default for MetrologyLabState {
             cmm_csv_input: "X_mm,Y_mm,Z_mm\n0.0,20.0,30.0\n30.0,20.0,0.0\n-30.0,20.0,0.0\n".into(),
             cmm_profile_tol_mm: 0.05,
             cmm_align_best_fit: true,
+            cmm_uncertainty_cfg: CmmUncertaintyConfig {
+                probe_uncertainty_um: 2.0,
+                thermal_delta_k_uncertainty: 0.5,
+                thermal_expansion_per_k: 11.5e-6,
+                characteristic_length_mm: 0.0,
+                registration_uncertainty_floor_um: 0.5,
+            },
             cmm_report: None,
             cmm_error: None,
         }
@@ -1484,6 +1493,33 @@ fn draw_rotordynamics_and_cmm_tab(
                                 .suffix(" mm"),
                         );
                         ui.end_row();
+
+                        ui.label("Lagerdaempfung zeta:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.bearing_damping_ratio)
+                                .speed(0.002)
+                                .range(0.0..=0.5)
+                                .fixed_decimals(3),
+                        );
+                        ui.end_row();
+
+                        ui.label("Lager-Anisotropie k_min/k_max:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.bearing_anisotropy_ratio)
+                                .speed(0.02)
+                                .range(0.1..=1.0)
+                                .fixed_decimals(2),
+                        );
+                        ui.end_row();
+
+                        ui.label("Restunwucht:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.campbell_cfg.residual_unbalance_g_mm)
+                                .speed(1.0)
+                                .range(0.0..=5_000.0)
+                                .suffix(" g*mm"),
+                        );
+                        ui.end_row();
                     });
 
                 ui.add_space(6.0);
@@ -1522,6 +1558,61 @@ fn draw_rotordynamics_and_cmm_tab(
                             .strong()
                             .small(),
                     );
+                    let search_col = if rep.resonance_search_complete {
+                        CAD_GREEN
+                    } else {
+                        HAINBUCH_RED
+                    };
+                    ui.colored_label(
+                        search_col,
+                        RichText::new(format!(
+                            "Resonanz-Beweis: {} | Residuum <= {:.2e} Hz | {}",
+                            if rep.resonance_search_complete {
+                                "VOLLSTAENDIG (Sturm)"
+                            } else {
+                                "UNVOLLSTAENDIG"
+                            },
+                            rep.resonance_residual_max_hz,
+                            sanitize_ui_text(&rep.resonance_search_method)
+                        ))
+                        .small(),
+                    );
+                    if let Some(q) = rep.amplification_factor_q {
+                        ui.label(
+                            RichText::new(format!(
+                                "Daempfung: zeta={:.3}, delta={:.3}, Q={:.1}, f_d1={:.1} Hz",
+                                rep.bearing_damping_ratio,
+                                rep.logarithmic_decrement,
+                                q,
+                                rep.damped_mode1_forward_hz
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
+                    if rep.orbit_singular_resonance {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new("WARNUNG: Ungedaempfte Resonanz-Singularitaet (Amplitude unbeschraenkt)!")
+                                .small()
+                                .strong(),
+                        );
+                    } else if let Some(amp_um) = rep.synchronous_orbit_amplitude_um {
+                        ui.label(
+                            RichText::new(format!(
+                                "1X Orbit-Radius: {:.2} um (Minor {:.2} um{})",
+                                amp_um,
+                                rep.synchronous_orbit_minor_um.unwrap_or(amp_um),
+                                if rep.synchronous_orbit_backward_whirl {
+                                    ", BWD-Whirl"
+                                } else {
+                                    ""
+                                }
+                            ))
+                            .small()
+                            .color(CAD_BLUE),
+                        );
+                    }
                     for cs in rep.critical_speeds.iter().take(5) {
                         let dir = match cs.whirl {
                             WhirlDirection::Forward => "FWD",
@@ -1538,6 +1629,12 @@ fn draw_rotordynamics_and_cmm_tab(
                             ))
                             .small()
                             .color(CAD_MUTED),
+                        );
+                    }
+                    for w in &rep.warnings {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(format!("Hinweis: {}", sanitize_ui_text(w))).small(),
                         );
                     }
                 }
@@ -1612,6 +1709,33 @@ fn draw_rotordynamics_and_cmm_tab(
                             .suffix(" mm"),
                     );
                     ui.checkbox(&mut state.cmm_align_best_fit, "Kabsch/ICP Best-Fit");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("U_probe:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.cmm_uncertainty_cfg.probe_uncertainty_um)
+                            .speed(0.1)
+                            .range(0.0..=50.0)
+                            .suffix(" um"),
+                    );
+                    ui.label("U_T:");
+                    ui.add(
+                        egui::DragValue::new(
+                            &mut state.cmm_uncertainty_cfg.thermal_delta_k_uncertainty,
+                        )
+                        .speed(0.1)
+                        .range(0.0..=10.0)
+                        .suffix(" K"),
+                    );
+                    ui.label("U_reg:");
+                    ui.add(
+                        egui::DragValue::new(
+                            &mut state.cmm_uncertainty_cfg.registration_uncertainty_floor_um,
+                        )
+                        .speed(0.1)
+                        .range(0.0..=20.0)
+                        .suffix(" um"),
+                    );
                     if ui
                         .button(
                             RichText::new("CMM Soll-Ist pruefen")
@@ -1628,22 +1752,23 @@ fn draw_rotordynamics_and_cmm_tab(
                                     CmmAlignmentMode::FixedNominal
                                 };
                                 let rep = if let Some(ref solid) = ctrl.solid {
-                                    inspect_cmm_point_cloud_on_brep(
+                                    inspect_cmm_point_cloud_on_brep_with_budget(
                                         solid,
                                         &ctrl.mesh,
                                         &pts,
                                         state.cmm_profile_tol_mm,
                                         &mode,
                                         25,
-                                        0.0,
+                                        state.cmm_uncertainty_cfg,
                                     )
                                 } else {
-                                    inspect_cmm_point_cloud(
+                                    inspect_cmm_point_cloud_with_options(
                                         &ctrl.mesh,
                                         &pts,
                                         state.cmm_profile_tol_mm,
-                                        state.cmm_align_best_fit,
+                                        &mode,
                                         25,
+                                        state.cmm_uncertainty_cfg.probe_uncertainty_um,
                                     )
                                 };
                                 *status_toast = sanitize_ui_text(&rep.summary_de);
@@ -1678,6 +1803,59 @@ fn draw_rotordynamics_and_cmm_tab(
                             .small()
                             .strong(),
                     );
+                    let reg_col = match cr.registration_status {
+                        RegistrationStatus::Converged
+                        | RegistrationStatus::DatumConstrained
+                        | RegistrationStatus::FixedNominal => CAD_GREEN,
+                        RegistrationStatus::RankDeficient
+                        | RegistrationStatus::IterationLimit
+                        | RegistrationStatus::Stagnated => CAD_AMBER,
+                        RegistrationStatus::InvalidCorrespondences
+                        | RegistrationStatus::NumericalFailure => HAINBUCH_RED,
+                    };
+                    let cond_txt = cr
+                        .registration_condition_number
+                        .map(|k| format!(", kappa(J)={k:.1}"))
+                        .unwrap_or_default();
+                    ui.colored_label(
+                        reg_col,
+                        RichText::new(format!(
+                            "Referenz: {} ({}/{} B-Rep, {} Fehler, global_cert={}) | Reg: {:?} ({}/6 DOF{cond_txt})",
+                            cr.reference_geometry,
+                            cr.exact_brep_point_count,
+                            cr.point_count,
+                            cr.failed_projection_point_count,
+                            if cr.all_points_globally_certified { "JA" } else { "NEIN" },
+                            cr.registration_status,
+                            cr.observable_dof
+                        ))
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "ISO 14253-1 Zone: {:?} | GUM U_comb={:.2} um (Probe {:.2}, Reg {:.2}, Therm {:.2}, Geom {:.2} um)",
+                            cr.decision_zone,
+                            cr.uncertainty_budget.combined_expanded_uncertainty_um,
+                            cr.uncertainty_budget.probe_uncertainty_um,
+                            cr.uncertainty_budget.registration_uncertainty_um,
+                            cr.uncertainty_budget.thermal_uncertainty_um,
+                            cr.uncertainty_budget.geometry_reference_uncertainty_um
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                    for note in &cr.free_dof_notes {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(format!("DOF: {}", sanitize_ui_text(note))).small(),
+                        );
+                    }
+                    for w in &cr.warnings {
+                        ui.colored_label(
+                            CAD_AMBER,
+                            RichText::new(format!("Hinweis: {}", sanitize_ui_text(w))).small(),
+                        );
+                    }
                 }
             },
         );

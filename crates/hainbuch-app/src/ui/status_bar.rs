@@ -94,7 +94,7 @@ pub fn format_cursor_coords_unit(cursor_world_pos: Option<[f32; 3]>, unit: UnitS
 }
 
 /// Formats live 3D cursor world coordinates for the status bar in millimeters.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn format_cursor_coords(cursor_world_pos: Option<[f32; 3]>) -> String {
     format_cursor_coords_unit(cursor_world_pos, UnitSystem::Mm)
 }
@@ -281,6 +281,35 @@ pub fn draw_status_bar(
                             .small()
                             .color(CAD_MUTED),
                     );
+                    ui.separator();
+
+                    // Live OS RSS + OCCT native memory cache telemetry badge
+                    let cstats = hainbuch_core::cache::cache_stats();
+                    let rss_mb = cstats
+                        .process_rss_bytes
+                        .map(|b| format!("{:.0} MB", b as f64 / (1024.0 * 1024.0)))
+                        .unwrap_or_else(|| "n/a".into());
+                    let occt_mb = cstats.native_occt_bytes as f64 / (1024.0 * 1024.0);
+                    let mem_col = if cstats.evicted_pinned_count > 8 {
+                        CAD_AMBER
+                    } else {
+                        CAD_MUTED
+                    };
+                    ui.label(
+                        RichText::new(format!("RAM: {rss_mb} (OCCT {occt_mb:.1} MB)"))
+                            .small()
+                            .color(mem_col),
+                    )
+                    .on_hover_text(format!(
+                        "Prozess-RSS: {rss_mb}\nCache-Eintraege: {} ({:.1} MB / {:.0} MB Budget)\nOCCT Native B-Rep: {occt_mb:.2} MB\nPinned Evicted: {} ({:.1} MB)\nCache Hits/Misses: {}/{}",
+                        cstats.entries,
+                        cstats.memory_bytes as f64 / (1024.0 * 1024.0),
+                        cstats.memory_budget_bytes as f64 / (1024.0 * 1024.0),
+                        cstats.evicted_pinned_count,
+                        cstats.evicted_pinned_bytes as f64 / (1024.0 * 1024.0),
+                        cstats.hits,
+                        cstats.misses
+                    ));
                     ui.separator();
 
                     ui.label(

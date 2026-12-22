@@ -1226,6 +1226,34 @@ fn draw_clamping_force_curve_tab(
                         );
                     });
                     ui.end_row();
+
+                    ui.label("Hersteller-Limit / Reib-Unsich.:");
+                    ui.horizontal(|ui| {
+                        let mut has_mfr = state.clamping_cfg.manufacturer_max_rpm.is_some();
+                        if ui.checkbox(&mut has_mfr, "n_max").changed() {
+                            state.clamping_cfg.manufacturer_max_rpm = if has_mfr {
+                                Some(state.clamping_cfg.max_rpm.min(8_000.0))
+                            } else {
+                                None
+                            };
+                        }
+                        if let Some(ref mut mfr_rpm) = state.clamping_cfg.manufacturer_max_rpm {
+                            ui.add(
+                                egui::DragValue::new(mfr_rpm)
+                                    .speed(100.0)
+                                    .range(500.0..=40_000.0)
+                                    .suffix(" rpm"),
+                            );
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut state.clamping_cfg.friction_uncertainty_pct)
+                                .prefix("+/-")
+                                .speed(1.0)
+                                .range(0.0..=75.0)
+                                .suffix(" %"),
+                        );
+                    });
+                    ui.end_row();
                 });
 
             ui.add_space(8.0);
@@ -1286,6 +1314,34 @@ fn draw_clamping_force_curve_tab(
                             rep.operating_point.workpiece_outer_collapse_um,
                             rep.operating_point.workpiece_bore_collapse_um,
                             rep.operating_point.workpiece_von_mises_mpa
+                        ));
+                        ui.end_row();
+
+                        ui.label("Sicherheit Grip (konserv.) / Crush:");
+                        let sf_col = if rep.operating_point.conservative_grip_safety_factor
+                            >= state.clamping_cfg.min_safety_factor
+                            && rep.operating_point.crush_safety_factor >= 1.25
+                        {
+                            CAD_GREEN
+                        } else {
+                            HAINBUCH_RED
+                        };
+                        ui.colored_label(
+                            sf_col,
+                            RichText::new(format!(
+                                "S_grip_kons={:.2} | S_crush={:.2}",
+                                rep.operating_point.conservative_grip_safety_factor,
+                                rep.operating_point.crush_safety_factor
+                            ))
+                            .strong(),
+                        );
+                        ui.end_row();
+
+                        ui.label("Futter-Aufweitung / Seriensteifigk.:");
+                        ui.label(format!(
+                            "{:.2} um | {:.0} N/mm",
+                            rep.operating_point.chuck_radial_expansion_um,
+                            rep.series_radial_stiffness_n_mm
                         ));
                         ui.end_row();
 

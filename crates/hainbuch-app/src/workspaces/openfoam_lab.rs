@@ -16,9 +16,9 @@ use crate::workspaces::{
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::openfoam::{
-    compute_kss_windage_analysis, export_openfoam_case, find_openfoam_binary,
-    infer_openfoam_config_from_part, run_openfoam_case, CoolantFluid, OpenFoamConfig,
-    OpenFoamExportReport, OpenFoamSolveResult,
+    compute_kss_windage_analysis, compute_kss_windage_analysis_strict, export_openfoam_case,
+    find_openfoam_binary, infer_openfoam_config_from_part, run_openfoam_case, ConservationStatus,
+    CoolantFluid, OpenFoamConfig, OpenFoamExportReport, OpenFoamSolveResult,
 };
 use hainbuch_core::PartDocument;
 use std::path::{Path, PathBuf};
@@ -334,6 +334,16 @@ pub fn ui_openfoam_lab(
                     );
                     ui.end_row();
 
+                    ui.label("Bohrungs-Rauheit Ra:");
+                    ui.add(
+                        egui::DragValue::new(&mut state.cfg.bore_roughness_um)
+                            .speed(0.2)
+                            .range(0.0..=100.0)
+                            .fixed_decimals(1)
+                            .suffix(" um"),
+                    );
+                    ui.end_row();
+
                     ui.label("Aussendurchm. / Laenge:");
                     ui.horizontal(|ui| {
                         ui.add(
@@ -495,13 +505,25 @@ pub fn ui_openfoam_lab(
             }
         });
 
-        // Sync fluid & compute live KSS & Windage scorecard AFTER left-column input widgets so
-        // edits and "Aus aktuellem Bauteil erkennen" reflect immediately on the same frame.
+        // Sync fluid & compute live KSS & Windage scorecard via STRICT validator (no silent clamping!)
         state.sync_fluid_to_cfg();
-        let quick = compute_kss_windage_analysis(&state.cfg);
+        let strict_res = compute_kss_windage_analysis_strict(&state.cfg);
+        let (quick, strict_err) = match strict_res {
+            Ok(q) => (q, None),
+            Err(e) => (compute_kss_windage_analysis(&state.cfg), Some(e)),
+        };
 
         // Right Column: Live KSS & Windage Scorecard + Case/Solver Output
         studio_card(&mut cols[1], "Live KSS- & Windage-Scorecard", |ui| {
+            if let Some(ref serr) = strict_err {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(format!("Eingabe-Validierung fehlgeschlagen: {}", sanitize_ui_text(serr)))
+                        .strong()
+                        .small(),
+                );
+                ui.add_space(4.0);
+            }
             let (v_bg, v_col) = if quick.chip_ingress_risk {
                 (Color32::from_rgb(254, 240, 240), HAINBUCH_RED)
             } else if quick.chip_evacuation_score >= 80.0 {
@@ -701,6 +723,27 @@ pub fn ui_openfoam_lab(
                                 .color(CAD_MUTED),
                         );
                     }
+                    let cons_col = match solve.conservation_status {
+                        ConservationStatus::Verified => CAD_GREEN,
+                        ConservationStatus::Missing => CAD_AMBER,
+                        ConservationStatus::Violated | ConservationStatus::Invalid => HAINBUCH_RED,
+                    };
+                    let cum_txt = solve
+                        .final_continuity_error
+                        .map(|v| format!("{v:.2e}"))
+                        .unwrap_or_else(|| "fehlt".into());
+                    let loc_txt = solve
+                        .final_local_continuity_error
+                        .map(|v| format!("{v:.2e}"))
+                        .unwrap_or_else(|| "fehlt".into());
+                    ui.colored_label(
+                        cons_col,
+                        RichText::new(format!(
+                            "Massenbilanz: {:?} | kumulativ={cum_txt} | lokal={loc_txt}",
+                            solve.conservation_status
+                        ))
+                        .small(),
+                    );
                     if let Some(dp) = solve.pressure_drop_bar {
                         ui.label(format!("Simulierter Druckverlust: {dp:.3} bar"));
                     }

@@ -787,9 +787,15 @@ pub fn analyze_wall_thickness_with_brep(
         let orig_vertex_samples = rep.vertex_samples.clone();
         let fine = solid.tessellate(0.03, 0.18);
         let fine_rep = analyze_wall_thickness(&fine, min_allowed_mm);
-        if fine_rep.measured_triangles > 0
-            && fine_rep.sampling_coverage_pct >= rep.sampling_coverage_pct - 1e-6
-        {
+        // Never discard a genuine thin-wall `Fail` discovered on the finer metrology mesh solely
+        // because large meshes (> 250k tris) activate triangle striding and report lower coverage!
+        let fine_found_worse_fail = fine_rep.measured_triangles > 0
+            && fine_rep.status == WallThicknessStatus::Fail
+            && (rep.status != WallThicknessStatus::Fail
+                || fine_rep.min_thickness_mm < rep.min_thickness_mm);
+        let fine_better_coverage = fine_rep.measured_triangles > 0
+            && fine_rep.sampling_coverage_pct >= rep.sampling_coverage_pct - 1e-6;
+        if fine_found_worse_fail || fine_better_coverage {
             rep = fine_rep;
             if orig_vertex_thickness.len() == display_mesh.positions.len() {
                 rep.vertex_thickness_mm = orig_vertex_thickness;

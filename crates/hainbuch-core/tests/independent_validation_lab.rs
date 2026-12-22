@@ -962,3 +962,118 @@ fn val11_v17_3_independent_analytical_richardson_sturm_and_cmm_reference() {
     assert_eq!(rep_cmm.status, MetrologyStatus::NotVerified);
     assert!(!rep_cmm.passed);
 }
+
+// ============================================================================
+// 12. Independent Analytical Cross-Check for V17.4 Numerical Bug-Sweep Fixes
+// ============================================================================
+#[test]
+fn val12_v17_4_independent_asymptotic_gci_rotor_double_root_and_rendermesh_rank() {
+    use hainbuch_core::fem::{
+        compute_richardson_gci, AdaptiveConvergenceStep, FemMesherKind, GciConvergenceStatus,
+    };
+    use hainbuch_core::metrology::{
+        inspect_cmm_point_cloud_with_options, CmmAlignmentMode, MetrologyStatus, RegistrationStatus,
+    };
+    use hainbuch_core::rotordynamics::{
+        compute_campbell_diagram, sturm_distinct_real_root_count, CampbellConfig, CampbellStatus,
+    };
+
+    // A. Non-tautological Roache asymptotic ratio: p_obs = 0.074 on Tet4 (formal_p = 1.0)
+    //    is FAR outside the asymptotic regime (0.5..=1.5 * formal_p), so MUST NOT drop Fs to 1.25
+    //    or certify AsymptoticMonotonic!
+    let mk_non_asymp = |h: f64, elems: usize| AdaptiveConvergenceStep {
+        grid_resolution: 8,
+        num_elements: elems,
+        num_dofs: elems * 3,
+        characteristic_h_mm: Some(h),
+        max_displacement_mm: 1.0 + 0.5 * h.powf(0.074),
+        strain_energy_mj: 2.0 + 0.4 * h.powf(0.074),
+        max_von_mises_mpa: 80.0,
+        probe_von_mises_mpa: Vec::new(),
+        disp_delta_pct: None,
+        energy_delta_pct: None,
+        stress_delta_pct: None,
+        equilibrium_error_rel: 1e-8,
+        elapsed_ms: 1.0,
+    };
+    let est = compute_richardson_gci(
+        &[
+            mk_non_asymp(4.0, 200),
+            mk_non_asymp(2.0, 1_600),
+            mk_non_asymp(1.0, 12_800),
+        ],
+        FemMesherKind::ConformalTet4Gmsh,
+    )
+    .expect("Richardson GCI");
+    assert_eq!(
+        est.disp_status,
+        GciConvergenceStatus::NonAsymptoticMonotonic,
+        "p_obs=0.074 on formal_p=1.0 must NEVER be certified AsymptoticMonotonic: {est:?}"
+    );
+    assert!(!est.asymptotic_range_verified);
+
+    // B. Small-interval Sturm endpoint perturbation fix: (t - 1.0) on [0.999, 1.001] has 1 root!
+    assert_eq!(
+        sturm_distinct_real_root_count(&[1.0, -1.0], 0.999, 1.001),
+        Some(1)
+    );
+    assert_eq!(
+        sturm_distinct_real_root_count(&[1.0, -1.0], 1.002, 1.004),
+        Some(0)
+    );
+
+    // C. Compact Ø32×40 steel rotor: dimensionless quadratic check must find all isotropic roots cleanly!
+    let small_rotor = BrepSolid::make_cylinder(16.0, 40.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    let camp = compute_campbell_diagram(
+        &small_rotor.mass_properties(),
+        &small_rotor.inertia_tensor(),
+        7.85,
+        &CampbellConfig {
+            operating_rpm: 6_000.0,
+            max_rpm: 24_000.0,
+            bearing_stiffness_n_mm: 200_000.0,
+            bearing_span_mm: 80.0,
+            overhang_mm: 30.0,
+            ..CampbellConfig::default()
+        },
+    );
+    assert!(
+        camp.resonance_search_complete,
+        "Compact Ø32×40 rotor Sturm resonance proof must succeed: {camp:?}"
+    );
+    assert_ne!(camp.status, CampbellStatus::NotVerified);
+
+    // D. RenderMesh capped cylinder MUST honestly detect Rank 5 (rotation around Y axis unobservable)
+    //    thanks to smooth analytical/barycentric cylinder normals instead of false rank 6!
+    let cyl = BrepSolid::make_cylinder(30.0, 60.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    let cyl_mesh = cyl.tessellate(0.15, 0.25);
+    let mut cyl_pts = Vec::new();
+    for k in 0..16 {
+        let th = 2.0 * std::f64::consts::PI * (k as f64) / 16.0;
+        let y = 10.0 + 40.0 * ((k % 4) as f64) / 3.0;
+        cyl_pts.push([30.0 * th.cos(), y, 30.0 * th.sin()]);
+    }
+    for (x, z) in [(10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0)] {
+        cyl_pts.push([x, 60.0, z]);
+        cyl_pts.push([x, 0.0, z]);
+    }
+    let mesh_cmm = inspect_cmm_point_cloud_with_options(
+        &cyl_mesh,
+        &cyl_pts,
+        0.05,
+        &CmmAlignmentMode::BestFitIcp,
+        20,
+        2.0,
+    );
+    assert!(
+        mesh_cmm.observable_dof <= 5,
+        "RenderMesh capped cylinder must NOT falsely inflate to rank 6: dof={}, status={:?}",
+        mesh_cmm.observable_dof,
+        mesh_cmm.registration_status
+    );
+    assert_eq!(
+        mesh_cmm.registration_status,
+        RegistrationStatus::RankDeficient
+    );
+    assert_eq!(mesh_cmm.status, MetrologyStatus::NotVerified);
+}

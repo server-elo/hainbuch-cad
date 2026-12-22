@@ -87,16 +87,6 @@ fn assembly_solid_cache() -> &'static Mutex<AssemblySolidCache> {
     CACHE.get_or_init(|| Mutex::new(AssemblySolidCache::new()))
 }
 
-/// Clears the global thread-safe assembly B-Rep solid cache.
-pub fn clear_assembly_solid_cache() {
-    if let Ok(mut guard) = assembly_solid_cache().lock() {
-        guard.entries.clear();
-        guard.hits = 0;
-        guard.misses = 0;
-        guard.tick = 0;
-    }
-}
-
 /// Returns `(cached_entries, cache_hits, cache_misses)` for the global assembly B-Rep cache.
 pub fn assembly_solid_cache_stats() -> (usize, u64, u64) {
     match assembly_solid_cache().lock() {

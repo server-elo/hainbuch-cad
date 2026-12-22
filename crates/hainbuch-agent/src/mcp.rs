@@ -1055,9 +1055,16 @@ pub fn tool_definitions() -> Value {
                     "points_csv": { "type": "string", "description": "ASCII XYZ/CSV measured CMM points in mm for mode='cmm_compare'" },
                     "profile_tolerance_mm": { "type": "number", "default": 0.05, "description": "ISO 1101 bilateral surface profile tolerance width T (±T/2) in mm for mode='cmm_compare'" },
                     "probe_uncertainty_um": { "type": "number", "default": 2.0, "description": "Expanded CMM probing uncertainty U (k=2) in µm for ISO 14253-1 guard-band conformance in mode='cmm_compare'" },
+                    "uncertainty_config": { "type": "object", "description": "Optional full GUM/ISO 14253-1 CmmUncertaintyConfig { probe_uncertainty_um, thermal_delta_k_uncertainty, thermal_expansion_per_k, characteristic_length_mm, registration_uncertainty_floor_um } for mode='cmm_compare'" },
                     "datum_frame": { "type": "object", "description": "Optional ISO 5459 Datum A/B frame alignment spec for mode='cmm_compare'" },
                     "align_best_fit": { "type": "boolean", "default": true, "description": "Run rigid SO(3) Kabsch + Point-to-Plane ICP alignment before measuring deviations in mode='cmm_compare'" },
                     "max_icp_iters": { "type": "integer", "default": 25, "description": "Maximum ICP alignment iterations for mode='cmm_compare'" },
+                    "sources": { "type": "array", "items": { "type": "object" }, "description": "Optional 3D tolerance source list for mode='monte_carlo_3d'" },
+                    "eval_overhang_mm": { "type": "number", "description": "Evaluation axial overhang in mm for mode='monte_carlo_3d'" },
+                    "target_max_tir_um": { "type": "number", "description": "Target maximum TIR specification in µm for mode='monte_carlo_3d'" },
+                    "min_required_cpk": { "type": "number", "description": "Minimum required statistical Cpk for mode='monte_carlo_3d'" },
+                    "sample_count": { "type": "integer", "description": "Monte-Carlo sample count for mode='monte_carlo_3d'" },
+                    "seed": { "type": "integer", "description": "Deterministic PRNG seed for mode='monte_carlo_3d'" },
                     "face_a": { "type": "integer", "description": "First face ID (from cad_inspect_topology or annotated render)" },
                     "face_b": { "type": "integer", "description": "Second face ID" },
                     "edge_a": { "type": "integer", "description": "First edge ID" },
@@ -1234,6 +1241,7 @@ pub fn tool_definitions() -> Value {
                     "enable_drilling": { "type": "boolean", "default": true },
                     "enable_3axis_surface": { "type": "boolean", "default": true },
                     "enable_5axis_indexed": { "type": "boolean", "default": true },
+                    "enable_adaptive_trochoidal": { "type": "boolean", "default": false, "description": "Enable CAM 2.0 constant-engagement adaptive trochoidal pocket clearing, corner rest-machining, and volumetric Tri-Dexel verification" },
                     "include_gcode_preview": { "type": "boolean", "default": false }
                 }
             }
@@ -1496,7 +1504,11 @@ pub fn tool_definitions() -> Value {
                     "bearing_span_mm": { "type": "number", "default": 90.0, "description": "Spindle front-to-rear bearing support span in mm" },
                     "overhang_mm": { "type": "number", "default": 55.0, "description": "Rotor CoM axial overhang from front spindle nose bearing in mm" },
                     "harmonic_order": { "type": "integer", "default": 0, "description": "Optional cutter-flute / jaw-lobe harmonic excitation order" },
-                    "min_separation_margin_pct": { "type": "number", "default": 20.0, "description": "Minimum required API 610 speed separation margin (%) from critical speeds" }
+                    "min_separation_margin_pct": { "type": "number", "default": 20.0, "description": "Minimum required API 610 speed separation margin (%) from critical speeds" },
+                    "spin_axis": { "type": "string", "enum": ["X", "Y", "Z"], "default": "Y", "description": "Principal spin axis for Campbell diagram inertia projection" },
+                    "bearing_damping_ratio": { "type": "number", "default": 0.02, "description": "Modal bearing damping ratio zeta (0..0.5) for damped complex eigenvalue & orbit amplitude calculation" },
+                    "bearing_anisotropy_ratio": { "type": "number", "default": 1.0, "description": "Orthogonal bearing stiffness anisotropy ratio k_min/k_max (0.1..1.0) for coupled 4-DOF split-whirl Campbell analysis" },
+                    "residual_unbalance_g_mm": { "type": "number", "default": 0.0, "description": "Optional residual unbalance in g·mm for synchronous orbit amplitude & resonance amplification calculation" }
                 }
             }
         }),
@@ -1767,9 +1779,26 @@ pub fn tool_definitions() -> Value {
                     "fem_static": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or BottomY|TopY|LeftX|RightX|BackZ|FrontZ), load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
                     "fem_thermal": { "type": "object", "description": "{ cold_side? (bottom|top|left|right|back|front or PascalCase), hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
                     "fem_buckling": { "type": "object", "description": "{ fixed_side? (bottom|top|left|right|back|front or PascalCase), load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" },
-                    "coupled_scenario": { "type": "object", "description": "Optional unified EngineeringScenario JSON synchronizing RPM, manufacturer_max_rpm, delta_temp_k, draw force, cutting torque, min_wall, overhang, and target_max_tir_um across Clamping, B-Rep Wall Thickness, Campbell Rotordynamics, and 3D TIR Monte-Carlo" },
+                    "coupled_scenario": { "type": "object", "description": "Optional unified EngineeringScenario JSON synchronizing RPM, manufacturer_max_rpm, manufacturer_spec, delta_temp_k, draw force, cutting torque, min_wall, overhang, and target_max_tir_um across Clamping, B-Rep Wall Thickness, Campbell Rotordynamics, and 3D TIR Monte-Carlo" },
                     "build_evidence_graph": { "type": "boolean", "default": false, "description": "Build and attach the full EngineeringEvidenceGraph (SHA-256 per-node provenance, dependency DAG, ValidationLevel, UncertaintyBudget, ModelAssumptions, documented limitations & graph_certificate_sha256)" },
-                    "validation_policy": { "type": "string", "enum": ["concept_design", "industrial_release", "safety_critical_production"], "description": "Optional strict release validation policy evaluated on the EngineeringEvidenceGraph (auto-enables build_evidence_graph)" }
+                    "validation_policy": { "type": "string", "enum": ["concept_design", "industrial_release", "safety_critical_production", "digital_twin_release"], "description": "Optional strict release validation policy evaluated on the EngineeringEvidenceGraph (auto-enables build_evidence_graph)" },
+                    "physical_validations": {
+                        "type": "array",
+                        "description": "Optional list of calibrated physical test-rig records to attach to Evidence Graph nodes (append-only hash-chained history, never erases solver_verdict)",
+                        "items": {
+                            "type": "object",
+                            "required": ["node_id", "test_report_ref", "passed_physical_test"],
+                            "properties": {
+                                "node_id": { "type": "string" },
+                                "test_report_ref": { "type": "string" },
+                                "passed_physical_test": { "type": "boolean" },
+                                "measured_uncertainty": { "type": "number" },
+                                "unit": { "type": "string" }
+                            }
+                        }
+                    },
+                    "hmac_key_id": { "type": "string", "description": "Optional key identifier for RFC 2104 HMAC-SHA256 certificate signing/verification when paired with hmac_secret_env" },
+                    "hmac_secret_env": { "type": "string", "description": "Optional environment variable name holding the >=16-byte HMAC signing secret (secret is read from env and never echoed)" }
                 }
             }
         }),
@@ -1792,6 +1821,7 @@ pub fn tool_definitions() -> Value {
                     "delta_temp_c": { "type": "number", "default": 0.0, "description": "Operating temperature delta in K for differential thermal clamping shift in mode='clamping_curve'" },
                     "manufacturer_max_rpm": { "type": "number", "description": "Optional manufacturer nameplate maximum permissible chuck speed in RPM (strictly blocks PASS when exceeded)" },
                     "friction_uncertainty_pct": { "type": "number", "default": 15.0, "description": "Relative +/- uncertainty (%) on workpiece clamping friction coefficient mu_wp" },
+                    "measured_rpm_force_n": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "description": "Optional DIN 6386 measured [rpm, radial_force_n] data pairs to calibrate friction & centrifugal clamping model in mode='clamping_curve'" },
                     "max_rpm": { "type": "number", "default": 12000.0, "description": "Upper RPM sweep limit for mode='clamping_curve'" },
                     "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters (and export multi-body CalculiX decks)" },
                     "multi_body": { "type": "boolean", "default": true, "description": "When an assembly (assembly_path or active assembly) is present, export a full multi-body surface-to-surface CalculiX .inp deck (default: true; set false to force single-part export)" },
@@ -1865,6 +1895,7 @@ pub fn tool_definitions() -> Value {
                     "flush_bore_count": { "type": "integer", "minimum": 0, "maximum": 256, "description": "Override number of internal KSS flushing bores (inferred automatically from active part B-Rep when omitted)" },
                     "flush_bore_dia_mm": { "type": "number", "description": "Override KSS flushing bore diameter in mm" },
                     "flush_bore_length_mm": { "type": "number", "description": "Override KSS flushing bore length in mm" },
+                    "bore_roughness_um": { "type": "number", "default": 3.2, "description": "Internal KSS bore surface roughness Ra/epsilon in µm for Colebrook/Haaland friction factor" },
                     "joint_gap_um": { "type": "number", "default": 5.0, "description": "Bolted flange / clamping joint gap opening in micrometers" },
                     "gap_seal_length_mm": { "type": "number", "default": 18.0, "description": "Radial sealing land length along flange joint in mm" },
                     "case_name": { "type": "string", "description": "Optional OpenFOAM case / STL identifier" },
@@ -4839,6 +4870,130 @@ DN140_Big,140,24,Aluminum6061
         assert!(
             p_dfm["risk_flags"].as_array().unwrap().is_empty(),
             "concave fillet must not emit DEEP_HOLE_ASPECT_RATIO: {p_dfm}"
+        );
+    }
+
+    #[test]
+    fn mcp_v17_4_wiring_cam2_digital_twin_and_telemetry_within_36_tools() {
+        let mut srv = McpServer::new(AgentSession::new_sample_flange());
+        let list = srv
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 36);
+
+        // 1. cad_get_state exposes live OCCT/RSS memory_telemetry
+        let (r_st, p_st) = call_json(&mut srv, 2, "cad_get_state", json!({}));
+        assert_eq!(r_st["result"]["isError"], false);
+        assert!(
+            p_st["memory_telemetry"]["memory_budget_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+
+        // 2. cad_inspect_topology exposes persistent tnp_key per face + split_ancestry
+        let (r_top, p_top) = call_json(&mut srv, 3, "cad_inspect_topology", json!({}));
+        assert_eq!(r_top["result"]["isError"], false);
+        assert!(p_top["faces"][0]["tnp_key"].is_object());
+        assert!(p_top["split_ancestry"].is_array());
+
+        // 3. cad_cam_generate wires CAM 2.0 adaptive trochoidal + NC syntax + 5-axis kinematics + Tri-Dexel
+        let (r_cam, p_cam) = call_json(
+            &mut srv,
+            4,
+            "cad_cam_generate",
+            json!({
+                "controller": "fanuc",
+                "enable_adaptive_trochoidal": true
+            }),
+        );
+        assert_eq!(r_cam["result"]["isError"], false);
+        assert!(
+            p_cam["safety_report"]["nc_syntax_verified_blocks"]
+                .as_u64()
+                .unwrap()
+                > 10
+        );
+        assert_eq!(p_cam["safety_report"]["kinematics_5axis"]["passed"], true);
+        assert_eq!(
+            p_cam["safety_report"]["tridexel_verification"]["safe_for_simulation"],
+            true
+        );
+
+        // 4. cad_measure cmm_compare accepts full GUM uncertainty_config & defaults probe_uncertainty_um to 2.0
+        let positions = &srv.session.last_build.mesh.positions;
+        let step = (positions.len() / 12).max(1);
+        let pts: Vec<[f64; 3]> = positions
+            .iter()
+            .step_by(step)
+            .take(12)
+            .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+            .collect();
+        let (r_cmm, p_cmm) = call_json(
+            &mut srv,
+            5,
+            "cad_measure",
+            json!({
+                "mode": "cmm_compare",
+                "points_xyz": pts,
+                "profile_tolerance_mm": 0.1,
+                "align_best_fit": false,
+                "uncertainty_config": {
+                    "probe_uncertainty_um": 2.0,
+                    "thermal_delta_k_uncertainty": 2.0,
+                    "thermal_expansion_per_k": 11.5e-6,
+                    "characteristic_length_mm": 100.0,
+                    "registration_uncertainty_floor_um": 0.5
+                }
+            }),
+        );
+        assert_eq!(r_cmm["result"]["isError"], false);
+        assert!(
+            p_cmm["uncertainty_budget"]["thermal_uncertainty_um"]
+                .as_f64()
+                .unwrap()
+                > 2.0
+        );
+
+        // 5. cad_verify_engineering wires digital_twin_release + physical_validations + HMAC env signing
+        let env_key = "HAINBUCH_TEST_V17_4_HMAC_KEY";
+        std::env::set_var(env_key, "hainbuch-v17-4-test-secret-key-2026");
+        let (r_ver, p_ver) = call_json(
+            &mut srv,
+            6,
+            "cad_verify_engineering",
+            json!({
+                "validation_policy": "digital_twin_release",
+                "hmac_key_id": "QA-V17-4",
+                "hmac_secret_env": env_key,
+                "physical_validations": [
+                    {
+                        "node_id": "analysis.clamping_envelope",
+                        "test_report_ref": "DIN6386-2026-001",
+                        "passed_physical_test": true,
+                        "measured_uncertainty": 50.0,
+                        "unit": "N"
+                    }
+                ]
+            }),
+        );
+        std::env::remove_var(env_key);
+        assert_eq!(r_ver["result"]["isError"], false);
+        assert_eq!(p_ver["evidence_graph"]["signature_key_id"], "QA-V17-4");
+        assert_eq!(
+            p_ver["evidence_graph"]["certificate_hmac_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(
+            p_ver["evidence_graph"]["nodes"]["analysis.clamping_envelope"]
+                ["physical_validation_history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

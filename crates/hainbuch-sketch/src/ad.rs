@@ -29,13 +29,9 @@ pub(crate) trait Real:
     + Neg<Output = Self>
 {
     fn cst(v: f64) -> Self;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn val(self) -> f64;
     fn sqrt(self) -> Self;
-    #[allow(dead_code)]
-    fn abs(self) -> Self;
-    #[allow(dead_code)]
-    fn max_c(self, c: f64) -> Self;
     fn atan2(self, other: Self) -> Self;
 }
 
@@ -43,21 +39,12 @@ impl Real for f64 {
     fn cst(v: f64) -> Self {
         v
     }
+    #[cfg(test)]
     fn val(self) -> f64 {
         self
     }
     fn sqrt(self) -> Self {
         f64::sqrt(self)
-    }
-    fn abs(self) -> Self {
-        f64::abs(self)
-    }
-    fn max_c(self, c: f64) -> Self {
-        if self < c {
-            c
-        } else {
-            self
-        }
     }
     fn atan2(self, other: Self) -> Self {
         f64::atan2(self, other)
@@ -140,6 +127,7 @@ impl Real for Dual {
     fn cst(v: f64) -> Self {
         Self { v, d: [0.0; NV] }
     }
+    #[cfg(test)]
     fn val(self) -> f64 {
         self.v
     }
@@ -157,20 +145,6 @@ impl Real for Dual {
             d[i] = self.d[i] * s;
         }
         Self { v: r, d }
-    }
-    fn abs(self) -> Self {
-        if self.v < 0.0 {
-            -self
-        } else {
-            self
-        }
-    }
-    fn max_c(self, c: f64) -> Self {
-        if self.v < c {
-            Self::cst(c)
-        } else {
-            self
-        }
     }
     fn atan2(self, other: Self) -> Self {
         let v = self.v.atan2(other.v);

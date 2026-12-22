@@ -9,7 +9,7 @@
 //! - Geometric `FaceSignature` / `EdgeSignature` remains strictly as a fallback for imported STEP/IGES
 //!   bodies that carry no construction history.
 
-use hainbuch_kernel::{BrepSolid, FaceHistoryRole, RenderMesh};
+use hainbuch_kernel::{BrepSolid, FaceHistoryRole};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -724,29 +724,6 @@ impl TnpRegistry {
             TnpResolutionOutcome::Missing => Vec::new(),
         }
     }
-}
-
-/// Hybrid industrial resolver: resolves by exact OCCT `BRepTools_History` TNP key FIRST;
-/// falls back to geometric [`crate::FaceSignature`] ONLY when no TNP history is present (e.g. imported STEP).
-pub fn resolve_face_tnp_or_signature(
-    registry: Option<&TnpRegistry>,
-    mesh: &RenderMesh,
-    tnp_key: Option<&TnpFaceKey>,
-    signature: Option<&crate::FaceSignature>,
-) -> Vec<u32> {
-    if let (Some(reg), Some(key)) = (registry, tnp_key) {
-        let hits = reg.resolve_face(key);
-        if !hits.is_empty() {
-            return hits;
-        }
-    }
-    if let Some(sig) = signature {
-        let res = crate::naming::resolve_faces(mesh, &[], std::slice::from_ref(sig));
-        if !res.ids.is_empty() {
-            return res.ids;
-        }
-    }
-    Vec::new()
 }
 
 #[cfg(test)]

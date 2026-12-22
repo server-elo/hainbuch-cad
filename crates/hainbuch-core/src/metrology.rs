@@ -1021,8 +1021,44 @@ pub fn inspect_brep_metrology(
                     .clamp(0.0, 1.0)
                     .acos()
                     .to_degrees();
-                let ecc_mm =
-                    point_to_line_distance(fit.axis_origin, datum_axis_origin_mm, datum_axis_dir);
+                let ecc_mm = if !pts.is_empty() {
+                    let mut s_min = f64::INFINITY;
+                    let mut s_max = f64::NEG_INFINITY;
+                    for &p in pts {
+                        let s = dot3(sub3(p, fit.axis_origin), ax_dir);
+                        if s < s_min {
+                            s_min = s;
+                        }
+                        if s > s_max {
+                            s_max = s;
+                        }
+                    }
+                    if s_min.is_finite() && s_max.is_finite() {
+                        let p_lo = [
+                            fit.axis_origin[0] + ax_dir[0] * s_min,
+                            fit.axis_origin[1] + ax_dir[1] * s_min,
+                            fit.axis_origin[2] + ax_dir[2] * s_min,
+                        ];
+                        let p_hi = [
+                            fit.axis_origin[0] + ax_dir[0] * s_max,
+                            fit.axis_origin[1] + ax_dir[1] * s_max,
+                            fit.axis_origin[2] + ax_dir[2] * s_max,
+                        ];
+                        let d_lo =
+                            point_to_line_distance(p_lo, datum_axis_origin_mm, datum_axis_dir);
+                        let d_hi =
+                            point_to_line_distance(p_hi, datum_axis_origin_mm, datum_axis_dir);
+                        d_lo.max(d_hi)
+                    } else {
+                        point_to_line_distance(
+                            fit.axis_origin,
+                            datum_axis_origin_mm,
+                            datum_axis_dir,
+                        )
+                    }
+                } else {
+                    point_to_line_distance(fit.axis_origin, datum_axis_origin_mm, datum_axis_dir)
+                };
                 let ecc_um = ecc_mm * 1000.0;
                 let conc_um = 2.0 * ecc_um;
                 entry.axis_tilt_deg = Some(tilt_deg);
@@ -1233,19 +1269,11 @@ fn evaluate_gdt_callout(
                 }
             }
             GdtSymbol::Straightness => e.flatness_um.or(e.cylindricity_um),
-            // ISO 1101 Angularity requires a datum reference and uses the actual measured face span
-            // (never a hardcoded arbitrary constant).
-            GdtSymbol::Angularity => {
-                if !has_datum {
-                    None
-                } else {
-                    e.perpendicularity_um.or_else(|| {
-                        let deg = e.axis_tilt_deg?;
-                        let span_mm = e.axial_span_mm.filter(|&s| s.is_finite() && s > 1e-6)?;
-                        Some(span_mm * deg.to_radians().sin().abs() * 1000.0)
-                    })
-                }
-            }
+            // ISO 1101 Angularity requires BOTH a datum reference AND an explicit theoretically
+            // exact nominal angle (TED) to define the inclined tolerance zone; without a nominal
+            // TED angle on `GdtCallout`, honestly return None (`NotVerified`) rather than returning
+            // 0 um PASS on coaxial cones or unrelated 90° faces.
+            GdtSymbol::Angularity => None,
             GdtSymbol::ProfileLine | GdtSymbol::ProfileSurface => {
                 e.total_runout_um.or(e.cylindricity_um).or(e.flatness_um)
             }
@@ -4150,9 +4178,9 @@ fn point_to_plane_step(
         ];
         let r = dot3(sub3(targets[i], pts[i]), normal);
         for row in 0..6 {
-            atb[row] += j[row] * r;
+            atb[row] += j[row] * r * inv_n;
             for col in 0..6 {
-                ata[row][col] += j[row] * j[col];
+                ata[row][col] += j[row] * j[col] * inv_n;
             }
         }
     }
@@ -4181,6 +4209,9 @@ struct CmmTri {
     v0: [f64; 3],
     v1: [f64; 3],
     v2: [f64; 3],
+    vn0: [f64; 3],
+    vn1: [f64; 3],
+    vn2: [f64; 3],
     bmin: [f64; 3],
     bmax: [f64; 3],
     centroid: [f64; 3],
@@ -4297,8 +4328,7 @@ impl CmmTriBvh {
     fn closest_query(&self, p: [f64; 3]) -> ([f64; 3], [f64; 3], f64, u32) {
         let mut best_d2 = f64::INFINITY;
         let mut best_q = self.tris[0].v0;
-        let mut best_n = self.tris[0].normal;
-        let mut best_fid = self.tris[0].face_id;
+        let mut best_tri_idx = 0usize;
 
         let mut stack = [0usize; 96];
         let mut sp = 1usize;
@@ -4312,7 +4342,7 @@ impl CmmTriBvh {
             }
             if node.count > 0 {
                 let start = node.left_or_start;
-                for tri in &self.tris[start..start + node.count] {
+                for (offset, tri) in self.tris[start..start + node.count].iter().enumerate() {
                     if aabb_dist_sq(p, tri.bmin, tri.bmax) >= best_d2 {
                         continue;
                     }
@@ -4322,8 +4352,7 @@ impl CmmTriBvh {
                     if d2 < best_d2 {
                         best_d2 = d2;
                         best_q = q;
-                        best_n = tri.normal;
-                        best_fid = tri.face_id;
+                        best_tri_idx = start + offset;
                     }
                 }
             } else {
@@ -4354,12 +4383,41 @@ impl CmmTriBvh {
             }
         }
 
+        let tri = &self.tris[best_tri_idx];
+        let best_fid = tri.face_id;
+        // Barycentric interpolation of smooth vertex normals prevents flat polygonal facet-tilt
+        // noise on curved surfaces while remaining bit-exact on planar faces.
+        let best_n = {
+            let e0 = sub3(tri.v1, tri.v0);
+            let e1 = sub3(tri.v2, tri.v0);
+            let e2 = sub3(best_q, tri.v0);
+            let d00 = dot3(e0, e0);
+            let d01 = dot3(e0, e1);
+            let d11 = dot3(e1, e1);
+            let d20 = dot3(e2, e0);
+            let d21 = dot3(e2, e1);
+            let denom = d00 * d11 - d01 * d01;
+            if denom.abs() > 1e-18 {
+                let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
+                let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
+                let u = (1.0 - v - w).max(0.0);
+                let interp = [
+                    u * tri.vn0[0] + v * tri.vn1[0] + w * tri.vn2[0],
+                    u * tri.vn0[1] + v * tri.vn1[1] + w * tri.vn2[1],
+                    u * tri.vn0[2] + v * tri.vn1[2] + w * tri.vn2[2],
+                ];
+                unit_dir_or_none(interp).unwrap_or(tri.normal)
+            } else {
+                tri.normal
+            }
+        };
+
         let dist = if best_d2 <= 1e-24 {
             0.0
         } else {
             best_d2.sqrt()
         };
-        let sign = if dot3(sub3(p, best_q), best_n) >= 0.0 {
+        let sign = if dot3(sub3(p, best_q), tri.normal) >= 0.0 {
             1.0
         } else {
             -1.0
@@ -5075,10 +5133,19 @@ fn inspect_cmm_point_cloud_internal(
             (v0[2] + v1[2] + v2[2]) / 3.0,
         ];
         let face_id = mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
+        let vert_n = |idx: usize| -> [f64; 3] {
+            mesh.normals
+                .get(idx)
+                .and_then(|&n| unit_dir_or_none([n[0] as f64, n[1] as f64, n[2] as f64]))
+                .unwrap_or(normal)
+        };
         tris.push(CmmTri {
             v0,
             v1,
             v2,
+            vn0: vert_n(i0),
+            vn1: vert_n(i1),
+            vn2: vert_n(i2),
             bmin,
             bmax,
             centroid,
@@ -5186,9 +5253,28 @@ fn inspect_cmm_point_cloud_internal(
                 })
                 .collect()
         } else {
+            let face_info_lookup: HashMap<u32, &FaceInfo> =
+                mesh.faces.iter().map(|f| (f.id, f)).collect();
             pts.iter()
                 .map(|&p| {
-                    let (q, n, sd, fid) = bvh.closest_query(p);
+                    let (q, mut n, sd, fid) = bvh.closest_query(p);
+                    // On analytical cylinders in RenderMesh mode, evaluate exact radial surface
+                    // normal so flat polygonal facet-tilt noise cannot falsely inflate ICP rank to 6!
+                    if let Some(fi) = face_info_lookup.get(&fid) {
+                        if fi.is_cylindrical || fi.surface_type == SurfaceKind::Cylinder {
+                            if let Some(ax) = unit_dir_or_none(f32_to_f64_3(fi.normal)) {
+                                let d = sub3(q, f32_to_f64_3(fi.centroid));
+                                let radial = sub3(d, scale3(ax, dot3(d, ax)));
+                                if let Some(rn) = unit_dir_or_none(radial) {
+                                    n = if dot3(rn, n) < 0.0 {
+                                        [-rn[0], -rn[1], -rn[2]]
+                                    } else {
+                                        rn
+                                    };
+                                }
+                            }
+                        }
+                    }
                     let sag_um = face_chord_sag_um.get(&fid).copied().unwrap_or(0.0);
                     CmmSurfaceQuery {
                         closest_mm: q,
@@ -5315,18 +5401,24 @@ fn inspect_cmm_point_cloud_internal(
                         f64,
                     );
                     let mut accepted: Option<IcpStep> = None;
-                    let mut smallest_proposed_rot = f64::INFINITY;
-                    let mut smallest_proposed_trans = f64::INFINITY;
+                    let mut accepted_step_mag: Option<(f64, f64)> = None;
+                    // Track the undamped (damp = 1e-6) proposed step separately so heavy damping
+                    // (damp = 10.0) can never shrink a large stationary residual below 1e-5 and
+                    // falsely disguise `Stagnated` as `Converged`.
+                    let mut undamped_proposed_rot = f64::INFINITY;
+                    let mut undamped_proposed_trans = f64::INFINITY;
                     let mut had_p2p_solution = false;
 
-                    for damp in [1e-6, 1e-4, 1e-2, 1e-1, 1.0, 10.0] {
+                    for (d_idx, &damp) in [1e-6, 1e-4, 1e-2, 1e-1, 1.0, 10.0].iter().enumerate() {
                         if let Some((dr, dt)) =
                             point_to_plane_step(&cur_pts, &closest_targets, &closest_normals, damp)
                         {
                             had_p2p_solution = true;
                             let (ang, trn) = step_magnitude(&dr, dt);
-                            smallest_proposed_rot = smallest_proposed_rot.min(ang);
-                            smallest_proposed_trans = smallest_proposed_trans.min(trn);
+                            if d_idx == 0 || !undamped_proposed_rot.is_finite() {
+                                undamped_proposed_rot = ang;
+                                undamped_proposed_trans = trn;
+                            }
                             let cand: Vec<[f64; 3]> = cur_pts
                                 .iter()
                                 .map(|&p| {
@@ -5338,6 +5430,7 @@ fn inspect_cmm_point_cloud_internal(
                             let cand_rms = eval_rms_from(&cand_corrs);
                             if cand_rms.is_finite() && cand_rms + 1e-10 < cur_rms {
                                 accepted = Some((dr, dt, cand, cand_corrs, cand_rms));
+                                accepted_step_mag = Some((ang, trn));
                                 break;
                             }
                         }
@@ -5356,8 +5449,10 @@ fn inspect_cmm_point_cloud_internal(
                         }
                         if kabsch.rank >= 2 {
                             let (ang, trn) = step_magnitude(&kabsch.rot, kabsch.trans);
-                            smallest_proposed_rot = smallest_proposed_rot.min(ang);
-                            smallest_proposed_trans = smallest_proposed_trans.min(trn);
+                            if !undamped_proposed_rot.is_finite() {
+                                undamped_proposed_rot = ang;
+                                undamped_proposed_trans = trn;
+                            }
                             let cand: Vec<[f64; 3]> = cur_pts
                                 .iter()
                                 .map(|&p| {
@@ -5374,20 +5469,21 @@ fn inspect_cmm_point_cloud_internal(
                             if cand_rms.is_finite() && cand_rms + 1e-10 < cur_rms {
                                 accepted =
                                     Some((kabsch.rot, kabsch.trans, cand, cand_corrs, cand_rms));
+                                accepted_step_mag = Some((ang, trn));
                             }
                         }
                     }
 
                     let Some((dr, dt, next_pts, next_corrs, next_rms)) = accepted else {
-                        if smallest_proposed_rot < 1e-5 && smallest_proposed_trans < 1e-5 {
+                        if undamped_proposed_rot < 1e-5 && undamped_proposed_trans < 1e-5 {
                             reg_status = RegistrationStatus::Converged;
                         } else {
                             reg_status = RegistrationStatus::Stagnated;
                             pre_warnings.push(format!(
                                 "ICP stagniert nach {icp_iterations} Iteration(en) bei RMS={:.2} um (kein Abstiegsschritt gefunden; vorgeschlagener Schritt dRot={:.4} rad, dT={:.4} mm).",
                                 cur_rms * 1_000.0,
-                                smallest_proposed_rot,
-                                smallest_proposed_trans
+                                undamped_proposed_rot,
+                                undamped_proposed_trans
                             ));
                         }
                         break;
@@ -5401,7 +5497,15 @@ fn inspect_cmm_point_cloud_internal(
                     icp_iterations = iter + 1;
                     let improvement = cur_rms - next_rms;
                     cur_rms = next_rms;
-                    if improvement < 1e-7 || cur_rms < 1e-7 {
+                    let (acc_rot, acc_trn) =
+                        accepted_step_mag.unwrap_or((f64::INFINITY, f64::INFINITY));
+                    if cur_rms < 1e-7
+                        || (improvement < 1e-7
+                            && acc_rot < 1e-5
+                            && acc_trn < 1e-5
+                            && undamped_proposed_rot < 1e-4
+                            && undamped_proposed_trans < 1e-4)
+                    {
                         reg_status = RegistrationStatus::Converged;
                         break;
                     }
@@ -6564,6 +6668,9 @@ mod tests {
                     (v0[2] + v1[2] + v2[2]) / 3.0,
                 ],
                 normal,
+                vn0: normal,
+                vn1: normal,
+                vn2: normal,
                 face_id: mesh.vert_face_ids.get(i0).copied().unwrap_or(0),
             });
         }

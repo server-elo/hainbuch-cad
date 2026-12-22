@@ -14,9 +14,7 @@
 //! transitively affected nodes, while [`EngineeringEvidenceGraph::refresh_incremental`] reuses
 //! every unaffected `Valid` evidence node without recomputation.
 
-use crate::clamping::{
-    analyze_clamping_system, ClampingAnalysisReport, ClampingSystemConfig, ClampingVerdict,
-};
+use crate::clamping::{analyze_clamping_system, ClampingAnalysisReport, ClampingVerdict};
 use crate::document::PartDocument;
 use crate::drawing::{hmac_sha256_hex, sha256_hex};
 use crate::engineering::{EngineeringScenario, ManufacturerSpecBinding, VerificationVerdict};
@@ -779,8 +777,9 @@ impl EngineeringEvidenceGraph {
             self.artifacts.rotordynamics = art;
         }
 
-        // 4. Nonlinear clamping envelope node (depends on material + thermal + kinematics + loads!)
+        // 4. Nonlinear clamping envelope node (depends on geometry + material + thermal + kinematics + loads!)
         let clamp_input = combine_hashes(&[
+            (NODE_GEOMETRY, &roots.geometry),
             (NODE_MATERIAL, &roots.material),
             (NODE_THERMAL, &roots.thermal),
             (NODE_KINEMATICS, &roots.kinematics),
@@ -791,7 +790,7 @@ impl EngineeringEvidenceGraph {
         } else {
             recomputed_ids.push(NODE_CLAMPING.to_string());
             let (rec, art) =
-                compute_clamping_evidence(doc, scenario, &clamp_input, &roots.geometry);
+                compute_clamping_evidence(doc, build, scenario, &clamp_input, &roots.geometry);
             insert_preserving_history(&mut self.nodes, NODE_CLAMPING, rec);
             self.artifacts.clamping = art;
         }
@@ -1944,6 +1943,7 @@ fn compute_rotordynamics_evidence(
 
 fn compute_clamping_evidence(
     doc: &PartDocument,
+    build: &RebuildOutput,
     scenario: &EngineeringScenario,
     input_hash: &ContentHash,
     model_hash: &ContentHash,
@@ -1952,6 +1952,7 @@ fn compute_clamping_evidence(
     Option<EngineeringEvidence<ClampingAnalysisReport>>,
 ) {
     let deps = vec![
+        EvidenceId::new(NODE_GEOMETRY),
         EvidenceId::new(NODE_MATERIAL),
         EvidenceId::new(NODE_THERMAL),
         EvidenceId::new(NODE_KINEMATICS),
@@ -1980,25 +1981,25 @@ fn compute_clamping_evidence(
         },
     ];
     let eff_mfg_rpm = scenario.effective_manufacturer_max_rpm();
-    let ccfg = ClampingSystemConfig {
-        axial_draw_force_n: scenario.axial_draw_force.0,
-        cone_half_angle_deg: scenario.cone_half_angle_deg,
-        operating_rpm: scenario.operating_rpm.0,
-        manufacturer_max_rpm: eff_mfg_rpm,
-        max_rpm: eff_mfg_rpm
-            .map(|r| (r * 1.25).max(scenario.operating_rpm.0 * 1.5))
-            .unwrap_or((scenario.operating_rpm.0 * 2.0).max(12_000.0)),
-        workpiece_od_mm: scenario.workpiece_od.0,
-        workpiece_id_mm: scenario.workpiece_id.0,
-        workpiece_friction_mu: scenario.workpiece_friction_mu,
-        friction_uncertainty_pct: scenario.friction_uncertainty_pct,
-        cutting_torque_nm: scenario.cutting_torque.0,
-        axial_cutting_force_n: scenario.axial_cutting_force.0,
-        delta_temp_c: scenario.delta_temp_k.0,
-        chuck_material: doc.material,
-        workpiece_material: scenario.workpiece_material,
-        ..Default::default()
-    };
+    // Infer actual chuck dimensions, segment mass & CG radius from the live part geometry
+    // (matching `evaluate_coupled_engineering_envelope` so both engines agree 100%).
+    let mut ccfg = crate::clamping::infer_clamping_config_from_part(doc, build);
+    ccfg.axial_draw_force_n = scenario.axial_draw_force.0;
+    ccfg.cone_half_angle_deg = scenario.cone_half_angle_deg;
+    ccfg.operating_rpm = scenario.operating_rpm.0;
+    ccfg.manufacturer_max_rpm = eff_mfg_rpm;
+    ccfg.max_rpm = eff_mfg_rpm
+        .map(|r| (r * 1.25).max(scenario.operating_rpm.0 * 1.5))
+        .unwrap_or((scenario.operating_rpm.0 * 2.0).max(12_000.0));
+    ccfg.workpiece_od_mm = scenario.workpiece_od.0;
+    ccfg.workpiece_id_mm = scenario.workpiece_id.0;
+    ccfg.workpiece_friction_mu = scenario.workpiece_friction_mu;
+    ccfg.friction_uncertainty_pct = scenario.friction_uncertainty_pct;
+    ccfg.cutting_torque_nm = scenario.cutting_torque.0;
+    ccfg.axial_cutting_force_n = scenario.axial_cutting_force.0;
+    ccfg.delta_temp_c = scenario.delta_temp_k.0;
+    ccfg.chuck_material = doc.material;
+    ccfg.workpiece_material = scenario.workpiece_material;
     let spec_violations: Vec<String> = scenario
         .manufacturer_spec
         .as_ref()
@@ -2009,12 +2010,18 @@ fn compute_clamping_evidence(
             let mut extra_spec_violations = spec_violations;
             if let Some(ref spec) = scenario.manufacturer_spec {
                 if let Some(fmax) = spec.max_clamping_force_n {
-                    if rep.operating_point.effective_radial_force_n > fmax.0 + 1e-6 {
+                    let static_peak_n =
+                        (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0);
+                    let peak_radial_n = rep
+                        .operating_point
+                        .effective_radial_force_n
+                        .max(static_peak_n);
+                    if peak_radial_n > fmax.0 + 1e-6 {
                         extra_spec_violations.push(format!(
-                            "Herstellerspezifikation {} Rev. {}: Spannkraft {:.0} N > max_clamping_force_n {:.0} N.",
+                            "Herstellerspezifikation {} Rev. {}: Maximale Spannkraft {:.0} N (Statisch/Betrieb) > max_clamping_force_n {:.0} N.",
                             spec.product_code,
                             spec.product_revision,
-                            rep.operating_point.effective_radial_force_n,
+                            peak_radial_n,
                             fmax.0
                         ));
                     }

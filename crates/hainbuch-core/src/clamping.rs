@@ -562,9 +562,13 @@ pub fn analyze_clamping_system(
         };
         let crush_safety_factor = yield_safety_factor.min(buckling_safety_factor);
         let within_mfg_limit = cfg.manufacturer_max_rpm.is_none_or(|lim| rpm <= lim);
-        let safe = grip_safety_factor >= cfg.min_safety_factor
-            && crush_safety_factor >= 1.25
-            && within_mfg_limit;
+        let eff_grip_sf = if cfg.friction_uncertainty_pct > 0.0 {
+            conservative_grip_safety_factor
+        } else {
+            grip_safety_factor
+        };
+        let safe =
+            eff_grip_sf >= cfg.min_safety_factor && crush_safety_factor >= 1.25 && within_mfg_limit;
 
         ClampingSpeedPoint {
             rpm,
@@ -740,7 +744,10 @@ pub fn analyze_clamping_system(
         speed_curve.push(eval_point(frac * sweep_max));
     }
 
-    let passed = operating_point.safe && base_radial_n > 0.0 && !manufacturer_limit_exceeded;
+    let passed = operating_point.safe
+        && has_valid_window
+        && base_radial_n > 0.0
+        && !manufacturer_limit_exceeded;
     let verdict = if passed {
         ClampingVerdict::Pass
     } else {

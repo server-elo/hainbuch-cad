@@ -239,7 +239,6 @@ impl OrbitCamera {
     }
 
     /// Returns `true` if there is at least one previous camera view to step back to.
-    #[allow(dead_code)]
     pub fn can_go_back(&self) -> bool {
         !self.view_history.is_empty()
     }
@@ -269,7 +268,6 @@ impl OrbitCamera {
 
     /// Smoothly transitions back to the most recent view in history without re-pushing.
     /// Returns `true` if a previous view existed and was restored.
-    #[allow(dead_code)]
     pub fn pop_previous_view(&mut self) -> bool {
         let Some(prev) = self.view_history.pop() else {
             return false;
@@ -487,7 +485,6 @@ impl OrbitCamera {
         };
     }
 
-    #[allow(dead_code)]
     pub fn set_standard_view(&mut self, view: StandardView) {
         self.push_view_history();
         self.set_standard_view_raw(view);

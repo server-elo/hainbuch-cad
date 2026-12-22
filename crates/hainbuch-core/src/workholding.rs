@@ -58,6 +58,10 @@ pub struct WorkholdingRequirements {
     pub bearing_stiffness_n_mm: f64,
     /// Number of top Pareto finalists promoted to full 3D OCCT B-Rep + Evidence Graph verification (1..=6).
     pub max_brep_finalists: usize,
+    /// Optional revision-bound manufacturer catalog/datasheet specification propagated into
+    /// Stage-3 Digital-Twin Evidence Graphs for every verified finalist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_spec: Option<crate::engineering::ManufacturerSpecBinding>,
 }
 
 impl Default for WorkholdingRequirements {
@@ -79,6 +83,7 @@ impl Default for WorkholdingRequirements {
             friction_uncertainty_pct: 15.0,
             bearing_stiffness_n_mm: 240_000.0,
             max_brep_finalists: 3,
+            manufacturer_spec: None,
         }
     }
 }
@@ -327,9 +332,9 @@ fn validate_requirements(req: &WorkholdingRequirements) -> Result<(), String> {
         return Err("workpiece_friction_mu muss endlich und in [0.01, 1.2] liegen".into());
     }
     if !req.friction_uncertainty_pct.is_finite()
-        || !(0.0..=80.0).contains(&req.friction_uncertainty_pct)
+        || !(0.0..80.0).contains(&req.friction_uncertainty_pct)
     {
-        return Err("friction_uncertainty_pct muss endlich und in [0, 80]% liegen".into());
+        return Err("friction_uncertainty_pct muss endlich und in [0, 80)% liegen".into());
     }
     if !req.bearing_stiffness_n_mm.is_finite() || req.bearing_stiffness_n_mm <= 0.0 {
         return Err("bearing_stiffness_n_mm muss endlich und > 0 sein".into());
@@ -509,7 +514,7 @@ pub fn optimize_workholding_system(
         let scenario = EngineeringScenario {
             operating_rpm: req.operating_rpm,
             manufacturer_max_rpm: Some(req.manufacturer_max_rpm),
-            manufacturer_spec: None,
+            manufacturer_spec: req.manufacturer_spec.clone(),
             delta_temp_k: req.delta_temp_k,
             axial_draw_force: ForceN(cand.params.axial_draw_force_kn * 1_000.0),
             cone_half_angle_deg: cand.params.wedge_angle_deg,

@@ -721,9 +721,7 @@ pub fn ui_fem(
             ConvergenceVerdict::BudgetExhausted => {
                 ("ADAPTIVE KONVERGENZ: BUDGET ERREICHT", CAD_AMBER)
             }
-            ConvergenceVerdict::NotVerified => {
-                ("ADAPTIVE KONVERGENZ: NOT_VERIFIED (SONDENPUNKT)", CAD_AMBER)
-            }
+            ConvergenceVerdict::NotVerified => ("ADAPTIVE KONVERGENZ: NOT_VERIFIED", CAD_AMBER),
             ConvergenceVerdict::Cancelled => ("ADAPTIVE KONVERGENZ: ABGEBROCHEN", CAD_MUTED),
             ConvergenceVerdict::Failed => ("ADAPTIVE KONVERGENZ: FEHLER", HAINBUCH_RED),
         };
@@ -733,15 +731,42 @@ pub fn ui_fem(
         if let Some(ref gci) = arep.discretization_estimate {
             ui.label(
                 RichText::new(format!(
-                    "Richardson/GCI: u_ext={:.4} mm (GCI={:.2}%), E_ext={:.3} mJ (GCI={:.2}%), Ordnung p={:.2}",
+                    "Richardson/GCI: u_ext={:.4} mm (GCI={:.2}%, p={:.2}, {:?}) | E_ext={:.3} mJ (GCI={:.2}%, p={:.2}, {:?})",
                     gci.extrapolated_displacement_mm,
                     gci.gci_disp_fine_pct,
+                    gci.observed_order_disp,
+                    gci.disp_status,
                     gci.extrapolated_strain_energy_mj,
                     gci.gci_energy_fine_pct,
-                    gci.observed_order_disp
+                    gci.observed_order_energy,
+                    gci.energy_status
                 ))
                 .small()
                 .color(CAD_MUTED),
+            );
+            let res_txt = gci
+                .richardson_residual_disp
+                .map(|r| format!(" | Residuum={r:.2e}"))
+                .unwrap_or_default();
+            let asym_col = if gci.asymptotic_range_verified {
+                CAD_GREEN
+            } else {
+                CAD_AMBER
+            };
+            ui.colored_label(
+                asym_col,
+                RichText::new(format!(
+                    "Asymptotik: {} | Verfeinerung r12={:.2}, r23={:.2} ({}){res_txt}",
+                    if gci.asymptotic_range_verified {
+                        "VERIFIZIERT"
+                    } else {
+                        "NICHT ASYMPTOTISCH"
+                    },
+                    gci.r12,
+                    gci.r23,
+                    gci.refinement_ratio_source
+                ))
+                .small(),
             );
         }
         for w in &arep.warnings {

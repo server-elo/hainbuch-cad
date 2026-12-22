@@ -2,7 +2,7 @@
 //! - Strongly typed physical units (`LengthMm`, `ForceN`, `TorqueNm`, `Rpm`, `TemperatureDeltaK`)
 //!   to prevent mm/m and unit-confusion defects at engine boundaries,
 //! - Shared conservative uncertainty & guard-band verification gate (`VerificationVerdict`,
-//!   `UncertainQuantity`, `evaluate_upper_limit`, `evaluate_lower_limit`),
+//!   `evaluate_upper_limit`, `evaluate_lower_limit`),
 //! - Coupled `EngineeringScenario` evaluating Clamping Operating Envelope, Two-Stage B-Rep
 //!   3D Wall Thickness, Gyroscopic Campbell Rotordynamics, and 3D Statistical TIR Monte-Carlo
 //!   from a SINGLE synchronized physical operating point (shared temperature, RPM, loads, material).
@@ -76,13 +76,6 @@ pub enum VerificationVerdict {
     Fail,
     NotVerified,
     SolverError,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UncertainQuantity {
-    pub value: f64,
-    pub expanded_uncertainty: f64,
-    pub unit: String,
 }
 
 /// Conservative ISO 14253-1 upper-limit decision rule:
@@ -227,9 +220,19 @@ impl ManufacturerSpecBinding {
                 );
             }
         }
+        if let Some(dmin) = self.min_workpiece_od_mm {
+            if !dmin.0.is_finite() || dmin.0 <= 0.0 {
+                errs.push("min_workpiece_od_mm muss endlich und > 0 sein.".into());
+            }
+        }
+        if let Some(dmax) = self.max_workpiece_od_mm {
+            if !dmax.0.is_finite() || dmax.0 <= 0.0 {
+                errs.push("max_workpiece_od_mm muss endlich und > 0 sein.".into());
+            }
+        }
         if let (Some(dmin), Some(dmax)) = (self.min_workpiece_od_mm, self.max_workpiece_od_mm) {
-            if !dmin.0.is_finite() || !dmax.0.is_finite() || dmin.0 <= 0.0 || dmin.0 > dmax.0 {
-                errs.push("Ungueltiger Werkstueck-Spannbereich [min_workpiece_od_mm, max_workpiece_od_mm].".into());
+            if dmin.0.is_finite() && dmax.0.is_finite() && dmin.0 > dmax.0 {
+                errs.push("Ungueltiger Werkstueck-Spannbereich (min_workpiece_od_mm > max_workpiece_od_mm).".into());
             }
         }
         errs
@@ -446,12 +449,17 @@ pub fn evaluate_coupled_engineering_envelope(
     }
     if let (Some(ref spec), Some(ref rep)) = (&scenario.manufacturer_spec, &clamping_opt) {
         if let Some(fmax) = spec.max_clamping_force_n {
-            if rep.operating_point.effective_radial_force_n > fmax.0 + 1e-6 {
+            let static_peak_n = (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0);
+            let peak_radial_n = rep
+                .operating_point
+                .effective_radial_force_n
+                .max(static_peak_n);
+            if peak_radial_n > fmax.0 + 1e-6 {
                 limiting_factors.push(format!(
-                    "Herstellerspezifikation {} Rev. {}: Effektive Spannkraft {:.0} N ueberschreitet max_clamping_force_n {:.0} N.",
+                    "Herstellerspezifikation {} Rev. {}: Maximale Spannkraft {:.0} N (Statisch/Betrieb) ueberschreitet max_clamping_force_n {:.0} N.",
                     spec.product_code,
                     spec.product_revision,
-                    rep.operating_point.effective_radial_force_n,
+                    peak_radial_n,
                     fmax.0
                 ));
                 if clamping_verdict != VerificationVerdict::SolverError {
