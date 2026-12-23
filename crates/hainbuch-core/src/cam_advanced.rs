@@ -789,6 +789,22 @@ impl TriDexelStock {
         tool: &ToolAssemblyEnvelope,
         finish_part_bbox: Option<([f64; 3], [f64; 3])>,
     ) -> TriDexelVerificationReport {
+        if let Some(bx) = finish_part_bbox {
+            self.simulate_toolpath_with_keepouts(moves, tool, &[bx])
+        } else {
+            self.simulate_toolpath_with_keepouts(moves, tool, &[])
+        }
+    }
+
+    /// Simulates a 5-axis toolpath against this Tri-Dexel stock while checking cutter gouging
+    /// against an arbitrary list of finished-part keep-out volumes (pocket floor, lateral pocket
+    /// walls, and interior bosses/islands).
+    pub fn simulate_toolpath_with_keepouts(
+        &mut self,
+        moves: &[ToolpathMove5Ax],
+        tool: &ToolAssemblyEnvelope,
+        finish_keepout_bboxes: &[([f64; 3], [f64; 3])],
+    ) -> TriDexelVerificationReport {
         let initial_vol = self.volume_mm3();
         let mut rapid_hits = 0usize;
         let mut holder_hits = 0usize;
@@ -861,8 +877,8 @@ impl TriDexelStock {
                     .max(1e-12);
                 let ax = [ax_raw[0] / ax_l, ax_raw[1] / ax_l, ax_raw[2] / ax_l];
 
-                // 1. Check finished part gouge along true 5-axis `ax` cylinder if provided
-                if let Some((fmin, fmax)) = finish_part_bbox {
+                // 1. Check finished-part gouge against EVERY keep-out box (floor, walls, islands)
+                for &(fmin, fmax) in finish_keepout_bboxes {
                     let depth = cylinder_aabb_gouge_depth(
                         [px, py, pz],
                         ax,

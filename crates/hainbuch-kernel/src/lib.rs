@@ -3965,6 +3965,20 @@ impl OperationQualityReport {
             warnings,
         }
     }
+
+    /// Updates `tnp_complete` after TNP propagation finishes and keeps the incomplete-TNP warning
+    /// strictly synchronized (no stale false-positive or missed warnings).
+    pub fn set_tnp_complete(&mut self, tnp_complete: bool) {
+        self.tnp_complete = tnp_complete;
+        self.warnings
+            .retain(|w| !w.contains("TNP-Historie unvollständig"));
+        if !tnp_complete {
+            self.warnings.push(format!(
+                "Operation '{}': TNP-Historie unvollständig — Folgefeatures könnten neue Auswahl erfordern.",
+                self.operation
+            ));
+        }
+    }
 }
 
 /// Metrics returned by [`BrepSolid::deep_heal`].

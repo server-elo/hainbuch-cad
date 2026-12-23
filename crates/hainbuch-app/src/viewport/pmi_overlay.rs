@@ -32,17 +32,6 @@ pub struct Pmi3DCallout {
     pub kind: Pmi3DKind,
 }
 
-fn prefers_cylindrical_face(sym: GdtSymbol) -> bool {
-    matches!(
-        sym,
-        GdtSymbol::Circularity
-            | GdtSymbol::Cylindricity
-            | GdtSymbol::Position
-            | GdtSymbol::Concentricity
-            | GdtSymbol::Runout
-    )
-}
-
 /// Extracts an optional `F#<face_id>` tag from a GD&T callout note (e.g. `"F#12"` or `"[F#12] Stirn"`).
 pub fn parse_face_id_from_pmi_note(note: &str) -> Option<u32> {
     let idx = note.find("F#")?;
@@ -64,8 +53,27 @@ pub fn build_3d_pmi_anchors(mesh: &RenderMesh, drw_cfg: &DrawingDocument) -> Vec
     build_3d_pmi_anchors_with_hints(mesh, drw_cfg, &[])
 }
 
-/// Maps all active Datum tags and GD&T callouts onto 3D B-Rep faces of `mesh`, honoring explicit
-/// face bindings from `datum_face_hints` (`(letter, face_id)`) and `F#<id>` tags in `GdtCallout.note`.
+fn overlay_gdt_surface_compatible(sym: GdtSymbol, f: &hainbuch_kernel::FaceInfo) -> bool {
+    match sym {
+        GdtSymbol::Flatness => f.is_planar,
+        GdtSymbol::Circularity
+        | GdtSymbol::Cylindricity
+        | GdtSymbol::Concentricity
+        | GdtSymbol::Runout => !f.is_planar,
+        GdtSymbol::Straightness
+        | GdtSymbol::Parallelism
+        | GdtSymbol::Perpendicularity
+        | GdtSymbol::Angularity
+        | GdtSymbol::Position
+        | GdtSymbol::ProfileLine
+        | GdtSymbol::ProfileSurface => true,
+    }
+}
+
+/// Maps all active Datum tags and GD&T callouts onto verified 3D B-Rep faces of `mesh`, matching
+/// `export_step_ap242_with_pmi_verified`: honors explicit `target_face_id` (validated against any
+/// stored `target_face_signature` and surface compatibility), `datum_face_hints`, and deterministic
+/// semantic feature matching — NEVER using arbitrary round-robin `idx % len` placement.
 pub fn build_3d_pmi_anchors_with_hints(
     mesh: &RenderMesh,
     drw_cfg: &DrawingDocument,
@@ -74,22 +82,8 @@ pub fn build_3d_pmi_anchors_with_hints(
     if mesh.faces.is_empty() {
         return Vec::new();
     }
-    let planar: Vec<usize> = mesh
-        .faces
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.is_planar)
-        .map(|(i, _)| i)
-        .collect();
-    let cyl: Vec<usize> = mesh
-        .faces
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.is_cylindrical)
-        .map(|(i, _)| i)
-        .collect();
 
-    // Estimate characteristic part size for clean leader offset distance
+    // Estimate characteristic part size for clean leader offset distance and signature check
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     for p in &mesh.positions {
@@ -102,29 +96,67 @@ pub fn build_3d_pmi_anchors_with_hints(
     } else {
         50.0
     };
+    let char_len_mm = f64::from(diag);
     let lift = diag * 0.16;
+
+    let largest_planar_idx = || -> Option<usize> {
+        mesh.faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_planar)
+            .max_by(|(_, a), (_, b)| a.area_mm2.total_cmp(&b.area_mm2))
+            .map(|(i, _)| i)
+    };
 
     let mut out = Vec::new();
     let mut seen_datums = std::collections::BTreeSet::new();
+    let mut bound_datum_normals: Vec<[f32; 3]> = Vec::new();
 
-    // 1. Datum features
+    // 1. Datum features (no round-robin fallback!)
     for (idx, dt) in drw_cfg.datum_tags.iter().enumerate() {
         let letter = dt.letter.trim().to_uppercase();
         if letter.is_empty() || !seen_datums.insert(letter.clone()) {
             continue;
         }
-        let hinted_fi = dt
-            .target_face_id
-            .and_then(|fid| mesh.faces.iter().position(|f| f.id == fid))
-            .or_else(|| {
-                datum_face_hints
-                    .iter()
-                    .find(|(lbl, _)| lbl.eq_ignore_ascii_case(&letter))
-                    .and_then(|(_, fid)| mesh.faces.iter().position(|f| f.id == *fid))
-            });
-        let fi = hinted_fi
-            .unwrap_or_else(|| planar.get(idx % planar.len().max(1)).copied().unwrap_or(0));
+        let resolved_fi = if let Some(fid) = dt.target_face_id {
+            mesh.faces.iter().position(|f| f.id == fid).filter(|&i| {
+                dt.target_face_signature
+                    .as_ref()
+                    .is_none_or(|sig| sig.matches_live_face(&mesh.faces[i], char_len_mm))
+            })
+        } else if let Some(fi) = datum_face_hints
+            .iter()
+            .find(|(lbl, _)| lbl.eq_ignore_ascii_case(&letter))
+            .and_then(|(_, fid)| mesh.faces.iter().position(|f| f.id == *fid))
+        {
+            Some(fi)
+        } else if letter == "A" {
+            largest_planar_idx()
+        } else if !bound_datum_normals.is_empty() {
+            mesh.faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    f.is_planar
+                        && bound_datum_normals.iter().all(|bn| {
+                            let dot =
+                                f.normal[0] * bn[0] + f.normal[1] * bn[1] + f.normal[2] * bn[2];
+                            dot.abs() < 0.08
+                        })
+                })
+                .max_by(|(_, a), (_, b)| a.area_mm2.total_cmp(&b.area_mm2))
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+
+        let Some(fi) = resolved_fi else {
+            continue;
+        };
         let f = &mesh.faces[fi];
+        if f.is_planar {
+            bound_datum_normals.push(f.normal);
+        }
         let c = Vec3::from(f.centroid);
         let n = Vec3::from(f.normal).normalize_or_zero();
         let dir = if n.length_squared() > 0.1 { n } else { Vec3::Y };
@@ -137,29 +169,83 @@ pub fn build_3d_pmi_anchors_with_hints(
         });
     }
 
-    // 2. GD&T Feature Control Frames
+    // 2. GD&T Feature Control Frames (strict surface compatibility, zero round-robin!)
     for (idx, g) in drw_cfg.gdt_callouts.iter().enumerate() {
         if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
             continue;
         }
-        let explicit_fi = g
+        let explicit_fid = g
             .target_face_id
-            .or_else(|| parse_face_id_from_pmi_note(&g.note))
-            .and_then(|fid| mesh.faces.iter().position(|f| f.id == fid));
-        let fi = if let Some(explicit_fi) = explicit_fi {
-            explicit_fi
-        } else if prefers_cylindrical_face(g.symbol) && !cyl.is_empty() {
-            cyl[idx % cyl.len()]
-        } else if !planar.is_empty() {
-            planar[idx % planar.len()]
+            .or_else(|| parse_face_id_from_pmi_note(&g.note));
+        let resolved_fi = if let Some(fid) = explicit_fid {
+            mesh.faces.iter().position(|f| f.id == fid).filter(|&i| {
+                let f = &mesh.faces[i];
+                overlay_gdt_surface_compatible(g.symbol, f)
+                    && g.target_face_signature
+                        .as_ref()
+                        .is_none_or(|sig| sig.matches_live_face(f, char_len_mm))
+            })
         } else {
-            0
+            let note_low = g.note.to_ascii_lowercase();
+            let want_internal = note_low.contains("bohrung")
+                || note_low.contains("loch")
+                || note_low.contains("innen")
+                || note_low.contains("bore")
+                || note_low.contains("hole");
+            let want_external = note_low.contains("zapfen")
+                || note_low.contains("welle")
+                || note_low.contains("mantel")
+                || note_low.contains("aussen")
+                || note_low.contains("außen")
+                || note_low.contains("shaft")
+                || note_low.contains("od");
+            let want_planar = matches!(g.symbol, GdtSymbol::Flatness)
+                || note_low.contains("stirn")
+                || note_low.contains("auflage")
+                || note_low.contains("boden")
+                || note_low.contains("plan")
+                || note_low.contains("flaeche")
+                || note_low.contains("fläche");
+            let want_cyl = matches!(
+                g.symbol,
+                GdtSymbol::Circularity
+                    | GdtSymbol::Cylindricity
+                    | GdtSymbol::Concentricity
+                    | GdtSymbol::Runout
+            ) || (matches!(g.symbol, GdtSymbol::Position)
+                && (want_internal || want_external));
+
+            if want_cyl {
+                mesh.faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        f.is_cylindrical
+                            && overlay_gdt_surface_compatible(g.symbol, f)
+                            && (!want_internal || f.is_internal)
+                            && (!want_external || !f.is_internal)
+                    })
+                    .max_by(|(_, a), (_, b)| a.area_mm2.total_cmp(&b.area_mm2))
+                    .map(|(i, _)| i)
+            } else if want_planar {
+                mesh.faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.is_planar && overlay_gdt_surface_compatible(g.symbol, f))
+                    .max_by(|(_, a), (_, b)| a.area_mm2.total_cmp(&b.area_mm2))
+                    .map(|(i, _)| i)
+            } else {
+                None
+            }
+        };
+
+        let Some(fi) = resolved_fi else {
+            continue;
         };
         let f = &mesh.faces[fi];
         let c = Vec3::from(f.centroid);
         let n = Vec3::from(f.normal).normalize_or_zero();
         let base_dir = if n.length_squared() > 0.1 { n } else { Vec3::Y };
-        // Spread multiple callouts slightly laterally so frames stay legible
         let spread = Vec3::new(
             ((idx as f32) * 1.1).sin() * 0.25,
             0.2 + (idx as f32) * 0.12,
@@ -329,6 +415,22 @@ mod tests {
         assert!(
             target_face.is_cylindrical,
             "Cylindricity PMI must anchor to cylindrical face"
+        );
+
+        // Unbindable Cylindricity on a pure planar box must NEVER fall back via round-robin to Face #1!
+        let pure_box = BrepSolid::make_box([30.0, 20.0, 20.0], [0.0; 3]).unwrap();
+        let box_mesh = pure_box.tessellate(0.3, 0.25);
+        let mut bad_cfg = DrawingDocument::default();
+        bad_cfg.gdt_callouts.push(GdtCallout {
+            symbol: GdtSymbol::Cylindricity,
+            tolerance_mm: 0.01,
+            datum: String::new(),
+            note: "Nicht vorhandener Zylinder".into(),
+            ..Default::default()
+        });
+        assert!(
+            build_3d_pmi_anchors(&box_mesh, &bad_cfg).is_empty(),
+            "Unbindable Cylindricity on pure planar box must be omitted rather than round-robin bound"
         );
     }
 }

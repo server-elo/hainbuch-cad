@@ -11832,17 +11832,25 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
                     continue;
                 }
 
-                gp_Pnt2d uv_a = pc_a->Value(0.5 * (pf_a + pl_a));
-                gp_Pnt2d uv_b = pc_b->Value(0.5 * (pf_b + pl_b));
                 BRepAdaptor_Surface sa(fa, Standard_False);
                 BRepAdaptor_Surface sb(fb, Standard_False);
-                gp_Pnt pt_a = sa.Value(uv_a.X(), uv_a.Y());
-                gp_Pnt pt_b = sb.Value(uv_b.X(), uv_b.Y());
-                double gap_mm = pt_a.Distance(pt_b);
-                if (std::isfinite(gap_mm) && gap_mm > 1e-2) {
-                    // Re-project pt_a onto surface B when pcurve parameterizations differ nonlinearly.
-                    Handle(Geom_Surface) gs_b = BRep_Tool::Surface(fb);
-                    if (!gs_b.IsNull()) {
+                Handle(Geom_Surface) gs_b = BRep_Tool::Surface(fb);
+
+                // Sample 5 normalized stations along each interior edge so end-of-edge kinks and
+                // curvature jumps on variable fillets / lofts / freeform patches are never missed.
+                static constexpr double kEdgeFracs[5] = {0.1, 0.3, 0.5, 0.7, 0.9};
+                double edge_max_angle_deg = -1.0;
+                double edge_max_curv_jump = 0.0;
+                bool edge_had_valid_sample = false;
+
+                for (double frac : kEdgeFracs) {
+                    gp_Pnt2d uv_a = pc_a->Value(pf_a + frac * (pl_a - pf_a));
+                    gp_Pnt2d uv_b = pc_b->Value(pf_b + frac * (pl_b - pf_b));
+                    gp_Pnt pt_a = sa.Value(uv_a.X(), uv_a.Y());
+                    gp_Pnt pt_b = sb.Value(uv_b.X(), uv_b.Y());
+                    double gap_mm = pt_a.Distance(pt_b);
+                    if (std::isfinite(gap_mm) && gap_mm > 1e-2 && !gs_b.IsNull()) {
+                        // Re-project pt_a onto surface B when pcurve parameterizations differ nonlinearly.
                         ShapeAnalysis_Surface sas_b(gs_b);
                         gp_Pnt2d proj_uv = sas_b.ValueOfUV(pt_a, 1e-6);
                         gp_Pnt proj_pt = sb.Value(proj_uv.X(), proj_uv.Y());
@@ -11852,51 +11860,62 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
                             gap_mm = proj_gap;
                         }
                     }
-                }
-                if (std::isfinite(gap_mm) && gap_mm > out.max_edge_gap_mm) {
-                    out.max_edge_gap_mm = gap_mm;
-                }
+                    if (std::isfinite(gap_mm) && gap_mm > out.max_edge_gap_mm) {
+                        out.max_edge_gap_mm = gap_mm;
+                    }
 
-                BRepLProp_SLProps pa(sa, uv_a.X(), uv_a.Y(), 2, 1e-6);
-                BRepLProp_SLProps pb(sb, uv_b.X(), uv_b.Y(), 2, 1e-6);
-                if (!pa.IsNormalDefined() || !pb.IsNormalDefined()) {
-                    continue;
-                }
-                gp_Dir na = pa.Normal();
-                gp_Dir nb = pb.Normal();
-                if (fa.Orientation() == TopAbs_REVERSED) {
-                    na.Reverse();
-                }
-                if (fb.Orientation() == TopAbs_REVERSED) {
-                    nb.Reverse();
-                }
-                double cos_a = std::clamp(na.Dot(nb), -1.0, 1.0);
-                double angle_deg = std::acos(cos_a) * RAD_TO_DEG;
-                if (!std::isfinite(angle_deg)) {
-                    continue;
-                }
+                    BRepLProp_SLProps pa(sa, uv_a.X(), uv_a.Y(), 2, 1e-6);
+                    BRepLProp_SLProps pb(sb, uv_b.X(), uv_b.Y(), 2, 1e-6);
+                    if (!pa.IsNormalDefined() || !pb.IsNormalDefined()) {
+                        continue;
+                    }
+                    gp_Dir na = pa.Normal();
+                    gp_Dir nb = pb.Normal();
+                    if (fa.Orientation() == TopAbs_REVERSED) {
+                        na.Reverse();
+                    }
+                    if (fb.Orientation() == TopAbs_REVERSED) {
+                        nb.Reverse();
+                    }
+                    double cos_a = std::clamp(na.Dot(nb), -1.0, 1.0);
+                    double angle_deg = std::acos(cos_a) * RAD_TO_DEG;
+                    if (!std::isfinite(angle_deg)) {
+                        continue;
+                    }
+                    edge_had_valid_sample = true;
+                    if (angle_deg > edge_max_angle_deg) {
+                        edge_max_angle_deg = angle_deg;
+                    }
 
-                double curv_jump = 0.0;
-                if (pa.IsCurvatureDefined() && pb.IsCurvatureDefined()) {
-                    double ha = pa.MeanCurvature();
-                    double hb = pb.MeanCurvature();
-                    if (fa.Orientation() == TopAbs_REVERSED) ha = -ha;
-                    if (fb.Orientation() == TopAbs_REVERSED) hb = -hb;
-                    double ka = pa.GaussianCurvature();
-                    double kb = pb.GaussianCurvature();
-                    if (std::isfinite(ha) && std::isfinite(hb)) {
-                        double h_scale = std::max(std::abs(ha), std::abs(hb));
-                        if (h_scale > 1e-6) {
-                            curv_jump = std::max(curv_jump, std::abs(ha - hb) / h_scale);
+                    if (pa.IsCurvatureDefined() && pb.IsCurvatureDefined()) {
+                        double ha = pa.MeanCurvature();
+                        double hb = pb.MeanCurvature();
+                        if (fa.Orientation() == TopAbs_REVERSED) ha = -ha;
+                        if (fb.Orientation() == TopAbs_REVERSED) hb = -hb;
+                        double ka = pa.GaussianCurvature();
+                        double kb = pb.GaussianCurvature();
+                        if (std::isfinite(ha) && std::isfinite(hb)) {
+                            double h_scale = std::max(std::abs(ha), std::abs(hb));
+                            if (h_scale > 1e-6) {
+                                edge_max_curv_jump =
+                                    std::max(edge_max_curv_jump, std::abs(ha - hb) / h_scale);
+                            }
+                        }
+                        if (std::isfinite(ka) && std::isfinite(kb)) {
+                            double k_scale = std::max(std::abs(ka), std::abs(kb));
+                            if (k_scale > 1e-9) {
+                                edge_max_curv_jump =
+                                    std::max(edge_max_curv_jump, std::abs(ka - kb) / k_scale);
+                            }
                         }
                     }
-                    if (std::isfinite(ka) && std::isfinite(kb)) {
-                        double k_scale = std::max(std::abs(ka), std::abs(kb));
-                        if (k_scale > 1e-9) {
-                            curv_jump = std::max(curv_jump, std::abs(ka - kb) / k_scale);
-                        }
-                    }
                 }
+
+                if (!edge_had_valid_sample) {
+                    continue;
+                }
+                double angle_deg = edge_max_angle_deg;
+                double curv_jump = edge_max_curv_jump;
 
                 out.evaluated_edge_count += 1;
                 if (angle_deg > out.max_normal_angle_deg) {

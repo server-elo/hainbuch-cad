@@ -1689,6 +1689,7 @@ fn val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp() {
         y_mm: 50.0,
         target_face_id: Some(planar_face.id),
         tnp_face_key: Some(planar_tnp.clone()),
+        ..Default::default()
     }];
     cfg_ok.gdt_callouts = vec![
         GdtCallout {
@@ -1698,6 +1699,7 @@ fn val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp() {
             note: "Planflaeche".into(),
             target_face_id: Some(planar_face.id),
             tnp_face_key: Some(planar_tnp.clone()),
+            ..Default::default()
         },
         GdtCallout {
             symbol: GdtSymbol::Cylindricity,
@@ -1706,6 +1708,7 @@ fn val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp() {
             note: "Zylinderflaeche".into(),
             target_face_id: Some(cyl_face.id),
             tnp_face_key: Some(cyl_tnp.clone()),
+            ..Default::default()
         },
     ];
     let drw_ok = generate_drawing(
@@ -1753,6 +1756,7 @@ fn val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp() {
         note: "Wrong planar binding".into(),
         target_face_id: Some(planar_face.id),
         tnp_face_key: Some(planar_tnp.clone()),
+        ..Default::default()
     }];
     let drw_bad_surf = generate_drawing(
         &doc,
@@ -1963,4 +1967,377 @@ fn val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp() {
         fp.surface_kind = SurfaceKind::Cylinder; // live box face #1 is Plane!
     }
     assert!(!mismatch_reg.verify_completeness(6, Some(&bx_out.mesh)));
+}
+
+/// Independent Validation Test 17 (v17.9.0):
+/// - Certified STEP AP242 PMI stale-ID defense: bare numeric `target_face_id` rejected in strict
+///   mode, `VerifiedFaceSignature` accepted, stale renumbered `target_face_id` rejected even in
+///   non-strict mode, `sync_pmi_bindings()` auto-upgrading & pruning stale IDs, and
+///   `export_step_ap242_with_pmi()` returning full `StepPmiExportReport`.
+/// - Precision TNP completeness (`verify_completeness` / `completeness_issues`): rejects missing
+///   `face_fingerprints`, `0.50 mm` centroid drift on a 100 mm part, `15°` normal tilt, and `>5%`
+///   area drift.
+/// - 4-grid FEM local stress-probe GCI verification (`probe_von_mises_mpa`): exact probes pass,
+///   single diverging probe or missing (`None`) probe on Grid 4 fails `fourth_grid_verified`.
+#[test]
+fn val17_v17_9_certified_pmi_signatures_precision_tnp_and_4grid_probe_stress() {
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi, export_step_ap242_with_pmi_verified, generate_drawing,
+        DatumTag, DrawingDocument, GdtCallout, GdtSymbol, StepPmiBindingSource,
+    };
+    use hainbuch_core::fem::{compute_richardson_gci, AdaptiveConvergenceStep, FemMesherKind};
+    use hainbuch_core::{BasePlane, FaceSignature, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    // ------------------------------------------------------------------------
+    // A. Certified STEP AP242 PMI Stale-ID & FaceSignature Defense
+    // ------------------------------------------------------------------------
+    let mut doc = PartDocument::empty("Val17_PmiSignaturePart");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 100.0, 60.0, false);
+    let sid = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: 40.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().expect("block solid");
+    let top_face = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.95)
+        .expect("top face");
+    let bot_face = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] < -0.95)
+        .expect("bottom face");
+    let path = std::env::temp_dir().join(format!("hainbuch_val17_pmi_{}.step", std::process::id()));
+
+    // A1: Bare numeric target_face_id (NO tnp_face_key, NO target_face_signature) -> REJECTED in strict mode!
+    let mut cfg_bare = DrawingDocument::for_part(&doc);
+    cfg_bare.datum_tags = vec![DatumTag {
+        letter: "A".into(),
+        x_mm: 40.0,
+        y_mm: 40.0,
+        target_face_id: Some(top_face.id),
+        tnp_face_key: None,
+        target_face_signature: None,
+    }];
+    let drw_bare = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_bare,
+    );
+    assert!(
+        export_step_ap242_with_pmi_verified(solid, &drw_bare, &path, Some(&out.tnp_registry), true)
+            .is_err(),
+        "Bare numeric face ID without TNP or FaceSignature must fail strict_bindings=true"
+    );
+
+    // A2: Explicit face ID backed by matching FaceSignature -> PASSES strict mode as VerifiedFaceSignature!
+    let mut cfg_sig = cfg_bare.clone();
+    cfg_sig.datum_tags[0].target_face_signature = Some(FaceSignature::from(top_face));
+    cfg_sig.gdt_callouts = vec![GdtCallout {
+        symbol: GdtSymbol::Flatness,
+        tolerance_mm: 0.01,
+        datum: String::new(),
+        note: "Deckflaeche".into(),
+        target_face_id: Some(top_face.id),
+        tnp_face_key: None,
+        target_face_signature: Some(FaceSignature::from(top_face)),
+    }];
+    let drw_sig = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_sig,
+    );
+    let rep_sig =
+        export_step_ap242_with_pmi_verified(solid, &drw_sig, &path, Some(&out.tnp_registry), true)
+            .expect("VerifiedFaceSignature must pass strict mode");
+    assert_eq!(rep_sig.bound_datum_count, 1);
+    assert_eq!(rep_sig.bound_gdt_count, 1);
+    assert_eq!(
+        rep_sig.bindings[0].binding_source,
+        StepPmiBindingSource::VerifiedFaceSignature
+    );
+    assert_eq!(
+        rep_sig.bindings[1].binding_source,
+        StepPmiBindingSource::VerifiedFaceSignature
+    );
+
+    // A3: Stale numeric face ID (target_face_id points to bot_face while signature is top_face!)
+    //     -> REJECTED EVEN IN NON-STRICT MODE and reported by `export_step_ap242_with_pmi`!
+    let mut cfg_stale = cfg_sig.clone();
+    cfg_stale.datum_tags[0].target_face_id = Some(bot_face.id);
+    cfg_stale.gdt_callouts[0].target_face_id = Some(bot_face.id);
+    let drw_stale = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_stale,
+    );
+    let rep_stale = export_step_ap242_with_pmi(solid, &drw_stale, &path)
+        .expect("non-strict wrapper must return full StepPmiExportReport");
+    assert_eq!(rep_stale.bound_datum_count, 0);
+    assert_eq!(rep_stale.bound_gdt_count, 0);
+    assert_eq!(rep_stale.unbound_count, 2);
+    assert!(rep_stale
+        .bindings
+        .iter()
+        .all(|b| b.binding_source == StepPmiBindingSource::Unbound));
+    assert!(rep_stale
+        .warnings
+        .iter()
+        .any(|w| w.contains("veraltete Flächen-ID")));
+
+    // A4: PartDocument::sync_pmi_bindings() upgrades valid bare face ID and clears stale face ID
+    doc.pmi_datums = vec![DatumTag {
+        letter: "A".into(),
+        x_mm: 40.0,
+        y_mm: 40.0,
+        target_face_id: Some(top_face.id),
+        ..Default::default()
+    }];
+    doc.pmi_gdt = vec![GdtCallout {
+        symbol: GdtSymbol::Flatness,
+        tolerance_mm: 0.01,
+        datum: String::new(),
+        note: "Stale".into(),
+        target_face_id: Some(bot_face.id),
+        tnp_face_key: None,
+        target_face_signature: Some(FaceSignature::from(top_face)),
+    }];
+    doc.sync_pmi_bindings(&out.mesh, &out.tnp_registry);
+    assert!(doc.pmi_datums[0].tnp_face_key.is_some());
+    assert!(doc.pmi_datums[0].target_face_signature.is_some());
+    assert_eq!(
+        doc.pmi_gdt[0].target_face_id, None,
+        "sync_pmi_bindings must clear stale numeric face ID"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("pmi.json"));
+
+    // ------------------------------------------------------------------------
+    // B. Precision TNP Completeness (Missing Fingerprints, Precision Centroid, Normal & Area)
+    // ------------------------------------------------------------------------
+    assert!(out
+        .tnp_registry
+        .verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    // B1: Missing geometric fingerprints -> MUST FAIL (no longer silently skipped!)
+    let mut no_fp = out.tnp_registry.clone();
+    no_fp.face_fingerprints.clear();
+    assert!(!no_fp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    // B2: 0.50 mm centroid drift on ~123 mm part exceeds precision tolerance (<= 0.123 mm, cap 0.25 mm) -> MUST FAIL!
+    let mut drift_fp = out.tnp_registry.clone();
+    let k_top = drift_fp.face_id_to_key.get(&top_face.id).cloned().unwrap();
+    drift_fp
+        .face_fingerprints
+        .get_mut(&k_top)
+        .unwrap()
+        .centroid_mm[0] += 0.50;
+    assert!(!drift_fp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    // B3: 15-degree normal tilt -> MUST FAIL!
+    let mut tilt_fp = out.tnp_registry.clone();
+    let ang = 15.0_f64.to_radians();
+    tilt_fp.face_fingerprints.get_mut(&k_top).unwrap().normal = [ang.sin(), ang.cos(), 0.0];
+    assert!(!tilt_fp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    // B4: 10% area mismatch -> MUST FAIL!
+    let mut area_fp = out.tnp_registry.clone();
+    area_fp.face_fingerprints.get_mut(&k_top).unwrap().area_mm2 *= 1.10;
+    assert!(!area_fp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    // ------------------------------------------------------------------------
+    // C. 4-Grid FEM Verification with Local 3D Stress Probes (`probe_von_mises_mpa`)
+    // ------------------------------------------------------------------------
+    let mk_probe = |res: usize, h: f64, u: f64, e: f64, p1: Option<f64>, p2: Option<f64>| {
+        AdaptiveConvergenceStep {
+            grid_resolution: res,
+            num_elements: res * res * res,
+            num_dofs: (res + 1).pow(3) * 3,
+            characteristic_h_mm: Some(h),
+            max_displacement_mm: u,
+            strain_energy_mj: e,
+            max_von_mises_mpa: 120.0 - 0.5 * h * h,
+            probe_von_mises_mpa: vec![p1, p2],
+            disp_delta_pct: None,
+            energy_delta_pct: None,
+            stress_delta_pct: None,
+            equilibrium_error_rel: 1e-9,
+            elapsed_ms: 1.0,
+        }
+    };
+    let steps_ok = vec![
+        mk_probe(
+            4,
+            4.0,
+            1.0 - 0.01 * 16.0,
+            10.0 - 0.1 * 16.0,
+            Some(80.0 - 0.4 * 16.0),
+            Some(50.0 - 0.2 * 16.0),
+        ),
+        mk_probe(
+            8,
+            2.0,
+            1.0 - 0.01 * 4.0,
+            10.0 - 0.1 * 4.0,
+            Some(80.0 - 0.4 * 4.0),
+            Some(50.0 - 0.2 * 4.0),
+        ),
+        mk_probe(
+            16,
+            1.0,
+            1.0 - 0.01 * 1.0,
+            10.0 - 0.1 * 1.0,
+            Some(80.0 - 0.4 * 1.0),
+            Some(50.0 - 0.2 * 1.0),
+        ),
+        mk_probe(
+            32,
+            0.5,
+            1.0 - 0.01 * 0.25,
+            10.0 - 0.1 * 0.25,
+            Some(80.0 - 0.4 * 0.25),
+            Some(50.0 - 0.2 * 0.25),
+        ),
+    ];
+    let g_ok = compute_richardson_gci(&steps_ok, FemMesherKind::ConformalTet10Gmsh).unwrap();
+    assert_eq!(g_ok.fourth_grid_probe_stress_verified, Some(true));
+    assert_eq!(g_ok.fourth_grid_verified, Some(true));
+    assert!(g_ok.gci_probe_stress_fine_pct.unwrap() < 1.0);
+    assert!(g_ok.fourth_grid_stress_relative_error_pct.unwrap() < 0.5);
+
+    // C2: Probe #2 diverges on Grid 4 while u, E, and Probe #1 remain exact -> MUST FAIL!
+    let mut steps_p2_bad = steps_ok.clone();
+    steps_p2_bad[3].probe_von_mises_mpa[1] = Some(47.0);
+    let g_p2_bad =
+        compute_richardson_gci(&steps_p2_bad, FemMesherKind::ConformalTet10Gmsh).unwrap();
+    assert_eq!(g_p2_bad.fourth_grid_probe_stress_verified, Some(false));
+    assert_eq!(g_p2_bad.fourth_grid_verified, Some(false));
+
+    // C3: Probe #2 missing (`None`) on Grid 4 -> MUST FAIL!
+    let mut steps_p2_none = steps_ok;
+    steps_p2_none[3].probe_von_mises_mpa[1] = None;
+    let g_p2_none =
+        compute_richardson_gci(&steps_p2_none, FemMesherKind::ConformalTet10Gmsh).unwrap();
+    assert_eq!(g_p2_none.fourth_grid_probe_stress_verified, Some(false));
+    assert_eq!(g_p2_none.fourth_grid_verified, Some(false));
+
+    // ------------------------------------------------------------------------
+    // D. Chamfer real TNP completeness (no false warning) & CAM multi-wall Tri-Dexel gouge guard
+    // ------------------------------------------------------------------------
+    let mut ch_doc = PartDocument::empty("Val17_ChamferTnpQuality");
+    let mut sk_c = Sketch2D::new();
+    sk_c.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+    let sid_c = ch_doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_c,
+        },
+    );
+    ch_doc.push_feature(
+        "Box",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid_c,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    ch_doc.push_feature(
+        "Fase1",
+        FeatureKind::Chamfer {
+            edge_ids: vec![1],
+            edge_signatures: Vec::new(),
+            distance_mm: 1.5,
+        },
+    );
+    let ch_out = ch_doc.rebuild(0.3);
+    assert!(!ch_out.has_errors(), "{:?}", ch_out.diagnostics);
+    let ch_q = ch_out
+        .last_operation_quality
+        .as_ref()
+        .expect("chamfer OperationQualityReport");
+    assert!(
+        ch_q.tnp_complete,
+        "Valid Chamfer must report real tnp_complete=true (not hardcoded false): {ch_q:?}"
+    );
+    assert!(
+        ch_q.warnings
+            .iter()
+            .all(|w| !w.contains("TNP-Historie unvollständig")),
+        "Valid Chamfer must not emit stale TNP warning: {:?}",
+        ch_q.warnings
+    );
+
+    // CAM multi-keepout Tri-Dexel wall gouge check (cutter gouges lateral wall while staying above floor)
+    use hainbuch_core::cam_advanced::{ToolAssemblyEnvelope, ToolpathMove5Ax, TriDexelStock};
+    let mut stock = TriDexelStock::new_box([0.0, 0.0, 0.0], [60.0, 60.0, 20.0], 2.0);
+    let env = ToolAssemblyEnvelope {
+        cutter_radius_mm: 5.0,
+        flute_length_mm: 15.0,
+        shank_radius_mm: 5.0,
+        shank_length_mm: 20.0,
+        holder_radius_mm: 15.0,
+        holder_length_mm: 30.0,
+    };
+    let floor_keepout = ([0.0, 0.0, 0.0], [60.0, 60.0, 9.85]);
+    let left_wall_keepout = ([0.0, 0.0, 10.0], [10.0, 60.0, 20.0]);
+    let gouging_moves = vec![
+        ToolpathMove5Ax {
+            x: 20.0,
+            y: 30.0,
+            z: 12.0,
+            axis: [0.0, 0.0, 1.0],
+            rapid: false,
+            feed_mm_min: 800.0,
+        },
+        ToolpathMove5Ax {
+            x: 11.0, // cutter radius 5 mm reaches x=6.0 -> 4 mm gouge into left wall [0..10]!
+            y: 30.0,
+            z: 12.0,
+            axis: [0.0, 0.0, 1.0],
+            rapid: false,
+            feed_mm_min: 800.0,
+        },
+    ];
+    let cam_rep = stock.simulate_toolpath_with_keepouts(
+        &gouging_moves,
+        &env,
+        &[floor_keepout, left_wall_keepout],
+    );
+    assert!(
+        cam_rep.finish_part_gouges > 0
+            && cam_rep.max_gouge_depth_mm > 2.0
+            && !cam_rep.safe_for_simulation,
+        "Multi-keepout Tri-Dexel must catch lateral pocket-wall gouge: {cam_rep:?}"
+    );
 }

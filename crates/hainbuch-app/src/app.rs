@@ -2747,32 +2747,54 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::ExportStepAp242 => {
-                if let (Some(solid), Some(p)) = (
-                    &self.ctrl.solid,
-                    rfd::FileDialog::new()
+                if self.ctrl.solid.is_some() {
+                    if let Some(p) = rfd::FileDialog::new()
                         .set_file_name(format!("{}_ap242.step", self.ctrl.doc.name))
                         .add_filter("STEP AP242 + PMI", &["step", "stp"])
-                        .save_file(),
-                ) {
-                    self.workspaces.drawing.drawing_cfg.datum_tags =
-                        self.ctrl.doc.pmi_datums.clone();
-                    self.workspaces.drawing.drawing_cfg.gdt_callouts =
-                        self.ctrl.doc.pmi_gdt.clone();
-                    let drw = hainbuch_core::drawing::generate_drawing(
-                        &self.ctrl.doc,
-                        solid,
-                        &self.ctrl.mesh,
-                        &self.ctrl.mass_props,
-                        self.ctrl.mass_grams,
-                        &self.workspaces.drawing.drawing_cfg,
-                    );
-                    match hainbuch_core::drawing::export_step_ap242_with_pmi(solid, &drw, &p) {
-                        Ok(()) => {
-                            self.status_toast =
-                                format!("STEP AP242 + PMI exportiert: {}", p.display())
-                        }
-                        Err(e) => {
-                            self.status_toast = format!("STEP-AP242-Export fehlgeschlagen: {e}")
+                        .save_file()
+                    {
+                        self.ctrl
+                            .doc
+                            .sync_pmi_bindings(&self.ctrl.mesh, &self.ctrl.tnp_registry);
+                        self.workspaces.drawing.drawing_cfg.datum_tags =
+                            self.ctrl.doc.pmi_datums.clone();
+                        self.workspaces.drawing.drawing_cfg.gdt_callouts =
+                            self.ctrl.doc.pmi_gdt.clone();
+                        if let Some(ref solid) = self.ctrl.solid {
+                            let drw = hainbuch_core::drawing::generate_drawing(
+                                &self.ctrl.doc,
+                                solid,
+                                &self.ctrl.mesh,
+                                &self.ctrl.mass_props,
+                                self.ctrl.mass_grams,
+                                &self.workspaces.drawing.drawing_cfg,
+                            );
+                            match hainbuch_core::drawing::export_step_ap242_with_pmi_verified(
+                                solid,
+                                &drw,
+                                &p,
+                                Some(&self.ctrl.tnp_registry),
+                                false,
+                            ) {
+                                Ok(rep) => {
+                                    let warn_suffix = if rep.unbound_count > 0 {
+                                        format!(" [!] {} ungebunden", rep.unbound_count)
+                                    } else {
+                                        String::new()
+                                    };
+                                    self.status_toast = format!(
+                                        "STEP AP242 + PMI exportiert ({} Bezüge, {} GD&T gebunden{}): {}",
+                                        rep.bound_datum_count,
+                                        rep.bound_gdt_count,
+                                        warn_suffix,
+                                        p.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_toast =
+                                        format!("STEP-AP242-Export fehlgeschlagen: {e}")
+                                }
+                            }
                         }
                     }
                 }
@@ -8493,6 +8515,14 @@ mod tests {
         let ctx = egui::Context::default();
 
         // 1. Single source of truth for 3D MBD / GD&T across PartDocument, DimXpert, Drawing & 3D PMI
+        let planar_fid = app
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar)
+            .expect("flange planar face")
+            .id;
         app.ctrl.push_undo_labeled("PMI Bezug A + Ebenheit");
         app.ctrl.doc.pmi_datums.push(DatumTag {
             letter: "A".into(),
@@ -8504,7 +8534,7 @@ mod tests {
             symbol: GdtSymbol::Flatness,
             tolerance_mm: 0.02,
             datum: "A".into(),
-            note: "F#1 Planflaeche".into(),
+            note: format!("F#{planar_fid} Planflaeche"),
             ..Default::default()
         });
         app.sync_pmi_from_part_to_drawing();

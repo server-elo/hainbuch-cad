@@ -29,10 +29,23 @@ impl FloatingOriginFrame {
     }
 
     /// Projects a `f64` world-space point into clip space via the shifted floating-origin matrix.
-    #[cfg(test)]
     pub fn project_world_f64(&self, world_mm: [f64; 3]) -> glam::Vec4 {
         let p = self.shift_point_f64(world_mm);
         self.view_proj_rel * glam::Vec4::new(p.x, p.y, p.z, 1.0)
+    }
+
+    /// Computes a camera-relative `(origin_rel, dir)` ray from normalized viewport coordinates
+    /// `(u, v) in [0, 1]^2` directly in floating-origin space (`origin_shift_mm` subtracted) so
+    /// picking remains free of `f32` cancellation jitter even beyond `100,000 mm`.
+    pub fn screen_ray_rel(&self, u: f32, v: f32) -> (Vec3, Vec3) {
+        let ndc_x = 2.0 * u - 1.0;
+        let ndc_y = 1.0 - 2.0 * v;
+        let inv_vp = self.view_proj_rel.inverse();
+        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = near_h.truncate() / near_h.w;
+        let far = far_h.truncate() / far_h.w;
+        (near, (far - near).normalize_or_zero())
     }
 }
 

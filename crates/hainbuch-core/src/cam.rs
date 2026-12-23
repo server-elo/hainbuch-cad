@@ -1873,16 +1873,72 @@ pub fn generate_cam_program(
                 [stock_max[0], -stock_min[2], stock_max[1]],
                 dexel_pitch,
             );
-            // Solid finished-part keep-out zone below the pocket/top floor in CAM (X, -Z, Y) frame.
-            let finish_floor_z = z_bot - 0.15;
-            let finish_part_bbox = if finish_floor_z > mp.bbox_min[1] + 0.1 {
-                Some((
+            // Multi-region finished-part keep-out zones in CAM (X, -Z, Y) frame:
+            // (1) pocket floor slab below `z_bot`, (2) all 4 lateral pocket walls above `z_bot`,
+            // and (3) any elevated interior islands/bosses protruding inside the pocket footprint!
+            let wall_margin = 0.15;
+            let mut finish_keepouts: Vec<([f64; 3], [f64; 3])> = Vec::new();
+            let finish_floor_z = z_bot - wall_margin;
+            if finish_floor_z > mp.bbox_min[1] + 0.1 {
+                finish_keepouts.push((
                     [mp.bbox_min[0], -mp.bbox_max[2], mp.bbox_min[1]],
                     [mp.bbox_max[0], -mp.bbox_min[2], finish_floor_z],
-                ))
-            } else {
-                None
-            };
+                ));
+            }
+            if pocket_floor.is_some() {
+                let part_min_x = mp.bbox_min[0];
+                let part_max_x = mp.bbox_max[0];
+                let part_min_y = -mp.bbox_max[2];
+                let part_max_y = -mp.bbox_min[2];
+                let wall_top_z = mp.bbox_max[1];
+                if wall_top_z > z_bot + 0.25 {
+                    if px0 - wall_margin > part_min_x + 0.2 {
+                        finish_keepouts.push((
+                            [part_min_x, part_min_y, z_bot],
+                            [px0 - wall_margin, part_max_y, wall_top_z],
+                        ));
+                    }
+                    if part_max_x > px1 + wall_margin + 0.2 {
+                        finish_keepouts.push((
+                            [px1 + wall_margin, part_min_y, z_bot],
+                            [part_max_x, part_max_y, wall_top_z],
+                        ));
+                    }
+                    if py0 - wall_margin > part_min_y + 0.2 {
+                        finish_keepouts.push((
+                            [px0 - wall_margin, part_min_y, z_bot],
+                            [px1 + wall_margin, py0 - wall_margin, wall_top_z],
+                        ));
+                    }
+                    if part_max_y > py1 + wall_margin + 0.2 {
+                        finish_keepouts.push((
+                            [px0 - wall_margin, py1 + wall_margin, z_bot],
+                            [px1 + wall_margin, part_max_y, wall_top_z],
+                        ));
+                    }
+                    // Elevated interior bosses / islands inside the pocket XY footprint
+                    for f in &mesh.faces {
+                        if f.is_planar && f.normal[1] > 0.95 && (f.centroid[1] as f64) > z_bot + 0.5
+                        {
+                            let ix0 = (f.bbox_min[0] as f64) + wall_margin;
+                            let ix1 = (f.bbox_max[0] as f64) - wall_margin;
+                            let iy0 = -(f.bbox_max[2] as f64) + wall_margin;
+                            let iy1 = -(f.bbox_min[2] as f64) - wall_margin;
+                            let iz1 = (f.centroid[1] as f64) - wall_margin;
+                            if ix1 > ix0 + 0.2
+                                && iy1 > iy0 + 0.2
+                                && iz1 > z_bot + 0.2
+                                && ix0 > px0 + 0.2
+                                && ix1 < px1 - 0.2
+                                && iy0 > py0 + 0.2
+                                && iy1 < py1 - 0.2
+                            {
+                                finish_keepouts.push(([ix0, iy0, z_bot], [ix1, iy1, iz1]));
+                            }
+                        }
+                    }
+                }
+            }
             let env_rough = ToolAssemblyEnvelope {
                 cutter_radius_mm: 0.5 * t_rough.diameter_mm,
                 flute_length_mm: t_rough.flute_length_mm,
@@ -1891,7 +1947,8 @@ pub fn generate_cam_program(
                 holder_radius_mm: 0.5 * t_rough.holder_diameter_mm,
                 holder_length_mm: 40.0,
             };
-            let mut rep = stock.simulate_toolpath(&rough_moves, &env_rough, finish_part_bbox);
+            let mut rep =
+                stock.simulate_toolpath_with_keepouts(&rough_moves, &env_rough, &finish_keepouts);
             if let Some(ref rest_moves) = rest_moves_opt {
                 let env_fin = ToolAssemblyEnvelope {
                     cutter_radius_mm: 0.5 * t_fin.diameter_mm,
@@ -1901,7 +1958,8 @@ pub fn generate_cam_program(
                     holder_radius_mm: 0.5 * t_fin.holder_diameter_mm,
                     holder_length_mm: 40.0,
                 };
-                let rest_rep = stock.simulate_toolpath(rest_moves, &env_fin, finish_part_bbox);
+                let rest_rep =
+                    stock.simulate_toolpath_with_keepouts(rest_moves, &env_fin, &finish_keepouts);
                 rep.remaining_volume_mm3 = rest_rep.remaining_volume_mm3;
                 rep.removed_volume_mm3 =
                     (rep.initial_volume_mm3 - rep.remaining_volume_mm3).max(0.0);

@@ -545,7 +545,11 @@ fn ensure_not_symlink(p: &std::path::Path) -> Result<(), String> {
 pub enum StepPmiBindingSource {
     /// Bound deterministically via a persistent [`crate::tnp::TnpFaceKey`] (`ExactOne`).
     ExplicitTnp,
-    /// Bound via an explicit 1-based B-Rep `target_face_id` (or `F#<id>` tag) validated for surface compatibility.
+    /// Bound via an explicit 1-based B-Rep `target_face_id` verified against a stored geometric
+    /// [`crate::FaceSignature`] (surface type, normal, centroid, area, radius).
+    VerifiedFaceSignature,
+    /// Bound in non-strict compat mode via a bare numeric `target_face_id` / `F#<id>` without
+    /// TNP key or geometric signature (rejected in `strict_bindings = true` mode).
     ExplicitFaceId,
     /// Bound in legacy non-strict mode via deterministic geometric/semantic feature matching (never round-robin).
     SemanticMatch,
@@ -670,6 +674,25 @@ pub fn export_step_ap242_with_pmi_verified(
     }
 
     let mesh = solid.tessellate(0.4, 0.35);
+    let char_len_mm = {
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for f in &mesh.faces {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(f64::from(f.bbox_min[k]));
+                bmax[k] = bmax[k].max(f64::from(f.bbox_max[k]));
+            }
+        }
+        if bmin[0].is_finite() && bmax[0].is_finite() {
+            ((bmax[0] - bmin[0]).powi(2)
+                + (bmax[1] - bmin[1]).powi(2)
+                + (bmax[2] - bmin[2]).powi(2))
+            .sqrt()
+            .max(1.0)
+        } else {
+            100.0
+        }
+    };
     let face_by_id = |fid: u32| -> Option<&hainbuch_kernel::FaceInfo> {
         mesh.faces.iter().find(|f| f.id == fid)
     };
@@ -718,12 +741,33 @@ pub fn export_step_ap242_with_pmi_verified(
                 ));
             }
         } else if let Some(fid) = dt.target_face_id {
-            if face_by_id(fid).is_some() {
-                resolved = Some((
-                    fid,
-                    StepPmiBindingSource::ExplicitFaceId,
-                    format!("Explizite Flächen-ID F#{fid}"),
-                ));
+            if let Some(f) = face_by_id(fid) {
+                if let Some(ref sig) = dt.target_face_signature {
+                    if sig.matches_live_face(f, char_len_mm) {
+                        resolved = Some((
+                            fid,
+                            StepPmiBindingSource::VerifiedFaceSignature,
+                            format!("Signaturverifizierte Flächen-ID F#{fid}"),
+                        ));
+                    } else {
+                        report.warnings.push(format!(
+                            "Datum '{letter}': veraltete Flächen-ID F#{fid} passt nicht mehr zur gespeicherten Geometriesignatur — abgelehnt."
+                        ));
+                    }
+                } else if strict_bindings {
+                    report.warnings.push(format!(
+                        "Datum '{letter}': nackte numerische Flächen-ID F#{fid} ohne TNP-Schlüssel oder Geometriesignatur im strikten Modus abgelehnt (kann nach Modelländerungen veralten)."
+                    ));
+                } else {
+                    report.warnings.push(format!(
+                        "Datum '{letter}': ungesicherte numerische Flächen-ID F#{fid} ohne TNP/Signatur verwendet (empfohlen: TNP-Bindung)."
+                    ));
+                    resolved = Some((
+                        fid,
+                        StepPmiBindingSource::ExplicitFaceId,
+                        format!("Explizite Flächen-ID F#{fid} (ohne TNP/Signatur)"),
+                    ));
+                }
             } else {
                 report.warnings.push(format!(
                     "Datum '{letter}': ungültige Flächen-ID F#{fid} (außerhalb 1..={}).",
@@ -833,19 +877,42 @@ pub fn export_step_ap242_with_pmi_verified(
                         ));
                     }
                 }
+            } else {
+                report.warnings.push(format!(
+                    "GD&T {label}: TNP-Referenz angegeben, aber kein TnpRegistry übergeben."
+                ));
             }
         } else if let Some(fid) = g.target_face_id.or(explicit_note_fid) {
             if let Some(f) = face_by_id(fid) {
-                if gdt_surface_compatible(g.symbol, f) {
-                    resolved = Some((
-                        f.id,
-                        StepPmiBindingSource::ExplicitFaceId,
-                        format!("Explizite Flächen-ID F#{fid}"),
-                    ));
-                } else {
+                if !gdt_surface_compatible(g.symbol, f) {
                     report.warnings.push(format!(
                         "GD&T {label}: explizite Fläche F#{fid} ({:?}) ist geometrisch inkompatibel mit {:?} — abgelehnt.",
                         f.surface_type, g.symbol
+                    ));
+                } else if let Some(ref sig) = g.target_face_signature {
+                    if sig.matches_live_face(f, char_len_mm) {
+                        resolved = Some((
+                            f.id,
+                            StepPmiBindingSource::VerifiedFaceSignature,
+                            format!("Signaturverifizierte Flächen-ID F#{fid}"),
+                        ));
+                    } else {
+                        report.warnings.push(format!(
+                            "GD&T {label}: veraltete Flächen-ID F#{fid} passt nicht mehr zur gespeicherten Geometriesignatur — abgelehnt."
+                        ));
+                    }
+                } else if strict_bindings {
+                    report.warnings.push(format!(
+                        "GD&T {label}: nackte numerische Flächen-ID F#{fid} ohne TNP-Schlüssel oder Geometriesignatur im strikten Modus abgelehnt (kann nach Modelländerungen veralten)."
+                    ));
+                } else {
+                    report.warnings.push(format!(
+                        "GD&T {label}: ungesicherte numerische Flächen-ID F#{fid} ohne TNP/Signatur verwendet (empfohlen: TNP-Bindung)."
+                    ));
+                    resolved = Some((
+                        f.id,
+                        StepPmiBindingSource::ExplicitFaceId,
+                        format!("Explizite Flächen-ID F#{fid} (ohne TNP/Signatur)"),
                     ));
                 }
             } else {
@@ -1139,18 +1206,20 @@ pub fn export_step_ap242_with_pmi_verified(
     Ok(report)
 }
 
-/// Convenience wrapper around [`export_step_ap242_with_pmi_verified`] in non-strict legacy mode
-/// (never attaches unbound or surface-incompatible callouts to arbitrary faces).
+/// Convenience wrapper around [`export_step_ap242_with_pmi_verified`] in non-strict compat mode
+/// that preserves and returns the full [`StepPmiExportReport`] (never discarding provenance or
+/// unbound/stale-ID warnings).
 pub fn export_step_ap242_with_pmi(
     solid: &BrepSolid,
     drw: &DrawingOutput,
     path: &std::path::Path,
-) -> Result<(), String> {
-    export_step_ap242_with_pmi_verified(solid, drw, path, None, false).map(|_| ())
+) -> Result<StepPmiExportReport, String> {
+    export_step_ap242_with_pmi_verified(solid, drw, path, None, false)
 }
 
 /// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet,
-/// optionally bound directly to a 3D B-Rep face and/or persistent TNP face key for STEP AP242 PMI.
+/// optionally bound directly to a 3D B-Rep face, persistent TNP face key, and geometric signature
+/// for verified STEP AP242 PMI export.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DatumTag {
     pub letter: String,
@@ -1160,6 +1229,8 @@ pub struct DatumTag {
     pub target_face_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_signature: Option<crate::FaceSignature>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1172,6 +1243,8 @@ pub struct GdtCallout {
     pub target_face_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_signature: Option<crate::FaceSignature>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

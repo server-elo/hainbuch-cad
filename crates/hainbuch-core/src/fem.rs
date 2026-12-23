@@ -4448,9 +4448,76 @@ pub fn run_fem_analysis_with_tnp(
     let mut vertex_displacements = Vec::with_capacity(mesh.positions.len());
     let mut fallback_vertex_count = 0usize;
     for &[vx, vy, vz] in &mesh.positions {
-        let gx = (((vx as f64 - bmin[0]) / hx).round() as isize).clamp(0, nx as isize) as usize;
-        let gy = (((vy as f64 - bmin[1]) / hy).round() as isize).clamp(0, ny as isize) as usize;
-        let gz = (((vz as f64 - bmin[2]) / hz).round() as isize).clamp(0, nz as isize) as usize;
+        // Exact trilinear Hex8 cell interpolation when all 8 cell corners are present in the active
+        // 3D FEM volume mesh (ensures interior 3D probes & surface points interpolate smoothly
+        // without nearest-node step jumps across refinements).
+        let fx = (vx as f64 - bmin[0]) / hx;
+        let fy = (vy as f64 - bmin[1]) / hy;
+        let fz = (vz as f64 - bmin[2]) / hz;
+        let mut trilinear_sample: Option<(f64, [f64; 3])> = None;
+        if nx > 0 && ny > 0 && nz > 0 && fx.is_finite() && fy.is_finite() && fz.is_finite() {
+            let ix = (fx.floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let iy = (fy.floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+            let iz = (fz.floor() as isize).clamp(0, (nz - 1) as isize) as usize;
+            let tx = (fx - ix as f64).clamp(0.0, 1.0);
+            let ty = (fy - iy as f64).clamp(0.0, 1.0);
+            let tz = (fz - iz as f64).clamp(0.0, 1.0);
+            let mut corners = [0usize; 8];
+            let mut all_present = true;
+            for dz in 0..=1usize {
+                for dy in 0..=1usize {
+                    for dx in 0..=1usize {
+                        if let Some(&nid) = node_map.get(&(ix + dx, iy + dy, iz + dz)) {
+                            corners[(dz << 2) | (dy << 1) | dx] = nid;
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if !all_present {
+                        break;
+                    }
+                }
+                if !all_present {
+                    break;
+                }
+            }
+            if all_present {
+                let wx = [1.0 - tx, tx];
+                let wy = [1.0 - ty, ty];
+                let wz = [1.0 - tz, tz];
+                let mut vm_interp = 0.0_f64;
+                let mut disp_interp = [0.0_f64; 3];
+                for dz in 0..=1usize {
+                    for dy in 0..=1usize {
+                        for dx in 0..=1usize {
+                            let w = wx[dx] * wy[dy] * wz[dz];
+                            let nid = corners[(dz << 2) | (dy << 1) | dx];
+                            vm_interp += w * node_vm[nid];
+                            disp_interp[0] += w * u[3 * nid];
+                            disp_interp[1] += w * u[3 * nid + 1];
+                            disp_interp[2] += w * u[3 * nid + 2];
+                        }
+                    }
+                }
+                if vm_interp.is_finite() && disp_interp.iter().all(|v| v.is_finite()) {
+                    trilinear_sample = Some((vm_interp, disp_interp));
+                }
+            }
+        }
+        if let Some((vm_interp, disp_interp)) = trilinear_sample {
+            vertex_von_mises_mpa.push(vm_interp as f32);
+            vertex_displacements.push([
+                disp_interp[0] as f32,
+                disp_interp[1] as f32,
+                disp_interp[2] as f32,
+            ]);
+            continue;
+        }
+
+        let gx = (fx.round() as isize).clamp(0, nx as isize) as usize;
+        let gy = (fy.round() as isize).clamp(0, ny as isize) as usize;
+        let gz = (fz.round() as isize).clamp(0, nz as isize) as usize;
 
         let chosen_nid = if let Some(&nid) = node_map.get(&(gx, gy, gz)) {
             nid
@@ -4994,6 +5061,20 @@ pub struct DiscretizationEstimate {
     /// Richardson extrapolation computed from the preceding 3 coarser grids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fourth_grid_energy_relative_error_pct: Option<f64>,
+    /// Worst-case fine-grid Richardson GCI (%) across all requested 3D local von Mises stress probes
+    /// (`probe_von_mises_mpa`), when present and finite across the 3 finest grids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gci_probe_stress_fine_pct: Option<f64>,
+    /// Worst-case relative discrepancy (%) between the independent 4th grid local stress
+    /// (`probe_von_mises_mpa` when configured, otherwise non-singular `max_von_mises_mpa`) and
+    /// its 3-grid Richardson extrapolation from the 3 coarser grids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourth_grid_stress_relative_error_pct: Option<f64>,
+    /// Independent 4-grid verification verdict across all configured 3D local von Mises stress
+    /// probes (`None` when no 3D stress probes are configured; `Some(true)` only when every probe
+    /// is finite and lands strictly inside its exact 3-grid Richardson GCI band).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourth_grid_probe_stress_verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5402,16 +5483,55 @@ pub fn compute_richardson_gci(
     let asymptotic_range_verified = q_u.status == GciConvergenceStatus::AsymptoticMonotonic
         && q_e.status == GciConvergenceStatus::AsymptoticMonotonic;
 
+    // Evaluate 3-grid Richardson GCI across any requested 3D local von Mises stress probes.
+    let n_probes = s3.probe_von_mises_mpa.len();
+    let gci_probe_stress_fine_pct: Option<f64> = if n_probes > 0 {
+        let mut worst_gci = 0.0_f64;
+        let mut all_valid = true;
+        for k in 0..n_probes {
+            match (
+                s1.probe_von_mises_mpa.get(k).copied().flatten(),
+                s2.probe_von_mises_mpa.get(k).copied().flatten(),
+                s3.probe_von_mises_mpa.get(k).copied().flatten(),
+            ) {
+                (Some(p1), Some(p2), Some(p3))
+                    if p1.is_finite() && p2.is_finite() && p3.is_finite() =>
+                {
+                    let qp = evaluate_quantity_gci(p1, p2, p3, r12, r23, formal_p);
+                    if qp.gci_fine_pct.is_finite() {
+                        worst_gci = worst_gci.max(qp.gci_fine_pct);
+                    } else {
+                        all_valid = false;
+                    }
+                }
+                _ => {
+                    all_valid = false;
+                }
+            }
+        }
+        if all_valid {
+            Some(worst_gci)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Non-circular independent 4-grid verification when >= 4 refined levels exist:
     // predict limit from the 3 coarser grids ONLY, then require the 4th finest grid to land
-    // STRICTLY inside the predicted 3-grid GCI band AND closer to (not regressing from) the
-    // extrapolated limit for BOTH displacement AND strain energy (no `||` bypass, no 1.5% floor).
+    // STRICTLY inside the predicted 3-grid GCI band AND strictly closer to (not regressing or
+    // stagnating from) the extrapolated limit for displacement, strain energy, AND every
+    // configured 3D local von Mises stress probe (no `||` bypass, no 1.5% floor).
     let (
         fourth_grid_verified,
         fourth_grid_relative_error_pct,
         fourth_grid_energy_relative_error_pct,
+        fourth_grid_stress_relative_error_pct,
+        fourth_grid_probe_stress_verified,
     ) = if steps.len() >= 4 {
         if let Some(pred3) = compute_richardson_gci(&steps[..steps.len() - 1], mesher) {
+            let s0 = &steps[steps.len() - 4];
             let u4 = s3.max_displacement_mm;
             let u3 = s2.max_displacement_mm;
             let u_ext = pred3.extrapolated_displacement_mm;
@@ -5432,6 +5552,86 @@ pub fn compute_richardson_gci(
                 let closer_e = (e4 - e_ext).abs() < (e3 - e_ext).abs();
                 let within_band_e = err4_e_pct <= pred3.gci_energy_fine_pct.max(1e-6);
 
+                // Local 3D stress probe 4-grid check (strict when probes are configured) or
+                // transparent peak-stress 4-grid discrepancy measurement when no probes exist.
+                let (probe_ok_opt, stress_err_opt) = if n_probes > 0 {
+                    let mut all_probes_ok = true;
+                    let mut worst_err_pct = 0.0_f64;
+                    let mut any_err = false;
+                    for k in 0..n_probes {
+                        match (
+                            s0.probe_von_mises_mpa.get(k).copied().flatten(),
+                            s1.probe_von_mises_mpa.get(k).copied().flatten(),
+                            s2.probe_von_mises_mpa.get(k).copied().flatten(),
+                            s3.probe_von_mises_mpa.get(k).copied().flatten(),
+                        ) {
+                            (Some(p1), Some(p2), Some(p3), Some(p4))
+                                if [p1, p2, p3, p4].iter().all(|v| v.is_finite()) =>
+                            {
+                                let qp_coarse = evaluate_quantity_gci(
+                                    p1, p2, p3, pred3.r12, pred3.r23, formal_p,
+                                );
+                                let qp_fine = evaluate_quantity_gci(p2, p3, p4, r12, r23, formal_p);
+                                let p_ext = qp_coarse.extrapolated;
+                                let scale_p = p4.abs().max(p_ext.abs()).max(1e-6);
+                                let err4_p_pct = ((p4 - p_ext).abs() / scale_p) * 100.0;
+                                if err4_p_pct.is_finite() {
+                                    worst_err_pct = worst_err_pct.max(err4_p_pct);
+                                    any_err = true;
+                                }
+                                let p_mono_coarse = matches!(
+                                    qp_coarse.status,
+                                    GciConvergenceStatus::AsymptoticMonotonic
+                                        | GciConvergenceStatus::NonAsymptoticMonotonic
+                                );
+                                let p_mono_fine = matches!(
+                                    qp_fine.status,
+                                    GciConvergenceStatus::AsymptoticMonotonic
+                                        | GciConvergenceStatus::NonAsymptoticMonotonic
+                                );
+                                let closer_p = (p4 - p_ext).abs() < (p3 - p_ext).abs();
+                                let within_band_p = qp_coarse.gci_fine_pct.is_finite()
+                                    && err4_p_pct <= qp_coarse.gci_fine_pct.max(1e-6);
+                                if !(p_mono_coarse && p_mono_fine && closer_p && within_band_p) {
+                                    all_probes_ok = false;
+                                }
+                            }
+                            _ => {
+                                all_probes_ok = false;
+                            }
+                        }
+                    }
+                    (Some(all_probes_ok), any_err.then_some(worst_err_pct))
+                } else {
+                    // Transparently measure 4-grid peak von Mises stress discrepancy when coarse
+                    // stress is monotonic (reported without falsely blocking singular corners).
+                    let qs = evaluate_quantity_gci(
+                        s0.max_von_mises_mpa,
+                        s1.max_von_mises_mpa,
+                        s2.max_von_mises_mpa,
+                        pred3.r12,
+                        pred3.r23,
+                        formal_p,
+                    );
+                    let err_s = if matches!(
+                        qs.status,
+                        GciConvergenceStatus::AsymptoticMonotonic
+                            | GciConvergenceStatus::NonAsymptoticMonotonic
+                    ) && qs.extrapolated.is_finite()
+                        && s3.max_von_mises_mpa.is_finite()
+                    {
+                        let scale_s = s3
+                            .max_von_mises_mpa
+                            .abs()
+                            .max(qs.extrapolated.abs())
+                            .max(1e-6);
+                        Some(((s3.max_von_mises_mpa - qs.extrapolated).abs() / scale_s) * 100.0)
+                    } else {
+                        None
+                    };
+                    (None, err_s)
+                };
+
                 let ok = pred3.monotonic_convergence
                     && monotonic
                     && err4_u_pct.is_finite()
@@ -5439,16 +5639,29 @@ pub fn compute_richardson_gci(
                     && within_band_u
                     && closer_u
                     && within_band_e
-                    && closer_e;
-                (Some(ok), Some(err4_u_pct), Some(err4_e_pct))
+                    && closer_e
+                    && probe_ok_opt.unwrap_or(true);
+                (
+                    Some(ok),
+                    Some(err4_u_pct),
+                    Some(err4_e_pct),
+                    stress_err_opt,
+                    probe_ok_opt,
+                )
             } else {
-                (Some(false), None, None)
+                (
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    (n_probes > 0).then_some(false),
+                )
             }
         } else {
-            (None, None, None)
+            (None, None, None, None, None)
         }
     } else {
-        (None, None, None)
+        (None, None, None, None, None)
     };
 
     Some(DiscretizationEstimate {
@@ -5472,6 +5685,9 @@ pub fn compute_richardson_gci(
         fourth_grid_verified,
         fourth_grid_relative_error_pct,
         fourth_grid_energy_relative_error_pct,
+        gci_probe_stress_fine_pct,
+        fourth_grid_stress_relative_error_pct,
+        fourth_grid_probe_stress_verified,
     })
 }
 
@@ -5590,7 +5806,13 @@ pub fn run_adaptive_mesh_convergence(
         solid.classify_points_in_solid(&finite_probes)
     };
     let mut finite_cursor = 0usize;
-    let probe_tri_bary: Vec<Option<([usize; 3], [f64; 3])>> = adaptive_cfg
+    let base_mesh_vert_count = mesh.positions.len();
+    let mut eval_mesh_opt: Option<RenderMesh> = if adaptive_cfg.probe_points_mm.is_empty() {
+        None
+    } else {
+        Some(mesh.clone())
+    };
+    let probe_vert_indices: Vec<Option<usize>> = adaptive_cfg
         .probe_points_mm
         .iter()
         .map(|&pt| {
@@ -5599,33 +5821,39 @@ pub fn run_adaptive_mesh_convergence(
             }
             let is_inside = inside_flags.get(finite_cursor).copied().unwrap_or(false);
             finite_cursor += 1;
-            let n_verts = mesh.positions.len();
-            let mut best: Option<(f64, [usize; 3], [f64; 3])> = None;
-            for tri in mesh.indices.as_chunks::<3>().0 {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
-                    continue;
+            let mut valid = is_inside;
+            if !valid {
+                let n_verts = mesh.positions.len();
+                let mut best_d2 = f64::INFINITY;
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+                        continue;
+                    }
+                    let p0 = mesh.positions[i0];
+                    let p1 = mesh.positions[i1];
+                    let p2 = mesh.positions[i2];
+                    let (d2, _bary) = closest_point_on_triangle_bary(
+                        pt,
+                        [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])],
+                        [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2])],
+                        [f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2])],
+                    );
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                    }
                 }
-                let p0 = mesh.positions[i0];
-                let p1 = mesh.positions[i1];
-                let p2 = mesh.positions[i2];
-                let (d2, bary) = closest_point_on_triangle_bary(
-                    pt,
-                    [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])],
-                    [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2])],
-                    [f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2])],
-                );
-                if best.as_ref().is_none_or(|b| d2 < b.0) {
-                    best = Some((d2, [i0, i1, i2], bary));
-                }
+                valid = best_d2.sqrt() <= max_surface_tol;
             }
-            best.and_then(|(d2, tri, bary)| {
-                if is_inside || d2.sqrt() <= max_surface_tol {
-                    Some((tri, bary))
-                } else {
-                    None
-                }
-            })
+            if valid {
+                let em = eval_mesh_opt.as_mut()?;
+                let vidx = em.positions.len();
+                em.positions
+                    .push([pt[0] as f32, pt[1] as f32, pt[2] as f32]);
+                Some(vidx)
+            } else {
+                None
+            }
         })
         .collect();
 
@@ -5673,7 +5901,9 @@ pub fn run_adaptive_mesh_convergence(
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = cur_res;
         let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
-        let res = run_fem_analysis_with_tnp(solid, mesh, mass_props, &cfg, registry, &step_ctx);
+        let eval_mesh_ref = eval_mesh_opt.as_ref().unwrap_or(mesh);
+        let mut res =
+            run_fem_analysis_with_tnp(solid, eval_mesh_ref, mass_props, &cfg, registry, &step_ctx);
         if res.status == FemStatus::Cancelled {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
@@ -5707,18 +5937,20 @@ pub fn run_adaptive_mesh_convergence(
             };
         }
 
-        // Preserve missing/non-finite probe stress explicitly as `None` (NEVER 0.0 MPa!)
-        let probe_vm: Vec<Option<f64>> = probe_tri_bary
+        // Sample 3D probe stress directly from the solved 3D FEM volume field (never from coarse
+        // 8-vertex display triangles!). Preserve missing/non-finite probes explicitly as `None`.
+        let probe_vm: Vec<Option<f64>> = probe_vert_indices
             .iter()
-            .map(|opt_tb| {
-                let ([i0, i1, i2], bary) = (*opt_tb)?;
-                let v0 = f64::from(*res.vertex_von_mises_mpa.get(i0)?);
-                let v1 = f64::from(*res.vertex_von_mises_mpa.get(i1)?);
-                let v2 = f64::from(*res.vertex_von_mises_mpa.get(i2)?);
-                let val = bary[0] * v0 + bary[1] * v1 + bary[2] * v2;
+            .map(|opt_idx| {
+                let vidx = (*opt_idx)?;
+                let val = f64::from(*res.vertex_von_mises_mpa.get(vidx)?);
                 val.is_finite().then_some(val)
             })
             .collect();
+        if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
+            res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
+            res.vertex_displacements.truncate(base_mesh_vert_count);
+        }
 
         let (disp_delta, energy_delta, stress_delta) = if let Some(prev) = steps.last() {
             (

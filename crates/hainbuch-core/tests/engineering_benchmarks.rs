@@ -23,6 +23,10 @@ use hainbuch_core::verify::{
 };
 use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
 use hainbuch_kernel::BrepSolid;
+
+/// Serializes benchmark sections that mutate the process-global cache budget (`cache_clear` /
+/// `cache_set_memory_budget_bytes`) so parallel test threads never race on global `CacheStats`.
+static GLOBAL_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use hainbuch_sketch::{Sketch2D, Sketch3D, Sketch3DEntity};
 use std::f64::consts::FRAC_PI_4;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5903,6 +5907,9 @@ fn bench37_deep_refinement_12_regression_gates() {
     );
 
     // 9. Rebuild with feature error + partial solid preserves diagnostics & skips clean cache (FIX-05)
+    let _global_cache_guard = GLOBAL_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache_clear();
     let mut bad_doc = PartDocument::empty("Bench37_PartialSolidWithError");
     let mut sk = Sketch2D::new();
@@ -6034,6 +6041,7 @@ fn bench37_deep_refinement_12_regression_gates() {
         lru_stats.evictions
     );
     cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+    drop(_global_cache_guard);
 
     // 12. Post-mesh FEM DOF and RAM resource limits enforced BEFORE matrix assembly (FIX-09)
     let fem_box = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("fem box");
@@ -6827,27 +6835,32 @@ fn bench39_v17_3_deep_audit_12_regression_gates() {
         "15+ face multi-bore solid ({complex_mem} B) must measure more native OCCT memory than 6-face box ({simple_mem} B)"
     );
 
-    cache_clear();
-    cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
-    let pinned_art = rebuild_cached(&flange, 0.35).expect("cached flange");
-    assert!(pinned_art.native_occt_bytes > 1_000);
-    let st_in = cache_stats();
-    assert!(st_in.native_occt_bytes >= pinned_art.native_occt_bytes);
-    assert!(st_in.process_rss_bytes.is_some());
-    // Force eviction while `pinned_art` holds an external Arc clone -> stats MUST report evicted_pinned!
-    cache_set_memory_budget_bytes(4 * 1024);
-    let st_evicted = cache_stats();
-    assert_eq!(st_evicted.entries, 0);
-    assert!(
-        st_evicted.evicted_pinned_count >= 1
-            && st_evicted.evicted_pinned_bytes >= pinned_art.estimated_bytes,
-        "Evicted externally-retained Arc must be surfaced in CacheStats: {st_evicted:?}"
-    );
-    drop(pinned_art);
-    let st_dropped = cache_stats();
-    assert_eq!(st_dropped.evicted_pinned_count, 0);
-    // Restore default cache budget cleanly
-    cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+    {
+        let _global_cache_guard = GLOBAL_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache_clear();
+        cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+        let pinned_art = rebuild_cached(&flange, 0.35).expect("cached flange");
+        assert!(pinned_art.native_occt_bytes > 1_000);
+        let st_in = cache_stats();
+        assert!(st_in.native_occt_bytes >= pinned_art.native_occt_bytes);
+        assert!(st_in.process_rss_bytes.is_some());
+        // Force eviction while `pinned_art` holds an external Arc clone -> stats MUST report evicted_pinned!
+        cache_set_memory_budget_bytes(4 * 1024);
+        let st_evicted = cache_stats();
+        assert_eq!(st_evicted.entries, 0);
+        assert!(
+            st_evicted.evicted_pinned_count >= 1
+                && st_evicted.evicted_pinned_bytes >= pinned_art.estimated_bytes,
+            "Evicted externally-retained Arc must be surfaced in CacheStats: {st_evicted:?}"
+        );
+        drop(pinned_art);
+        let st_dropped = cache_stats();
+        assert_eq!(st_dropped.evicted_pinned_count, 0);
+        // Restore default cache budget cleanly
+        cache_set_memory_budget_bytes(DEFAULT_CACHE_MEMORY_BUDGET_BYTES);
+    }
 
     // Gate 13 (P0): TNP sequential split ancestry isolation — splitting parent(0) -> (1, 2)
     // and splitting (2) -> (3, 4) preserves unique non-zero child identities while tracing exact lineage!
@@ -7937,6 +7950,7 @@ fn bench44_v17_8_pmi_fem_4grid_and_tnp_integrity() {
         y_mm: 50.0,
         target_face_id: Some(p_face.id),
         tnp_face_key: out.tnp_registry.face_id_to_key.get(&p_face.id).cloned(),
+        ..Default::default()
     }];
     dcfg.gdt_callouts = vec![GdtCallout {
         symbol: GdtSymbol::Cylindricity,
@@ -7945,6 +7959,7 @@ fn bench44_v17_8_pmi_fem_4grid_and_tnp_integrity() {
         note: "Bohrung".into(),
         target_face_id: Some(c_face.id),
         tnp_face_key: out.tnp_registry.face_id_to_key.get(&c_face.id).cloned(),
+        ..Default::default()
     }];
     let drw = generate_drawing(
         &doc,
@@ -8070,4 +8085,157 @@ fn bench44_v17_8_pmi_fem_4grid_and_tnp_integrity() {
         fp.surface_kind = SurfaceKind::Sphere;
     }
     assert!(!bad_tnp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+}
+
+/// Benchmark 45 (v17.9.0): Release gate for FaceSignature-hardened STEP AP242 PMI (no bare numeric
+/// IDs in strict mode, stale-ID rejection, full `StepPmiExportReport`), precision TNP completeness
+/// (mandatory fingerprints, `<= 0.25 mm` centroid cap, normal & area checks), and 4-grid local 3D
+/// stress-probe FEM GCI verification.
+#[test]
+fn bench45_v17_9_pmi_tnp_fem_probes_and_industrial_cad() {
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi, export_step_ap242_with_pmi_verified, generate_drawing,
+        DatumTag, DrawingDocument, StepPmiBindingSource,
+    };
+    use hainbuch_core::fem::{
+        run_adaptive_mesh_convergence, AdaptiveConvergenceConfig, BoundarySide, ConvergenceVerdict,
+        FemConfig, FemMesherKind, FemVerificationLevel,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_core::FaceSignature;
+    use hainbuch_kernel::BrepSolid;
+
+    // Gate 1: Certified PMI stale-ID defense + report preservation
+    let mut doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().unwrap();
+    let planar: Vec<_> = out.mesh.faces.iter().filter(|f| f.is_planar).collect();
+    assert!(planar.len() >= 2);
+    let path = std::env::temp_dir().join(format!(
+        "hainbuch_bench45_pmi_sig_{}.step",
+        std::process::id()
+    ));
+
+    // Bare numeric face ID must fail strict mode
+    let mut cfg = DrawingDocument::for_part(&doc);
+    cfg.datum_tags = vec![DatumTag {
+        letter: "A".into(),
+        x_mm: 50.0,
+        y_mm: 50.0,
+        target_face_id: Some(planar[0].id),
+        ..Default::default()
+    }];
+    let drw_bare = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg,
+    );
+    assert!(export_step_ap242_with_pmi_verified(
+        solid,
+        &drw_bare,
+        &path,
+        Some(&out.tnp_registry),
+        true
+    )
+    .is_err());
+
+    // VerifiedFaceSignature passes strict mode
+    cfg.datum_tags[0].target_face_signature = Some(FaceSignature::from(planar[0]));
+    let drw_sig = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg,
+    );
+    let rep_sig =
+        export_step_ap242_with_pmi_verified(solid, &drw_sig, &path, Some(&out.tnp_registry), true)
+            .expect("VerifiedFaceSignature must succeed");
+    assert_eq!(
+        rep_sig.bindings[0].binding_source,
+        StepPmiBindingSource::VerifiedFaceSignature
+    );
+
+    // Stale numeric ID (face swapped to planar[1] while signature is planar[0]) rejected even in non-strict wrapper
+    cfg.datum_tags[0].target_face_id = Some(planar[1].id);
+    let drw_stale = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg,
+    );
+    let rep_stale =
+        export_step_ap242_with_pmi(solid, &drw_stale, &path).expect("non-strict report");
+    assert_eq!(rep_stale.unbound_count, 1);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("pmi.json"));
+
+    // Gate 2: Precision TNP completeness rejects empty fingerprints & 0.50 mm centroid drift
+    doc.pmi_datums = vec![DatumTag {
+        letter: "A".into(),
+        x_mm: 50.0,
+        y_mm: 50.0,
+        target_face_id: Some(planar[0].id),
+        ..Default::default()
+    }];
+    doc.sync_pmi_bindings(&out.mesh, &out.tnp_registry);
+    assert!(doc.pmi_datums[0].tnp_face_key.is_some());
+
+    let mut missing_fp = out.tnp_registry.clone();
+    missing_fp.face_fingerprints.clear();
+    assert!(!missing_fp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    let mut drifted = out.tnp_registry.clone();
+    let k0 = drifted.face_id_to_key.get(&planar[0].id).cloned().unwrap();
+    drifted.face_fingerprints.get_mut(&k0).unwrap().centroid_mm[0] += 0.50;
+    assert!(!drifted.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
+
+    // Gate 3: Real 4-grid FEM with interior 3D stress probe verifies u + E + local stress probe
+    let bar = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0; 3]).unwrap();
+    let bm = bar.tessellate(0.5, 0.35);
+    let bmp = bar.mass_properties();
+    let rep4 = run_adaptive_mesh_convergence(
+        &bar,
+        &bm,
+        &bmp,
+        &FemConfig {
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -500.0, 0.0],
+            grid_resolution: 4,
+            mesher: FemMesherKind::VoxelHex8,
+            ..FemConfig::default()
+        },
+        &AdaptiveConvergenceConfig {
+            start_resolution: 4,
+            max_resolution: 16,
+            resolution_step: 4,
+            target_disp_rel_pct: 10.0,
+            target_energy_rel_pct: 10.0,
+            target_stress_rel_pct: 25.0,
+            require_3grid_richardson: true,
+            require_4grid_verification: true,
+            max_gci_disp_pct: Some(15.0),
+            max_gci_energy_pct: Some(15.0),
+            probe_points_mm: vec![[20.0, 20.0, 10.0]],
+            ..AdaptiveConvergenceConfig::default()
+        },
+        None,
+        &JobContext::default(),
+    );
+    assert_eq!(rep4.verdict, ConvergenceVerdict::Converged);
+    assert_eq!(
+        rep4.verification_level,
+        FemVerificationLevel::FourGridVerified
+    );
+    let disc = rep4.discretization_estimate.as_ref().unwrap();
+    assert_eq!(disc.fourth_grid_probe_stress_verified, Some(true));
+    assert!(disc.gci_probe_stress_fine_pct.is_some());
+    assert!(disc.fourth_grid_stress_relative_error_pct.is_some());
 }

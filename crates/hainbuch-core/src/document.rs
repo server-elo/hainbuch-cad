@@ -706,6 +706,75 @@ impl PartDocument {
         }
     }
 
+    /// Synchronizes all PMI datum and GD&T face bindings against the current rebuilt `mesh` and
+    /// `tnp_registry`:
+    /// - Re-resolves persistent `tnp_face_key` (`ExactOne`) to the live `target_face_id` and
+    ///   refreshes `target_face_signature` (clearing stale `target_face_id` if the face vanished or
+    ///   split ambiguously).
+    /// - Upgrades bare numeric `target_face_id` bindings to persistent `tnp_face_key` +
+    ///   `target_face_signature` when valid, or clears `target_face_id` if an existing signature no
+    ///   longer matches the live face.
+    pub fn sync_pmi_bindings(&mut self, mesh: &RenderMesh, tnp_registry: &crate::tnp::TnpRegistry) {
+        let char_len = if tnp_registry.characteristic_length_mm.is_finite()
+            && tnp_registry.characteristic_length_mm > 1e-6
+        {
+            tnp_registry.characteristic_length_mm
+        } else {
+            100.0
+        };
+        let sync_one = |target_face_id: &mut Option<u32>,
+                        tnp_face_key: &mut Option<crate::tnp::TnpFaceKey>,
+                        target_face_signature: &mut Option<FaceSignature>| {
+            if let Some(ref tk) = *tnp_face_key {
+                match tnp_registry
+                    .resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne)
+                {
+                    crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                        let fid = hits[0];
+                        *target_face_id = Some(fid);
+                        if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
+                            *target_face_signature = Some(FaceSignature::from(f));
+                        }
+                    }
+                    _ => {
+                        *target_face_id = None;
+                    }
+                }
+            } else if let Some(fid) = *target_face_id {
+                if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
+                    let sig_ok = target_face_signature
+                        .as_ref()
+                        .is_none_or(|sig| sig.matches_live_face(f, char_len));
+                    if sig_ok {
+                        if let Some(tk) = tnp_registry.face_id_to_key.get(&fid) {
+                            *tnp_face_key = Some(tk.clone());
+                        }
+                        *target_face_signature = Some(FaceSignature::from(f));
+                    } else {
+                        // Stale numeric face ID after geometry edit — clear so it can never hijack!
+                        *target_face_id = None;
+                    }
+                } else {
+                    *target_face_id = None;
+                }
+            }
+        };
+        for dt in &mut self.pmi_datums {
+            sync_one(
+                &mut dt.target_face_id,
+                &mut dt.tnp_face_key,
+                &mut dt.target_face_signature,
+            );
+        }
+        for g in &mut self.pmi_gdt {
+            sync_one(
+                &mut g.target_face_id,
+                &mut g.tnp_face_key,
+                &mut g.target_face_signature,
+            );
+        }
+    }
+
     /// Automatically captures stable OCCT `BRepTools_History` TNP face/edge keys for `feat_id`
     /// from the pre-feature `registry`. Call this right after pushing a face- or edge-referencing
     /// feature (in Desktop UI, MCP/CLI, or scripts) so downstream rebuilds survive resizes,
@@ -2287,9 +2356,10 @@ impl PartDocument {
                         }
                         st.refresh_topology_counts();
                         if let Some(ref mut q) = st.last_operation_quality {
-                            q.tnp_complete = st
+                            let tnp_ok = st
                                 .tnp_registry
                                 .verify_completeness(st.last_face_count, None);
+                            q.set_tnp_complete(tnp_ok);
                         }
                     }
                     timings.push(FeatureTiming {
@@ -2358,9 +2428,10 @@ impl PartDocument {
                         }
                         st.refresh_topology_counts();
                         if let Some(ref mut q) = st.last_operation_quality {
-                            q.tnp_complete = st
+                            let tnp_ok = st
                                 .tnp_registry
                                 .verify_completeness(st.last_face_count, None);
+                            q.set_tnp_complete(tnp_ok);
                         }
                     }
                     timings.push(FeatureTiming {
@@ -2450,7 +2521,9 @@ impl PartDocument {
             };
 
         if let (Some(ref solid), Some(ref m_arc)) = (&state.current_solid, &mesh_arc_opt) {
-            if state.tnp_registry.face_fingerprints.is_empty() && !m_arc.faces.is_empty() {
+            if !m_arc.faces.is_empty()
+                && state.tnp_registry.face_fingerprints.len() != m_arc.faces.len()
+            {
                 state
                     .tnp_registry
                     .populate_fingerprints_from_mesh(m_arc, solid);

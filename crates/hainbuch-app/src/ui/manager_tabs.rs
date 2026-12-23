@@ -316,12 +316,22 @@ impl DimXpertState {
                     .iter()
                     .find(|dt| dt.letter.trim().eq_ignore_ascii_case(&d.label))
                 {
+                    let same_face = d.face_id.is_none() || d.face_id == existing.target_face_id;
                     DatumTag {
                         letter: d.label.clone(),
                         x_mm: existing.x_mm,
                         y_mm: existing.y_mm,
                         target_face_id: d.face_id.or(existing.target_face_id),
-                        tnp_face_key: existing.tnp_face_key.clone(),
+                        tnp_face_key: if same_face {
+                            existing.tnp_face_key.clone()
+                        } else {
+                            None
+                        },
+                        target_face_signature: if same_face {
+                            existing.target_face_signature.clone()
+                        } else {
+                            None
+                        },
                     }
                 } else {
                     DatumTag {
@@ -330,6 +340,7 @@ impl DimXpertState {
                         y_mm: 48.0,
                         target_face_id: d.face_id,
                         tnp_face_key: None,
+                        target_face_signature: None,
                     }
                 }
             })
@@ -362,10 +373,19 @@ impl DimXpertState {
                     }
                     (None, _) => preserved_note,
                 };
-                let preserved_tnp = prev_gdt
-                    .get(idx)
-                    .filter(|pg| pg.symbol == a.symbol)
-                    .and_then(|pg| pg.tnp_face_key.clone());
+                let prev_match = prev_gdt.get(idx).filter(|pg| pg.symbol == a.symbol);
+                let same_face = prev_match
+                    .is_some_and(|pg| a.face_id.is_none() || a.face_id == pg.target_face_id);
+                let preserved_tnp = if same_face {
+                    prev_match.and_then(|pg| pg.tnp_face_key.clone())
+                } else {
+                    None
+                };
+                let preserved_sig = if same_face {
+                    prev_match.and_then(|pg| pg.target_face_signature.clone())
+                } else {
+                    None
+                };
                 GdtCallout {
                     symbol: a.symbol,
                     tolerance_mm: a.tolerance_mm,
@@ -373,6 +393,7 @@ impl DimXpertState {
                     note,
                     target_face_id: a.face_id,
                     tnp_face_key: preserved_tnp,
+                    target_face_signature: preserved_sig,
                 }
             })
             .collect();

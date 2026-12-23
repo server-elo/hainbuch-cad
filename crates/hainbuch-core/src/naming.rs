@@ -45,7 +45,7 @@ impl From<&EdgeInfo> for EdgeSignature {
 
 /// Persistent geometric/topological signature for a face so targeted Shell openings
 /// survive upstream edits.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FaceSignature {
     pub centroid: [f32; 3],
     pub normal: [f32; 3],
@@ -75,6 +75,58 @@ impl FaceSignature {
             && self.surface_type.is_none()
             && self.area_mm2.is_none()
             && vec3_norm(self.normal) < 1e-6
+    }
+
+    /// Verifies that a live B-Rep `FaceInfo` still matches this stored geometric signature
+    /// within tight precision bounds (surface kind, internal/external concavity, normal alignment
+    /// `< 5.7°`, centroid drift `<= clamp(0.1% * L_char, 0.001..=0.25) mm`, relative area `<= 5%`,
+    /// and cylinder radius `<= max(0.05 mm, 0.5% * R)`). Prevents stale numeric face IDs from
+    /// silently re-binding PMI/BCs to a different renumbered face after parametric edits.
+    pub fn matches_live_face(&self, f: &FaceInfo, char_length_mm: f64) -> bool {
+        if self.is_cleared() {
+            return false;
+        }
+        if let Some(st) = self.surface_type {
+            if st != f.surface_type {
+                return false;
+            }
+        }
+        if self.is_planar != f.is_planar || self.is_cylindrical != f.is_cylindrical {
+            return false;
+        }
+        if let Some(int) = self.is_internal {
+            if int != f.is_internal {
+                return false;
+            }
+        }
+        let n1 = vec3_norm(self.normal);
+        let n2 = vec3_norm(f.normal);
+        if n1 > 1e-6 && n2 > 1e-6 {
+            let dot = vec3_dot(self.normal, f.normal) / (n1 * n2);
+            if !dot.is_finite() || dot < 0.995 {
+                return false;
+            }
+        }
+        let centroid_tol = (char_length_mm.max(1.0) * 1e-3).clamp(1e-3, 0.25);
+        let dist = vec3_dist(self.centroid, f.centroid);
+        if !dist.is_finite() || dist > centroid_tol {
+            return false;
+        }
+        if let Some(area) = self.area_mm2 {
+            if area.is_finite() && f.area_mm2.is_finite() {
+                let denom = area.abs().max(f.area_mm2.abs()).max(1e-6);
+                if (area - f.area_mm2).abs() / denom > 0.05 {
+                    return false;
+                }
+            }
+        }
+        if self.is_cylindrical && self.radius_mm.is_finite() && self.radius_mm > 0.0 {
+            let r_tol = (self.radius_mm * 0.005).max(0.05);
+            if !f.radius_mm.is_finite() || (self.radius_mm - f.radius_mm).abs() > r_tol {
+                return false;
+            }
+        }
+        true
     }
 }
 

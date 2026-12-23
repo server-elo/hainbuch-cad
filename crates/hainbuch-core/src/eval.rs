@@ -716,25 +716,29 @@ impl EvalState {
                 match op_res {
                     Ok(res) => {
                         let mp = res.mass_properties();
+                        let op_name = if cut { "BooleanCut" } else { "BooleanFuse" };
+                        let mut q = res.audit_operation_quality(Some(&prev), op_name, true);
                         if !mp.volume_mm3.is_finite()
                             || mp.volume_mm3 <= 0.0
                             || mp.num_solids == 0
                             || mp.num_faces == 0
+                            || !q.topology_valid
+                            || !q.watertight
                         {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat_id,
                                 DiagCode::Kernel,
-                                "Boolesche Operation ergab einen ungültigen/offenen Körper (Volumen <= 0 oder kein Volumenkörper) — vorheriger Zustand atomar wiederhergestellt.",
+                                "Boolesche Operation ergab einen ungültigen/nicht-wasserdichten Körper (BRepCheck/Volumen fehlgeschlagen) — vorheriger Zustand atomar wiederhergestellt.",
                             ));
+                            self.last_operation_quality = Some(q);
                             self.restore_solid_unchanged(prev);
                         } else {
                             self.step_tnp_on_solid(feat_id, true, &res);
                             let tnp_ok = self
                                 .tnp_registry
                                 .verify_completeness(mp.num_faces as usize, None);
-                            let op_name = if cut { "BooleanCut" } else { "BooleanFuse" };
-                            self.last_operation_quality =
-                                Some(res.audit_operation_quality(Some(&prev), op_name, tnp_ok));
+                            q.set_tnp_complete(tnp_ok);
+                            self.last_operation_quality = Some(q);
                             self.set_solid(Some(res));
                         }
                     }
@@ -1682,7 +1686,7 @@ impl EvalState {
                     let chamfer_res = base.chamfer(&target_ids, *distance_mm);
                     match chamfer_res {
                         Ok(res) => {
-                            let q = res.audit_operation_quality(Some(base), "Chamfer", false);
+                            let q = res.audit_operation_quality(Some(base), "Chamfer", true);
                             if !q.topology_valid
                                 || !q.watertight
                                 || !q.volume_after_mm3.is_finite()

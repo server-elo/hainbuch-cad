@@ -7321,12 +7321,21 @@ impl AgentSession {
                         .get(&fid)
                         .cloned()
                 });
+                let target_face_signature = target_face_id.and_then(|fid| {
+                    self.last_build
+                        .mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(hainbuch_core::FaceSignature::from)
+                });
                 drw.datum_tags.push(DatumTag {
                     letter: trimmed,
                     x_mm: x,
                     y_mm: y,
                     target_face_id,
                     tnp_face_key,
+                    target_face_signature,
                 });
                 added_datums += 1;
             }
@@ -7391,6 +7400,14 @@ impl AgentSession {
                         .get(&fid)
                         .cloned()
                 });
+                let target_face_signature = target_face_id.and_then(|fid| {
+                    self.last_build
+                        .mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(hainbuch_core::FaceSignature::from)
+                });
                 drw.gdt_callouts.push(GdtCallout {
                     symbol,
                     tolerance_mm: tol,
@@ -7398,6 +7415,7 @@ impl AgentSession {
                     note,
                     target_face_id,
                     tnp_face_key,
+                    target_face_signature,
                 });
                 added_gdt += 1;
             }

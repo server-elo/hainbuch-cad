@@ -13,7 +13,7 @@ use crate::viewport::{
     InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use hainbuch_core::assembly::{
     bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
     AssemblyComponent, AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus,
@@ -1983,6 +1983,165 @@ fn next_comp_id(asm: &AssemblyDocument) -> u32 {
 }
 
 /// Exact ray-triangle Moeller-Trumbore picking across all components of a solved assembly.
+/// Ray-picks the nearest 3D assembly face directly inside camera-relative `FloatingOriginFrame`
+/// space so picking remains precision-stable beyond `100,000 mm` without `f32` world cancellation.
+pub fn pick_assembly_face_ray_floating(
+    out: &AssemblyBuildOutput,
+    fo: &crate::viewport::camera::FloatingOriginFrame,
+    u: f32,
+    v: f32,
+) -> Option<AssemblyFacePick> {
+    let (ray_origin, raw_dir) = fo.screen_ray_rel(u, v);
+    if !fo.active {
+        return pick_assembly_face_ray(out, ray_origin, raw_dir);
+    }
+    let dir = raw_dir.normalize_or_zero();
+    if dir.length_squared() < 0.5 {
+        return None;
+    }
+    let shift = fo.origin_shift_mm;
+    let mut best_t = f32::INFINITY;
+    let mut best: Option<AssemblyFacePick> = None;
+
+    for comp in &out.components {
+        if !comp.mesh.positions.is_empty() && comp.mesh.indices.len() >= 3 {
+            let pos = &comp.mesh.positions;
+            for tri in comp.mesh.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
+                    continue;
+                }
+                let v0 = fo.shift_point_f64([
+                    f64::from(pos[i0][0]),
+                    f64::from(pos[i0][1]),
+                    f64::from(pos[i0][2]),
+                ]);
+                let v1 = fo.shift_point_f64([
+                    f64::from(pos[i1][0]),
+                    f64::from(pos[i1][1]),
+                    f64::from(pos[i1][2]),
+                ]);
+                let v2 = fo.shift_point_f64([
+                    f64::from(pos[i2][0]),
+                    f64::from(pos[i2][1]),
+                    f64::from(pos[i2][2]),
+                ]);
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let h = dir.cross(e2);
+                let a = e1.dot(h);
+                if a.abs() < 1e-7 {
+                    continue;
+                }
+                let f = 1.0 / a;
+                let s = ray_origin - v0;
+                let bu = f * s.dot(h);
+                if !(0.0..=1.0).contains(&bu) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let bv = f * dir.dot(q);
+                if bv < 0.0 || bu + bv > 1.0 {
+                    continue;
+                }
+                let t = f * e2.dot(q);
+                if t > 1e-4 && t < best_t {
+                    best_t = t;
+                    let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
+                    let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
+                    let hit_rel = ray_origin + dir * t;
+                    let hit_world = [
+                        (f64::from(hit_rel.x) + shift[0]) as f32,
+                        (f64::from(hit_rel.y) + shift[1]) as f32,
+                        (f64::from(hit_rel.z) + shift[2]) as f32,
+                    ];
+                    best = Some(AssemblyFacePick {
+                        comp_id: comp.id,
+                        comp_name: comp.name.clone(),
+                        face_id: fid,
+                        world_point: fmeta.map(|fm| fm.centroid).unwrap_or(hit_world),
+                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
+                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
+                    });
+                }
+            }
+        } else if let Some(ref lm) = comp.local_mesh {
+            let pos = &lm.positions;
+            if pos.is_empty() || lm.indices.len() < 3 {
+                continue;
+            }
+            let rel_t = [
+                comp.translation_mm[0] - shift[0],
+                comp.translation_mm[1] - shift[1],
+                comp.translation_mm[2] - shift[2],
+            ];
+            let model_rel = component_pose_mat4(rel_t, comp.rotation_deg);
+            let inv_model = model_rel.inverse();
+            let local_origin = inv_model.transform_point3(ray_origin);
+            let local_dir = inv_model.transform_vector3(dir).normalize_or_zero();
+            if local_dir.length_squared() < 0.5 {
+                continue;
+            }
+            for tri in lm.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
+                    continue;
+                }
+                let v0 = Vec3::from_array(pos[i0]);
+                let v1 = Vec3::from_array(pos[i1]);
+                let v2 = Vec3::from_array(pos[i2]);
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let h = local_dir.cross(e2);
+                let a = e1.dot(h);
+                if a.abs() < 1e-7 {
+                    continue;
+                }
+                let f = 1.0 / a;
+                let s = local_origin - v0;
+                let bu = f * s.dot(h);
+                if !(0.0..=1.0).contains(&bu) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let bv = f * local_dir.dot(q);
+                if bv < 0.0 || bu + bv > 1.0 {
+                    continue;
+                }
+                let t_local = f * e2.dot(q);
+                if t_local <= 1e-4 {
+                    continue;
+                }
+                let hit_local = local_origin + local_dir * t_local;
+                let hit_rel = model_rel.transform_point3(hit_local);
+                let t_rel = (hit_rel - ray_origin).dot(dir);
+                if t_rel > 1e-4 && t_rel < best_t {
+                    best_t = t_rel;
+                    let fid = lm.vert_face_ids.get(i0).copied().unwrap_or(0);
+                    let fmeta = lm.faces.iter().find(|fm| fm.id == fid);
+                    let anchor_rel = fmeta
+                        .map(|fm| model_rel.transform_point3(Vec3::from_array(fm.centroid)))
+                        .unwrap_or(hit_rel);
+                    let anchor_world = [
+                        (f64::from(anchor_rel.x) + shift[0]) as f32,
+                        (f64::from(anchor_rel.y) + shift[1]) as f32,
+                        (f64::from(anchor_rel.z) + shift[2]) as f32,
+                    ];
+                    best = Some(AssemblyFacePick {
+                        comp_id: comp.id,
+                        comp_name: comp.name.clone(),
+                        face_id: fid,
+                        world_point: anchor_world,
+                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
+                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
 pub fn pick_assembly_face_ray(
     out: &AssemblyBuildOutput,
     ray_origin: Vec3,
@@ -2153,8 +2312,7 @@ fn draw_assembly_3d_preview(
         if let Some(pos) = resp.interact_pointer_pos() {
             let u = (pos.x - rect.left()) / rect.width().max(1.0);
             let v = (pos.y - rect.top()) / rect.height().max(1.0);
-            let (ro, rd) = state.preview_camera.screen_ray(u, v, aspect);
-            clicked_pick = pick_assembly_face_ray(out, ro, rd);
+            clicked_pick = pick_assembly_face_ray_floating(out, &fo, u, v);
         }
     }
 
@@ -2220,41 +2378,10 @@ fn draw_assembly_3d_preview(
         egui::StrokeKind::Inside,
     );
 
-    // Light 2D overlay: dashed explosion trace lines only when exploded view is active
-    if state.assembly.exploded_factor > 0.01 {
-        let project = |p: [f32; 3]| -> Option<Pos2> {
-            let c = vp * Vec4::new(p[0], p[1], p[2], 1.0);
-            if c.w <= 1e-4 {
-                return None;
-            }
-            let ndc = c.truncate() / c.w;
-            Some(Pos2::new(
-                rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
-                rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
-            ))
-        };
-        for (idx, comp) in out.components.iter().enumerate().skip(1) {
-            if let Some(orig) = state.assembly.components.iter().find(|c| c.id == comp.id) {
-                let unexploded = [
-                    orig.translation_mm[0] as f32,
-                    orig.translation_mm[1] as f32,
-                    orig.translation_mm[2] as f32,
-                ];
-                let exploded = [
-                    comp.translation_mm[0] as f32,
-                    comp.translation_mm[1] as f32,
-                    comp.translation_mm[2] as f32,
-                ];
-                if let (Some(p0), Some(p1)) = (project(unexploded), project(exploded)) {
-                    painter.line_segment([p0, p1], Stroke::new(1.3_f32, CAD_AMBER));
-                }
-            }
-            let _ = idx;
-        }
-    }
-
-    let project_pt = |p: [f32; 3]| -> Option<Pos2> {
-        let c = vp * Vec4::new(p[0], p[1], p[2], 1.0);
+    // Project 2D overlays through the active `FloatingOriginFrame` (`fo.project_world_f64`) so
+    // explosion lines and 3D mate markers stay pixel-locked even beyond `100,000 mm` world coordinates.
+    let project_world_f64 = |p: [f64; 3]| -> Option<Pos2> {
+        let c = fo.project_world_f64(p);
         if c.w <= 1e-4 {
             return None;
         }
@@ -2265,8 +2392,27 @@ fn draw_assembly_3d_preview(
         ))
     };
 
+    // Light 2D overlay: dashed explosion trace lines only when exploded view is active
+    if state.assembly.exploded_factor > 0.01 {
+        for comp in out.components.iter().skip(1) {
+            if let Some(orig) = state.assembly.components.iter().find(|c| c.id == comp.id) {
+                if let (Some(p0), Some(p1)) = (
+                    project_world_f64(orig.translation_mm),
+                    project_world_f64(comp.translation_mm),
+                ) {
+                    painter.line_segment([p0, p1], Stroke::new(1.3_f32, CAD_AMBER));
+                }
+            }
+        }
+    }
+
     if let Some(ref pick_a) = state.picked_face_a {
-        if let Some(sp) = project_pt(pick_a.world_point) {
+        let pt_f64 = [
+            f64::from(pick_a.world_point[0]),
+            f64::from(pick_a.world_point[1]),
+            f64::from(pick_a.world_point[2]),
+        ];
+        if let Some(sp) = project_world_f64(pt_f64) {
             painter.circle_filled(sp, 9.0, HAINBUCH_RED);
             painter.circle_stroke(sp, 9.0, Stroke::new(1.5_f32, Color32::WHITE));
             painter.text(
@@ -2387,5 +2533,67 @@ mod tests {
         assert!(ws.motion_report.is_none());
         assert!(ws.contact_result.is_none());
         assert!(ws.nbody_contact_result.is_none());
+    }
+
+    #[test]
+    fn floating_origin_overlay_projection_and_picking_work_at_100m_world_offset() {
+        use hainbuch_core::assembly::{AssemblyDocument, ComponentId};
+        use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut part = PartDocument::empty("FarBlock");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sid = part.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        part.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 40.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let far_origin = [100_000.0_f64, 0.0, 0.0];
+        let mut asm = AssemblyDocument::empty("FarAssembly");
+        let cid: ComponentId = asm.add_part_component(
+            "FarBlock",
+            "HB-FAR-01",
+            part,
+            far_origin,
+            [0.0; 3],
+            true,
+            [0.7, 0.7, 0.75],
+        );
+        let out = asm.solve_and_build(0.35);
+
+        let mut cam = crate::viewport::OrbitCamera::default();
+        cam.set_target_f64([100_000.0, 20.0, 0.0]);
+        cam.distance = 200.0;
+        let fo = cam.floating_origin_frame(1.5);
+        assert!(fo.active);
+
+        // 1. 2D overlay projection via `fo.project_world_f64` centers target at NDC (0, 0)
+        let clip = fo.project_world_f64([100_000.0, 20.0, 0.0]);
+        assert!(clip.w > 0.0);
+        let ndc = clip.truncate() / clip.w;
+        assert!(
+            ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4,
+            "Floating-origin target must project to screen center, got ndc={ndc:?}"
+        );
+
+        // 2. Camera-relative picking at viewport center (0.5, 0.5) hits the 100 m far block!
+        let hit = pick_assembly_face_ray_floating(&out, &fo, 0.5, 0.5)
+            .expect("floating-origin ray pick must hit block at X=100,000 mm");
+        assert_eq!(hit.comp_id, cid);
+        assert!(hit.face_id > 0);
     }
 }

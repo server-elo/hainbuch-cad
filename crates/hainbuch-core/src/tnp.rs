@@ -902,27 +902,63 @@ impl TnpRegistry {
                     m.faces.len()
                 ));
             }
-            let char_tol = self.characteristic_length_mm.max(1.0) * 1e-2 + 1e-2;
+            // Precision centroid tolerance: 0.1% of characteristic length, tightly clamped to [0.001, 0.25] mm
+            // (never 10 mm on a 1,000 mm part!), paired with strict surface kind, normal & area checks.
+            let char_tol = (self.characteristic_length_mm.max(1.0) * 1e-3).clamp(1e-3, 0.25);
             for f in &m.faces {
                 let Some(key) = self.face_id_to_key.get(&f.id) else {
                     issues.push(format!("mesh face_id {} missing from face_id_to_key", f.id));
                     continue;
                 };
-                if let Some(fp) = self.face_fingerprints.get(key) {
-                    if fp.surface_kind != f.surface_type {
+                let Some(fp) = self.face_fingerprints.get(key) else {
+                    issues.push(format!(
+                        "face_id {} ({key:?}) missing geometric TnpGeometryFingerprint",
+                        f.id
+                    ));
+                    continue;
+                };
+                if fp.surface_kind != f.surface_type {
+                    issues.push(format!(
+                        "face_id {} surface_kind mismatch: fp={:?} vs mesh={:?}",
+                        f.id, fp.surface_kind, f.surface_type
+                    ));
+                }
+                let d = ((fp.centroid_mm[0] - f64::from(f.centroid[0])).powi(2)
+                    + (fp.centroid_mm[1] - f64::from(f.centroid[1])).powi(2)
+                    + (fp.centroid_mm[2] - f64::from(f.centroid[2])).powi(2))
+                .sqrt();
+                if !d.is_finite() || d > char_tol {
+                    issues.push(format!(
+                        "face_id {} centroid drift {d:.4} mm > tol {char_tol:.4} mm",
+                        f.id
+                    ));
+                }
+                let n1 =
+                    (fp.normal[0].powi(2) + fp.normal[1].powi(2) + fp.normal[2].powi(2)).sqrt();
+                let n2 = (f64::from(f.normal[0]).powi(2)
+                    + f64::from(f.normal[1]).powi(2)
+                    + f64::from(f.normal[2]).powi(2))
+                .sqrt();
+                if n1 > 1e-6 && n2 > 1e-6 {
+                    let dot = (fp.normal[0] * f64::from(f.normal[0])
+                        + fp.normal[1] * f64::from(f.normal[1])
+                        + fp.normal[2] * f64::from(f.normal[2]))
+                        / (n1 * n2);
+                    if !dot.is_finite() || dot < 0.995 {
                         issues.push(format!(
-                            "face_id {} surface_kind mismatch: fp={:?} vs mesh={:?}",
-                            f.id, fp.surface_kind, f.surface_type
+                            "face_id {} normal alignment mismatch (dot={dot:.4} < 0.995)",
+                            f.id
                         ));
                     }
-                    let d = ((fp.centroid_mm[0] - f64::from(f.centroid[0])).powi(2)
-                        + (fp.centroid_mm[1] - f64::from(f.centroid[1])).powi(2)
-                        + (fp.centroid_mm[2] - f64::from(f.centroid[2])).powi(2))
-                    .sqrt();
-                    if !d.is_finite() || d > char_tol {
+                }
+                if fp.area_mm2.is_finite() && f.area_mm2.is_finite() {
+                    let area_denom = fp.area_mm2.abs().max(f.area_mm2.abs()).max(1e-6);
+                    let rel_area = (fp.area_mm2 - f.area_mm2).abs() / area_denom;
+                    if rel_area > 0.05 {
                         issues.push(format!(
-                            "face_id {} centroid drift {d:.4} mm > tol {char_tol:.4} mm",
-                            f.id
+                            "face_id {} area mismatch {:.2}% > 5.0%",
+                            f.id,
+                            rel_area * 100.0
                         ));
                     }
                 }
