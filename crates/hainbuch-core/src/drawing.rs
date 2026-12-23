@@ -189,8 +189,9 @@ pub struct HoleTableEntry {
     pub view_name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GdtSymbol {
+    #[default]
     Flatness,
     Parallelism,
     Perpendicularity,
@@ -539,14 +540,123 @@ fn ensure_not_symlink(p: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Provenance describing how a STEP AP242 semantic PMI entity was bound to a B-Rep face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepPmiBindingSource {
+    /// Bound deterministically via a persistent [`crate::tnp::TnpFaceKey`] (`ExactOne`).
+    ExplicitTnp,
+    /// Bound via an explicit 1-based B-Rep `target_face_id` (or `F#<id>` tag) validated for surface compatibility.
+    ExplicitFaceId,
+    /// Bound in legacy non-strict mode via deterministic geometric/semantic feature matching (never round-robin).
+    SemanticMatch,
+    /// Could not be safely bound to a compatible B-Rep face — omitted from OCCT XCAF semantic PMI entities.
+    Unbound,
+}
+
+/// Per-entity B-Rep binding provenance record emitted during STEP AP242 semantic PMI export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepPmiBindingEntry {
+    pub entity_kind: String,
+    pub label: String,
+    pub face_id: Option<u32>,
+    pub surface_kind: Option<hainbuch_kernel::SurfaceKind>,
+    pub binding_source: StepPmiBindingSource,
+    pub reason: String,
+}
+
+/// Verification report returned by [`export_step_ap242_with_pmi_verified`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StepPmiExportReport {
+    pub bound_datum_count: usize,
+    pub bound_gdt_count: usize,
+    pub unbound_count: usize,
+    pub bindings: Vec<StepPmiBindingEntry>,
+    pub warnings: Vec<String>,
+}
+
+fn parse_explicit_pmi_face_id(note: &str) -> Option<u32> {
+    let idx = note.find("F#")?;
+    let digits: String = note[idx + 2..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok().filter(|&id| id > 0)
+    }
+}
+
+fn parse_pmi_note_diameter_mm(note: &str) -> Option<f64> {
+    for pat in ["Ø", "ø", "DIA", "dia", "D="] {
+        if let Some(pos) = note.find(pat) {
+            let rest = note[pos + pat.len()..].trim_start();
+            let num: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+                .map(|c| if c == ',' { '.' } else { c })
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn gdt_surface_compatible(sym: GdtSymbol, face: &hainbuch_kernel::FaceInfo) -> bool {
+    match sym {
+        GdtSymbol::Flatness => face.is_planar,
+        GdtSymbol::Circularity
+        | GdtSymbol::Cylindricity
+        | GdtSymbol::Concentricity
+        | GdtSymbol::Runout => !face.is_planar,
+        GdtSymbol::Straightness
+        | GdtSymbol::Parallelism
+        | GdtSymbol::Perpendicularity
+        | GdtSymbol::Angularity
+        | GdtSymbol::Position
+        | GdtSymbol::ProfileLine
+        | GdtSymbol::ProfileSurface => true,
+    }
+}
+
+fn gdt_symbol_to_pmi_kind(sym: GdtSymbol) -> hainbuch_kernel::PmiGdtKind {
+    match sym {
+        GdtSymbol::Flatness => hainbuch_kernel::PmiGdtKind::Flatness,
+        GdtSymbol::Straightness => hainbuch_kernel::PmiGdtKind::Straightness,
+        GdtSymbol::Circularity => hainbuch_kernel::PmiGdtKind::Circularity,
+        GdtSymbol::Cylindricity => hainbuch_kernel::PmiGdtKind::Cylindricity,
+        GdtSymbol::ProfileLine => hainbuch_kernel::PmiGdtKind::ProfileOfLine,
+        GdtSymbol::ProfileSurface => hainbuch_kernel::PmiGdtKind::ProfileOfSurface,
+        GdtSymbol::Parallelism => hainbuch_kernel::PmiGdtKind::Parallelism,
+        GdtSymbol::Perpendicularity => hainbuch_kernel::PmiGdtKind::Perpendicularity,
+        GdtSymbol::Angularity => hainbuch_kernel::PmiGdtKind::Angularity,
+        GdtSymbol::Position => hainbuch_kernel::PmiGdtKind::Position,
+        GdtSymbol::Concentricity => hainbuch_kernel::PmiGdtKind::Concentricity,
+        GdtSymbol::Runout => hainbuch_kernel::PmiGdtKind::CircularRunout,
+    }
+}
+
 /// Exports a STEP AP242 file with **native OCCT XCAF `XCAFDoc_DimTolTool` ISO 10303-242
-/// semantic PMI entities** (`GEOMETRIC_TOLERANCE`, `DATUM`) bound directly to B-Rep faces,
-/// plus structured ISO 16792 `.pmi.json` sidecar metadata.
-pub fn export_step_ap242_with_pmi(
+/// semantic PMI entities** (`GEOMETRIC_TOLERANCE`, `DATUM`) bound deterministically to verified
+/// B-Rep faces — never using arbitrary round-robin indices or incompatible surface fallbacks.
+///
+/// When `strict_bindings` is `true`, EVERY Datum and GD&T callout MUST carry a valid explicit
+/// `tnp_face_key` (resolved uniquely via `tnp_registry`) or compatible `target_face_id`; any
+/// unbound or surface-incompatible entry aborts export with an explicit error.
+/// When `strict_bindings` is `false`, callouts without explicit bindings use deterministic
+/// geometric/semantic matching and any unresolvable callout is honestly marked `Unbound` and
+/// omitted from XCAF semantic entities rather than attached to a wrong face.
+pub fn export_step_ap242_with_pmi_verified(
     solid: &BrepSolid,
     drw: &DrawingOutput,
     path: &std::path::Path,
-) -> Result<(), String> {
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    strict_bindings: bool,
+) -> Result<StepPmiExportReport, String> {
     let pmi_json_path = path.with_extension("pmi.json");
     ensure_not_symlink(path)?;
     ensure_not_symlink(&pmi_json_path)?;
@@ -560,90 +670,350 @@ pub fn export_step_ap242_with_pmi(
     }
 
     let mesh = solid.tessellate(0.4, 0.35);
-    let planar_ids: Vec<u32> = mesh
-        .faces
-        .iter()
-        .filter(|f| f.is_planar)
-        .map(|f| f.id)
-        .collect();
-    let cyl_ids: Vec<u32> = mesh
-        .faces
-        .iter()
-        .filter(|f| f.is_cylindrical)
-        .map(|f| f.id)
-        .collect();
-    let fallback_fid = mesh.faces.first().map_or(1, |f| f.id);
+    let face_by_id = |fid: u32| -> Option<&hainbuch_kernel::FaceInfo> {
+        mesh.faces.iter().find(|f| f.id == fid)
+    };
+    let largest_planar = || -> Option<&hainbuch_kernel::FaceInfo> {
+        mesh.faces
+            .iter()
+            .filter(|f| f.is_planar)
+            .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+    };
 
-    // Collect explicit Datum tags + any datum letters referenced in GD&T callouts
+    let mut report = StepPmiExportReport::default();
     let mut seen_datums: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut bound_datum_normals: Vec<[f32; 3]> = Vec::new();
+    let mut bound_datum_letters: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut pmi_datums: Vec<hainbuch_kernel::PmiDatumSpec> = Vec::new();
-    for (idx, dt) in drw.config.datum_tags.iter().enumerate() {
-        let letter = dt.letter.trim().to_string();
-        if !letter.is_empty() && seen_datums.insert(letter.clone()) {
-            let fid = planar_ids
-                .get(idx % planar_ids.len().max(1))
-                .copied()
-                .unwrap_or(fallback_fid);
+
+    // 1. Resolve explicit Datum tags strictly without round-robin index guessing
+    for dt in &drw.config.datum_tags {
+        let letter = dt.letter.trim().to_uppercase();
+        if letter.is_empty() || !seen_datums.insert(letter.clone()) {
+            continue;
+        }
+        let mut resolved: Option<(u32, StepPmiBindingSource, String)> = None;
+        if let Some(ref tk) = dt.tnp_face_key {
+            if let Some(reg) = tnp_registry {
+                match reg.resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                    crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                        if face_by_id(hits[0]).is_some() {
+                            resolved = Some((
+                                hits[0],
+                                StepPmiBindingSource::ExplicitTnp,
+                                "TNP ExactOne-Zuordnung".into(),
+                            ));
+                        }
+                    }
+                    other => {
+                        report.warnings.push(format!(
+                            "Datum '{letter}': TNP-Referenz nicht eindeutig auflösbar ({other:?}) — kein Fallback auf beliebige Fläche."
+                        ));
+                    }
+                }
+            } else {
+                report.warnings.push(format!(
+                    "Datum '{letter}': TNP-Referenz angegeben, aber kein TnpRegistry übergeben."
+                ));
+            }
+        } else if let Some(fid) = dt.target_face_id {
+            if face_by_id(fid).is_some() {
+                resolved = Some((
+                    fid,
+                    StepPmiBindingSource::ExplicitFaceId,
+                    format!("Explizite Flächen-ID F#{fid}"),
+                ));
+            } else {
+                report.warnings.push(format!(
+                    "Datum '{letter}': ungültige Flächen-ID F#{fid} (außerhalb 1..={}).",
+                    mesh.faces.len()
+                ));
+            }
+        } else if !strict_bindings {
+            // Deterministic orthogonal geometric datum matching ONLY (never idx % len round-robin):
+            if letter == "A" {
+                if let Some(f) = largest_planar() {
+                    resolved = Some((
+                        f.id,
+                        StepPmiBindingSource::SemanticMatch,
+                        "Primärbezug A → größte ebene Fläche".into(),
+                    ));
+                }
+            } else if !bound_datum_normals.is_empty() {
+                // Secondary/tertiary datum must be genuinely orthogonal to already-bound planar datums
+                let orth = mesh
+                    .faces
+                    .iter()
+                    .filter(|f| {
+                        f.is_planar
+                            && bound_datum_normals.iter().all(|bn| {
+                                let dot =
+                                    f.normal[0] * bn[0] + f.normal[1] * bn[1] + f.normal[2] * bn[2];
+                                dot.abs() < 0.08
+                            })
+                    })
+                    .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2));
+                if let Some(f) = orth {
+                    resolved = Some((
+                        f.id,
+                        StepPmiBindingSource::SemanticMatch,
+                        format!("Bezug {letter} → größte orthogonale Bezugsebene"),
+                    ));
+                }
+            }
+        }
+
+        if let Some((fid, src, reason)) = resolved {
+            let f = face_by_id(fid).unwrap();
+            if f.is_planar {
+                bound_datum_normals.push(f.normal);
+            }
+            bound_datum_letters.insert(letter.clone());
             pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
-                letter,
+                letter: letter.clone(),
                 face_id: fid,
             });
-        }
-    }
-    for g in &drw.config.gdt_callouts {
-        let dref = g.datum.trim().to_string();
-        if !dref.is_empty() && seen_datums.insert(dref.clone()) {
-            let idx = pmi_datums.len();
-            let fid = planar_ids
-                .get(idx % planar_ids.len().max(1))
-                .copied()
-                .unwrap_or(fallback_fid);
-            pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
-                letter: dref,
-                face_id: fid,
+            report.bindings.push(StepPmiBindingEntry {
+                entity_kind: "DATUM".into(),
+                label: letter,
+                face_id: Some(fid),
+                surface_kind: Some(f.surface_type),
+                binding_source: src,
+                reason,
+            });
+        } else {
+            let msg = format!(
+                "Datum '{letter}' ohne gültige B-Rep-Flächenbindung (Unbound — nicht in XCAF STEP-PMI exportiert)"
+            );
+            report.warnings.push(msg.clone());
+            report.bindings.push(StepPmiBindingEntry {
+                entity_kind: "DATUM".into(),
+                label: letter,
+                face_id: None,
+                surface_kind: None,
+                binding_source: StepPmiBindingSource::Unbound,
+                reason: msg,
             });
         }
     }
 
-    let pmi_gdts: Vec<hainbuch_kernel::PmiGdtSpec> = drw
-        .config
-        .gdt_callouts
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| g.tolerance_mm.is_finite() && g.tolerance_mm > 0.0)
-        .map(|(idx, g)| {
-            let (kind, prefer_cyl) = match g.symbol {
-                GdtSymbol::Flatness => (hainbuch_kernel::PmiGdtKind::Flatness, false),
-                GdtSymbol::Straightness => (hainbuch_kernel::PmiGdtKind::Straightness, false),
-                GdtSymbol::Circularity => (hainbuch_kernel::PmiGdtKind::Circularity, true),
-                GdtSymbol::Cylindricity => (hainbuch_kernel::PmiGdtKind::Cylindricity, true),
-                GdtSymbol::ProfileLine => (hainbuch_kernel::PmiGdtKind::ProfileOfLine, false),
-                GdtSymbol::ProfileSurface => (hainbuch_kernel::PmiGdtKind::ProfileOfSurface, false),
-                GdtSymbol::Parallelism => (hainbuch_kernel::PmiGdtKind::Parallelism, false),
-                GdtSymbol::Perpendicularity => {
-                    (hainbuch_kernel::PmiGdtKind::Perpendicularity, false)
+    // 2. Resolve GD&T callouts with strict surface-type & datum-reference checks
+    let mut pmi_gdts: Vec<hainbuch_kernel::PmiGdtSpec> = Vec::new();
+    for g in &drw.config.gdt_callouts {
+        if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
+            continue;
+        }
+        let label = format!("{} {:.4} mm", g.symbol.ascii_code(), g.tolerance_mm);
+        let mut resolved: Option<(u32, StepPmiBindingSource, String)> = None;
+        let explicit_note_fid = parse_explicit_pmi_face_id(&g.note);
+
+        if let Some(ref tk) = g.tnp_face_key {
+            if let Some(reg) = tnp_registry {
+                match reg.resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                    crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                        if let Some(f) = face_by_id(hits[0]) {
+                            if gdt_surface_compatible(g.symbol, f) {
+                                resolved = Some((
+                                    f.id,
+                                    StepPmiBindingSource::ExplicitTnp,
+                                    "TNP ExactOne-Zuordnung".into(),
+                                ));
+                            } else {
+                                report.warnings.push(format!(
+                                    "GD&T {label}: TNP-Fläche F#{} ({:?}) ist geometrisch inkompatibel mit {:?}.",
+                                    f.id, f.surface_type, g.symbol
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        report.warnings.push(format!(
+                            "GD&T {label}: TNP-Referenz nicht eindeutig auflösbar ({other:?}) — kein Fallback."
+                        ));
+                    }
                 }
-                GdtSymbol::Angularity => (hainbuch_kernel::PmiGdtKind::Angularity, false),
-                GdtSymbol::Position => (hainbuch_kernel::PmiGdtKind::Position, true),
-                GdtSymbol::Concentricity => (hainbuch_kernel::PmiGdtKind::Concentricity, true),
-                GdtSymbol::Runout => (hainbuch_kernel::PmiGdtKind::CircularRunout, true),
-            };
-            let fid = if prefer_cyl && !cyl_ids.is_empty() {
-                cyl_ids[idx % cyl_ids.len()]
-            } else if !planar_ids.is_empty() {
-                planar_ids[idx % planar_ids.len()]
+            }
+        } else if let Some(fid) = g.target_face_id.or(explicit_note_fid) {
+            if let Some(f) = face_by_id(fid) {
+                if gdt_surface_compatible(g.symbol, f) {
+                    resolved = Some((
+                        f.id,
+                        StepPmiBindingSource::ExplicitFaceId,
+                        format!("Explizite Flächen-ID F#{fid}"),
+                    ));
+                } else {
+                    report.warnings.push(format!(
+                        "GD&T {label}: explizite Fläche F#{fid} ({:?}) ist geometrisch inkompatibel mit {:?} — abgelehnt.",
+                        f.surface_type, g.symbol
+                    ));
+                }
             } else {
-                fallback_fid
+                report.warnings.push(format!(
+                    "GD&T {label}: ungültige Flächen-ID F#{fid} (außerhalb 1..={}).",
+                    mesh.faces.len()
+                ));
+            }
+        } else if !strict_bindings {
+            // Deterministic semantic matching (strict surface kind & internal/external filter, ZERO round-robin)
+            let note_low = g.note.to_ascii_lowercase();
+            let want_internal = note_low.contains("bohrung")
+                || note_low.contains("loch")
+                || note_low.contains("innen")
+                || note_low.contains("bore")
+                || note_low.contains("hole");
+            let want_external = note_low.contains("zapfen")
+                || note_low.contains("welle")
+                || note_low.contains("aussen")
+                || note_low.contains("außen")
+                || note_low.contains("shaft")
+                || note_low.contains("od");
+            let want_planar = matches!(g.symbol, GdtSymbol::Flatness)
+                || note_low.contains("stirn")
+                || note_low.contains("auflage")
+                || note_low.contains("boden")
+                || note_low.contains("plan")
+                || note_low.contains("flaeche")
+                || note_low.contains("fläche");
+            let want_cyl = matches!(
+                g.symbol,
+                GdtSymbol::Circularity
+                    | GdtSymbol::Cylindricity
+                    | GdtSymbol::Concentricity
+                    | GdtSymbol::Runout
+            ) || (matches!(g.symbol, GdtSymbol::Position)
+                && (want_internal || want_external));
+            let dia_hint = parse_pmi_note_diameter_mm(&g.note);
+
+            let matched_face: Option<&hainbuch_kernel::FaceInfo> = if want_cyl {
+                let mut cands: Vec<&hainbuch_kernel::FaceInfo> = mesh
+                    .faces
+                    .iter()
+                    .filter(|f| {
+                        f.is_cylindrical
+                            && gdt_surface_compatible(g.symbol, f)
+                            && (!want_internal || f.is_internal)
+                            && (!want_external || !f.is_internal)
+                    })
+                    .collect();
+                if let Some(d) = dia_hint {
+                    cands.retain(|f| ((2.0 * f.radius_mm) - d).abs() <= 0.5);
+                }
+                cands
+                    .into_iter()
+                    .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+            } else if want_planar {
+                mesh.faces
+                    .iter()
+                    .filter(|f| f.is_planar && gdt_surface_compatible(g.symbol, f))
+                    .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+            } else {
+                None
             };
-            hainbuch_kernel::PmiGdtSpec {
-                gdt_type: kind,
+
+            if let Some(f) = matched_face {
+                resolved = Some((
+                    f.id,
+                    StepPmiBindingSource::SemanticMatch,
+                    format!(
+                        "Semantische Merkmalszuordnung ({:?}, F#{})",
+                        f.surface_type, f.id
+                    ),
+                ));
+            }
+        }
+
+        // Verify any referenced Datum letters are actually bound (never fabricate arbitrary Datum faces!)
+        let dref_raw = g.datum.trim().to_uppercase();
+        let mut datum_refs_ok = true;
+        if let Some((fid, _, _)) = resolved {
+            if !dref_raw.is_empty() {
+                let tokens: Vec<String> = dref_raw
+                    .split(['-', '|', '/', ',', ' '])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for tok in &tokens {
+                    if !bound_datum_letters.contains(tok) {
+                        if !strict_bindings && tok == "A" {
+                            if let Some(df) = largest_planar() {
+                                bound_datum_letters.insert("A".into());
+                                bound_datum_normals.push(df.normal);
+                                pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
+                                    letter: "A".into(),
+                                    face_id: df.id,
+                                });
+                                report.bindings.push(StepPmiBindingEntry {
+                                    entity_kind: "DATUM".into(),
+                                    label: "A".into(),
+                                    face_id: Some(df.id),
+                                    surface_kind: Some(df.surface_type),
+                                    binding_source: StepPmiBindingSource::SemanticMatch,
+                                    reason: "Impliziter Primärbezug A → größte ebene Fläche".into(),
+                                });
+                            } else {
+                                datum_refs_ok = false;
+                            }
+                        } else {
+                            datum_refs_ok = false;
+                            report.warnings.push(format!(
+                                "GD&T {label} (F#{fid}): referenzierter Bezug '{tok}' besitzt keine gültige B-Rep-Flächenbindung."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((fid, src, reason)) = resolved.filter(|_| datum_refs_ok) {
+            let f = face_by_id(fid).unwrap();
+            pmi_gdts.push(hainbuch_kernel::PmiGdtSpec {
+                gdt_type: gdt_symbol_to_pmi_kind(g.symbol),
                 tolerance_mm: g.tolerance_mm,
                 face_id: fid,
-                datum_letter: g.datum.trim().to_string(),
+                datum_letter: dref_raw,
                 note: g.note.clone(),
-            }
-        })
-        .collect();
+            });
+            report.bindings.push(StepPmiBindingEntry {
+                entity_kind: "GDT".into(),
+                label,
+                face_id: Some(fid),
+                surface_kind: Some(f.surface_type),
+                binding_source: src,
+                reason,
+            });
+        } else {
+            let msg = format!(
+                "GD&T {label} ('{}') ohne eindeutige, geometrisch kompatible B-Rep-Flächenbindung (Unbound — nicht in XCAF STEP-PMI exportiert)",
+                g.note
+            );
+            report.warnings.push(msg.clone());
+            report.bindings.push(StepPmiBindingEntry {
+                entity_kind: "GDT".into(),
+                label,
+                face_id: None,
+                surface_kind: None,
+                binding_source: StepPmiBindingSource::Unbound,
+                reason: msg,
+            });
+        }
+    }
+
+    report.bound_datum_count = pmi_datums.len();
+    report.bound_gdt_count = pmi_gdts.len();
+    report.unbound_count = report
+        .bindings
+        .iter()
+        .filter(|b| b.binding_source == StepPmiBindingSource::Unbound)
+        .count();
+
+    if strict_bindings && report.unbound_count > 0 {
+        return Err(format!(
+            "Strikter STEP AP242 PMI-Export abgelehnt: {} PMI-Element(e) ohne gültige/kompatible B-Rep-Flächenbindung ({})",
+            report.unbound_count,
+            report.warnings.join("; ")
+        ));
+    }
 
     if !pmi_gdts.is_empty() || !pmi_datums.is_empty() {
         solid
@@ -689,6 +1059,24 @@ pub fn export_step_ap242_with_pmi(
         "SURFACE_FINISH: {}",
         sanitize_step_comment(&drw.config.surface_finish)
     );
+    let _ = writeln!(
+        pmi,
+        "PMI_BINDING_SUMMARY: bound_datums={}, bound_gdt={}, unbound={}",
+        report.bound_datum_count, report.bound_gdt_count, report.unbound_count
+    );
+    for b in &report.bindings {
+        let _ = writeln!(
+            pmi,
+            "PMI_BINDING: {} | {} | FACE={} | SOURCE={:?} | {}",
+            b.entity_kind,
+            sanitize_step_comment(&b.label),
+            b.face_id
+                .map(|id| format!("F#{id}"))
+                .unwrap_or_else(|| "UNBOUND".into()),
+            b.binding_source,
+            sanitize_step_comment(&b.reason)
+        );
+    }
     for g in &drw.config.gdt_callouts {
         let _ = writeln!(
             pmi,
@@ -732,6 +1120,9 @@ pub fn export_step_ap242_with_pmi(
         "surface_finish": drw.config.surface_finish,
         "datum_tags": drw.config.datum_tags,
         "gdt_callouts": drw.config.gdt_callouts,
+        "pmi_bindings": report.bindings,
+        "unbound_pmi_count": report.unbound_count,
+        "binding_warnings": report.warnings,
         "dimensions": drw.config.manual_dimensions.iter().map(|m| m.formatted_label()).collect::<Vec<_>>(),
         "threads": drw.detected_threads.iter().map(|t| serde_json::json!({
             "designation": t.designation,
@@ -745,23 +1136,42 @@ pub fn export_step_ap242_with_pmi(
         .map_err(|e| format!("PMI-JSON Serialisierungsfehler: {e}"))?;
     ensure_not_symlink(&pmi_json_path)?;
     std::fs::write(&pmi_json_path, json_str).map_err(|e| format!("PMI-JSON Schreibfehler: {e}"))?;
-    Ok(())
+    Ok(report)
 }
 
-/// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Convenience wrapper around [`export_step_ap242_with_pmi_verified`] in non-strict legacy mode
+/// (never attaches unbound or surface-incompatible callouts to arbitrary faces).
+pub fn export_step_ap242_with_pmi(
+    solid: &BrepSolid,
+    drw: &DrawingOutput,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    export_step_ap242_with_pmi_verified(solid, drw, path, None, false).map(|_| ())
+}
+
+/// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet,
+/// optionally bound directly to a 3D B-Rep face and/or persistent TNP face key for STEP AP242 PMI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DatumTag {
     pub letter: String,
     pub x_mm: f64,
     pub y_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GdtCallout {
     pub symbol: GdtSymbol,
     pub tolerance_mm: f64,
     pub datum: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_face_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

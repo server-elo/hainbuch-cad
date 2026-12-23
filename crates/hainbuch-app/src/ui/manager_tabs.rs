@@ -266,10 +266,12 @@ impl DimXpertState {
             {
                 continue;
             }
-            let face_id = prev_datum_faces
-                .iter()
-                .find(|(pl, _)| pl.eq_ignore_ascii_case(&lbl))
-                .and_then(|(_, fid)| *fid);
+            let face_id = dt.target_face_id.or_else(|| {
+                prev_datum_faces
+                    .iter()
+                    .find(|(pl, _)| pl.eq_ignore_ascii_case(&lbl))
+                    .and_then(|(_, fid)| *fid)
+            });
             next_datums.push(DimXpertDatum {
                 label: lbl,
                 face_id,
@@ -285,7 +287,9 @@ impl DimXpertState {
                 g.datum.trim().to_ascii_uppercase()
             };
             let tol = g.tolerance_mm.clamp(0.001, 50.0);
-            let face_id = crate::viewport::pmi_overlay::parse_face_id_from_pmi_note(&g.note)
+            let face_id = g
+                .target_face_id
+                .or_else(|| crate::viewport::pmi_overlay::parse_face_id_from_pmi_note(&g.note))
                 .or_else(|| self.annotations.get(idx).and_then(|a| a.face_id));
             next_ann.push(DimXpertEntry {
                 id: (idx + 1) as u32,
@@ -316,12 +320,16 @@ impl DimXpertState {
                         letter: d.label.clone(),
                         x_mm: existing.x_mm,
                         y_mm: existing.y_mm,
+                        target_face_id: d.face_id.or(existing.target_face_id),
+                        tnp_face_key: existing.tnp_face_key.clone(),
                     }
                 } else {
                     DatumTag {
                         letter: d.label.clone(),
                         x_mm: 55.0 + (idx as f64) * 28.0,
                         y_mm: 48.0,
+                        target_face_id: d.face_id,
+                        tnp_face_key: None,
                     }
                 }
             })
@@ -354,11 +362,17 @@ impl DimXpertState {
                     }
                     (None, _) => preserved_note,
                 };
+                let preserved_tnp = prev_gdt
+                    .get(idx)
+                    .filter(|pg| pg.symbol == a.symbol)
+                    .and_then(|pg| pg.tnp_face_key.clone());
                 GdtCallout {
                     symbol: a.symbol,
                     tolerance_mm: a.tolerance_mm,
                     datum: a.datum_ref.clone(),
                     note,
+                    target_face_id: a.face_id,
+                    tnp_face_key: preserved_tnp,
                 }
             })
             .collect();

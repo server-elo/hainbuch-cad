@@ -596,12 +596,14 @@ fn val08_metrology_analytical_runout_guard_band_and_kabsch_so3_recovery() {
             tolerance_mm: 0.250,
             datum: "A".into(),
             note: "Bohrung".into(),
+            ..Default::default()
         },
         GdtCallout {
             symbol: GdtSymbol::Runout,
             tolerance_mm: 0.020,
             datum: "A".into(),
             note: "Bohrung".into(),
+            ..Default::default()
         },
     ];
     let rep = inspect_brep_metrology_adaptive(&ring, &mesh, &[], &callouts, Some(outer_face.id));
@@ -1627,4 +1629,338 @@ fn val15_v17_7_assembly_local_dof_tnp_edges_4grid_gate_and_continuity() {
         .split_face(top_face.id, &PlaneFrame::right().offset(20.0))
         .unwrap();
     assert!(split_bar.audit_surface_continuity().g2_edge_count >= 1);
+}
+
+/// Independent Validation Test 16 (v17.8.0):
+/// - Verified STEP AP242 semantic PMI face bindings (no round-robin fallback, strict TNP/face-ID &
+///   surface-type validation, honest `Unbound` provenance in non-strict mode, hard error in strict mode).
+/// - Strict 4-grid FEM verification requiring BOTH displacement AND strain energy strictly inside
+///   their exact 3-grid Richardson GCI bands (rejects energy divergence, stagnation, and out-of-band jumps).
+/// - Bijective & geometric `TnpRegistry::verify_completeness` catching stale IDs, missing IDs,
+///   duplicate keys, `TnpRole::Unknown`, and fingerprint surface-kind mismatches.
+#[test]
+fn val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp() {
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi_verified, generate_drawing, DatumTag, DrawingDocument,
+        GdtCallout, GdtSymbol, StepPmiBindingSource,
+    };
+    use hainbuch_core::fem::{compute_richardson_gci, AdaptiveConvergenceStep, FemMesherKind};
+    use hainbuch_core::tnp::{TnpFaceKey, TnpRegistry, TnpRole};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_kernel::{BrepSolid, SurfaceKind};
+    use hainbuch_sketch::Sketch2D;
+
+    // ------------------------------------------------------------------------
+    // A. Verified STEP AP242 Semantic PMI Face Bindings
+    // ------------------------------------------------------------------------
+    let doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().expect("flange solid");
+    let planar_face = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar)
+        .expect("planar face");
+    let cyl_face = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical)
+        .expect("cylindrical face");
+    let planar_tnp = out
+        .tnp_registry
+        .face_id_to_key
+        .get(&planar_face.id)
+        .cloned()
+        .expect("TNP key for planar face");
+    let cyl_tnp = out
+        .tnp_registry
+        .face_id_to_key
+        .get(&cyl_face.id)
+        .cloned()
+        .expect("TNP key for cylindrical face");
+
+    // A1: Explicit TNP + Explicit Face ID bindings succeed in strict_bindings=true mode
+    let mut cfg_ok = DrawingDocument::for_part(&doc);
+    cfg_ok.datum_tags = vec![DatumTag {
+        letter: "A".into(),
+        x_mm: 50.0,
+        y_mm: 50.0,
+        target_face_id: Some(planar_face.id),
+        tnp_face_key: Some(planar_tnp.clone()),
+    }];
+    cfg_ok.gdt_callouts = vec![
+        GdtCallout {
+            symbol: GdtSymbol::Flatness,
+            tolerance_mm: 0.015,
+            datum: String::new(),
+            note: "Planflaeche".into(),
+            target_face_id: Some(planar_face.id),
+            tnp_face_key: Some(planar_tnp.clone()),
+        },
+        GdtCallout {
+            symbol: GdtSymbol::Cylindricity,
+            tolerance_mm: 0.012,
+            datum: "A".into(),
+            note: "Zylinderflaeche".into(),
+            target_face_id: Some(cyl_face.id),
+            tnp_face_key: Some(cyl_tnp.clone()),
+        },
+    ];
+    let drw_ok = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_ok,
+    );
+    let step_ok = std::env::temp_dir().join(format!(
+        "hainbuch_val16_pmi_strict_ok_{}.step",
+        std::process::id()
+    ));
+    let rep_ok = export_step_ap242_with_pmi_verified(
+        solid,
+        &drw_ok,
+        &step_ok,
+        Some(&out.tnp_registry),
+        true,
+    )
+    .expect("strict PMI export with valid TNP bindings must succeed");
+    assert_eq!(rep_ok.bound_datum_count, 1);
+    assert_eq!(rep_ok.bound_gdt_count, 2);
+    assert_eq!(rep_ok.unbound_count, 0);
+    assert!(rep_ok
+        .bindings
+        .iter()
+        .all(|b| b.binding_source == StepPmiBindingSource::ExplicitTnp));
+    let step_txt = std::fs::read_to_string(&step_ok).expect("read step");
+    assert!(step_txt.contains("DATUM"));
+    assert!(step_txt.contains("FLATNESS_TOLERANCE") || step_txt.contains("GEOMETRIC_TOLERANCE"));
+    let pmi_json =
+        std::fs::read_to_string(step_ok.with_extension("pmi.json")).expect("read pmi.json");
+    assert!(pmi_json.contains("\"pmi_bindings\"") && pmi_json.contains("\"ExplicitTnp\""));
+    let _ = std::fs::remove_file(&step_ok);
+    let _ = std::fs::remove_file(step_ok.with_extension("pmi.json"));
+
+    // A2: Strict mode REJECTS surface-incompatible binding (Cylindricity bound to planar face!)
+    let mut cfg_bad_surf = cfg_ok.clone();
+    cfg_bad_surf.gdt_callouts = vec![GdtCallout {
+        symbol: GdtSymbol::Cylindricity,
+        tolerance_mm: 0.01,
+        datum: "A".into(),
+        note: "Wrong planar binding".into(),
+        target_face_id: Some(planar_face.id),
+        tnp_face_key: Some(planar_tnp.clone()),
+    }];
+    let drw_bad_surf = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_bad_surf,
+    );
+    let step_bad = std::env::temp_dir().join(format!(
+        "hainbuch_val16_pmi_bad_surf_{}.step",
+        std::process::id()
+    ));
+    assert!(
+        export_step_ap242_with_pmi_verified(
+            solid,
+            &drw_bad_surf,
+            &step_bad,
+            Some(&out.tnp_registry),
+            true
+        )
+        .is_err(),
+        "strict_bindings=true must reject Cylindricity bound to planar face"
+    );
+    let _ = std::fs::remove_file(&step_bad);
+    let _ = std::fs::remove_file(step_bad.with_extension("pmi.json"));
+
+    // A3: Non-strict mode on pure box with Cylindricity callout marks it Unbound (NEVER attaches to Face #1!)
+    let pure_box = BrepSolid::make_box([40.0, 20.0, 30.0], [0.0; 3]).unwrap();
+    let box_mesh = pure_box.tessellate(0.3, 0.25);
+    let box_mp = pure_box.mass_properties();
+    let box_doc = PartDocument::empty("PureBox");
+    let mut cfg_unbound = DrawingDocument::for_part(&box_doc);
+    cfg_unbound.gdt_callouts = vec![GdtCallout {
+        symbol: GdtSymbol::Cylindricity,
+        tolerance_mm: 0.01,
+        datum: String::new(),
+        note: "Nonexistent cylinder".into(),
+        ..Default::default()
+    }];
+    let drw_unbound =
+        generate_drawing(&box_doc, &pure_box, &box_mesh, &box_mp, 100.0, &cfg_unbound);
+    let step_unbound = std::env::temp_dir().join(format!(
+        "hainbuch_val16_pmi_unbound_{}.step",
+        std::process::id()
+    ));
+    let rep_unbound =
+        export_step_ap242_with_pmi_verified(&pure_box, &drw_unbound, &step_unbound, None, false)
+            .expect("non-strict export should succeed while marking unbindable callout Unbound");
+    assert_eq!(rep_unbound.bound_gdt_count, 0);
+    assert_eq!(rep_unbound.unbound_count, 1);
+    assert_eq!(
+        rep_unbound.bindings[0].binding_source,
+        StepPmiBindingSource::Unbound
+    );
+    assert!(rep_unbound.bindings[0].face_id.is_none());
+    let _ = std::fs::remove_file(&step_unbound);
+    let _ = std::fs::remove_file(step_unbound.with_extension("pmi.json"));
+
+    // ------------------------------------------------------------------------
+    // B. Strict 4-Grid FEM Verification (Displacement + Strain Energy + Exact GCI Band)
+    // ------------------------------------------------------------------------
+    let make_step = |res: usize, h: f64, u: f64, e: f64| AdaptiveConvergenceStep {
+        grid_resolution: res,
+        num_elements: res * res * res,
+        num_dofs: (res + 1) * (res + 1) * (res + 1) * 3,
+        characteristic_h_mm: Some(h),
+        max_displacement_mm: u,
+        strain_energy_mj: e,
+        max_von_mises_mpa: 100.0,
+        probe_von_mises_mpa: vec![],
+        disp_delta_pct: None,
+        energy_delta_pct: None,
+        stress_delta_pct: None,
+        equilibrium_error_rel: 1e-9,
+        elapsed_ms: 1.0,
+    };
+    // Exact O(h^2) convergence for BOTH u(h) = 1.0 - 0.01*h^2 and E(h) = 10.0 - 0.1*h^2
+    let steps_exact = vec![
+        make_step(4, 4.0, 1.0 - 0.01 * 16.0, 10.0 - 0.1 * 16.0),
+        make_step(8, 2.0, 1.0 - 0.01 * 4.0, 10.0 - 0.1 * 4.0),
+        make_step(16, 1.0, 1.0 - 0.01 * 1.0, 10.0 - 0.1 * 1.0),
+        make_step(32, 0.5, 1.0 - 0.01 * 0.25, 10.0 - 0.1 * 0.25),
+    ];
+    let gci_exact = compute_richardson_gci(&steps_exact, FemMesherKind::ConformalTet10Gmsh)
+        .expect("exact 4-grid GCI");
+    assert_eq!(gci_exact.fourth_grid_verified, Some(true));
+    assert!(gci_exact.fourth_grid_relative_error_pct.unwrap() < 0.5);
+    assert!(gci_exact.fourth_grid_energy_relative_error_pct.unwrap() < 0.5);
+
+    // B2: Displacement converges cleanly on Grid 4, but Strain Energy diverges outside GCI band -> MUST FAIL!
+    let mut steps_energy_bad = steps_exact.clone();
+    steps_energy_bad[3].strain_energy_mj = 9.50; // regresses & exits exact 3-grid energy GCI band
+    let gci_energy_bad =
+        compute_richardson_gci(&steps_energy_bad, FemMesherKind::ConformalTet10Gmsh)
+            .expect("4-grid GCI with energy failure");
+    assert_eq!(
+        gci_energy_bad.fourth_grid_verified,
+        Some(false),
+        "Strain-energy failure on Grid 4 MUST fail fourth_grid_verified even when displacement converges"
+    );
+
+    // B3: Tiny 3-grid GCI band (~0.06%) with Grid 4 jumping 0.8% away (< old 1.5% floor!) -> MUST FAIL!
+    let steps_small_band = vec![
+        make_step(4, 4.0, 10.0 - 0.005 * 16.0, 100.0 - 0.05 * 16.0),
+        make_step(8, 2.0, 10.0 - 0.005 * 4.0, 100.0 - 0.05 * 4.0),
+        make_step(16, 1.0, 10.0 - 0.005 * 1.0, 100.0 - 0.05 * 1.0),
+        make_step(32, 0.5, 10.08, 100.0 - 0.05 * 0.25), // 0.8% off limit vs ~0.063% GCI band!
+    ];
+    let gci_jump = compute_richardson_gci(&steps_small_band, FemMesherKind::ConformalTet10Gmsh)
+        .expect("4-grid GCI with small band jump");
+    assert_eq!(
+        gci_jump.fourth_grid_verified,
+        Some(false),
+        "0.8% jump outside a ~0.06% GCI band MUST fail (old 1.5% floor removed)"
+    );
+
+    // B4: Stagnant Grid 4 (u4 == u3, e4 == e3) -> MUST FAIL!
+    let mut steps_stagnant = steps_exact.clone();
+    steps_stagnant[3].max_displacement_mm = steps_stagnant[2].max_displacement_mm;
+    steps_stagnant[3].strain_energy_mj = steps_stagnant[2].strain_energy_mj;
+    let gci_stagnant = compute_richardson_gci(&steps_stagnant, FemMesherKind::ConformalTet10Gmsh)
+        .expect("4-grid GCI stagnant");
+    assert_eq!(
+        gci_stagnant.fourth_grid_verified,
+        Some(false),
+        "Stagnant Grid 4 must fail fourth_grid_verified"
+    );
+
+    // ------------------------------------------------------------------------
+    // C. Bijective & Geometric TNP Completeness Verification
+    // ------------------------------------------------------------------------
+    let mut bx_doc = PartDocument::empty("TnpCompletenessBox");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 30.0, 20.0, false);
+    let sid = bx_doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    bx_doc.push_feature(
+        "Boss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: 15.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let bx_out = bx_doc.rebuild(0.3);
+    assert_eq!(bx_out.mesh.faces.len(), 6);
+    assert!(
+        bx_out
+            .tnp_registry
+            .verify_completeness(6, Some(&bx_out.mesh)),
+        "Freshly rebuilt box must satisfy bijective & geometric TNP completeness"
+    );
+
+    // C1: Stale extra face ID > face_count
+    let mut stale_reg: TnpRegistry = bx_out.tnp_registry.clone();
+    let stale_key = TnpFaceKey {
+        feature_id: 99,
+        role: TnpRole::Side,
+        local_index: 9,
+        split_index: 0,
+    };
+    stale_reg.face_id_to_key.insert(7, stale_key.clone());
+    stale_reg.key_to_face_ids.insert(stale_key, vec![7]);
+    assert!(!stale_reg.verify_completeness(6, Some(&bx_out.mesh)));
+
+    // C2: Missing face ID (only 5 of 6)
+    let mut missing_reg = bx_out.tnp_registry.clone();
+    if let Some(k) = missing_reg.face_id_to_key.remove(&3) {
+        missing_reg.key_to_face_ids.remove(&k);
+    }
+    assert!(!missing_reg.verify_completeness(6, Some(&bx_out.mesh)));
+
+    // C3: Duplicate key shared by two faces
+    let mut dup_reg = bx_out.tnp_registry.clone();
+    let k1 = dup_reg.face_id_to_key.get(&1).cloned().unwrap();
+    if let Some(k2) = dup_reg.face_id_to_key.insert(2, k1.clone()) {
+        dup_reg.key_to_face_ids.remove(&k2);
+    }
+    dup_reg.key_to_face_ids.insert(k1, vec![1, 2]);
+    assert!(!dup_reg.verify_completeness(6, Some(&bx_out.mesh)));
+
+    // C4: TnpRole::Unknown
+    let mut unk_reg = bx_out.tnp_registry.clone();
+    let unk_key = TnpFaceKey {
+        feature_id: 2,
+        role: TnpRole::Unknown,
+        local_index: 0,
+        split_index: 0,
+    };
+    if let Some(old) = unk_reg.face_id_to_key.insert(1, unk_key.clone()) {
+        unk_reg.key_to_face_ids.remove(&old);
+    }
+    unk_reg.key_to_face_ids.insert(unk_key, vec![1]);
+    assert!(!unk_reg.verify_completeness(6, Some(&bx_out.mesh)));
+
+    // C5: Geometric fingerprint surface-kind mismatch against live mesh
+    let mut mismatch_reg = bx_out.tnp_registry.clone();
+    let f1_key = mismatch_reg.face_id_to_key.get(&1).cloned().unwrap();
+    if let Some(fp) = mismatch_reg.face_fingerprints.get_mut(&f1_key) {
+        fp.surface_kind = SurfaceKind::Cylinder; // live box face #1 is Plane!
+    }
+    assert!(!mismatch_reg.verify_completeness(6, Some(&bx_out.mesh)));
 }

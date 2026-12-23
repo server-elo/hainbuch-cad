@@ -8498,12 +8498,14 @@ mod tests {
             letter: "A".into(),
             x_mm: 90.0,
             y_mm: 60.0,
+            ..Default::default()
         });
         app.ctrl.doc.pmi_gdt.push(GdtCallout {
             symbol: GdtSymbol::Flatness,
             tolerance_mm: 0.02,
             datum: "A".into(),
             note: "F#1 Planflaeche".into(),
+            ..Default::default()
         });
         app.sync_pmi_from_part_to_drawing();
         assert_eq!(app.workspaces.drawing.drawing_cfg.datum_tags.len(), 1);
@@ -8593,6 +8595,7 @@ mod tests {
                 letter: "B".into(),
                 x_mm: 55.0,
                 y_mm: 40.0,
+                ..Default::default()
             }],
             ..DrawingDocument::default()
         };

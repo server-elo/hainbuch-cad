@@ -5945,11 +5945,13 @@ mod tests {
             tolerance_mm: 0.05,
             datum: "A".into(),
             note: "Oberer Zapfen Ø40".into(),
+            ..Default::default()
         }];
         let datums = vec![DatumTag {
             letter: "A".into(),
             x_mm: 0.0,
             y_mm: 0.0,
+            ..Default::default()
         }];
         let rep_coax = inspect_brep_metrology(&coaxial, &mesh_coax, &datums, &callouts, None);
         assert!(
@@ -6007,12 +6009,14 @@ mod tests {
                 tolerance_mm: 0.02,
                 datum: "A".into(),
                 note: "Spannkegel".into(),
+                ..Default::default()
             },
             GdtCallout {
                 symbol: GdtSymbol::Flatness,
                 tolerance_mm: 0.01,
                 datum: String::new(),
                 note: "Plananschlag Y=45 mm".into(),
+                ..Default::default()
             },
         ];
         let rep = inspect_brep_metrology(&cone, &mesh, &[], &callouts, None);
@@ -6161,6 +6165,7 @@ mod tests {
                 tolerance_mm: 0.01,
                 datum: "A".into(),
                 note: "Nonexistent bore".into(),
+                ..Default::default()
             },
             // Explicit non-existent face #99999 MUST NOT fall back to another planar face
             GdtCallout {
@@ -6168,6 +6173,7 @@ mod tests {
                 tolerance_mm: 0.05,
                 datum: String::new(),
                 note: "Face #99999".into(),
+                ..Default::default()
             },
         ];
         let rep = inspect_brep_metrology(&bx, &mesh, &[], &callouts, None);
@@ -6287,18 +6293,21 @@ mod tests {
                 tolerance_mm: 0.2,
                 datum: String::new(),
                 note: "Datumless position".into(),
+                ..Default::default()
             },
             GdtCallout {
                 symbol: GdtSymbol::Position,
                 tolerance_mm: 0.3,
                 datum: "A".into(),
                 note: "Schlitzbreite / Elastomer-Steg".into(),
+                ..Default::default()
             },
             GdtCallout {
                 symbol: GdtSymbol::Angularity,
                 tolerance_mm: 0.05,
                 datum: String::new(),
                 note: "Datumless angle".into(),
+                ..Default::default()
             },
         ];
         let rep = inspect_brep_metrology(&cyl, &mesh, &[], &callouts, None);
@@ -6332,6 +6341,7 @@ mod tests {
                 tolerance_mm: 0.02,
                 datum: "A".into(),
                 note: "Zentralbohrung Ø80 H7".into(),
+                ..Default::default()
             },
             // External shaft hint matches the external cylinder cleanly
             GdtCallout {
@@ -6339,6 +6349,7 @@ mod tests {
                 tolerance_mm: 0.02,
                 datum: "A".into(),
                 note: "Zapfen Ø80 g6".into(),
+                ..Default::default()
             },
         ];
 
@@ -6401,6 +6412,7 @@ mod tests {
             tolerance_mm: 0.020,
             datum: "A".into(),
             note: "Zapfen Ø40".into(),
+            ..Default::default()
         }];
         let rep_gb = inspect_brep_metrology(&near_limit, &mesh_gb, &[], &gb_callout, None);
         assert_eq!(

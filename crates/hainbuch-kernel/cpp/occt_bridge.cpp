@@ -8788,19 +8788,19 @@ void export_step_ap242_semantic_pmi_file(
 
         auto get_face_label = [&](uint32_t face_id) -> TDF_Label {
             if (num_faces <= 0) {
-                if (face_id > 0) {
-                    throw std::runtime_error(
-                        "E_INVALID_INPUT|PMI face_id out of range (shape has no faces)");
-                }
-                return part_label;
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI face_id out of range (shape has no faces)");
+            }
+            if (face_id == 0) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI face_id must be >= 1 (explicit B-Rep face binding required; 0 is forbidden)");
             }
             if (face_id > static_cast<uint32_t>(num_faces)) {
                 throw std::runtime_error(
                     "E_INVALID_INPUT|PMI face_id " + std::to_string(face_id) +
                     " exceeds shape face count " + std::to_string(num_faces));
             }
-            // face_id == 0 defaults to face 1 per PmiGdtSpec/PmiDatumSpec contract.
-            int idx = (face_id >= 1) ? static_cast<int>(face_id) : 1;
+            int idx = static_cast<int>(face_id);
             const TopoDS_Shape& f = face_map(idx);
             TDF_Label sub = shape_tool->AddSubShape(part_label, f);
             return sub.IsNull() ? part_label : sub;
@@ -8838,6 +8838,24 @@ void export_step_ap242_semantic_pmi_file(
                     "E_INVALID_INPUT|PMI geometric tolerance_mm must be finite and > 0");
             }
             TDF_Label flab = get_face_label(g.face_id);
+            // Validate B-Rep surface-type compatibility so cylindrical tolerances never attach
+            // to flat planes and flatness never attaches to curved surfaces.
+            {
+                const TopoDS_Face& target_face = TopoDS::Face(face_map(static_cast<int>(g.face_id)));
+                BRepAdaptor_Surface surf(target_face, Standard_False);
+                GeomAbs_SurfaceType st = surf.GetType();
+                if (g.gdt_type == 0 && st != GeomAbs_Plane) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|PMI Flatness requires a planar B-Rep face (face_id=" +
+                        std::to_string(g.face_id) + ")");
+                }
+                if ((g.gdt_type == 2 || g.gdt_type == 3 || g.gdt_type == 10 || g.gdt_type == 11)
+                    && st == GeomAbs_Plane) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|PMI circular/cylindrical/runout tolerance cannot attach to a planar B-Rep face (face_id=" +
+                        std::to_string(g.face_id) + ")");
+                }
+            }
             TDF_Label gt_lab = dimtol_tool->AddGeomTolerance();
             if (gt_lab.IsNull()) {
                 throw std::runtime_error("E_IO|OCCT XCAF AddGeomTolerance returned null label");

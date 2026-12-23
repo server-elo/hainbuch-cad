@@ -1423,6 +1423,7 @@ fn bench20_v7_full_industrial_formats_3mf_urdf_ap242_pmi_and_drawing_views() {
         tolerance_mm: 0.015,
         datum: "A".into(),
         note: "Planlauf Stirnflaeche".into(),
+        ..Default::default()
     });
     drw_cfg.offset_sections.push(OffsetSectionSpec {
         label: "A".into(),
@@ -2013,18 +2014,21 @@ fn bench24_v8_native_ap242_xcaf_pmi_surfacing_and_sheet_metal_hem_jog() {
         letter: "A".into(),
         x_mm: 80.0,
         y_mm: 120.0,
+        ..Default::default()
     });
     dcfg.gdt_callouts.push(GdtCallout {
         symbol: GdtSymbol::Flatness,
         tolerance_mm: 0.02,
         datum: String::new(),
         note: "Basisflaeche".into(),
+        ..Default::default()
     });
     dcfg.gdt_callouts.push(GdtCallout {
         symbol: GdtSymbol::Perpendicularity,
         tolerance_mm: 0.05,
         datum: "A".into(),
         note: "Seitenflaeche zu A".into(),
+        ..Default::default()
     });
     let drw = generate_drawing(
         &doc,
@@ -2641,18 +2645,21 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
         letter: "A".into(),
         x_mm: 80.0,
         y_mm: 120.0,
+        ..Default::default()
     });
     dcfg.gdt_callouts.push(GdtCallout {
         symbol: GdtSymbol::Flatness,
         tolerance_mm: 0.015,
         datum: String::new(),
         note: "Stirnflaeche".into(),
+        ..Default::default()
     });
     dcfg.gdt_callouts.push(GdtCallout {
         symbol: GdtSymbol::Position,
         tolerance_mm: 0.05,
         datum: "A".into(),
         note: "Lochbild".into(),
+        ..Default::default()
     });
     let drw = generate_drawing(
         &hdoc,
@@ -3890,6 +3897,7 @@ fn bench30_v14_independent_physics_cross_verification() {
         tolerance_mm: 0.020,
         datum: "A".into(),
         note: "Zapfen Ø40".into(),
+        ..Default::default()
     }];
     let make_spindle = |ecc_mm: f64| -> BrepSolid {
         let b = BrepSolid::make_cylinder(40.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
@@ -7114,6 +7122,7 @@ fn bench40_v17_4_end_to_end_wiring_and_bug_sweep_gates() {
             tolerance_mm: 0.02,
             datum: "A".into(),
             note: "Spannkegel".into(),
+            ..Default::default()
         }];
         let rep = inspect_brep_metrology(&cone, &mesh, &[], &callouts, None);
         assert_eq!(rep.gdt_checks.len(), 1);
@@ -7890,4 +7899,175 @@ fn bench43_v17_7_geometry_and_numerical_excellence() {
         let a2 = doc.rebuild_shared_mesh(&mut cache, 0.25).unwrap();
         assert!(Arc::ptr_eq(&a1, &a2));
     }
+}
+
+/// Benchmark 44 (v17.8.0): Release gate for verified STEP AP242 semantic PMI face bindings,
+/// strict 4-grid FEM displacement+strain-energy GCI verification, and bijective TNP completeness.
+#[test]
+fn bench44_v17_8_pmi_fem_4grid_and_tnp_integrity() {
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi_verified, generate_drawing, DatumTag, DrawingDocument,
+        GdtCallout, GdtSymbol, StepPmiBindingSource,
+    };
+    use hainbuch_core::fem::{
+        compute_richardson_gci, run_adaptive_mesh_convergence, AdaptiveConvergenceConfig,
+        AdaptiveConvergenceStep, BoundarySide, ConvergenceVerdict, FemConfig, FemMesherKind,
+        FemVerificationLevel,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_kernel::{BrepSolid, SurfaceKind};
+
+    // Gate 1: Verified STEP AP242 semantic PMI bindings (strict pass + strict reject + honest Unbound)
+    let doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().expect("flange solid");
+    let tnp_issues = out
+        .tnp_registry
+        .completeness_issues(out.mesh.faces.len(), Some(&out.mesh));
+    assert!(
+        tnp_issues.is_empty(),
+        "Flange TNP registry must satisfy bijective & geometric completeness: {tnp_issues:?}"
+    );
+    let p_face = out.mesh.faces.iter().find(|f| f.is_planar).unwrap();
+    let c_face = out.mesh.faces.iter().find(|f| f.is_cylindrical).unwrap();
+    let mut dcfg = DrawingDocument::for_part(&doc);
+    dcfg.datum_tags = vec![DatumTag {
+        letter: "A".into(),
+        x_mm: 50.0,
+        y_mm: 50.0,
+        target_face_id: Some(p_face.id),
+        tnp_face_key: out.tnp_registry.face_id_to_key.get(&p_face.id).cloned(),
+    }];
+    dcfg.gdt_callouts = vec![GdtCallout {
+        symbol: GdtSymbol::Cylindricity,
+        tolerance_mm: 0.015,
+        datum: "A".into(),
+        note: "Bohrung".into(),
+        target_face_id: Some(c_face.id),
+        tnp_face_key: out.tnp_registry.face_id_to_key.get(&c_face.id).cloned(),
+    }];
+    let drw = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &dcfg,
+    );
+    let path = std::env::temp_dir().join(format!(
+        "hainbuch_bench44_pmi_verified_{}.step",
+        std::process::id()
+    ));
+    let rep =
+        export_step_ap242_with_pmi_verified(solid, &drw, &path, Some(&out.tnp_registry), true)
+            .expect("strict STEP AP242 PMI export");
+    assert_eq!(rep.bound_datum_count, 1);
+    assert_eq!(rep.bound_gdt_count, 1);
+    assert_eq!(rep.unbound_count, 0);
+    assert_eq!(
+        rep.bindings[0].binding_source,
+        StepPmiBindingSource::ExplicitTnp
+    );
+    assert_eq!(
+        rep.bindings[1].binding_source,
+        StepPmiBindingSource::ExplicitTnp
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("pmi.json"));
+
+    // Reject incompatible surface binding in strict mode
+    dcfg.gdt_callouts[0].target_face_id = Some(p_face.id);
+    dcfg.gdt_callouts[0].tnp_face_key = out.tnp_registry.face_id_to_key.get(&p_face.id).cloned();
+    let drw_bad = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &dcfg,
+    );
+    assert!(export_step_ap242_with_pmi_verified(
+        solid,
+        &drw_bad,
+        &path,
+        Some(&out.tnp_registry),
+        true
+    )
+    .is_err());
+
+    // Gate 2: Real 4-grid FEM cantilever verifies BOTH displacement AND strain energy
+    let bar = BrepSolid::make_box([40.0, 20.0, 20.0], [0.0; 3]).unwrap();
+    let bm = bar.tessellate(0.5, 0.35);
+    let bmp = bar.mass_properties();
+    let fcfg = FemConfig {
+        fixed_side: BoundarySide::LeftX,
+        load_side: BoundarySide::RightX,
+        force_n: [0.0, -500.0, 0.0],
+        grid_resolution: 4,
+        mesher: FemMesherKind::VoxelHex8,
+        ..FemConfig::default()
+    };
+    let rep4 = run_adaptive_mesh_convergence(
+        &bar,
+        &bm,
+        &bmp,
+        &fcfg,
+        &AdaptiveConvergenceConfig {
+            start_resolution: 4,
+            max_resolution: 16,
+            resolution_step: 4,
+            target_disp_rel_pct: 10.0,
+            target_energy_rel_pct: 10.0,
+            target_stress_rel_pct: 25.0,
+            require_3grid_richardson: true,
+            require_4grid_verification: true,
+            max_gci_disp_pct: Some(15.0),
+            max_gci_energy_pct: Some(15.0),
+            ..AdaptiveConvergenceConfig::default()
+        },
+        None,
+        &JobContext::default(),
+    );
+    assert_eq!(rep4.verdict, ConvergenceVerdict::Converged);
+    assert_eq!(
+        rep4.verification_level,
+        FemVerificationLevel::FourGridVerified
+    );
+    let disc = rep4.discretization_estimate.as_ref().unwrap();
+    assert_eq!(disc.fourth_grid_verified, Some(true));
+    assert!(disc.fourth_grid_relative_error_pct.is_some());
+    assert!(disc.fourth_grid_energy_relative_error_pct.is_some());
+
+    // And synthetic energy-only divergence fails fourth_grid_verified immediately
+    let mk = |res: usize, h: f64, u: f64, e: f64| AdaptiveConvergenceStep {
+        grid_resolution: res,
+        num_elements: res * res * res,
+        num_dofs: (res + 1).pow(3) * 3,
+        characteristic_h_mm: Some(h),
+        max_displacement_mm: u,
+        strain_energy_mj: e,
+        max_von_mises_mpa: 100.0,
+        probe_von_mises_mpa: vec![],
+        disp_delta_pct: None,
+        energy_delta_pct: None,
+        stress_delta_pct: None,
+        equilibrium_error_rel: 1e-9,
+        elapsed_ms: 1.0,
+    };
+    let bad_e = vec![
+        mk(4, 4.0, 0.84, 8.4),
+        mk(8, 2.0, 0.96, 9.6),
+        mk(16, 1.0, 0.99, 9.9),
+        mk(32, 0.5, 0.9975, 9.5), // displacement exact, energy diverges!
+    ];
+    let g_bad = compute_richardson_gci(&bad_e, FemMesherKind::ConformalTet10Gmsh).unwrap();
+    assert_eq!(g_bad.fourth_grid_verified, Some(false));
+
+    // Gate 3: Bijective TNP completeness catches corrupted geometric fingerprint
+    let mut bad_tnp = out.tnp_registry.clone();
+    let p_key = bad_tnp.face_id_to_key.get(&p_face.id).cloned().unwrap();
+    if let Some(fp) = bad_tnp.face_fingerprints.get_mut(&p_key) {
+        fp.surface_kind = SurfaceKind::Sphere;
+    }
+    assert!(!bad_tnp.verify_completeness(out.mesh.faces.len(), Some(&out.mesh)));
 }

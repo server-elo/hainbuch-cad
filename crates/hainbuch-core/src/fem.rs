@@ -4982,13 +4982,18 @@ pub struct DiscretizationEstimate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub richardson_residual_energy: Option<f64>,
     /// Independent non-circular 4-grid check: when >= 4 grid levels exist, tests whether the 4th
-    /// finest grid validates the 3-grid Richardson limit predicted solely from grids `(n-4, n-3, n-2)`.
+    /// finest grid lands strictly inside the 3-grid Richardson GCI band for BOTH displacement AND
+    /// strain energy predicted solely from grids `(n-4, n-3, n-2)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fourth_grid_verified: Option<bool>,
     /// Relative discrepancy (%) between the independent 4th grid displacement and the 3-grid
     /// Richardson extrapolation computed from the preceding 3 coarser grids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fourth_grid_relative_error_pct: Option<f64>,
+    /// Relative discrepancy (%) between the independent 4th grid strain energy and the 3-grid
+    /// Richardson extrapolation computed from the preceding 3 coarser grids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fourth_grid_energy_relative_error_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5398,30 +5403,52 @@ pub fn compute_richardson_gci(
         && q_e.status == GciConvergenceStatus::AsymptoticMonotonic;
 
     // Non-circular independent 4-grid verification when >= 4 refined levels exist:
-    // predict limit from the 3 coarser grids ONLY, then check whether the 4th finest grid
-    // lands within the predicted 3-grid GCI band (or closer to the extrapolated limit than grid 3).
-    let (fourth_grid_verified, fourth_grid_relative_error_pct) = if steps.len() >= 4 {
+    // predict limit from the 3 coarser grids ONLY, then require the 4th finest grid to land
+    // STRICTLY inside the predicted 3-grid GCI band AND closer to (not regressing from) the
+    // extrapolated limit for BOTH displacement AND strain energy (no `||` bypass, no 1.5% floor).
+    let (
+        fourth_grid_verified,
+        fourth_grid_relative_error_pct,
+        fourth_grid_energy_relative_error_pct,
+    ) = if steps.len() >= 4 {
         if let Some(pred3) = compute_richardson_gci(&steps[..steps.len() - 1], mesher) {
-            let f4 = s3.max_displacement_mm;
-            let f3 = s2.max_displacement_mm;
-            let f_ext = pred3.extrapolated_displacement_mm;
-            if f4.is_finite() && f3.is_finite() && f_ext.is_finite() {
-                let scale = f4.abs().max(f_ext.abs()).max(1e-12);
-                let err4_pct = ((f4 - f_ext).abs() / scale) * 100.0;
-                let closer_than_g3 = (f4 - f_ext).abs() <= (f3 - f_ext).abs() + 1e-12 * scale;
-                let within_band = err4_pct <= pred3.gci_disp_fine_pct.max(1.5);
+            let u4 = s3.max_displacement_mm;
+            let u3 = s2.max_displacement_mm;
+            let u_ext = pred3.extrapolated_displacement_mm;
+            let e4 = s3.strain_energy_mj;
+            let e3 = s2.strain_energy_mj;
+            let e_ext = pred3.extrapolated_strain_energy_mj;
+            if [u4, u3, u_ext, e4, e3, e_ext].iter().all(|v| v.is_finite())
+                && pred3.gci_disp_fine_pct.is_finite()
+                && pred3.gci_energy_fine_pct.is_finite()
+            {
+                let scale_u = u4.abs().max(u_ext.abs()).max(1e-12);
+                let err4_u_pct = ((u4 - u_ext).abs() / scale_u) * 100.0;
+                let closer_u = (u4 - u_ext).abs() < (u3 - u_ext).abs();
+                let within_band_u = err4_u_pct <= pred3.gci_disp_fine_pct.max(1e-6);
+
+                let scale_e = e4.abs().max(e_ext.abs()).max(1e-12);
+                let err4_e_pct = ((e4 - e_ext).abs() / scale_e) * 100.0;
+                let closer_e = (e4 - e_ext).abs() < (e3 - e_ext).abs();
+                let within_band_e = err4_e_pct <= pred3.gci_energy_fine_pct.max(1e-6);
+
                 let ok = pred3.monotonic_convergence
-                    && err4_pct.is_finite()
-                    && (within_band || closer_than_g3);
-                (Some(ok), Some(err4_pct))
+                    && monotonic
+                    && err4_u_pct.is_finite()
+                    && err4_e_pct.is_finite()
+                    && within_band_u
+                    && closer_u
+                    && within_band_e
+                    && closer_e;
+                (Some(ok), Some(err4_u_pct), Some(err4_e_pct))
             } else {
-                (Some(false), None)
+                (Some(false), None, None)
             }
         } else {
-            (None, None)
+            (None, None, None)
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     Some(DiscretizationEstimate {
@@ -5444,6 +5471,7 @@ pub fn compute_richardson_gci(
         richardson_residual_energy: q_e.richardson_residual,
         fourth_grid_verified,
         fourth_grid_relative_error_pct,
+        fourth_grid_energy_relative_error_pct,
     })
 }
 

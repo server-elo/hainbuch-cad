@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v17.8.0] - 2026-12-23
+
+### Neu in v17.8.0 — Verified STEP AP242 Semantic PMI Bindings, Strict 4-Grid FEM Displacement+Energy GCI Gate & Bijective Multi-Op TNP Completeness (`val16`, `bench44`, unverändert 36 MCP-Tools)
+- **P0 — Verifizierte STEP-AP242-Semantic-PMI-Flächenbindungen ohne Round-Robin-Fallback (`crates/hainbuch-core/src/drawing.rs`, `crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-kernel/src/lib.rs`, `crates/hainbuch-agent/src/session.rs`, `mcp.rs`, `crates/hainbuch-app/src/ui/manager_tabs.rs`, `viewport/pmi_overlay.rs`)**:
+  - Erweitert `DatumTag` und `GdtCallout` um persistente optionale B-Rep-/TNP-Bindungen (`target_face_id: Option<u32>`, `tnp_face_key: Option<TnpFaceKey>` mit `#[serde(default)]` für 100 % Abwärtskompatibilität), durchgängig verdrahtet in `.hcad`, `DimXpert`, 3D-PMI-Overlay und MCP (`cad_drawing_annotate` / `cad_export`).
+  - Entfernt das fehlerhafte Round-Robin-Mapping (`planar_ids[idx % len]`, `cyl_ids[idx % len]`, `fallback_fid`) aus dem STEP-AP242-Exporter vollständig und führt `export_step_ap242_with_pmi_verified(..., tnp_registry, strict_bindings) -> Result<StepPmiExportReport, String>` mit Provenienz (`StepPmiBindingSource::{ExplicitTnp, ExplicitFaceId, SemanticMatch, Unbound}`) ein: ungebundene oder flächeninkompatible Callouts werden im Strict-Modus mit Fehler abgelehnt und im Non-Strict-Modus ehrlich als `Unbound` markiert sowie von XCAF-PMI-Entitäten ausgeschlossen (inkl. `pmi_bindings` im `.pmi.json`-Sidecar).
+  - Härtet die OCCT-C++-Brücke (`export_step_ap242_semantic_pmi_file`): verbietet `face_id == 0` (kein stiller Fallback auf Fläche #1) und validiert die `BRepAdaptor_Surface`-Flächenkompatibilität (`Flatness` erfordert `GeomAbs_Plane`; `Circularity`/`Cylindricity`/`Concentricity`/`CircularRunout` verbieten `GeomAbs_Plane`).
+- **P1 — Strenges 4-Netz-FEM-Verifikationsgate für Verschiebung UND Dehnungsenergie im exakten GCI-Band (`crates/hainbuch-core/src/fem.rs`)**:
+  - Erweitert `DiscretizationEstimate` um `fourth_grid_energy_relative_error_pct: Option<f64>` und verschärft `compute_richardson_gci()`: das unabhängige 4. Netz muss ab sofort **sowohl** bei der Verschiebung **als auch** bei der Dehnungsenergie **strikt innerhalb** des exakten 3-Netz-Richardson-GCI-Bands liegen, sich strikt der extrapolierten Grenze annähern (kein `||`-Bypass, kein künstlicher `1,5-%`-Floor, keine Stagnations-Akzeptanz) und auf den 3 feinsten Netzen monoton bleiben.
+- **P0/P1 — Bijektive & geometrische TNP-Vollständigkeitsprüfung + Fix für Multi-Op-Lochkreis-TNP-Kollisionen (`crates/hainbuch-core/src/tnp.rs`, `eval.rs`, `document.rs`)**:
+  - Führt `TnpRegistry::verify_completeness(face_count, mesh)` & `completeness_issues()` ein (prüft exakte Bijektion auf `1..=face_count`, Eindeutigkeit der `TnpFaceKey`s, Ausschluss von `TnpRole::Unknown`, Rückwärtsindex-Symmetrie sowie Live-Mesh-Flächentyp und Schwerpunkt-Übereinstimmung) und ersetzt alle alten `face_id_to_key.len() >= face_count`-Zählprüfungen.
+  - Behebt den dabei direkt am `Hainbuch_Spannflansch_DN110` aufgedeckten P0-Bug in `TnpRegistry::propagate_operation()`: mehrstufige Features mit identischer `feature_id` (wie `CircularHolePattern` mit 6 Bohrungen, `LinearPattern`, Multi-Profil-Extrusionen) vergeben nun strikt eindeutige `local_index`-Slots pro Instanz statt alle 6 Bohrungen auf denselben `TnpFaceKey` zu kollidieren.
+  - Refresht `face_fingerprints` direkt auf `mesh_arc_opt` vor dem finalen `verify_completeness()`-Audit (auch im Zero-Copy-Pfad `rebuild_shared_mesh()`).
+- **Verifikations- & Release-Gates**: Neue unabhängige Validierung **`val16_v17_8_strict_step_pmi_4grid_energy_gci_and_bijective_tnp`** und Release-Benchmark **`bench44_v17_8_pmi_fem_4grid_and_tnp_integrity`** (in `.github/workflows/build-windows.yml` verdrahtet).
+
+---
+
 ## [v17.7.1] - 2026-12-22
 
 ### Neu in v17.7.1 — Hardening & End-to-End Wiring Polish (Warm Command Baseline, Active TNP 3.0 Evaluator, End-to-End GPU Floating-Origin, CAM Tri-Dexel & Stage-3 Workholding — unverändert 36 MCP-Tools)

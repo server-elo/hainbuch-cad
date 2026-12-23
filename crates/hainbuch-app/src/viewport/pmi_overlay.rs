@@ -113,10 +113,15 @@ pub fn build_3d_pmi_anchors_with_hints(
         if letter.is_empty() || !seen_datums.insert(letter.clone()) {
             continue;
         }
-        let hinted_fi = datum_face_hints
-            .iter()
-            .find(|(lbl, _)| lbl.eq_ignore_ascii_case(&letter))
-            .and_then(|(_, fid)| mesh.faces.iter().position(|f| f.id == *fid));
+        let hinted_fi = dt
+            .target_face_id
+            .and_then(|fid| mesh.faces.iter().position(|f| f.id == fid))
+            .or_else(|| {
+                datum_face_hints
+                    .iter()
+                    .find(|(lbl, _)| lbl.eq_ignore_ascii_case(&letter))
+                    .and_then(|(_, fid)| mesh.faces.iter().position(|f| f.id == *fid))
+            });
         let fi = hinted_fi
             .unwrap_or_else(|| planar.get(idx % planar.len().max(1)).copied().unwrap_or(0));
         let f = &mesh.faces[fi];
@@ -137,9 +142,11 @@ pub fn build_3d_pmi_anchors_with_hints(
         if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
             continue;
         }
-        let note_fi = parse_face_id_from_pmi_note(&g.note)
+        let explicit_fi = g
+            .target_face_id
+            .or_else(|| parse_face_id_from_pmi_note(&g.note))
             .and_then(|fid| mesh.faces.iter().position(|f| f.id == fid));
-        let fi = if let Some(explicit_fi) = note_fi {
+        let fi = if let Some(explicit_fi) = explicit_fi {
             explicit_fi
         } else if prefers_cylindrical_face(g.symbol) && !cyl.is_empty() {
             cyl[idx % cyl.len()]
@@ -293,18 +300,21 @@ mod tests {
             letter: "A".into(),
             x_mm: 50.0,
             y_mm: 50.0,
+            ..Default::default()
         });
         cfg.gdt_callouts.push(GdtCallout {
             symbol: GdtSymbol::Flatness,
             tolerance_mm: 0.02,
             datum: String::new(),
             note: "Stirnflaeche".into(),
+            ..Default::default()
         });
         cfg.gdt_callouts.push(GdtCallout {
             symbol: GdtSymbol::Cylindricity,
             tolerance_mm: 0.015,
             datum: "A".into(),
             note: "Mantel".into(),
+            ..Default::default()
         });
 
         let anchors = build_3d_pmi_anchors(&mesh, &cfg);

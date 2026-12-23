@@ -503,6 +503,7 @@ pub fn ui_drawing(
                 tolerance_mm: state.new_gdt_tol,
                 datum: state.new_gdt_datum.clone(),
                 note: state.new_gdt_note.clone(),
+                ..Default::default()
             });
             pmi_mutated = true;
             need_regen = true;
@@ -963,6 +964,7 @@ pub fn ui_drawing(
                                     letter,
                                     x_mm: m[0],
                                     y_mm: m[1],
+                                    ..Default::default()
                                 });
                                 pmi_mutated = true;
                                 sheet_changed = true;
@@ -1964,6 +1966,7 @@ mod tests {
             letter: "A".into(),
             x_mm: 140.0,
             y_mm: 75.0,
+            ..Default::default()
         });
         cfg.weld_symbols.push(WeldSymbolCallout {
             kind: WeldSymbolKind::Fillet,

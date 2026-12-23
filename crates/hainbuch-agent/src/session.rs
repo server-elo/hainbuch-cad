@@ -7309,10 +7309,24 @@ impl AgentSession {
                         json!({}),
                     );
                 }
+                let target_face_id = t
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0);
+                let tnp_face_key = target_face_id.and_then(|fid| {
+                    self.last_build
+                        .tnp_registry
+                        .face_id_to_key
+                        .get(&fid)
+                        .cloned()
+                });
                 drw.datum_tags.push(DatumTag {
                     letter: trimmed,
                     x_mm: x,
                     y_mm: y,
+                    target_face_id,
+                    tnp_face_key,
                 });
                 added_datums += 1;
             }
@@ -7365,11 +7379,25 @@ impl AgentSession {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let target_face_id = g
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0);
+                let tnp_face_key = target_face_id.and_then(|fid| {
+                    self.last_build
+                        .tnp_registry
+                        .face_id_to_key
+                        .get(&fid)
+                        .cloned()
+                });
                 drw.gdt_callouts.push(GdtCallout {
                     symbol,
                     tolerance_mm: tol,
                     datum,
                     note,
+                    target_face_id,
+                    tnp_face_key,
                 });
                 added_gdt += 1;
             }
@@ -7561,8 +7589,18 @@ impl AgentSession {
                 self.last_build.mass_grams,
                 &drw_cfg,
             );
-            return match hainbuch_core::drawing::export_step_ap242_with_pmi(solid, &drw_out, &p) {
-                Ok(()) => {
+            let strict_pmi = args
+                .get("strict_pmi_bindings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return match hainbuch_core::drawing::export_step_ap242_with_pmi_verified(
+                solid,
+                &drw_out,
+                &p,
+                Some(&self.last_build.tnp_registry),
+                strict_pmi,
+            ) {
+                Ok(pmi_rep) => {
                     let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     let pmi_json_path = p.with_extension("pmi.json");
                     ToolResult::ok(json!({
@@ -7572,6 +7610,11 @@ impl AgentSession {
                         "output_path": p.to_string_lossy(),
                         "pmi_sidecar_path": pmi_json_path.to_string_lossy(),
                         "bytes_written": size,
+                        "bound_datum_count": pmi_rep.bound_datum_count,
+                        "bound_gdt_count": pmi_rep.bound_gdt_count,
+                        "unbound_pmi_count": pmi_rep.unbound_count,
+                        "pmi_bindings": pmi_rep.bindings,
+                        "pmi_warnings": pmi_rep.warnings,
                         "model_fingerprint_sha256": self.model_fingerprint(),
                         "mass_properties": Self::mass_props_json(&self.last_build),
                     }))

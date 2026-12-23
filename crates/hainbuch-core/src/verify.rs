@@ -2351,18 +2351,21 @@ mod tests {
             letter: "A".into(),
             x_mm: 0.0,
             y_mm: 0.0,
+            ..Default::default()
         });
         doc.pmi_gdt.push(crate::drawing::GdtCallout {
             symbol: crate::drawing::GdtSymbol::Runout,
             tolerance_mm: 0.02,
             datum: "A".into(),
             note: "Zentralbohrung".into(),
+            ..Default::default()
         });
         doc.pmi_gdt.push(crate::drawing::GdtCallout {
             symbol: crate::drawing::GdtSymbol::Flatness,
             tolerance_mm: 0.01,
             datum: String::new(),
             note: "Anlageflaeche".into(),
+            ..Default::default()
         });
 
         let spec = EngineeringSpec {
@@ -2446,6 +2449,7 @@ mod tests {
             tolerance_mm: 0.05,
             datum: "A".into(),
             note: "Zapfen Ø40".into(),
+            ..Default::default()
         });
         let ecc_rep = verify_part_engineering(&ecc_doc, &spec, 0.2);
         assert_eq!(ecc_rep.verdict, CheckStatus::Fail);
@@ -2493,6 +2497,7 @@ mod tests {
             tolerance_mm: 0.02,
             datum: "A".into(),
             note: "Zentralbohrung Ø20".into(),
+            ..Default::default()
         });
         let nv_spec = EngineeringSpec {
             balancing_rpm: Some(0.0),

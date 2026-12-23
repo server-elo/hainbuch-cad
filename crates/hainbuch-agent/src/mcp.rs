@@ -1383,7 +1383,8 @@ pub fn tool_definitions() -> Value {
                             "properties": {
                                 "letter": { "type": "string" },
                                 "x_mm": { "type": "number" },
-                                "y_mm": { "type": "number" }
+                                "y_mm": { "type": "number" },
+                                "face_id": { "type": "integer", "minimum": 1, "description": "Optional explicit 1-based B-Rep face ID bound to this datum (auto-captures persistent TNP key)" }
                             }
                         }
                     },
@@ -1404,7 +1405,8 @@ pub fn tool_definitions() -> Value {
                                 },
                                 "tolerance_mm": { "type": "number" },
                                 "datum": { "type": "string" },
-                                "note": { "type": "string" }
+                                "note": { "type": "string" },
+                                "face_id": { "type": "integer", "minimum": 1, "description": "Optional explicit 1-based B-Rep face ID bound to this GD&T callout (auto-captures persistent TNP key)" }
                             }
                         }
                     }
@@ -1467,7 +1469,8 @@ pub fn tool_definitions() -> Value {
                     "format": { "type": "string", "enum": ["step", "step_ap242", "iges", "stl", "3mf", "brep", "obj", "gltf"] },
                     "output_path": { "type": "string" },
                     "deflection": { "type": "number", "default": 0.1 },
-                    "deflection_mm": { "type": "number", "description": "Optional linear chordal tessellation deflection in mm for STL/3MF/OBJ/glTF export (OBJ/glTF clamped to 0.005..2.0 mm)" }
+                    "deflection_mm": { "type": "number", "description": "Optional linear chordal tessellation deflection in mm for STL/3MF/OBJ/glTF export (OBJ/glTF clamped to 0.005..2.0 mm)" },
+                    "strict_pmi_bindings": { "type": "boolean", "default": false, "description": "For 'step_ap242': require every Datum and GD&T callout to carry a verified explicit TNP or compatible B-Rep face binding; abort if any entity is unbound or surface-incompatible" }
                 }
             }
         }),

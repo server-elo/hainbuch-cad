@@ -8068,6 +8068,37 @@ mod tests {
         );
         let _ = std::fs::remove_file(&pmi_path);
         assert_eq!(bad_pmi.unwrap_err().code, KernelErrorCode::InvalidInput);
+
+        // V17.8: face_id == 0 (unbound default) and surface-incompatible GD&T MUST be rejected!
+        let bad_zero = bx.export_step_ap242_semantic_pmi(
+            &pmi_path,
+            "ZeroFaceIdPmi",
+            &[PmiGdtSpec {
+                gdt_type: PmiGdtKind::Flatness,
+                tolerance_mm: 0.02,
+                face_id: 0,
+                datum_letter: String::new(),
+                note: String::new(),
+            }],
+            &[],
+        );
+        let _ = std::fs::remove_file(&pmi_path);
+        assert_eq!(bad_zero.unwrap_err().code, KernelErrorCode::InvalidInput);
+
+        let bad_surf = bx.export_step_ap242_semantic_pmi(
+            &pmi_path,
+            "CylOnPlanePmi",
+            &[PmiGdtSpec {
+                gdt_type: PmiGdtKind::Cylindricity,
+                tolerance_mm: 0.02,
+                face_id: 1, // Planar box face
+                datum_letter: String::new(),
+                note: String::new(),
+            }],
+            &[],
+        );
+        let _ = std::fs::remove_file(&pmi_path);
+        assert_eq!(bad_surf.unwrap_err().code, KernelErrorCode::InvalidInput);
     }
 
     #[test]

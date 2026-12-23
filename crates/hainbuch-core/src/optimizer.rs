@@ -1896,6 +1896,7 @@ pub fn apply_tolerance_optimizations(
                     tolerance_mm: tol_mm,
                     datum: datum.to_string(),
                     note: note.clone(),
+                    ..Default::default()
                 });
                 added_count += 1;
             }

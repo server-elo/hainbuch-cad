@@ -2287,8 +2287,9 @@ impl PartDocument {
                         }
                         st.refresh_topology_counts();
                         if let Some(ref mut q) = st.last_operation_quality {
-                            q.tnp_complete = st.last_face_count > 0
-                                && st.tnp_registry.face_id_to_key.len() >= st.last_face_count;
+                            q.tnp_complete = st
+                                .tnp_registry
+                                .verify_completeness(st.last_face_count, None);
                         }
                     }
                     timings.push(FeatureTiming {
@@ -2357,8 +2358,9 @@ impl PartDocument {
                         }
                         st.refresh_topology_counts();
                         if let Some(ref mut q) = st.last_operation_quality {
-                            q.tnp_complete = st.last_face_count > 0
-                                && st.tnp_registry.face_id_to_key.len() >= st.last_face_count;
+                            q.tnp_complete = st
+                                .tnp_registry
+                                .verify_completeness(st.last_face_count, None);
                         }
                     }
                     timings.push(FeatureTiming {
@@ -2447,9 +2449,18 @@ impl PartDocument {
                 (None, RenderMesh::default(), MassProperties::default(), None)
             };
 
+        if let (Some(ref solid), Some(ref m_arc)) = (&state.current_solid, &mesh_arc_opt) {
+            if state.tnp_registry.face_fingerprints.is_empty() && !m_arc.faces.is_empty() {
+                state
+                    .tnp_registry
+                    .populate_fingerprints_from_mesh(m_arc, solid);
+            }
+        }
+
         let last_operation_quality = state.last_operation_quality.or_else(|| {
-            let tnp_ok = mass_props.num_faces > 0
-                && state.tnp_registry.face_id_to_key.len() >= mass_props.num_faces as usize;
+            let tnp_ok = state
+                .tnp_registry
+                .verify_completeness(mass_props.num_faces as usize, mesh_arc_opt.as_deref());
             geometry_audit.as_ref().map(|audit| {
                 hainbuch_kernel::OperationQualityReport::from_audit("Rebuild", audit, 0.0, tnp_ok)
             })
@@ -2502,14 +2513,6 @@ impl PartDocument {
             });
         }
         resolved_planes.extend(state.resolved_user_planes);
-
-        if let Some(ref solid) = state.current_solid {
-            if state.tnp_registry.face_fingerprints.is_empty() && !mesh.faces.is_empty() {
-                state
-                    .tnp_registry
-                    .populate_fingerprints_from_mesh(&mesh, solid);
-            }
-        }
 
         let detected_threads = recognize_threads_from_mesh(&mesh, &state.explicit_threads);
         let detected_knurls = state.detected_knurls;

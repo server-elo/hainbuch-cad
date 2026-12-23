@@ -304,12 +304,14 @@ fn pdf_and_dxf_exports_achieve_full_parity_with_dims_datums_gdt_bom_and_section_
         letter: "A".into(),
         x_mm: 48.0,
         y_mm: 85.0,
+        ..Default::default()
     });
     cfg.gdt_callouts.push(GdtCallout {
         symbol: GdtSymbol::Concentricity,
         tolerance_mm: 0.015,
         datum: "A".into(),
         note: "Spannbohrung".into(),
+        ..Default::default()
     });
 
     let drw = generate_assembly_drawing(&asm.name, &asm_out, Some(&cfg)).expect("asm drw");
@@ -1212,6 +1214,7 @@ fn v500_all_12_iso_gdt_symbols_format_and_render_across_svg_pdf_dxf() {
             tolerance_mm: 0.01 * ((i + 1) as f64),
             datum: "A".into(),
             note: format!("ISO-{}", sym.ascii_code()),
+            ..Default::default()
         });
     }
 
@@ -1598,12 +1601,14 @@ fn broken_view_unbroken_dims_x_offset_section_outer_fillet_no_pcd_pmi_persist_an
         letter: "A".into(),
         x_mm: 40.0,
         y_mm: 60.0,
+        ..Default::default()
     });
     pmi_doc.pmi_gdt.push(GdtCallout {
         symbol: GdtSymbol::Flatness,
         tolerance_mm: 0.02,
         datum: "A".into(),
         note: "Stirnflaeche".into(),
+        ..Default::default()
     });
     let json = serde_json::to_string_pretty(&pmi_doc).expect("serialize PartDocument PMI");
     let reloaded = PartDocument::from_json_str(&json).expect("deserialize PartDocument PMI");

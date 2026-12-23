@@ -729,8 +729,9 @@ impl EvalState {
                             self.restore_solid_unchanged(prev);
                         } else {
                             self.step_tnp_on_solid(feat_id, true, &res);
-                            let tnp_ok = mp.num_faces > 0
-                                && self.tnp_registry.face_id_to_key.len() >= mp.num_faces as usize;
+                            let tnp_ok = self
+                                .tnp_registry
+                                .verify_completeness(mp.num_faces as usize, None);
                             let op_name = if cut { "BooleanCut" } else { "BooleanFuse" };
                             self.last_operation_quality =
                                 Some(res.audit_operation_quality(Some(&prev), op_name, tnp_ok));

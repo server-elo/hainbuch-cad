@@ -294,15 +294,26 @@ impl TnpRegistry {
             next.record_split_link(link.parent.clone(), link.children.clone());
         }
 
-        // Track maximum allocated split_index per (feature_id, role, local_index) across all
-        // live input keys AND historical split ancestry so sequential splits never collide even
-        // if an earlier sibling was removed.
+        // Track maximum allocated split_index per (feature_id, role, local_index) AND occupied
+        // (feature_id, role, local_index) slots across all live input keys & split ancestry so:
+        // - Sequential splits never collide even if an earlier sibling was removed.
+        // - Multi-op features calling `propagate_operation` repeatedly with the same `feature_id`
+        //   (e.g. `CircularHolePattern` 6x holes, `LinearPattern`, multi-profile extrudes) allocate
+        //   strictly distinct `local_index` values instead of aliasing all instances to one key!
         let mut max_split: HashMap<(u32, TnpRole, u32), u32> = HashMap::new();
+        let mut occupied_slots: std::collections::HashSet<(u32, TnpRole, u32)> =
+            std::collections::HashSet::new();
+        let mut max_local_for_role: HashMap<(u32, TnpRole), u32> = HashMap::new();
         let mut track_key = |k: &TnpFaceKey| {
             let e = max_split
                 .entry((k.feature_id, k.role, k.local_index))
                 .or_insert(0);
             *e = (*e).max(k.split_index);
+            occupied_slots.insert((k.feature_id, k.role, k.local_index));
+            let ml = max_local_for_role
+                .entry((k.feature_id, k.role))
+                .or_insert(0);
+            *ml = (*ml).max(k.local_index);
         };
         for k in prev_a
             .face_id_to_key
@@ -347,10 +358,30 @@ impl TnpRegistry {
 
         let mut new_splits: HashMap<TnpFaceKey, Vec<TnpFaceKey>> = HashMap::new();
         let mut gen_next_split: HashMap<(TnpRole, u32), u32> = HashMap::new();
+        let mut op_fresh_local: HashMap<(u8, TnpRole, u32), u32> = HashMap::new();
+        let mut alloc_fresh_local = |tag: u8, role: TnpRole, source_id: u32| -> u32 {
+            if let Some(&existing) = op_fresh_local.get(&(tag, role, source_id)) {
+                return existing;
+            }
+            let chosen = if occupied_slots.insert((feature_id, role, source_id)) {
+                let ml = max_local_for_role.entry((feature_id, role)).or_insert(0);
+                *ml = (*ml).max(source_id);
+                source_id
+            } else {
+                let ml = max_local_for_role.entry((feature_id, role)).or_insert(0);
+                *ml = ml.saturating_add(1).max(1);
+                occupied_slots.insert((feature_id, role, *ml));
+                *ml
+            };
+            op_fresh_local.insert((tag, role, source_id), chosen);
+            chosen
+        };
+        let mut assigned_live_keys: std::collections::HashSet<TnpFaceKey> =
+            std::collections::HashSet::with_capacity(unique_entries.len());
 
         // Pass 2: Assign strictly unique persistent keys and record exact parent -> children links.
         for entry in &unique_entries {
-            let key = match entry.role {
+            let mut key = match entry.role {
                 FaceHistoryRole::FromInputA => {
                     if let Some(base_key) = prev_a.face_id_to_key.get(&entry.source_id) {
                         let n_out = count_a.get(&entry.source_id).copied().unwrap_or(1);
@@ -375,21 +406,32 @@ impl TnpRegistry {
                         }
                     } else {
                         let n_out = count_a.get(&entry.source_id).copied().unwrap_or(1);
+                        let loc = alloc_fresh_local(1, TnpRole::Imported, entry.source_id);
                         let split_index = if n_out <= 1 {
                             0
                         } else {
                             let m = max_split
-                                .entry((feature_id, TnpRole::Imported, entry.source_id))
+                                .entry((feature_id, TnpRole::Imported, loc))
                                 .or_insert(0);
                             *m = m.saturating_add(1).max(1);
                             *m
                         };
-                        TnpFaceKey {
+                        let k = TnpFaceKey {
                             feature_id,
                             role: TnpRole::Imported,
-                            local_index: entry.source_id,
+                            local_index: loc,
                             split_index,
+                        };
+                        if n_out >= 2 {
+                            let parent = TnpFaceKey {
+                                feature_id,
+                                role: TnpRole::Imported,
+                                local_index: loc,
+                                split_index: 0,
+                            };
+                            new_splits.entry(parent).or_default().push(k.clone());
                         }
+                        k
                     }
                 }
                 FaceHistoryRole::FromInputB => {
@@ -417,39 +459,61 @@ impl TnpRegistry {
                             }
                         } else {
                             let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
+                            let loc = alloc_fresh_local(2, TnpRole::Side, entry.source_id);
                             let split_index = if n_out <= 1 {
                                 0
                             } else {
                                 let m = max_split
-                                    .entry((feature_id, TnpRole::Side, entry.source_id))
+                                    .entry((feature_id, TnpRole::Side, loc))
                                     .or_insert(0);
                                 *m = m.saturating_add(1).max(1);
                                 *m
                             };
-                            TnpFaceKey {
+                            let k = TnpFaceKey {
                                 feature_id,
                                 role: TnpRole::Side,
-                                local_index: entry.source_id,
+                                local_index: loc,
                                 split_index,
+                            };
+                            if n_out >= 2 {
+                                let parent = TnpFaceKey {
+                                    feature_id,
+                                    role: TnpRole::Side,
+                                    local_index: loc,
+                                    split_index: 0,
+                                };
+                                new_splits.entry(parent).or_default().push(k.clone());
                             }
+                            k
                         }
                     } else {
                         let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
+                        let loc = alloc_fresh_local(2, TnpRole::Side, entry.source_id);
                         let split_index = if n_out <= 1 {
                             0
                         } else {
                             let m = max_split
-                                .entry((feature_id, TnpRole::Side, entry.source_id))
+                                .entry((feature_id, TnpRole::Side, loc))
                                 .or_insert(0);
                             *m = m.saturating_add(1).max(1);
                             *m
                         };
-                        TnpFaceKey {
+                        let k = TnpFaceKey {
                             feature_id,
                             role: TnpRole::Side,
-                            local_index: entry.source_id,
+                            local_index: loc,
                             split_index,
+                        };
+                        if n_out >= 2 {
+                            let parent = TnpFaceKey {
+                                feature_id,
+                                role: TnpRole::Side,
+                                local_index: loc,
+                                split_index: 0,
+                            };
+                            new_splits.entry(parent).or_default().push(k.clone());
                         }
+                        k
                     }
                 }
                 other => {
@@ -458,24 +522,25 @@ impl TnpRegistry {
                         .get(&(role, entry.source_id))
                         .copied()
                         .unwrap_or(1);
+                    let loc = alloc_fresh_local(3, role, entry.source_id);
                     let split_index = if n_out <= 1 {
                         0
                     } else {
-                        let s = gen_next_split.entry((role, entry.source_id)).or_insert(0);
+                        let s = gen_next_split.entry((role, loc)).or_insert(0);
                         *s = s.saturating_add(1).max(1);
                         *s
                     };
                     let gen_key = TnpFaceKey {
                         feature_id,
                         role,
-                        local_index: entry.source_id,
+                        local_index: loc,
                         split_index,
                     };
                     if n_out >= 2 {
                         let parent = TnpFaceKey {
                             feature_id,
                             role,
-                            local_index: entry.source_id,
+                            local_index: loc,
                             split_index: 0,
                         };
                         new_splits.entry(parent).or_default().push(gen_key.clone());
@@ -483,6 +548,16 @@ impl TnpRegistry {
                     gen_key
                 }
             };
+            // Hard bijective invariant guard: if two distinct output faces ever map to the same
+            // live key (e.g. fusing a cloned body with overlapping prev_b keys), disambiguate cleanly.
+            if !assigned_live_keys.insert(key.clone()) {
+                let m = max_split
+                    .entry((key.feature_id, key.role, key.local_index))
+                    .or_insert(key.split_index);
+                *m = m.saturating_add(1).max(1);
+                key.split_index = *m;
+                assigned_live_keys.insert(key.clone());
+            }
             next.face_id_to_key.insert(entry.out_face_id, key);
         }
         for (parent, children) in new_splits {
@@ -776,6 +851,102 @@ impl TnpRegistry {
                 },
             );
         }
+    }
+
+    /// Returns a human-readable list of bijective and geometric completeness violations (empty iff
+    /// the registry is 100% complete and bijective for `1..=face_count`).
+    pub fn completeness_issues(
+        &self,
+        face_count: usize,
+        mesh: Option<&hainbuch_kernel::RenderMesh>,
+    ) -> Vec<String> {
+        let mut issues = Vec::new();
+        if face_count == 0 {
+            issues.push("face_count == 0".into());
+            return issues;
+        }
+        if self.face_id_to_key.len() != face_count {
+            issues.push(format!(
+                "face_id_to_key.len() ({}) != face_count ({face_count})",
+                self.face_id_to_key.len()
+            ));
+        }
+        let mut seen_keys = std::collections::HashSet::with_capacity(face_count);
+        for fid in 1..=(face_count as u32) {
+            let Some(key) = self.face_id_to_key.get(&fid) else {
+                issues.push(format!("missing face_id {fid}"));
+                continue;
+            };
+            if key.role == TnpRole::Unknown {
+                issues.push(format!("face_id {fid} has TnpRole::Unknown ({key:?})"));
+            }
+            if !seen_keys.insert(key) {
+                issues.push(format!("duplicate TnpFaceKey on face_id {fid}: {key:?}"));
+            }
+            match self.key_to_face_ids.get(key) {
+                None => issues.push(format!(
+                    "missing reverse mapping for face_id {fid} ({key:?})"
+                )),
+                Some(rev_ids) if rev_ids.len() != 1 || rev_ids[0] != fid => {
+                    issues.push(format!(
+                        "asymmetric reverse mapping for face_id {fid} ({key:?}): {rev_ids:?}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(m) = mesh {
+            if m.faces.len() != face_count {
+                issues.push(format!(
+                    "mesh.faces.len() ({}) != face_count ({face_count})",
+                    m.faces.len()
+                ));
+            }
+            let char_tol = self.characteristic_length_mm.max(1.0) * 1e-2 + 1e-2;
+            for f in &m.faces {
+                let Some(key) = self.face_id_to_key.get(&f.id) else {
+                    issues.push(format!("mesh face_id {} missing from face_id_to_key", f.id));
+                    continue;
+                };
+                if let Some(fp) = self.face_fingerprints.get(key) {
+                    if fp.surface_kind != f.surface_type {
+                        issues.push(format!(
+                            "face_id {} surface_kind mismatch: fp={:?} vs mesh={:?}",
+                            f.id, fp.surface_kind, f.surface_type
+                        ));
+                    }
+                    let d = ((fp.centroid_mm[0] - f64::from(f.centroid[0])).powi(2)
+                        + (fp.centroid_mm[1] - f64::from(f.centroid[1])).powi(2)
+                        + (fp.centroid_mm[2] - f64::from(f.centroid[2])).powi(2))
+                    .sqrt();
+                    if !d.is_finite() || d > char_tol {
+                        issues.push(format!(
+                            "face_id {} centroid drift {d:.4} mm > tol {char_tol:.4} mm",
+                            f.id
+                        ));
+                    }
+                }
+            }
+        }
+        issues
+    }
+
+    /// Strict bijective & geometric TNP completeness verification.
+    ///
+    /// Unlike a naive `face_id_to_key.len() >= face_count` count check (which silently misses
+    /// stale IDs `> face_count`, duplicate keys, `Unknown` roles, or geometric drift), this
+    /// verifies:
+    /// 1. Exact cardinality (`face_id_to_key.len() == face_count`) covering every `1..=face_count`.
+    /// 2. Every face maps to a unique non-`Unknown` [`TnpFaceKey`].
+    /// 3. Exact reverse-map symmetry (`key_to_face_ids[key] == [fid]`).
+    /// 4. When `mesh` is provided, verifies `mesh.faces.len() == face_count` and checks that any
+    ///    populated `face_fingerprints` entry matches the live face's `surface_type` and finite geometry.
+    pub fn verify_completeness(
+        &self,
+        face_count: usize,
+        mesh: Option<&hainbuch_kernel::RenderMesh>,
+    ) -> bool {
+        self.completeness_issues(face_count, mesh).is_empty()
     }
 
     fn effective_char_length_mm(&self, cands: &[u32]) -> f64 {
