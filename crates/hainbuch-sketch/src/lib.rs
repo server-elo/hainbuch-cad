@@ -1,8 +1,13 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Pure-Rust industrial 2D/3D parametric sketch model, iterative Gauss-Newton/LM constraint solver,
 //! sketch editing ops (Offset, Mirror, Trim), and exact closed-profile extraction (including
 //! analytical circles, arcs, ellipses, B-splines, slots, and polygons) for OpenCASCADE B-Rep modeling.
 
 mod ad;
+pub mod exact;
 pub mod sketch3d;
 
 pub use sketch3d::{evaluate_spline_3d, Sketch3D, Sketch3DEntity};
@@ -5794,13 +5799,18 @@ impl Sketch2D {
                     if cr0.abs() <= 0.02 * la0 * lc0 {
                         continue;
                     }
+                    let s0 = exact::orient2d_sign(p0, a0, c0).unwrap_or(0);
+                    if s0 == 0 {
+                        continue;
+                    }
                     let va1 = [a1[0] - p1[0], a1[1] - p1[1]];
                     let vc1 = [c1[0] - p1[0], c1[1] - p1[1]];
                     let la1 = va1[0].hypot(va1[1]);
                     let lc1 = vc1[0].hypot(vc1[1]);
                     if la1 > 1e-4 && lc1 > 1e-4 {
                         let cr1 = va1[0] * vc1[1] - va1[1] * vc1[0];
-                        if cr1 * cr0.signum() < -0.01 * la1 * lc1 {
+                        let s1 = exact::orient2d_sign(p1, a1, c1).unwrap_or(0);
+                        if s1 == -s0 && cr1.abs() > 0.01 * la1 * lc1 {
                             flips += 1;
                         }
                     }
@@ -8368,15 +8378,23 @@ impl System {
                 match *slot {
                     PSlot::Fixed([x, y]) => [Dual::cst(x), Dual::cst(y)],
                     PSlot::Var(gx) => {
-                        let kx = locals.iter().position(|&g| g == gx).unwrap();
-                        let ky = locals.iter().position(|&g| g == gx + 1).unwrap();
-                        [Dual::var(vars[gx], kx), Dual::var(vars[gx + 1], ky)]
+                        let dx = locals
+                            .iter()
+                            .position(|&g| g == gx)
+                            .map_or_else(|| Dual::cst(vars[gx]), |kx| Dual::var(vars[gx], kx));
+                        let dy = locals.iter().position(|&g| g == gx + 1).map_or_else(
+                            || Dual::cst(vars[gx + 1]),
+                            |ky| Dual::var(vars[gx + 1], ky),
+                        );
+                        [dx, dy]
                     }
                 }
             };
             let rad = |gr: usize| -> Dual {
-                let kr = locals.iter().position(|&g| g == gr).unwrap();
-                Dual::var(vars[gr], kr)
+                locals
+                    .iter()
+                    .position(|&g| g == gr)
+                    .map_or_else(|| Dual::cst(vars[gr]), |kr| Dual::var(vars[gr], kr))
             };
             tmp.clear();
             eval_cc(&c.kind, &pt, &rad, &mut tmp);

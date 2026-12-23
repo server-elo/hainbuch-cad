@@ -5317,6 +5317,48 @@ impl AgentSession {
                 }
                 return ToolResult::ok(payload);
             }
+            Some("iso965_thread" | "thread_tolerance") => {
+                let desig = args
+                    .get("designation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if desig.is_empty() {
+                    return ToolResult::err(
+                        "cad_measure mode 'iso965_thread' requires 'designation' (e.g. 'M12x1.5-6g' or 'M10-6H')",
+                        json!({}),
+                    );
+                }
+                if let Some(mating) = args
+                    .get("mating_internal")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return match hainbuch_core::threads::check_iso965_thread_fit(desig, mating) {
+                        Ok(rep) => {
+                            let mut payload = serde_json::to_value(&rep).unwrap_or_default();
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("ok".into(), json!(true));
+                                obj.insert("mode".into(), json!("iso965_thread"));
+                            }
+                            ToolResult::ok(payload)
+                        }
+                        Err(e) => ToolResult::err(e, json!({})),
+                    };
+                }
+                return match hainbuch_core::threads::parse_iso965_thread_limits(desig) {
+                    Ok(lim) => {
+                        let mut payload = serde_json::to_value(&lim).unwrap_or_default();
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("mode".into(), json!("iso965_thread"));
+                        }
+                        ToolResult::ok(payload)
+                    }
+                    Err(e) => ToolResult::err(e, json!({})),
+                };
+            }
             Some(
                 "face_to_face" | "edge_to_edge" | "face_to_edge" | "single_face" | "single_edge",
             )
@@ -5338,7 +5380,8 @@ impl AgentSession {
                             "tolerance_stackup",
                             "wall_thickness",
                             "cmm_compare",
-                            "monte_carlo_3d"
+                            "monte_carlo_3d",
+                            "iso965_thread"
                         ]
                     }),
                 );
@@ -7653,7 +7696,23 @@ impl AgentSession {
         }
 
         let res = match format.as_str() {
-            "step" | "stp" => solid.export_step(&p),
+            "step" | "stp" => solid.export_step(&p).map(|()| {
+                // Embed CAx-IF Geometric Validation Properties (volume, surface area, centroid)
+                // so downstream CAD systems can verify imported B-Rep fidelity.
+                let mp = solid.mass_properties();
+                if let Ok(raw_step) = std::fs::read_to_string(&p) {
+                    if let Ok(with_gvp) =
+                        hainbuch_core::step_validation::inject_step_validation_properties(
+                            &raw_step,
+                            mp.volume_mm3,
+                            mp.surface_area_mm2,
+                            mp.center_of_mass,
+                        )
+                    {
+                        let _ = std::fs::write(&p, with_gvp);
+                    }
+                }
+            }),
             "stl" => {
                 let defl = args
                     .get("deflection_mm")
@@ -10187,7 +10246,12 @@ impl AgentSession {
         let export_and_validate =
             |out_p: &Path| -> Result<(CalculixExportReport, Vec<String>), ToolResult> {
                 let rep = if use_multi_body {
-                    let asm = active_asm_ref.expect("checked active assembly");
+                    let Some(asm) = active_asm_ref else {
+                        return Err(ToolResult::err(
+                            "No active assembly loaded for multi-body CalculiX export",
+                            json!({}),
+                        ));
+                    };
                     export_assembly_calculix_inp(asm, &load_case, &ccx_cfg, out_p)
                 } else {
                     export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, out_p)
@@ -10266,7 +10330,12 @@ impl AgentSession {
                 ToolResult::ok(payload)
             }
             "export_calculix" => {
-                let out_p = validated_out_path.expect("checked above");
+                let Some(out_p) = validated_out_path else {
+                    return ToolResult::err(
+                        "Missing 'out_path' for export_calculix action",
+                        json!({}),
+                    );
+                };
                 let (report, validation_errors) = match export_and_validate(&out_p) {
                     Ok(v) => v,
                     Err(e) => return e,
@@ -10716,7 +10785,9 @@ impl AgentSession {
                 ToolResult::ok(payload)
             }
             "export_case" => {
-                let out_dir = validated_out_dir.expect("checked above");
+                let Some(out_dir) = validated_out_dir else {
+                    return ToolResult::err("Missing 'out_dir' for export_case action", json!({}));
+                };
                 match export_openfoam_case(&self.doc, &cfg, &out_dir) {
                     Ok(report) => {
                         let mut payload = serde_json::to_value(&report).unwrap_or_default();

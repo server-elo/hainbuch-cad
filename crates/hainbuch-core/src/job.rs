@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,6 +38,8 @@ pub enum JobError {
     Cancelled,
     DeadlineExceeded,
     ResourceBudgetExceeded,
+    /// Deterministic computational work budget (`fuel_limit`) exhausted (platform-independent).
+    OutOfFuel,
 }
 
 impl fmt::Display for JobError {
@@ -47,6 +49,9 @@ impl fmt::Display for JobError {
             Self::DeadlineExceeded => f.write_str("Zeitlimit der Berechnung ueberschritten"),
             Self::ResourceBudgetExceeded => {
                 f.write_str("Ressourcenbudget (DOFs / Speicher) der Berechnung ueberschritten")
+            }
+            Self::OutOfFuel => {
+                f.write_str("Deterministisches Arbeitsbudget (Fuel) der Berechnung erschoepft")
             }
         }
     }
@@ -65,6 +70,10 @@ pub struct JobContext {
     pub max_dofs: Option<usize>,
     /// Optional hard ceiling on estimated post-mesh solver RAM bytes (enforced before matrix assembly).
     pub memory_budget_bytes: Option<usize>,
+    /// Optional deterministic work-unit ceiling (`fuel`) independent of CPU speed or wall-clock load.
+    pub fuel_limit: Option<u64>,
+    /// Atomic counter of deterministic fuel units spent in this job.
+    pub fuel_spent: Arc<AtomicU64>,
 }
 
 impl Default for JobContext {
@@ -81,6 +90,8 @@ impl JobContext {
             progress: Arc::new(AtomicU32::new(0)),
             max_dofs: None,
             memory_budget_bytes: None,
+            fuel_limit: None,
+            fuel_spent: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -91,6 +102,35 @@ impl JobContext {
             progress: Arc::new(AtomicU32::new(0)),
             max_dofs: None,
             memory_budget_bytes: None,
+            fuel_limit: None,
+            fuel_spent: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Creates a new [`JobContext`] with a deterministic step/work budget (`fuel_limit`).
+    pub fn with_fuel_limit(fuel_limit: u64) -> Self {
+        Self {
+            cancellation: CancellationToken::new(),
+            deadline: None,
+            progress: Arc::new(AtomicU32::new(0)),
+            max_dofs: None,
+            memory_budget_bytes: None,
+            fuel_limit: Some(fuel_limit),
+            fuel_spent: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns a cloned context sharing cancellation, deadline, progress, and fuel counter
+    /// with an explicit deterministic `fuel_limit`.
+    pub fn with_fuel(&self, fuel_limit: Option<u64>) -> Self {
+        Self {
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            progress: Arc::clone(&self.progress),
+            max_dofs: self.max_dofs,
+            memory_budget_bytes: self.memory_budget_bytes,
+            fuel_limit,
+            fuel_spent: Arc::clone(&self.fuel_spent),
         }
     }
 
@@ -107,6 +147,8 @@ impl JobContext {
             progress: Arc::clone(&self.progress),
             max_dofs,
             memory_budget_bytes,
+            fuel_limit: self.fuel_limit,
+            fuel_spent: Arc::clone(&self.fuel_spent),
         }
     }
 
@@ -146,7 +188,7 @@ impl JobContext {
         self.check().is_err()
     }
 
-    /// Checks both cooperative cancellation and wall-clock deadline.
+    /// Checks cooperative cancellation, wall-clock deadline, and deterministic fuel budget.
     #[inline]
     pub fn check(&self) -> Result<(), JobError> {
         if self.cancellation.is_cancelled() {
@@ -157,7 +199,42 @@ impl JobContext {
                 return Err(JobError::DeadlineExceeded);
             }
         }
+        if let Some(limit) = self.fuel_limit {
+            if self.fuel_spent.load(Ordering::Acquire) > limit {
+                return Err(JobError::OutOfFuel);
+            }
+        }
         Ok(())
+    }
+
+    /// Consumes `units` of deterministic work fuel and checks cancellation, deadline, and fuel limit.
+    ///
+    /// A job with `fuel_limit = Some(N)` stops deterministically with [`JobError::OutOfFuel`]
+    /// at the exact same work-unit count on every CPU architecture and CI environment.
+    #[inline]
+    pub fn consume_fuel(&self, units: u64) -> Result<(), JobError> {
+        let prev = self.fuel_spent.fetch_add(units, Ordering::AcqRel);
+        let total = prev.saturating_add(units);
+        if self.cancellation.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+        if let Some(dl) = self.deadline {
+            if Instant::now() >= dl {
+                return Err(JobError::DeadlineExceeded);
+            }
+        }
+        if let Some(limit) = self.fuel_limit {
+            if total > limit {
+                return Err(JobError::OutOfFuel);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns total deterministic work units consumed so far.
+    #[inline]
+    pub fn fuel_spent(&self) -> u64 {
+        self.fuel_spent.load(Ordering::Acquire)
     }
 
     /// Updates progress fraction clamped to `[0.0, 1.0]`.

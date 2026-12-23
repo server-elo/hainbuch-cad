@@ -808,8 +808,9 @@ pub fn export_step_ap242_with_pmi_verified(
             }
         }
 
-        if let Some((fid, src, reason)) = resolved {
-            let f = face_by_id(fid).unwrap();
+        if let Some((fid, f, src, reason)) =
+            resolved.and_then(|(fid, src, reason)| face_by_id(fid).map(|f| (fid, f, src, reason)))
+        {
             if f.is_planar {
                 bound_datum_normals.push(f.normal);
             }
@@ -1032,8 +1033,10 @@ pub fn export_step_ap242_with_pmi_verified(
             }
         }
 
-        if let Some((fid, src, reason)) = resolved.filter(|_| datum_refs_ok) {
-            let f = face_by_id(fid).unwrap();
+        if let Some((fid, f, src, reason)) = resolved
+            .filter(|_| datum_refs_ok)
+            .and_then(|(fid, src, reason)| face_by_id(fid).map(|f| (fid, f, src, reason)))
+        {
             pmi_gdts.push(hainbuch_kernel::PmiGdtSpec {
                 gdt_type: gdt_symbol_to_pmi_kind(g.symbol),
                 tolerance_mm: g.tolerance_mm,

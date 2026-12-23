@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! `hainbuch-cli`: Headless, deterministic `--json` CLI for AI agents, shell automation, and CI.
 //!
 //! Commands:

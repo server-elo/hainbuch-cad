@@ -1020,38 +1020,71 @@ pub fn verify_part_engineering(
             std::process::id(),
             tmp_id
         ));
-        let rt_res: Result<(f64, f64, bool), String> = solid
-            .export_step(&tmp_path)
-            .map_err(|e| format!("STEP export failed: {e}"))
-            .and_then(|()| {
-                let reimp = BrepSolid::import_step(&tmp_path)
-                    .map_err(|e| format!("STEP re-import failed: {e}"))?;
-                let mp2 = reimp.mass_properties();
-                let audit2 = reimp.validate_geometry_report();
-                let vol_err_pct = if mp.volume_mm3.abs() > 1e-9 {
-                    ((mp2.volume_mm3 - mp.volume_mm3) / mp.volume_mm3).abs() * 100.0
-                } else {
-                    0.0
-                };
-                let bb2 = [
-                    (mp2.bbox_max[0] - mp2.bbox_min[0]).abs(),
-                    (mp2.bbox_max[1] - mp2.bbox_min[1]).abs(),
-                    (mp2.bbox_max[2] - mp2.bbox_min[2]).abs(),
-                ];
-                let bb_err = (bb2[0] - bbox_size[0])
-                    .abs()
-                    .max((bb2[1] - bbox_size[1]).abs())
-                    .max((bb2[2] - bbox_size[2]).abs());
-                Ok((vol_err_pct, bb_err, audit2.is_valid))
-            });
+        let rt_res: Result<(f64, f64, bool, crate::step_validation::StepValidationStatus), String> =
+            solid
+                .export_step(&tmp_path)
+                .map_err(|e| format!("STEP export failed: {e}"))
+                .and_then(|()| {
+                    // Embed CAx-IF Geometric Validation Properties before re-import so OCCT
+                    // compatibility and CAx-IF volume/area/centroid fidelity are proved end-to-end.
+                    if let Ok(raw_step) = std::fs::read_to_string(&tmp_path) {
+                        if let Ok(with_gvp) =
+                            crate::step_validation::inject_step_validation_properties(
+                                &raw_step,
+                                mp.volume_mm3,
+                                mp.surface_area_mm2,
+                                mp.center_of_mass,
+                            )
+                        {
+                            let _ = std::fs::write(&tmp_path, with_gvp);
+                        }
+                    }
+                    let reimp = BrepSolid::import_step(&tmp_path)
+                        .map_err(|e| format!("STEP re-import failed: {e}"))?;
+                    let mp2 = reimp.mass_properties();
+                    let audit2 = reimp.validate_geometry_report();
+                    let vol_err_pct = if mp.volume_mm3.abs() > 1e-9 {
+                        ((mp2.volume_mm3 - mp.volume_mm3) / mp.volume_mm3).abs() * 100.0
+                    } else {
+                        0.0
+                    };
+                    let bb2 = [
+                        (mp2.bbox_max[0] - mp2.bbox_min[0]).abs(),
+                        (mp2.bbox_max[1] - mp2.bbox_min[1]).abs(),
+                        (mp2.bbox_max[2] - mp2.bbox_min[2]).abs(),
+                    ];
+                    let bb_err = (bb2[0] - bbox_size[0])
+                        .abs()
+                        .max((bb2[1] - bbox_size[1]).abs())
+                        .max((bb2[2] - bbox_size[2]).abs());
+                    let char_len = bbox_size[0].max(bbox_size[1]).max(bbox_size[2]).max(1.0);
+                    let gvp_status = std::fs::read_to_string(&tmp_path)
+                        .map(|txt| {
+                            crate::step_validation::verify_step_validation_properties(
+                                &txt,
+                                mp2.volume_mm3,
+                                mp2.surface_area_mm2,
+                                mp2.center_of_mass,
+                                char_len,
+                                crate::step_validation::CAXIF_DEFAULT_REL_TOL,
+                            )
+                            .status
+                        })
+                        .unwrap_or(crate::step_validation::StepValidationStatus::NotPresent);
+                    Ok((vol_err_pct, bb_err, audit2.is_valid, gvp_status))
+                });
         let _ = std::fs::remove_file(&tmp_path);
         match rt_res {
-            Ok((vol_err_pct, bb_err, valid_reimp)) => {
-                let ok =
-                    valid_reimp && vol_err_pct <= spec.step_volume_tolerance_pct && bb_err <= 0.05;
+            Ok((vol_err_pct, bb_err, valid_reimp, gvp_status)) => {
+                let gvp_ok =
+                    gvp_status != crate::step_validation::StepValidationStatus::Discrepancy;
+                let ok = valid_reimp
+                    && gvp_ok
+                    && vol_err_pct <= spec.step_volume_tolerance_pct
+                    && bb_err <= 0.05;
                 if !ok {
                     hints.push(format!(
-                        "STEP round-trip drift: vol_err={vol_err_pct:.4}%, bbox_err={bb_err:.4} mm, valid={valid_reimp}"
+                        "STEP round-trip drift: vol_err={vol_err_pct:.4}%, bbox_err={bb_err:.4} mm, valid={valid_reimp}, caxif={gvp_status:?}"
                     ));
                 }
                 checks.push(VerificationCheckResult {
@@ -1063,14 +1096,14 @@ pub fn verify_part_engineering(
                         CheckStatus::Fail
                     },
                     actual: format!(
-                        "vol_err={vol_err_pct:.4}%, bbox_err={bb_err:.4} mm, valid={valid_reimp}"
+                        "vol_err={vol_err_pct:.4}%, bbox_err={bb_err:.4} mm, valid={valid_reimp}, caxif={gvp_status:?}"
                     ),
                     expected: format!(
-                        "vol_err <= {:.2}%, bbox_err <= 0.05 mm, valid=true",
+                        "vol_err <= {:.2}%, bbox_err <= 0.05 mm, valid=true, caxif!=Discrepancy",
                         spec.step_volume_tolerance_pct
                     ),
                     margin: format!("{:+.4}%", spec.step_volume_tolerance_pct - vol_err_pct),
-                    detail: "Closed-loop ISO 10303 STEP AP214 round-trip geometry check".into(),
+                    detail: "Closed-loop ISO 10303 STEP AP214 + CAx-IF Geometric Validation Properties round-trip check".into(),
                 });
             }
             Err(e) => {

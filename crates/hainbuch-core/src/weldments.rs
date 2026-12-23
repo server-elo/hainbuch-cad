@@ -402,8 +402,9 @@ fn compute_consistent_member_ups(spec: &WeldmentFrameSpec) -> Vec<[f64; 3]> {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(seed);
         while let Some(cur) = queue.pop_front() {
-            let cur_axis = axes[cur].unwrap();
-            let cur_v0 = ups[cur].unwrap();
+            let (Some(cur_axis), Some(cur_v0)) = (axes[cur], ups[cur]) else {
+                continue;
+            };
             let mc = &spec.members[cur];
             for &j in &comp_indices {
                 if ups[j].is_some() {

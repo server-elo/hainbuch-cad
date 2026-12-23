@@ -116,7 +116,11 @@ impl Sketch3D {
             }
         }
         if closed {
-            while distinct.len() > 1 && dist3(distinct[0], *distinct.last().unwrap()) < 1e-6 {
+            while distinct.len() > 1
+                && distinct
+                    .last()
+                    .is_some_and(|&last| dist3(distinct[0], last) < 1e-6)
+            {
                 distinct.pop();
             }
         }
@@ -257,8 +261,7 @@ impl Sketch3D {
                 let mut chain = vec![s, e];
 
                 // Extend forward from chain tail
-                loop {
-                    let tail = *chain.last().unwrap();
+                while let Some(&tail) = chain.last() {
                     let mut extended = false;
                     for (j, &(a, b)) in line_segs.iter().enumerate() {
                         if used[j] {

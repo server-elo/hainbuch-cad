@@ -86,7 +86,10 @@ pub fn ui_sketch_canvas(
         return false;
     };
 
-    let (plane_badge, convert_frame, convert_face_id) = match &doc.feature(fid).unwrap().kind {
+    let Some(feat_node) = doc.feature(fid) else {
+        return false;
+    };
+    let (plane_badge, convert_frame, convert_face_id) = match &feat_node.kind {
         FeatureKind::Sketch {
             plane,
             plane_feature_id: Some(pid),
@@ -1292,14 +1295,16 @@ pub fn ui_sketch_canvas(
                         draw_dashed_line(&painter, seg[0], seg[1], poly_stroke, 4.0, 3.0);
                     }
                     if *closed && scr_ctrl.len() >= 3 {
-                        draw_dashed_line(
-                            &painter,
-                            *scr_ctrl.last().unwrap(),
-                            scr_ctrl[0],
-                            poly_stroke,
-                            4.0,
-                            3.0,
-                        );
+                        if let Some(&last_scr) = scr_ctrl.last() {
+                            draw_dashed_line(
+                                &painter,
+                                last_scr,
+                                scr_ctrl[0],
+                                poly_stroke,
+                                4.0,
+                                3.0,
+                            );
+                        }
                     }
                     for &cp in &scr_ctrl {
                         painter.rect_filled(
@@ -1727,14 +1732,16 @@ pub fn ui_sketch_canvas(
                         draw_dashed_line(&painter, seg[0], seg[1], poly_stroke, 4.0, 3.0);
                     }
                     if can_close && ctrl_scr.len() >= 3 {
-                        draw_dashed_line(
-                            &painter,
-                            *ctrl_scr.last().unwrap(),
-                            ctrl_scr[0],
-                            poly_stroke,
-                            4.0,
-                            3.0,
-                        );
+                        if let Some(&last_scr) = ctrl_scr.last() {
+                            draw_dashed_line(
+                                &painter,
+                                last_scr,
+                                ctrl_scr[0],
+                                poly_stroke,
+                                4.0,
+                                3.0,
+                            );
+                        }
                     }
                     // Smooth evaluated spline preview
                     let sampled = evaluate_spline_2d(&preview_ctrl, can_close, 12);

@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 mod security;
 use security::{
     collect_assembly_external_paths, collect_part_external_paths, validate_assembly_dos_caps,
@@ -505,9 +510,9 @@ fn ensure_assembly_built(state: &Arc<Mutex<ServerState>>) -> Vec<u8> {
     let built = asm_opt.solve_and_build(0.24);
     let mut guard = lock_state(state);
     if guard.asm_revision == asm_rev {
+        let out_json = serialize_assembly(&guard.assembly, &built);
         guard.last_assembly = Some(built);
-        let out = guard.last_assembly.as_ref().unwrap();
-        serialize_assembly(&guard.assembly, out)
+        out_json
     } else if let Some(ref out) = guard.last_assembly {
         serialize_assembly(&guard.assembly, out)
     } else {
@@ -2367,10 +2372,14 @@ fn handle_client_with_timeout_and_token(
                     if seq > guard.asm_revision {
                         guard.asm_revision = seq;
                         guard.assembly = asm;
+                        let out_json = serialize_assembly(&guard.assembly, &built);
                         guard.last_assembly = Some(built);
+                        out_json
+                    } else if let Some(ref out) = guard.last_assembly {
+                        serialize_assembly(&guard.assembly, out)
+                    } else {
+                        serialize_assembly(&guard.assembly, &built)
                     }
-                    let out = guard.last_assembly.as_ref().unwrap();
-                    serialize_assembly(&guard.assembly, out)
                 };
                 send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
@@ -2397,10 +2406,14 @@ fn handle_client_with_timeout_and_token(
                 if seq > guard.asm_revision {
                     guard.asm_revision = seq;
                     guard.assembly = asm;
+                    let out_json = serialize_assembly(&guard.assembly, &built);
                     guard.last_assembly = Some(built);
+                    out_json
+                } else if let Some(ref out) = guard.last_assembly {
+                    serialize_assembly(&guard.assembly, out)
+                } else {
+                    serialize_assembly(&guard.assembly, &built)
                 }
-                let out = guard.last_assembly.as_ref().unwrap();
-                serialize_assembly(&guard.assembly, out)
             };
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
@@ -2443,10 +2456,14 @@ fn handle_client_with_timeout_and_token(
                 if seq > guard.asm_revision {
                     guard.asm_revision = seq;
                     guard.assembly = asm;
+                    let out_json = serialize_assembly(&guard.assembly, &built);
                     guard.last_assembly = Some(built);
+                    out_json
+                } else if let Some(ref out) = guard.last_assembly {
+                    serialize_assembly(&guard.assembly, out)
+                } else {
+                    serialize_assembly(&guard.assembly, &built)
                 }
-                let out = guard.last_assembly.as_ref().unwrap();
-                serialize_assembly(&guard.assembly, out)
             };
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
@@ -2513,8 +2530,17 @@ fn handle_client_with_timeout_and_token(
                     })
                     .collect();
                 hainbuch_kernel::BrepSolid::export_assembly_step(&tmp, &name, &step_parts)
+            } else if let Some(ref fb) = fallback_solid {
+                fb.export_step(&tmp)
             } else {
-                fallback_solid.as_ref().unwrap().export_step(&tmp)
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "empty_assembly",
+                    "Keine Baugruppen-Geometrie vorhanden",
+                );
+                return;
             };
             match export_res {
                 Ok(()) => match std::fs::read(&tmp) {
@@ -2964,7 +2990,13 @@ fn main() {
     );
 
     let state = Arc::new(Mutex::new(initial));
-    let listener = TcpListener::bind(&addr).expect("bind web server port");
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Fehler beim Binden des Webservers an {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
 
     for mut conn in listener.incoming().flatten() {
         let Some(guard) = ConnGuard::try_enter() else {

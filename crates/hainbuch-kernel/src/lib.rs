@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Safe Rust wrapper over the OpenCASCADE (OCCT) industrial B-Rep geometry kernel.
 
 use glam::DVec3;
@@ -4066,6 +4070,92 @@ impl BrepSolid {
             }
         }
         Some(best)
+    }
+
+    /// Binary-searches `(0.05, failed_dist_mm)` for the largest symmetric chamfer distance on
+    /// `edge_ids` that produces a valid watertight solid.
+    pub fn find_max_chamfer_distance(&self, edge_ids: &[u32], failed_dist_mm: f64) -> Option<f64> {
+        if !failed_dist_mm.is_finite() || failed_dist_mm <= 0.05 {
+            return None;
+        }
+        let mut lo = (failed_dist_mm * 0.05).clamp(0.05, 0.25);
+        let mut hi = failed_dist_mm;
+        if lo >= hi {
+            return None;
+        }
+        let is_valid_chamfer = |d: f64| -> bool {
+            self.chamfer(edge_ids, d).ok().is_some_and(|cand| {
+                let audit = cand.validate_geometry_report();
+                audit.is_valid
+                    && audit.open_shell_count == 0
+                    && audit.volume_mm3.is_finite()
+                    && audit.volume_mm3 > 0.0
+            })
+        };
+        if !is_valid_chamfer(lo) {
+            return None;
+        }
+        let mut best = lo;
+        for _ in 0..7 {
+            let mid = 0.5 * (lo + hi);
+            if is_valid_chamfer(mid) {
+                best = mid;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(best)
+    }
+
+    /// Binary-searches `(0.05, failed_thickness_mm)` for the largest shell wall thickness on
+    /// `remove_face_ids` that produces a valid watertight non-self-intersecting solid.
+    pub fn find_max_shell_thickness(
+        &self,
+        remove_face_ids: &[u32],
+        failed_thickness_mm: f64,
+    ) -> Option<f64> {
+        if !failed_thickness_mm.is_finite() || failed_thickness_mm <= 0.05 {
+            return None;
+        }
+        let base_vol = self.mass_properties().volume_mm3;
+        let mut lo = (failed_thickness_mm * 0.05).clamp(0.05, 0.25);
+        let mut hi = failed_thickness_mm;
+        if lo >= hi {
+            return None;
+        }
+        let is_valid_shell = |t: f64| -> bool {
+            self.shell(remove_face_ids, t).ok().is_some_and(|cand| {
+                let audit = cand.validate_geometry_report();
+                audit.is_valid
+                    && audit.open_shell_count == 0
+                    && audit.volume_mm3.is_finite()
+                    && audit.volume_mm3 > 0.0
+                    && (base_vol <= 0.0 || audit.volume_mm3 < base_vol * 1.02)
+            })
+        };
+        if !is_valid_shell(lo) {
+            return None;
+        }
+        let mut best = lo;
+        for _ in 0..7 {
+            let mid = 0.5 * (lo + hi);
+            if is_valid_shell(mid) {
+                best = mid;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(best)
+    }
+
+    /// Returns the maximum local OpenCASCADE entity tolerance (`max(vertex, edge, face)`, mm).
+    pub fn max_local_tolerance_mm(&self) -> f64 {
+        let rep = self.audit_surface_continuity();
+        rep.max_vertex_tol_mm
+            .max(rep.max_edge_tol_mm)
+            .max(rep.max_face_tol_mm)
     }
 }
 

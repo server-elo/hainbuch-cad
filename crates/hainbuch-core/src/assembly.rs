@@ -3109,10 +3109,7 @@ impl AssemblyDocument {
                             })
                         })
                         .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("kinematic cluster worker thread"))
-                        .collect()
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
                 });
                 let mut ordered: Vec<Option<ClusterOutput>> =
                     (0..clusters.len()).map(|_| None).collect();
@@ -3121,7 +3118,12 @@ impl AssemblyDocument {
                         ordered[idx] = Some(out);
                     }
                 }
-                let outputs: Vec<ClusterOutput> = ordered.into_iter().flatten().collect();
+                // If any worker thread failed unexpectedly, deterministically solve any missing cluster inline.
+                let outputs: Vec<ClusterOutput> = ordered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, slot)| slot.unwrap_or_else(|| solve_one_cluster(&clusters[idx])))
+                    .collect();
                 (outputs, n_workers)
             } else {
                 (clusters.iter().map(&solve_one_cluster).collect(), 1)

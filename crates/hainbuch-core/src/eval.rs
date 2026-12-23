@@ -40,13 +40,16 @@ pub enum DiagCode {
     ReferenceUncertain,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureDiagnostic {
     pub feature_id: FeatureId,
     pub severity: Severity,
     pub code: DiagCode,
     pub kernel_code: Option<KernelErrorCode>,
     pub message: String,
+    /// Structured geometric failure classification, passing size bound (`Fit`), and actionable `Remedy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_report: Option<crate::failure::GeometryFailureReport>,
 }
 
 impl FeatureDiagnostic {
@@ -57,6 +60,7 @@ impl FeatureDiagnostic {
             code,
             kernel_code: None,
             message: message.into(),
+            failure_report: None,
         }
     }
 
@@ -67,6 +71,7 @@ impl FeatureDiagnostic {
             code,
             kernel_code: None,
             message: message.into(),
+            failure_report: None,
         }
     }
 
@@ -77,7 +82,13 @@ impl FeatureDiagnostic {
             code: DiagCode::Kernel,
             kernel_code: Some(err.code),
             message: err.message.clone(),
+            failure_report: None,
         }
+    }
+
+    pub fn with_failure_report(mut self, report: crate::failure::GeometryFailureReport) -> Self {
+        self.failure_report = Some(report);
+        self
     }
 }
 
@@ -1946,7 +1957,9 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let base = self.current_solid.as_ref().unwrap();
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
                     let fillet_res = match *radius_end_mm {
                         Some(r2) if (r2 - *radius_mm).abs() > 1e-6 => {
                             base.variable_fillet(&target_ids, *radius_mm, r2)
@@ -1961,22 +1974,34 @@ impl EvalState {
                                 || !q.volume_after_mm3.is_finite()
                                 || q.volume_after_mm3 <= 0.0
                             {
-                                let hint = base
-                                    .find_max_fillet_radius(&target_ids, *radius_mm)
+                                let max_r = base.find_max_fillet_radius(&target_ids, *radius_mm);
+                                let hint = max_r
                                     .map(|rm| {
                                         format!(
                                             " — maximal möglicher Radius an diesen Kanten: ~{rm:.2} mm"
                                         )
                                     })
                                     .unwrap_or_default();
-                                self.diagnostics.push(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::Kernel,
-                                    format!(
-                                        "Verrundung R={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback){hint}",
-                                        *radius_mm
-                                    ),
-                                ));
+                                let fail_rep = crate::failure::GeometryFailureReport::size_refusal(
+                                    "fillet",
+                                    101,
+                                    "eval::fillet",
+                                    crate::failure::FitMeasure::Radius,
+                                    *radius_mm,
+                                    max_r,
+                                    target_ids.first().copied(),
+                                );
+                                self.diagnostics.push(
+                                    FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::Kernel,
+                                        format!(
+                                            "Verrundung R={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback){hint}",
+                                            *radius_mm
+                                        ),
+                                    )
+                                    .with_failure_report(fail_rep),
+                                );
                                 self.last_operation_quality = Some(q);
                             } else {
                                 self.last_operation_quality = Some(q);
@@ -1984,15 +2009,30 @@ impl EvalState {
                             }
                         }
                         Err(e) => {
-                            let hint = base
-                                .find_max_fillet_radius(&target_ids, *radius_mm)
+                            let max_r = base.find_max_fillet_radius(&target_ids, *radius_mm);
+                            let hint = max_r
                                 .map(|rm| {
                                     format!(
                                         " — maximal möglicher Radius an diesen Kanten: ~{rm:.2} mm"
                                     )
                                 })
                                 .unwrap_or_default();
-                            let mut diag = FeatureDiagnostic::kernel(feat.id, &e);
+                            let fit = max_r.map(|rm| {
+                                crate::failure::GeometryFit::closed(
+                                    rm,
+                                    crate::failure::FitMeasure::Radius,
+                                    crate::failure::FitBound::AtMost,
+                                    target_ids.first().copied(),
+                                )
+                            });
+                            let fail_rep = crate::failure::GeometryFailureReport::from_kernel_error(
+                                "fillet",
+                                "eval::fillet",
+                                &e,
+                                fit,
+                            );
+                            let mut diag = FeatureDiagnostic::kernel(feat.id, &e)
+                                .with_failure_report(fail_rep);
                             if !hint.is_empty() {
                                 diag.message.push_str(&hint);
                             }
@@ -2053,7 +2093,9 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let base = self.current_solid.as_ref().unwrap();
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
                     let chamfer_res = base.chamfer(&target_ids, *distance_mm);
                     match chamfer_res {
                         Ok(res) => {
@@ -2063,23 +2105,65 @@ impl EvalState {
                                 || !q.volume_after_mm3.is_finite()
                                 || q.volume_after_mm3 <= 0.0
                             {
-                                self.diagnostics.push(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::Kernel,
-                                    format!(
-                                        "Fase d={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback)",
-                                        *distance_mm
-                                    ),
-                                ));
+                                let max_d =
+                                    base.find_max_chamfer_distance(&target_ids, *distance_mm);
+                                let hint = max_d
+                                    .map(|dm| {
+                                        format!(" — maximal möglicher Fasenabstand: ~{dm:.2} mm")
+                                    })
+                                    .unwrap_or_default();
+                                let fail_rep = crate::failure::GeometryFailureReport::size_refusal(
+                                    "chamfer",
+                                    102,
+                                    "eval::chamfer",
+                                    crate::failure::FitMeasure::ChamferDistance,
+                                    *distance_mm,
+                                    max_d,
+                                    target_ids.first().copied(),
+                                );
+                                self.diagnostics.push(
+                                    FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::Kernel,
+                                        format!(
+                                            "Fase d={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback){hint}",
+                                            *distance_mm
+                                        ),
+                                    )
+                                    .with_failure_report(fail_rep),
+                                );
                                 self.last_operation_quality = Some(q);
                             } else {
                                 self.last_operation_quality = Some(q);
                                 self.set_solid(Some(res));
                             }
                         }
-                        Err(e) => self
-                            .diagnostics
-                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => {
+                            let max_d = base.find_max_chamfer_distance(&target_ids, *distance_mm);
+                            let hint = max_d
+                                .map(|dm| format!(" — maximal möglicher Fasenabstand: ~{dm:.2} mm"))
+                                .unwrap_or_default();
+                            let fit = max_d.map(|dm| {
+                                crate::failure::GeometryFit::closed(
+                                    dm,
+                                    crate::failure::FitMeasure::ChamferDistance,
+                                    crate::failure::FitBound::AtMost,
+                                    target_ids.first().copied(),
+                                )
+                            });
+                            let fail_rep = crate::failure::GeometryFailureReport::from_kernel_error(
+                                "chamfer",
+                                "eval::chamfer",
+                                &e,
+                                fit,
+                            );
+                            let mut diag = FeatureDiagnostic::kernel(feat.id, &e)
+                                .with_failure_report(fail_rep);
+                            if !hint.is_empty() {
+                                diag.message.push_str(&hint);
+                            }
+                            self.diagnostics.push(diag);
+                        }
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -2119,7 +2203,10 @@ impl EvalState {
                     let has_tnp = tnp_keys_opt.as_ref().is_some_and(|v| !v.is_empty());
 
                     let target_ids = if has_combined_ov_tnp {
-                        let rem_keys = &tnp_keys_opt.as_ref().unwrap()[..remove_face_ids.len()];
+                        let Some(tnp_keys) = tnp_keys_opt.as_ref() else {
+                            return;
+                        };
+                        let rem_keys = &tnp_keys[..remove_face_ids.len()];
                         let policy = if rem_keys.len() == 1 && remove_face_ids.len() == 1 {
                             crate::tnp::TnpResolutionPolicy::ExactOne
                         } else {
@@ -2206,7 +2293,10 @@ impl EvalState {
                     {
                         Vec::new()
                     } else if has_combined_ov_tnp {
-                        let ov_keys = &tnp_keys_opt.as_ref().unwrap()[remove_face_ids.len()..];
+                        let Some(tnp_keys) = tnp_keys_opt.as_ref() else {
+                            return;
+                        };
+                        let ov_keys = &tnp_keys[remove_face_ids.len()..];
                         let mut out_ov = Vec::with_capacity(face_thickness_overrides.len());
                         for (k, &(raw_fid, ov_t)) in
                             ov_keys.iter().zip(face_thickness_overrides.iter())
@@ -2255,7 +2345,9 @@ impl EvalState {
                         face_thickness_overrides.clone()
                     };
 
-                    let base = self.current_solid.as_ref().unwrap();
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
                     let base_mp = base.mass_properties();
                     let span_x = (base_mp.bbox_max[0] - base_mp.bbox_min[0]).abs();
                     let span_y = (base_mp.bbox_max[1] - base_mp.bbox_min[1]).abs();
@@ -2266,13 +2358,28 @@ impl EvalState {
                         .map(|&(_, t)| t)
                         .fold(*thickness_mm, f64::max);
                     if min_span.is_finite() && min_span > 1e-3 && max_t >= 0.49 * min_span {
-                        self.diagnostics.push(FeatureDiagnostic::error(
-                            feat.id,
-                            DiagCode::InvalidParameter,
-                            format!(
-                                "Wandstärke ({max_t:.2} mm) überschreitet halbe minimale Bauteilabmessung ({min_span:.2} mm) — garantierte Selbstüberschneidung; Operation abgebrochen"
-                            ),
-                        ));
+                        let max_wall = base
+                            .find_max_shell_thickness(&target_ids, 0.48 * min_span)
+                            .unwrap_or(0.48 * min_span);
+                        let fail_rep = crate::failure::GeometryFailureReport::size_refusal(
+                            "shell",
+                            201,
+                            "eval::shell",
+                            crate::failure::FitMeasure::WallThickness,
+                            max_t,
+                            Some(max_wall),
+                            target_ids.first().copied(),
+                        );
+                        self.diagnostics.push(
+                            FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                format!(
+                                    "Wandstärke ({max_t:.2} mm) überschreitet halbe minimale Bauteilabmessung ({min_span:.2} mm) — garantierte Selbstüberschneidung; maximal baubar: <= {max_wall:.2} mm"
+                                ),
+                            )
+                            .with_failure_report(fail_rep),
+                        );
                         return;
                     }
                     let shell_res = if resolved_overrides.is_empty() {
@@ -2290,23 +2397,65 @@ impl EvalState {
                                 || (base_mp.volume_mm3 > 0.0
                                     && q.volume_after_mm3 >= base_mp.volume_mm3 * 1.05);
                             if invalid_shell {
-                                self.diagnostics.push(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::Kernel,
-                                    format!(
-                                        "Wandstärke (Shell t={:.2} mm) ergab ungültige oder selbstüberschneidende Topologie (atomarer Rollback auf Ausgangskörper)",
-                                        *thickness_mm
-                                    ),
-                                ));
+                                let max_w =
+                                    base.find_max_shell_thickness(&target_ids, *thickness_mm);
+                                let hint = max_w
+                                    .map(|wm| {
+                                        format!(" — maximal mögliche Wandstärke: ~{wm:.2} mm")
+                                    })
+                                    .unwrap_or_default();
+                                let fail_rep = crate::failure::GeometryFailureReport::size_refusal(
+                                    "shell",
+                                    201,
+                                    "eval::shell",
+                                    crate::failure::FitMeasure::WallThickness,
+                                    *thickness_mm,
+                                    max_w,
+                                    target_ids.first().copied(),
+                                );
+                                self.diagnostics.push(
+                                    FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::Kernel,
+                                        format!(
+                                            "Wandstärke (Shell t={:.2} mm) ergab ungültige oder selbstüberschneidende Topologie (atomarer Rollback auf Ausgangskörper){hint}",
+                                            *thickness_mm
+                                        ),
+                                    )
+                                    .with_failure_report(fail_rep),
+                                );
                                 self.last_operation_quality = Some(q);
                             } else {
                                 self.last_operation_quality = Some(q);
                                 self.set_solid(Some(res));
                             }
                         }
-                        Err(e) => self
-                            .diagnostics
-                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => {
+                            let max_w = base.find_max_shell_thickness(&target_ids, *thickness_mm);
+                            let hint = max_w
+                                .map(|wm| format!(" — maximal mögliche Wandstärke: ~{wm:.2} mm"))
+                                .unwrap_or_default();
+                            let fit = max_w.map(|wm| {
+                                crate::failure::GeometryFit::closed(
+                                    wm,
+                                    crate::failure::FitMeasure::WallThickness,
+                                    crate::failure::FitBound::AtMost,
+                                    target_ids.first().copied(),
+                                )
+                            });
+                            let fail_rep = crate::failure::GeometryFailureReport::from_kernel_error(
+                                "shell",
+                                "eval::shell",
+                                &e,
+                                fit,
+                            );
+                            let mut diag = FeatureDiagnostic::kernel(feat.id, &e)
+                                .with_failure_report(fail_rep);
+                            if !hint.is_empty() {
+                                diag.message.push_str(&hint);
+                            }
+                            self.diagnostics.push(diag);
+                        }
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -2748,7 +2897,9 @@ impl EvalState {
                         Some((f.origin, f.normal))
                     };
                     if let Some((origin, dir)) = axis_resolved {
-                        let base = self.take_solid().unwrap();
+                        let Some(base) = self.take_solid() else {
+                            return;
+                        };
                         match base.circular_pattern(origin, dir, *count, *total_angle_deg) {
                             Ok(res) => {
                                 if *count > 1 {
@@ -3102,8 +3253,7 @@ impl EvalState {
                             } else if let Some(tf) = self
                                 .current_solid
                                 .as_ref()
-                                .unwrap()
-                                .cylindrical_face_tangent(res.ids[0], *angle_deg)
+                                .and_then(|s| s.cylindrical_face_tangent(res.ids[0], *angle_deg))
                             {
                                 for (idx, diff) in res.uncertain {
                                     self.diagnostics.push(FeatureDiagnostic::warning(
@@ -3328,7 +3478,40 @@ impl EvalState {
                 }
             }
             FeatureKind::ImportedStep { path } => match import_cad_file(path) {
-                Ok(imported) => self.apply_boolean_or_restore(feat.id, imported, false),
+                Ok(imported) => {
+                    // Automatically verify CAx-IF Geometric Validation Properties when importing STEP files.
+                    let is_step = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp")
+                    });
+                    if is_step {
+                        if let Ok(step_txt) = std::fs::read_to_string(path) {
+                            let mp = imported.mass_properties();
+                            let char_len = (mp.bbox_max[0] - mp.bbox_min[0])
+                                .abs()
+                                .max((mp.bbox_max[1] - mp.bbox_min[1]).abs())
+                                .max((mp.bbox_max[2] - mp.bbox_min[2]).abs())
+                                .max(1.0);
+                            let gvp = crate::step_validation::verify_step_validation_properties(
+                                &step_txt,
+                                mp.volume_mm3,
+                                mp.surface_area_mm2,
+                                mp.center_of_mass,
+                                char_len,
+                                crate::step_validation::CAXIF_DEFAULT_REL_TOL,
+                            );
+                            if gvp.status
+                                == crate::step_validation::StepValidationStatus::Discrepancy
+                            {
+                                self.diagnostics.push(FeatureDiagnostic::warning(
+                                    feat.id,
+                                    DiagCode::Kernel,
+                                    gvp.summary_de,
+                                ));
+                            }
+                        }
+                    }
+                    self.apply_boolean_or_restore(feat.id, imported, false);
+                }
                 Err(e) => self
                     .diagnostics
                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -3522,11 +3705,10 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let chamfer_res = self.current_solid.as_ref().unwrap().chamfer_two_dist(
-                        &target_ids,
-                        *dist1_mm,
-                        *dist2_mm,
-                    );
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let chamfer_res = base.chamfer_two_dist(&target_ids, *dist1_mm, *dist2_mm);
                     match chamfer_res {
                         Ok(res) => self.set_solid(Some(res)),
                         Err(e) => self
@@ -4294,11 +4476,10 @@ impl EvalState {
                         face_ids.clone()
                     };
 
-                    let res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .delete_faces(&target_ids);
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let res = base.delete_faces(&target_ids);
                     match res {
                         Ok(healed) => self.set_solid(Some(healed)),
                         Err(e) => self
@@ -4366,11 +4547,10 @@ impl EvalState {
                         *face_id
                     };
 
-                    let res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .move_face(target_id, *offset_mm);
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let res = base.move_face(target_id, *offset_mm);
                     match res {
                         Ok(moved) => self.set_solid(Some(moved)),
                         Err(e) => self
@@ -4463,11 +4643,10 @@ impl EvalState {
                         *face_id
                     };
 
-                    let res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .split_face(target_id, &frame);
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let res = base.split_face(target_id, &frame);
                     match res {
                         Ok(split) => self.set_solid(Some(split)),
                         Err(e) => self
@@ -4483,8 +4662,8 @@ impl EvalState {
                         DiagCode::NoBaseBody,
                         "Kein Grundkoerper vorhanden",
                     ));
-                } else {
-                    let res = self.current_solid.as_ref().unwrap().deep_heal();
+                } else if let Some(base) = self.current_solid.as_ref() {
+                    let res = base.deep_heal();
                     match res {
                         Ok((healed, report)) => {
                             self.last_heal_report = Some(report);
@@ -4597,14 +4776,15 @@ impl EvalState {
                             ));
                         }
                         res.ids[0]
+                    } else if let Some(fid) = *face_id {
+                        fid
                     } else {
-                        face_id.unwrap()
+                        return;
                     };
                     let Some(face_frame) = self
                         .current_solid
                         .as_ref()
-                        .unwrap()
-                        .planar_face_frame(target_id)
+                        .and_then(|s| s.planar_face_frame(target_id))
                     else {
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
@@ -4644,7 +4824,10 @@ impl EvalState {
                     plane.to_frame()
                 };
 
-                let res = self.current_solid.as_ref().unwrap().engrave_text_on_frame(
+                let Some(base) = self.current_solid.as_ref() else {
+                    return;
+                };
+                let res = base.engrave_text_on_frame(
                     &frame,
                     text,
                     *height_mm,
@@ -4719,11 +4902,10 @@ impl EvalState {
                         *face_id
                     };
 
-                    let res = self.current_solid.as_ref().unwrap().thicken_face(
-                        target_id,
-                        *thickness_mm,
-                        *both_sides,
-                    );
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let res = base.thicken_face(target_id, *thickness_mm, *both_sides);
                     match res {
                         Ok(thickened) => self.set_solid(Some(thickened)),
                         Err(e) => self
@@ -4844,11 +5026,10 @@ impl EvalState {
                     } else {
                         *face_id
                     };
-                    let res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .extend_face(target_id, *distance_mm);
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let res = base.extend_face(target_id, *distance_mm);
                     match res {
                         Ok(extended) => {
                             self.step_tnp_on_solid(feat.id, true, &extended);
@@ -4901,16 +5082,15 @@ impl EvalState {
                     } else {
                         sfid
                     };
-                    let res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .make_g1_boundary_patch_on_face(
-                            target_sfid,
-                            boundary_3d,
-                            interior_guides_3d,
-                            *thickness_mm,
-                        );
+                    let Some(base) = self.current_solid.as_ref() else {
+                        return;
+                    };
+                    let res = base.make_g1_boundary_patch_on_face(
+                        target_sfid,
+                        boundary_3d,
+                        interior_guides_3d,
+                        *thickness_mm,
+                    );
                     match res {
                         Ok(patch) => {
                             self.apply_boolean_or_restore(feat.id, patch, false);

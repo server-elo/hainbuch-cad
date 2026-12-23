@@ -787,7 +787,9 @@ impl ToolboxSpec {
                 metric_size,
                 length_mm,
             } => {
-                let d = lookup_din912(*metric_size).expect("validated DIN 912");
+                let d = lookup_din912(*metric_size).ok_or_else(|| {
+                    CoreError::InvalidDocument(format!("Ungültige DIN 912 Größe M{metric_size}"))
+                })?;
                 let v_head = PI * (d.dk * 0.5).powi(2) * d.k;
                 let v_shank = PI * (d.d * 0.5).powi(2) * (*length_mm);
                 let v_socket = hex_area(d.s) * d.t;
@@ -797,17 +799,23 @@ impl ToolboxSpec {
                 metric_size,
                 length_mm,
             } => {
-                let d = lookup_din933(*metric_size).expect("validated DIN 933");
+                let d = lookup_din933(*metric_size).ok_or_else(|| {
+                    CoreError::InvalidDocument(format!("Ungültige DIN 933 Größe M{metric_size}"))
+                })?;
                 let v_head = hex_area(d.s) * d.k;
                 let v_shank = PI * (d.d * 0.5).powi(2) * (*length_mm);
                 v_head + v_shank
             }
             ToolboxSpec::Din934HexNut { metric_size } => {
-                let d = lookup_din934(*metric_size).expect("validated DIN 934");
+                let d = lookup_din934(*metric_size).ok_or_else(|| {
+                    CoreError::InvalidDocument(format!("Ungültige DIN 934 Größe M{metric_size}"))
+                })?;
                 (hex_area(d.s) - PI * (d.core_dia * 0.5).powi(2)) * d.m
             }
             ToolboxSpec::Din125Washer { metric_size } => {
-                let d = lookup_din125(*metric_size).expect("validated DIN 125");
+                let d = lookup_din125(*metric_size).ok_or_else(|| {
+                    CoreError::InvalidDocument(format!("Ungültige DIN 125 Größe M{metric_size}"))
+                })?;
                 PI * ((d.d2 * 0.5).powi(2) - (d.d1 * 0.5).powi(2)) * d.h
             }
             ToolboxSpec::Din7DowelPin {
@@ -822,7 +830,9 @@ impl ToolboxSpec {
                 v_mid + 2.0 * v_frustum
             }
             ToolboxSpec::Din625BallBearing { code } => {
-                let dims = lookup_din625(code).expect("validated DIN 625");
+                let dims = lookup_din625(code).ok_or_else(|| {
+                    CoreError::InvalidDocument(format!("Ungültiger DIN 625 Lager-Code '{code}'"))
+                })?;
                 let (r_in, r_1, r_2, r_out, recess) = bearing_profile_params(dims);
                 let v_full = PI * (r_out * r_out - r_in * r_in) * dims.width_b;
                 let v_recess = 2.0 * PI * (r_2 * r_2 - r_1 * r_1) * recess;
@@ -846,7 +856,9 @@ pub fn generate_toolbox_solid(spec: &ToolboxSpec) -> Result<BrepSolid, CoreError
             metric_size,
             length_mm,
         } => {
-            let dims = lookup_din912(*metric_size).expect("validated DIN 912");
+            let dims = lookup_din912(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 912 Größe M{metric_size}"))
+            })?;
             let overlap = (dims.k * 0.25).min(0.5);
             let head =
                 BrepSolid::make_cylinder(dims.dk * 0.5, dims.k, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])?;
@@ -871,7 +883,9 @@ pub fn generate_toolbox_solid(spec: &ToolboxSpec) -> Result<BrepSolid, CoreError
             metric_size,
             length_mm,
         } => {
-            let dims = lookup_din933(*metric_size).expect("validated DIN 933");
+            let dims = lookup_din933(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 933 Größe M{metric_size}"))
+            })?;
             let overlap = (dims.k * 0.25).min(0.5);
             let hex_pts = regular_hex_points_2d(dims.s);
             let head = BrepSolid::extrude_polygon(PlaneFrame::top(), &hex_pts, dims.k, false)?;
@@ -885,7 +899,9 @@ pub fn generate_toolbox_solid(spec: &ToolboxSpec) -> Result<BrepSolid, CoreError
             Ok(bolt)
         }
         ToolboxSpec::Din934HexNut { metric_size } => {
-            let dims = lookup_din934(*metric_size).expect("validated DIN 934");
+            let dims = lookup_din934(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 934 Größe M{metric_size}"))
+            })?;
             let hex_pts = regular_hex_points_2d(dims.s);
             let outer = BrepSolid::extrude_polygon(PlaneFrame::top(), &hex_pts, dims.m, false)?;
             let bore = BrepSolid::make_cylinder(
@@ -898,7 +914,9 @@ pub fn generate_toolbox_solid(spec: &ToolboxSpec) -> Result<BrepSolid, CoreError
             Ok(nut)
         }
         ToolboxSpec::Din125Washer { metric_size } => {
-            let dims = lookup_din125(*metric_size).expect("validated DIN 125");
+            let dims = lookup_din125(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 125 Größe M{metric_size}"))
+            })?;
             let outer =
                 BrepSolid::make_cylinder(dims.d2 * 0.5, dims.h, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])?;
             let bore = BrepSolid::make_cylinder(
@@ -934,7 +952,9 @@ pub fn generate_toolbox_solid(spec: &ToolboxSpec) -> Result<BrepSolid, CoreError
             Ok(pin)
         }
         ToolboxSpec::Din625BallBearing { code } => {
-            let dims = lookup_din625(code).expect("validated DIN 625");
+            let dims = lookup_din625(code).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültiger DIN 625 Lager-Code '{code}'"))
+            })?;
             let (r_in, r_1, r_2, r_out, recess) = bearing_profile_params(dims);
             let b = dims.width_b;
             let profile = [
@@ -976,7 +996,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             metric_size,
             length_mm,
         } => {
-            let dims = lookup_din912(*metric_size).expect("validated DIN 912");
+            let dims = lookup_din912(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 912 Größe M{metric_size}"))
+            })?;
             let overlap = (dims.k * 0.25).min(0.5);
 
             doc.set_parameter(
@@ -1086,7 +1108,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             metric_size,
             length_mm,
         } => {
-            let dims = lookup_din933(*metric_size).expect("validated DIN 933");
+            let dims = lookup_din933(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 933 Größe M{metric_size}"))
+            })?;
             let overlap = (dims.k * 0.25).min(0.5);
 
             doc.set_parameter(
@@ -1147,7 +1171,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             doc.bind_parameter(boss_shank_id, "depth_mm", "L + min(k * 0.25, 0.5)");
         }
         ToolboxSpec::Din934HexNut { metric_size } => {
-            let dims = lookup_din934(*metric_size).expect("validated DIN 934");
+            let dims = lookup_din934(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 934 Größe M{metric_size}"))
+            })?;
 
             doc.set_parameter("s", format!("{}", dims.s), "mm", "Schlüsselweite (DIN 934)");
             doc.set_parameter("m", format!("{}", dims.m), "mm", "Mutternhöhe (DIN 934)");
@@ -1210,7 +1236,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             doc.bind_parameter(cut_bore_id, "depth_mm", "m + 2.0");
         }
         ToolboxSpec::Din125Washer { metric_size } => {
-            let dims = lookup_din125(*metric_size).expect("validated DIN 125");
+            let dims = lookup_din125(*metric_size).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültige DIN 125 Größe M{metric_size}"))
+            })?;
 
             doc.set_parameter(
                 "d1",
@@ -1333,7 +1361,9 @@ pub fn generate_toolbox_part_document(spec: &ToolboxSpec) -> Result<PartDocument
             );
         }
         ToolboxSpec::Din625BallBearing { code } => {
-            let dims = lookup_din625(code).expect("validated DIN 625");
+            let dims = lookup_din625(code).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Ungültiger DIN 625 Lager-Code '{code}'"))
+            })?;
             let (r_in, r_1, r_2, r_out, recess) = bearing_profile_params(dims);
             let b = dims.width_b;
 

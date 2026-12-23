@@ -236,19 +236,11 @@ fn compute_pipe_centerline_segments_and_schedule(
 
     // Collapse redundant strictly-collinear intermediate waypoints (turn <= 1e-3 deg) so they do
     // not artificially split straight runs, shrink incoming/outgoing setback legs, or desync `prev_tangent_end`.
-    let mut clean_pts: Vec<[f64; 3]> = Vec::with_capacity(raw_pts.len());
-    clean_pts.push(raw_pts[0]);
-    for &p in &raw_pts[1..(raw_pts.len() - 1)] {
-        let prev = *clean_pts.last().unwrap();
-        // Look ahead to next distinct waypoint; check collinearity once next is added below
-        clean_pts.push(p);
-        let _ = prev;
-    }
-    clean_pts.push(*raw_pts.last().unwrap());
+    let clean_pts = raw_pts;
     let mut collapsed_pts: Vec<[f64; 3]> = Vec::with_capacity(clean_pts.len());
     collapsed_pts.push(clean_pts[0]);
     for i in 1..(clean_pts.len() - 1) {
-        let p_prev = *collapsed_pts.last().unwrap();
+        let p_prev = collapsed_pts.last().copied().unwrap_or(clean_pts[0]);
         let p_cur = clean_pts[i];
         let p_next = clean_pts[i + 1];
         if let (Some(u_in), Some(u_out)) =
@@ -261,7 +253,9 @@ fn compute_pipe_centerline_segments_and_schedule(
         }
         collapsed_pts.push(p_cur);
     }
-    collapsed_pts.push(*clean_pts.last().unwrap());
+    if let Some(&last_clean) = clean_pts.last() {
+        collapsed_pts.push(last_clean);
+    }
 
     let pts = &collapsed_pts;
     let n = pts.len();
@@ -390,7 +384,10 @@ fn compute_pipe_centerline_segments_and_schedule(
         line_cursor = t_out;
 
         const ARC_SAMPLES: usize = 6;
-        if v_len(v_sub(t_in, *spine.last().unwrap())) > 1e-4 {
+        if spine
+            .last()
+            .is_none_or(|&last| v_len(v_sub(t_in, last)) > 1e-4)
+        {
             spine.push(t_in);
         }
         for s in 1..ARC_SAMPLES {
@@ -431,7 +428,10 @@ fn compute_pipe_centerline_segments_and_schedule(
             end: last_pt,
         });
     }
-    if v_len(v_sub(last_pt, *spine.last().unwrap())) > 1e-4 {
+    if spine
+        .last()
+        .is_none_or(|&last| v_len(v_sub(last_pt, last)) > 1e-4)
+    {
         spine.push(last_pt);
     }
 

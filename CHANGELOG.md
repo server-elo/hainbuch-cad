@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v18.2.0] - 2026-12-23
+
+### Neu in v18.2.0 — Industrial Hardening: Workspace-Wide Zero-Panic Production Lint Gate, ISO 965-1 Thread Tolerances & DIN 103 Tr / UN / NPT, CAx-IF STEP Geometric Validation Properties, Typed `GeometryFailure`/`Fit`/`Remedy`, Exact `u128` Predicates & Outward-Rounded `Ivl` Certificates, Deterministic `JobContext` Fuel Budget, Analytical Mesh-to-B-Rep Reconstruction & Developability Audit (`val20` 7-Pillar Suite, `bench48`, unverändert 36 MCP-Tools)
+- **P0 — Workspace-weite Zero-Panic-Produktionsgarantie über alle 6 Crates (`hainbuch-kernel`, `hainbuch-sketch`, `hainbuch-core`, `hainbuch-agent`, `hainbuch-app`, `hainbuch-web`)**:
+  - Alle Produktions-`.unwrap()`, `.expect()` und `panic!()` über alle 6 Crates (223.000+ LOC) eliminiert und dauerhaft per `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]` auf Crate-Ebene abgesichert.
+- **P0 — Normgerechte ISO-965-1:2013-Gewindetoleranz-Engine + DIN 103 Trapezgewinde (`Tr`), ASME `UNC`/`UNF` & `NPT` (`crates/hainbuch-core/src/threads.rs`, `crates/hainbuch-agent/src/session.rs`)**:
+  - Berechnet exakte ISO-965-1-Tabellen 1–5 (`EI`/`es` Grundabmaße, `TD1`/`Td`/`TD2`/`Td2` mit ISO-3-R40-Rundung) für alle Klassen (`6g`, `6H`, `4h`, `5H`, `6e`, `4g6g`, etc.) inkl. exakter Flanken-/Außen-/Kerndurchmesser-Grenzmaße (`Iso965ThreadLimits`), DIN-336-Kernloch-Empfehlung und Paarungs-Spielprüfung (`check_iso965_thread_fit`) — direkt abrufbar über MCP `cad_measure(mode="iso965_thread")` (weiterhin exakt 36 MCP-Tools).
+  - Ergänzt **DIN 103 Trapezgewinde (`Tr10x2`..`Tr60x9`)**, **ASME B1.1 `UNC`/`UNF`** und **ASME B1.20.1 `NPT`** im Standard-Lookup (`lookup_thread_spec`).
+- **P0 — CAx-IF STEP Geometric Validation Properties für Import & Export (`crates/hainbuch-core/src/step_validation.rs`, `eval.rs`, `verify.rs`, `session.rs`)**:
+  - Reiner Rust-ISO-10303-21-Parser & -Schreiber für CAx-IF `PROPERTY_DEFINITION('geometric validation property')` (`volume measure`, `surface area measure`, `wetted area measure`, `centre point`, inkl. Einheitenumrechnung m/cm/inch -> mm).
+  - Prüft importierte STEP-Dateien (`FeatureKind::ImportedStep`) automatisch gegen OCCT-Volumen/Fläche/Schwerpunkt (`StepValidationStatus::{Verified, Discrepancy, NotPresent}`), bettet CAx-IF-Eigenschaften beim STEP-Export (`cad_export`, `verify_engineering_model`) ein und validiert den kompletten OCCT-Roundtrip.
+- **P0 — Typisiertes `GeometryFailureReport` + `GeometryFit` + `GeometryRemedy` + Binary-Search-Sizing (`crates/hainbuch-core/src/failure.rs`, `eval.rs`, `hainbuch-kernel/src/lib.rs`)**:
+  - Trennt geometrische Ablehnungen (`ErrorClass::Refusal`) sauber von Kernel-Defekten (`ErrorClass::Defect`) und Budget-Abbrüchen (`ErrorClass::ResourceLimit`).
+  - Ergänzt `BrepSolid::find_max_chamfer_distance()` und `BrepSolid::find_max_shell_thickness()` neben `find_max_fillet_radius()` und liefert bei fehlgeschlagenem Fillet, Chamfer oder Shell direkt `GeometryFit { size, measure, bound: AtMost, inclusive: true }` + `GeometryRemedy::Resize` in `FeatureDiagnostic::failure_report`.
+- **P1 — Exakte `u128`-Vorzeichenprädikate, nach außen gerundete Intervallarithmetik (`Ivl`), Toleranzwachstums-Zertifikate & deterministisches `Fuel`-Budget (`crates/hainbuch-core/src/certified_math.rs`, `crates/hainbuch-sketch/src/exact.rs`, `crates/hainbuch-core/src/job.rs`, `fem.rs`)**:
+  - Rundungsfreie `u128`-Signifikanden-Arithmetik (`diff_products_sign`, `orient2d_exact`) resistent gegen Katastrophen-Auslöschung (verdrahtet in `hainbuch-sketch::count_branch_flips_vs`).
+  - 1-ULP nach außen gerundete Intervallarithmetik (`Ivl`), `ToleranceGrowthReport` (`audit_brep_tolerance_growth` über `BrepSolid::max_local_tolerance_mm`) und `SurfaceApproximationCertificate`.
+  - Deterministisches Arbeitsbudget `JobContext::with_fuel_limit` / `consume_fuel` (`JobError::OutOfFuel`) in FEM-PCG- und adaptiven Netzkonvergenz-Schleifen.
+- **P1/P2 — Konservative analytische Mesh-zu-B-Rep-Rekonstruktion & Theorema-Egregium-Abwicklungsprüfung (`crates/hainbuch-core/src/mesh_fit.rs`)**:
+  - `reconstruct_analytical_solid_from_mesh()` mit ursprungsverschobener Kahan-Volumenintegration, Wasserdichtigkeitsprüfung, zertifizierter Ebenen- & koaxialer Kreiszylinder-Erkennung (`ReconstructionKind::Analytic`, erzeugt glatte analytische OCCT-Zylinder/Bohrungen) sowie konservativem facettiertem Fallback (`ReconstructionKind::Faceted`).
+  - `check_surface_developability()` beweist Gaußsche Krümmung $K = \kappa_1 \kappa_2 = 0$ per Intervallarithmetik (`DevelopabilityClass::{Developable, NotDevelopable}`) + exakte isometrische Kegelstumpf-Abwicklung (`unfold_conical_frustum`).
+- **Verifikation (`val20` 7-Säulen-Suite + `bench48`)**:
+  - Alle 7 neuen Regressionsbeweise in `crates/hainbuch-core/tests/independent_validation_lab.rs` (`val20_v18_2_zero_panic_iso965_caxif_fit_remedy_interval_fuel_and_meshfit`) und `bench48_v18_2_solidcore_inspired_industrial_hardening_end_to_end` in `engineering_benchmarks.rs` + verdrahtet im Release-Gate `.github/workflows/build-windows.yml`.
+
+---
+
 ## [v18.1.0] - 2026-12-23
 
 ### Neu in v18.1.0 — Mathematical & Geometric Identity Hardening: Typed CMM `CovarianceResult`, SO(3)-Rotation-Invariant GLS Correlation Model, CMM Surface Coverage Scope, Boundary-Hausdorff C++ Healing Identity & Exact Global Kuhn-Munkres Bipartite Matcher (`val19` 9-Proof Suite, `bench47`, unverändert 36 MCP-Tools)

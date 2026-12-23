@@ -3798,8 +3798,7 @@ impl HainbuchCadApp {
                                 }
                             };
 
-                            if plane_wins {
-                                let mut ph = plane_hit.unwrap();
+                            if let Some(mut ph) = plane_hit.filter(|_| plane_wins) {
                                 let (ro, rd) = self.camera.screen_ray(u, v, aspect_hover);
                                 self.cursor_world_pos = Some((ro + rd * ph.t).to_array());
                                 self.selection.hover_face = 0;
@@ -4894,11 +4893,14 @@ impl HainbuchCadApp {
                                 }
                             }
                             if seg_pts.len() >= 2 {
-                                let first = seg_pts[0];
-                                let last = *seg_pts.last().unwrap();
-                                vp_painter.add(egui::Shape::line(seg_pts, Stroke::new(width, col)));
-                                vp_painter.circle_filled(first, 3.5_f32, col);
-                                vp_painter.circle_filled(last, 3.0_f32, col);
+                                if let (Some(&first), Some(&last)) =
+                                    (seg_pts.first(), seg_pts.last())
+                                {
+                                    vp_painter
+                                        .add(egui::Shape::line(seg_pts, Stroke::new(width, col)));
+                                    vp_painter.circle_filled(first, 3.5_f32, col);
+                                    vp_painter.circle_filled(last, 3.0_f32, col);
+                                }
                             }
                         }
                     };

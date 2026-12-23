@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! `hainbuch-mcp`: Official Model Context Protocol (MCP 2024-11-05) stdio server for Hainbuch CAD.
 //!
 //! Usage:

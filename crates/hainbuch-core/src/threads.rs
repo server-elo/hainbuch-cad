@@ -556,6 +556,360 @@ pub fn lookup_thread_spec(designation: &str) -> Option<&'static IsoThreadSpec> {
             .find(|s| s.designation.eq_ignore_ascii_case(&norm));
     }
 
+    // 4. Extended industrial standards (DIN 103 Trapezoidal `Tr`, ASME B1.1 `UNC`/`UNF`, ASME B1.20.1 `NPT`)
+    lookup_extended_thread_spec(designation)
+}
+
+/// Extended industrial thread standards: DIN 103 ISO metric trapezoidal (`Tr`, 30° flank —
+/// spindle drawtubes & collet actuators), ASME B1.1 Unified Inch (`UNC`/`UNF`), and
+/// ASME B1.20.1 Taper Pipe (`NPT`, 1:16 taper).
+pub const EXTENDED_THREAD_SPECS: &[IsoThreadSpec] = &[
+    // --- DIN 103 ISO Metric Trapezoidal (Tr10x2 .. Tr60x9) ---
+    IsoThreadSpec {
+        designation: "Tr10x2",
+        nominal_dia_mm: 10.0,
+        pitch_mm: 2.0,
+        core_drill_mm: 8.0,
+        minor_dia_mm: 7.5,
+        clearance_medium_mm: 11.0,
+        countersink_90_dia_mm: 11.5,
+        din76_undercut_width_mm: 5.0,
+        din76_undercut_dia_mm: 7.2,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr12x3",
+        nominal_dia_mm: 12.0,
+        pitch_mm: 3.0,
+        core_drill_mm: 9.0,
+        minor_dia_mm: 8.5,
+        clearance_medium_mm: 13.5,
+        countersink_90_dia_mm: 14.0,
+        din76_undercut_width_mm: 7.0,
+        din76_undercut_dia_mm: 8.1,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr16x4",
+        nominal_dia_mm: 16.0,
+        pitch_mm: 4.0,
+        core_drill_mm: 12.0,
+        minor_dia_mm: 11.5,
+        clearance_medium_mm: 17.5,
+        countersink_90_dia_mm: 18.0,
+        din76_undercut_width_mm: 9.0,
+        din76_undercut_dia_mm: 11.0,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr20x4",
+        nominal_dia_mm: 20.0,
+        pitch_mm: 4.0,
+        core_drill_mm: 16.0,
+        minor_dia_mm: 15.5,
+        clearance_medium_mm: 22.0,
+        countersink_90_dia_mm: 22.5,
+        din76_undercut_width_mm: 9.0,
+        din76_undercut_dia_mm: 15.0,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr24x5",
+        nominal_dia_mm: 24.0,
+        pitch_mm: 5.0,
+        core_drill_mm: 19.0,
+        minor_dia_mm: 18.5,
+        clearance_medium_mm: 26.0,
+        countersink_90_dia_mm: 26.5,
+        din76_undercut_width_mm: 11.0,
+        din76_undercut_dia_mm: 18.0,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr28x5",
+        nominal_dia_mm: 28.0,
+        pitch_mm: 5.0,
+        core_drill_mm: 23.0,
+        minor_dia_mm: 22.5,
+        clearance_medium_mm: 30.0,
+        countersink_90_dia_mm: 30.5,
+        din76_undercut_width_mm: 11.0,
+        din76_undercut_dia_mm: 22.0,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr32x6",
+        nominal_dia_mm: 32.0,
+        pitch_mm: 6.0,
+        core_drill_mm: 26.0,
+        minor_dia_mm: 25.0,
+        clearance_medium_mm: 34.0,
+        countersink_90_dia_mm: 35.0,
+        din76_undercut_width_mm: 13.0,
+        din76_undercut_dia_mm: 24.5,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr36x6",
+        nominal_dia_mm: 36.0,
+        pitch_mm: 6.0,
+        core_drill_mm: 30.0,
+        minor_dia_mm: 29.0,
+        clearance_medium_mm: 39.0,
+        countersink_90_dia_mm: 39.5,
+        din76_undercut_width_mm: 13.0,
+        din76_undercut_dia_mm: 28.5,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr40x7",
+        nominal_dia_mm: 40.0,
+        pitch_mm: 7.0,
+        core_drill_mm: 33.0,
+        minor_dia_mm: 32.0,
+        clearance_medium_mm: 43.0,
+        countersink_90_dia_mm: 43.5,
+        din76_undercut_width_mm: 15.0,
+        din76_undercut_dia_mm: 31.5,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr48x8",
+        nominal_dia_mm: 48.0,
+        pitch_mm: 8.0,
+        core_drill_mm: 40.0,
+        minor_dia_mm: 39.0,
+        clearance_medium_mm: 52.0,
+        countersink_90_dia_mm: 52.5,
+        din76_undercut_width_mm: 17.0,
+        din76_undercut_dia_mm: 38.5,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr50x8",
+        nominal_dia_mm: 50.0,
+        pitch_mm: 8.0,
+        core_drill_mm: 42.0,
+        minor_dia_mm: 41.0,
+        clearance_medium_mm: 54.0,
+        countersink_90_dia_mm: 54.5,
+        din76_undercut_width_mm: 17.0,
+        din76_undercut_dia_mm: 40.5,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "Tr60x9",
+        nominal_dia_mm: 60.0,
+        pitch_mm: 9.0,
+        core_drill_mm: 51.0,
+        minor_dia_mm: 50.0,
+        clearance_medium_mm: 64.0,
+        countersink_90_dia_mm: 64.5,
+        din76_undercut_width_mm: 19.0,
+        din76_undercut_dia_mm: 49.5,
+        is_fine: false,
+    },
+    // --- ASME B1.1 Unified Inch Coarse & Fine (UNC / UNF) ---
+    IsoThreadSpec {
+        designation: "1/4-20UNC",
+        nominal_dia_mm: 6.350,
+        pitch_mm: 1.270,
+        core_drill_mm: 5.10,
+        minor_dia_mm: 4.976,
+        clearance_medium_mm: 6.80,
+        countersink_90_dia_mm: 7.40,
+        din76_undercut_width_mm: 3.6,
+        din76_undercut_dia_mm: 4.8,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "5/16-18UNC",
+        nominal_dia_mm: 7.938,
+        pitch_mm: 1.411,
+        core_drill_mm: 6.60,
+        minor_dia_mm: 6.411,
+        clearance_medium_mm: 8.60,
+        countersink_90_dia_mm: 9.20,
+        din76_undercut_width_mm: 4.0,
+        din76_undercut_dia_mm: 6.2,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "3/8-16UNC",
+        nominal_dia_mm: 9.525,
+        pitch_mm: 1.588,
+        core_drill_mm: 8.00,
+        minor_dia_mm: 7.805,
+        clearance_medium_mm: 10.30,
+        countersink_90_dia_mm: 11.00,
+        din76_undercut_width_mm: 4.5,
+        din76_undercut_dia_mm: 7.6,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "1/2-13UNC",
+        nominal_dia_mm: 12.700,
+        pitch_mm: 1.954,
+        core_drill_mm: 10.80,
+        minor_dia_mm: 10.584,
+        clearance_medium_mm: 13.50,
+        countersink_90_dia_mm: 14.50,
+        din76_undercut_width_mm: 5.4,
+        din76_undercut_dia_mm: 10.3,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "1/4-28UNF",
+        nominal_dia_mm: 6.350,
+        pitch_mm: 0.907,
+        core_drill_mm: 5.50,
+        minor_dia_mm: 5.368,
+        clearance_medium_mm: 6.80,
+        countersink_90_dia_mm: 7.40,
+        din76_undercut_width_mm: 2.8,
+        din76_undercut_dia_mm: 5.2,
+        is_fine: true,
+    },
+    IsoThreadSpec {
+        designation: "3/8-24UNF",
+        nominal_dia_mm: 9.525,
+        pitch_mm: 1.058,
+        core_drill_mm: 8.50,
+        minor_dia_mm: 8.379,
+        clearance_medium_mm: 10.30,
+        countersink_90_dia_mm: 11.00,
+        din76_undercut_width_mm: 3.2,
+        din76_undercut_dia_mm: 8.2,
+        is_fine: true,
+    },
+    IsoThreadSpec {
+        designation: "1/2-20UNF",
+        nominal_dia_mm: 12.700,
+        pitch_mm: 1.270,
+        core_drill_mm: 11.50,
+        minor_dia_mm: 11.326,
+        clearance_medium_mm: 13.50,
+        countersink_90_dia_mm: 14.50,
+        din76_undercut_width_mm: 3.6,
+        din76_undercut_dia_mm: 11.1,
+        is_fine: true,
+    },
+    // --- ASME B1.20.1 Taper Pipe (NPT, 1:16 taper) ---
+    IsoThreadSpec {
+        designation: "1/8NPT",
+        nominal_dia_mm: 10.287,
+        pitch_mm: 0.941,
+        core_drill_mm: 8.40,
+        minor_dia_mm: 8.780,
+        clearance_medium_mm: 11.0,
+        countersink_90_dia_mm: 11.5,
+        din76_undercut_width_mm: 3.0,
+        din76_undercut_dia_mm: 8.4,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "1/4NPT",
+        nominal_dia_mm: 13.716,
+        pitch_mm: 1.411,
+        core_drill_mm: 11.10,
+        minor_dia_mm: 11.456,
+        clearance_medium_mm: 14.5,
+        countersink_90_dia_mm: 15.0,
+        din76_undercut_width_mm: 4.0,
+        din76_undercut_dia_mm: 11.0,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "3/8NPT",
+        nominal_dia_mm: 17.145,
+        pitch_mm: 1.411,
+        core_drill_mm: 14.50,
+        minor_dia_mm: 14.885,
+        clearance_medium_mm: 18.0,
+        countersink_90_dia_mm: 18.5,
+        din76_undercut_width_mm: 4.0,
+        din76_undercut_dia_mm: 14.4,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "1/2NPT",
+        nominal_dia_mm: 21.336,
+        pitch_mm: 1.814,
+        core_drill_mm: 17.80,
+        minor_dia_mm: 18.432,
+        clearance_medium_mm: 22.5,
+        countersink_90_dia_mm: 23.0,
+        din76_undercut_width_mm: 5.0,
+        din76_undercut_dia_mm: 18.0,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "3/4NPT",
+        nominal_dia_mm: 26.670,
+        pitch_mm: 1.814,
+        core_drill_mm: 23.00,
+        minor_dia_mm: 23.766,
+        clearance_medium_mm: 28.0,
+        countersink_90_dia_mm: 28.5,
+        din76_undercut_width_mm: 5.0,
+        din76_undercut_dia_mm: 23.3,
+        is_fine: false,
+    },
+    IsoThreadSpec {
+        designation: "1NPT",
+        nominal_dia_mm: 33.401,
+        pitch_mm: 2.209,
+        core_drill_mm: 29.00,
+        minor_dia_mm: 29.866,
+        clearance_medium_mm: 35.0,
+        countersink_90_dia_mm: 35.5,
+        din76_undercut_width_mm: 6.0,
+        din76_undercut_dia_mm: 29.3,
+        is_fine: false,
+    },
+];
+
+/// Looks up an extended industrial thread (`Tr`, `UNC`, `UNF`, `NPT`).
+pub fn lookup_extended_thread_spec(designation: &str) -> Option<&'static IsoThreadSpec> {
+    let mut norm = String::with_capacity(designation.len());
+    for ch in designation.trim().chars() {
+        match ch {
+            '×' | '*' => norm.push('X'),
+            ',' => norm.push('.'),
+            '"' | ' ' | '\t' => {}
+            c => norm.push(c.to_ascii_uppercase()),
+        }
+    }
+    if norm.is_empty() {
+        return None;
+    }
+    // Strip optional trailing DIN 103 / ASME class tokens (e.g. "-7E", "-7H", "-2A", "-2B", "-LH")
+    for suffix in [
+        "-LH", "-RH", "-7E", "-7H", "-8E", "-8H", "-2A", "-2B", "-3A", "-3B",
+    ] {
+        if let Some(stripped) = norm.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                norm = stripped.to_string();
+            }
+        }
+    }
+    for spec in EXTENDED_THREAD_SPECS {
+        if spec.designation.eq_ignore_ascii_case(&norm) {
+            return Some(spec);
+        }
+    }
+    // Match Tr<d>X<p> numerically (e.g. "Tr20x4.0" -> "Tr20x4")
+    if let Some(rest) = norm.strip_prefix("TR") {
+        if let Some((d_s, p_s)) = rest.split_once('X') {
+            if let (Ok(d), Ok(p)) = (d_s.parse::<f64>(), p_s.parse::<f64>()) {
+                return EXTENDED_THREAD_SPECS.iter().find(|s| {
+                    s.designation.starts_with("Tr")
+                        && (s.nominal_dia_mm - d).abs() < 1e-3
+                        && (s.pitch_mm - p).abs() < 1e-3
+                });
+            }
+        }
+    }
     None
 }
 
@@ -2169,6 +2523,501 @@ pub fn recognize_threads_from_mesh(
 /// Convenience alias for [`recognize_threads_from_mesh`].
 pub fn recognize_threads(mesh: &RenderMesh, explicit: &[DetectedThread]) -> Vec<DetectedThread> {
     recognize_threads_from_mesh(mesh, explicit)
+}
+
+// ================================================================================================
+// ISO 965-1:2013 Metric Thread Tolerance Engine (Tables 1-5 + ISO 3 R40 Preferred Number Rounding)
+// ================================================================================================
+
+/// Internal (nut/bore) vs. external (bolt/shaft) thread side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThreadSide {
+    Internal,
+    External,
+}
+
+/// ISO 965-1 clause 5 fundamental deviation position (`G`/`H` internal; `e`/`f`/`g`/`h` external).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Iso965Position {
+    InternalG,
+    InternalH,
+    ExternalE,
+    ExternalF,
+    ExternalG,
+    ExternalH,
+}
+
+impl Iso965Position {
+    pub const fn side(self) -> ThreadSide {
+        match self {
+            Self::InternalG | Self::InternalH => ThreadSide::Internal,
+            Self::ExternalE | Self::ExternalF | Self::ExternalG | Self::ExternalH => {
+                ThreadSide::External
+            }
+        }
+    }
+
+    pub const fn letter(self) -> char {
+        match self {
+            Self::InternalG => 'G',
+            Self::InternalH => 'H',
+            Self::ExternalE => 'e',
+            Self::ExternalF => 'f',
+            Self::ExternalG => 'g',
+            Self::ExternalH => 'h',
+        }
+    }
+
+    /// Case-sensitive ISO 965-1 position parser (`G`/`H` = internal; `e`/`f`/`g`/`h` = external).
+    pub fn from_letter(c: char) -> Option<Self> {
+        match c {
+            'G' => Some(Self::InternalG),
+            'H' => Some(Self::InternalH),
+            'e' => Some(Self::ExternalE),
+            'f' => Some(Self::ExternalF),
+            'g' => Some(Self::ExternalG),
+            'h' => Some(Self::ExternalH),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed ISO 965-1 tolerance class (e.g., `6g`, `6H`, `4h`, `5H`, `6e`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Iso965ToleranceClass {
+    /// Pitch-diameter tolerance grade (`3..=9` external, `4..=8` internal).
+    pub pitch_grade: u8,
+    /// Crest-diameter tolerance grade (`4 | 6 | 8` external `Td`, `4..=8` internal `TD1`).
+    pub crest_grade: u8,
+    pub position: Iso965Position,
+}
+
+impl Iso965ToleranceClass {
+    /// Parses compact (`"6g"`, `"6H"`, `"4h"`) or dual-grade (`"4g6g"`, `"5H6H"`) ISO 965-1 class tokens.
+    pub fn parse(token: &str) -> Option<Self> {
+        let t = token.trim();
+        let bytes = t.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_digit() {
+            let g = bytes[0] - b'0';
+            let pos = Iso965Position::from_letter(bytes[1] as char)?;
+            if !Self::valid_grades(g, g, pos) {
+                return None;
+            }
+            return Some(Self {
+                pitch_grade: g,
+                crest_grade: g,
+                position: pos,
+            });
+        }
+        if bytes.len() == 4 && bytes[0].is_ascii_digit() && bytes[2].is_ascii_digit() {
+            let pg = bytes[0] - b'0';
+            let pos1 = Iso965Position::from_letter(bytes[1] as char)?;
+            let cg = bytes[2] - b'0';
+            let pos2 = Iso965Position::from_letter(bytes[3] as char)?;
+            if pos1 != pos2 || !Self::valid_grades(pg, cg, pos1) {
+                return None;
+            }
+            return Some(Self {
+                pitch_grade: pg,
+                crest_grade: cg,
+                position: pos1,
+            });
+        }
+        None
+    }
+
+    fn valid_grades(pg: u8, cg: u8, pos: Iso965Position) -> bool {
+        match pos.side() {
+            ThreadSide::Internal => (4..=8).contains(&pg) && (4..=8).contains(&cg),
+            ThreadSide::External => (3..=9).contains(&pg) && (4..=8).contains(&cg),
+        }
+    }
+
+    pub fn code(&self) -> String {
+        let ch = self.position.letter();
+        if self.pitch_grade == self.crest_grade {
+            format!("{}{ch}", self.pitch_grade)
+        } else {
+            format!("{}{ch}{}{ch}", self.pitch_grade, self.crest_grade)
+        }
+    }
+}
+
+/// Complete ISO 965-1:2013 dimensional limits for a metric thread in millimetres and micrometres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Iso965ThreadLimits {
+    pub designation: String,
+    pub nominal_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub side: ThreadSide,
+    pub tolerance_class: String,
+    /// Fundamental deviation `EI` (>= 0 internal) or `es` (<= 0 external) in micrometres.
+    pub fundamental_deviation_um: f64,
+    /// Pitch diameter tolerance `TD2` (internal) or `Td2` (external) in micrometres.
+    pub pitch_tolerance_um: f64,
+    /// Crest diameter tolerance `TD1` (internal minor) or `Td` (external major) in micrometres.
+    pub crest_tolerance_um: f64,
+    /// Nominal pitch diameter `d2 = D2 = d - 0.64951905 * P` (mm).
+    pub nominal_pitch_dia_mm: f64,
+    /// Minimum major diameter (`d_min` external or `D_min` internal) in mm.
+    pub major_min_mm: f64,
+    /// Maximum major diameter (`d_max` external; `None` for internal threads per ISO 965-1).
+    pub major_max_mm: Option<f64>,
+    /// Minimum pitch diameter (`d2_min` / `D2_min`) in mm.
+    pub pitch_min_mm: f64,
+    /// Maximum pitch diameter (`d2_max` / `D2_max`) in mm.
+    pub pitch_max_mm: f64,
+    /// Minimum minor diameter (`d3_min` external or `D1_min` internal) in mm.
+    pub minor_min_mm: f64,
+    /// Maximum minor diameter (`d3_max` external or `D1_max` internal) in mm.
+    pub minor_max_mm: f64,
+    /// Recommended tap drill diameter inside `[D1_min, D1_max]` (for internal threads).
+    pub tap_drill_recommended_mm: Option<f64>,
+}
+
+/// Verification result for a mating external/internal ISO 965-1 thread pair (e.g. `M12x1.5-6g` in `M12x1.5-6H`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Iso965ThreadFitReport {
+    pub external: Iso965ThreadLimits,
+    pub internal: Iso965ThreadLimits,
+    /// Minimum radial/diametral pitch clearance `D2_min - d2_max` in micrometres (`>= 0` means clearance).
+    pub min_pitch_clearance_um: f64,
+    /// Maximum diametral pitch clearance `D2_max - d2_min` in micrometres.
+    pub max_pitch_clearance_um: f64,
+    /// Minimum major-crest clearance `D_min - d_max` in micrometres.
+    pub min_major_clearance_um: f64,
+    /// Minimum minor-root clearance `D1_min - d3_max` in micrometres.
+    pub min_minor_clearance_um: f64,
+    /// `true` iff pitch, major, and minor diameters have non-negative clearance (no interference).
+    pub interference_free: bool,
+    pub summary_de: String,
+}
+
+/// Canonical R40 decade mantissas (40 steps per decade, ISO 3 / ISO 965-1 printed values).
+const ISO3_R40_MANTISSAS: [f64; 40] = [
+    1.00, 1.06, 1.12, 1.18, 1.25, 1.32, 1.40, 1.50, 1.60, 1.70, 1.80, 1.90, 2.00, 2.12, 2.24, 2.36,
+    2.50, 2.65, 2.80, 3.00, 3.15, 3.35, 3.55, 3.75, 4.00, 4.25, 4.50, 4.75, 5.00, 5.30, 5.60, 6.00,
+    6.30, 6.70, 7.10, 7.50, 8.00, 8.50, 9.00, 9.50,
+];
+
+/// Converts an integer ISO 3 R40 step index (`step = 40 * decade + slot`) into the exact
+/// ISO 965-1 printed micrometre value.
+fn iso3_r40_from_step(step: i32) -> f64 {
+    let decade = step.div_euclid(40);
+    let slot = step.rem_euclid(40) as usize;
+    let raw = ISO3_R40_MANTISSAS[slot] * 10.0_f64.powi(decade);
+    if raw < 100.0 {
+        // ISO 965-1 prints values < 100 um as two-digit integers (exact exception: 42.5 -> 42)
+        if (raw - 42.5).abs() < 1e-6 {
+            42.0
+        } else {
+            raw.round()
+        }
+    } else {
+        raw.round()
+    }
+}
+
+/// Finds the nearest ISO 3 R40 integer step index by geometric ratio (exact tie -> larger step).
+fn iso3_r40_nearest_step(raw_um: f64) -> Option<i32> {
+    if !raw_um.is_finite() || raw_um <= 0.0 {
+        return None;
+    }
+    let decade = raw_um.log10().floor() as i32;
+    let mut best_step = 40 * (decade + 1);
+    let mut best_val = 10.0_f64.powi(decade + 1);
+    let mut best_ratio = (best_val / raw_um).max(raw_um / best_val);
+    for (slot, &b) in ISO3_R40_MANTISSAS.iter().enumerate() {
+        let cand_step = 40 * decade + slot as i32;
+        let cand_val = b * 10.0_f64.powi(decade);
+        let ratio = (cand_val / raw_um).max(raw_um / cand_val);
+        if ratio < best_ratio - 1e-12
+            || ((ratio - best_ratio).abs() <= 1e-12 && cand_step > best_step)
+        {
+            best_ratio = ratio;
+            best_val = cand_val;
+            best_step = cand_step;
+        }
+    }
+    let _ = best_val;
+    Some(best_step)
+}
+
+/// Rounds a positive raw micrometre value to its ISO 965-1 printed R40 value.
+fn iso3_r40_round_um(raw_um: f64) -> f64 {
+    iso3_r40_nearest_step(raw_um).map_or(0.0, iso3_r40_from_step)
+}
+
+/// Geometric mean diameter `sqrt(d_lo * d_hi)` of the ISO 965-1 Table 4/5 diameter step containing `d`.
+fn iso965_diameter_step_geom_mean(d_mm: f64) -> f64 {
+    const STEPS: [(f64, f64); 9] = [
+        (0.99, 1.4),
+        (1.4, 2.8),
+        (2.8, 5.6),
+        (5.6, 11.2),
+        (11.2, 22.4),
+        (22.4, 45.0),
+        (45.0, 90.0),
+        (90.0, 180.0),
+        (180.0, 355.0),
+    ];
+    for &(lo, hi) in &STEPS {
+        if d_mm > lo && d_mm <= hi {
+            return (lo * hi).sqrt();
+        }
+    }
+    d_mm.clamp(1.0, 355.0)
+}
+
+/// Computes exact ISO 965-1:2013 dimensional limits for any metric diameter `d_mm`, pitch `p_mm`,
+/// and tolerance class (`6g`, `6H`, `4h`, `5H`, `6e`, `4g6g`, etc.).
+pub fn compute_iso965_thread_limits(
+    nominal_dia_mm: f64,
+    pitch_mm: f64,
+    class: Iso965ToleranceClass,
+) -> Result<Iso965ThreadLimits, String> {
+    if !nominal_dia_mm.is_finite()
+        || !pitch_mm.is_finite()
+        || !(1.0..=355.0).contains(&nominal_dia_mm)
+        || !(0.2..=8.0).contains(&pitch_mm)
+    {
+        return Err(format!(
+            "ISO 965-1 Parameter ausserhalb des gueltigen Bereichs (d={nominal_dia_mm} mm, P={pitch_mm} mm)"
+        ));
+    }
+
+    // 1. Fundamental deviation (ISO 965-1 Table 1)
+    let dev_um = match class.position {
+        Iso965Position::InternalH | Iso965Position::ExternalH => 0.0,
+        Iso965Position::InternalG => iso3_r40_round_um(15.0 + 11.0 * pitch_mm),
+        Iso965Position::ExternalG => -iso3_r40_round_um(15.0 + 11.0 * pitch_mm),
+        Iso965Position::ExternalF => {
+            if pitch_mm < 0.3 {
+                return Err(
+                    "ISO 965-1 Position 'f' ist erst ab Steigung P >= 0.3 mm definiert".into(),
+                );
+            }
+            -iso3_r40_round_um(30.0 + 11.0 * pitch_mm)
+        }
+        Iso965Position::ExternalE => {
+            if pitch_mm < 0.5 {
+                return Err(
+                    "ISO 965-1 Position 'e' ist erst ab Steigung P >= 0.5 mm definiert".into(),
+                );
+            }
+            -iso3_r40_round_um(50.0 + 11.0 * pitch_mm)
+        }
+    };
+
+    // 2. Pitch diameter tolerances Td2 / TD2 (ISO 965-1 Tables 4 & 5: exact integer R40 steps —
+    //    4 steps per grade from grade 6, and TD2 is exactly +5 R40 steps above Td2!)
+    let d_geom = iso965_diameter_step_geom_mean(nominal_dia_mm);
+    let td2_6_raw = 90.0 * pitch_mm.powf(0.4) * d_geom.powf(0.1);
+    let td2_6_step = iso3_r40_nearest_step(td2_6_raw)
+        .ok_or_else(|| "ISO 965-1 Flankendurchmesser-Toleranz nicht berechenbar".to_string())?;
+    let pitch_extra_steps = match class.position.side() {
+        ThreadSide::External => 0,
+        ThreadSide::Internal => 5,
+    };
+    let pitch_tol_um =
+        iso3_r40_from_step(td2_6_step + 4 * (i32::from(class.pitch_grade) - 6) + pitch_extra_steps);
+
+    // 3. Crest diameter tolerances TD1 / Td (ISO 965-1 Tables 2 & 3: exact integer R40 steps —
+    //    4 steps per grade from grade 6)
+    let crest_6_raw = match class.position.side() {
+        ThreadSide::Internal => {
+            if pitch_mm < 1.0 {
+                433.0 * pitch_mm - 190.0 * pitch_mm.powf(1.22)
+            } else {
+                230.0 * pitch_mm.powf(0.7)
+            }
+        }
+        ThreadSide::External => 180.0 * pitch_mm.powf(2.0 / 3.0) - 3.15 / pitch_mm.sqrt(),
+    };
+    let crest_6_step = iso3_r40_nearest_step(crest_6_raw).ok_or_else(|| {
+        "ISO 965-1 Kerndurchmesser-/Aussendurchmesser-Toleranz nicht berechenbar".to_string()
+    })?;
+    let crest_tol_um = iso3_r40_from_step(crest_6_step + 4 * (i32::from(class.crest_grade) - 6));
+
+    // 4. Exact ISO 724 basic profile geometry (`H = sqrt(3)/2 * P`)
+    let h_tri = 0.866_025_403_784_438_6 * pitch_mm;
+    let d2_nom = nominal_dia_mm - 0.75 * h_tri; // d - 0.64951905 * P
+    let d1_nom = nominal_dia_mm - 1.25 * h_tri; // D1 = d - 1.08253175 * P
+    let d3_nom = nominal_dia_mm - (17.0 / 12.0) * h_tri; // d3 = d - 1.22686932 * P
+
+    let dev_mm = dev_um * 1e-3;
+    let pitch_tol_mm = pitch_tol_um * 1e-3;
+    let crest_tol_mm = crest_tol_um * 1e-3;
+
+    let (major_min, major_max, pitch_min, pitch_max, minor_min, minor_max, tap_drill) =
+        match class.position.side() {
+            ThreadSide::External => {
+                let d_max = nominal_dia_mm + dev_mm;
+                let d_min = d_max - crest_tol_mm;
+                let d2_max = d2_nom + dev_mm;
+                let d2_min = d2_max - pitch_tol_mm;
+                let d3_max = d3_nom + dev_mm;
+                // ISO 965-1 root radius allowance `H/6`
+                let d3_min = d3_max - pitch_tol_mm - (h_tri / 6.0);
+                (d_min, Some(d_max), d2_min, d2_max, d3_min, d3_max, None)
+            }
+            ThreadSide::Internal => {
+                let d_min = nominal_dia_mm + dev_mm;
+                let d2_min = d2_nom + dev_mm;
+                let d2_max = d2_min + pitch_tol_mm;
+                let d1_min = d1_nom + dev_mm;
+                let d1_max = d1_min + crest_tol_mm;
+                // Recommended DIN 336 tap drill rounded to 0.05 mm inside the lower third of [D1_min, D1_max]
+                let drill_target = d1_min + 0.35 * crest_tol_mm;
+                let drill_05 = (drill_target * 20.0).round() / 20.0;
+                let drill_clamped = drill_05.clamp(d1_min, d1_max);
+                (
+                    d_min,
+                    None,
+                    d2_min,
+                    d2_max,
+                    d1_min,
+                    d1_max,
+                    Some(drill_clamped),
+                )
+            }
+        };
+
+    let class_code = class.code();
+    let desig = format!("M{nominal_dia_mm}x{pitch_mm}-{class_code}");
+    Ok(Iso965ThreadLimits {
+        designation: desig,
+        nominal_dia_mm,
+        pitch_mm,
+        side: class.position.side(),
+        tolerance_class: class_code,
+        fundamental_deviation_um: dev_um,
+        pitch_tolerance_um: pitch_tol_um,
+        crest_tolerance_um: crest_tol_um,
+        nominal_pitch_dia_mm: d2_nom,
+        major_min_mm: major_min,
+        major_max_mm: major_max,
+        pitch_min_mm: pitch_min,
+        pitch_max_mm: pitch_max,
+        minor_min_mm: minor_min,
+        minor_max_mm: minor_max,
+        tap_drill_recommended_mm: tap_drill,
+    })
+}
+
+/// Parses a full metric thread callout with ISO 965-1 tolerance class, e.g.
+/// `"M10-6g"`, `"M10x1.5-6H"`, `"M12x1.5-6g-LH"`, `"M8-4h"`, `"M20x1.5-5H"`.
+pub fn parse_iso965_thread_limits(designation: &str) -> Result<Iso965ThreadLimits, String> {
+    let raw = designation.trim();
+    if raw.is_empty() {
+        return Err("Leere Gewindebezeichnung".into());
+    }
+    // Preserve case for ISO 965-1 position letter (H/G internal vs e/f/g/h external)!
+    let cleaned = raw
+        .replace(['×', '*'], "x")
+        .replace(',', ".")
+        .replace([' ', '\t'], "");
+    // Split on '-' to locate the ISO 965-1 tolerance class token (skip LH/RH handedness tokens)
+    let mut parts: Vec<&str> = cleaned.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(format!("Ungueltige Gewindebezeichnung '{raw}'"));
+    }
+    let base_part = parts.remove(0);
+    let mut class_opt: Option<Iso965ToleranceClass> = None;
+    for tok in parts {
+        if tok.eq_ignore_ascii_case("LH") || tok.eq_ignore_ascii_case("RH") {
+            continue;
+        }
+        if let Some(cls) = Iso965ToleranceClass::parse(tok) {
+            class_opt = Some(cls);
+            break;
+        }
+    }
+    let class = class_opt.ok_or_else(|| {
+        format!("Keine gueltige ISO 965-1 Toleranzklasse (z. B. -6g, -6H, -4h) in '{raw}' gefunden")
+    })?;
+
+    // Resolve nominal diameter & pitch from `base_part` (explicit `M<d>x<P>` or coarse `M<d>`)
+    let base_upper = base_part.to_ascii_uppercase();
+    let rest = base_upper
+        .strip_prefix('M')
+        .ok_or_else(|| format!("ISO 965-1 erfordert metrisches M-Gewinde, erhalten: '{raw}'"))?;
+    let (d_mm, p_mm) = if let Some((d_s, p_s)) = rest.split_once('X') {
+        let d: f64 = d_s
+            .parse()
+            .map_err(|_| format!("Ungueltiger Nenndurchmesser in '{raw}'"))?;
+        let p: f64 = p_s
+            .parse()
+            .map_err(|_| format!("Ungueltige Steigung in '{raw}'"))?;
+        (d, p)
+    } else {
+        let spec = lookup_thread_spec(&base_upper).ok_or_else(|| {
+            format!("Regelgewinde '{base_part}' nicht in ISO 261/DIN 13 Tabelle gefunden")
+        })?;
+        (spec.nominal_dia_mm, spec.pitch_mm)
+    };
+
+    compute_iso965_thread_limits(d_mm, p_mm, class)
+}
+
+/// Checks mechanical fit & flank clearance between a mating external and internal ISO 965-1 thread
+/// (e.g. `"M12x1.5-6g"` inside `"M12x1.5-6H"`).
+pub fn check_iso965_thread_fit(
+    external_designation: &str,
+    internal_designation: &str,
+) -> Result<Iso965ThreadFitReport, String> {
+    let ext = parse_iso965_thread_limits(external_designation)?;
+    let int = parse_iso965_thread_limits(internal_designation)?;
+    if ext.side != ThreadSide::External {
+        return Err(format!(
+            "Erster Operand '{external_designation}' ist kein Aussengewinde (Kleinbuchstaben e/f/g/h)"
+        ));
+    }
+    if int.side != ThreadSide::Internal {
+        return Err(format!(
+            "Zweiter Operand '{internal_designation}' ist kein Innengewinde (Grossbuchstaben G/H)"
+        ));
+    }
+    if (ext.nominal_dia_mm - int.nominal_dia_mm).abs() > 1e-4
+        || (ext.pitch_mm - int.pitch_mm).abs() > 1e-4
+    {
+        return Err(format!(
+            "Gewindepaarung inkompatibel: M{}x{} vs M{}x{}",
+            ext.nominal_dia_mm, ext.pitch_mm, int.nominal_dia_mm, int.pitch_mm
+        ));
+    }
+    let ext_major_max = ext.major_max_mm.unwrap_or(ext.major_min_mm);
+    let min_pitch_clearance_um = (int.pitch_min_mm - ext.pitch_max_mm) * 1000.0;
+    let max_pitch_clearance_um = (int.pitch_max_mm - ext.pitch_min_mm) * 1000.0;
+    let min_major_clearance_um = (int.major_min_mm - ext_major_max) * 1000.0;
+    let min_minor_clearance_um = (int.minor_min_mm - ext.minor_max_mm) * 1000.0;
+    let interference_free = min_pitch_clearance_um >= -1e-6
+        && min_major_clearance_um >= -1e-6
+        && min_minor_clearance_um >= -1e-6;
+    let summary_de = format!(
+        "ISO 965-1 Paarung {} / {}: Flankenspiel {:.1}..{:.1} um, Aussenspiel >= {:.1} um, Kernspiel >= {:.1} um ({})",
+        ext.designation,
+        int.designation,
+        min_pitch_clearance_um,
+        max_pitch_clearance_um,
+        min_major_clearance_um,
+        min_minor_clearance_um,
+        if interference_free {
+            "PASS (spielfrei montierbar)"
+        } else {
+            "FAIL (Uebermass / Klemmen)"
+        }
+    );
+    Ok(Iso965ThreadFitReport {
+        external: ext,
+        internal: int,
+        min_pitch_clearance_um,
+        max_pitch_clearance_um,
+        min_major_clearance_um,
+        min_minor_clearance_um,
+        interference_free,
+        summary_de,
+    })
 }
 
 #[cfg(test)]

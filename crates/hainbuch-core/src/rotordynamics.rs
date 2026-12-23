@@ -453,7 +453,7 @@ fn solve_positive_quartic_roots_checked(
     let mut brackets: Vec<f64> = Vec::with_capacity(crit_pts.len() + 2);
     brackets.push(0.0);
     for r in crit_pts {
-        if r < tau_max && r > *brackets.last().unwrap() + 1e-13 {
+        if r < tau_max && brackets.last().is_none_or(|&last| r > last + 1e-13) {
             brackets.push(r);
         }
     }

@@ -8446,3 +8446,86 @@ fn bench47_v18_1_hungarian_boundary_identity_so3_gls_and_surface_coverage() {
     );
     assert!(!rep_sparse.surface_coverage.surface_coverage_sufficient);
 }
+
+#[test]
+fn bench48_v18_2_solidcore_inspired_industrial_hardening_end_to_end() {
+    use hainbuch_core::certified_math::{audit_brep_tolerance_growth, diff_products_sign};
+    use hainbuch_core::mesh_fit::{
+        check_surface_developability, reconstruct_analytical_solid_from_mesh,
+        unfold_conical_frustum, DevelopabilityClass, ReconstructionKind,
+    };
+    use hainbuch_core::step_validation::{
+        inject_step_validation_properties, verify_step_validation_properties, StepValidationStatus,
+        CAXIF_DEFAULT_REL_TOL,
+    };
+    use hainbuch_core::threads::{check_iso965_thread_fit, lookup_thread_spec};
+    use hainbuch_core::verify::{verify_part_engineering, CheckStatus, EngineeringSpec};
+    use hainbuch_core::PartDocument;
+    use hainbuch_kernel::BrepSolid;
+
+    // 1. ISO 965-1 mating clearance + DIN 103 drawtube trapezoidal thread
+    let fit = check_iso965_thread_fit("M10x1.5-6g", "M10x1.5-6H").unwrap();
+    assert!(fit.interference_free && fit.min_pitch_clearance_um >= 31.0);
+    assert!(lookup_thread_spec("Tr50x8").is_some());
+
+    // 2. End-to-end verify_part_engineering with CAx-IF STEP round-trip
+    let doc = PartDocument::sample_hainbuch_flange();
+    let spec = EngineeringSpec {
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
+    let vrep = verify_part_engineering(&doc, &spec, 0.25);
+    assert_eq!(
+        vrep.verdict,
+        CheckStatus::Pass,
+        "verify_part_engineering must pass with CAx-IF STEP GVP: {:?}",
+        vrep.checks
+    );
+
+    // 3. Analytical mesh reconstruction on a stepped precision bushing
+    let cyl_a = BrepSolid::make_cylinder(25.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let bore = BrepSolid::make_cylinder(10.0, 30.0, [0.0, -5.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+    let bushing = cyl_a.cut(&bore).unwrap();
+    let tg = audit_brep_tolerance_growth(&cyl_a, &bushing, 1e-3);
+    assert!(tg.within_certified_bound);
+    let rec =
+        reconstruct_analytical_solid_from_mesh(&bushing.tessellate(0.05, 0.15), 0.05).unwrap();
+    assert_eq!(rec.summary.kind, ReconstructionKind::Analytic);
+
+    // 4. CAx-IF injection + exact u128 predicate + developability check
+    let tmp = std::env::temp_dir().join(format!("bench48_caxif_{}.step", std::process::id()));
+    rec.solid.export_step(&tmp).unwrap();
+    let mp = rec.solid.mass_properties();
+    let raw = std::fs::read_to_string(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let with_gvp = inject_step_validation_properties(
+        &raw,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+    )
+    .unwrap();
+    let gvp_rep = verify_step_validation_properties(
+        &with_gvp,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+        50.0,
+        CAXIF_DEFAULT_REL_TOL,
+    );
+    assert_eq!(gvp_rep.status, StepValidationStatus::Verified);
+    assert_eq!(
+        diff_products_sign(
+            1.0 + f64::EPSILON,
+            1.0 + 2.0 * f64::EPSILON,
+            1.0 + 3.0 * f64::EPSILON,
+            1.0
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        check_surface_developability(1.0 / 25.0, 0.0, 50.0, 1e-9).class,
+        DevelopabilityClass::Developable
+    );
+    assert!(unfold_conical_frustum(35.0, 18.0, 40.0).is_ok());
+}

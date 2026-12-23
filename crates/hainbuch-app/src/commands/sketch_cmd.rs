@@ -501,11 +501,9 @@ impl SketchEditorState {
                             .map(|w| dist_pt_seg([x, y], w[0], w[1]))
                             .fold(f64::INFINITY, f64::min);
                         if *closed && sampled.len() >= 3 {
-                            min_d = min_d.min(dist_pt_seg(
-                                [x, y],
-                                *sampled.last().unwrap(),
-                                sampled[0],
-                            ));
+                            if let Some(&last_pt) = sampled.last() {
+                                min_d = min_d.min(dist_pt_seg([x, y], last_pt, sampled[0]));
+                            }
                         }
                         min_d
                     }

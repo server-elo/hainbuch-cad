@@ -1,4 +1,8 @@
 #![recursion_limit = "256"]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! AI-Agent & Automation layer for Hainbuch CAD.
 //!
 //! Exposes:

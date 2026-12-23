@@ -1,9 +1,14 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Parametric feature tree, rollback bar, material library, undo/redo, and .hcad persistence.
 
 pub mod assembly;
 pub mod cache;
 pub mod cam;
 pub mod cam_advanced;
+pub mod certified_math;
 pub mod clamping;
 pub mod command_engine;
 pub mod dag;
@@ -17,6 +22,7 @@ pub mod eval;
 pub(crate) mod eval_profiles;
 pub mod evidence;
 pub mod export_3mf;
+pub mod failure;
 pub mod featureworks;
 pub mod fem;
 pub mod fem_direct;
@@ -27,6 +33,7 @@ pub mod iso286;
 pub mod job;
 pub mod library;
 pub mod live_sync;
+pub mod mesh_fit;
 pub mod metrology;
 pub mod naming;
 pub mod openfoam;
@@ -36,6 +43,7 @@ pub mod project;
 pub mod rotordynamics;
 pub mod routing;
 pub mod sheet_metal;
+pub mod step_validation;
 pub mod surfacing;
 pub mod threads;
 pub mod tnp;

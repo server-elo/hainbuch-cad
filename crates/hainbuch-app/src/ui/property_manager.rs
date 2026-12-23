@@ -4095,10 +4095,7 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
         let mut waypoints: Vec<[f64; 3]> = Vec::new();
         for ent in &sketch.entities {
             if let Sketch3DEntity::Line3D { start, end, .. } = *ent {
-                if waypoints.is_empty() {
-                    waypoints.push(start);
-                } else {
-                    let prev = *waypoints.last().unwrap();
+                if let Some(&prev) = waypoints.last() {
                     let d = ((prev[0] - start[0]).powi(2)
                         + (prev[1] - start[1]).powi(2)
                         + (prev[2] - start[2]).powi(2))
@@ -4106,6 +4103,8 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
                     if d > 1e-3 {
                         waypoints.push(start);
                     }
+                } else {
+                    waypoints.push(start);
                 }
                 waypoints.push(end);
             }

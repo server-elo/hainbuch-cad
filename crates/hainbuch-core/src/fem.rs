@@ -853,7 +853,7 @@ pub(crate) fn solve_pcg_linear_ctx(
     // Direct Sparse LDL^T SPD fast-path (RCM fill-in reordering + iterative refinement) for
     // small/medium meshes (<= 3600 DOFs): rejects any singular or indefinite pivot immediately!
     if ndof <= 3600 {
-        ctx.check().map_err(PcgError::Cancelled)?;
+        ctx.consume_fuel(1).map_err(PcgError::Cancelled)?;
         let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
         for (r, row) in csr_cols.iter().enumerate() {
             for &(c, v) in row {
@@ -901,7 +901,7 @@ pub(crate) fn solve_pcg_linear_ctx(
 
     for it in 1..=max_iters {
         if it & 15 == 0 {
-            ctx.check().map_err(PcgError::Cancelled)?;
+            ctx.consume_fuel(1).map_err(PcgError::Cancelled)?;
         }
         for i in 0..ndof {
             let mut sum = 0.0;
@@ -5866,7 +5866,7 @@ pub fn run_adaptive_mesh_convergence(
     let mut step_idx = 0usize;
 
     while cur_res <= max_res {
-        if let Err(je) = ctx.check() {
+        if let Err(je) = ctx.consume_fuel(1) {
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
                 verification_level: FemVerificationLevel::Unverified,
