@@ -72,19 +72,20 @@ struct P21Entity {
     args_raw: String,
 }
 
-/// Strips STEP `/* ... */` block comments outside single-quoted string literals.
+/// Strips STEP `/* ... */` block comments outside single-quoted string literals while
+/// preserving multi-byte UTF-8 text losslessly.
 fn strip_p21_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     let mut in_str = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            out.push(b as char);
+            out.push(b);
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
+                    out.push(b'\'');
                     i += 2;
                     continue;
                 }
@@ -95,7 +96,7 @@ fn strip_p21_comments(src: &str) -> String {
         }
         if b == b'\'' {
             in_str = true;
-            out.push('\'');
+            out.push(b'\'');
             i += 1;
             continue;
         }
@@ -105,28 +106,71 @@ fn strip_p21_comments(src: &str) -> String {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
-        out.push(b as char);
+        out.push(b);
         i += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Finds ASCII `keyword` (case-insensitive) starting at byte offset `start` strictly OUTSIDE
+/// single-quoted STEP string literals and `/* ... */` block comments.
+fn find_p21_keyword_outside_strings(src: &str, keyword: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let kw = keyword.as_bytes();
+    if kw.is_empty() || start >= bytes.len() {
+        return None;
+    }
+    let mut i = start;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if i + kw.len() <= bytes.len() && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            if prev_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parses the `DATA; ... ENDSEC;` entity table of a STEP Part-21 exchange string.
 fn parse_p21_entities(step_text: &str) -> BTreeMap<u64, P21Entity> {
     let clean = strip_p21_comments(step_text);
     let mut map = BTreeMap::new();
-    // Locate `DATA;` section if present
-    let upper = clean.to_ascii_uppercase();
-    let data_start = upper.find("DATA;").map_or(0, |p| p + 5);
-    let body = &clean[data_start..];
-    let data_end = body
-        .to_ascii_uppercase()
-        .find("ENDSEC;")
-        .unwrap_or(body.len());
-    let section = &body[..data_end];
+    // Locate `DATA;` section outside strings/comments
+    let data_start = find_p21_keyword_outside_strings(&clean, "DATA;", 0).map_or(0, |p| p + 5);
+    let data_end =
+        find_p21_keyword_outside_strings(&clean, "ENDSEC;", data_start).unwrap_or(clean.len());
+    let section = &clean[data_start..data_end];
 
     // Split into `;`-terminated statements respecting single-quoted strings
     let mut stmt = String::new();
@@ -284,43 +328,86 @@ fn parse_p21_f64(token: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// Extracts SI prefix multiplier (relative to base unit = `1.0`) from a STEP `SI_UNIT(prefix, name)` clause.
+fn parse_si_unit_args(text_up: &str) -> Option<(f64, String)> {
+    let pos = text_up.find("SI_UNIT")?;
+    let after = &text_up[pos + 7..];
+    let open = after.find('(')?;
+    let close = after[open + 1..].find(')')?;
+    let inner = &after[open + 1..open + 1 + close];
+    let args = split_p21_args(inner);
+    if args.len() < 2 {
+        return None;
+    }
+    let prefix = args[0].trim();
+    let name = args[1].trim().to_string();
+    let mult = match prefix {
+        "$" | "*" | "" => 1.0,
+        ".MILLI." => 1e-3,
+        ".CENTI." => 1e-2,
+        ".DECI." => 1e-1,
+        ".MICRO." => 1e-6,
+        ".NANO." => 1e-9,
+        ".KILO." => 1e3,
+        _ => return None,
+    };
+    Some((mult, name))
+}
+
+/// Extracts `#ref` list from a `GLOBAL_UNIT_ASSIGNED_CONTEXT((#u1, #u2, ...))` clause regardless of spacing.
+fn extract_global_unit_refs(ent: &P21Entity) -> Vec<u64> {
+    let raw = if ent.kind == "GLOBAL_UNIT_ASSIGNED_CONTEXT" {
+        ent.args_raw.as_str()
+    } else if ent.kind == "__COMPLEX__" {
+        let up = ent.args_raw.to_ascii_uppercase();
+        let Some(pos) = up.find("GLOBAL_UNIT_ASSIGNED_CONTEXT") else {
+            return Vec::new();
+        };
+        let after = &ent.args_raw[pos + "GLOBAL_UNIT_ASSIGNED_CONTEXT".len()..];
+        let Some(o1) = after.find('(') else {
+            return Vec::new();
+        };
+        let rest1 = &after[o1 + 1..];
+        let Some(o2) = rest1.find('(') else {
+            return Vec::new();
+        };
+        let rest2 = &rest1[o2 + 1..];
+        let Some(c2) = rest2.find(')') else {
+            return Vec::new();
+        };
+        &rest2[..c2]
+    } else {
+        return Vec::new();
+    };
+    parse_p21_ref_list(raw)
+}
+
 /// Resolves length unit factor (in mm per file unit) from a STEP unit or representation context entity.
 fn resolve_length_scale_mm(entities: &BTreeMap<u64, P21Entity>, ctx_or_unit_id: u64) -> f64 {
     let Some(ent) = entities.get(&ctx_or_unit_id) else {
         return 1.0;
     };
     let text_up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
-    if text_up.contains("SI_UNIT") && text_up.contains(".METRE.") {
-        if text_up.contains(".MILLI.") {
-            return 1.0;
-        }
-        if text_up.contains(".CENTI.") {
-            return 10.0;
-        }
-        if text_up.contains(".MICRO.") {
-            return 1e-3;
-        }
-        if text_up.contains("($,.METRE.)") || text_up.contains("($, .METRE.)") {
-            return 1000.0;
+    if let Some((prefix_mult, unit_name)) = parse_si_unit_args(&text_up) {
+        if unit_name == ".METRE." {
+            return 1000.0 * prefix_mult;
         }
     }
-    if text_up.contains("CONVERSION_BASED_UNIT") && text_up.contains("'INCH'") {
-        return 25.4;
+    if text_up.contains("CONVERSION_BASED_UNIT") {
+        if text_up.contains("'INCH'") {
+            return 25.4;
+        }
+        if text_up.contains("'FOOT'") {
+            return 304.8;
+        }
     }
-    // Check referenced units inside a GLOBAL_UNIT_ASSIGNED_CONTEXT complex entity
-    if ent.kind == "__COMPLEX__" {
-        if let Some(pos) = text_up.find("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
-            let sub = &ent.args_raw[pos..];
-            if let (Some(o), Some(c)) = (sub.find("(("), sub.find("))")) {
-                if c > o + 1 {
-                    for uid in parse_p21_ref_list(&sub[o + 1..=c]) {
-                        let s = resolve_length_scale_mm(entities, uid);
-                        if (s - 1.0).abs() > 1e-9 {
-                            return s;
-                        }
-                    }
-                }
-            }
+    for uid in extract_global_unit_refs(ent) {
+        if uid == ctx_or_unit_id {
+            continue;
+        }
+        let s = resolve_length_scale_mm(entities, uid);
+        if (s - 1.0).abs() > 1e-9 {
+            return s;
         }
     }
     1.0
@@ -337,22 +424,25 @@ fn resolve_measure_unit_scale(
         return default_len_mm.powi(power);
     };
     let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
-    if up.contains("SI_UNIT") {
-        if up.contains(".CUBIC_METRE.") {
-            return if up.contains(".MILLI.") { 1.0 } else { 1e9 };
+    if let Some((prefix_mult, unit_name)) = parse_si_unit_args(&up) {
+        if unit_name == ".CUBIC_METRE." {
+            // 1 m^3 = 1e9 mm^3; SI prefix applies directly to cubic metre (e.g. .MILLI. = 1e-3 m^3 = 1e6 mm^3)
+            return 1e9 * prefix_mult;
         }
-        if up.contains(".SQUARE_METRE.") {
-            return if up.contains(".MILLI.") { 1.0 } else { 1e6 };
+        if unit_name == ".SQUARE_METRE." {
+            // 1 m^2 = 1e6 mm^2; SI prefix applies directly to square metre (e.g. .MILLI. = 1e-3 m^2 = 1e3 mm^2)
+            return 1e6 * prefix_mult;
         }
-        if up.contains(".METRE.") {
-            let base: f64 = if up.contains(".MILLI.") {
-                1.0
-            } else if up.contains(".CENTI.") {
-                10.0
-            } else {
-                1000.0
-            };
-            return base.powi(power);
+        if unit_name == ".METRE." {
+            return (1000.0 * prefix_mult).powi(power);
+        }
+    }
+    if up.contains("CONVERSION_BASED_UNIT") {
+        if up.contains("'INCH'") {
+            return 25.4_f64.powi(power);
+        }
+        if up.contains("'FOOT'") {
+            return 304.8_f64.powi(power);
         }
     }
     if ent.kind == "DERIVED_UNIT" {
@@ -574,8 +664,12 @@ pub fn verify_step_validation_properties(
                 checked_count += 1;
                 let denom = stated_v.abs().max(measured_vol_mm3.abs()).max(1e-9);
                 let rel = (measured_vol_mm3 - stated_v).abs() / denom;
-                vol_err_opt = Some(vol_err_opt.map_or(rel, |prev| prev.max(rel)));
-                if rel > tol {
+                vol_err_opt = Some(if rel.is_finite() {
+                    vol_err_opt.map_or(rel, |prev| prev.max(rel))
+                } else {
+                    f64::INFINITY
+                });
+                if !measured_vol_mm3.is_finite() || !rel.is_finite() || rel > tol {
                     warnings.push(format!(
                         "CAx-IF Volumen-Abweichung {:.3}% (STEP-Soll {:.3} mm³, OCCT-Ist {:.3} mm³ > Limit {:.3}%)",
                         rel * 100.0,
@@ -590,8 +684,12 @@ pub fn verify_step_validation_properties(
                 checked_count += 1;
                 let denom = stated_a.abs().max(measured_area_mm2.abs()).max(1e-9);
                 let rel = (measured_area_mm2 - stated_a).abs() / denom;
-                area_err_opt = Some(area_err_opt.map_or(rel, |prev| prev.max(rel)));
-                if rel > tol {
+                area_err_opt = Some(if rel.is_finite() {
+                    area_err_opt.map_or(rel, |prev| prev.max(rel))
+                } else {
+                    f64::INFINITY
+                });
+                if !measured_area_mm2.is_finite() || !rel.is_finite() || rel > tol {
                     warnings.push(format!(
                         "CAx-IF Oberflaechen-Abweichung {:.3}% (STEP-Soll {:.3} mm², OCCT-Ist {:.3} mm² > Limit {:.3}%)",
                         rel * 100.0,
@@ -607,9 +705,16 @@ pub fn verify_step_validation_properties(
                 let dy = measured_cog_mm[1] - stated_c[1];
                 let dz = measured_cog_mm[2] - stated_c[2];
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                cog_err_opt = Some(cog_err_opt.map_or(dist, |prev| prev.max(dist)));
+                cog_err_opt = Some(if dist.is_finite() {
+                    cog_err_opt.map_or(dist, |prev| prev.max(dist))
+                } else {
+                    f64::INFINITY
+                });
                 let limit_mm = tol * char_l;
-                if dist > limit_mm {
+                if !measured_cog_mm.iter().all(|v| v.is_finite())
+                    || !dist.is_finite()
+                    || dist > limit_mm
+                {
                     warnings.push(format!(
                         "CAx-IF Schwerpunkt-Abweichung {:.4} mm (STEP-Soll [{:.3}, {:.3}, {:.3}] vs OCCT-Ist [{:.3}, {:.3}, {:.3}] > Limit {:.4} mm)",
                         dist,
@@ -715,15 +820,24 @@ pub fn inject_step_validation_properties(
             "Kein GEOMETRIC_REPRESENTATION_CONTEXT in STEP-Datei gefunden".to_string()
         })?;
 
-    // Locate the `ENDSEC;` that closes `DATA;`
-    let upper = step_text.to_ascii_uppercase();
-    let data_pos = upper
-        .find("DATA;")
+    // Locate the `ENDSEC;` that closes `DATA;` strictly outside string literals and comments
+    let data_pos = find_p21_keyword_outside_strings(step_text, "DATA;", 0)
         .ok_or_else(|| "DATA;-Abschnitt in STEP-Datei fehlt".to_string())?;
-    let endsec_rel = upper[data_pos..]
-        .find("ENDSEC;")
+    let insert_at = find_p21_keyword_outside_strings(step_text, "ENDSEC;", data_pos + 5)
         .ok_or_else(|| "ENDSEC; in DATA-Abschnitt der STEP-Datei fehlt".to_string())?;
-    let insert_at = data_pos + endsec_rel;
+
+    // Convert centroid from mm into the file's representation context length unit (e.g. mm, m, inch)
+    let ctx_len_scale_mm = resolve_length_scale_mm(&entities, ctx_id);
+    let inv_ctx_scale = if ctx_len_scale_mm.is_finite() && ctx_len_scale_mm > 1e-12 {
+        1.0 / ctx_len_scale_mm
+    } else {
+        1.0
+    };
+    let cog_ctx = [
+        cog_mm[0] * inv_ctx_scale,
+        cog_mm[1] * inv_ctx_scale,
+        cog_mm[2] * inv_ctx_scale,
+    ];
 
     let id_len_unit = max_id + 1;
     let id_area_elem = max_id + 2;
@@ -749,7 +863,7 @@ pub fn inject_step_validation_properties(
          #{id_rep} = REPRESENTATION('geometric validation property',(#{id_vol_item},#{id_area_item},#{id_cog_item}),#{ctx_id});\n\
          #{id_prop} = PROPERTY_DEFINITION('geometric validation property','Hainbuch CAD CAx-IF GVP',#{pds_id});\n\
          #{id_pdr} = PROPERTY_DEFINITION_REPRESENTATION(#{id_prop},#{id_rep});\n",
-        cog_mm[0], cog_mm[1], cog_mm[2]
+        cog_ctx[0], cog_ctx[1], cog_ctx[2]
     );
 
     let mut out = String::with_capacity(step_text.len() + block.len() + 16);

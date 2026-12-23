@@ -74,10 +74,13 @@ pub enum DomainCommand {
         feature_id: FeatureId,
     },
     /// Applies a verified [`crate::failure::GeometryFit`] repair size bound to a failing feature
-    /// (Fillet, Chamfer, AsymmetricChamfer, or Shell) with transactional rollback on error.
+    /// (Fillet, Chamfer, AsymmetricChamfer, or Shell) with optional cryptographic [`crate::failure::RepairProvenance`]
+    /// revision binding and transactional rollback on error.
     RepairFeatureGeometryFit {
         feature_id: FeatureId,
         fit: crate::failure::GeometryFit,
+        #[serde(default)]
+        provenance: Option<crate::failure::RepairProvenance>,
     },
     /// Atomic all-or-nothing batch of commands: if any step fails, the entire batch rolls back.
     Batch {
@@ -271,11 +274,15 @@ fn apply_single_command(
                 .map_err(CommandError::DagViolation)?;
             Ok(format!("Feature #{feature_id} geloescht"))
         }
-        DomainCommand::RepairFeatureGeometryFit { feature_id, fit } => {
+        DomainCommand::RepairFeatureGeometryFit {
+            feature_id,
+            fit,
+            provenance,
+        } => {
             if !doc.features.iter().any(|f| f.id == *feature_id) {
                 return Err(CommandError::FeatureNotFound(*feature_id));
             }
-            doc.apply_geometry_fit_repair(*feature_id, fit)
+            doc.apply_verified_geometry_fit_repair(*feature_id, fit, provenance.as_ref())
                 .map_err(CommandError::InvalidInput)
         }
         DomainCommand::Batch { commands } => {

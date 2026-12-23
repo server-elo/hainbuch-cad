@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v19.0.1] - 2026-12-23
+
+### Behoben & Gehärtet in v19.0.1 — Deep-Audit-Härtung: Grenztreue Sub-Mikrometer-Geometriereparatur, Kryptografische/TNP-`RepairProvenance`, Atomare Globale Subtask-Fuel-Reservierung & 19 Core-/Desktop-/Web-CAD-Bugfixes (`val22`, `bench50`, unverändert 36 MCP-Tools)
+- **P0 — Grenztreue `GeometryFit`-Rundung ohne `0,001 mm`-Untergrenze (`crates/hainbuch-core/src/failure.rs`, `hainbuch-web/web/index.html`)**:
+  - Neue Methoden `GeometryFit::is_satisfied_by()` & `GeometryFit::round_within_bound()` ersetzen die pauschale 3-Nachkommastellen-Abrundung und die starre `1e-3`-Untergrenze durch richtungsabhängige (`floor` für `AtMost`, `ceil` für `AtLeast`), skalenadaptive Rundung mit verpflichtender Nachbedingungsprüfung gegen den zertifizierten Grenzwert (inkl. Sub-Mikrometer-Grenzen wie `0,000800 mm` und 6-stelligem Format in `format_bound_de()`).
+- **P0 — Kryptografische & TNP-gebundene `RepairProvenance` + transaktionale Dry-Run-Vorschau (`failure.rs`, `document.rs`, `command_engine.rs`, `property_manager.rs`, `app.rs`, `hainbuch-web/web/index.html`)**:
+  - Jeder `GeometryFailureReport` wird beim Rebuild mit `RepairProvenance` (`doc_hash`, `feature_id`, `parameter_name`, `original_value`, `tnp_ref_keys`) gestempelt; `apply_verified_geometry_fit_repair()` lehnt veraltete Reparaturvorschläge nach zwischenzeitlichen Modelländerungen deterministisch ab.
+  - Variable `Fillet` (`radius_end_mm`), `AsymmetricChamfer` (`dist1_mm`/`dist2_mm` proportional) und `Shell` (`face_thickness_overrides`) erzwingen jetzt alle geänderten Maße ohne `1e-3`-Floor oder Rundungs-Überschuss strikt innerhalb des `GeometryFit`-Grenzwerts.
+  - Desktop PropertyManager und Web-CAD routen Ein-Klick-Reparaturen über die transaktionale Command Engine (automatischer Rollback) und bieten eine explizite **„Vorschau (Dry-Run)“**-Prüfung.
+- **P0 — Atomare globale Vorab-Fuel-Reservierung für parallele Subtasks (`crates/hainbuch-core/src/job.rs`)**:
+  - Gemeinsam synchronisierter `FuelState` (`Mutex<(u64, u64)>`) + `JobContext::reserve_subtask_budget()` + RAII-`ReservedSubtaskBudget` (`settle()` / `Drop`) verhindern globale Budget-Überbuchung über parallele Worker-Threads und geben ungenutztes Fuel sofort atomar frei.
+- **P0/P1/P2 — 19 weitere tiefgehende Audit-Fixes über alle Ebenen**:
+  - **Core (`certified_math.rs`, `step_validation.rs`, `mesh_fit.rs`, `threads.rs`)**: Fail-Closed bei `NaN`/negativen Eingaben in `SurfaceApproximationCertificate::certify`, `ToleranceGrowthReport::evaluate`, `Ivl::contains_zero`, `verify_step_validation_properties` und `check_surface_developability`; UTF-8-erhaltender STEP-P21-Kommentar-/Keyword-Parser (ignoriert `DATA;`/`ENDSEC;` in Strings), vollständige SI-/Imperial-Einheitenskalierung inkl. Schwerpunkt-Rückskalierung beim CAx-IF-Export; kollisionsfreie Temp-STL-Dateinamen (`AtomicU64`), Sackloch-schützendes Bohrungs-Padding und invertierte Vollkegel-Abwicklung (`r_bottom == 0`); Linksgewinde-/Leerzeichen-Parsing (`"M10-6g LH"`, `"Tr20x4 LH"`), Ablehnung unmöglicher negativer Kerndurchmesser (`M2x2-6g`) und korrigierte Außenkegel-Gewindeevidenz.
+  - **Desktop UI (`app.rs`, `viewport/gizmos.rs`, `commands/preview_worker.rs`, `ui/command_palette.rs`, `ui/command_registry.rs`, `ui/theme.rs`)**: 3D-Vorschau-Lade-Pill & 3D-On-Canvas-Fehler-Callout außerhalb des `gizmo_spec`-`else`-Zweigs (jederzeit sichtbar bei aktiven Fillet-/Chamfer-/Shell-/Extrude-Vorschauen); On-Canvas-Inline-Editor mit einmaligem Fokus, Blur-Schließen, gesperrter Eingabeeinheit (MMGS/IPS), 4-stelliger Zoll-Formatierung & exakter Übernahme ohne nachträgliches Rasten; nicht-blockierender `AsyncPreviewWorker`-`Drop`, Erhalt von `rollback_count` & Fehler-Priorisierung vor Warnungen; vollständige Command-Palette-Ergebnisliste mit Auto-Scroll, Mausbewegungs-Gate, sauberem `Sketch2D`-Abschluss bei `Ctrl+K`-Wechsel & Umlaut-Normalisierung (`ä->ae`, `ö->oe`, `ü->ue`, `ß->ss`); korrigierte Theme-Textkontraste (`override_text_color` entfernt, `widgets.open` gestylt).
+  - **Web CAD (`crates/hainbuch-web/web/index.html`)**: `try/catch`-geschützter `localStorage`-Zugriff; Entfernung des überschreibenden weißen `#viewport`-Verlaufs + dunkle/kontrastreiche `.solve-*`-Badges; klick-sichere Web-Command-Palette ohne DOM-Neuaufbau bei `mouseenter`, Auto-Scroll & globales `Escape`; atomarer Undo-Push erst nach erfolgreichem Repair-Commit und `try/finally`-geschützte Button-Entsperrung.
+- **Verifikation (`val22`, `bench50`, Desktop- & Web-Regressionstests)**:
+  - Neue Tests `val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening`, `bench50_v19_0_1_transactional_repair_provenance_and_reserved_fuel_end_to_end`, Umlaut-Command-Registry-Tests, transaktionale Provenance-/Dry-Run-Tests in Desktop & Web-CAD, eingebunden im CI-Release-Gate `.github/workflows/build-windows.yml`.
+
+---
+
 ## [v19.0.0] - 2026-12-23
 
 ### Neu in v19.0.0 — UI/UX Excellence: Semantisches Light/Dark/High-Contrast-Designsystem, Einheitliche Command Registry & Globale `Ctrl+K` Command Palette (Desktop + Web), Asynchrone Abbrechbare 3D-Vorschau, On-Canvas Direct Editing 2.0 & 3D-Error-Recovery-Callout (unverändert 36 MCP-Tools)

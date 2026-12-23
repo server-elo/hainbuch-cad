@@ -232,15 +232,23 @@ fn draw_direct3d_ruler(
     painter.galley(pill.min + pad, galley, Color32::WHITE);
 }
 
-/// Draws a live 3D drag-arrow gizmo in `viewport_rect` and returns `Some(snapped_delta_mm)`
-/// while dragged, rendering a Hainbuch CAD Direct-3D 2D Overlay Ruler with live snapping.
+/// Result of a live 3D drag-handle or On-Canvas typed edit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragGizmoEdit {
+    pub delta_mm: f64,
+    /// `true` when entered explicitly via the On-Canvas numeric editor (caller must NOT re-snap).
+    pub exact_typed: bool,
+}
+
+/// Draws a live 3D drag-arrow gizmo in `viewport_rect` and returns `Some(DragGizmoEdit)`
+/// while dragged or when an exact value is committed via the clickable On-Canvas badge.
 pub fn draw_drag_gizmo(
     ui: &mut egui::Ui,
     viewport_rect: Rect,
     view_proj: Mat4,
     spec: &DragGizmoSpec,
     id_salt: &str,
-) -> Option<f64> {
+) -> Option<DragGizmoEdit> {
     let axis = spec.axis_world.normalize_or_zero();
     if axis.length_squared() < 0.5 {
         return None;
@@ -311,11 +319,18 @@ pub fn draw_drag_gizmo(
     painter.circle_stroke(handle_px, knob_r, Stroke::new(1.6_f32, Color32::WHITE));
 
     let raw_state_id = Id::new((id_salt, "direct_drag_raw_mm"));
+    let edit_open_id = Id::new((id_salt, "on_canvas_edit_open"));
+    let edit_just_opened_id = Id::new((id_salt, "on_canvas_edit_just_opened"));
+    let edit_buf_id = Id::new((id_salt, "on_canvas_edit_buf"));
+    let edit_unit_id = Id::new((id_salt, "on_canvas_edit_unit"));
     let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(raw_state_id, spec.value_mm));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(raw_state_id, spec.value_mm);
+            d.insert_temp(edit_open_id, false);
+            d.insert_temp(edit_just_opened_id, false);
+        });
     }
 
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -364,7 +379,10 @@ pub fn draw_drag_gizmo(
 
         let snapped_delta = snapped_mm - spec.value_mm;
         if snapped_delta.is_finite() && snapped_delta.abs() > 1e-9 {
-            return Some(snapped_delta);
+            return Some(DragGizmoEdit {
+                delta_mm: snapped_delta,
+                exact_typed: false,
+            });
         }
         return None;
     }
@@ -374,13 +392,15 @@ pub fn draw_drag_gizmo(
     }
 
     // Crisp interactive On-Canvas readout pill next to handle:
-    // Clicking the pill opens an inline numeric editor directly on the 3D canvas (Enter applies, Esc cancels).
+    // Clicking the pill opens an inline numeric editor directly on the 3D canvas (Enter applies, Esc or blur cancels).
     let tk = crate::ui::theme::active_theme_tokens();
-    let edit_open_id = Id::new((id_salt, "on_canvas_edit_open"));
-    let edit_buf_id = Id::new((id_salt, "on_canvas_edit_buf"));
     let mut is_editing = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(edit_open_id))
+        .unwrap_or(false);
+    let mut just_opened = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(edit_just_opened_id))
         .unwrap_or(false);
 
     let galley = painter.layout_no_wrap(
@@ -392,7 +412,7 @@ pub fn draw_drag_gizmo(
     let sz = galley.size() + pad * 2.0;
     let lx = (handle_px.x + 14.0).clamp(
         viewport_rect.left() + 8.0,
-        (viewport_rect.right() - sz.x.max(115.0) - 8.0).max(viewport_rect.left() + 8.0),
+        (viewport_rect.right() - sz.x.max(125.0) - 8.0).max(viewport_rect.left() + 8.0),
     );
     let ly = (handle_px.y - sz.y * 0.5).clamp(
         viewport_rect.top() + 8.0,
@@ -400,12 +420,16 @@ pub fn draw_drag_gizmo(
     );
 
     if is_editing {
-        let unit = crate::ui::i18n::active_unit_system();
+        // Lock the unit captured when the editor opened so mid-edit MMGS/IPS switches never jump 25.4x
+        let unit = ui
+            .ctx()
+            .data(|d| d.get_temp::<crate::ui::UnitSystem>(edit_unit_id))
+            .unwrap_or_else(crate::ui::i18n::active_unit_system);
         let mut buf = ui
             .ctx()
             .data(|d| d.get_temp::<String>(edit_buf_id))
-            .unwrap_or_else(|| format!("{:.2}", unit.display_from_mm(spec.value_mm)));
-        let mut committed_delta: Option<f64> = None;
+            .unwrap_or_else(|| format_on_canvas_initial_buf(spec.value_mm, unit));
+        let mut committed: Option<DragGizmoEdit> = None;
 
         egui::Area::new(Id::new((id_salt, "on_canvas_inline_area")))
             .order(egui::Order::Foreground)
@@ -421,28 +445,38 @@ pub fn draw_drag_gizmo(
                         ui.horizontal(|ui| {
                             let te = ui.add(
                                 egui::TextEdit::singleline(&mut buf)
-                                    .desired_width(64.0)
+                                    .desired_width(68.0)
                                     .font(FontId::monospace(11.5)),
                             );
-                            if !te.has_focus() {
+                            if just_opened {
                                 te.request_focus();
+                                just_opened = false;
                             }
                             ui.label(
                                 egui::RichText::new(unit.length_suffix())
                                     .small()
                                     .color(tk.text_muted),
                             );
-                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let enter =
+                                te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                            if enter || ui.small_button("OK").clicked() {
+                            let ok_resp = ui.small_button("OK");
+                            let ok_clicked = ok_resp.clicked();
+                            let ok_engaged = ok_clicked
+                                || ok_resp.hovered()
+                                || ok_resp.is_pointer_button_down_on();
+                            if enter || ok_clicked {
                                 if let Some(new_mm) = parse_on_canvas_value_mm(&buf, unit) {
                                     let d = new_mm - spec.value_mm;
                                     if d.is_finite() && d.abs() > 1e-9 {
-                                        committed_delta = Some(d);
+                                        committed = Some(DragGizmoEdit {
+                                            delta_mm: d,
+                                            exact_typed: true,
+                                        });
                                     }
                                 }
                                 is_editing = false;
-                            } else if esc {
+                            } else if esc || (te.lost_focus() && !ok_engaged) {
                                 is_editing = false;
                             }
                         });
@@ -451,9 +485,10 @@ pub fn draw_drag_gizmo(
 
         ui.ctx().data_mut(|d| {
             d.insert_temp(edit_open_id, is_editing);
+            d.insert_temp(edit_just_opened_id, just_opened);
             d.insert_temp(edit_buf_id, buf);
         });
-        return committed_delta;
+        return committed;
     }
 
     let pill = Rect::from_min_size(Pos2::new(lx, ly), sz);
@@ -470,9 +505,11 @@ pub fn draw_drag_gizmo(
         let unit = crate::ui::i18n::active_unit_system();
         ui.ctx().data_mut(|d| {
             d.insert_temp(edit_open_id, true);
+            d.insert_temp(edit_just_opened_id, true);
+            d.insert_temp(edit_unit_id, unit);
             d.insert_temp(
                 edit_buf_id,
-                format!("{:.2}", unit.display_from_mm(spec.value_mm)),
+                format_on_canvas_initial_buf(spec.value_mm, unit),
             );
         });
     }
@@ -499,6 +536,14 @@ pub fn draw_drag_gizmo(
     let _ = pill_resp.on_hover_text("Klicken fuer direkte On-Canvas-Zahleneingabe");
 
     None
+}
+
+fn format_on_canvas_initial_buf(value_mm: f64, unit: crate::ui::UnitSystem) -> String {
+    let disp = unit.display_from_mm(value_mm);
+    match unit {
+        crate::ui::UnitSystem::Mm => format!("{disp:.2}"),
+        crate::ui::UnitSystem::Inch => format!("{disp:.4}"),
+    }
 }
 
 /// Parses an On-Canvas typed numeric value (supporting both `.` and German `,` decimal separators)

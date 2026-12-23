@@ -4378,6 +4378,11 @@ mod tests {
         assert!(html.contains("btn-cmd-palette"));
         assert!(html.contains("btn-theme-toggle"));
         assert!(html.contains("WEB_COMMAND_CATALOG"));
+        assert!(html.contains("Vorschau (Dry-Run)"));
+        assert!(html.contains("updateWebPaletteActiveRow"));
+        assert!(html.contains("foldGermanAscii"));
+        assert!(html.contains("var(--vp-bg-top)"));
+        assert!(!html.contains("#eef1f5 68%, #e2e7ee"));
 
         // 2. Upload a PartDocument with an oversized Fillet -> verify structured failure_report in /api/doc
         let mut doc = PartDocument::empty("WebFitRepairPart");
@@ -4428,14 +4433,66 @@ mod tests {
             .expect("API must expose structured failure_report for oversized fillet");
         assert_eq!(fail_diag["failure_report"]["code"]["class"], "Refusal");
         let fit_json = fail_diag["failure_report"]["fit"].clone();
+        let prov_json = fail_diag["failure_report"]["provenance"].clone();
         assert!(fit_json["size"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(
+            prov_json.is_object() && prov_json["doc_hash"].is_string(),
+            "API must expose stamped RepairProvenance"
+        );
 
-        // 3. Execute unified transactional repair command via POST /api/command
+        // 3a. Dry-run repair preview via POST /api/command succeeds without mutating live doc
+        let dry_body = serde_json::to_vec(&serde_json::json!({
+            "dry_run": true,
+            "command": {
+                "type": "repair_feature_geometry_fit",
+                "feature_id": fillet_fid,
+                "fit": fit_json,
+                "provenance": prov_json,
+            }
+        }))
+        .expect("dry json");
+        let dry_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &dry_body,
+        );
+        assert_eq!(dry_resp.status_line, "HTTP/1.1 200 OK");
+        let dry_v: serde_json::Value = serde_json::from_slice(&dry_resp.body).expect("dry json");
+        assert_eq!(dry_v["ok"], true);
+        assert_eq!(dry_v["receipt"]["dry_run"], true);
+        assert_eq!(dry_v["receipt"]["committed"], false);
+
+        // 3b. Stale provenance hash must be rejected with 400 command_error
+        let mut stale_prov = prov_json.clone();
+        stale_prov["doc_hash"] =
+            serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
+        let stale_body = serde_json::to_vec(&serde_json::json!({
+            "command": {
+                "type": "repair_feature_geometry_fit",
+                "feature_id": fillet_fid,
+                "fit": fit_json,
+                "provenance": stale_prov,
+            }
+        }))
+        .expect("stale json");
+        let stale_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &stale_body,
+        );
+        assert_eq!(stale_resp.status_line, "HTTP/1.1 400 Bad Request");
+
+        // 3c. Execute unified transactional repair command with valid provenance via POST /api/command
         let cmd_body = serde_json::to_vec(&serde_json::json!({
             "command": {
                 "type": "repair_feature_geometry_fit",
                 "feature_id": fillet_fid,
                 "fit": fit_json,
+                "provenance": prov_json,
             }
         }))
         .expect("cmd json");

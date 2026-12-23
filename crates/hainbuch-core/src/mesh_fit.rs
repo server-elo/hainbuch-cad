@@ -561,17 +561,36 @@ pub fn reconstruct_analytical_solid_from_mesh(
         if !build_ok {
             continue;
         }
+        let ext_z_min = ext_cyls
+            .iter()
+            .map(|e| e.z_min)
+            .fold(f64::INFINITY, f64::min);
+        let ext_z_max = ext_cyls
+            .iter()
+            .map(|e| e.z_max)
+            .fold(f64::NEG_INFINITY, f64::max);
         for c in &int_cyls {
-            // Extend bore slightly past planar caps so OCCT cuts cleanly without coplanar sliver artifacts
-            let pad = 0.05;
+            // Only pad bore ends that lie on the outer axial caps of the enclosing external cylinder(s)
+            // so through-bores cut cleanly without coplanar slivers while blind holes / counterbore
+            // shoulders are NEVER over-cut by 0.05 mm!
+            let pad_lo = if (c.z_min - ext_z_min).abs() <= 0.15 {
+                0.05
+            } else {
+                0.0
+            };
+            let pad_hi = if (c.z_max - ext_z_max).abs() <= 0.15 {
+                0.05
+            } else {
+                0.0
+            };
             let bore_origin = [
-                c.origin[0] - axis[0] * pad,
-                c.origin[1] - axis[1] * pad,
-                c.origin[2] - axis[2] * pad,
+                c.origin[0] - axis[0] * pad_lo,
+                c.origin[1] - axis[1] * pad_lo,
+                c.origin[2] - axis[2] * pad_lo,
             ];
             match BrepSolid::make_cylinder(
                 c.radius,
-                (c.z_max - c.z_min) + 2.0 * pad,
+                (c.z_max - c.z_min) + pad_lo + pad_hi,
                 bore_origin,
                 axis,
             )
@@ -648,10 +667,13 @@ pub fn reconstruct_analytical_solid_from_mesh(
         return Ok(MeshReconstructionResult { solid, summary });
     }
 
-    // 3. Conservative certified fallback: export triangles to temporary binary STL and sew via OCCT
+    // 3. Conservative certified fallback: export triangles to unique temporary binary STL and sew via OCCT
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!(
-        "hainbuch_meshfit_{}_{}.stl",
+        "hainbuch_meshfit_{}_{}_{}.stl",
         std::process::id(),
+        seq,
         tris.len()
     ));
     write_binary_stl(&tmp_path, mesh)?;
@@ -742,23 +764,29 @@ pub struct DevelopabilityReport {
 
 /// Certifies whether a surface with principal curvatures `(k1, k2)` (1/mm) and characteristic span
 /// `char_len_mm` is developable (`K = k1 * k2 == 0`) using outward-rounded interval arithmetic.
+///
+/// Fails closed (`NotDevelopable`, `Ivl::WHOLE`) on any non-finite or non-positive `char_len_mm`
+/// or non-finite curvature / uncertainty inputs.
 pub fn check_surface_developability(
     k1_inv_mm: f64,
     k2_inv_mm: f64,
     char_len_mm: f64,
     curvature_uncertainty_inv_mm: f64,
 ) -> DevelopabilityReport {
-    let l = if char_len_mm.is_finite() && char_len_mm > 1e-6 {
-        char_len_mm
-    } else {
-        1.0
-    };
-    let eps = curvature_uncertainty_inv_mm.abs();
-    let i1 = Ivl::new(k1_inv_mm - eps, k1_inv_mm + eps);
-    let i2 = Ivl::new(k2_inv_mm - eps, k2_inv_mm + eps);
-    let k_dimless = (i1 * i2) * Ivl::point(l).square();
     let threshold = 1e-4;
-    // Proved non-developable if interval strictly excludes [-threshold, +threshold] or upper bound exceeds threshold
+    let inputs_ok = k1_inv_mm.is_finite()
+        && k2_inv_mm.is_finite()
+        && char_len_mm.is_finite()
+        && char_len_mm > 0.0
+        && curvature_uncertainty_inv_mm.is_finite();
+    let k_dimless = if inputs_ok {
+        let eps = curvature_uncertainty_inv_mm.abs();
+        let i1 = Ivl::ball(k1_inv_mm, eps);
+        let i2 = Ivl::ball(k2_inv_mm, eps);
+        (i1 * i2) * Ivl::point(char_len_mm).square()
+    } else {
+        Ivl::WHOLE
+    };
     let is_dev = k_dimless.is_finite() && k_dimless.abs_upper() <= threshold;
     let class = if is_dev {
         DevelopabilityClass::Developable
@@ -771,7 +799,7 @@ pub fn check_surface_developability(
             k_dimless.lo, k_dimless.hi, threshold
         ),
         DevelopabilityClass::NotDevelopable => format!(
-            "Nicht abwickelbare doppelt gekruemmte Flaeche (Theorema Egregium: K*L² in [{:.2e}, {:.2e}] > {:.1e})",
+            "Nicht abwickelbare oder unzertifizierte Flaeche (Theorema Egregium: K*L² in [{:.2e}, {:.2e}] > {:.1e})",
             k_dimless.lo, k_dimless.hi, threshold
         ),
     };
@@ -809,8 +837,9 @@ pub fn unfold_conical_frustum(
     if !r_bottom_mm.is_finite()
         || !r_top_mm.is_finite()
         || !height_mm.is_finite()
-        || r_bottom_mm <= 0.0
+        || r_bottom_mm < 0.0
         || r_top_mm < 0.0
+        || r_bottom_mm.max(r_top_mm) <= 0.0
         || height_mm <= 0.0
     {
         return Err("Ungueltige Kegelstumpf-Abmessungen fuer Abwicklung".into());
@@ -826,12 +855,13 @@ pub fn unfold_conical_frustum(
             "Kegelstumpf mit identischen Radien ist ein Zylinder — bitte Zylinderabwicklung (2*pi*R x H) nutzen".into(),
         );
     }
-    let slant = (dr * dr + height_mm * height_mm).sqrt();
+    let slant = dr.hypot(height_mm);
     let sin_alpha = dr / slant;
     let r_outer_flat = r_big / sin_alpha;
     let r_inner_flat = r_small / sin_alpha;
     let theta_rad = 2.0 * PI * sin_alpha;
-    let flat_area = 0.5 * theta_rad * (r_outer_flat * r_outer_flat - r_inner_flat * r_inner_flat);
+    // Cancellation-free exact lateral area `pi * (R + r) * slant` (avoids `R_flat^2 - r_flat^2` loss)
+    let flat_area = PI * (r_big + r_small) * slant;
     Ok(ConicalFlatDevelopment {
         flat_inner_radius_mm: r_inner_flat,
         flat_outer_radius_mm: r_outer_flat,

@@ -154,8 +154,13 @@ impl Drop for AsyncPreviewWorker {
             *guard = None;
             self.mailbox.condvar.notify_all();
         }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        // Only join synchronously when the worker is already idle so cancelling or committing a
+        // feature NEVER blocks the 60 FPS UI thread waiting on an uninterruptible OCCT kernel call;
+        // a busy worker sees `shutdown == true` immediately after finishing and exits cleanly.
+        if !self.mailbox.busy.load(Ordering::Acquire) {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -196,8 +201,19 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
 
         let t0 = Instant::now();
         let mut scratch = job.doc;
-        scratch.rollback_count = None;
-        let fid = scratch.push_feature(job.feature_name, job.feature_kind);
+        // Preserve active rollback state: if rolled back to N features, preview at position N
+        // rather than re-evaluating suppressed post-rollback features.
+        let fid = if let Some(rb) = scratch.rollback_count {
+            let insert_idx = rb.min(scratch.features.len());
+            let new_fid = scratch.push_feature(job.feature_name, job.feature_kind);
+            if let Some(node) = scratch.features.pop() {
+                scratch.features.insert(insert_idx, node);
+            }
+            scratch.rollback_count = Some(insert_idx + 1);
+            new_fid
+        } else {
+            scratch.push_feature(job.feature_name, job.feature_kind)
+        };
         let out = scratch.rebuild_incremental(&mut cache, 0.28);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -208,17 +224,33 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
             continue;
         }
 
-        let feat_diag = out.diagnostics.iter().find(|d| d.feature_id == fid);
-        let (mesh, error, failure_report) = if let Some(diag) = feat_diag {
+        // Prefer Error diagnostics (especially those carrying structured GeometryFailureReport);
+        // non-fatal Warnings preserve a valid preview mesh instead of wiping it out.
+        let err_diag = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.feature_id == fid && d.severity == hainbuch_core::eval::Severity::Error)
+            .max_by_key(|d| usize::from(d.failure_report.is_some()));
+        let warn_diag = out
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == fid && d.severity != hainbuch_core::eval::Severity::Error);
+
+        let mesh_opt = (!out.mesh.positions.is_empty()).then(|| Arc::new(out.mesh));
+        let (mesh, error, failure_report) = if let Some(diag) = err_diag {
             (
                 None,
                 Some(diag.message.clone()),
                 diag.failure_report.clone(),
             )
-        } else if !out.mesh.positions.is_empty() {
-            (Some(Arc::new(out.mesh)), None, None)
+        } else if let Some(wdiag) = warn_diag {
+            (
+                mesh_opt,
+                Some(wdiag.message.clone()),
+                wdiag.failure_report.clone(),
+            )
         } else {
-            (None, None, None)
+            (mesh_opt, None, None)
         };
 
         let result = PreviewJobResult {

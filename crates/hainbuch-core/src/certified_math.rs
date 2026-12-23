@@ -310,7 +310,7 @@ impl Ivl {
 
     #[inline]
     pub fn contains_zero(self) -> bool {
-        self.lo <= 0.0 && self.hi >= 0.0
+        !self.is_finite() || (self.lo <= 0.0 && self.hi >= 0.0)
     }
 
     #[inline]
@@ -517,10 +517,11 @@ impl ToleranceGrowthReport {
         } else {
             f64::INFINITY
         };
-        let limit = if certified_limit_mm.is_finite() && certified_limit_mm > 0.0 {
+        let limit_valid = certified_limit_mm.is_finite() && certified_limit_mm > 0.0;
+        let limit = if limit_valid {
             certified_limit_mm
         } else {
-            1e-2
+            f64::NAN
         };
         let delta = (after - before).max(0.0);
         let ratio = if before > 1e-12 {
@@ -530,10 +531,12 @@ impl ToleranceGrowthReport {
         } else {
             f64::INFINITY
         };
-        // Interval-certified check: even after 1-ULP outward rounding, `after` must stay <= `limit`
+        // Interval-certified check: fail closed if limit is non-finite/non-positive or after is non-finite
         let after_ivl = Ivl::point(after) + Ivl::point(0.0);
-        let within = after_ivl.is_finite() && after_ivl.hi <= limit;
-        let summary_de = if within {
+        let within = limit_valid && after_ivl.is_finite() && after_ivl.hi <= limit;
+        let summary_de = if !limit_valid {
+            "WARNUNG Toleranzwachstums-Zertifikat ungueltig: certified_limit_mm muss endlich und > 0 sein".into()
+        } else if within {
             format!(
                 "Toleranzwachstum zertifiziert: {before:.6} -> {after:.6} mm (Faktor {ratio:.2}x <= Grenze {limit:.6} mm)"
             )
@@ -572,27 +575,48 @@ pub struct SurfaceApproximationCertificate {
 
 impl SurfaceApproximationCertificate {
     /// Constructs an outward-rounded interval certificate combining B-Rep tolerance and sag.
+    /// Fails closed (`certificate_proved = false`, `certified_max_error_mm = +Inf`) on any
+    /// non-finite or negative input tolerance/sag (never coalesces `NaN` to `0.0`).
     pub fn certify(
         brep_tolerance_bound_mm: f64,
         approximation_sag_mm: f64,
         target_tolerance_mm: f64,
         tolerance_growth: Option<ToleranceGrowthReport>,
     ) -> Self {
-        let sum_ivl = Ivl::point(brep_tolerance_bound_mm.max(0.0))
-            + Ivl::point(approximation_sag_mm.max(0.0));
+        let inputs_valid = brep_tolerance_bound_mm.is_finite()
+            && brep_tolerance_bound_mm >= 0.0
+            && approximation_sag_mm.is_finite()
+            && approximation_sag_mm >= 0.0;
+        let sum_ivl = if inputs_valid {
+            Ivl::point(brep_tolerance_bound_mm) + Ivl::point(approximation_sag_mm)
+        } else {
+            Ivl::WHOLE
+        };
         let certified_max_error_mm = sum_ivl.hi;
         let growth_ok = tolerance_growth
             .as_ref()
             .is_none_or(|g| g.within_certified_bound);
-        let certificate_proved = sum_ivl.is_finite()
+        let certificate_proved = inputs_valid
+            && sum_ivl.is_finite()
             && target_tolerance_mm.is_finite()
             && target_tolerance_mm > 0.0
             && certified_max_error_mm <= target_tolerance_mm
             && growth_ok;
         Self {
             certified_max_error_mm,
-            brep_tolerance_bound_mm: brep_tolerance_bound_mm.max(0.0),
-            approximation_sag_mm: approximation_sag_mm.max(0.0),
+            brep_tolerance_bound_mm: if brep_tolerance_bound_mm.is_finite()
+                && brep_tolerance_bound_mm >= 0.0
+            {
+                brep_tolerance_bound_mm
+            } else {
+                f64::INFINITY
+            },
+            approximation_sag_mm: if approximation_sag_mm.is_finite() && approximation_sag_mm >= 0.0
+            {
+                approximation_sag_mm
+            } else {
+                f64::INFINITY
+            },
             target_tolerance_mm,
             certificate_proved,
             tolerance_growth,

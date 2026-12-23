@@ -112,36 +112,119 @@ impl GeometryFit {
         }
     }
 
-    /// Human-readable German bound description (e.g. `"Radius <= 3.200 mm"`, `"Wandstärke >= 1.500 mm"`).
+    /// Formats a geometric magnitude cleanly across macro, sub-millimeter, and micro scales
+    /// (never prints `0.000000` for positive micro-bounds like `1e-6`).
+    pub fn format_size_value(val: f64) -> String {
+        let a = val.abs();
+        if a > 0.0 && a < 1e-4 {
+            format!("{val:.3e}")
+        } else if a > 0.0 && a < 0.01 {
+            format!("{val:.6}")
+        } else {
+            format!("{val:.3}")
+        }
+    }
+
+    /// Human-readable German bound description (e.g. `"Radius <= 3.200 mm"`, `"Radius <= 0.000800 mm"`).
     pub fn format_bound_de(&self) -> String {
         format!(
-            "{} {} {:.3} {}",
+            "{} {} {} {}",
             self.measure.label_de(),
             self.operator_str(),
-            self.size,
+            Self::format_size_value(self.size),
             self.measure.unit()
         )
     }
 
+    /// Returns `true` iff `val` is finite, strictly positive, and satisfies this geometric bound
+    /// (`<=`, `<`, `>=`, or `>` according to `(self.bound, self.inclusive)`).
+    pub fn is_satisfied_by(&self, val: f64) -> bool {
+        if !self.names_a_size() || !val.is_finite() || val <= 0.0 {
+            return false;
+        }
+        match (self.bound, self.inclusive) {
+            (FitBound::AtMost, true) => val <= self.size,
+            (FitBound::AtMost, false) => val < self.size,
+            (FitBound::AtLeast, true) => val >= self.size,
+            (FitBound::AtLeast, false) => val > self.size,
+        }
+    }
+
+    /// Direction-aware, scale-adaptive rounding that NEVER violates `self` (no hardcoded `0.001 mm`
+    /// floor, `floor` toward zero for `AtMost`, `ceil` upward for `AtLeast`, verified against
+    /// [`Self::is_satisfied_by`] before returning).
+    pub fn round_within_bound(&self, raw: f64) -> Option<f64> {
+        if !self.names_a_size() || !raw.is_finite() || raw <= 0.0 {
+            return None;
+        }
+        let scale = if self.size >= 0.05 {
+            Some(1000.0)
+        } else if self.size >= 1e-6 {
+            let exp = (-self.size.log10().floor() as i32)
+                .saturating_add(2)
+                .clamp(3, 12);
+            Some(10.0_f64.powi(exp))
+        } else {
+            None
+        };
+
+        let rounded = match (scale, self.bound) {
+            (Some(s), FitBound::AtMost) => (raw * s).floor() / s,
+            (Some(s), FitBound::AtLeast) => (raw * s).ceil() / s,
+            (None, _) => raw,
+        };
+
+        let cand = if self.is_satisfied_by(rounded) {
+            rounded
+        } else if self.is_satisfied_by(raw) {
+            raw
+        } else {
+            match (self.bound, self.inclusive) {
+                (FitBound::AtMost, true) => self.size,
+                (FitBound::AtMost, false) => self.size.next_down(),
+                (FitBound::AtLeast, true) => self.size,
+                (FitBound::AtLeast, false) => self.size.next_up(),
+            }
+        };
+
+        self.is_satisfied_by(cand).then_some(cand)
+    }
+
     /// Conservative passing value for one-click UI/agent repair (`98%` of closed `AtMost` or `95%`
-    /// of open `AtMost`, exact `size` for closed `AtLeast`, `105%` for open `AtLeast`), rounded to
-    /// micrometer (`0.001 mm`) resolution.
+    /// of open `AtMost`, exact `size` for closed `AtLeast`, `105%` for open `AtLeast`), rounded
+    /// directionally without any hardcoded minimum floor and verified by [`Self::is_satisfied_by`].
     pub fn suggested_repair_value(&self) -> Option<f64> {
         if !self.names_a_size() {
             return None;
         }
         let raw = match (self.bound, self.inclusive) {
-            (FitBound::AtMost, true) => (self.size * 0.98).max(1e-3),
-            (FitBound::AtMost, false) => (self.size * 0.95).max(1e-3),
+            (FitBound::AtMost, true) => self.size * 0.98,
+            (FitBound::AtMost, false) => self.size * 0.95,
             (FitBound::AtLeast, true) => self.size,
             (FitBound::AtLeast, false) => self.size * 1.05,
         };
-        if raw.is_finite() && raw > 0.0 {
-            Some((raw * 1000.0).floor().max(1.0) / 1000.0)
-        } else {
-            None
-        }
+        self.round_within_bound(raw)
     }
+}
+
+/// Cryptographic & topological binding anchoring a [`GeometryFailureReport`] to the exact
+/// document revision, feature parameter, and TNP references active when the error occurred.
+///
+/// Prevents stale UI/Web/Agent one-click repairs from mutating a feature whose document revision,
+/// parameter value, or persistent TNP references changed since diagnosis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepairProvenance {
+    /// SHA-256 content hash of the `PartDocument` when the failure was diagnosed.
+    pub doc_hash: crate::evidence::ContentHash,
+    /// Feature ID that produced the diagnostic.
+    pub feature_id: crate::FeatureId,
+    /// Parameter name targeted by the repair (e.g. `"radius_mm"`, `"distance_mm"`, `"thickness_mm"`).
+    pub parameter_name: String,
+    /// Original numeric parameter value at diagnosis time.
+    pub original_value: f64,
+    /// Sorted persistent TNP edge/face keys bound to `feature_id` at diagnosis time.
+    #[serde(default)]
+    pub tnp_ref_keys: Vec<String>,
 }
 
 /// Actionable remedy derived deterministically from an operation failure and optional [`GeometryFit`].
@@ -185,6 +268,9 @@ pub struct GeometryFailureReport {
     pub fit: Option<GeometryFit>,
     pub remedy: GeometryRemedy,
     pub summary_de: String,
+    /// Document hash, feature parameter, and TNP binding proving this repair matches the live model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<RepairProvenance>,
 }
 
 impl GeometryFailureReport {
@@ -223,6 +309,7 @@ impl GeometryFailureReport {
             fit,
             remedy: GeometryRemedy::Resize { fit },
             summary_de,
+            provenance: None,
         }
     }
 
@@ -320,6 +407,7 @@ impl GeometryFailureReport {
             fit: valid_fit,
             remedy,
             summary_de,
+            provenance: None,
         }
     }
 }

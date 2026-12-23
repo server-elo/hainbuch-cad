@@ -3,8 +3,8 @@
 
 use std::fmt;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Thread-safe cooperative cancellation handle shared between caller/UI and solver loops.
@@ -59,6 +59,77 @@ impl fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
+/// Jointly synchronized fuel accounting state `(spent, reserved)` guaranteeing linearizability
+/// across concurrent `consume_fuel`, `reserve_subtask_budget`, and `settle` calls with zero
+/// double-counting spikes or ARM64 StoreLoad reordering races.
+#[derive(Debug, Default)]
+pub struct FuelState {
+    inner: Mutex<(u64, u64)>,
+}
+
+impl FuelState {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new((0, 0)),
+        }
+    }
+
+    /// Sets `spent` directly (useful in saturation/overflow regression tests).
+    pub fn store(&self, spent: u64, _order: Ordering) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = spent;
+    }
+
+    pub fn load_spent(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    pub fn load_reserved(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    pub fn load_committed(&self) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.saturating_add(g.1)
+    }
+
+    fn consume_checked(&self, units: u64, limit: Option<u64>) -> Result<u64, JobError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next_spent = g.0.saturating_add(units);
+        let committed = next_spent.saturating_add(g.1);
+        g.0 = next_spent;
+        if let Some(lim) = limit {
+            if committed > lim {
+                return Err(JobError::OutOfFuel);
+            }
+        }
+        Ok(next_spent)
+    }
+
+    fn reserve_checked(&self, requested: u64, limit: Option<u64>) -> Result<(), JobError> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lim) = limit {
+            let Some(committed) = g.0.checked_add(g.1).and_then(|v| v.checked_add(requested))
+            else {
+                return Err(JobError::OutOfFuel);
+            };
+            if committed > lim {
+                return Err(JobError::OutOfFuel);
+            }
+        }
+        g.1 = g.1.saturating_add(requested);
+        Ok(())
+    }
+
+    fn settle_reservation(&self, actual_spent: u64, reserved_units: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Single atomic transition: release reservation & record actual spent simultaneously
+        // (zero transient double-counting spike `spent + reserved > limit`!).
+        g.1 = g.1.saturating_sub(reserved_units);
+        g.0 = g.0.saturating_add(actual_spent);
+    }
+}
+
 /// Shared execution context passed into solvers, meshers, and external subprocess runners.
 #[derive(Debug, Clone)]
 pub struct JobContext {
@@ -72,8 +143,8 @@ pub struct JobContext {
     pub memory_budget_bytes: Option<usize>,
     /// Optional deterministic work-unit ceiling (`fuel`) independent of CPU speed or wall-clock load.
     pub fuel_limit: Option<u64>,
-    /// Atomic counter of deterministic fuel units spent in this job.
-    pub fuel_spent: Arc<AtomicU64>,
+    /// Jointly synchronized `(fuel_spent, fuel_reserved)` state guaranteeing `spent + reserved <= limit`.
+    pub fuel_spent: Arc<FuelState>,
 }
 
 impl Default for JobContext {
@@ -91,7 +162,7 @@ impl JobContext {
             max_dofs: None,
             memory_budget_bytes: None,
             fuel_limit: None,
-            fuel_spent: Arc::new(AtomicU64::new(0)),
+            fuel_spent: Arc::new(FuelState::new()),
         }
     }
 
@@ -103,7 +174,7 @@ impl JobContext {
             max_dofs: None,
             memory_budget_bytes: None,
             fuel_limit: None,
-            fuel_spent: Arc::new(AtomicU64::new(0)),
+            fuel_spent: Arc::new(FuelState::new()),
         }
     }
 
@@ -116,11 +187,11 @@ impl JobContext {
             max_dofs: None,
             memory_budget_bytes: None,
             fuel_limit: Some(fuel_limit),
-            fuel_spent: Arc::new(AtomicU64::new(0)),
+            fuel_spent: Arc::new(FuelState::new()),
         }
     }
 
-    /// Returns a cloned context sharing cancellation, deadline, progress, and fuel counter
+    /// Returns a cloned context sharing cancellation, deadline, progress, and fuel accounting
     /// with an explicit deterministic `fuel_limit`.
     pub fn with_fuel(&self, fuel_limit: Option<u64>) -> Self {
         Self {
@@ -200,34 +271,17 @@ impl JobContext {
             }
         }
         if let Some(limit) = self.fuel_limit {
-            if self.fuel_spent.load(Ordering::Acquire) > limit {
+            if self.fuel_spent.load_committed() > limit {
                 return Err(JobError::OutOfFuel);
             }
         }
         Ok(())
     }
 
-    /// Consumes `units` of deterministic work fuel using overflow-safe saturating atomic update
-    /// and checks cancellation, deadline, and fuel limit.
-    ///
-    /// A job with `fuel_limit = Some(N)` stops deterministically with [`JobError::OutOfFuel`]
-    /// at the exact same work-unit count on every CPU architecture and CI environment; the stored
-    /// counter saturates at `u64::MAX` and can never wrap around.
+    /// Consumes `units` of deterministic work fuel atomically (overflow-safe saturation)
+    /// and checks cancellation, deadline, and global fuel limit (`fuel_spent + fuel_reserved`).
     #[inline]
     pub fn consume_fuel(&self, units: u64) -> Result<(), JobError> {
-        let mut cur = self.fuel_spent.load(Ordering::Acquire);
-        let total = loop {
-            let next = cur.saturating_add(units);
-            match self.fuel_spent.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => cur = actual,
-            }
-        };
         if self.cancellation.is_cancelled() {
             return Err(JobError::Cancelled);
         }
@@ -236,11 +290,7 @@ impl JobContext {
                 return Err(JobError::DeadlineExceeded);
             }
         }
-        if let Some(limit) = self.fuel_limit {
-            if total > limit {
-                return Err(JobError::OutOfFuel);
-            }
-        }
+        let _ = self.fuel_spent.consume_checked(units, self.fuel_limit)?;
         Ok(())
     }
 
@@ -248,8 +298,9 @@ impl JobContext {
     /// fuel counter (`fuel_spent = 0`) and explicit `subtask_fuel_limit`, while still sharing
     /// cooperative cancellation, deadline, and post-mesh resource ceilings with the parent.
     ///
-    /// Because sibling threads do not contend on a shared fuel counter, each subtask stops at a
-    /// 100% deterministic, thread-schedule-independent cutoff point across all platforms.
+    /// For strict upfront global budget enforcement across concurrent subtasks, prefer
+    /// [`Self::reserve_subtask_budget`], which atomically reserves `requested_limit` from this
+    /// parent's `fuel_limit` before work starts and refunds unused fuel upon settlement.
     pub fn subtask_budget(&self, subtask_fuel_limit: u64) -> Self {
         Self {
             cancellation: self.cancellation.clone(),
@@ -258,12 +309,32 @@ impl JobContext {
             max_dofs: self.max_dofs,
             memory_budget_bytes: self.memory_budget_bytes,
             fuel_limit: Some(subtask_fuel_limit),
-            fuel_spent: Arc::new(AtomicU64::new(0)),
+            fuel_spent: Arc::new(FuelState::new()),
         }
     }
 
+    /// Atomically reserves `requested_limit` fuel units from this parent's global `fuel_limit`
+    /// BEFORE launching a parallel subtask.
+    ///
+    /// Guarantees the strictly linearizable global invariant `fuel_spent + fuel_reserved <= fuel_limit`
+    /// at every instant with zero double-counting spikes on settlement or concurrent ARM64 access.
+    pub fn reserve_subtask_budget(
+        &self,
+        requested_limit: u64,
+    ) -> Result<ReservedSubtaskBudget, JobError> {
+        self.check()?;
+        self.fuel_spent
+            .reserve_checked(requested_limit, self.fuel_limit)?;
+        Ok(ReservedSubtaskBudget {
+            parent: self.clone(),
+            child: self.subtask_budget(requested_limit),
+            reserved_units: requested_limit,
+            settled: false,
+        })
+    }
+
     /// Deterministically merges a finished subtask's consumed fuel into this parent context in a
-    /// fixed caller-defined order (overflow-safe saturating atomic addition).
+    /// fixed caller-defined order (overflow-safe saturating addition).
     pub fn merge_subtask_fuel(&self, subtask: &JobContext) -> Result<(), JobError> {
         self.consume_fuel(subtask.fuel_spent())
     }
@@ -271,7 +342,13 @@ impl JobContext {
     /// Returns total deterministic work units consumed so far.
     #[inline]
     pub fn fuel_spent(&self) -> u64 {
-        self.fuel_spent.load(Ordering::Acquire)
+        self.fuel_spent.load_spent()
+    }
+
+    /// Returns total fuel units currently reserved upfront by active subtasks.
+    #[inline]
+    pub fn fuel_reserved(&self) -> u64 {
+        self.fuel_spent.load_reserved()
     }
 
     /// Updates progress fraction clamped to `[0.0, 1.0]`.
@@ -288,6 +365,58 @@ impl JobContext {
     /// Reads current progress fraction in `[0.0, 1.0]`.
     pub fn progress_fraction(&self) -> f32 {
         (self.progress.load(Ordering::Acquire).min(1000) as f32) / 1000.0
+    }
+}
+
+/// RAII handle for an upfront-reserved parallel subtask budget created by
+/// [`JobContext::reserve_subtask_budget`].
+///
+/// Guarantees that actual subtask work is accounted into the parent and any unused reserved
+/// fuel is refunded back to the parent's global budget atomically in a single critical section
+/// on [`Self::settle`] or `Drop` (zero double-counting spike).
+#[derive(Debug)]
+pub struct ReservedSubtaskBudget {
+    parent: JobContext,
+    child: JobContext,
+    reserved_units: u64,
+    settled: bool,
+}
+
+impl ReservedSubtaskBudget {
+    /// Returns the isolated deterministic [`JobContext`] to pass into the subtask worker.
+    #[inline]
+    pub fn context(&self) -> &JobContext {
+        &self.child
+    }
+
+    /// Returns the upfront reserved fuel ceiling granted to this subtask.
+    #[inline]
+    pub fn reserved_units(&self) -> u64 {
+        self.reserved_units
+    }
+
+    fn settle_inner(&mut self) -> u64 {
+        if self.settled {
+            return 0;
+        }
+        self.settled = true;
+        let actual_spent = self.child.fuel_spent().min(self.reserved_units);
+        self.parent
+            .fuel_spent
+            .settle_reservation(actual_spent, self.reserved_units);
+        actual_spent
+    }
+
+    /// Settles this subtask's actual consumed fuel into the parent, refunds any unused reserved
+    /// units, and returns the exact number of fuel units charged to the parent.
+    pub fn settle(mut self) -> u64 {
+        self.settle_inner()
+    }
+}
+
+impl Drop for ReservedSubtaskBudget {
+    fn drop(&mut self) {
+        let _ = self.settle_inner();
     }
 }
 

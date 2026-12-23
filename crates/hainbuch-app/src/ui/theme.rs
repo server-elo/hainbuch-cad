@@ -276,7 +276,8 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.window_stroke = Stroke::new(border_w, tk.border);
     visuals.extreme_bg_color = tk.surface_bg;
     visuals.faint_bg_color = tk.faint_bg;
-    visuals.override_text_color = Some(tk.text_primary);
+    // Do NOT set `override_text_color`: keep `selection.stroke` (WHITE on HAINBUCH_RED) and
+    // disabled widget dimming intact while `widgets.*.fg_stroke` applies `tk.text_primary`.
 
     visuals.selection.bg_fill = tk.accent_primary;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
@@ -313,6 +314,12 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.active.bg_stroke = Stroke::new(border_w, tk.accent_primary);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, tk.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(3);
+
+    visuals.widgets.open.bg_fill = tk.surface_bg;
+    visuals.widgets.open.weak_bg_fill = tk.faint_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(border_w, tk.accent_info);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, tk.text_primary);
+    visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
     style.visuals = visuals;
     ctx.set_style(style);

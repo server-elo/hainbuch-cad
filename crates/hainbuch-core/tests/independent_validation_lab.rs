@@ -4165,12 +4165,14 @@ fn val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_un
         },
     );
     let failed = doc.rebuild(0.25);
-    let fit = failed
+    let rep = failed
         .diagnostics
         .iter()
         .find(|d| d.feature_id == fid_chamfer)
         .and_then(|d| d.failure_report.as_ref())
-        .and_then(|r| r.fit)
+        .expect("oversized chamfer must emit GeometryFailureReport");
+    let fit = rep
+        .fit
         .expect("oversized chamfer must emit proven Fit bound");
 
     let (receipt, fixed) = execute_domain_command(
@@ -4178,6 +4180,7 @@ fn val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_un
         &DomainCommand::RepairFeatureGeometryFit {
             feature_id: fid_chamfer,
             fit,
+            provenance: rep.provenance.clone(),
         },
         &CommandExecutionOptions::default(),
     )
@@ -4189,4 +4192,424 @@ fn val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_un
         fixed.diagnostics
     );
     assert!(fixed.mass_props.volume_mm3 > 1_000.0);
+}
+
+/// Validation Lab 22 (v19.0.1): Bound-Safe Sub-Micron GeometryFit Rounding, Cryptographic/TNP
+/// RepairProvenance, Atomic Global Upfront Subtask Fuel Reservation, and Deep Audit Core Fixes
+///
+/// Proves independently:
+/// 1. `GeometryFit::suggested_repair_value()` never imposes a `0.001 mm` floor (so `AtMost(0.0008)`
+///    stays strictly `<= 0.0008`), rounds directionally (`AtLeast(1.0004)` stays `> 1.0004` / `>= 1.0004`),
+///    and satisfies `fit.is_satisfied_by(v)` at micro scales (`1e-6 mm`).
+/// 2. `RepairProvenance` rejects stale repairs after document mutation, supports `dry_run` preview,
+///    and enforces bound-conforming repairs across variable `Fillet`, `AsymmetricChamfer`, and `Shell` overrides.
+/// 3. `JobContext::reserve_subtask_budget` prevents global oversubscription across concurrent workers
+///    and atomically refunds unused fuel on `settle()` or RAII `Drop`.
+/// 4. Deep-audit core fail-closed gates: `SurfaceApproximationCertificate::certify(NaN)`,
+///    `ToleranceGrowthReport::evaluate(..., NaN)`, `verify_step_validation_properties(NaN)` +
+///    STEP `DATA;` inside string + UTF-8 + metre unit scaling, `check_surface_developability(NaN)`,
+///    inverted-cone `unfold_conical_frustum(0.0, r_top, h)`, and ISO 965-1 `"M10-6g LH"` / `"Tr20x4 LH"`
+///    + impossible negative minor diameter rejection (`M2x2-6g`).
+#[test]
+fn val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening() {
+    use hainbuch_core::certified_math::{
+        Ivl, SurfaceApproximationCertificate, ToleranceGrowthReport,
+    };
+    use hainbuch_core::command_engine::{
+        execute_domain_command, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::failure::{FitBound, FitMeasure, GeometryFit};
+    use hainbuch_core::job::{JobContext, JobError};
+    use hainbuch_core::mesh_fit::{
+        check_surface_developability, unfold_conical_frustum, DevelopabilityClass,
+    };
+    use hainbuch_core::step_validation::{
+        inject_step_validation_properties, verify_step_validation_properties, StepValidationStatus,
+        CAXIF_DEFAULT_REL_TOL,
+    };
+    use hainbuch_core::threads::{
+        compute_iso965_thread_limits, lookup_thread_spec, parse_iso965_thread_limits,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+    use std::sync::Arc;
+
+    // 1. Floor-free, direction-aware, post-condition-verified GeometryFit rounding
+    for fit in [
+        GeometryFit::closed(0.0008, FitMeasure::Radius, FitBound::AtMost, Some(1)),
+        GeometryFit::open(0.0008, FitMeasure::Radius, FitBound::AtMost, Some(1)),
+        GeometryFit::closed(1e-6, FitMeasure::WallThickness, FitBound::AtMost, Some(2)),
+        GeometryFit::closed(
+            1.0004,
+            FitMeasure::WallThickness,
+            FitBound::AtLeast,
+            Some(3),
+        ),
+        GeometryFit::open(
+            1.0004,
+            FitMeasure::WallThickness,
+            FitBound::AtLeast,
+            Some(3),
+        ),
+        GeometryFit::open(
+            0.0005,
+            FitMeasure::ChamferDistance,
+            FitBound::AtLeast,
+            Some(4),
+        ),
+    ] {
+        let v = fit
+            .suggested_repair_value()
+            .expect("valid positive GeometryFit must yield a repair value");
+        assert!(
+            v.is_finite() && v > 0.0 && fit.is_satisfied_by(v),
+            "suggested value {v:?} violated {fit:?}"
+        );
+    }
+    let sub_um_fit = GeometryFit::closed(0.0008, FitMeasure::Radius, FitBound::AtMost, None);
+    assert!(sub_um_fit.format_bound_de().contains("0.000800"));
+    let nano_fit = GeometryFit::closed(1e-6, FitMeasure::Radius, FitBound::AtMost, None);
+    assert!(
+        nano_fit.format_bound_de().contains("1.000e-6"),
+        "micro-scale bound must format in scientific notation, not 0.000000: {}",
+        nano_fit.format_bound_de()
+    );
+
+    // 2. Cryptographic/TNP RepairProvenance + variable Fillet + AsymmetricChamfer + Shell overrides
+    let mut doc = PartDocument::empty("Val22ProvenancePart");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+    let sk_id = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let base = doc.rebuild(0.25);
+    let eid = base.mesh.edges[0].id;
+    let var_fillet_fid = doc.push_feature(
+        "OversizedVarFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![eid],
+            edge_signatures: Vec::new(),
+            radius_mm: 25.0,
+            radius_end_mm: Some(22.0),
+        },
+    );
+    let fail = doc.rebuild(0.25);
+    let rep = fail
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == var_fillet_fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("oversized variable fillet must emit GeometryFailureReport");
+    let fit = rep.fit.expect("proven fit bound");
+    let stale_prov = rep
+        .provenance
+        .clone()
+        .expect("rebuild must stamp RepairProvenance onto failure_report");
+    assert_eq!(stale_prov.feature_id, var_fillet_fid);
+    assert_eq!(stale_prov.parameter_name, "radius_mm");
+    assert!((stale_prov.original_value - 25.0).abs() < 1e-9);
+
+    // Mutate document -> stale provenance MUST be rejected
+    doc.name = "Val22ProvenancePart_Modified".into();
+    let stale_res = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: var_fillet_fid,
+            fit,
+            provenance: Some(stale_prov),
+        },
+        &CommandExecutionOptions::default(),
+    );
+    assert!(
+        stale_res.is_err(),
+        "stale RepairProvenance must be rejected after document revision changed"
+    );
+
+    // Fresh provenance -> dry_run succeeds without mutation, then commit fixes BOTH radius_mm & radius_end_mm
+    let fail2 = doc.rebuild(0.25);
+    let rep2 = fail2
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == var_fillet_fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("fresh failure report");
+    let fit2 = rep2.fit.expect("fresh fit");
+    let fresh_prov = rep2.provenance.clone().expect("fresh provenance");
+    let (dry_rec, _) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: var_fillet_fid,
+            fit: fit2,
+            provenance: Some(fresh_prov.clone()),
+        },
+        &CommandExecutionOptions {
+            dry_run: true,
+            ..CommandExecutionOptions::default()
+        },
+    )
+    .expect("dry-run repair with fresh provenance must succeed");
+    assert!(dry_rec.dry_run && !dry_rec.committed);
+    if let FeatureKind::Fillet { radius_mm, .. } = &doc.feature(var_fillet_fid).unwrap().kind {
+        assert!(
+            (*radius_mm - 25.0).abs() < 1e-9,
+            "dry-run must not mutate document"
+        );
+    }
+
+    let (commit_rec, fixed) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: var_fillet_fid,
+            fit: fit2,
+            provenance: Some(fresh_prov),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("verified repair must commit cleanly");
+    assert!(commit_rec.committed && fixed.diagnostics.is_empty());
+    if let FeatureKind::Fillet {
+        radius_mm,
+        radius_end_mm,
+        ..
+    } = &doc.feature(var_fillet_fid).unwrap().kind
+    {
+        assert!(fit2.is_satisfied_by(*radius_mm));
+        assert!(fit2.is_satisfied_by(radius_end_mm.expect("radius_end_mm preserved")));
+    }
+
+    // Sub-micron AsymmetricChamfer & Shell override repair without 1e-3 floor
+    let mut micro_doc = PartDocument::empty("MicroBoundDoc");
+    let asym_fid = micro_doc.push_feature(
+        "AsymChamfer",
+        FeatureKind::AsymmetricChamfer {
+            edge_ids: vec![1],
+            edge_signatures: Vec::new(),
+            dist1_mm: 20.0,
+            dist2_mm: 10.0,
+        },
+    );
+    let sh_fid = micro_doc.push_feature(
+        "MultiShell",
+        FeatureKind::Shell {
+            remove_face_ids: vec![1],
+            face_signatures: Vec::new(),
+            thickness_mm: 12.0,
+            face_thickness_overrides: vec![(2, 9.0), (3, 0.0002)],
+        },
+    );
+    let micro_ch_fit =
+        GeometryFit::closed(0.0008, FitMeasure::ChamferDistance, FitBound::AtMost, None);
+    micro_doc
+        .apply_geometry_fit_repair(asym_fid, &micro_ch_fit)
+        .expect("micro asymmetric chamfer repair");
+    if let FeatureKind::AsymmetricChamfer {
+        dist1_mm, dist2_mm, ..
+    } = &micro_doc.feature(asym_fid).unwrap().kind
+    {
+        assert!(micro_ch_fit.is_satisfied_by(*dist1_mm) && *dist1_mm <= 0.0008);
+        assert!(micro_ch_fit.is_satisfied_by(*dist2_mm) && *dist2_mm <= 0.0008);
+        assert!(*dist2_mm < *dist1_mm, "asymmetric ratio must be preserved");
+    }
+    let micro_sh_fit =
+        GeometryFit::closed(0.0008, FitMeasure::WallThickness, FitBound::AtMost, None);
+    micro_doc
+        .apply_geometry_fit_repair(sh_fid, &micro_sh_fit)
+        .expect("micro shell repair");
+    if let FeatureKind::Shell {
+        thickness_mm,
+        face_thickness_overrides,
+        ..
+    } = &micro_doc.feature(sh_fid).unwrap().kind
+    {
+        assert!(micro_sh_fit.is_satisfied_by(*thickness_mm) && *thickness_mm <= 0.0008);
+        assert!(micro_sh_fit.is_satisfied_by(face_thickness_overrides[0].1));
+        assert!(
+            (face_thickness_overrides[1].1 - 0.0002).abs() < 1e-12,
+            "already-compliant override must stay untouched"
+        );
+    }
+
+    // Variable fillet with already-compliant start radius preserves start radius and fixes end radius
+    let var_ok_start = micro_doc.push_feature(
+        "VarFilletOkStart",
+        FeatureKind::Fillet {
+            edge_ids: vec![1],
+            edge_signatures: Vec::new(),
+            radius_mm: 2.0,
+            radius_end_mm: Some(25.0),
+        },
+    );
+    let r8_fit = GeometryFit::closed(8.0, FitMeasure::Radius, FitBound::AtMost, None);
+    micro_doc
+        .apply_geometry_fit_repair(var_ok_start, &r8_fit)
+        .expect("variable fillet end-only repair");
+    if let FeatureKind::Fillet {
+        radius_mm,
+        radius_end_mm,
+        ..
+    } = &micro_doc.feature(var_ok_start).unwrap().kind
+    {
+        assert!(
+            (*radius_mm - 2.0).abs() < 1e-12,
+            "already-compliant start radius must stay untouched, got {radius_mm}"
+        );
+        let r2 = radius_end_mm.expect("radius_end_mm");
+        assert!(
+            r8_fit.is_satisfied_by(r2),
+            "end radius {r2} must fit <= 8.0"
+        );
+    }
+
+    // Equation-driven parameter binding must be rejected explicitly (never silently overwritten on rebuild)
+    micro_doc
+        .parameter_bindings
+        .push(hainbuch_core::ParameterBinding {
+            feature_id: var_ok_start,
+            field: "radius_mm".into(),
+            expr: "R_GLOBAL".into(),
+        });
+    let eq_err = micro_doc.apply_geometry_fit_repair(var_ok_start, &r8_fit);
+    assert!(
+        eq_err.is_err(),
+        "equation-driven feature repair must be rejected with clear guidance"
+    );
+
+    // 3. Atomic upfront global fuel reservation across concurrent threads & RAII refund
+    let parent = Arc::new(JobContext::with_fuel_limit(100));
+    {
+        let b1 = parent.reserve_subtask_budget(60).expect("reserve 60");
+        let b2 = parent.reserve_subtask_budget(40).expect("reserve 40");
+        assert_eq!(parent.fuel_reserved(), 100);
+        assert_eq!(
+            parent.reserve_subtask_budget(1).err(),
+            Some(JobError::OutOfFuel)
+        );
+        b1.context().consume_fuel(10).expect("spend 10");
+        b1.settle();
+        assert_eq!(parent.fuel_spent(), 10);
+        assert_eq!(parent.fuel_reserved(), 40);
+        b2.context().consume_fuel(15).expect("spend 15");
+        // b2 drops here -> RAII settles 15 spent and refunds 25 unused!
+    }
+    assert_eq!(parent.fuel_spent(), 25);
+    assert_eq!(parent.fuel_reserved(), 0);
+    assert_eq!(
+        parent.reserve_subtask_budget(76).err(),
+        Some(JobError::OutOfFuel)
+    );
+    let b3 = parent
+        .reserve_subtask_budget(75)
+        .expect("exact remaining 75");
+    drop(b3);
+    assert_eq!(parent.fuel_reserved(), 0);
+
+    let conc_parent = Arc::new(JobContext::with_fuel_limit(100));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let p = Arc::clone(&conc_parent);
+        handles.push(std::thread::spawn(move || {
+            if let Ok(budget) = p.reserve_subtask_budget(20) {
+                for _ in 0..12 {
+                    let _ = budget.context().consume_fuel(1);
+                }
+                budget.settle();
+                1usize
+            } else {
+                0usize
+            }
+        }));
+    }
+    let _admitted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(conc_parent.fuel_reserved(), 0);
+    assert!(
+        conc_parent.fuel_spent() <= 100,
+        "global fuel ceiling must never be oversubscribed: spent={}",
+        conc_parent.fuel_spent()
+    );
+
+    // 4. Deep-audit core fail-closed & unit/parsing gates
+    // 4a. certified_math NaN & negative fail-closed
+    let cert_nan = SurfaceApproximationCertificate::certify(f64::NAN, 1e-6, 1e-3, None);
+    assert!(!cert_nan.certificate_proved && !cert_nan.certified_max_error_mm.is_finite());
+    let cert_neg = SurfaceApproximationCertificate::certify(-1.0, 1e-6, 1e-3, None);
+    assert!(!cert_neg.certificate_proved && !cert_neg.certified_max_error_mm.is_finite());
+    assert!(Ivl::WHOLE.contains_zero());
+    let tg_nan = ToleranceGrowthReport::evaluate(1e-4, 1e-4, f64::NAN);
+    assert!(!tg_nan.within_certified_bound);
+
+    // 4b. step_validation NaN fail-closed + DATA; inside string + UTF-8 + SI metre scaling
+    let metre_step = "ISO-10303-21;\n\
+HEADER;\n\
+FILE_DESCRIPTION(('Spannfutter Ø65 Größe — Note: DATA; ENDSEC;'),'2;1');\n\
+FILE_NAME('groesse.stp','2026-12-23',(''),(''),'','','');\n\
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n\
+ENDSEC;\n\
+DATA;\n\
+#1=PRODUCT_DEFINITION_SHAPE('d','d',#2);\n\
+#10=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n\
+#11=(NAMED_UNIT(*)SI_UNIT($,.SQUARE_METRE.)AREA_UNIT());\n\
+#12=(NAMED_UNIT(*)SI_UNIT($,.CUBIC_METRE.)VOLUME_UNIT());\n\
+#20=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#10,#11,#12))REPRESENTATION_CONTEXT('c','3D'));\n\
+ENDSEC;\n\
+END-ISO-10303-21;\n";
+    let injected = inject_step_validation_properties(
+        metre_step,
+        1_000_000.0, // 1e6 mm^3 = 0.001 m^3
+        60_000.0,    // 6e4 mm^2 = 0.06 m^2
+        [50.0, 25.0, 10.0],
+    )
+    .expect("inject into metre UTF-8 STEP with DATA; in header string");
+    assert!(injected.contains("Spannfutter Ø65 Größe"));
+    let gvp_ok = verify_step_validation_properties(
+        &injected,
+        1_000_000.0,
+        60_000.0,
+        [50.0, 25.0, 10.0],
+        100.0,
+        CAXIF_DEFAULT_REL_TOL,
+    );
+    assert_eq!(gvp_ok.status, StepValidationStatus::Verified, "{gvp_ok:?}");
+    let gvp_nan = verify_step_validation_properties(
+        &injected,
+        f64::NAN,
+        60_000.0,
+        [50.0, 25.0, 10.0],
+        100.0,
+        CAXIF_DEFAULT_REL_TOL,
+    );
+    assert_eq!(gvp_nan.status, StepValidationStatus::Discrepancy);
+
+    // 4c. mesh_fit NaN developability fail-closed & inverted full cone unfolding
+    assert_eq!(
+        check_surface_developability(0.0, 0.0, f64::NAN, 1e-6).class,
+        DevelopabilityClass::NotDevelopable
+    );
+    let inv_cone = unfold_conical_frustum(0.0, 20.0, 30.0).expect("inverted full cone");
+    let exp_area = std::f64::consts::PI * 20.0 * 20.0_f64.hypot(30.0);
+    assert!((inv_cone.flat_area_mm2 - exp_area).abs() < 1e-6);
+
+    // 4d. threads.rs LH/space-separated ISO 965-1, DIN 103 LH, and impossible M2x2 rejection
+    assert!(parse_iso965_thread_limits("M10-6g LH").is_ok());
+    assert!(parse_iso965_thread_limits("M 10 x 1.5 - 6g LH").is_ok());
+    assert!(lookup_thread_spec("Tr20x4 LH").is_some());
+    assert!(compute_iso965_thread_limits(
+        2.0,
+        2.0,
+        hainbuch_core::threads::Iso965ToleranceClass::parse("6g").expect("6g")
+    )
+    .is_err());
 }

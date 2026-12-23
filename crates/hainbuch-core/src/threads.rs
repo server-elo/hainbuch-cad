@@ -883,14 +883,27 @@ pub fn lookup_extended_thread_spec(designation: &str) -> Option<&'static IsoThre
     if norm.is_empty() {
         return None;
     }
-    // Strip optional trailing DIN 103 / ASME class tokens (e.g. "-7E", "-7H", "-2A", "-2B", "-LH")
-    for suffix in [
-        "-LH", "-RH", "-7E", "-7H", "-8E", "-8H", "-2A", "-2B", "-3A", "-3B",
-    ] {
-        if let Some(stripped) = norm.strip_suffix(suffix) {
-            if !stripped.is_empty() {
-                norm = stripped.to_string();
+    // Iteratively strip trailing DIN 103 / ASME class and handedness tokens in any order
+    // (handles e.g. "Tr20x4 LH", "Tr20x4-LH-7H", "Tr20x4-7e-LH")
+    loop {
+        let mut changed = false;
+        for suffix in [
+            "-LH", "-RH", "-7E", "-7H", "-8E", "-8H", "-2A", "-2B", "-3A", "-3B", "LH", "RH",
+        ] {
+            if let Some(stripped) = norm.strip_suffix(suffix) {
+                let candidate = stripped.trim_end_matches('-');
+                if !candidate.is_empty()
+                    && (suffix.starts_with('-')
+                        || candidate.as_bytes().last().is_some_and(u8::is_ascii_digit))
+                {
+                    norm = candidate.to_string();
+                    changed = true;
+                    break;
+                }
             }
+        }
+        if !changed {
+            break;
         }
     }
     for spec in EXTENDED_THREAD_SPECS {
@@ -2451,10 +2464,10 @@ pub fn recognize_threads_from_mesh(
                 return false;
             }
             match f.surface_type {
-                SurfaceKind::Cone => {
-                    // Coaxial lead-in chamfer cone at shaft end (supports arbitrary inclined axes)
-                    let fnrm = v3_normalize(to_f64_3(f.normal)).unwrap_or(g.axis_dir);
-                    v3_dot(fnrm, g.axis_dir).abs() > 0.5 || centroid_coaxial || axis_orig_coaxial
+                SurfaceKind::Cone if !f.is_internal => {
+                    // External coaxial lead-in chamfer cone at shaft end (never internal bore countersink)
+                    let fnrm = v3_normalize(to_f64_3(f.normal)).unwrap_or([0.0, 0.0, 0.0]);
+                    v3_dot(fnrm, g.axis_dir).abs() > 0.5
                 }
                 SurfaceKind::Cylinder if !f.is_internal => {
                     // Coaxial DIN 76 thread undercut groove (smaller diameter neck beside shaft end)
@@ -2883,6 +2896,18 @@ pub fn compute_iso965_thread_limits(
             }
         };
 
+    if !minor_min.is_finite()
+        || !pitch_min.is_finite()
+        || !major_min.is_finite()
+        || minor_min <= 0.0
+        || pitch_min <= minor_min
+        || major_min <= pitch_min
+    {
+        return Err(format!(
+            "Physikalisch unzulaessiges ISO-965-1-Gewindeprofil (d={nominal_dia_mm} mm, P={pitch_mm} mm -> Kerndurchmesser {minor_min:.3} mm <= 0)"
+        ));
+    }
+
     let class_code = class.code();
     let desig = format!("M{nominal_dia_mm}x{pitch_mm}-{class_code}");
     Ok(Iso965ThreadLimits {
@@ -2913,26 +2938,48 @@ pub fn parse_iso965_thread_limits(designation: &str) -> Result<Iso965ThreadLimit
         return Err("Leere Gewindebezeichnung".into());
     }
     // Preserve case for ISO 965-1 position letter (H/G internal vs e/f/g/h external)!
-    let cleaned = raw
-        .replace(['×', '*'], "x")
-        .replace(',', ".")
-        .replace([' ', '\t'], "");
-    // Split on '-' to locate the ISO 965-1 tolerance class token (skip LH/RH handedness tokens)
-    let mut parts: Vec<&str> = cleaned.split('-').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
+    // Split on '-' first so spaces inside "M 10 x 1.5" don't break base parsing, while
+    // space-separated handedness ("M10-6g LH") or no-hyphen forms ("M10 6g LH") still parse cleanly.
+    let cleaned = raw.replace(['×', '*'], "x").replace(',', ".");
+    let mut base_tokens: Vec<String> = Vec::new();
+    let mut class_opt: Option<Iso965ToleranceClass> = None;
+    let hyphen_parts: Vec<&str> = cleaned
+        .split('-')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if hyphen_parts.is_empty() {
         return Err(format!("Ungueltige Gewindebezeichnung '{raw}'"));
     }
-    let base_part = parts.remove(0);
-    let mut class_opt: Option<Iso965ToleranceClass> = None;
-    for tok in parts {
-        if tok.eq_ignore_ascii_case("LH") || tok.eq_ignore_ascii_case("RH") {
-            continue;
-        }
-        if let Some(cls) = Iso965ToleranceClass::parse(tok) {
-            class_opt = Some(cls);
-            break;
+    for (idx, seg) in hyphen_parts.iter().enumerate() {
+        if idx == 0 {
+            for w in seg.split_whitespace() {
+                if w.eq_ignore_ascii_case("LH") || w.eq_ignore_ascii_case("RH") {
+                    continue;
+                }
+                if class_opt.is_none()
+                    && !base_tokens.is_empty()
+                    && Iso965ToleranceClass::parse(w).is_some()
+                {
+                    class_opt = Iso965ToleranceClass::parse(w);
+                    continue;
+                }
+                base_tokens.push(w.to_string());
+            }
+        } else {
+            for w in seg.split_whitespace() {
+                if w.eq_ignore_ascii_case("LH") || w.eq_ignore_ascii_case("RH") {
+                    continue;
+                }
+                if class_opt.is_none() {
+                    if let Some(cls) = Iso965ToleranceClass::parse(w) {
+                        class_opt = Some(cls);
+                    }
+                }
+            }
         }
     }
+    let base_part = base_tokens.concat();
     let class = class_opt.ok_or_else(|| {
         format!("Keine gueltige ISO 965-1 Toleranzklasse (z. B. -6g, -6H, -4h) in '{raw}' gefunden")
     })?;

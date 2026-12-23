@@ -4798,17 +4798,30 @@ impl HainbuchCadApp {
                 };
 
                 if let Some((gizmo_kind, spec)) = gizmo_spec {
-                    if let Some(delta_mm) =
-                        draw_drag_gizmo(ui, rect, view_proj, &spec, "cad_active_gizmo_v3")
-                    {
+                    let gizmo_id = format!(
+                        "cad_active_gizmo_v4_{gizmo_kind}_{}",
+                        self.pending_cmd
+                            .as_ref()
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("section")
+                    );
+                    if let Some(edit) = draw_drag_gizmo(ui, rect, view_proj, &spec, &gizmo_id) {
+                        let delta_mm = edit.delta_mm;
+                        let snap_or_exact = |val: f64, step: f64| -> f64 {
+                            if edit.exact_typed {
+                                val
+                            } else {
+                                (val / step).round() * step
+                            }
+                        };
                         match gizmo_kind {
                             0 => {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     match &mut cmd.kind {
                                         FeatureKind::ExtrudeBoss { depth_mm, .. }
                                         | FeatureKind::ExtrudeCut { depth_mm, .. } => {
-                                            *depth_mm = ((*depth_mm + delta_mm) * 2.0).round() * 0.5;
-                                            *depth_mm = depth_mm.clamp(0.5, 2000.0);
+                                            *depth_mm = snap_or_exact(*depth_mm + delta_mm, 0.5)
+                                                .clamp(0.5, 2000.0);
                                             cmd.preview_dirty = true;
                                         }
                                         _ => {}
@@ -4823,14 +4836,16 @@ impl HainbuchCadApp {
                                     {
                                         match definition {
                                             Some(RefPlaneDef::OffsetAngle { offset_mm, .. }) => {
-                                                *offset_mm = ((*offset_mm + delta_mm) * 2.0).round() * 0.5;
-                                                *offset_mm = offset_mm.clamp(-2000.0, 2000.0);
+                                                *offset_mm =
+                                                    snap_or_exact(*offset_mm + delta_mm, 0.5)
+                                                        .clamp(-2000.0, 2000.0);
                                                 plane.offset_mm = *offset_mm;
                                                 cmd.preview_dirty = true;
                                             }
                                             Some(RefPlaneDef::ParallelToFace { offset_mm, .. }) => {
-                                                *offset_mm = ((*offset_mm + delta_mm) * 2.0).round() * 0.5;
-                                                *offset_mm = offset_mm.clamp(-2000.0, 2000.0);
+                                                *offset_mm =
+                                                    snap_or_exact(*offset_mm + delta_mm, 0.5)
+                                                        .clamp(-2000.0, 2000.0);
                                                 cmd.preview_dirty = true;
                                             }
                                             _ => {}
@@ -4854,9 +4869,8 @@ impl HainbuchCadApp {
                             4 => {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
-                                        *radius_mm =
-                                            ((*radius_mm + delta_mm) * 10.0).round() * 0.1;
-                                        *radius_mm = radius_mm.clamp(0.1, 250.0);
+                                        *radius_mm = snap_or_exact(*radius_mm + delta_mm, 0.1)
+                                            .clamp(0.01, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4865,9 +4879,8 @@ impl HainbuchCadApp {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::Chamfer { distance_mm, .. } = &mut cmd.kind
                                     {
-                                        *distance_mm =
-                                            ((*distance_mm + delta_mm) * 10.0).round() * 0.1;
-                                        *distance_mm = distance_mm.clamp(0.1, 250.0);
+                                        *distance_mm = snap_or_exact(*distance_mm + delta_mm, 0.1)
+                                            .clamp(0.01, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4877,8 +4890,8 @@ impl HainbuchCadApp {
                                     if let FeatureKind::AsymmetricChamfer { dist1_mm, .. } =
                                         &mut cmd.kind
                                     {
-                                        *dist1_mm = ((*dist1_mm + delta_mm) * 10.0).round() * 0.1;
-                                        *dist1_mm = dist1_mm.clamp(0.1, 250.0);
+                                        *dist1_mm = snap_or_exact(*dist1_mm + delta_mm, 0.1)
+                                            .clamp(0.01, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4887,8 +4900,8 @@ impl HainbuchCadApp {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::Shell { thickness_mm, .. } = &mut cmd.kind {
                                         *thickness_mm =
-                                            ((*thickness_mm + delta_mm) * 10.0).round() * 0.1;
-                                        *thickness_mm = thickness_mm.clamp(0.2, 250.0);
+                                            snap_or_exact(*thickness_mm + delta_mm, 0.1)
+                                                .clamp(0.05, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4897,143 +4910,7 @@ impl HainbuchCadApp {
                         }
                     }
                 } else if !picking_plane_mode && self.tool == ViewportTool::Select {
-                    // Async 3D preview computing pill with instant 1-click Cancel (non-blocking 60 FPS UI)
-                let preview_busy = self
-                    .pending_cmd
-                    .as_ref()
-                    .is_some_and(PendingFeatureCmd::is_preview_computing);
-                if preview_busy {
-                    let mut cancel_preview_clicked = false;
-                    egui::Area::new(egui::Id::new("async_preview_busy_pill"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(egui::pos2(rect.center().x - 115.0, rect.top() + 44.0))
-                        .constrain_to(rect)
-                        .show(ui.ctx(), |ui| {
-                            egui::Frame::new()
-                                .fill(tk_vp.info_bg)
-                                .stroke(Stroke::new(1.2_f32, tk_vp.accent_info))
-                                .corner_radius(5.0)
-                                .inner_margin(egui::Margin::symmetric(8, 4))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            egui::RichText::new("3D-Vorschau rechnet...")
-                                                .small()
-                                                .strong()
-                                                .color(tk_vp.text_primary),
-                                        );
-                                        if ui.small_button("Abbrechen").clicked() {
-                                            cancel_preview_clicked = true;
-                                        }
-                                    });
-                                });
-                        });
-                    if cancel_preview_clicked {
-                        if let Some(ref mut cmd) = self.pending_cmd {
-                            cmd.cancel_preview();
-                        }
-                        self.status_toast = "3D-Vorschau abgebrochen".into();
-                    }
-                }
-
-                // Visual 3D On-Canvas Error Recovery Callout (anchored directly to failing edge/face)
-                let active_callout: Option<(
-                    Option<FeatureId>,
-                    hainbuch_core::failure::GeometryFit,
-                    ViewportErrorCallout,
-                )> = if let Some(ref cmd) = self.pending_cmd {
-                    cmd.preview_failure_report.as_ref().and_then(|rep| {
-                        let fit = rep.fit?;
-                        let anchor = self.anchor_for_geometry_fit(&fit)?;
-                        let repair_button_label = fit.suggested_repair_value().map(|v| {
-                            format!("Uebernehmen ({v:.2} {})", fit.measure.unit())
-                        });
-                        Some((
-                            None,
-                            fit,
-                            ViewportErrorCallout {
-                                anchor_world: anchor,
-                                title: format!("Geometrie-Grenze: {}", rep.code.call),
-                                detail: fit.format_bound_de(),
-                                repair_button_label,
-                            },
-                        ))
-                    })
-                } else if let Some(sel_fid) = self.tree_state.selected_feature {
-                    self.ctrl
-                        .diagnostics
-                        .iter()
-                        .find(|d| d.feature_id == sel_fid && d.failure_report.is_some())
-                        .and_then(|d| {
-                            let rep = d.failure_report.as_ref()?;
-                            let fit = rep.fit?;
-                            let anchor = self.anchor_for_geometry_fit(&fit)?;
-                            let repair_button_label = fit.suggested_repair_value().map(|v| {
-                                format!("Uebernehmen ({v:.2} {})", fit.measure.unit())
-                            });
-                            Some((
-                                Some(sel_fid),
-                                fit,
-                                ViewportErrorCallout {
-                                    anchor_world: anchor,
-                                    title: format!("Feature #{sel_fid}: Geometrie-Grenze"),
-                                    detail: fit.format_bound_de(),
-                                    repair_button_label,
-                                },
-                            ))
-                        })
-                } else {
-                    None
-                };
-                if let Some((target_fid_opt, fit, callout)) = active_callout {
-                    if draw_viewport_error_callout(
-                        ui,
-                        rect,
-                        view_proj,
-                        &callout,
-                        "cad_3d_error_callout_v19",
-                    ) {
-                        if let Some(target_fid) = target_fid_opt {
-                            let cmd = hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
-                                feature_id: target_fid,
-                                fit,
-                            };
-                            match self.ctrl.apply_domain_command(
-                                &cmd,
-                                &hainbuch_core::command_engine::CommandExecutionOptions::default(),
-                            ) {
-                                Ok(receipt) => {
-                                    self.status_toast =
-                                        format!("On-Canvas repariert: {}", receipt.command_summary);
-                                }
-                                Err(err) => {
-                                    self.status_toast = format!("Reparatur fehlgeschlagen: {err}");
-                                }
-                            }
-                        } else if let Some(ref mut cmd) = self.pending_cmd {
-                            if let Some(v) = fit.suggested_repair_value() {
-                                match &mut cmd.kind {
-                                    FeatureKind::Fillet { radius_mm, .. } => *radius_mm = v,
-                                    FeatureKind::Chamfer { distance_mm, .. } => *distance_mm = v,
-                                    FeatureKind::AsymmetricChamfer { dist1_mm, dist2_mm, .. } => {
-                                        *dist1_mm = v;
-                                        *dist2_mm = v;
-                                    }
-                                    FeatureKind::Shell { thickness_mm, .. } => *thickness_mm = v,
-                                    _ => {}
-                                }
-                                cmd.preview_dirty = true;
-                                self.status_toast = format!(
-                                    "Vorschau-Wert angepasst: {v:.2} {}",
-                                    fit.measure.unit()
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // Direct-3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
+                    // Direct-3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
                     let triad_target: Option<(u8, Option<FeatureId>, TriadGizmoSpec)> =
                         if let Some(ref cmd) = self.pending_cmd {
                             if let FeatureKind::RefPoint { position } = cmd.kind {
@@ -5160,6 +5037,153 @@ impl HainbuchCadApp {
                                         gizmo_unit.format_length(d.z as f64),
                                         gizmo_unit.format_length(delta.snap_step_mm)
                                     );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Async 3D preview computing pill (rendered regardless of active drag gizmo or tool)
+                let preview_busy = self
+                    .pending_cmd
+                    .as_ref()
+                    .is_some_and(PendingFeatureCmd::is_preview_computing);
+                if preview_busy {
+                    let mut cancel_preview_clicked = false;
+                    egui::Area::new(egui::Id::new("async_preview_busy_pill"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(rect.center().x - 115.0, rect.top() + 44.0))
+                        .constrain_to(rect)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::new()
+                                .fill(tk_vp.info_bg)
+                                .stroke(Stroke::new(1.2_f32, tk_vp.accent_info))
+                                .corner_radius(5.0)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new("3D-Vorschau rechnet...")
+                                                .small()
+                                                .strong()
+                                                .color(tk_vp.text_primary),
+                                        );
+                                        if ui.small_button("Abbrechen").clicked() {
+                                            cancel_preview_clicked = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if cancel_preview_clicked {
+                        if let Some(ref mut cmd) = self.pending_cmd {
+                            cmd.cancel_preview();
+                        }
+                        self.status_toast = "3D-Vorschau abgebrochen".into();
+                    }
+                }
+
+                // Visual 3D On-Canvas Error Recovery Callout (anchored directly to failing edge/face;
+                // rendered outside the gizmo_spec/Select branch so it stays visible during live edits)
+                let active_callout: Option<(
+                    Option<FeatureId>,
+                    hainbuch_core::failure::GeometryFit,
+                    Option<hainbuch_core::failure::RepairProvenance>,
+                    ViewportErrorCallout,
+                )> = if let Some(ref cmd) = self.pending_cmd {
+                    cmd.preview_failure_report.as_ref().and_then(|rep| {
+                        let fit = rep.fit?;
+                        let anchor = self.anchor_for_geometry_fit(&fit)?;
+                        let repair_button_label = fit.suggested_repair_value().map(|v| {
+                            format!(
+                                "Uebernehmen ({} {})",
+                                hainbuch_core::failure::GeometryFit::format_size_value(v),
+                                fit.measure.unit()
+                            )
+                        });
+                        Some((
+                            None,
+                            fit,
+                            rep.provenance.clone(),
+                            ViewportErrorCallout {
+                                anchor_world: anchor,
+                                title: format!("Geometrie-Grenze: {}", rep.code.call),
+                                detail: fit.format_bound_de(),
+                                repair_button_label,
+                            },
+                        ))
+                    })
+                } else if let Some(sel_fid) = self.tree_state.selected_feature {
+                    self.ctrl
+                        .diagnostics
+                        .iter()
+                        .find(|d| d.feature_id == sel_fid && d.failure_report.is_some())
+                        .and_then(|d| {
+                            let rep = d.failure_report.as_ref()?;
+                            let fit = rep.fit?;
+                            let anchor = self.anchor_for_geometry_fit(&fit)?;
+                            let repair_button_label = fit.suggested_repair_value().map(|v| {
+                                format!(
+                                    "Uebernehmen ({} {})",
+                                    hainbuch_core::failure::GeometryFit::format_size_value(v),
+                                    fit.measure.unit()
+                                )
+                            });
+                            Some((
+                                Some(sel_fid),
+                                fit,
+                                rep.provenance.clone(),
+                                ViewportErrorCallout {
+                                    anchor_world: anchor,
+                                    title: format!("Feature #{sel_fid}: Geometrie-Grenze"),
+                                    detail: fit.format_bound_de(),
+                                    repair_button_label,
+                                },
+                            ))
+                        })
+                } else {
+                    None
+                };
+                if let Some((target_fid_opt, fit, provenance, callout)) = active_callout {
+                    if draw_viewport_error_callout(
+                        ui,
+                        rect,
+                        view_proj,
+                        &callout,
+                        "cad_3d_error_callout_v19",
+                    ) {
+                        if let Some(target_fid) = target_fid_opt {
+                            let cmd = hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                                feature_id: target_fid,
+                                fit,
+                                provenance,
+                            };
+                            match self.ctrl.apply_domain_command(
+                                &cmd,
+                                &hainbuch_core::command_engine::CommandExecutionOptions::default(),
+                            ) {
+                                Ok(receipt) => {
+                                    self.status_toast =
+                                        format!("On-Canvas repariert: {}", receipt.command_summary);
+                                }
+                                Err(err) => {
+                                    self.status_toast = format!("Reparatur fehlgeschlagen: {err}");
+                                }
+                            }
+                        } else if let Some(ref mut cmd) = self.pending_cmd {
+                            let preview_label = cmd.name.clone();
+                            match PartDocument::apply_geometry_fit_to_kind(
+                                &mut cmd.kind,
+                                &preview_label,
+                                &fit,
+                            ) {
+                                Ok(summary) => {
+                                    cmd.preview_dirty = true;
+                                    self.status_toast = format!("Vorschau angepasst: {summary}");
+                                }
+                                Err(err) => {
+                                    self.status_toast =
+                                        format!("Vorschau-Anpassung abgelehnt: {err}");
                                 }
                             }
                         }
@@ -6493,6 +6517,13 @@ impl HainbuchCadApp {
         match target {
             CommandTarget::Ribbon(act) => self.handle_ribbon_action(ctx, act),
             CommandTarget::SwitchCenter(mode) => {
+                // Commit/close any active 2D sketch transaction cleanly before switching workspaces via Ctrl+K
+                if self.center_mode == CenterMode::Sketch2D
+                    && mode != CenterMode::Sketch2D
+                    && self.active_sketch_id.is_some()
+                {
+                    self.finish_active_sketch();
+                }
                 self.center_mode = mode;
                 self.ribbon_tab = match mode {
                     CenterMode::Viewport3D => RibbonTab::Features,

@@ -1871,24 +1871,94 @@ impl PartDocument {
         Ok(())
     }
 
-    /// Applies a verified [`crate::failure::GeometryFit`] repair size bound to `feature_id`,
-    /// updating the failing geometric dimension (fillet radius, chamfer distance, or shell wall
-    /// thickness) to [`crate::failure::GeometryFit::suggested_repair_value`].
-    ///
-    /// Shared single source of truth used by Desktop Property Manager, Web CAD, and `command_engine`.
-    pub fn apply_geometry_fit_repair(
-        &mut self,
+    /// Extracts the repair parameter name, original numeric value, and sorted persistent TNP keys
+    /// for `(feature_id, measure)` so a [`crate::failure::RepairProvenance`] stamp can bind a
+    /// failure report to the exact document revision and topology references that produced it.
+    fn extract_repair_binding(
+        &self,
         feature_id: FeatureId,
+        measure: crate::failure::FitMeasure,
+    ) -> Option<(String, f64, Vec<String>)> {
+        let node = self.features.iter().find(|f| f.id == feature_id)?;
+        let (param_name, orig_val) = match (&node.kind, measure) {
+            (FeatureKind::Fillet { radius_mm, .. }, crate::failure::FitMeasure::Radius) => {
+                ("radius_mm".to_string(), *radius_mm)
+            }
+            (
+                FeatureKind::Chamfer { distance_mm, .. },
+                crate::failure::FitMeasure::ChamferDistance,
+            ) => ("distance_mm".to_string(), *distance_mm),
+            (
+                FeatureKind::AsymmetricChamfer {
+                    dist1_mm, dist2_mm, ..
+                },
+                crate::failure::FitMeasure::ChamferDistance,
+            ) => ("dist1_mm/dist2_mm".to_string(), dist1_mm.max(*dist2_mm)),
+            (
+                FeatureKind::Shell { thickness_mm, .. },
+                crate::failure::FitMeasure::WallThickness,
+            ) => ("thickness_mm".to_string(), *thickness_mm),
+            _ => return None,
+        };
+        let mut keys = Vec::new();
+        if let Some(edges) = self.tnp_edge_refs.get(&feature_id) {
+            for k in edges {
+                keys.push(serde_json::to_string(k).unwrap_or_else(|_| format!("{k:?}")));
+            }
+        }
+        if let Some(faces) = self.tnp_face_refs.get(&feature_id) {
+            for k in faces {
+                keys.push(serde_json::to_string(k).unwrap_or_else(|_| format!("{k:?}")));
+            }
+        }
+        keys.sort();
+        Some((param_name, orig_val, keys))
+    }
+
+    fn build_repair_provenance(
+        &self,
+        feature_id: FeatureId,
+        measure: crate::failure::FitMeasure,
+        doc_hash: &crate::evidence::ContentHash,
+    ) -> Option<crate::failure::RepairProvenance> {
+        let (parameter_name, original_value, tnp_ref_keys) =
+            self.extract_repair_binding(feature_id, measure)?;
+        Some(crate::failure::RepairProvenance {
+            doc_hash: doc_hash.clone(),
+            feature_id,
+            parameter_name,
+            original_value,
+            tnp_ref_keys,
+        })
+    }
+
+    /// Applies a verified [`crate::failure::GeometryFit`] repair bound directly to a single
+    /// [`FeatureKind`] (shared single source of truth for committed document repairs AND live
+    /// pending-feature previews in Desktop/Web).
+    ///
+    /// Guarantees every mutated dimension (including variable fillet `radius_end_mm`, asymmetric
+    /// chamfer `dist1_mm`/`dist2_mm`, and shell `face_thickness_overrides`) satisfies
+    /// `fit.is_satisfied_by(...)` for BOTH `FitBound::AtMost` and `FitBound::AtLeast`, while
+    /// preserving already-compliant primary values when only a secondary override/end-radius failed.
+    pub fn apply_geometry_fit_to_kind(
+        kind: &mut FeatureKind,
+        label: &str,
         fit: &crate::failure::GeometryFit,
     ) -> Result<String, String> {
         let Some(target_val) = fit.suggested_repair_value() else {
-            return Err("Kein gueltiger positiver Reparaturwert im GeometryFit enthalten".into());
+            return Err(
+                "Kein gueltiger grenzwertkonformer Reparaturwert im GeometryFit enthalten".into(),
+            );
         };
-        let Some(node) = self.features.iter_mut().find(|f| f.id == feature_id) else {
-            return Err(format!("Feature #{feature_id} nicht gefunden"));
-        };
-        let label = node.name.clone();
-        match (&mut node.kind, fit.measure) {
+        if !fit.is_satisfied_by(target_val) {
+            return Err(format!(
+                "Interner Sicherheitsabbruch: Reparaturwert {} verletzt Grenze {}",
+                crate::failure::GeometryFit::format_size_value(target_val),
+                fit.format_bound_de()
+            ));
+        }
+        let target_str = crate::failure::GeometryFit::format_size_value(target_val);
+        match (kind, fit.measure) {
             (
                 FeatureKind::Fillet {
                     radius_mm,
@@ -1897,19 +1967,17 @@ impl PartDocument {
                 },
                 crate::failure::FitMeasure::Radius,
             ) => {
-                *radius_mm = target_val;
+                let end_violates = radius_end_mm.is_some_and(|r2| !fit.is_satisfied_by(r2));
+                if !fit.is_satisfied_by(*radius_mm) || !end_violates {
+                    *radius_mm = target_val;
+                }
                 if let Some(r2) = radius_end_mm.as_mut() {
-                    match fit.bound {
-                        crate::failure::FitBound::AtMost => {
-                            *r2 = (*r2).min(target_val).max(1e-3);
-                        }
-                        crate::failure::FitBound::AtLeast => {
-                            *r2 = (*r2).max(target_val);
-                        }
+                    if !fit.is_satisfied_by(*r2) {
+                        *r2 = target_val;
                     }
                 }
                 Ok(format!(
-                    "'{label}': Radius auf {target_val:.3} mm angepasst ({})",
+                    "'{label}': Radius auf {target_str} mm angepasst ({})",
                     fit.format_bound_de()
                 ))
             }
@@ -1919,7 +1987,7 @@ impl PartDocument {
             ) => {
                 *distance_mm = target_val;
                 Ok(format!(
-                    "'{label}': Fasenabstand auf {target_val:.3} mm angepasst ({})",
+                    "'{label}': Fasenabstand auf {target_str} mm angepasst ({})",
                     fit.format_bound_de()
                 ))
             }
@@ -1929,17 +1997,52 @@ impl PartDocument {
                 },
                 crate::failure::FitMeasure::ChamferDistance,
             ) => {
-                let max_d = dist1_mm.max(*dist2_mm);
-                if max_d.is_finite() && max_d > 1e-9 {
-                    let scale = target_val / max_d;
-                    *dist1_mm = ((*dist1_mm * scale) * 1000.0).round().max(1.0) / 1000.0;
-                    *dist2_mm = ((*dist2_mm * scale) * 1000.0).round().max(1.0) / 1000.0;
-                } else {
-                    *dist1_mm = target_val;
-                    *dist2_mm = target_val;
+                let d1_orig = *dist1_mm;
+                let d2_orig = *dist2_mm;
+                let (new_d1, new_d2) = match fit.bound {
+                    crate::failure::FitBound::AtMost => {
+                        let max_d = d1_orig.max(d2_orig);
+                        if max_d.is_finite() && max_d > 1e-12 && d1_orig > 0.0 && d2_orig > 0.0 {
+                            let scale = target_val / max_d;
+                            let s1 = fit
+                                .round_within_bound(d1_orig * scale)
+                                .unwrap_or(target_val);
+                            let s2 = fit
+                                .round_within_bound(d2_orig * scale)
+                                .unwrap_or(target_val);
+                            (s1, s2)
+                        } else {
+                            (target_val, target_val)
+                        }
+                    }
+                    crate::failure::FitBound::AtLeast => {
+                        let min_d = d1_orig.min(d2_orig);
+                        if min_d.is_finite() && min_d > 1e-12 && d1_orig > 0.0 && d2_orig > 0.0 {
+                            let scale = (target_val / min_d).max(1.0);
+                            let s1 = fit
+                                .round_within_bound(d1_orig * scale)
+                                .unwrap_or(target_val);
+                            let s2 = fit
+                                .round_within_bound(d2_orig * scale)
+                                .unwrap_or(target_val);
+                            (s1, s2)
+                        } else {
+                            (target_val, target_val)
+                        }
+                    }
+                };
+                if !fit.is_satisfied_by(new_d1) || !fit.is_satisfied_by(new_d2) {
+                    return Err(format!(
+                        "Asymmetrische Fase konnte nicht grenzwertkonform skaliert werden ({})",
+                        fit.format_bound_de()
+                    ));
                 }
+                *dist1_mm = new_d1;
+                *dist2_mm = new_d2;
                 Ok(format!(
-                    "'{label}': Fasenabstaende auf {dist1_mm:.3}/{dist2_mm:.3} mm angepasst ({})",
+                    "'{label}': Fasenabstaende auf {}/{} mm angepasst ({})",
+                    crate::failure::GeometryFit::format_size_value(new_d1),
+                    crate::failure::GeometryFit::format_size_value(new_d2),
                     fit.format_bound_de()
                 ))
             }
@@ -1951,27 +2054,122 @@ impl PartDocument {
                 },
                 crate::failure::FitMeasure::WallThickness,
             ) => {
-                *thickness_mm = target_val;
+                let any_override_violates = face_thickness_overrides
+                    .iter()
+                    .any(|(_, ov_t)| !fit.is_satisfied_by(*ov_t));
+                if !fit.is_satisfied_by(*thickness_mm) || !any_override_violates {
+                    *thickness_mm = target_val;
+                }
                 for (_, ov_t) in face_thickness_overrides.iter_mut() {
-                    match fit.bound {
-                        crate::failure::FitBound::AtMost => {
-                            *ov_t = (*ov_t).min(target_val).max(1e-3);
-                        }
-                        crate::failure::FitBound::AtLeast => {
-                            *ov_t = (*ov_t).max(target_val);
-                        }
+                    if !fit.is_satisfied_by(*ov_t) {
+                        *ov_t = target_val;
                     }
                 }
                 Ok(format!(
-                    "'{label}': Wandstaerke auf {target_val:.3} mm angepasst ({})",
+                    "'{label}': Wandstaerke auf {target_str} mm angepasst ({})",
                     fit.format_bound_de()
                 ))
             }
             _ => Err(format!(
-                "Feature #{feature_id} ('{label}') unterstuetzt keine automatische {:?}-Reparatur",
+                "Feature '{label}' unterstuetzt keine automatische {:?}-Reparatur",
                 fit.measure
             )),
         }
+    }
+
+    /// Applies a verified [`crate::failure::GeometryFit`] repair size bound to `feature_id`,
+    /// updating the failing geometric dimension (fillet radius, chamfer distance, or shell wall
+    /// thickness) to a guaranteed bound-conforming value.
+    ///
+    /// Shared single source of truth used by Desktop Property Manager, Web CAD, and `command_engine`.
+    pub fn apply_geometry_fit_repair(
+        &mut self,
+        feature_id: FeatureId,
+        fit: &crate::failure::GeometryFit,
+    ) -> Result<String, String> {
+        self.apply_verified_geometry_fit_repair(feature_id, fit, None)
+    }
+
+    /// Applies a [`crate::failure::GeometryFit`] repair bound with optional cryptographic &
+    /// topological [`crate::failure::RepairProvenance`] verification.
+    ///
+    /// When `expected_provenance` is provided, verifies that the live `PartDocument` SHA-256 hash,
+    /// target feature ID, parameter binding, original parameter value, and persistent TNP keys
+    /// still match the exact revision that produced the failure report. Also rejects silently
+    /// overridden equation-driven parameter bindings (`parameter_bindings`) with a clear diagnostic.
+    pub fn apply_verified_geometry_fit_repair(
+        &mut self,
+        feature_id: FeatureId,
+        fit: &crate::failure::GeometryFit,
+        expected_provenance: Option<&crate::failure::RepairProvenance>,
+    ) -> Result<String, String> {
+        if let Some(prov) = expected_provenance {
+            if prov.feature_id != feature_id {
+                return Err(format!(
+                    "Reparaturvorschlag gehoert zu Feature #{}, nicht zu Feature #{feature_id}",
+                    prov.feature_id
+                ));
+            }
+            let live_hash = crate::evidence::ContentHash::from_json(self);
+            if live_hash != prov.doc_hash {
+                return Err(
+                    "Reparaturvorschlag veraltet: Das Modell wurde seit der Diagnose geaendert (Dokument-Hash weicht ab) — bitte neu berechnen."
+                        .into(),
+                );
+            }
+            let Some((live_param, live_val, live_tnp)) =
+                self.extract_repair_binding(feature_id, fit.measure)
+            else {
+                return Err(format!(
+                    "Reparaturvorschlag veraltet: Feature #{feature_id} besitzt keinen passenden {:?}-Parameter mehr",
+                    fit.measure
+                ));
+            };
+            if live_param != prov.parameter_name || (live_val - prov.original_value).abs() > 1e-9 {
+                return Err(format!(
+                    "Reparaturvorschlag veraltet: Parameter '{}' hat sich von {:.6} auf {:.6} geaendert",
+                    prov.parameter_name, prov.original_value, live_val
+                ));
+            }
+            if live_tnp != prov.tnp_ref_keys {
+                return Err(
+                    "Reparaturvorschlag veraltet: Persistente TNP-Referenzen des Features wurden seit der Diagnose geaendert."
+                        .into(),
+                );
+            }
+        }
+
+        // Guard against equation-driven parameter bindings that would silently overwrite the repair on rebuild
+        let controlled_fields: &[&str] = match fit.measure {
+            crate::failure::FitMeasure::Radius => &["radius_mm", "radius_end_mm"],
+            crate::failure::FitMeasure::ChamferDistance => &[
+                "distance_mm",
+                "dist1_mm",
+                "distance_1_mm",
+                "dist2_mm",
+                "distance_2_mm",
+            ],
+            crate::failure::FitMeasure::WallThickness => &["thickness_mm"],
+            _ => &[],
+        };
+        if let Some(binding) = self
+            .parameter_bindings
+            .iter()
+            .find(|b| b.feature_id == feature_id && controlled_fields.contains(&b.field.as_str()))
+        {
+            return Err(format!(
+                "Feature #{feature_id} wird ueber die Gleichungsbindung '{} = {}' gesteuert — bitte den globalen Parameter anpassen (Ziel: {}).",
+                binding.field,
+                binding.expr,
+                fit.format_bound_de()
+            ));
+        }
+
+        let Some(node) = self.features.iter_mut().find(|f| f.id == feature_id) else {
+            return Err(format!("Feature #{feature_id} nicht gefunden"));
+        };
+        let label = node.name.clone();
+        Self::apply_geometry_fit_to_kind(&mut node.kind, &label, fit)
     }
 
     /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.
@@ -2683,6 +2881,24 @@ impl PartDocument {
         if !pre_diagnostics.is_empty() {
             pre_diagnostics.extend(state.diagnostics);
             state.diagnostics = pre_diagnostics;
+        }
+
+        // Stamp cryptographic & TNP provenance onto every structured GeometryFailureReport so
+        // stale one-click repairs against a later document revision are rejected deterministically.
+        if state
+            .diagnostics
+            .iter()
+            .any(|d| d.failure_report.as_ref().is_some_and(|r| r.fit.is_some()))
+        {
+            let doc_hash = crate::evidence::ContentHash::from_json(self);
+            for diag in &mut state.diagnostics {
+                if let Some(ref mut rep) = diag.failure_report {
+                    if let Some(fit) = rep.fit {
+                        rep.provenance =
+                            self.build_repair_provenance(diag.feature_id, fit.measure, &doc_hash);
+                    }
+                }
+            }
         }
 
         let deflection_bits = linear_deflection.to_bits();

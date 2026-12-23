@@ -78,7 +78,29 @@
       border-color: var(--border-strong);
     }
 
-    #viewport { background: linear-gradient(180deg, var(--vp-bg-top) 0%, var(--vp-bg-bot) 100%); }
+    html[data-theme="dark"] .solve-badge,
+    html[data-theme="high-contrast"] .solve-badge {
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
+    html[data-theme="dark"] .solve-under {
+      color: var(--sketch-blue); border-color: #2f5c96; background: #162436;
+    }
+    html[data-theme="dark"] .solve-full {
+      color: var(--sketch-black); border-color: #3a4659; background: #202733;
+    }
+    html[data-theme="dark"] .solve-warn {
+      color: #fbbf24; border-color: #7c4a12; background: #2c2010;
+    }
+    html[data-theme="high-contrast"] .solve-under {
+      color: var(--sketch-blue); border-color: #70c8ff; background: #0c1f33;
+    }
+    html[data-theme="high-contrast"] .solve-full {
+      color: var(--sketch-black); border-color: #c8d2de; background: #141923;
+    }
+    html[data-theme="high-contrast"] .solve-warn {
+      color: #fde047; border-color: #facc15; background: #292008;
+    }
 
     /* Global Ctrl+K Command Palette */
     #cmd-palette-backdrop {
@@ -255,7 +277,7 @@
     #viewport {
       flex: 1; position: relative; overflow: hidden; touch-action: none;
       -webkit-touch-callout: none; user-select: none;
-      background: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #eef1f5 68%, #e2e7ee 100%);
+      background: linear-gradient(180deg, var(--vp-bg-top) 0%, var(--vp-bg-bot) 100%);
     }
     #viewport canvas.webgl-canvas { display: block; width: 100%; height: 100%; }
     #sketch2d {
@@ -3169,14 +3191,17 @@ function updateUndoButtons() {
   document.getElementById('btn-undo').disabled = docUndoStack.length === 0;
   document.getElementById('btn-redo').disabled = docRedoStack.length === 0;
 }
-function pushUndoSnapshot() {
-  if (!currentState?.doc) return;
-  const snap = JSON.stringify(currentState.doc);
+function pushUndoSnapshotRaw(snap) {
+  if (!snap) return;
   if (docUndoStack.length && docUndoStack[docUndoStack.length - 1] === snap) return;
   docUndoStack.push(snap);
   if (docUndoStack.length > MAX_UNDO) docUndoStack.shift();
   docRedoStack.length = 0;
   updateUndoButtons();
+}
+function pushUndoSnapshot() {
+  if (!currentState?.doc) return;
+  pushUndoSnapshotRaw(JSON.stringify(currentState.doc));
 }
 async function undoDoc() {
   if (!docUndoStack.length || !currentState?.doc) return;
@@ -3235,15 +3260,21 @@ async function executeDomainCommand(command, opts = {}) {
   if (!currentState) return false;
   femReqSeq++;
   const reqSeq = ++docReqSeq;
-  const r = await fetch('/api/command', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      command,
-      dry_run: Boolean(opts.dry_run),
-      auto_rollback_on_error: opts.auto_rollback_on_error !== false,
-    }),
-  });
+  let r;
+  try {
+    r = await fetch('/api/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        command,
+        dry_run: Boolean(opts.dry_run),
+        auto_rollback_on_error: opts.auto_rollback_on_error !== false,
+      }),
+    });
+  } catch (err) {
+    document.getElementById('pick-hud').textContent = `Verbindungsfehler: ${err?.message || err}`;
+    return false;
+  }
   if (!r.ok) {
     try {
       const err = await r.json();
@@ -3700,12 +3731,32 @@ function fitOperatorStr(fit) {
   return fit.inclusive ? '<=' : '<';
 }
 
+function fitIsSatisfiedBy(fit, val) {
+  if (!fit || typeof val !== 'number' || !isFinite(val) || val <= 0) return false;
+  if (fit.bound === 'AtLeast') return fit.inclusive ? val >= fit.size : val > fit.size;
+  return fit.inclusive ? val <= fit.size : val < fit.size;
+}
+
 function fitSuggestedValue(fit) {
   if (!fit || typeof fit.size !== 'number' || !isFinite(fit.size) || fit.size <= 0) return null;
-  let raw = fit.size;
-  if (fit.bound === 'AtLeast') raw = fit.inclusive ? fit.size : fit.size * 1.05;
-  else raw = fit.inclusive ? Math.max(fit.size * 0.98, 0.001) : Math.max(fit.size * 0.95, 0.001);
-  return Math.max(1, Math.floor(raw * 1000)) / 1000;
+  const raw = fit.bound === 'AtLeast'
+    ? (fit.inclusive ? fit.size : fit.size * 1.05)
+    : (fit.inclusive ? fit.size * 0.98 : fit.size * 0.95);
+  let scale = null;
+  if (fit.size >= 0.05) scale = 1000;
+  else if (fit.size >= 1e-6) scale = Math.pow(10, Math.min(12, Math.max(3, Math.floor(-Math.log10(fit.size)) + 2)));
+  let rounded = raw;
+  if (scale !== null) {
+    rounded = fit.bound === 'AtLeast' ? Math.ceil(raw * scale) / scale : Math.floor(raw * scale) / scale;
+  }
+  if (fitIsSatisfiedBy(fit, rounded)) return rounded;
+  return fitIsSatisfiedBy(fit, raw) ? raw : null;
+}
+
+function fitFormatNum(v) {
+  const a = Math.abs(v);
+  if (a > 0 && a < 1e-4) return v.toExponential(3);
+  return a < 0.01 ? v.toFixed(6) : v.toFixed(3);
 }
 
 function fitUnitStr(measure) {
@@ -3748,30 +3799,57 @@ function renderFailureReportCard(container, diag, compact) {
     const unit = fitUnitStr(fit.measure);
     const boundLine = document.createElement('div');
     boundLine.style.cssText = 'font-size:11px;font-weight:600';
-    boundLine.textContent = `Nachgewiesene Grenze: ${fitOperatorStr(fit)} ${fit.size.toFixed(3)} ${unit}`;
+    boundLine.textContent = `Nachgewiesene Grenze: ${fitOperatorStr(fit)} ${fitFormatNum(fit.size)} ${unit}`;
     card.appendChild(boundLine);
 
     const actions = document.createElement('div');
     actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-top:2px';
+    const dryStatus = document.createElement('div');
+    dryStatus.style.cssText = 'font-size:10.5px;color:var(--text-2);display:none';
 
     const suggested = fitSuggestedValue(fit);
     if (suggested !== null) {
+      const repairPayload = {
+        type: 'repair_feature_geometry_fit',
+        feature_id: diag.feature_id,
+        fit,
+        provenance: rep.provenance || null,
+      };
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn primary';
       btn.style.cssText = 'font-size:11px;padding:3px 8px';
-      btn.textContent = `Baubaren Wert übernehmen (${suggested.toFixed(2)} ${unit})`;
+      btn.textContent = `Baubaren Wert übernehmen (${fitFormatNum(suggested)} ${unit})`;
       btn.onclick = async () => {
         btn.disabled = true;
-        pushUndoSnapshot();
-        await executeDomainCommand({
-          type: 'repair_feature_geometry_fit',
-          feature_id: diag.feature_id,
-          fit,
-        });
-        btn.disabled = false;
+        const preSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
+        try {
+          const ok = await executeDomainCommand(repairPayload);
+          if (ok && preSnap) pushUndoSnapshotRaw(preSnap);
+        } finally {
+          btn.disabled = false;
+        }
       };
       actions.appendChild(btn);
+
+      const dryBtn = document.createElement('button');
+      dryBtn.type = 'button';
+      dryBtn.className = 'btn';
+      dryBtn.style.cssText = 'font-size:11px;padding:3px 8px';
+      dryBtn.textContent = 'Vorschau (Dry-Run)';
+      dryBtn.onclick = async () => {
+        dryBtn.disabled = true;
+        try {
+          const ok = await executeDomainCommand(repairPayload, { dry_run: true });
+          dryStatus.style.display = 'block';
+          dryStatus.textContent = ok
+            ? `Dry-Run OK: Reparaturwert ${fitFormatNum(suggested)} ${unit} verifiziert (Modell unverändert).`
+            : 'Dry-Run abgelehnt: Bitte Geometrie oder aktuelle Revision prüfen.';
+        } finally {
+          dryBtn.disabled = false;
+        }
+      };
+      actions.appendChild(dryBtn);
     }
 
     if (typeof fit.entity_id === 'number' && fit.entity_id > 0) {
@@ -3792,6 +3870,7 @@ function renderFailureReportCard(container, diag, compact) {
       actions.appendChild(hlBtn);
     }
     card.appendChild(actions);
+    card.appendChild(dryStatus);
   }
   container.appendChild(card);
 }
@@ -4947,6 +5026,11 @@ window.addEventListener('keydown', e => {
     toggleWebCommandPalette();
     return;
   }
+  if (e.key === 'Escape' && webPalOpen) {
+    e.preventDefault();
+    closeWebCommandPalette();
+    return;
+  }
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || inlineBox.classList.contains('visible')) return;
   const mod = e.ctrlKey || e.metaKey;
@@ -5462,7 +5546,10 @@ const WEB_THEMES = [
   { id: 'dark', label: 'Dunkel' },
   { id: 'high-contrast', label: 'Kontrast' },
 ];
-let activeWebTheme = localStorage.getItem('hainbuch_theme') || 'light';
+let activeWebTheme = (() => {
+  try { return localStorage.getItem('hainbuch_theme') || 'light'; }
+  catch { return 'light'; }
+})();
 
 function applyWebTheme(themeId) {
   const found = WEB_THEMES.find(t => t.id === themeId) || WEB_THEMES[0];
@@ -5531,22 +5618,50 @@ function ensureWebPaletteDom() {
   inp.onkeydown = (ev) => {
     const items = filterWebCommands(inp.value);
     if (ev.key === 'Escape') { ev.preventDefault(); closeWebCommandPalette(); }
-    else if (ev.key === 'ArrowDown' && items.length) { ev.preventDefault(); webPalSel = (webPalSel + 1) % items.length; renderWebCommandPalette(); }
-    else if (ev.key === 'ArrowUp' && items.length) { ev.preventDefault(); webPalSel = (webPalSel - 1 + items.length) % items.length; renderWebCommandPalette(); }
-    else if (ev.key === 'Enter' && items[webPalSel]) { ev.preventDefault(); const fn = items[webPalSel].run; closeWebCommandPalette(); fn(); }
+    else if (ev.key === 'ArrowDown' && items.length) {
+      ev.preventDefault();
+      webPalSel = (webPalSel + 1) % items.length;
+      updateWebPaletteActiveRow(true);
+    } else if (ev.key === 'ArrowUp' && items.length) {
+      ev.preventDefault();
+      webPalSel = (webPalSel - 1 + items.length) % items.length;
+      updateWebPaletteActiveRow(true);
+    } else if (ev.key === 'Enter' && items[webPalSel]) {
+      ev.preventDefault();
+      const fn = items[webPalSel].run;
+      closeWebCommandPalette();
+      fn();
+    }
   };
   document.body.appendChild(bd);
   return bd;
 }
 
+function foldGermanAscii(s) {
+  return (s || '').toLowerCase()
+    .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss');
+}
+
 function filterWebCommands(query) {
-  const q = (query || '').trim().toLowerCase();
+  const q = foldGermanAscii((query || '').trim());
   if (!q) return WEB_COMMAND_CATALOG;
   const tokens = q.split(/\s+/);
   return WEB_COMMAND_CATALOG.filter(c => {
-    const hay = `${c.label} ${c.cat} ${c.id} ${c.syn || ''}`.toLowerCase();
+    const hay = foldGermanAscii(`${c.label} ${c.cat} ${c.id} ${c.syn || ''}`);
     return tokens.every(t => hay.includes(t));
   });
+}
+
+function updateWebPaletteActiveRow(scrollIntoView) {
+  const list = document.getElementById('cmd-pal-list');
+  if (!list) return;
+  const rows = list.children;
+  for (let i = 0; i < rows.length; i++) {
+    rows[i].classList.toggle('active', i === webPalSel);
+  }
+  if (scrollIntoView && rows[webPalSel]) {
+    rows[webPalSel].scrollIntoView({ block: 'nearest' });
+  }
 }
 
 function renderWebCommandPalette() {
@@ -5565,7 +5680,12 @@ function renderWebCommandPalette() {
     meta.className = 'cmd-pal-meta';
     meta.textContent = cmd.sc ? `${cmd.cat} · ${cmd.sc}` : cmd.cat;
     row.append(lbl, meta);
-    row.onmouseenter = () => { webPalSel = idx; renderWebCommandPalette(); };
+    row.onmouseenter = () => {
+      if (webPalSel !== idx) {
+        webPalSel = idx;
+        updateWebPaletteActiveRow(false);
+      }
+    };
     row.onclick = () => { closeWebCommandPalette(); cmd.run(); };
     list.appendChild(row);
   });

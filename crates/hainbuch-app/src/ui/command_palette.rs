@@ -100,8 +100,10 @@ pub fn draw_command_palette(
         state.close_palette();
         return None;
     }
+    let mut keyboard_navigated = false;
     if down_pressed && !results.is_empty() {
         state.selected_idx = (state.selected_idx + 1) % results.len();
+        keyboard_navigated = true;
     }
     if up_pressed && !results.is_empty() {
         state.selected_idx = if state.selected_idx == 0 {
@@ -109,7 +111,9 @@ pub fn draw_command_palette(
         } else {
             state.selected_idx - 1
         };
+        keyboard_navigated = true;
     }
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.01);
     if enter_pressed {
         if let Some(rc) = results.get(state.selected_idx) {
             if rc.enabled {
@@ -194,7 +198,7 @@ pub fn draw_command_palette(
                 egui::ScrollArea::vertical()
                     .max_height(340.0)
                     .show(ui, |ui| {
-                        for (row_idx, rc) in results.iter().take(24).enumerate() {
+                        for (row_idx, rc) in results.iter().enumerate() {
                             let entry = &COMMAND_CATALOG[rc.index];
                             let is_sel = row_idx == state.selected_idx;
                             let row_bg = if is_sel {
@@ -297,7 +301,10 @@ pub fn draw_command_palette(
                                     });
                                 })
                                 .response;
-                            if frame_resp.hovered() {
+                            if keyboard_navigated && is_sel {
+                                frame_resp.scroll_to_me(None);
+                            }
+                            if pointer_moved && frame_resp.hovered() {
                                 state.selected_idx = row_idx;
                             }
                         }

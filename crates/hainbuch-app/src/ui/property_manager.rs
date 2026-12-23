@@ -930,21 +930,61 @@ pub fn draw_property_manager_contents(
                         );
                         ui.horizontal_wrapped(|ui| {
                             if let Some(suggested) = fit.suggested_repair_value() {
+                                let repair_cmd =
+                                    hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                                        feature_id: fid,
+                                        fit,
+                                        provenance: frep.provenance.clone(),
+                                    };
                                 let btn_lbl = format!(
-                                    "Baubaren Wert uebernehmen ({suggested:.2} {})",
+                                    "Baubaren Wert uebernehmen ({} {})",
+                                    hainbuch_core::failure::GeometryFit::format_size_value(
+                                        suggested
+                                    ),
                                     fit.measure.unit()
                                 );
                                 if ui.button(RichText::new(btn_lbl).strong()).clicked() {
-                                    match ctrl.doc.apply_geometry_fit_repair(fid, &fit) {
-                                        Ok(summary) => {
-                                            mutated = true;
+                                    match ctrl.apply_domain_command(
+                                        &repair_cmd,
+                                        &hainbuch_core::command_engine::CommandExecutionOptions::default(),
+                                    ) {
+                                        Ok(receipt) => {
                                             action = PropertyAction::Toast(format!(
-                                                "Geometrie repariert: {summary}"
+                                                "Transaktional repariert: {}",
+                                                receipt.command_summary
                                             ));
                                         }
                                         Err(err) => {
                                             action = PropertyAction::Toast(format!(
-                                                "Reparatur nicht anwendbar: {err}"
+                                                "Reparatur abgelehnt (Rollback): {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .small_button("Vorschau (Dry-Run)")
+                                    .on_hover_text(
+                                        "Prueft die Reparatur ohne das Bauteil zu aendern",
+                                    )
+                                    .clicked()
+                                {
+                                    let dry_opts =
+                                        hainbuch_core::command_engine::CommandExecutionOptions {
+                                            dry_run: true,
+                                            ..Default::default()
+                                        };
+                                    match ctrl.apply_domain_command(&repair_cmd, &dry_opts) {
+                                        Ok(receipt) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "Dry-Run OK: {} ({} Fehler, {} Warnungen)",
+                                                receipt.command_summary,
+                                                receipt.error_count,
+                                                receipt.warning_count
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "Dry-Run fehlgeschlagen: {err}"
                                             ));
                                         }
                                     }
@@ -5049,12 +5089,54 @@ mod tests {
         assert_eq!(fit.measure, FitMeasure::Radius);
         assert_eq!(fit.entity_id, Some(eid));
 
-        // Simulate PropertyManager one-click "Baubaren Wert uebernehmen"
-        let msg = doc
-            .apply_geometry_fit_repair(fid_fillet, &fit)
-            .expect("apply_geometry_fit_repair must succeed");
-        assert!(msg.contains("Radius"));
-        let fixed_out = doc.rebuild(0.25);
+        // Simulate PropertyManager transactional dry-run, stale provenance guard, and 1-click commit
+        let prov = rep
+            .provenance
+            .clone()
+            .expect("rebuild must attach RepairProvenance");
+        let dry_res = hainbuch_core::command_engine::execute_domain_command(
+            &mut doc,
+            &hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                feature_id: fid_fillet,
+                fit,
+                provenance: Some(prov.clone()),
+            },
+            &hainbuch_core::command_engine::CommandExecutionOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .expect("dry-run repair must succeed");
+        assert!(dry_res.0.dry_run && !dry_res.0.committed);
+
+        // Tampered provenance hash must be rejected
+        let mut stale_prov = prov.clone();
+        stale_prov.doc_hash = hainbuch_core::evidence::ContentHash::from_bytes(b"stale-doc");
+        assert!(
+            hainbuch_core::command_engine::execute_domain_command(
+                &mut doc,
+                &hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: fid_fillet,
+                    fit,
+                    provenance: Some(stale_prov),
+                },
+                &hainbuch_core::command_engine::CommandExecutionOptions::default(),
+            )
+            .is_err(),
+            "stale provenance must be rejected"
+        );
+
+        let (receipt, fixed_out) = hainbuch_core::command_engine::execute_domain_command(
+            &mut doc,
+            &hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                feature_id: fid_fillet,
+                fit,
+                provenance: Some(prov),
+            },
+            &hainbuch_core::command_engine::CommandExecutionOptions::default(),
+        )
+        .expect("transactional RepairFeatureGeometryFit must succeed");
+        assert!(receipt.committed);
         assert!(
             fixed_out.diagnostics.is_empty(),
             "repaired fillet must rebuild cleanly with 0 diagnostics, got {:?}",

@@ -1003,13 +1003,33 @@ pub static COMMAND_CATALOG: &[CommandEntry] = &[
     },
 ];
 
+/// Folds German umlauts/eszett (`ä/ö/ü/ß`) into ASCII transliterations (`ae/oe/ue/ss`) and
+/// lowercases so queries like `"Fläche"`, `"Wandstärke"`, `"Rückgängig"`, or `"Öffnen"` match seamlessly.
+fn fold_german_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'ä' | 'Ä' => out.push_str("ae"),
+            'ö' | 'Ö' => out.push_str("oe"),
+            'ü' | 'Ü' => out.push_str("ue"),
+            'ß' => out.push_str("ss"),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Subsequence fuzzy score: returns `Some(score)` if every char of `needle` occurs in order in `haystack`.
 fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
-    let h = haystack.to_ascii_lowercase();
-    let n = needle.to_ascii_lowercase();
+    let h = fold_german_ascii(haystack);
+    let n = fold_german_ascii(needle);
     if h == n {
         return Some(240);
     }
@@ -1185,5 +1205,19 @@ mod tests {
             .expect("fillet entry");
         assert!(!fillet.is_enabled(&ctx_empty));
         assert!(fillet.disabled_reason(&ctx_empty, UiLanguage::De).is_some());
+
+        // German umlaut folding: typing real umlauts matches ASCII catalog entries
+        let res_flaeche = search_commands("Fläche", UiLanguage::De, &ctx_solid, &[], &[]);
+        assert!(
+            !res_flaeche.is_empty(),
+            "German umlaut query 'Fläche' must match ASCII 'Flaechen...' commands"
+        );
+        let res_undo = search_commands("Rückgängig", UiLanguage::De, &ctx_solid, &[], &[]);
+        assert!(
+            res_undo
+                .iter()
+                .any(|r| COMMAND_CATALOG[r.index].id == "edit.undo"),
+            "German umlaut query 'Rückgängig' must find edit.undo"
+        );
     }
 }

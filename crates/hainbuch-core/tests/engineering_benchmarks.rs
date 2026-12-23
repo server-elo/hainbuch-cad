@@ -8609,21 +8609,158 @@ fn bench49_v18_3_certified_math_unclassed_failures_saturating_fuel_and_repair_en
         },
     );
     let fail = doc.rebuild(0.25);
-    let fit = fail
+    let rep = fail
         .diagnostics
         .iter()
         .find(|d| d.feature_id == sh_fid)
         .and_then(|d| d.failure_report.as_ref())
-        .and_then(|r| r.fit)
+        .expect("oversized shell must emit GeometryFailureReport");
+    let fit = rep
+        .fit
         .expect("oversized shell must emit proven WallThickness fit");
     let (rec, fixed) = execute_domain_command(
         &mut doc,
         &DomainCommand::RepairFeatureGeometryFit {
             feature_id: sh_fid,
             fit,
+            provenance: rep.provenance.clone(),
         },
         &CommandExecutionOptions::default(),
     )
     .expect("Shell repair command must succeed");
     assert!(rec.committed && fixed.diagnostics.is_empty());
+}
+
+#[test]
+fn bench50_v19_0_1_transactional_repair_provenance_and_reserved_fuel_end_to_end() {
+    use hainbuch_core::certified_math::SurfaceApproximationCertificate;
+    use hainbuch_core::command_engine::{
+        execute_domain_command, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::failure::{FitBound, FitMeasure, GeometryFit};
+    use hainbuch_core::job::{JobContext, JobError};
+    use hainbuch_core::step_validation::{
+        inject_step_validation_properties, verify_step_validation_properties, StepValidationStatus,
+        CAXIF_DEFAULT_REL_TOL,
+    };
+    use hainbuch_core::threads::{lookup_thread_spec, parse_iso965_thread_limits};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    // 1. Sub-micron bound safety + variable Fillet provenance dry-run & commit
+    let micro_fit = GeometryFit::closed(0.0008, FitMeasure::Radius, FitBound::AtMost, Some(1));
+    let v_micro = micro_fit
+        .suggested_repair_value()
+        .expect("sub-micron repair");
+    assert!(v_micro > 0.0 && v_micro <= 0.0008 && micro_fit.is_satisfied_by(v_micro));
+
+    let mut doc = PartDocument::empty("Bench50_Spannfutter_Ø65_Größe");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-12.0, -12.0, 24.0, 24.0, false);
+    let sk_id = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Cube",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let base = doc.rebuild(0.25);
+    let fid = doc.push_feature(
+        "VarFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![base.mesh.edges[0].id],
+            edge_signatures: Vec::new(),
+            radius_mm: 30.0,
+            radius_end_mm: Some(26.0),
+        },
+    );
+    let fail = doc.rebuild(0.25);
+    let rep = fail
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("oversized variable fillet report");
+    let fit = rep.fit.expect("proven fit");
+    let prov = rep.provenance.clone().expect("stamped provenance");
+
+    let (dry, _) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: fid,
+            fit,
+            provenance: Some(prov.clone()),
+        },
+        &CommandExecutionOptions {
+            dry_run: true,
+            ..CommandExecutionOptions::default()
+        },
+    )
+    .expect("dry-run repair");
+    assert!(dry.dry_run && !dry.committed);
+
+    let (committed, fixed) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: fid,
+            fit,
+            provenance: Some(prov),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("committed repair");
+    assert!(committed.committed && fixed.diagnostics.is_empty());
+
+    // 2. Atomic upfront fuel reservation prevents global oversubscription
+    let job = JobContext::with_fuel_limit(50);
+    let r1 = job.reserve_subtask_budget(30).expect("reserve 30");
+    let r2 = job.reserve_subtask_budget(20).expect("reserve 20");
+    assert_eq!(
+        job.reserve_subtask_budget(1).err(),
+        Some(JobError::OutOfFuel)
+    );
+    r1.context().consume_fuel(12).expect("spend 12");
+    r1.settle();
+    drop(r2);
+    assert_eq!(job.fuel_spent(), 12);
+    assert_eq!(job.fuel_reserved(), 0);
+
+    // 3. UTF-8 STEP CAx-IF round-trip & LH thread / NaN certificate fail-closed
+    let solid = fixed.solid.as_ref().expect("repaired solid");
+    let tmp = std::env::temp_dir().join(format!("bench50_utf8_{}.step", std::process::id()));
+    solid.export_step(&tmp).expect("export step");
+    let raw = std::fs::read_to_string(&tmp).expect("read step");
+    let _ = std::fs::remove_file(&tmp);
+    let mp = solid.mass_properties();
+    let gvp = inject_step_validation_properties(
+        &raw,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+    )
+    .expect("inject gvp");
+    let vrep = verify_step_validation_properties(
+        &gvp,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+        50.0,
+        CAXIF_DEFAULT_REL_TOL,
+    );
+    assert_eq!(vrep.status, StepValidationStatus::Verified);
+    assert!(parse_iso965_thread_limits("M10-6g LH").is_ok());
+    assert!(lookup_thread_spec("Tr20x4 LH").is_some());
+    assert!(
+        !SurfaceApproximationCertificate::certify(f64::NAN, 1e-6, 1e-3, None).certificate_proved
+    );
 }
