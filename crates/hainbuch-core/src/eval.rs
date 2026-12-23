@@ -159,6 +159,9 @@ pub struct RebuildOutput {
     /// True when any feature was blocked (cycle or invalid parameter binding) so the retained
     /// geometry represents a stale pre-error state and must not pass engineering release gates.
     pub geometry_stale: bool,
+    /// True when evaluation was aborted early by a cooperative [`crate::job::CancellationToken`]
+    /// (in the feature loop or inside OpenCASCADE C++ via `Message_ProgressIndicator`).
+    pub cancelled: bool,
 }
 
 impl RebuildOutput {

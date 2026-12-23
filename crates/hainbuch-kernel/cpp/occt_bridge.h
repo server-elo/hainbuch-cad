@@ -2,6 +2,7 @@
 
 #include <TopoDS_Shape.hxx>
 #include <TopTools_ListOfShape.hxx>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -465,6 +466,22 @@ bool check_healing_geom_prerequisites_ffi(
     bool has_normal_b,
     bool has_curv_a,
     bool has_curv_b);
+struct OcctCancelFlag {
+    mutable std::atomic<bool> cancelled{false};
+    OcctCancelFlag() = default;
+    ~OcctCancelFlag() = default;
+    OcctCancelFlag(const OcctCancelFlag&) = delete;
+    OcctCancelFlag& operator=(const OcctCancelFlag&) = delete;
+    OcctCancelFlag(OcctCancelFlag&&) = delete;
+    OcctCancelFlag& operator=(OcctCancelFlag&&) = delete;
+};
+
+std::unique_ptr<OcctCancelFlag> new_occt_cancel_flag();
+void set_occt_cancel_flag(const OcctCancelFlag& flag);
+bool is_occt_cancel_flag_set(const OcctCancelFlag& flag);
+size_t occt_cancel_flag_addr(const OcctCancelFlag& flag);
+size_t swap_occt_thread_cancel_flag(size_t flag_ptr);
+
 OcctMutexProfileFfi get_occt_mutex_profile();
 void reset_occt_mutex_profile();
 

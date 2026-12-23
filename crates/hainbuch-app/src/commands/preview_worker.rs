@@ -214,11 +214,13 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
         } else {
             scratch.push_feature(job.feature_name, job.feature_kind)
         };
-        let out = scratch.rebuild_incremental(&mut cache, 0.28);
+        let out = scratch.rebuild_incremental_cancellable(&mut cache, 0.28, Some(&job.cancel));
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Drop result cleanly if superseded or cancelled while OCCT was running
-        if job.cancel.is_cancelled() || job.generation != mailbox.latest_gen.load(Ordering::Acquire)
+        // Drop result cleanly if superseded or cooperatively cancelled inside eval/OCCT
+        if out.cancelled
+            || job.cancel.is_cancelled()
+            || job.generation != mailbox.latest_gen.load(Ordering::Acquire)
         {
             mailbox.busy.store(false, Ordering::Release);
             continue;
@@ -317,8 +319,9 @@ mod tests {
         }
         assert_eq!(last_gen, 100);
         assert!(
-            t_submit.elapsed() < Duration::from_secs(2),
-            "100 async submissions must not block UI thread"
+            t_submit.elapsed() < Duration::from_millis(100),
+            "100 async submissions must stay non-blocking (< 100 ms), took {:?}",
+            t_submit.elapsed()
         );
 
         // Wait up to 45s (allows parallel OCCT mutex contention during full workspace test runs)
@@ -350,5 +353,81 @@ mod tests {
         worker.cancel_current();
         std::thread::sleep(Duration::from_millis(60));
         assert!(worker.poll_result().is_none());
+    }
+
+    #[test]
+    fn cancellable_rebuild_aborts_early_and_preserves_cache_integrity() {
+        let mut doc = PartDocument::empty("CancelLabPart");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-25.0, -25.0, 50.0, 50.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        for idx in 0..4 {
+            let mut hsk = Sketch2D::new();
+            let cx = -15.0 + idx as f64 * 10.0;
+            hsk.add_circle(cx, 0.0, 3.0, false);
+            let hsk_id = doc.push_feature(
+                format!("HoleSk_{idx}"),
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 20.0),
+                    plane_feature_id: None,
+                    sketch: hsk,
+                },
+            );
+            doc.push_feature(
+                format!("HoleCut_{idx}"),
+                FeatureKind::ExtrudeCut {
+                    sketch_id: hsk_id,
+                    depth_mm: 20.0,
+                    through_all: true,
+                    symmetric: false,
+                    reverse: true,
+                },
+            );
+        }
+        let total_features = doc.features.len();
+        assert_eq!(total_features, 10);
+
+        let mut cache = RebuildCache::default();
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let t0 = Instant::now();
+        let aborted = doc.rebuild_incremental_cancellable(&mut cache, 0.25, Some(&pre_cancel));
+        assert!(
+            aborted.cancelled,
+            "pre-cancelled rebuild must report cancelled == true"
+        );
+        assert_eq!(
+            aborted.evaluated_features, 0,
+            "pre-cancelled rebuild must abort before evaluating any feature"
+        );
+        assert!(aborted.solid.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "pre-cancelled rebuild must return immediately, took {:?}",
+            t0.elapsed()
+        );
+
+        // Cache must remain completely intact for a subsequent non-cancelled rebuild
+        let full = doc.rebuild_incremental_cancellable(&mut cache, 0.25, None);
+        assert!(!full.cancelled);
+        assert_eq!(full.evaluated_features, total_features);
+        assert!(full.solid.is_some());
+        assert!(full.mass_props.volume_mm3 > 40_000.0);
     }
 }

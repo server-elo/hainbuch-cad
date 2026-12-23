@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v19.1.0] - 2026-12-24
+
+### Behoben & Gehärtet in v19.1.0 — Strict Fuel Invariants, Transaktionale Geometrie-Reparatur-Verifikation & End-to-End OpenCASCADE Cooperative Cancellation (`val23`, `bench51`, unverändert 36 MCP-Tools)
+- **P0 — Strenge Check-Before-Write-Fuel-Invariante & nicht-wiederverwendbare abgerechnete Subtask-Kontexte (`crates/hainbuch-core/src/job.rs`)**:
+  - `FuelState::consume_checked()` prüft `spent + delta + reserved <= limit` nun strikt **vor** jeder Mutation von `spent`, sodass fehlgeschlagene Aufrufe (`Err(JobError::OutOfFuel)`) niemals `spent` verfälschen oder die globale Obergrenze `spent + reserved <= limit` verletzen.
+  - `ReservedSubtaskBudget::settle()` / `Drop` versiegelt den zugehörigen Kind-`FuelState` atomar (`closed = true`), sodass ein nach Abrechnung gehaltener Klon des Kind-`JobContext` dauerhaft mit `Err(JobError::OutOfFuel)` blockiert bleibt.
+- **P0 — Verpflichtende `RepairProvenance` & Transaktionale Geometrie-Machbarkeitsprüfung (`failure.rs`, `document.rs`, `command_engine.rs`, `property_manager.rs`, `app.rs`, `hainbuch-web/web/index.html`)**:
+  - Entfernt die ungesicherte `None`-Bypass-Methode `PartDocument::apply_geometry_fit_repair()`; `apply_verified_geometry_fit_repair()` und `DomainCommand::RepairFeatureGeometryFit` verlangen jetzt verpflichtend eine gültige kryptografische/TNP-`RepairProvenance`.
+  - Neues Typ-Modell `RepairVerificationStatus::{BoundConformingUnverified, GeometricallyVerified, BoundConformingButInfeasible}` + `TransactionalRepairOutcome` sowie `PartDocument::apply_transactional_geometry_fit_repair()` trennen numerische Grenzwertkonformität explizit vom echten OpenCASCADE-Rebuild-Nachweis.
+  - Schließt eine Rollback-Lücke in `command_engine.rs`: Reparaturen, bei denen das Ziel-Feature weiterhin einen Fehler liefert (auch bei unveränderter Gesamtfehlerzahl `1 -> 1`), werden atomar zurückgerollt (`BoundConformingButInfeasible`). Desktop PropertyManager, 3D-On-Canvas-Callout und Web-CAD deaktivieren Ein-Klick-Reparaturen ohne gültige Provenance und zeigen den verifizierten Status explizit an.
+- **P1 — Echte End-to-End-Kooperativ-Abbruchpropagation bis in OpenCASCADE 7.5–7.9 (`occt_bridge.h`, `occt_bridge.cpp`, `hainbuch-kernel/src/lib.rs`, `job.rs`, `eval.rs`, `document.rs`, `preview_worker.rs`)**:
+  - Neue C++ `OcctCancelFlag` + `ThreadCancelProgress : public Message_ProgressIndicator` + Rust RAII `ScopedOcctCancelGuard` propagieren `CancellationToken` direkt in OpenCASCADE Booleans (inkl. Sofortabbruch ohne Stage-2/3/4-Retry), Fillets, Variable Fillets, Chamfers, Asymmetric Chamfers, Shells und `BRepMesh_IncrementalMesh`-Tessellierung (`KernelErrorCode::Cancelled` -> `ErrorClass::ResourceLimit`).
+  - Neue Methode `PartDocument::rebuild_incremental_cancellable()` bricht Feature-Schleife und Tessellierung frühzeitig ab (`RebuildOutput::cancelled == true`), ohne `RebuildCache` zu korrumpieren; `AsyncPreviewWorker` nutzt nun echten kooperativen Abbruch statt bloßem Ergebnisverwerfen.
+- **P1 — Verschärftes UI-Performance- & Cancellation-Labor (`preview_worker.rs`, `command_registry.rs`, `val23`, `bench51`)**:
+  - Verschärft das 100-Edits-Submission-Gate in `AsyncPreviewWorker` von `< 2 s` auf `< 100 ms`, prüft `cancellable_rebuild_aborts_early_and_preserves_cache_integrity` sowie die 60-FPS-Frame-Budget-P95-Latenz der `CommandRegistry`-Suche (`< 16,7 ms`) und verifiziert alle V19.1-Invarianten in `val23_v19_1_strict_fuel_invariants_transactional_repair_and_end_to_end_cancellation` & `bench51_v19_1_transactional_repair_strict_fuel_and_occt_cancellation`.
+
+---
+
 ## [v19.0.1] - 2026-12-23
 
 ### Behoben & Gehärtet in v19.0.1 — Deep-Audit-Härtung: Grenztreue Sub-Mikrometer-Geometriereparatur, Kryptografische/TNP-`RepairProvenance`, Atomare Globale Subtask-Fuel-Reservierung & 19 Core-/Desktop-/Web-CAD-Bugfixes (`val22`, `bench50`, unverändert 36 MCP-Tools)

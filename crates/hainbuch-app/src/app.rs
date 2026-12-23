@@ -5122,13 +5122,17 @@ impl HainbuchCadApp {
                             let rep = d.failure_report.as_ref()?;
                             let fit = rep.fit?;
                             let anchor = self.anchor_for_geometry_fit(&fit)?;
-                            let repair_button_label = fit.suggested_repair_value().map(|v| {
-                                format!(
-                                    "Uebernehmen ({} {})",
-                                    hainbuch_core::failure::GeometryFit::format_size_value(v),
-                                    fit.measure.unit()
-                                )
-                            });
+                            let repair_button_label = if rep.provenance.is_some() {
+                                fit.suggested_repair_value().map(|v| {
+                                    format!(
+                                        "Uebernehmen ({} {})",
+                                        hainbuch_core::failure::GeometryFit::format_size_value(v),
+                                        fit.measure.unit()
+                                    )
+                                })
+                            } else {
+                                None
+                            };
                             Some((
                                 Some(sel_fid),
                                 fit,
@@ -5163,8 +5167,14 @@ impl HainbuchCadApp {
                                 &hainbuch_core::command_engine::CommandExecutionOptions::default(),
                             ) {
                                 Ok(receipt) => {
+                                    let badge = match receipt.repair_verification {
+                                        Some(hainbuch_core::failure::RepairVerificationStatus::GeometricallyVerified { .. }) => {
+                                            "On-Canvas geometrisch verifiziert"
+                                        }
+                                        _ => "On-Canvas repariert",
+                                    };
                                     self.status_toast =
-                                        format!("On-Canvas repariert: {}", receipt.command_summary);
+                                        format!("{badge}: {}", receipt.command_summary);
                                 }
                                 Err(err) => {
                                     self.status_toast = format!("Reparatur fehlgeschlagen: {err}");

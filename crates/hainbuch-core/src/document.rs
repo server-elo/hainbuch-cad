@@ -1915,7 +1915,9 @@ impl PartDocument {
         Some((param_name, orig_val, keys))
     }
 
-    fn build_repair_provenance(
+    /// Builds a cryptographic & topological [`crate::failure::RepairProvenance`] binding
+    /// `(feature_id, measure)` to the current document revision hash and persistent TNP references.
+    pub fn build_repair_provenance(
         &self,
         feature_id: FeatureId,
         measure: crate::failure::FitMeasure,
@@ -2077,66 +2079,56 @@ impl PartDocument {
         }
     }
 
-    /// Applies a verified [`crate::failure::GeometryFit`] repair size bound to `feature_id`,
-    /// updating the failing geometric dimension (fillet radius, chamfer distance, or shell wall
-    /// thickness) to a guaranteed bound-conforming value.
-    ///
-    /// Shared single source of truth used by Desktop Property Manager, Web CAD, and `command_engine`.
-    pub fn apply_geometry_fit_repair(
-        &mut self,
-        feature_id: FeatureId,
-        fit: &crate::failure::GeometryFit,
-    ) -> Result<String, String> {
-        self.apply_verified_geometry_fit_repair(feature_id, fit, None)
-    }
-
-    /// Applies a [`crate::failure::GeometryFit`] repair bound with optional cryptographic &
+    /// Applies a [`crate::failure::GeometryFit`] repair bound with **mandatory** cryptographic &
     /// topological [`crate::failure::RepairProvenance`] verification.
     ///
-    /// When `expected_provenance` is provided, verifies that the live `PartDocument` SHA-256 hash,
-    /// target feature ID, parameter binding, original parameter value, and persistent TNP keys
-    /// still match the exact revision that produced the failure report. Also rejects silently
-    /// overridden equation-driven parameter bindings (`parameter_bindings`) with a clear diagnostic.
+    /// Strictly verifies that the live `PartDocument` SHA-256 hash, target feature ID, parameter
+    /// binding, original parameter value, and persistent TNP keys still match the exact revision
+    /// that produced the failure report, and rejects equation-driven parameter bindings.
+    ///
+    /// NOTE: This mutates the parameter only (`BoundConformingUnverified`). For full transactional
+    /// commit gated by a live OpenCASCADE B-Rep rebuild, prefer
+    /// [`Self::apply_transactional_geometry_fit_repair`] or `command_engine`.
     pub fn apply_verified_geometry_fit_repair(
         &mut self,
         feature_id: FeatureId,
         fit: &crate::failure::GeometryFit,
-        expected_provenance: Option<&crate::failure::RepairProvenance>,
+        expected_provenance: &crate::failure::RepairProvenance,
     ) -> Result<String, String> {
-        if let Some(prov) = expected_provenance {
-            if prov.feature_id != feature_id {
-                return Err(format!(
-                    "Reparaturvorschlag gehoert zu Feature #{}, nicht zu Feature #{feature_id}",
-                    prov.feature_id
-                ));
-            }
-            let live_hash = crate::evidence::ContentHash::from_json(self);
-            if live_hash != prov.doc_hash {
-                return Err(
-                    "Reparaturvorschlag veraltet: Das Modell wurde seit der Diagnose geaendert (Dokument-Hash weicht ab) — bitte neu berechnen."
-                        .into(),
-                );
-            }
-            let Some((live_param, live_val, live_tnp)) =
-                self.extract_repair_binding(feature_id, fit.measure)
-            else {
-                return Err(format!(
-                    "Reparaturvorschlag veraltet: Feature #{feature_id} besitzt keinen passenden {:?}-Parameter mehr",
-                    fit.measure
-                ));
-            };
-            if live_param != prov.parameter_name || (live_val - prov.original_value).abs() > 1e-9 {
-                return Err(format!(
-                    "Reparaturvorschlag veraltet: Parameter '{}' hat sich von {:.6} auf {:.6} geaendert",
-                    prov.parameter_name, prov.original_value, live_val
-                ));
-            }
-            if live_tnp != prov.tnp_ref_keys {
-                return Err(
-                    "Reparaturvorschlag veraltet: Persistente TNP-Referenzen des Features wurden seit der Diagnose geaendert."
-                        .into(),
-                );
-            }
+        if expected_provenance.feature_id != feature_id {
+            return Err(format!(
+                "Reparaturvorschlag gehoert zu Feature #{}, nicht zu Feature #{feature_id}",
+                expected_provenance.feature_id
+            ));
+        }
+        let live_hash = crate::evidence::ContentHash::from_json(self);
+        if live_hash != expected_provenance.doc_hash {
+            return Err(
+                "Reparaturvorschlag veraltet: Das Modell wurde seit der Diagnose geaendert (Dokument-Hash weicht ab) — bitte neu berechnen."
+                    .into(),
+            );
+        }
+        let Some((live_param, live_val, live_tnp)) =
+            self.extract_repair_binding(feature_id, fit.measure)
+        else {
+            return Err(format!(
+                "Reparaturvorschlag veraltet: Feature #{feature_id} besitzt keinen passenden {:?}-Parameter mehr",
+                fit.measure
+            ));
+        };
+        if live_param != expected_provenance.parameter_name
+            || (live_val - expected_provenance.original_value).abs() > 1e-9
+        {
+            return Err(format!(
+                "Reparaturvorschlag veraltet: Parameter '{}' hat sich von {:.6} auf {:.6} geaendert",
+                expected_provenance.parameter_name, expected_provenance.original_value, live_val
+            ));
+        }
+        if live_tnp != expected_provenance.tnp_ref_keys {
+            return Err(
+                "Reparaturvorschlag veraltet: Persistente TNP-Referenzen des Features wurden seit der Diagnose geaendert."
+                    .into(),
+            );
         }
 
         // Guard against equation-driven parameter bindings that would silently overwrite the repair on rebuild
@@ -2170,6 +2162,67 @@ impl PartDocument {
         };
         let label = node.name.clone();
         Self::apply_geometry_fit_to_kind(&mut node.kind, &label, fit)
+    }
+
+    /// Transactionally applies a provenance-verified [`crate::failure::GeometryFit`] repair AND
+    /// verifies geometric feasibility via a live speculative OpenCASCADE B-Rep rebuild BEFORE
+    /// committing any mutation to `self` or `cache`.
+    ///
+    /// Strictly separates numerical bound conformance from certified geometric feasibility: if the
+    /// bound-conforming candidate value still fails to build in OCCT, `self` and `cache` remain
+    /// 100% untouched and an explicit infeasibility error is returned.
+    pub fn apply_transactional_geometry_fit_repair(
+        &mut self,
+        feature_id: FeatureId,
+        fit: &crate::failure::GeometryFit,
+        expected_provenance: &crate::failure::RepairProvenance,
+        cache: &mut RebuildCache,
+        linear_deflection: f64,
+    ) -> Result<(crate::failure::TransactionalRepairOutcome, RebuildOutput), String> {
+        let mut candidate = self.clone();
+        let summary_de =
+            candidate.apply_verified_geometry_fit_repair(feature_id, fit, expected_provenance)?;
+        let attempted_val = candidate
+            .extract_repair_binding(feature_id, fit.measure)
+            .map(|(_, v, _)| v)
+            .or_else(|| fit.suggested_repair_value())
+            .unwrap_or(fit.size);
+
+        // Speculative rebuild on isolated cache so a geometrically infeasible candidate NEVER
+        // mutates `self` or pollutes the caller's `RebuildCache`.
+        let mut scratch_cache = RebuildCache::default();
+        let build = candidate.rebuild_incremental(&mut scratch_cache, linear_deflection);
+        let feature_errors: Vec<String> = build
+            .diagnostics
+            .iter()
+            .filter(|d| d.feature_id == feature_id && d.severity == crate::eval::Severity::Error)
+            .map(|d| d.message.clone())
+            .collect();
+        if !feature_errors.is_empty() || build.solid.is_none() || build.mass_props.volume_mm3 <= 0.0
+        {
+            let reason = if feature_errors.is_empty() {
+                "Speculative OCCT-Neuberechnung ergab keinen gueltigen Volumenkoerper".to_string()
+            } else {
+                feature_errors.join("; ")
+            };
+            return Err(format!(
+                "Geometrie-Reparatur abgebrochen (BoundConformingButInfeasible bei {} {}): {reason} — Originalmodell unveraendert.",
+                crate::failure::GeometryFit::format_size_value(attempted_val),
+                fit.measure.unit()
+            ));
+        }
+
+        // Geometrically verified: commit candidate & refresh caller cache cleanly
+        *self = candidate;
+        let committed_build = self.rebuild_incremental(cache, linear_deflection);
+        let outcome = crate::failure::TransactionalRepairOutcome {
+            summary_de,
+            verification: crate::failure::RepairVerificationStatus::GeometricallyVerified {
+                verified_value: attempted_val,
+                rebuilt_volume_mm3: committed_build.mass_props.volume_mm3,
+            },
+        };
+        Ok((outcome, committed_build))
     }
 
     /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.
@@ -2365,7 +2418,7 @@ impl PartDocument {
     }
 
     pub fn rebuild(&self, linear_deflection: f64) -> RebuildOutput {
-        self.rebuild_impl(None, linear_deflection, true)
+        self.rebuild_impl(None, linear_deflection, true, None)
     }
 
     /// Evaluates the feature tree incrementally using a prefix `RebuildCache`.
@@ -2374,7 +2427,20 @@ impl PartDocument {
         cache: &mut RebuildCache,
         linear_deflection: f64,
     ) -> RebuildOutput {
-        self.rebuild_impl(Some(cache), linear_deflection, true)
+        self.rebuild_impl(Some(cache), linear_deflection, true, None)
+    }
+
+    /// Evaluates the feature tree incrementally with end-to-end cooperative cancellation
+    /// propagated into both the feature evaluation loop AND OpenCASCADE C++ operations
+    /// (`Message_ProgressIndicator`). On cancellation, returns early with `cancelled == true`
+    /// without mutating or corrupting `cache`.
+    pub fn rebuild_incremental_cancellable(
+        &self,
+        cache: &mut RebuildCache,
+        linear_deflection: f64,
+        cancel: Option<&crate::job::CancellationToken>,
+    ) -> RebuildOutput {
+        self.rebuild_impl(Some(cache), linear_deflection, true, cancel)
     }
 
     /// Resolves global parameters, validates the dependency DAG for cycles, applies live parameter
@@ -2525,7 +2591,7 @@ impl PartDocument {
                 }
             }
         }
-        self.rebuild_impl(Some(cache), linear_deflection, false)
+        self.rebuild_impl(Some(cache), linear_deflection, false, None)
             .mesh_arc
     }
 
@@ -2584,7 +2650,7 @@ impl PartDocument {
             }
         }
         // Cache miss on unmodified baseline: warm the caller's cache once (no mesh clone needed).
-        let build = self.rebuild_impl(Some(cache), linear_deflection, false);
+        let build = self.rebuild_impl(Some(cache), linear_deflection, false, None);
         build
             .diagnostics
             .iter()
@@ -2597,8 +2663,12 @@ impl PartDocument {
         mut cache: Option<&mut RebuildCache>,
         linear_deflection: f64,
         materialize_owned_mesh: bool,
+        cancel: Option<&crate::job::CancellationToken>,
     ) -> RebuildOutput {
         let t0 = Instant::now();
+        let _occt_cancel_guard =
+            cancel.map(|tok| hainbuch_kernel::ScopedOcctCancelGuard::bind(tok.kernel_flag()));
+        let is_cancelled = || cancel.is_some_and(crate::job::CancellationToken::is_cancelled);
         let dag = DependencyGraph::build_with_tnp(
             &self.features,
             &self.tnp_face_refs,
@@ -2638,192 +2708,225 @@ impl PartDocument {
             evaluated_features,
             selective_cache_hits,
             final_chain_hash,
+            mut cancelled,
         ) = if let Some(c) = cache.as_deref_mut() {
-            let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
-            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
-            for feat in &eval_features {
-                let h = prev_hash.and_then(|ph| {
-                    compute_feature_chain_hash(
-                        ph,
-                        feat,
-                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
-                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
-                        blocked_features.contains(&feat.id),
-                    )
-                });
-                chain_hashes.push(h);
-                prev_hash = h;
-            }
+            if is_cancelled() {
+                (
+                    EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone()),
+                    Vec::new(),
+                    0,
+                    0,
+                    0,
+                    None,
+                    true,
+                )
+            } else {
+                let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
+                let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+                for feat in &eval_features {
+                    let h = prev_hash.and_then(|ph| {
+                        compute_feature_chain_hash(
+                            ph,
+                            feat,
+                            self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                            self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                            blocked_features.contains(&feat.id),
+                        )
+                    });
+                    chain_hashes.push(h);
+                    prev_hash = h;
+                }
 
-            let mut k = 0usize;
-            while k < c.chain_hashes.len()
-                && k < chain_hashes.len()
-                && chain_hashes[k] == Some(c.chain_hashes[k])
-            {
-                k += 1;
-            }
-            c.chain_hashes.truncate(k);
-            c.entries.truncate(k);
+                let mut k = 0usize;
+                while k < c.chain_hashes.len()
+                    && k < chain_hashes.len()
+                    && chain_hashes[k] == Some(c.chain_hashes[k])
+                {
+                    k += 1;
+                }
+                c.chain_hashes.truncate(k);
+                c.entries.truncate(k);
 
-            // Find nearest retained snapshot <= k.min(limit) (supports byte-budgeted prefix eviction!).
-            let max_resume = k.min(limit);
-            let mut start = 0usize;
-            let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
-            if max_resume > 0 {
-                if let Some(snap_idx) = c.entries[..max_resume].iter().rposition(|e| e.is_some()) {
-                    if let Some(ref entry) = c.entries[snap_idx] {
-                        match entry.state.try_clone() {
-                            Ok(mut cloned) => {
-                                cloned.tnp_face_refs = self.tnp_face_refs.clone();
-                                cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
-                                start = snap_idx + 1;
-                                st = cloned;
-                            }
-                            Err(_) => {
-                                c.clear();
+                // Find nearest retained snapshot <= k.min(limit) (supports byte-budgeted prefix eviction!).
+                let max_resume = k.min(limit);
+                let mut start = 0usize;
+                let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+                if max_resume > 0 {
+                    if let Some(snap_idx) =
+                        c.entries[..max_resume].iter().rposition(|e| e.is_some())
+                    {
+                        if let Some(ref entry) = c.entries[snap_idx] {
+                            match entry.state.try_clone() {
+                                Ok(mut cloned) => {
+                                    cloned.tnp_face_refs = self.tnp_face_refs.clone();
+                                    cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                                    start = snap_idx + 1;
+                                    st = cloned;
+                                }
+                                Err(_) => {
+                                    c.clear();
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let mut timings = Vec::with_capacity(limit);
-            for (i, feat) in eval_features.iter().enumerate().take(start) {
-                let (fc, ec) = c
-                    .entries
-                    .get(i)
-                    .and_then(|e| e.as_ref())
-                    .map(|ce| (ce.state.last_face_count, ce.state.last_edge_count))
-                    .unwrap_or((st.last_face_count, st.last_edge_count));
-                timings.push(FeatureTiming {
-                    feature_id: feat.id,
-                    name: feat.name.clone(),
-                    icon: feat.icon().to_string(),
-                    elapsed_ms: 0.0,
-                    from_cache: true,
-                    face_count: fc,
-                    edge_count: ec,
-                });
-            }
-
-            let mut snapshot_ok = true;
-            let mut selective_hits = 0usize;
-            for i in start..limit {
-                let feat = &eval_features[i];
-                if blocked_features.contains(&feat.id) {
-                    if !directly_diagnosed_blocked.contains(&feat.id) {
-                        st.diagnostics.push(FeatureDiagnostic::error(
-                            feat.id,
-                            DiagCode::InvalidParameter,
-                            format!(
-                                "Feature '{}' (#{}) blockiert wegen vorgelagerter ungültiger Parameterbindung oder Zyklus (Geometrie veraltet).",
-                                feat.name, feat.id
-                            ),
-                        ));
-                    }
+                let mut timings = Vec::with_capacity(limit);
+                for (i, feat) in eval_features.iter().enumerate().take(start) {
+                    let (fc, ec) = c
+                        .entries
+                        .get(i)
+                        .and_then(|e| e.as_ref())
+                        .map(|ce| (ce.state.last_face_count, ce.state.last_edge_count))
+                        .unwrap_or((st.last_face_count, st.last_edge_count));
                     timings.push(FeatureTiming {
                         feature_id: feat.id,
                         name: feat.name.clone(),
                         icon: feat.icon().to_string(),
                         elapsed_ms: 0.0,
-                        from_cache: false,
+                        from_cache: true,
+                        face_count: fc,
+                        edge_count: ec,
+                    });
+                }
+
+                let mut snapshot_ok = true;
+                let mut selective_hits = 0usize;
+                let mut eval_count = 0usize;
+                let mut aborted = false;
+                for i in start..limit {
+                    if is_cancelled() {
+                        aborted = true;
+                        break;
+                    }
+                    let feat = &eval_features[i];
+                    if blocked_features.contains(&feat.id) {
+                        if !directly_diagnosed_blocked.contains(&feat.id) {
+                            st.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                format!(
+                                    "Feature '{}' (#{}) blockiert wegen vorgelagerter ungültiger Parameterbindung oder Zyklus (Geometrie veraltet).",
+                                    feat.name, feat.id
+                                ),
+                            ));
+                        }
+                        timings.push(FeatureTiming {
+                            feature_id: feat.id,
+                            name: feat.name.clone(),
+                            icon: feat.icon().to_string(),
+                            elapsed_ms: 0.0,
+                            from_cache: false,
+                            face_count: st.last_face_count,
+                            edge_count: st.last_edge_count,
+                        });
+                        snapshot_ok = false;
+                        eval_count += 1;
+                        continue;
+                    }
+
+                    let prev_gen = st.solid_generation;
+                    let prev_had_solid = st.current_solid.is_some();
+                    st.tnp_advanced_inline = false;
+                    let ft0 = Instant::now();
+                    let selective_hit = st.apply_feature_with_selective_cache(
+                        feat,
+                        dag_branch_hashes.get(&feat.id).copied(),
+                        c,
+                    );
+                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                    eval_count += 1;
+                    if is_cancelled() {
+                        aborted = true;
+                        break;
+                    }
+                    if selective_hit {
+                        selective_hits += 1;
+                    }
+                    if st.solid_generation != prev_gen {
+                        if let Some(ch) = chain_hashes[i] {
+                            st.last_solid_chain_hash = ch;
+                        }
+                        if !st.tnp_advanced_inline {
+                            st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                        }
+                        st.refresh_topology_counts();
+                        if let Some(ref mut q) = st.last_operation_quality {
+                            let tnp_ok = st
+                                .tnp_registry
+                                .verify_completeness(st.last_face_count, None);
+                            q.set_tnp_complete(tnp_ok);
+                        }
+                    }
+                    timings.push(FeatureTiming {
+                        feature_id: feat.id,
+                        name: feat.name.clone(),
+                        icon: feat.icon().to_string(),
+                        elapsed_ms: felapsed,
+                        from_cache: selective_hit,
                         face_count: st.last_face_count,
                         edge_count: st.last_edge_count,
                     });
-                    snapshot_ok = false;
-                    continue;
-                }
-
-                let prev_gen = st.solid_generation;
-                let prev_had_solid = st.current_solid.is_some();
-                st.tnp_advanced_inline = false;
-                let ft0 = Instant::now();
-                let selective_hit = st.apply_feature_with_selective_cache(
-                    feat,
-                    dag_branch_hashes.get(&feat.id).copied(),
-                    c,
-                );
-                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                if selective_hit {
-                    selective_hits += 1;
-                }
-                if st.solid_generation != prev_gen {
                     if let Some(ch) = chain_hashes[i] {
-                        st.last_solid_chain_hash = ch;
-                    }
-                    if !st.tnp_advanced_inline {
-                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
-                    }
-                    st.refresh_topology_counts();
-                    if let Some(ref mut q) = st.last_operation_quality {
-                        let tnp_ok = st
-                            .tnp_registry
-                            .verify_completeness(st.last_face_count, None);
-                        q.set_tnp_complete(tnp_ok);
-                    }
-                }
-                timings.push(FeatureTiming {
-                    feature_id: feat.id,
-                    name: feat.name.clone(),
-                    icon: feat.icon().to_string(),
-                    elapsed_ms: felapsed,
-                    from_cache: selective_hit,
-                    face_count: st.last_face_count,
-                    edge_count: st.last_edge_count,
-                });
-                if let Some(ch) = chain_hashes[i] {
-                    if snapshot_ok && !geometry_stale && i < MAX_CACHE_ENTRIES {
-                        if i < c.chain_hashes.len() {
-                            c.chain_hashes[i] = ch;
-                            if c.entries[i].is_none() {
-                                if let Ok(cloned) = st.try_clone() {
-                                    let est_b = cloned.estimated_memory_bytes();
-                                    c.entries[i] = Some(CacheEntry {
-                                        state: cloned,
-                                        estimated_bytes: est_b,
-                                    });
+                        if snapshot_ok && !geometry_stale && i < MAX_CACHE_ENTRIES {
+                            if i < c.chain_hashes.len() {
+                                c.chain_hashes[i] = ch;
+                                if c.entries[i].is_none() {
+                                    if let Ok(cloned) = st.try_clone() {
+                                        let est_b = cloned.estimated_memory_bytes();
+                                        c.entries[i] = Some(CacheEntry {
+                                            state: cloned,
+                                            estimated_bytes: est_b,
+                                        });
+                                    }
+                                }
+                            } else if i == c.chain_hashes.len() {
+                                match st.try_clone() {
+                                    Ok(cloned) => {
+                                        let est_b = cloned.estimated_memory_bytes();
+                                        c.chain_hashes.push(ch);
+                                        c.entries.push(Some(CacheEntry {
+                                            state: cloned,
+                                            estimated_bytes: est_b,
+                                        }));
+                                    }
+                                    Err(_) => {
+                                        c.clear();
+                                        snapshot_ok = false;
+                                    }
                                 }
                             }
-                        } else if i == c.chain_hashes.len() {
-                            match st.try_clone() {
-                                Ok(cloned) => {
-                                    let est_b = cloned.estimated_memory_bytes();
-                                    c.chain_hashes.push(ch);
-                                    c.entries.push(Some(CacheEntry {
-                                        state: cloned,
-                                        estimated_bytes: est_b,
-                                    }));
-                                }
-                                Err(_) => {
-                                    c.clear();
-                                    snapshot_ok = false;
-                                }
-                            }
+                            c.enforce_memory_budget();
                         }
-                        c.enforce_memory_budget();
+                    } else {
+                        snapshot_ok = false;
                     }
-                } else {
-                    snapshot_ok = false;
                 }
+                let fin_ch = if !aborted && limit > 0 && !geometry_stale {
+                    chain_hashes[limit - 1]
+                } else {
+                    None
+                };
+                (
+                    st,
+                    timings,
+                    start,
+                    eval_count,
+                    selective_hits,
+                    fin_ch,
+                    aborted,
+                )
             }
-            let fin_ch = if limit > 0 && !geometry_stale {
-                chain_hashes[limit - 1]
-            } else {
-                None
-            };
-            (
-                st,
-                timings,
-                start,
-                limit.saturating_sub(start),
-                selective_hits,
-                fin_ch,
-            )
         } else {
             let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
             let mut timings = Vec::with_capacity(limit);
             let mut eval_count = 0usize;
+            let mut aborted = false;
             for feat in &eval_features[..limit] {
+                if is_cancelled() {
+                    aborted = true;
+                    break;
+                }
                 if blocked_features.contains(&feat.id) {
                     if !directly_diagnosed_blocked.contains(&feat.id) {
                         st.diagnostics.push(FeatureDiagnostic::error(
@@ -2853,6 +2956,10 @@ impl PartDocument {
                 st.apply_feature(feat);
                 let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                 eval_count += 1;
+                if is_cancelled() {
+                    aborted = true;
+                    break;
+                }
                 if st.solid_generation != prev_gen {
                     if !st.tnp_advanced_inline {
                         st.advance_tnp_after_feature(feat.id, prev_had_solid);
@@ -2875,8 +2982,42 @@ impl PartDocument {
                     edge_count: st.last_edge_count,
                 });
             }
-            (st, timings, 0, eval_count, 0, None)
+            (st, timings, 0, eval_count, 0, None, aborted)
         };
+
+        if !cancelled && is_cancelled() {
+            cancelled = true;
+        }
+
+        if cancelled {
+            return RebuildOutput {
+                solid: None,
+                mesh: RenderMesh::default(),
+                mesh_arc: None,
+                mass_props: MassProperties::default(),
+                mass_grams: 0.0,
+                diagnostics: state.diagnostics,
+                sketch_reports: state.sketch_reports,
+                reference_geometry: Vec::new(),
+                resolved_planes: Vec::new(),
+                resolved_parameters,
+                dag,
+                detected_threads: Vec::new(),
+                detected_knurls: Vec::new(),
+                feature_timings,
+                geometry_audit: None,
+                last_operation_quality: None,
+                last_heal_report: None,
+                tnp_registry: state.tnp_registry,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                reused_features,
+                evaluated_features,
+                selective_cache_hits,
+                blocked_feature_ids,
+                geometry_stale,
+                cancelled: true,
+            };
+        }
 
         if !pre_diagnostics.is_empty() {
             pre_diagnostics.extend(state.diagnostics);
@@ -2941,6 +3082,35 @@ impl PartDocument {
                 (Some(m_arc), m_owned, mp, ga)
             } else if let Some(ref solid) = state.current_solid {
                 let m_raw = solid.tessellate(linear_deflection, 0.25);
+                if is_cancelled() {
+                    return RebuildOutput {
+                        solid: None,
+                        mesh: RenderMesh::default(),
+                        mesh_arc: None,
+                        mass_props: MassProperties::default(),
+                        mass_grams: 0.0,
+                        diagnostics: state.diagnostics,
+                        sketch_reports: state.sketch_reports,
+                        reference_geometry: Vec::new(),
+                        resolved_planes: Vec::new(),
+                        resolved_parameters,
+                        dag,
+                        detected_threads: Vec::new(),
+                        detected_knurls: Vec::new(),
+                        feature_timings,
+                        geometry_audit: None,
+                        last_operation_quality: None,
+                        last_heal_report: None,
+                        tnp_registry: state.tnp_registry,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        reused_features,
+                        evaluated_features,
+                        selective_cache_hits,
+                        blocked_feature_ids,
+                        geometry_stale,
+                        cancelled: true,
+                    };
+                }
                 let mp = solid.mass_properties();
                 let ga = Some(solid.validate_geometry_report());
                 let m_arc = std::sync::Arc::new(m_raw);
@@ -3066,6 +3236,7 @@ impl PartDocument {
             selective_cache_hits,
             blocked_feature_ids,
             geometry_stale,
+            cancelled: false,
         }
     }
 }

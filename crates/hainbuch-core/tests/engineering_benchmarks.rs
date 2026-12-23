@@ -8563,11 +8563,11 @@ fn bench49_v18_3_certified_math_unclassed_failures_saturating_fuel_and_repair_en
         ErrorClass::Unclassed
     );
 
-    // 3. Overflow-safe saturating fuel + deterministic subtask budgets
+    // 3. Overflow-safe check-before-write fuel + deterministic subtask budgets
     let ctx = JobContext::with_fuel_limit(10);
     ctx.fuel_spent.store(u64::MAX - 1, Ordering::Release);
     assert_eq!(ctx.consume_fuel(5), Err(JobError::OutOfFuel));
-    assert_eq!(ctx.fuel_spent(), u64::MAX);
+    assert_eq!(ctx.fuel_spent(), u64::MAX - 1);
     let p = JobContext::with_fuel_limit(200);
     let sub = p.subtask_budget(15);
     for _ in 0..15 {
@@ -8575,7 +8575,7 @@ fn bench49_v18_3_certified_math_unclassed_failures_saturating_fuel_and_repair_en
     }
     assert_eq!(sub.consume_fuel(1), Err(JobError::OutOfFuel));
     assert!(p.merge_subtask_fuel(&sub).is_ok());
-    assert_eq!(p.fuel_spent(), 16);
+    assert_eq!(p.fuel_spent(), 15);
 
     // 4. End-to-end oversized Shell -> GeometryFailureReport -> unified transactional repair
     let mut doc = PartDocument::empty("Bench49ShellRepair");
@@ -8763,4 +8763,93 @@ fn bench50_v19_0_1_transactional_repair_provenance_and_reserved_fuel_end_to_end(
     assert!(
         !SurfaceApproximationCertificate::certify(f64::NAN, 1e-6, 1e-3, None).certificate_proved
     );
+}
+
+#[test]
+fn bench51_v19_1_transactional_repair_strict_fuel_and_occt_cancellation() {
+    use hainbuch_core::failure::{FitBound, FitMeasure, GeometryFit, RepairVerificationStatus};
+    use hainbuch_core::job::{CancellationToken, JobContext, JobError};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_sketch::Sketch2D;
+
+    // 1. Strict check-before-write Fuel invariant + non-reusable settled child context
+    let parent = JobContext::with_fuel_limit(100);
+    parent.consume_fuel(30).expect("30");
+    let sub = parent.reserve_subtask_budget(60).expect("60");
+    assert_eq!(parent.consume_fuel(20), Err(JobError::OutOfFuel));
+    assert_eq!(parent.fuel_spent(), 30);
+    assert_eq!(parent.fuel_committed(), 90);
+    let clone = sub.context().clone();
+    clone.consume_fuel(5).expect("child 5");
+    sub.settle();
+    assert_eq!(clone.consume_fuel(1), Err(JobError::OutOfFuel));
+    assert_eq!(parent.fuel_spent(), 35);
+
+    // 2. Direct PartDocument transactional repair verifies OCCT rebuild and rolls back infeasible fit
+    let mut doc = PartDocument::empty("Bench51_Transactional");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-8.0, -8.0, 16.0, 16.0, false);
+    let sk_id = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 16.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut cache = RebuildCache::default();
+    let base = doc.rebuild_incremental(&mut cache, 0.25);
+    let eid = base.mesh.edges[0].id;
+    let fid = doc.push_feature(
+        "BigFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![eid],
+            edge_signatures: Vec::new(),
+            radius_mm: 40.0,
+            radius_end_mm: None,
+        },
+    );
+    let failed = doc.rebuild_incremental(&mut cache, 0.25);
+    let rep = failed
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("failure report");
+    let prov = rep.provenance.clone().expect("provenance");
+    let bad_fit = GeometryFit::closed(30.0, FitMeasure::Radius, FitBound::AtMost, Some(eid));
+    assert!(doc
+        .apply_transactional_geometry_fit_repair(fid, &bad_fit, &prov, &mut cache, 0.25)
+        .is_err());
+
+    let (outcome, ok_out) = doc
+        .apply_transactional_geometry_fit_repair(
+            fid,
+            &rep.fit.expect("fit"),
+            &prov,
+            &mut cache,
+            0.25,
+        )
+        .expect("transactional repair must verify and commit");
+    assert!(!outcome.summary_de.is_empty() && ok_out.diagnostics.is_empty());
+    assert!(matches!(
+        outcome.verification,
+        RepairVerificationStatus::GeometricallyVerified { .. }
+    ));
+
+    // 3. End-to-end cancellable rebuild
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut c2 = RebuildCache::default();
+    let ab = doc.rebuild_incremental_cancellable(&mut c2, 0.25, Some(&cancel));
+    assert!(ab.cancelled && ab.evaluated_features == 0);
 }

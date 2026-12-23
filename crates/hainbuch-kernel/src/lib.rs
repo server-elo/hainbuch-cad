@@ -337,6 +337,7 @@ mod ffi {
 
         type ShapeHandle;
         type ShapeBatchBuilder;
+        type OcctCancelFlag;
 
         fn make_box(
             dx: f64,
@@ -972,6 +973,11 @@ mod ffi {
         ) -> bool;
         fn get_occt_mutex_profile() -> OcctMutexProfileFfi;
         fn reset_occt_mutex_profile();
+        fn new_occt_cancel_flag() -> UniquePtr<OcctCancelFlag>;
+        fn set_occt_cancel_flag(flag: &OcctCancelFlag);
+        fn is_occt_cancel_flag_set(flag: &OcctCancelFlag) -> bool;
+        fn occt_cancel_flag_addr(flag: &OcctCancelFlag) -> usize;
+        fn swap_occt_thread_cancel_flag(flag_ptr: usize) -> usize;
     }
 }
 
@@ -1082,6 +1088,94 @@ pub enum KernelErrorCode {
     InvalidInput,
     OperationFailed,
     Io,
+    Cancelled,
+}
+
+struct KernelCancelFlagInner {
+    raw: cxx::UniquePtr<ffi::OcctCancelFlag>,
+}
+
+// SAFETY: `OcctCancelFlag` contains only a `mutable std::atomic<bool>` accessed with
+// release/acquire ordering across threads and is kept alive by `Arc` until all guards drop.
+unsafe impl Send for KernelCancelFlagInner {}
+unsafe impl Sync for KernelCancelFlagInner {}
+
+/// Thread-safe cooperative cancellation handle backed by a genuine C++ `std::atomic<bool>`
+/// that can be bound to the current worker thread for OpenCASCADE `Message_ProgressIndicator`.
+#[derive(Clone)]
+pub struct KernelCancelFlag {
+    inner: std::sync::Arc<KernelCancelFlagInner>,
+}
+
+impl std::fmt::Debug for KernelCancelFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelCancelFlag")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl Default for KernelCancelFlag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelCancelFlag {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(KernelCancelFlagInner {
+                raw: ffi::new_occt_cancel_flag(),
+            }),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(raw) = self.inner.raw.as_ref() {
+            ffi::set_occt_cancel_flag(raw);
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner
+            .raw
+            .as_ref()
+            .is_some_and(ffi::is_occt_cancel_flag_set)
+    }
+
+    #[inline]
+    fn raw_addr(&self) -> usize {
+        self.inner
+            .raw
+            .as_ref()
+            .map_or(0, ffi::occt_cancel_flag_addr)
+    }
+}
+
+/// RAII thread-local guard binding a [`KernelCancelFlag`] to OpenCASCADE's
+/// `ThreadCancelProgress` on the current worker thread. Supports nesting and restores
+/// the prior flag pointer unconditionally on drop (including stack unwinding).
+pub struct ScopedOcctCancelGuard {
+    _flag: KernelCancelFlag,
+    prev_ptr: usize,
+}
+
+impl ScopedOcctCancelGuard {
+    pub fn bind(flag: &KernelCancelFlag) -> Self {
+        let owned = flag.clone();
+        let prev_ptr = ffi::swap_occt_thread_cancel_flag(owned.raw_addr());
+        Self {
+            _flag: owned,
+            prev_ptr,
+        }
+    }
+}
+
+impl Drop for ScopedOcctCancelGuard {
+    fn drop(&mut self) {
+        let _ = ffi::swap_occt_thread_cancel_flag(self.prev_ptr);
+    }
 }
 
 #[derive(Debug, Clone, Error)]
@@ -1117,6 +1211,7 @@ pub(crate) fn parse_kernel_message(raw: &str) -> KernelError {
             "E_ZERO_VOLUME" => Some(KernelErrorCode::ZeroVolume),
             "E_INVALID_INPUT" | "E_INVALID_PARAM" => Some(KernelErrorCode::InvalidInput),
             "E_IO" => Some(KernelErrorCode::Io),
+            "E_CANCELLED" => Some(KernelErrorCode::Cancelled),
             "E_OPERATION_FAILED" | "E_OP_FAILED" | "E_BOOLEAN_FAILED" => {
                 Some(KernelErrorCode::OperationFailed)
             }

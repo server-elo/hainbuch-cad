@@ -3965,8 +3965,9 @@ fn val20_v18_2_zero_panic_iso965_caxif_fit_remedy_interval_fuel_and_meshfit() {
         );
         assert_eq!(rep.verdict, ConvergenceVerdict::Cancelled);
         assert!(
-            ctx_fuel.fuel_spent() > 2,
-            "Fuel counter must exceed budget on deterministic OutOfFuel stop (spent={})",
+            ctx_fuel.fuel_spent() <= 2
+                && ctx_fuel.consume_fuel(1) == Err(hainbuch_core::job::JobError::OutOfFuel),
+            "Check-before-write fuel counter must never exceed budget on deterministic OutOfFuel stop (spent={})",
             ctx_fuel.fuel_spent()
         );
     }
@@ -4114,11 +4115,11 @@ fn val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_un
     assert_eq!(min_rep.code.class, ErrorClass::Refusal);
     assert!(min_rep.summary_de.contains("> 2.000 mm"));
 
-    // 4. Atomic saturating fuel & deterministic subtask budgets
+    // 4. Atomic check-before-write fuel & deterministic subtask budgets
     let jctx = JobContext::with_fuel_limit(500);
     jctx.fuel_spent.store(u64::MAX - 2, Ordering::Release);
     assert_eq!(jctx.consume_fuel(100), Err(JobError::OutOfFuel));
-    assert_eq!(jctx.fuel_spent(), u64::MAX);
+    assert_eq!(jctx.fuel_spent(), u64::MAX - 2);
     assert_eq!(jctx.check(), Err(JobError::OutOfFuel));
 
     let parent = JobContext::with_fuel_limit(500);
@@ -4132,7 +4133,7 @@ fn val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_un
     assert_eq!(s2.consume_fuel(1), Err(JobError::OutOfFuel));
     assert!(parent.merge_subtask_fuel(&s1).is_ok());
     assert!(parent.merge_subtask_fuel(&s2).is_ok());
-    assert_eq!(parent.fuel_spent(), 52);
+    assert_eq!(parent.fuel_spent(), 50);
 
     // 5. Unified transactional RepairFeatureGeometryFit across Fillet + Shell
     let mut doc = PartDocument::empty("UnifiedRepairVal21");
@@ -4218,6 +4219,7 @@ fn val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening
     use hainbuch_core::command_engine::{
         execute_domain_command, CommandExecutionOptions, DomainCommand,
     };
+    use hainbuch_core::evidence::ContentHash;
     use hainbuch_core::failure::{FitBound, FitMeasure, GeometryFit};
     use hainbuch_core::job::{JobContext, JobError};
     use hainbuch_core::mesh_fit::{
@@ -4413,8 +4415,12 @@ fn val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening
     );
     let micro_ch_fit =
         GeometryFit::closed(0.0008, FitMeasure::ChamferDistance, FitBound::AtMost, None);
+    let h_ch = ContentHash::from_json(&micro_doc);
+    let prov_ch = micro_doc
+        .build_repair_provenance(asym_fid, FitMeasure::ChamferDistance, &h_ch)
+        .expect("chamfer provenance");
     micro_doc
-        .apply_geometry_fit_repair(asym_fid, &micro_ch_fit)
+        .apply_verified_geometry_fit_repair(asym_fid, &micro_ch_fit, &prov_ch)
         .expect("micro asymmetric chamfer repair");
     if let FeatureKind::AsymmetricChamfer {
         dist1_mm, dist2_mm, ..
@@ -4426,8 +4432,12 @@ fn val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening
     }
     let micro_sh_fit =
         GeometryFit::closed(0.0008, FitMeasure::WallThickness, FitBound::AtMost, None);
+    let h_sh = ContentHash::from_json(&micro_doc);
+    let prov_sh = micro_doc
+        .build_repair_provenance(sh_fid, FitMeasure::WallThickness, &h_sh)
+        .expect("shell provenance");
     micro_doc
-        .apply_geometry_fit_repair(sh_fid, &micro_sh_fit)
+        .apply_verified_geometry_fit_repair(sh_fid, &micro_sh_fit, &prov_sh)
         .expect("micro shell repair");
     if let FeatureKind::Shell {
         thickness_mm,
@@ -4454,8 +4464,12 @@ fn val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening
         },
     );
     let r8_fit = GeometryFit::closed(8.0, FitMeasure::Radius, FitBound::AtMost, None);
+    let h_var = ContentHash::from_json(&micro_doc);
+    let prov_var = micro_doc
+        .build_repair_provenance(var_ok_start, FitMeasure::Radius, &h_var)
+        .expect("variable fillet provenance");
     micro_doc
-        .apply_geometry_fit_repair(var_ok_start, &r8_fit)
+        .apply_verified_geometry_fit_repair(var_ok_start, &r8_fit, &prov_var)
         .expect("variable fillet end-only repair");
     if let FeatureKind::Fillet {
         radius_mm,
@@ -4482,7 +4496,11 @@ fn val22_v19_0_1_verified_repair_provenance_global_fuel_and_deep_audit_hardening
             field: "radius_mm".into(),
             expr: "R_GLOBAL".into(),
         });
-    let eq_err = micro_doc.apply_geometry_fit_repair(var_ok_start, &r8_fit);
+    let h_eq = ContentHash::from_json(&micro_doc);
+    let prov_eq = micro_doc
+        .build_repair_provenance(var_ok_start, FitMeasure::Radius, &h_eq)
+        .expect("eq provenance");
+    let eq_err = micro_doc.apply_verified_geometry_fit_repair(var_ok_start, &r8_fit, &prov_eq);
     assert!(
         eq_err.is_err(),
         "equation-driven feature repair must be rejected with clear guidance"
@@ -4612,4 +4630,226 @@ END-ISO-10303-21;\n";
         hainbuch_core::threads::Iso965ToleranceClass::parse("6g").expect("6g")
     )
     .is_err());
+}
+
+/// Validation Lab 23 (v19.1.0): Strict Check-Before-Write Fuel Invariants, Non-Reusable Settled
+/// Subtask Budgets, Mandatory RepairProvenance & Transactional Geometric Feasibility Gates, and
+/// End-to-End Cooperative OpenCASCADE Cancellation.
+#[test]
+fn val23_v19_1_strict_fuel_invariants_transactional_repair_and_end_to_end_cancellation() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::evidence::ContentHash;
+    use hainbuch_core::failure::{
+        ErrorClass, FitBound, FitMeasure, GeometryFailureReport, GeometryFit,
+        RepairVerificationStatus,
+    };
+    use hainbuch_core::job::{CancellationToken, JobContext, JobError};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_kernel::{BrepSolid, KernelErrorCode, ScopedOcctCancelGuard};
+    use hainbuch_sketch::Sketch2D;
+
+    // 1. P0 Check-Before-Write Fuel Invariant + Non-Reusable Settled Child Context
+    let parent = JobContext::with_fuel_limit(100);
+    parent.consume_fuel(30).expect("initial 30");
+    let sub = parent.reserve_subtask_budget(60).expect("reserve 60");
+    assert_eq!(parent.fuel_spent(), 30);
+    assert_eq!(parent.fuel_reserved(), 60);
+    assert_eq!(parent.fuel_committed(), 90);
+    // Attempting to spend 20 (30 + 20 + 60 = 110 > 100) MUST fail BEFORE mutating spent!
+    assert_eq!(parent.consume_fuel(20), Err(JobError::OutOfFuel));
+    assert_eq!(
+        parent.fuel_spent(),
+        30,
+        "failed consume_fuel must NEVER inflate spent"
+    );
+    assert_eq!(
+        parent.fuel_committed(),
+        90,
+        "spent + reserved must remain strictly <= limit (100)"
+    );
+    // Exact remaining 10 fits cleanly
+    parent.consume_fuel(10).expect("exact remaining 10");
+    assert_eq!(parent.fuel_committed(), 100);
+
+    // Clone of child context retained after settle() MUST be permanently closed
+    let leaked_child_clone = sub.context().clone();
+    leaked_child_clone.consume_fuel(15).expect("child spend 15");
+    sub.settle();
+    assert_eq!(parent.fuel_spent(), 55);
+    assert_eq!(parent.fuel_reserved(), 0);
+    assert_eq!(
+        leaked_child_clone.consume_fuel(1),
+        Err(JobError::OutOfFuel),
+        "retained clone of settled subtask context must never consume fuel again"
+    );
+    assert_eq!(
+        leaked_child_clone.check(),
+        Err(JobError::OutOfFuel),
+        "check() on settled child context must report OutOfFuel"
+    );
+    assert_eq!(parent.fuel_spent(), 55);
+
+    // 2. P0 Mandatory RepairProvenance + P0/P1 Transactional Rollback on Bound-Conforming Yet
+    //    Geometrically Infeasible Repair vs. GeometricallyVerified Commit
+    let mut doc = PartDocument::empty("Val23_TransactionalRepair");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-5.0, -5.0, 10.0, 10.0, false);
+    let sk_id = doc.push_feature(
+        "Sk10",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Cube10",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 10.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut cache = RebuildCache::default();
+    let base = doc.rebuild_incremental(&mut cache, 0.25);
+    let eid = base.mesh.edges[0].id;
+    let fid = doc.push_feature(
+        "OversizedFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![eid],
+            edge_signatures: Vec::new(),
+            radius_mm: 60.0,
+            radius_end_mm: None,
+        },
+    );
+    let failed = doc.rebuild_incremental(&mut cache, 0.25);
+    let rep = failed
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("oversized fillet must emit GeometryFailureReport");
+    let valid_fit = rep.fit.expect("proven passing fit");
+    let authentic_prov = rep
+        .provenance
+        .clone()
+        .expect("rebuild must stamp cryptographic RepairProvenance");
+
+    // 2a. Mandatory provenance: provenance: None MUST be rejected unconditionally
+    let no_prov_err = execute_domain_command_with_cache(
+        &mut doc,
+        &mut cache,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: fid,
+            fit: valid_fit,
+            provenance: None,
+        },
+        &CommandExecutionOptions::default(),
+    );
+    assert!(
+        no_prov_err.is_err(),
+        "RepairFeatureGeometryFit without RepairProvenance must be rejected"
+    );
+
+    // 2b. Bound-conforming yet geometrically infeasible fit (R <= 50 mm on a 10 mm cube -> R=50 mm
+    //     satisfies the numerical bound `50 <= 50` but FAILS live OCCT B-Rep rebuild!)
+    let infeasible_fit = GeometryFit::closed(50.0, FitMeasure::Radius, FitBound::AtMost, Some(eid));
+    assert!(infeasible_fit.is_satisfied_by(50.0));
+    let doc_hash_before = ContentHash::from_json(&doc);
+    let direct_infeasible = doc.apply_transactional_geometry_fit_repair(
+        fid,
+        &infeasible_fit,
+        &authentic_prov,
+        &mut cache,
+        0.25,
+    );
+    assert!(
+        direct_infeasible.is_err(),
+        "apply_transactional_geometry_fit_repair must reject geometrically infeasible candidate"
+    );
+    assert_eq!(
+        ContentHash::from_json(&doc),
+        doc_hash_before,
+        "failed transactional repair must leave document bit-for-bit untouched"
+    );
+
+    let cmd_infeasible = execute_domain_command_with_cache(
+        &mut doc,
+        &mut cache,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: fid,
+            fit: infeasible_fit,
+            provenance: Some(authentic_prov.clone()),
+        },
+        &CommandExecutionOptions::default(),
+    );
+    assert!(
+        cmd_infeasible.is_err(),
+        "command_engine must roll back repair that leaves target feature failing (even when error count is unchanged)"
+    );
+    assert_eq!(
+        ContentHash::from_json(&doc),
+        doc_hash_before,
+        "rolled-back command must not mutate document"
+    );
+
+    // 2c. Valid transactional repair proves geometric feasibility via live OCCT rebuild
+    let (receipt, rebuilt) = execute_domain_command_with_cache(
+        &mut doc,
+        &mut cache,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: fid,
+            fit: valid_fit,
+            provenance: Some(authentic_prov),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("valid transactional repair must commit");
+    assert!(receipt.committed && !receipt.rolled_back && rebuilt.diagnostics.is_empty());
+    assert!(
+        matches!(
+            receipt.repair_verification,
+            Some(RepairVerificationStatus::GeometricallyVerified {
+                rebuilt_volume_mm3, ..
+            }) if rebuilt_volume_mm3 > 500.0
+        ),
+        "committed repair must record GeometricallyVerified status, got {:?}",
+        receipt.repair_verification
+    );
+
+    // 3. P1 End-to-End Cooperative Cancellation into OCCT C++ (`Message_ProgressIndicator`)
+    let tok = CancellationToken::new();
+    tok.cancel();
+    {
+        let _guard = ScopedOcctCancelGuard::bind(tok.kernel_flag());
+        let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box1");
+        let b2 = BrepSolid::make_box([10.0, 10.0, 30.0], [5.0, 5.0, -5.0]).expect("box2");
+        let err = b1
+            .cut(&b2)
+            .err()
+            .expect("cancelled OCCT boolean must abort with KernelErrorCode::Cancelled");
+        assert_eq!(err.code, KernelErrorCode::Cancelled);
+        let frep =
+            GeometryFailureReport::from_kernel_error("boolean", "val23::boolean_cut", &err, None);
+        assert_eq!(frep.code.class, ErrorClass::ResourceLimit);
+    }
+
+    // After guard drop, thread-local OCCT cancel flag is cleanly restored and booleans succeed
+    let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box1 after drop");
+    let b2 = BrepSolid::make_box([10.0, 10.0, 30.0], [5.0, 5.0, -5.0]).expect("box2 after drop");
+    let cut_ok = b1
+        .cut(&b2)
+        .expect("OCCT boolean must succeed after ScopedOcctCancelGuard drop");
+    assert!(cut_ok.mass_properties().volume_mm3 > 0.0);
+
+    // Cancellable incremental rebuild aborts cleanly without poisoning RebuildCache
+    let mut fresh_cache = RebuildCache::default();
+    let aborted = doc.rebuild_incremental_cancellable(&mut fresh_cache, 0.25, Some(&tok));
+    assert!(aborted.cancelled && aborted.evaluated_features == 0 && aborted.solid.is_none());
+    let recovered = doc.rebuild_incremental_cancellable(&mut fresh_cache, 0.25, None);
+    assert!(!recovered.cancelled && recovered.solid.is_some());
+    assert!(recovered.mass_props.volume_mm3 > 500.0);
 }

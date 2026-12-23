@@ -87,6 +87,9 @@
 #include <Message.hxx>
 #include <Message_Messenger.hxx>
 #include <Message_Printer.hxx>
+#include <Message_ProgressIndicator.hxx>
+#include <Message_ProgressRange.hxx>
+#include <Standard_Version.hxx>
 #include <Quantity_Color.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Controller.hxx>
@@ -172,6 +175,73 @@ static std::string to_std_string(rust::Str s) {
 static std::string occt_err_msg(const Standard_Failure& ex) {
     const char* msg = ex.GetMessageString();
     return (msg && msg[0] != '\0') ? std::string(msg) : std::string("OCCT exception");
+}
+
+// Thread-local cooperative cancellation bridge into OpenCASCADE 7.5–7.9 Message_ProgressIndicator.
+// Bound via Rust RAII `ScopedOcctCancelGuard` so worker threads can abort Booleans, Fillets,
+// Chamfers, Shells, and IncrementalMesh tessellation mid-flight without waiting for full completion.
+static thread_local const OcctCancelFlag* g_tl_cancel_flag = nullptr;
+
+std::unique_ptr<OcctCancelFlag> new_occt_cancel_flag() {
+    return std::make_unique<OcctCancelFlag>();
+}
+
+void set_occt_cancel_flag(const OcctCancelFlag& flag) {
+    flag.cancelled.store(true, std::memory_order_release);
+}
+
+bool is_occt_cancel_flag_set(const OcctCancelFlag& flag) {
+    return flag.cancelled.load(std::memory_order_acquire);
+}
+
+size_t occt_cancel_flag_addr(const OcctCancelFlag& flag) {
+    return reinterpret_cast<size_t>(&flag);
+}
+
+size_t swap_occt_thread_cancel_flag(size_t flag_ptr) {
+    const size_t prev = reinterpret_cast<size_t>(g_tl_cancel_flag);
+    g_tl_cancel_flag = reinterpret_cast<const OcctCancelFlag*>(flag_ptr);
+    return prev;
+}
+
+static inline bool occt_is_cancelled() noexcept {
+    return g_tl_cancel_flag != nullptr &&
+           g_tl_cancel_flag->cancelled.load(std::memory_order_acquire);
+}
+
+struct OcctCancelledError : public std::runtime_error {
+    explicit OcctCancelledError(const char* op_name)
+        : std::runtime_error(
+              std::string("E_CANCELLED|") + op_name + " kooperativ abgebrochen") {}
+};
+
+static inline void occt_throw_if_cancelled(const char* op_name) {
+    if (occt_is_cancelled()) {
+        throw OcctCancelledError(op_name);
+    }
+}
+
+class ThreadCancelProgress final : public Message_ProgressIndicator {
+public:
+    explicit ThreadCancelProgress(const OcctCancelFlag* flag) : m_flag(flag) {}
+    void Show(const Message_ProgressScope&, const Standard_Boolean) override {}
+    Standard_Boolean UserBreak() override {
+        return (m_flag != nullptr && m_flag->cancelled.load(std::memory_order_acquire))
+                   ? Standard_True
+                   : Standard_False;
+    }
+
+private:
+    const OcctCancelFlag* m_flag;
+};
+
+static inline Message_ProgressRange make_cancel_progress_range(
+    Handle(Message_ProgressIndicator)& holder) {
+    if (g_tl_cancel_flag == nullptr) {
+        return Message_ProgressRange();
+    }
+    holder = new ThreadCancelProgress(g_tl_cancel_flag);
+    return holder->Start();
 }
 
 #define OCCT_FFI_CATCH_ALL(code_prefix, op_label) \
@@ -2460,6 +2530,7 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     const TopoDS_Shape& a,
     const TopoDS_Shape& b,
     const char* op_name) {
+    occt_throw_if_cancelled(op_name);
     if (a.IsNull() || b.IsNull()) {
         throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
     }
@@ -2477,6 +2548,7 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
                          const TopoDS_Shape* orig_b = nullptr,
                          const Handle(BRepTools_History)& pre_hist = Handle(BRepTools_History)())
         -> std::unique_ptr<ShapeHandle> {
+        occt_throw_if_cancelled(op_name);
         TopTools_ListOfShape args;
         args.Append(lhs);
         TopTools_ListOfShape tools;
@@ -2488,7 +2560,9 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
         op.SetNonDestructive(Standard_True);
         op.SetRunParallel(Standard_True);
         op.SetFuzzyValue(fuzzy);
-        op.Build();
+        Handle(Message_ProgressIndicator) prog;
+        op.Build(make_cancel_progress_range(prog));
+        occt_throw_if_cancelled(op_name);
         if (!op.IsDone() || op.HasErrors()) {
             throw std::runtime_error(
                 std::string("E_BOOLEAN_FAILED|") + op_name + " failed (fuzzy=" + std::to_string(fuzzy) + ")");
@@ -2532,6 +2606,8 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
         prev_fuzzy = fuzzy;
         try {
             return try_stage(a, b, fuzzy, si + 1, false, 0, 0);
+        } catch (const OcctCancelledError&) {
+            throw;
         } catch (const Standard_Failure& ex) {
             last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
         } catch (const std::exception& ex) {
@@ -2541,15 +2617,19 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
 
     // Attempt 4: heal deep copies of `a` and `b` via strict history-preserving ShapeFix_Shape,
     // then retry strictly within `policy.max_allowed_fuzzy_mm` (never hardcoded 5e-4!).
+    occt_throw_if_cancelled(op_name);
     try {
         Handle(BRepTools_History) pre_hist;
         uint32_t heal_ambig = 0;
         uint32_t heal_unmatched = 0;
         TopoDS_Shape fixed_a = heal_copy_recording_history(a, pre_hist, &heal_ambig, &heal_unmatched);
+        occt_throw_if_cancelled(op_name);
         TopoDS_Shape fixed_b = heal_copy_recording_history(b, pre_hist, &heal_ambig, &heal_unmatched);
         return try_stage(
             fixed_a, fixed_b, policy.max_allowed_fuzzy_mm, 4, true,
             heal_ambig, heal_unmatched, &a, &b, pre_hist);
+    } catch (const OcctCancelledError&) {
+        throw;
     } catch (const Standard_Failure& ex) {
         last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
     } catch (const std::exception& ex) {
@@ -2567,6 +2647,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
     const TopoDS_Shape& base,
     const TopTools_ListOfShape& tool_list,
     const char* op_name) {
+    occt_throw_if_cancelled(op_name);
     if (base.IsNull()) {
         throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
     }
@@ -2589,6 +2670,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
                                const TopTools_ListOfShape* orig_tools = nullptr,
                                const Handle(BRepTools_History)& pre_hist = Handle(BRepTools_History)())
         -> std::unique_ptr<ShapeHandle> {
+        occt_throw_if_cancelled(op_name);
         TopTools_ListOfShape args;
         args.Append(lhs);
 
@@ -2598,7 +2680,9 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         op.SetNonDestructive(Standard_True);
         op.SetRunParallel(Standard_True);
         op.SetFuzzyValue(fuzzy);
-        op.Build();
+        Handle(Message_ProgressIndicator) prog;
+        op.Build(make_cancel_progress_range(prog));
+        occt_throw_if_cancelled(op_name);
         if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull()) {
             throw std::runtime_error(
                 std::string("E_BOOLEAN_FAILED|") + op_name + " batch failed (fuzzy=" + std::to_string(fuzzy) + ")");
@@ -2643,6 +2727,8 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         prev_fuzzy = fuzzy;
         try {
             return try_batch_stage(base, tool_list, fuzzy, si + 1, false, 0, 0);
+        } catch (const OcctCancelledError&) {
+            throw;
         } catch (const Standard_Failure& ex) {
             last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
         } catch (const std::exception& ex) {
@@ -2652,6 +2738,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
 
     // Attempt 4: heal deep copies of base and every tool via strict history-preserving healing,
     // then retry strictly within `policy.max_allowed_fuzzy_mm`.
+    occt_throw_if_cancelled(op_name);
     try {
         Handle(BRepTools_History) pre_hist;
         uint32_t heal_ambig = 0;
@@ -2659,6 +2746,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         TopoDS_Shape fixed_base = heal_copy_recording_history(base, pre_hist, &heal_ambig, &heal_unmatched);
         TopTools_ListOfShape fixed_tools;
         for (TopTools_ListOfShape::Iterator it(tool_list); it.More(); it.Next()) {
+            occt_throw_if_cancelled(op_name);
             if (!it.Value().IsNull()) {
                 fixed_tools.Append(
                     heal_copy_recording_history(it.Value(), pre_hist, &heal_ambig, &heal_unmatched));
@@ -2678,6 +2766,8 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         return try_batch_stage(
             fixed_base, fixed_tools, policy.max_allowed_fuzzy_mm, 4, true,
             heal_ambig, heal_unmatched, &base, &tool_list, pre_hist);
+    } catch (const OcctCancelledError&) {
+        throw;
     } catch (const Standard_Failure& ex) {
         last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
     } catch (const std::exception& ex) {
@@ -2691,6 +2781,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
 }
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
+    occt_throw_if_cancelled("BooleanFuse");
     OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Fuse>(a.shape, b.shape, "BooleanFuse");
@@ -2698,6 +2789,7 @@ std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandl
 }
 
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
+    occt_throw_if_cancelled("BooleanCut");
     OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Cut>(a.shape, b.shape, "BooleanCut");
@@ -2705,6 +2797,7 @@ std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle
 }
 
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
+    occt_throw_if_cancelled("BooleanCommon");
     OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Common>(a.shape, b.shape, "BooleanCommon");
@@ -2782,6 +2875,7 @@ void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
 std::unique_ptr<ShapeHandle> fuse_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
+    occt_throw_if_cancelled("BooleanFuseMany");
     OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_batch_boolean_with_healing<BRepAlgoAPI_Fuse>(base.shape, tools.shapes, "BooleanFuseMany");
@@ -2798,6 +2892,7 @@ std::unique_ptr<ShapeHandle> fuse_many_shapes(
 std::unique_ptr<ShapeHandle> cut_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
+    occt_throw_if_cancelled("BooleanCutMany");
     OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_batch_boolean_with_healing<BRepAlgoAPI_Cut>(base.shape, tools.shapes, "BooleanCutMany");
@@ -3746,6 +3841,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double radius) {
+    occt_throw_if_cancelled("Fillet");
     OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Fillet: Quellgeometrie ist leer");
@@ -3805,7 +3901,10 @@ std::unique_ptr<ShapeHandle> apply_fillet(
         if (added == 0) {
             throw std::runtime_error("E_INVALID_INPUT|No valid edges found for fillet");
         }
-        mk.Build();
+        occt_throw_if_cancelled("Fillet");
+        Handle(Message_ProgressIndicator) prog;
+        mk.Build(make_cancel_progress_range(prog));
+        occt_throw_if_cancelled("Fillet");
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Fillet could not be built (radius may be too large for selected edges)");
         }
@@ -3827,6 +3926,7 @@ std::unique_ptr<ShapeHandle> apply_variable_fillet(
     rust::Slice<const uint32_t> edge_ids,
     double radius_start,
     double radius_end) {
+    occt_throw_if_cancelled("VariableFillet");
     OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|VariableFillet: Quellgeometrie ist leer");
@@ -3881,7 +3981,10 @@ std::unique_ptr<ShapeHandle> apply_variable_fillet(
         if (added == 0) {
             throw std::runtime_error("E_INVALID_INPUT|No valid sharp edges found for variable fillet");
         }
-        mk.Build();
+        occt_throw_if_cancelled("VariableFillet");
+        Handle(Message_ProgressIndicator) prog;
+        mk.Build(make_cancel_progress_range(prog));
+        occt_throw_if_cancelled("VariableFillet");
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT VariableFillet could not be built (radii may be too large for selected edges)");
         }
@@ -3902,6 +4005,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double distance) {
+    occt_throw_if_cancelled("Chamfer");
     OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Chamfer: Quellgeometrie ist leer");
@@ -3952,7 +4056,10 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
         if (added == 0) {
             throw std::runtime_error("E_INVALID_INPUT|No valid edges found for chamfer");
         }
-        mk.Build();
+        occt_throw_if_cancelled("Chamfer");
+        Handle(Message_ProgressIndicator) prog;
+        mk.Build(make_cancel_progress_range(prog));
+        occt_throw_if_cancelled("Chamfer");
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Chamfer could not be built (distance may be too large)");
         }
@@ -3973,6 +4080,7 @@ std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness) {
+    occt_throw_if_cancelled("Shell");
     OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Shell: Quellgeometrie ist leer");
@@ -4007,8 +4115,21 @@ std::unique_ptr<ShapeHandle> apply_shell(
             throw std::runtime_error("E_INVALID_INPUT|No valid face IDs provided for Shell");
         }
 
+        occt_throw_if_cancelled("Shell");
+        Handle(Message_ProgressIndicator) prog;
         BRepOffsetAPI_MakeThickSolid mk;
-        mk.MakeThickSolidByJoin(shape.shape, faces_to_remove, -std::abs(thickness), 1e-3);
+        mk.MakeThickSolidByJoin(
+            shape.shape,
+            faces_to_remove,
+            -std::abs(thickness),
+            1e-3,
+            BRepOffset_Skin,
+            Standard_False,
+            Standard_False,
+            GeomAbs_Arc,
+            Standard_False,
+            make_cancel_progress_range(prog));
+        occt_throw_if_cancelled("Shell");
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Shell (MakeThickSolid) failed — try smaller wall thickness");
         }
@@ -8303,9 +8424,13 @@ TessellationResult tessellate_shape(
     double linear_deflection,
     double angular_deflection) {
     try {
+        if (occt_is_cancelled()) {
+            return TessellationResult{};
+        }
         OcctScopedLock lock(g_occt_kernel_mutex);
         TessellationResult out;
-        if (shape.shape.IsNull() ||
+        if (occt_is_cancelled() ||
+            shape.shape.IsNull() ||
             !is_valid_pos(linear_deflection, 1e-6) ||
             !is_valid_pos(angular_deflection, 1e-6)) {
             return out;
@@ -8321,15 +8446,26 @@ TessellationResult tessellate_shape(
         mesh_params.InParallel = Standard_True;
         mesh_params.InternalVerticesMode = Standard_True;
         mesh_params.ControlSurfaceDeflection = Standard_True;
-        BRepMesh_IncrementalMesh mesher(shape.shape, mesh_params);
+        Handle(Message_ProgressIndicator) prog;
+        BRepMesh_IncrementalMesh mesher(shape.shape, mesh_params, make_cancel_progress_range(prog));
+        if (occt_is_cancelled()) {
+            return out;
+        }
         if (!mesher.IsDone()) {
-            mesher.Perform();
+            Handle(Message_ProgressIndicator) prog2;
+            mesher.Perform(make_cancel_progress_range(prog2));
+        }
+        if (occt_is_cancelled()) {
+            return out;
         }
 
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
 
         for (int f_idx = 1; f_idx <= face_map.Extent(); ++f_idx) {
+            if (occt_is_cancelled()) {
+                return TessellationResult{};
+            }
             const TopoDS_Face& face = TopoDS::Face(face_map(f_idx));
             TopLoc_Location loc;
             Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
@@ -10202,9 +10338,14 @@ void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection
         mesh_params.InParallel = Standard_True;
         mesh_params.InternalVerticesMode = Standard_True;
         mesh_params.ControlSurfaceDeflection = Standard_True;
-        BRepMesh_IncrementalMesh mesher(shape.shape, mesh_params);
+        occt_throw_if_cancelled("ExportSTL");
+        Handle(Message_ProgressIndicator) prog;
+        BRepMesh_IncrementalMesh mesher(shape.shape, mesh_params, make_cancel_progress_range(prog));
+        occt_throw_if_cancelled("ExportSTL");
         if (!mesher.IsDone()) {
-            mesher.Perform();
+            Handle(Message_ProgressIndicator) prog2;
+            mesher.Perform(make_cancel_progress_range(prog2));
+            occt_throw_if_cancelled("ExportSTL");
         }
         StlAPI_Writer writer;
         writer.ASCIIMode() = false;
@@ -10607,6 +10748,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
     rust::Slice<const uint32_t> edge_ids,
     double dist1,
     double dist2) {
+    occt_throw_if_cancelled("ChamferTwoDist");
     OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Asymmetrische Fase: Quellgeometrie ist leer");
@@ -10657,7 +10799,10 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
         if (added == 0) {
             throw std::runtime_error("E_INVALID_PARAM|Keine gültigen Kanten für asymmetrische Fase");
         }
-        mk.Build();
+        occt_throw_if_cancelled("ChamferTwoDist");
+        Handle(Message_ProgressIndicator) prog;
+        mk.Build(make_cancel_progress_range(prog));
+        occt_throw_if_cancelled("ChamferTwoDist");
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OP_FAILED|Asymmetrische Fase fehlgeschlagen");
         }

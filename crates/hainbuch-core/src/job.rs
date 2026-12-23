@@ -7,28 +7,38 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Thread-safe cooperative cancellation handle shared between caller/UI and solver loops.
+/// Thread-safe cooperative cancellation handle shared between caller/UI, Rust solver loops,
+/// and OpenCASCADE C++ operations (`Message_ProgressIndicator`).
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    kernel_flag: hainbuch_kernel::KernelCancelFlag,
 }
 
 impl CancellationToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            kernel_flag: hainbuch_kernel::KernelCancelFlag::new(),
         }
     }
 
-    /// Signals cancellation to all holders of this token (idempotent, lock-free).
+    /// Signals cancellation to all holders of this token and any bound OCCT thread (idempotent, lock-free).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.kernel_flag.cancel();
     }
 
     /// Returns `true` once [`Self::cancel`] has been invoked.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns the paired OpenCASCADE C++ atomic cancellation flag for RAII thread binding.
+    #[inline]
+    pub fn kernel_flag(&self) -> &hainbuch_kernel::KernelCancelFlag {
+        &self.kernel_flag
     }
 }
 
@@ -59,18 +69,21 @@ impl fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
-/// Jointly synchronized fuel accounting state `(spent, reserved)` guaranteeing linearizability
-/// across concurrent `consume_fuel`, `reserve_subtask_budget`, and `settle` calls with zero
-/// double-counting spikes or ARM64 StoreLoad reordering races.
+/// Jointly synchronized fuel accounting state `(spent, reserved, closed)` guaranteeing strict
+/// linearizability across concurrent `consume_fuel`, `reserve_subtask_budget`, and `settle` calls:
+/// - **Check-before-write**: `consume_checked` NEVER mutates `spent` when the request would exceed
+///   `limit`, preserving the global invariant `spent + reserved <= limit` at every instant.
+/// - **Non-reusable settled child budgets**: `close()` atomically seals a child `FuelState` on
+///   settlement/drop so any retained clone of the child `JobContext` fails with `OutOfFuel`.
 #[derive(Debug, Default)]
 pub struct FuelState {
-    inner: Mutex<(u64, u64)>,
+    inner: Mutex<(u64, u64, bool)>,
 }
 
 impl FuelState {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new((0, 0)),
+            inner: Mutex::new((0, 0, false)),
         }
     }
 
@@ -88,6 +101,10 @@ impl FuelState {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).2
+    }
+
     pub fn load_committed(&self) -> u64 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.0.saturating_add(g.1)
@@ -95,19 +112,33 @@ impl FuelState {
 
     fn consume_checked(&self, units: u64, limit: Option<u64>) -> Result<u64, JobError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let next_spent = g.0.saturating_add(units);
-        let committed = next_spent.saturating_add(g.1);
-        g.0 = next_spent;
+        if g.2 {
+            return Err(JobError::OutOfFuel);
+        }
         if let Some(lim) = limit {
+            let Some(next_spent) = g.0.checked_add(units) else {
+                return Err(JobError::OutOfFuel);
+            };
+            let Some(committed) = next_spent.checked_add(g.1) else {
+                return Err(JobError::OutOfFuel);
+            };
             if committed > lim {
                 return Err(JobError::OutOfFuel);
             }
+            g.0 = next_spent;
+            Ok(next_spent)
+        } else {
+            let next_spent = g.0.saturating_add(units);
+            g.0 = next_spent;
+            Ok(next_spent)
         }
-        Ok(next_spent)
     }
 
     fn reserve_checked(&self, requested: u64, limit: Option<u64>) -> Result<(), JobError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.2 {
+            return Err(JobError::OutOfFuel);
+        }
         if let Some(lim) = limit {
             let Some(committed) = g.0.checked_add(g.1).and_then(|v| v.checked_add(requested))
             else {
@@ -119,6 +150,14 @@ impl FuelState {
         }
         g.1 = g.1.saturating_add(requested);
         Ok(())
+    }
+
+    /// Atomically seals this fuel state so no further consumption or reservation can occur
+    /// after settlement, returning the exact final `spent` total.
+    fn close_and_load_spent(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.2 = true;
+        g.0
     }
 
     fn settle_reservation(&self, actual_spent: u64, reserved_units: u64) {
@@ -270,6 +309,9 @@ impl JobContext {
                 return Err(JobError::DeadlineExceeded);
             }
         }
+        if self.fuel_spent.is_closed() {
+            return Err(JobError::OutOfFuel);
+        }
         if let Some(limit) = self.fuel_limit {
             if self.fuel_spent.load_committed() > limit {
                 return Err(JobError::OutOfFuel);
@@ -351,6 +393,12 @@ impl JobContext {
         self.fuel_spent.load_reserved()
     }
 
+    /// Returns total committed fuel units (`spent + reserved`) saturating at `u64::MAX`.
+    #[inline]
+    pub fn fuel_committed(&self) -> u64 {
+        self.fuel_spent.load_committed()
+    }
+
     /// Updates progress fraction clamped to `[0.0, 1.0]`.
     pub fn set_progress(&self, fraction: f32) {
         let clamped = if fraction.is_finite() {
@@ -400,7 +448,13 @@ impl ReservedSubtaskBudget {
             return 0;
         }
         self.settled = true;
-        let actual_spent = self.child.fuel_spent().min(self.reserved_units);
+        // Atomically seal child fuel state FIRST so no retained clone can continue consuming
+        // fuel after settlement (strictly non-reusable settled child context).
+        let actual_spent = self
+            .child
+            .fuel_spent
+            .close_and_load_spent()
+            .min(self.reserved_units);
         self.parent
             .fuel_spent
             .settle_reservation(actual_spent, self.reserved_units);
@@ -473,21 +527,46 @@ mod tests {
     }
 
     #[test]
-    fn fuel_counter_saturates_without_wraparound_and_subtasks_are_deterministic() {
-        // 1. Atomic saturation proof: starting near u64::MAX must NEVER wrap around!
-        let ctx = JobContext::with_fuel_limit(100);
-        ctx.fuel_spent.store(u64::MAX - 3, Ordering::Release);
-        assert_eq!(ctx.consume_fuel(10), Err(JobError::OutOfFuel));
+    fn fuel_counter_enforces_check_before_write_saturation_and_non_reusable_settled_child() {
+        // 1. Check-before-write global budget invariant:
+        //    limit = 100, spent = 30, reserved = 60 -> consume_fuel(20) MUST fail WITHOUT mutating spent!
+        let budget = JobContext::with_fuel_limit(100);
+        assert!(budget.consume_fuel(30).is_ok());
+        let res = budget.reserve_subtask_budget(60).expect("reserve 60");
+        assert_eq!(budget.fuel_spent(), 30);
+        assert_eq!(budget.fuel_reserved(), 60);
+        assert_eq!(budget.consume_fuel(20), Err(JobError::OutOfFuel));
         assert_eq!(
-            ctx.fuel_spent(),
-            u64::MAX,
-            "stored fuel counter must saturate at u64::MAX instead of wrapping"
+            budget.fuel_spent(),
+            30,
+            "rejected consume_fuel MUST NOT mutate spent (invariant spent+reserved <= limit)"
         );
-        assert_eq!(ctx.check(), Err(JobError::OutOfFuel));
-        assert_eq!(ctx.consume_fuel(5), Err(JobError::OutOfFuel));
-        assert_eq!(ctx.fuel_spent(), u64::MAX);
+        assert_eq!(budget.fuel_spent() + budget.fuel_reserved(), 90);
+        assert!(budget.consume_fuel(10).is_ok());
+        assert_eq!(budget.fuel_spent() + budget.fuel_reserved(), 100);
 
-        // 2. Per-subtask deterministic fuel across parallel threads (thread-schedule independent!)
+        // 2. Settled child context MUST NOT be reusable via cloned handle!
+        let leaked_child = res.context().clone();
+        assert!(leaked_child.consume_fuel(12).is_ok());
+        assert_eq!(res.settle(), 12);
+        assert_eq!(leaked_child.check(), Err(JobError::OutOfFuel));
+        assert_eq!(leaked_child.consume_fuel(1), Err(JobError::OutOfFuel));
+        assert_eq!(budget.fuel_spent(), 52);
+        assert_eq!(budget.fuel_reserved(), 0);
+
+        // 3. Overflow-safe bounded rejection & unbounded saturation (zero wrap-around!)
+        let bounded = JobContext::with_fuel_limit(100);
+        bounded.fuel_spent.store(u64::MAX - 3, Ordering::Release);
+        assert_eq!(bounded.consume_fuel(10), Err(JobError::OutOfFuel));
+        assert_eq!(bounded.fuel_spent(), u64::MAX - 3);
+        assert_eq!(bounded.check(), Err(JobError::OutOfFuel));
+
+        let unbounded = JobContext::new();
+        unbounded.fuel_spent.store(u64::MAX - 3, Ordering::Release);
+        assert!(unbounded.consume_fuel(10).is_ok());
+        assert_eq!(unbounded.fuel_spent(), u64::MAX);
+
+        // 4. Per-subtask deterministic fuel across parallel threads (thread-schedule independent!)
         let parent = JobContext::with_fuel_limit(1_000);
         let children: Vec<JobContext> = (0..4).map(|_| parent.subtask_budget(50)).collect();
         let handles: Vec<_> = children
@@ -511,9 +590,9 @@ mod tests {
             assert_eq!(h.join().expect("worker thread"), 50);
         }
         for sub in &children {
-            assert_eq!(sub.fuel_spent(), 51);
+            assert_eq!(sub.fuel_spent(), 50);
             assert!(parent.merge_subtask_fuel(sub).is_ok());
         }
-        assert_eq!(parent.fuel_spent(), 204);
+        assert_eq!(parent.fuel_spent(), 200);
     }
 }

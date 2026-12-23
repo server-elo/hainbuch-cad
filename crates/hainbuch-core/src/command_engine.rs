@@ -118,6 +118,10 @@ pub struct CommandReceipt {
     pub error_count: usize,
     pub warning_count: usize,
     pub diagnostics: Vec<String>,
+    /// Explicit geometric feasibility verification status when executing a geometry-fit repair,
+    /// cleanly separating numerical bound conformance from live OCCT B-Rep rebuild proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_verification: Option<crate::failure::RepairVerificationStatus>,
 }
 
 fn validate_identifier(name: &str, label: &str) -> Result<(), CommandError> {
@@ -282,7 +286,13 @@ fn apply_single_command(
             if !doc.features.iter().any(|f| f.id == *feature_id) {
                 return Err(CommandError::FeatureNotFound(*feature_id));
             }
-            doc.apply_verified_geometry_fit_repair(*feature_id, fit, provenance.as_ref())
+            let Some(prov) = provenance.as_ref() else {
+                return Err(CommandError::InvalidInput(
+                    "Geometrie-Reparatur abgelehnt: Kryptografische RepairProvenance ist fuer produktive Reparaturen verpflichtend."
+                        .into(),
+                ));
+            };
+            doc.apply_verified_geometry_fit_repair(*feature_id, fit, prov)
                 .map_err(CommandError::InvalidInput)
         }
         DomainCommand::Batch { commands } => {
@@ -365,9 +375,78 @@ pub fn execute_domain_command_with_cache(
         .map(|d| format!("[{:?}/{:?}] {}", d.severity, d.code, d.message))
         .collect();
 
-    // Roll back ONLY on non-dry-run edits that introduce NEW errors (or keep >= 1 error when the
-    // part previously had 0 errors), and return an inspectable dry-run `CommandReceipt` when `opts.dry_run`.
-    let introduced_errors = !errors.is_empty() && errors.len() > prev_err_count;
+    // Collect any feature IDs explicitly targeted by RepairFeatureGeometryFit (incl. inside Batch)
+    // so transactional repair verification guarantees target features actually rebuild cleanly!
+    fn collect_repair_targets(
+        cmd: &DomainCommand,
+        out: &mut Vec<(FeatureId, crate::failure::GeometryFit)>,
+    ) {
+        match cmd {
+            DomainCommand::RepairFeatureGeometryFit {
+                feature_id, fit, ..
+            } => {
+                out.push((*feature_id, *fit));
+            }
+            DomainCommand::Batch { commands } => {
+                for sub in commands {
+                    collect_repair_targets(sub, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut repair_targets = Vec::new();
+    collect_repair_targets(cmd, &mut repair_targets);
+
+    let repair_infeasible_reason: Option<(f64, String)> = if repair_targets.is_empty() {
+        None
+    } else {
+        let mut failed: Option<(f64, String)> = None;
+        for (rfid, rfit) in &repair_targets {
+            let feat_errs: Vec<String> = build
+                .diagnostics
+                .iter()
+                .filter(|d| d.feature_id == *rfid && d.severity == Severity::Error)
+                .map(|d| d.message.clone())
+                .collect();
+            if !feat_errs.is_empty() || build.solid.is_none() || build.mass_props.volume_mm3 <= 0.0
+            {
+                let attempted = rfit.suggested_repair_value().unwrap_or(rfit.size);
+                let reason = if feat_errs.is_empty() {
+                    format!("Feature #{rfid} lieferte keinen gueltigen Volumenkoerper")
+                } else {
+                    feat_errs.join("; ")
+                };
+                failed = Some((attempted, reason));
+                break;
+            }
+        }
+        failed
+    };
+
+    let repair_verification = if repair_targets.is_empty() {
+        None
+    } else if let Some((attempted_value, ref reason)) = repair_infeasible_reason {
+        Some(
+            crate::failure::RepairVerificationStatus::BoundConformingButInfeasible {
+                attempted_value,
+                reason: reason.clone(),
+            },
+        )
+    } else {
+        let (_, rfit) = repair_targets[0];
+        let verified_value = rfit.suggested_repair_value().unwrap_or(rfit.size);
+        Some(
+            crate::failure::RepairVerificationStatus::GeometricallyVerified {
+                verified_value,
+                rebuilt_volume_mm3: build.mass_props.volume_mm3,
+            },
+        )
+    };
+
+    // Roll back on non-dry-run edits that introduce NEW errors OR leave a repaired feature broken!
+    let introduced_errors =
+        (!errors.is_empty() && errors.len() > prev_err_count) || repair_infeasible_reason.is_some();
     if introduced_errors && opts.auto_rollback_on_error && !opts.dry_run {
         if let Some(pre) = pre_cache_hashes {
             let keep_len = cache
@@ -379,7 +458,14 @@ pub fn execute_domain_command_with_cache(
             cache.entries.truncate(keep_len);
             cache.final_artifacts = None;
         }
-        return Err(CommandError::RebuildFailed(errors));
+        let mut rb_errors = errors;
+        if let Some((attempted, reason)) = repair_infeasible_reason {
+            rb_errors.push(format!(
+                "Geometrie-Reparatur nicht machbar (BoundConformingButInfeasible bei {}): {reason}",
+                crate::failure::GeometryFit::format_size_value(attempted)
+            ));
+        }
+        return Err(CommandError::RebuildFailed(rb_errors));
     }
 
     let after_doc_hash = ContentHash::from_json(&candidate);
@@ -398,6 +484,7 @@ pub fn execute_domain_command_with_cache(
         error_count: errors.len(),
         warning_count,
         diagnostics,
+        repair_verification,
     };
     Ok((receipt, build))
 }

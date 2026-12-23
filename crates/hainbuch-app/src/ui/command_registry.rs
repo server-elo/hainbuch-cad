@@ -1220,4 +1220,50 @@ mod tests {
             "German umlaut query 'Rückgängig' must find edit.undo"
         );
     }
+
+    #[test]
+    fn command_palette_search_meets_60fps_frame_budget_p95() {
+        let ctx_solid = RibbonContext {
+            has_solid: true,
+            has_sketch: true,
+            ..Default::default()
+        };
+        let favs = vec![
+            "feature.fillet".to_string(),
+            "workspace.metrology".to_string(),
+        ];
+        let recent = vec!["edit.undo".to_string(), "feature.shell".to_string()];
+        let queries = [
+            "",
+            "fillet",
+            "verrundung",
+            "lochkreis",
+            "Fläche",
+            "Rückgängig",
+            "dunkel",
+            "step",
+            "fem",
+            "spannkraft",
+        ];
+        let mut samples_us = Vec::with_capacity(200);
+        for i in 0..200 {
+            let q = queries[i % queries.len()];
+            let lang = if i % 2 == 0 {
+                UiLanguage::De
+            } else {
+                UiLanguage::En
+            };
+            let t0 = std::time::Instant::now();
+            let hits = search_commands(q, lang, &ctx_solid, &favs, &recent);
+            let dt_us = t0.elapsed().as_micros();
+            assert!(!hits.is_empty() || q == "spannkraft");
+            samples_us.push(dt_us);
+        }
+        samples_us.sort_unstable();
+        let p95_us = samples_us[(samples_us.len() * 95) / 100];
+        assert!(
+            p95_us < 16_700,
+            "Command Palette P95 search latency must stay well below 16.7 ms (60 FPS frame budget), got {p95_us} us"
+        );
+    }
 }

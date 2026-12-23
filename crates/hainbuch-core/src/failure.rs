@@ -227,6 +227,35 @@ pub struct RepairProvenance {
     pub tnp_ref_keys: Vec<String>,
 }
 
+/// Explicitly separates purely numerical bound conformance (`fit.is_satisfied_by(val)`) from
+/// actual OpenCASCADE B-Rep geometric feasibility proven by a live speculative rebuild.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RepairVerificationStatus {
+    /// Parameter satisfies the numerical [`GeometryFit`] inequality, but has NOT yet been
+    /// proven geometrically buildable via a live OpenCASCADE B-Rep rebuild.
+    BoundConformingUnverified { candidate_value: f64 },
+    /// Parameter satisfies the numerical [`GeometryFit`] bound AND passed a live OpenCASCADE
+    /// B-Rep rebuild with zero `Severity::Error` diagnostics on the repaired feature and a valid solid.
+    GeometricallyVerified {
+        verified_value: f64,
+        rebuilt_volume_mm3: f64,
+    },
+    /// Parameter satisfies the numerical [`GeometryFit`] bound, yet the live OpenCASCADE B-Rep
+    /// rebuild still refused the feature (proving numerical bound conformance alone is NOT a
+    /// geometric feasibility certificate).
+    BoundConformingButInfeasible {
+        attempted_value: f64,
+        reason: String,
+    },
+}
+
+/// Result of a transactional, provenance-verified geometry repair commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransactionalRepairOutcome {
+    pub summary_de: String,
+    pub verification: RepairVerificationStatus,
+}
+
 /// Actionable remedy derived deterministically from an operation failure and optional [`GeometryFit`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GeometryRemedy {
@@ -379,6 +408,13 @@ impl GeometryFailureReport {
                 ErrorClass::Refusal,
                 GeometryRemedy::ChangeInput {
                     suggestion_de: "Dateipfad, Leserechte und CAD-Dateiformat pruefen".into(),
+                },
+            ),
+            KernelErrorCode::Cancelled => (
+                50,
+                ErrorClass::ResourceLimit,
+                GeometryRemedy::ChangeInput {
+                    suggestion_de: "Berechnung wurde kooperativ abgebrochen".into(),
                 },
             ),
         };

@@ -3809,6 +3809,7 @@ function renderFailureReportCard(container, diag, compact) {
 
     const suggested = fitSuggestedValue(fit);
     if (suggested !== null) {
+      const hasProvenance = Boolean(rep.provenance);
       const repairPayload = {
         type: 'repair_feature_geometry_fit',
         feature_id: diag.feature_id,
@@ -3820,14 +3821,19 @@ function renderFailureReportCard(container, diag, compact) {
       btn.className = 'btn primary';
       btn.style.cssText = 'font-size:11px;padding:3px 8px';
       btn.textContent = `Baubaren Wert übernehmen (${fitFormatNum(suggested)} ${unit})`;
+      btn.disabled = !hasProvenance;
+      if (!hasProvenance) {
+        btn.title = 'Kryptografische Revisionsbindung fehlt — Bauteil neu berechnen';
+      }
       btn.onclick = async () => {
+        if (!hasProvenance) return;
         btn.disabled = true;
         const preSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
         try {
           const ok = await executeDomainCommand(repairPayload);
           if (ok && preSnap) pushUndoSnapshotRaw(preSnap);
         } finally {
-          btn.disabled = false;
+          btn.disabled = !hasProvenance;
         }
       };
       actions.appendChild(btn);
@@ -3837,16 +3843,21 @@ function renderFailureReportCard(container, diag, compact) {
       dryBtn.className = 'btn';
       dryBtn.style.cssText = 'font-size:11px;padding:3px 8px';
       dryBtn.textContent = 'Vorschau (Dry-Run)';
+      dryBtn.disabled = !hasProvenance;
+      if (!hasProvenance) {
+        dryBtn.title = 'Kryptografische Revisionsbindung fehlt — Bauteil neu berechnen';
+      }
       dryBtn.onclick = async () => {
+        if (!hasProvenance) return;
         dryBtn.disabled = true;
         try {
           const ok = await executeDomainCommand(repairPayload, { dry_run: true });
           dryStatus.style.display = 'block';
           dryStatus.textContent = ok
-            ? `Dry-Run OK: Reparaturwert ${fitFormatNum(suggested)} ${unit} verifiziert (Modell unverändert).`
-            : 'Dry-Run abgelehnt: Bitte Geometrie oder aktuelle Revision prüfen.';
+            ? `Dry-Run geometrisch verifiziert: Reparaturwert ${fitFormatNum(suggested)} ${unit} baubar (Modell unverändert).`
+            : 'Dry-Run abgelehnt (Rollback): Wert geometrisch nicht baubar oder Revision veraltet.';
         } finally {
-          dryBtn.disabled = false;
+          dryBtn.disabled = !hasProvenance;
         }
       };
       actions.appendChild(dryBtn);

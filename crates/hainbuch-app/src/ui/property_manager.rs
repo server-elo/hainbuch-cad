@@ -930,6 +930,7 @@ pub fn draw_property_manager_contents(
                         );
                         ui.horizontal_wrapped(|ui| {
                             if let Some(suggested) = fit.suggested_repair_value() {
+                                let has_prov = frep.provenance.is_some();
                                 let repair_cmd =
                                     hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
                                         feature_id: fid,
@@ -943,14 +944,25 @@ pub fn draw_property_manager_contents(
                                     ),
                                     fit.measure.unit()
                                 );
-                                if ui.button(RichText::new(btn_lbl).strong()).clicked() {
+                                let apply_resp = ui
+                                    .add_enabled(has_prov, egui::Button::new(RichText::new(btn_lbl).strong()))
+                                    .on_disabled_hover_text(
+                                        "Kryptografische Revisionsbindung (RepairProvenance) fehlt — Bauteil bitte neu berechnen",
+                                    );
+                                if apply_resp.clicked() {
                                     match ctrl.apply_domain_command(
                                         &repair_cmd,
                                         &hainbuch_core::command_engine::CommandExecutionOptions::default(),
                                     ) {
                                         Ok(receipt) => {
+                                            let badge_txt = match receipt.repair_verification {
+                                                Some(hainbuch_core::failure::RepairVerificationStatus::GeometricallyVerified { .. }) => {
+                                                    "Geometrisch verifiziert & uebernommen"
+                                                }
+                                                _ => "Transaktional repariert",
+                                            };
                                             action = PropertyAction::Toast(format!(
-                                                "Transaktional repariert: {}",
+                                                "{badge_txt}: {}",
                                                 receipt.command_summary
                                             ));
                                         }
@@ -961,13 +973,15 @@ pub fn draw_property_manager_contents(
                                         }
                                     }
                                 }
-                                if ui
-                                    .small_button("Vorschau (Dry-Run)")
+                                let dry_resp = ui
+                                    .add_enabled(has_prov, egui::Button::new(RichText::new("Vorschau (Dry-Run)").small()))
                                     .on_hover_text(
-                                        "Prueft die Reparatur ohne das Bauteil zu aendern",
+                                        "Prueft die Reparatur per OCCT-Rebuild ohne das Bauteil zu aendern",
                                     )
-                                    .clicked()
-                                {
+                                    .on_disabled_hover_text(
+                                        "Kryptografische Revisionsbindung (RepairProvenance) fehlt — Bauteil bitte neu berechnen",
+                                    );
+                                if dry_resp.clicked() {
                                     let dry_opts =
                                         hainbuch_core::command_engine::CommandExecutionOptions {
                                             dry_run: true,
@@ -976,7 +990,7 @@ pub fn draw_property_manager_contents(
                                     match ctrl.apply_domain_command(&repair_cmd, &dry_opts) {
                                         Ok(receipt) => {
                                             action = PropertyAction::Toast(format!(
-                                                "Dry-Run OK: {} ({} Fehler, {} Warnungen)",
+                                                "Dry-Run geometrisch verifiziert: {} ({} Fehler, {} Warnungen)",
                                                 receipt.command_summary,
                                                 receipt.error_count,
                                                 receipt.warning_count
