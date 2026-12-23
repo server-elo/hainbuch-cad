@@ -3451,9 +3451,21 @@ function renderUI() {
   if (currentState.diagnostics && currentState.diagnostics.length) {
     diagEl.style.display = 'block';
     diagEl.classList.toggle('warn', !hasDiagErrors);
-    diagEl.textContent = currentState.diagnostics
-      .map(d => `${d.severity === 'Error' ? 'Fehler' : 'Warnung'} Feature #${d.feature_id}: ${d.message}`)
-      .join(' · ');
+    diagEl.innerHTML = '';
+    currentState.diagnostics.forEach((d, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('div');
+        sep.style.cssText = 'height:1px;background:rgba(0,0,0,0.1);margin:4px 0';
+        diagEl.appendChild(sep);
+      }
+      if (d.failure_report) {
+        renderFailureReportCard(diagEl, d, true);
+      } else {
+        const line = document.createElement('div');
+        line.textContent = `${d.severity === 'Error' ? 'Fehler' : 'Warnung'} Feature #${d.feature_id}: ${d.message}`;
+        diagEl.appendChild(line);
+      }
+    });
   } else {
     diagEl.style.display = 'none';
     diagEl.classList.remove('warn');
@@ -3590,6 +3602,108 @@ function renderEquationsSection(container) {
   container.appendChild(wrap);
 }
 
+function fitOperatorStr(fit) {
+  if (!fit) return '<=';
+  if (fit.bound === 'AtLeast') return fit.inclusive ? '>=' : '>';
+  return fit.inclusive ? '<=' : '<';
+}
+
+function fitSuggestedValue(fit) {
+  if (!fit || typeof fit.size !== 'number' || !isFinite(fit.size) || fit.size <= 0) return null;
+  let raw = fit.size;
+  if (fit.bound === 'AtLeast') raw = fit.inclusive ? fit.size : fit.size * 1.05;
+  else raw = fit.inclusive ? Math.max(fit.size * 0.98, 0.001) : Math.max(fit.size * 0.95, 0.001);
+  return Math.max(1, Math.floor(raw * 1000)) / 1000;
+}
+
+function fitUnitStr(measure) {
+  return measure === 'AngleDeg' ? '°' : 'mm';
+}
+
+function failureClassLabel(cls) {
+  if (cls === 'Refusal') return 'Geometrie-Grenze';
+  if (cls === 'Unclassed') return 'Unklassifiziert';
+  if (cls === 'Defect') return 'Kernel-Defekt';
+  if (cls === 'ResourceLimit') return 'Ressourcenlimit';
+  return String(cls || 'Hinweis');
+}
+
+function renderFailureReportCard(container, diag, compact) {
+  const rep = diag && diag.failure_report;
+  if (!rep) return;
+  const card = document.createElement('div');
+  card.style.cssText = compact
+    ? 'display:flex;flex-direction:column;gap:4px'
+    : 'border:1px solid #c8102e;background:rgba(200,16,46,0.06);border-radius:6px;padding:8px;margin-bottom:8px;display:flex;flex-direction:column;gap:5px';
+
+  const hdr = document.createElement('div');
+  hdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;font-weight:700';
+  const badge = document.createElement('span');
+  badge.textContent = `${failureClassLabel(rep.code?.class)} · Feature #${diag.feature_id}`;
+  const sig = document.createElement('span');
+  sig.style.cssText = 'opacity:0.7;font-weight:500;font-size:10px';
+  sig.textContent = rep.code ? `${rep.code.call} · ${rep.code.kind_code} · ${rep.code.operation}` : '';
+  hdr.append(badge, sig);
+  card.appendChild(hdr);
+
+  const summary = document.createElement('div');
+  summary.style.cssText = 'font-size:11px;line-height:1.35';
+  summary.textContent = rep.summary_de || diag.message || '';
+  card.appendChild(summary);
+
+  const fit = rep.fit;
+  if (fit && typeof fit.size === 'number' && isFinite(fit.size) && fit.size > 0) {
+    const unit = fitUnitStr(fit.measure);
+    const boundLine = document.createElement('div');
+    boundLine.style.cssText = 'font-size:11px;font-weight:600';
+    boundLine.textContent = `Nachgewiesene Grenze: ${fitOperatorStr(fit)} ${fit.size.toFixed(3)} ${unit}`;
+    card.appendChild(boundLine);
+
+    const actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-top:2px';
+
+    const suggested = fitSuggestedValue(fit);
+    if (suggested !== null) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn primary';
+      btn.style.cssText = 'font-size:11px;padding:3px 8px';
+      btn.textContent = `Baubaren Wert übernehmen (${suggested.toFixed(2)} ${unit})`;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        pushUndoSnapshot();
+        await executeDomainCommand({
+          type: 'repair_feature_geometry_fit',
+          feature_id: diag.feature_id,
+          fit,
+        });
+        btn.disabled = false;
+      };
+      actions.appendChild(btn);
+    }
+
+    if (typeof fit.entity_id === 'number' && fit.entity_id > 0) {
+      const isEdge = fit.measure === 'Radius' || fit.measure === 'ChamferDistance';
+      const hlBtn = document.createElement('button');
+      hlBtn.type = 'button';
+      hlBtn.className = 'btn';
+      hlBtn.style.cssText = 'font-size:11px;padding:3px 8px';
+      hlBtn.textContent = isEdge ? `Kante #${fit.entity_id} markieren` : `Fläche #${fit.entity_id} markieren`;
+      hlBtn.onclick = () => {
+        selectedEdgeIds.clear();
+        selectedFaceIds.clear();
+        if (isEdge) selectedEdgeIds.add(fit.entity_id);
+        else selectedFaceIds.add(fit.entity_id);
+        updateHighlightedEdgeMesh([...selectedEdgeIds]);
+        updateHighlightedFaceMesh([...selectedFaceIds]);
+      };
+      actions.appendChild(hlBtn);
+    }
+    card.appendChild(actions);
+  }
+  container.appendChild(card);
+}
+
 function renderProps() {
   const box = document.getElementById('props-body');
   box.innerHTML = '';
@@ -3606,6 +3720,8 @@ function renderProps() {
   title.style.cssText = 'font-weight:700;font-size:12.5px;margin-bottom:8px;color:var(--text);padding-bottom:6px;border-bottom:1px solid var(--border)';
   title.textContent = `${f.name} — ${kindLabelDe(kindKey)}`;
   box.appendChild(title);
+  const featFailDiag = (currentState && currentState.diagnostics || []).find(d => d.feature_id === f.id && d.failure_report);
+  if (featFailDiag) renderFailureReportCard(box, featFailDiag, false);
   addCheckboxControl(box, 'Feature unterdrückt', f.suppressed, v => { f.suppressed = v; });
 
   if (kindKey === 'DeepHeal') {

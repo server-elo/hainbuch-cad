@@ -47,6 +47,10 @@ pub enum PropertyAction {
         target: SketchPlaneTarget,
     },
     ExportSheetMetalDxf(FeatureId),
+    /// Highlights the failing B-Rep edge reported by `GeometryFit::entity_id` in the 3D viewport.
+    HighlightEdge(u32),
+    /// Highlights the failing B-Rep face reported by `GeometryFit::entity_id` in the 3D viewport.
+    HighlightFace(u32),
     Toast(String),
 }
 
@@ -862,6 +866,109 @@ pub fn draw_property_manager_contents(
                                 ));
                             }
                         }
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        // Interactive Structured Geometry Failure & One-Click Fit/Remedy Repair Card (v18.3)
+        let failure_rep_opt: Option<hainbuch_core::failure::GeometryFailureReport> = ctrl
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == fid && d.failure_report.is_some())
+            .and_then(|d| d.failure_report.clone());
+        if let Some(ref frep) = failure_rep_opt {
+            use hainbuch_core::failure::{ErrorClass, FitMeasure, GeometryRemedy};
+            let (badge, border_col, bg_col) = match frep.code.class {
+                ErrorClass::Refusal => (
+                    "Geometrie-Grenze",
+                    HAINBUCH_RED,
+                    Color32::from_rgb(255, 245, 244),
+                ),
+                ErrorClass::Unclassed => (
+                    "Unklassifizierter Kernel-Fehler",
+                    CAD_AMBER,
+                    Color32::from_rgb(255, 249, 234),
+                ),
+                ErrorClass::Defect => (
+                    "Kernel-Defekt",
+                    HAINBUCH_RED,
+                    Color32::from_rgb(255, 238, 240),
+                ),
+                ErrorClass::ResourceLimit => (
+                    "Ressourcenlimit",
+                    CAD_BLUE,
+                    Color32::from_rgb(238, 245, 255),
+                ),
+            };
+            egui::Frame::new()
+                .fill(bg_col)
+                .stroke(Stroke::new(1.2_f32, border_col))
+                .corner_radius(4.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(border_col, RichText::new(badge).strong());
+                        ui.label(
+                            RichText::new(frep.code.signature())
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                    });
+                    ui.label(RichText::new(&frep.summary_de).small());
+                    if let Some(fit) = frep.fit {
+                        ui.label(
+                            RichText::new(format!(
+                                "Nachgewiesene Grenze: {}",
+                                fit.format_bound_de()
+                            ))
+                            .small()
+                            .strong()
+                            .color(CAD_NAVY),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(suggested) = fit.suggested_repair_value() {
+                                let btn_lbl = format!(
+                                    "Baubaren Wert uebernehmen ({suggested:.2} {})",
+                                    fit.measure.unit()
+                                );
+                                if ui.button(RichText::new(btn_lbl).strong()).clicked() {
+                                    match ctrl.doc.apply_geometry_fit_repair(fid, &fit) {
+                                        Ok(summary) => {
+                                            mutated = true;
+                                            action = PropertyAction::Toast(format!(
+                                                "Geometrie repariert: {summary}"
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "Reparatur nicht anwendbar: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(eid) = fit.entity_id.filter(|&id| id > 0) {
+                                let is_edge = matches!(
+                                    fit.measure,
+                                    FitMeasure::Radius | FitMeasure::ChamferDistance
+                                );
+                                let hl_lbl = if is_edge {
+                                    format!("Kante #{eid} im 3D markieren")
+                                } else {
+                                    format!("Flaeche #{eid} im 3D markieren")
+                                };
+                                if ui.small_button(hl_lbl).clicked() {
+                                    action = if is_edge {
+                                        PropertyAction::HighlightEdge(eid)
+                                    } else {
+                                        PropertyAction::HighlightFace(eid)
+                                    };
+                                }
+                            }
+                        });
+                    } else if let GeometryRemedy::ChangeInput { ref suggestion_de } = frep.remedy {
+                        ui.label(RichText::new(suggestion_de).small().color(CAD_MUTED));
                     }
                 });
             ui.add_space(4.0);
@@ -4841,5 +4948,67 @@ mod tests {
             }
             other => panic!("expected SurfaceExtend, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn geometry_failure_one_click_repair_fixes_oversized_fillet_and_shell() {
+        use hainbuch_core::failure::{ErrorClass, FitMeasure};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut doc = PartDocument::empty("UiFitRepairTest");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseBox",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let base_out = doc.rebuild(0.25);
+        let eid = base_out.mesh.edges[0].id;
+        let fid_fillet = doc.push_feature(
+            "OversizedFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![eid],
+                edge_signatures: Vec::new(),
+                radius_mm: 25.0,
+                radius_end_mm: None,
+            },
+        );
+        let fail_out = doc.rebuild(0.25);
+        let rep = fail_out
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == fid_fillet)
+            .and_then(|d| d.failure_report.clone())
+            .expect("oversized fillet must emit GeometryFailureReport");
+        assert_eq!(rep.code.class, ErrorClass::Refusal);
+        let fit = rep.fit.expect("proven passing radius fit");
+        assert_eq!(fit.measure, FitMeasure::Radius);
+        assert_eq!(fit.entity_id, Some(eid));
+
+        // Simulate PropertyManager one-click "Baubaren Wert uebernehmen"
+        let msg = doc
+            .apply_geometry_fit_repair(fid_fillet, &fit)
+            .expect("apply_geometry_fit_repair must succeed");
+        assert!(msg.contains("Radius"));
+        let fixed_out = doc.rebuild(0.25);
+        assert!(
+            fixed_out.diagnostics.is_empty(),
+            "repaired fillet must rebuild cleanly with 0 diagnostics, got {:?}",
+            fixed_out.diagnostics
+        );
+        assert!(fixed_out.mass_props.volume_mm3 > 1_000.0);
     }
 }

@@ -4041,3 +4041,152 @@ fn val20_v18_2_zero_panic_iso965_caxif_fit_remedy_interval_fuel_and_meshfit() {
         assert!((cone.flat_area_mm2 - exact_lateral_area).abs() < 1e-6);
     }
 }
+
+/// Validation Lab 21 (v18.3.0): Deep Audit Hardening — Certified Interval/Predicate Extremes,
+/// Unclassed Kernel Fault Separation, Saturating Per-Subtask Fuel, and Unified Fit Repair
+///
+/// Proves independently:
+/// 1. `Ivl::distance3_certified` on identical points yields a tight finite interval enclosing `0.0`
+///    (never `WHOLE`), and `Ivl::ball` outward-rounds sub-ULP tolerances cleanly.
+/// 2. `orient2d_exact` (and `hainbuch_sketch::exact::orient2d_sign`) handle `±f64::MAX` +
+///    subnormal `5e-324` extreme coordinate differences with zero overflow and exact sign.
+/// 3. `GeometryFailureReport::from_kernel_error` classifies unproven `OperationFailed` as
+///    `ErrorClass::Unclassed` (not false `Refusal`) and formats all 4 `FitBound`/inclusive operators.
+/// 4. `JobContext::consume_fuel` saturates atomically at `u64::MAX` (no wrap-around) and
+///    `subtask_budget`/`merge_subtask_fuel` give thread-schedule-independent deterministic stops.
+/// 5. Unified `DomainCommand::RepairFeatureGeometryFit` repairs oversized Fillet/Chamfer/Shell
+///    features transactionally across Desktop, Web, and Command Engine.
+#[test]
+fn val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_unified_repair() {
+    use hainbuch_core::certified_math::{orient2d_exact, Ivl};
+    use hainbuch_core::command_engine::{
+        execute_domain_command, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::failure::{
+        ErrorClass, FitBound, FitMeasure, GeometryFailureReport, GeometryFit,
+    };
+    use hainbuch_core::job::{JobContext, JobError};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_kernel::{KernelError, KernelErrorCode};
+    use hainbuch_sketch::Sketch2D;
+    use std::sync::atomic::Ordering;
+
+    // 1. Outward-rounded Ivl non-negative sqrt & sub-ULP ball
+    let d_same = Ivl::distance3_certified([42.0, -17.5, 9.25], 0.0, [42.0, -17.5, 9.25], 0.0);
+    assert!(d_same.is_finite() && d_same.lo == 0.0 && d_same.hi < 1e-150);
+    let ball = Ivl::ball(1e7, 1e-12);
+    assert!(ball.is_finite() && ball.lo < 1e7 && ball.hi > 1e7);
+    assert!(!Ivl::new(-2.0, -1.0).sqrt_nonneg().is_finite());
+
+    // 2. Extreme finite coordinates (overflowing two_diff) + subnormal offset
+    let sub = f64::from_bits(1);
+    assert_eq!(
+        orient2d_exact([-f64::MAX, -f64::MAX], [f64::MAX, f64::MAX], [0.0, sub]),
+        Some(1)
+    );
+    assert_eq!(
+        orient2d_exact([-f64::MAX, -f64::MAX], [f64::MAX, f64::MAX], [sub, 0.0]),
+        Some(-1)
+    );
+    assert_eq!(
+        hainbuch_sketch::exact::orient2d_sign(
+            [-f64::MAX, -f64::MAX],
+            [f64::MAX, f64::MAX],
+            [0.0, sub]
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        orient2d_exact([f64::INFINITY, 0.0], [1.0, 0.0], [0.0, 1.0]),
+        None
+    );
+
+    // 3. Unclassed kernel OperationFailed vs proven Refusal + all 4 bound operators
+    let kerr = KernelError {
+        code: KernelErrorCode::OperationFailed,
+        message: "generic OCCT error".into(),
+    };
+    let unclassed = GeometryFailureReport::from_kernel_error("fillet", "eval::fillet", &kerr, None);
+    assert_eq!(unclassed.code.class, ErrorClass::Unclassed);
+    let open_min = GeometryFit::open(2.0, FitMeasure::WallThickness, FitBound::AtLeast, Some(7));
+    let min_rep =
+        GeometryFailureReport::from_kernel_error("shell", "eval::shell", &kerr, Some(open_min));
+    assert_eq!(min_rep.code.class, ErrorClass::Refusal);
+    assert!(min_rep.summary_de.contains("> 2.000 mm"));
+
+    // 4. Atomic saturating fuel & deterministic subtask budgets
+    let jctx = JobContext::with_fuel_limit(500);
+    jctx.fuel_spent.store(u64::MAX - 2, Ordering::Release);
+    assert_eq!(jctx.consume_fuel(100), Err(JobError::OutOfFuel));
+    assert_eq!(jctx.fuel_spent(), u64::MAX);
+    assert_eq!(jctx.check(), Err(JobError::OutOfFuel));
+
+    let parent = JobContext::with_fuel_limit(500);
+    let s1 = parent.subtask_budget(25);
+    let s2 = parent.subtask_budget(25);
+    for _ in 0..25 {
+        assert!(s1.consume_fuel(1).is_ok());
+        assert!(s2.consume_fuel(1).is_ok());
+    }
+    assert_eq!(s1.consume_fuel(1), Err(JobError::OutOfFuel));
+    assert_eq!(s2.consume_fuel(1), Err(JobError::OutOfFuel));
+    assert!(parent.merge_subtask_fuel(&s1).is_ok());
+    assert!(parent.merge_subtask_fuel(&s2).is_ok());
+    assert_eq!(parent.fuel_spent(), 52);
+
+    // 5. Unified transactional RepairFeatureGeometryFit across Fillet + Shell
+    let mut doc = PartDocument::empty("UnifiedRepairVal21");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-12.0, -12.0, 24.0, 24.0, false);
+    let sk_id = doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "BaseCube",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let base = doc.rebuild(0.25);
+    let fid_chamfer = doc.push_feature(
+        "OversizedChamfer",
+        FeatureKind::Chamfer {
+            edge_ids: vec![base.mesh.edges[0].id],
+            edge_signatures: Vec::new(),
+            distance_mm: 30.0,
+        },
+    );
+    let failed = doc.rebuild(0.25);
+    let fit = failed
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == fid_chamfer)
+        .and_then(|d| d.failure_report.as_ref())
+        .and_then(|r| r.fit)
+        .expect("oversized chamfer must emit proven Fit bound");
+
+    let (receipt, fixed) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: fid_chamfer,
+            fit,
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("RepairFeatureGeometryFit must commit cleanly");
+    assert!(receipt.committed && !receipt.rolled_back);
+    assert!(
+        fixed.diagnostics.is_empty(),
+        "repaired chamfer must have 0 diagnostics, got {:?}",
+        fixed.diagnostics
+    );
+    assert!(fixed.mass_props.volume_mm3 > 1_000.0);
+}

@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v18.3.0] - 2026-12-23
+
+### Neu in v18.3.0 — Certified Math Extremwert-Absicherung, Unclassed-Kernel-Fehlertrennung, Saturierendes Subtask-Fuel & Einheitliche Ein-Klick-Geometriereparatur in Desktop & Web-CAD (`val21`, `bench49`, unverändert 36 MCP-Tools)
+- **P0 — `Ivl` Intervallarithmetik ohne falsche `WHOLE`-Ausweitung & strikte Auswärtsrundung (`crates/hainbuch-core/src/certified_math.rs`)**:
+  - Nichtnegative Intervall-Additionen erhalten mathematisch beweisbar `lo >= 0.0` (kein `-5e-324`-Artefakt mehr bei Quadratsummen); ergänzt `Ivl::clamp_nonneg()`, `Ivl::sqrt_nonneg()` und strikt nach außen gerundetes `Ivl::ball(center, radius)` (sicher auch für Sub-ULP-Toleranzen), sodass `Ivl::distance3_certified` auf identischen Punkten ein enges endliches Intervall `[0.0, ~1e-162]` statt `Ivl::WHOLE` liefert.
+- **P0 — Überlauffreie exakte `orient2d`-Prädikate bis `±f64::MAX` inkl. Subnormals (`crates/hainbuch-core/src/certified_math.rs`, `crates/hainbuch-sketch/src/exact.rs`)**:
+  - Prüft alle `two_diff`-Zwischenwerte strikt auf Endlichkeit und schaltet bei Extremwert-Überlauf (z. B. `±1e308` / `±f64::MAX`) verlustfrei auf die algebraisch identische 6-Produkt-Integer-Limb-Summe der Originalkoordinaten um (`bx·cy - bx·ay - ax·cy - by·cx + by·ax + ay·cx`) — 100 % überlauffrei für alle endlichen `f64`-Werte und gegen eine unabhängige rationale BigInt-Referenz & Shewchuk-Grenzfälle verifiziert.
+- **P1 — Präzise `GeometryFailureReport`-Klassifikation & Operator-Formatierung (`crates/hainbuch-core/src/failure.rs`)**:
+  - `KernelErrorCode::OperationFailed` ohne nachgewiesenen `GeometryFit` wird jetzt ehrlich als `ErrorClass::Unclassed` statt pauschal als benutzerseitiges `Refusal` klassifiziert; alle 4 `(FitBound, inclusive)`-Operatoren (`<=`, `<`, `>=`, `>`) werden über `GeometryFit::operator_str()` / `format_bound_de()` konsistent formatiert, ergänzt um `GeometryFit::suggested_repair_value()`.
+- **P1 — Überlauffreies atomar saturierendes Fuel & deterministische Subtask-Budgets (`crates/hainbuch-core/src/job.rs`)**:
+  - Ersetzt `AtomicU64::fetch_add` durch atomares saturierendes `compare_exchange_weak` (kein Wrap-Around bei `u64::MAX` möglich) und ergänzt `JobContext::subtask_budget()` + `merge_subtask_fuel()` für thread-scheduling-unabhängige, deterministische Abbruchpunkte in parallelen Teilaufgaben.
+- **UX — Einheitliche Ein-Klick-Geometriereparatur & 3D-Fehler-Hervorhebung in Desktop & Web-CAD (`document.rs`, `command_engine.rs`, `property_manager.rs`, `app.rs`, `hainbuch-web/web/index.html`)**:
+  - Einheitliche Domänenlogik `PartDocument::apply_geometry_fit_repair()` & transaktionaler `DomainCommand::RepairFeatureGeometryFit`.
+  - Desktop PropertyManager und Web-CAD zeigen strukturierte `GeometryFailureReport`-Karten inkl. Klassifikations-Badge, nachgewiesenem Grenzwert, Ein-Klick-Button **„Baubaren Wert übernehmen“** und direkter **3D-Viewport-Markierung der betroffenen Kante/Fläche (`entity_id`)**.
+- **Verifikation (`val21`, `bench49` + Desktop/Web UI-Regressionstests)**:
+  - Neue Tests `val21_v18_3_certified_math_extremes_unclassed_failures_saturating_fuel_and_unified_repair`, `bench49_v18_3_certified_math_unclassed_failures_saturating_fuel_and_repair_end_to_end`, `geometry_failure_one_click_repair_fixes_oversized_fillet_and_shell` (`hainbuch-app`) und `http_web_cad_surfaces_failure_report_and_repairs_via_command_engine` (`hainbuch-web`), verdrahtet im CI Release-Gate `.github/workflows/build-windows.yml`.
+
+---
+
 ## [v18.2.0] - 2026-12-23
 
 ### Neu in v18.2.0 — Industrial Hardening: Workspace-Wide Zero-Panic Production Lint Gate, ISO 965-1 Thread Tolerances & DIN 103 Tr / UN / NPT, CAx-IF STEP Geometric Validation Properties, Typed `GeometryFailure`/`Fit`/`Remedy`, Exact `u128` Predicates & Outward-Rounded `Ivl` Certificates, Deterministic `JobContext` Fuel Budget, Analytical Mesh-to-B-Rep Reconstruction & Developability Audit (`val20` 7-Pillar Suite, `bench48`, unverändert 36 MCP-Tools)

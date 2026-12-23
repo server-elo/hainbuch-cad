@@ -101,6 +101,47 @@ impl GeometryFit {
     pub fn names_a_size(&self) -> bool {
         self.size.is_finite() && self.size > 0.0
     }
+
+    /// Comparison operator matching `(self.bound, self.inclusive)`.
+    pub const fn operator_str(&self) -> &'static str {
+        match (self.bound, self.inclusive) {
+            (FitBound::AtMost, true) => "<=",
+            (FitBound::AtMost, false) => "<",
+            (FitBound::AtLeast, true) => ">=",
+            (FitBound::AtLeast, false) => ">",
+        }
+    }
+
+    /// Human-readable German bound description (e.g. `"Radius <= 3.200 mm"`, `"Wandstärke >= 1.500 mm"`).
+    pub fn format_bound_de(&self) -> String {
+        format!(
+            "{} {} {:.3} {}",
+            self.measure.label_de(),
+            self.operator_str(),
+            self.size,
+            self.measure.unit()
+        )
+    }
+
+    /// Conservative passing value for one-click UI/agent repair (`98%` of closed `AtMost` or `95%`
+    /// of open `AtMost`, exact `size` for closed `AtLeast`, `105%` for open `AtLeast`), rounded to
+    /// micrometer (`0.001 mm`) resolution.
+    pub fn suggested_repair_value(&self) -> Option<f64> {
+        if !self.names_a_size() {
+            return None;
+        }
+        let raw = match (self.bound, self.inclusive) {
+            (FitBound::AtMost, true) => (self.size * 0.98).max(1e-3),
+            (FitBound::AtMost, false) => (self.size * 0.95).max(1e-3),
+            (FitBound::AtLeast, true) => self.size,
+            (FitBound::AtLeast, false) => self.size * 1.05,
+        };
+        if raw.is_finite() && raw > 0.0 {
+            Some((raw * 1000.0).floor().max(1.0) / 1000.0)
+        } else {
+            None
+        }
+    }
 }
 
 /// Actionable remedy derived deterministically from an operation failure and optional [`GeometryFit`].
@@ -163,9 +204,9 @@ impl GeometryFailureReport {
         let unit = measure.unit();
         let summary_de = match fit {
             Some(f) => format!(
-                "{call}: {} {requested:.3} {unit} abgelehnt — maximal baubar: <= {:.3} {unit}",
+                "{call}: {} {requested:.3} {unit} abgelehnt — nachgewiesene Grenze: {}",
                 measure.label_de(),
-                f.size
+                f.format_bound_de()
             ),
             None => format!(
                 "{call}: {} {requested:.3} {unit} geometrisch nicht baubar (kein gueltiger positiver Wert im Suchbereich)",
@@ -209,39 +250,40 @@ impl GeometryFailureReport {
                         .into(),
                 },
             ),
-            KernelErrorCode::OperationFailed => match call {
-                "fillet" => (
-                    101,
-                    ErrorClass::Refusal,
-                    GeometryRemedy::Resize { fit: valid_fit },
-                ),
-                "chamfer" => (
-                    102,
-                    ErrorClass::Refusal,
-                    GeometryRemedy::Resize { fit: valid_fit },
-                ),
-                "shell" => (
-                    201,
-                    ErrorClass::Refusal,
-                    GeometryRemedy::Resize { fit: valid_fit },
-                ),
-                "boolean" => (
-                    302,
-                    ErrorClass::Refusal,
-                    GeometryRemedy::ChangeInput {
-                        suggestion_de:
-                            "Ueberschneidung/Koplanar-Kontakt der Booleschen Koerper pruefen".into(),
-                    },
-                ),
-                _ => (
-                    50,
-                    ErrorClass::Refusal,
-                    GeometryRemedy::ChangeInput {
-                        suggestion_de: "Geometrieparameter oder Kanten-/Flaechenauswahl pruefen"
-                            .into(),
-                    },
-                ),
-            },
+            KernelErrorCode::OperationFailed => {
+                // Only classify a generic OCCT OperationFailed as a geometric `Refusal` when we have
+                // an independently verified passing size bound (`valid_fit`). Without a proven bound,
+                // keep the failure `Unclassed` so potential kernel defects are never misattributed
+                // to the user's geometry.
+                let code_num = match call {
+                    "fillet" => 101,
+                    "chamfer" => 102,
+                    "shell" => 201,
+                    "boolean" => 302,
+                    _ => 50,
+                };
+                if let Some(f) = valid_fit {
+                    (
+                        code_num,
+                        ErrorClass::Refusal,
+                        GeometryRemedy::Resize { fit: Some(f) },
+                    )
+                } else {
+                    let suggestion_de = match call {
+                        "boolean" => {
+                            "Unklassifizierter Boolescher Kernel-Fehler — Ueberschneidung/Koplanar-Kontakt und moegliche Kernel-Grenzen pruefen".into()
+                        }
+                        _ => {
+                            "Unklassifizierter Kernel-Fehler (kein beweisbarer Grenzwert ermittelt) — Geometrie, Kanten-/Flaechenauswahl und moegliche Kernel-Grenzen pruefen".into()
+                        }
+                    };
+                    (
+                        code_num,
+                        ErrorClass::Unclassed,
+                        GeometryRemedy::ChangeInput { suggestion_de },
+                    )
+                }
+            }
             KernelErrorCode::InvalidShape | KernelErrorCode::NullShape => {
                 (20, ErrorClass::Defect, GeometryRemedy::ReportDefect)
             }
@@ -261,12 +303,10 @@ impl GeometryFailureReport {
         };
         let summary_de = match valid_fit {
             Some(f) => format!(
-                "{call} fehlgeschlagen ({:?}): {} — empfohlener Grenzwert: {} <= {:.3} {}",
+                "{call} fehlgeschlagen ({:?}): {} — nachgewiesene Grenze: {}",
                 err.code,
                 err.message,
-                f.measure.label_de(),
-                f.size,
-                f.measure.unit()
+                f.format_bound_de()
             ),
             None => format!("{call} fehlgeschlagen ({:?}): {}", err.code, err.message),
         };
@@ -305,5 +345,69 @@ mod tests {
             rep.remedy,
             GeometryRemedy::Resize { fit: Some(f) } if (f.size - 4.85).abs() < 1e-9 && f.bound == FitBound::AtMost && f.inclusive
         ));
+    }
+
+    #[test]
+    fn operation_failed_without_fit_is_unclassed_and_bound_operators_format_accurately() {
+        let err = KernelError {
+            code: KernelErrorCode::OperationFailed,
+            message: "BRepFilletAPI_MakeFillet".into(),
+        };
+
+        // Without proven Fit bound -> MUST NOT blindly blame geometry as Refusal; must be Unclassed!
+        let rep_unclassed =
+            GeometryFailureReport::from_kernel_error("fillet", "eval::fillet", &err, None);
+        assert_eq!(rep_unclassed.code.class, ErrorClass::Unclassed);
+        assert!(rep_unclassed.fit.is_none());
+
+        // With proven Fit bound -> classified as Refusal and formatted with exact bound operator!
+        let cases = [
+            (
+                GeometryFit::closed(3.2, FitMeasure::Radius, FitBound::AtMost, Some(4)),
+                "<=",
+                true,
+            ),
+            (
+                GeometryFit::open(3.2, FitMeasure::Radius, FitBound::AtMost, Some(4)),
+                "<",
+                true,
+            ),
+            (
+                GeometryFit::closed(1.5, FitMeasure::WallThickness, FitBound::AtLeast, Some(2)),
+                ">=",
+                false,
+            ),
+            (
+                GeometryFit::open(1.5, FitMeasure::WallThickness, FitBound::AtLeast, Some(2)),
+                ">",
+                false,
+            ),
+        ];
+        for (fit, expected_op, is_upper) in cases {
+            assert_eq!(fit.operator_str(), expected_op);
+            let rep =
+                GeometryFailureReport::from_kernel_error("fillet", "eval::fillet", &err, Some(fit));
+            assert_eq!(rep.code.class, ErrorClass::Refusal);
+            assert!(
+                rep.summary_de.contains(expected_op),
+                "summary '{}' must contain operator '{}'",
+                rep.summary_de,
+                expected_op
+            );
+            let sug = fit.suggested_repair_value().expect("suggested value");
+            if is_upper {
+                assert!(
+                    sug <= fit.size,
+                    "suggested {sug} must satisfy {expected_op} {}",
+                    fit.size
+                );
+            } else {
+                assert!(
+                    sug >= fit.size,
+                    "suggested {sug} must satisfy {expected_op} {}",
+                    fit.size
+                );
+            }
+        }
     }
 }

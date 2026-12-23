@@ -207,14 +207,27 @@ impl JobContext {
         Ok(())
     }
 
-    /// Consumes `units` of deterministic work fuel and checks cancellation, deadline, and fuel limit.
+    /// Consumes `units` of deterministic work fuel using overflow-safe saturating atomic update
+    /// and checks cancellation, deadline, and fuel limit.
     ///
     /// A job with `fuel_limit = Some(N)` stops deterministically with [`JobError::OutOfFuel`]
-    /// at the exact same work-unit count on every CPU architecture and CI environment.
+    /// at the exact same work-unit count on every CPU architecture and CI environment; the stored
+    /// counter saturates at `u64::MAX` and can never wrap around.
     #[inline]
     pub fn consume_fuel(&self, units: u64) -> Result<(), JobError> {
-        let prev = self.fuel_spent.fetch_add(units, Ordering::AcqRel);
-        let total = prev.saturating_add(units);
+        let mut cur = self.fuel_spent.load(Ordering::Acquire);
+        let total = loop {
+            let next = cur.saturating_add(units);
+            match self.fuel_spent.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
         if self.cancellation.is_cancelled() {
             return Err(JobError::Cancelled);
         }
@@ -229,6 +242,30 @@ impl JobContext {
             }
         }
         Ok(())
+    }
+
+    /// Creates an isolated child [`JobContext`] for a parallel subtask with its own deterministic
+    /// fuel counter (`fuel_spent = 0`) and explicit `subtask_fuel_limit`, while still sharing
+    /// cooperative cancellation, deadline, and post-mesh resource ceilings with the parent.
+    ///
+    /// Because sibling threads do not contend on a shared fuel counter, each subtask stops at a
+    /// 100% deterministic, thread-schedule-independent cutoff point across all platforms.
+    pub fn subtask_budget(&self, subtask_fuel_limit: u64) -> Self {
+        Self {
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            progress: Arc::new(AtomicU32::new(0)),
+            max_dofs: self.max_dofs,
+            memory_budget_bytes: self.memory_budget_bytes,
+            fuel_limit: Some(subtask_fuel_limit),
+            fuel_spent: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Deterministically merges a finished subtask's consumed fuel into this parent context in a
+    /// fixed caller-defined order (overflow-safe saturating atomic addition).
+    pub fn merge_subtask_fuel(&self, subtask: &JobContext) -> Result<(), JobError> {
+        self.consume_fuel(subtask.fuel_spent())
     }
 
     /// Returns total deterministic work units consumed so far.
@@ -304,5 +341,50 @@ mod tests {
 
         let expired = JobContext::with_deadline(Instant::now() - Duration::from_millis(1));
         assert_eq!(expired.check(), Err(JobError::DeadlineExceeded));
+    }
+
+    #[test]
+    fn fuel_counter_saturates_without_wraparound_and_subtasks_are_deterministic() {
+        // 1. Atomic saturation proof: starting near u64::MAX must NEVER wrap around!
+        let ctx = JobContext::with_fuel_limit(100);
+        ctx.fuel_spent.store(u64::MAX - 3, Ordering::Release);
+        assert_eq!(ctx.consume_fuel(10), Err(JobError::OutOfFuel));
+        assert_eq!(
+            ctx.fuel_spent(),
+            u64::MAX,
+            "stored fuel counter must saturate at u64::MAX instead of wrapping"
+        );
+        assert_eq!(ctx.check(), Err(JobError::OutOfFuel));
+        assert_eq!(ctx.consume_fuel(5), Err(JobError::OutOfFuel));
+        assert_eq!(ctx.fuel_spent(), u64::MAX);
+
+        // 2. Per-subtask deterministic fuel across parallel threads (thread-schedule independent!)
+        let parent = JobContext::with_fuel_limit(1_000);
+        let children: Vec<JobContext> = (0..4).map(|_| parent.subtask_budget(50)).collect();
+        let handles: Vec<_> = children
+            .iter()
+            .cloned()
+            .map(|sub| {
+                std::thread::spawn(move || {
+                    let mut ok_steps = 0_u64;
+                    for _ in 0..100 {
+                        match sub.consume_fuel(1) {
+                            Ok(()) => ok_steps += 1,
+                            Err(JobError::OutOfFuel) => break,
+                            Err(other) => panic!("unexpected error: {other:?}"),
+                        }
+                    }
+                    ok_steps
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().expect("worker thread"), 50);
+        }
+        for sub in &children {
+            assert_eq!(sub.fuel_spent(), 51);
+            assert!(parent.merge_subtask_fuel(sub).is_ok());
+        }
+        assert_eq!(parent.fuel_spent(), 204);
     }
 }

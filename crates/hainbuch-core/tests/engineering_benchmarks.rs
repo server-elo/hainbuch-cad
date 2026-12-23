@@ -8529,3 +8529,101 @@ fn bench48_v18_2_solidcore_inspired_industrial_hardening_end_to_end() {
     );
     assert!(unfold_conical_frustum(35.0, 18.0, 40.0).is_ok());
 }
+
+#[test]
+fn bench49_v18_3_certified_math_unclassed_failures_saturating_fuel_and_repair_end_to_end() {
+    use hainbuch_core::certified_math::{orient2d_exact, Ivl};
+    use hainbuch_core::command_engine::{
+        execute_domain_command, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::failure::{ErrorClass, GeometryFailureReport};
+    use hainbuch_core::job::{JobContext, JobError};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_kernel::{KernelError, KernelErrorCode};
+    use hainbuch_sketch::Sketch2D;
+    use std::sync::atomic::Ordering;
+
+    // 1. Finite zero-distance interval & overflow-proof extreme orient2d
+    let d0 = Ivl::distance3_certified([5.0, 5.0, 5.0], 0.0, [5.0, 5.0, 5.0], 0.0);
+    assert!(d0.is_finite() && d0.lo == 0.0 && d0.hi < 1e-150);
+    assert_eq!(
+        orient2d_exact([-1e308, 0.0], [1e308, 0.0], [0.0, 1.0]),
+        Some(1)
+    );
+
+    // 2. Unproven OperationFailed -> Unclassed (never misclassified as user Refusal)
+    let kerr = KernelError {
+        code: KernelErrorCode::OperationFailed,
+        message: "OCCT failure without fit".into(),
+    };
+    assert_eq!(
+        GeometryFailureReport::from_kernel_error("shell", "eval::shell", &kerr, None)
+            .code
+            .class,
+        ErrorClass::Unclassed
+    );
+
+    // 3. Overflow-safe saturating fuel + deterministic subtask budgets
+    let ctx = JobContext::with_fuel_limit(10);
+    ctx.fuel_spent.store(u64::MAX - 1, Ordering::Release);
+    assert_eq!(ctx.consume_fuel(5), Err(JobError::OutOfFuel));
+    assert_eq!(ctx.fuel_spent(), u64::MAX);
+    let p = JobContext::with_fuel_limit(200);
+    let sub = p.subtask_budget(15);
+    for _ in 0..15 {
+        assert!(sub.consume_fuel(1).is_ok());
+    }
+    assert_eq!(sub.consume_fuel(1), Err(JobError::OutOfFuel));
+    assert!(p.merge_subtask_fuel(&sub).is_ok());
+    assert_eq!(p.fuel_spent(), 16);
+
+    // 4. End-to-end oversized Shell -> GeometryFailureReport -> unified transactional repair
+    let mut doc = PartDocument::empty("Bench49ShellRepair");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+    let sk_id = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Cube",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let base = doc.rebuild(0.25);
+    let sh_fid = doc.push_feature(
+        "BadShell",
+        FeatureKind::Shell {
+            remove_face_ids: vec![base.mesh.faces[0].id],
+            face_signatures: Vec::new(),
+            thickness_mm: 14.0,
+            face_thickness_overrides: Vec::new(),
+        },
+    );
+    let fail = doc.rebuild(0.25);
+    let fit = fail
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == sh_fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .and_then(|r| r.fit)
+        .expect("oversized shell must emit proven WallThickness fit");
+    let (rec, fixed) = execute_domain_command(
+        &mut doc,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: sh_fid,
+            fit,
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("Shell repair command must succeed");
+    assert!(rec.committed && fixed.diagnostics.is_empty());
+}

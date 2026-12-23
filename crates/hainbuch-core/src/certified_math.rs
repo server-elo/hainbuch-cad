@@ -8,8 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Extracts the exact integer significand and base-2 exponent of a finite `f64`:
+/// Exact integer significand and base-2 exponent of a **finite** `f64`:
 /// `|value| == significand * 2^exponent`.
+///
+/// Callers must verify `value.is_finite()` before invoking this helper.
 #[inline]
 pub fn significand_exponent(value: f64) -> (u64, i32) {
     let bits = value.to_bits();
@@ -20,6 +22,88 @@ pub fn significand_exponent(value: f64) -> (u64, i32) {
     } else {
         (frac | (1_u64 << 52), exp - 1075)
     }
+}
+
+/// Exact sign (`-1`, `0`, `+1`) of `sum_i sgn_i * u_i * v_i` computed via arbitrary-precision
+/// scaled little-endian `u64` limbs over exact IEEE-754 significands (zero rounding, zero overflow
+/// across the entire finite `f64` domain `[-f64::MAX, +f64::MAX]` including subnormals).
+///
+/// Returns `None` if any operand `u_i` or `v_i` is non-finite (`NaN` or `±Inf`).
+fn exact_sum_of_products_sign(terms: &[(f64, f64, i32)]) -> Option<i32> {
+    let mut nonzero: Vec<(i32, u128, i32)> = Vec::with_capacity(terms.len());
+    let mut min_exp = i32::MAX;
+    for &(u, v, sgn) in terms {
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        if sgn == 0 {
+            continue;
+        }
+        let (su, eu) = significand_exponent(u);
+        let (sv, ev) = significand_exponent(v);
+        let prod = u128::from(su) * u128::from(sv);
+        if prod == 0 {
+            continue;
+        }
+        let psign = if u.is_sign_negative() == v.is_sign_negative() {
+            sgn.signum()
+        } else {
+            -sgn.signum()
+        };
+        let exp = eu + ev;
+        if exp < min_exp {
+            min_exp = exp;
+        }
+        nonzero.push((psign, prod, exp));
+    }
+    if nonzero.is_empty() {
+        return Some(0);
+    }
+    let max_exp = nonzero.iter().map(|&(_, _, e)| e).max().unwrap_or(min_exp);
+    let max_shift = (max_exp - min_exp).max(0) as usize;
+    let n_limbs = (max_shift + 192) / 64 + 3;
+    let mut pos_limbs = vec![0_u64; n_limbs];
+    let mut neg_limbs = vec![0_u64; n_limbs];
+    for &(psign, prod, exp) in &nonzero {
+        let bit_shift = (exp - min_exp) as usize;
+        let word_idx = bit_shift / 64;
+        let bit_rem = bit_shift % 64;
+        let lo_word = prod as u64;
+        let hi_word = (prod >> 64) as u64;
+        let target = if psign > 0 {
+            &mut pos_limbs
+        } else {
+            &mut neg_limbs
+        };
+        let add_shifted = |limbs: &mut [u64], idx: usize, val: u64| {
+            let mut carry = u128::from(val);
+            let mut k = idx;
+            while carry > 0 && k < limbs.len() {
+                let sum = u128::from(limbs[k]) + carry;
+                limbs[k] = sum as u64;
+                carry = sum >> 64;
+                k += 1;
+            }
+        };
+        if bit_rem == 0 {
+            add_shifted(target, word_idx, lo_word);
+            add_shifted(target, word_idx + 1, hi_word);
+        } else {
+            add_shifted(target, word_idx, lo_word << bit_rem);
+            add_shifted(
+                target,
+                word_idx + 1,
+                (lo_word >> (64 - bit_rem)) | (hi_word << bit_rem),
+            );
+            add_shifted(target, word_idx + 2, hi_word >> (64 - bit_rem));
+        }
+    }
+    for k in (0..n_limbs).rev() {
+        if pos_limbs[k] != neg_limbs[k] {
+            return Some(if pos_limbs[k] > neg_limbs[k] { 1 } else { -1 });
+        }
+    }
+    Some(0)
 }
 
 /// Exact rounding-free sign of `a1 * b1 - a2 * b2` (`-1`, `0`, or `+1`) computed in exact `u128`
@@ -84,6 +168,24 @@ pub fn orient2d_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
     let (dx2, ex2) = two_diff(c[0], a[0]);
     let (dy2, ey2) = two_diff(c[1], a[1]);
 
+    // Guard against intermediate `two_diff` overflow on extreme finite coordinates (e.g. ±1e308):
+    // evaluate the algebraically identical 6-product expansion directly on the finite inputs
+    // `bx*cy - bx*ay - ax*cy - by*cx + by*ax + ay*cx` (zero intermediate overflow possible).
+    if ![dx1, ex1, dy1, ey1, dx2, ex2, dy2, ey2]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        let raw_terms = [
+            (b[0], c[1], 1i32),
+            (b[0], a[1], -1),
+            (a[0], c[1], -1),
+            (b[1], c[0], -1),
+            (b[1], a[0], 1),
+            (a[1], c[0], 1),
+        ];
+        return exact_sum_of_products_sign(&raw_terms);
+    }
+
     // When differences are exact (the common case when coordinates are within a factor of 2 or
     // cleanly representable), `diff_products_sign` is 100% mathematically exact!
     if ex1 == 0.0 && ey1 == 0.0 && ex2 == 0.0 && ey2 == 0.0 {
@@ -91,7 +193,6 @@ pub fn orient2d_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
     }
 
     // General exact expansion: det = (dx1 + ex1)*(dy2 + ey2) - (dy1 + ey1)*(dx2 + ex2)
-    // Combine using exact signed 256-bit-equivalent scaled integer sum via common minimum exponent.
     let terms = [
         (dx1, dy2, 1i32),
         (dx1, ey2, 1),
@@ -102,88 +203,21 @@ pub fn orient2d_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
         (ey1, dx2, -1),
         (ey1, ex2, -1),
     ];
-    // Evaluate outward-rounded interval first for fast certified sign; if zero is enclosed, use exact rational sum.
+    // Evaluate outward-rounded interval first for fast certified sign; if zero is enclosed, use exact integer sum.
     let mut ivl = Ivl::ZERO;
     for &(u, v, sgn) in &terms {
         let p = Ivl::point(u) * Ivl::point(v);
         ivl = if sgn > 0 { ivl + p } else { ivl - p };
     }
-    if ivl.lo > 0.0 {
-        return Some(1);
-    }
-    if ivl.hi < 0.0 {
-        return Some(-1);
-    }
-    // Exact fallback via arbitrary-precision integer sum over exact significands
-    let mut nonzero: Vec<(i32, u128, i32)> = Vec::with_capacity(8);
-    let mut min_exp = i32::MAX;
-    for &(u, v, sgn) in &terms {
-        let (su, eu) = significand_exponent(u);
-        let (sv, ev) = significand_exponent(v);
-        let prod = u128::from(su) * u128::from(sv);
-        if prod == 0 {
-            continue;
+    if ivl.is_finite() {
+        if ivl.lo > 0.0 {
+            return Some(1);
         }
-        let psign = if u.is_sign_negative() == v.is_sign_negative() {
-            sgn
-        } else {
-            -sgn
-        };
-        let exp = eu + ev;
-        if exp < min_exp {
-            min_exp = exp;
-        }
-        nonzero.push((psign, prod, exp));
-    }
-    if nonzero.is_empty() {
-        return Some(0);
-    }
-    // Accumulate exact signed value in little-endian u64 limbs (all exponents shifted to min_exp)
-    let max_exp = nonzero.iter().map(|&(_, _, e)| e).max().unwrap_or(min_exp);
-    let max_shift = (max_exp - min_exp).max(0) as usize;
-    let n_limbs = (max_shift + 192) / 64 + 2;
-    let mut pos_limbs = vec![0_u64; n_limbs];
-    let mut neg_limbs = vec![0_u64; n_limbs];
-    for &(psign, prod, exp) in &nonzero {
-        let bit_shift = (exp - min_exp) as usize;
-        let word_idx = bit_shift / 64;
-        let bit_rem = bit_shift % 64;
-        let lo_word = prod as u64;
-        let hi_word = (prod >> 64) as u64;
-        let target = if psign > 0 {
-            &mut pos_limbs
-        } else {
-            &mut neg_limbs
-        };
-        let add_shifted = |limbs: &mut [u64], idx: usize, val: u64| {
-            let mut carry = u128::from(val);
-            let mut k = idx;
-            while carry > 0 && k < limbs.len() {
-                let sum = u128::from(limbs[k]) + carry;
-                limbs[k] = sum as u64;
-                carry = sum >> 64;
-                k += 1;
-            }
-        };
-        if bit_rem == 0 {
-            add_shifted(target, word_idx, lo_word);
-            add_shifted(target, word_idx + 1, hi_word);
-        } else {
-            add_shifted(target, word_idx, lo_word << bit_rem);
-            add_shifted(
-                target,
-                word_idx + 1,
-                (lo_word >> (64 - bit_rem)) | (hi_word << bit_rem),
-            );
-            add_shifted(target, word_idx + 2, hi_word >> (64 - bit_rem));
+        if ivl.hi < 0.0 {
+            return Some(-1);
         }
     }
-    for k in (0..n_limbs).rev() {
-        if pos_limbs[k] != neg_limbs[k] {
-            return Some(if pos_limbs[k] > neg_limbs[k] { 1 } else { -1 });
-        }
-    }
-    Some(0)
+    exact_sum_of_products_sign(&terms)
 }
 
 /// Outward-rounded closed real interval `[lo, hi]` with 1-ULP directed IEEE-754 rounding.
@@ -214,6 +248,36 @@ impl Ivl {
             Self { lo, hi }
         } else {
             Self::WHOLE
+        }
+    }
+
+    /// Creates a strictly outward-rounded interval enclosing `[center - radius, center + radius]`.
+    ///
+    /// Unlike `Ivl::new(center - radius, center + radius)`, stepping outward by 1 ULP guarantees
+    /// enclosure even when `radius < 0.5 * ULP(center)` or `center ± radius` rounds inward.
+    #[inline]
+    pub fn ball(center: f64, radius: f64) -> Self {
+        if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return Self::WHOLE;
+        }
+        if radius == 0.0 {
+            return Self::point(center);
+        }
+        Self::outward(center - radius, center + radius)
+    }
+
+    /// Clamps the lower bound to `0.0` for expressions mathematically proven to be non-negative
+    /// (e.g., sums of squares `x^2 + y^2 + z^2`), preventing tiny `-5e-324` outward rounding
+    /// artifacts from turning subsequent [`Self::sqrt`] calls into [`Self::WHOLE`].
+    #[inline]
+    pub fn clamp_nonneg(self) -> Self {
+        if !self.is_finite() || self.hi < 0.0 {
+            Self::WHOLE
+        } else {
+            Self {
+                lo: self.lo.max(0.0),
+                hi: self.hi,
+            }
         }
     }
 
@@ -286,19 +350,34 @@ impl Ivl {
         }
     }
 
+    /// Square root for quantities mathematically proven to be non-negative (such as sums of squares).
+    /// Clamps tiny negative outward-rounding artifacts at `0.0` while still rejecting strictly negative intervals.
+    #[inline]
+    pub fn sqrt_nonneg(self) -> Self {
+        self.clamp_nonneg().sqrt()
+    }
+
     /// Certified upper bound on Euclidean norm `||[x, y, z]||_2` of an interval 3D vector.
     pub fn norm3_upper(v: [Self; 3]) -> f64 {
-        (v[0].square() + v[1].square() + v[2].square()).sqrt().hi
+        (v[0].square() + v[1].square() + v[2].square())
+            .sqrt_nonneg()
+            .hi
     }
 
     /// Certified enclosure of `||p - q||_2` between two 3D points each carrying +/- `tol` uncertainty.
+    ///
+    /// Input uncertainty balls are outward-rounded via [`Self::ball`] and the non-negative sum of
+    /// squares uses [`Self::sqrt_nonneg`], so identical points yield a tight finite interval enclosing `0.0`.
     pub fn distance3_certified(p: [f64; 3], p_tol: f64, q: [f64; 3], q_tol: f64) -> Self {
+        if !p_tol.is_finite() || !q_tol.is_finite() {
+            return Self::WHOLE;
+        }
         let ep = p_tol.abs();
         let eq = q_tol.abs();
-        let dx = Self::new(p[0] - ep, p[0] + ep) - Self::new(q[0] - eq, q[0] + eq);
-        let dy = Self::new(p[1] - ep, p[1] + ep) - Self::new(q[1] - eq, q[1] + eq);
-        let dz = Self::new(p[2] - ep, p[2] + ep) - Self::new(q[2] - eq, q[2] + eq);
-        (dx.square() + dy.square() + dz.square()).sqrt()
+        let dx = Self::ball(p[0], ep) - Self::ball(q[0], eq);
+        let dy = Self::ball(p[1], ep) - Self::ball(q[1], eq);
+        let dz = Self::ball(p[2], ep) - Self::ball(q[2], eq);
+        (dx.square() + dy.square() + dz.square()).sqrt_nonneg()
     }
 }
 
@@ -310,7 +389,16 @@ impl std::ops::Add for Ivl {
         if !self.is_finite() || !other.is_finite() {
             Self::WHOLE
         } else {
-            Self::outward(self.lo + other.lo, self.hi + other.hi)
+            let mut out = Self::outward(self.lo + other.lo, self.hi + other.hi);
+            if out.is_finite() {
+                if self.lo >= 0.0 && other.lo >= 0.0 {
+                    out.lo = out.lo.max(0.0);
+                }
+                if self.hi <= 0.0 && other.hi <= 0.0 {
+                    out.hi = out.hi.min(0.0);
+                }
+            }
+            out
         }
     }
 }
@@ -575,5 +663,181 @@ mod tests {
         assert!(a.lo < a.hi);
         let prod = a * Ivl::point(3.0);
         assert!(prod.lo <= 1.0 && prod.hi >= 1.0);
+    }
+
+    #[test]
+    fn distance3_identical_points_and_sub_ulp_ball_stay_finite_and_sound() {
+        // P0 audit regression: identical points with 0 tolerance must NOT yield Ivl::WHOLE!
+        let d0 = Ivl::distance3_certified([1.0, 2.0, 3.0], 0.0, [1.0, 2.0, 3.0], 0.0);
+        assert!(
+            d0.is_finite(),
+            "identical point distance must be finite, got {d0:?}"
+        );
+        assert_eq!(d0.lo, 0.0);
+        assert!(d0.hi >= 0.0 && d0.hi < 1e-150);
+
+        // Identical points with tiny tolerance
+        let dt = Ivl::distance3_certified([10.0, -5.0, 2.5], 1e-6, [10.0, -5.0, 2.5], 1e-6);
+        assert!(dt.is_finite() && dt.lo == 0.0 && dt.hi >= 2e-6 * 3.0_f64.sqrt());
+
+        // Sub-ULP tolerance ball at large coordinate 1e6 (1 ULP at 1e6 is ~1.16e-10 > 1e-14):
+        // outward rounding must strictly enclose [1e6 - 1e-14, 1e6 + 1e-14]!
+        let b = Ivl::ball(1e6, 1e-14);
+        assert!(b.is_finite());
+        assert!(b.lo < 1e6 && b.hi > 1e6);
+
+        // Non-negative clamping vs genuinely negative intervals
+        assert!(!Ivl::new(-1.0, -0.5).sqrt().is_finite());
+        assert!(!Ivl::new(-1.0, -0.5).sqrt_nonneg().is_finite());
+        let s_nn = Ivl::new(-1e-320, 4.0).sqrt_nonneg();
+        assert!(s_nn.is_finite() && s_nn.lo == 0.0 && s_nn.hi >= 2.0);
+        assert!(!Ivl::distance3_certified([0.0; 3], f64::NAN, [1.0; 3], 0.0).is_finite());
+    }
+
+    /// Independent exact arbitrary-precision dyadic-rational reference evaluator for `orient2d`
+    /// using base-2^32 schoolbook arithmetic (completely independent of `orient2d_exact`).
+    fn independent_rational_orient2d_ref(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> i32 {
+        fn add_scaled(limbs: &mut Vec<u32>, bit_shift: usize, val: u128) {
+            let word = bit_shift / 32;
+            let rem = bit_shift % 32;
+            if limbs.len() < word + 6 {
+                limbs.resize(word + 6, 0);
+            }
+            let parts = [
+                (val & 0xffff_ffff) as u64,
+                ((val >> 32) & 0xffff_ffff) as u64,
+                ((val >> 64) & 0xffff_ffff) as u64,
+                ((val >> 96) & 0xffff_ffff) as u64,
+            ];
+            for (i, &p) in parts.iter().enumerate() {
+                if p == 0 {
+                    continue;
+                }
+                let shifted_lo = (p << rem) & 0xffff_ffff;
+                let shifted_hi = p >> (32 - rem);
+                let mut carry = shifted_lo;
+                let mut k = word + i;
+                while carry > 0 {
+                    if k >= limbs.len() {
+                        limbs.push(0);
+                    }
+                    let sum = u64::from(limbs[k]) + carry;
+                    limbs[k] = (sum & 0xffff_ffff) as u32;
+                    carry = sum >> 32;
+                    k += 1;
+                }
+                if rem > 0 && shifted_hi > 0 {
+                    let mut carry2 = shifted_hi;
+                    let mut k2 = word + i + 1;
+                    while carry2 > 0 {
+                        if k2 >= limbs.len() {
+                            limbs.push(0);
+                        }
+                        let sum = u64::from(limbs[k2]) + carry2;
+                        limbs[k2] = (sum & 0xffff_ffff) as u32;
+                        carry2 = sum >> 32;
+                        k2 += 1;
+                    }
+                }
+            }
+        }
+
+        // Exact det = bx*cy - bx*ay - ax*cy - by*cx + by*ax + ay*cx
+        let raw = [
+            (b[0], c[1], 1i32),
+            (b[0], a[1], -1),
+            (a[0], c[1], -1),
+            (b[1], c[0], -1),
+            (b[1], a[0], 1),
+            (a[1], c[0], 1),
+        ];
+        let mut items = Vec::new();
+        let mut min_e = i32::MAX;
+        for &(u, v, sgn) in &raw {
+            let (su, eu) = significand_exponent(u);
+            let (sv, ev) = significand_exponent(v);
+            let prod = u128::from(su) * u128::from(sv);
+            if prod == 0 {
+                continue;
+            }
+            let ps = if u.is_sign_negative() == v.is_sign_negative() {
+                sgn
+            } else {
+                -sgn
+            };
+            let e = eu + ev;
+            min_e = min_e.min(e);
+            items.push((ps, prod, e));
+        }
+        let mut pos = Vec::new();
+        let mut neg = Vec::new();
+        for (ps, prod, e) in items {
+            let shift = (e - min_e) as usize;
+            if ps > 0 {
+                add_scaled(&mut pos, shift, prod);
+            } else {
+                add_scaled(&mut neg, shift, prod);
+            }
+        }
+        let n = pos.len().max(neg.len());
+        for k in (0..n).rev() {
+            let pv = pos.get(k).copied().unwrap_or(0);
+            let nv = neg.get(k).copied().unwrap_or(0);
+            if pv != nv {
+                return if pv > nv { 1 } else { -1 };
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn orient2d_exact_handles_extreme_overflow_coordinates_and_matches_rational_ref() {
+        type OrientCase = ([f64; 2], [f64; 2], [f64; 2], i32);
+        let sub = f64::from_bits(1); // 5e-324 smallest positive subnormal
+        let cases: &[OrientCase] = &[
+            // Extreme finite coordinates where `two_diff(1e308, -1e308)` overflows to +Inf / NaN!
+            ([-1e308, 0.0], [1e308, 0.0], [0.0, 1.0], 1),
+            ([-1e308, 0.0], [1e308, 0.0], [0.0, -1.0], -1),
+            ([-1e308, -1e308], [1e308, 1e308], [0.0, 0.0], 0),
+            ([-f64::MAX, -f64::MAX], [f64::MAX, f64::MAX], [0.0, sub], 1),
+            ([-f64::MAX, -f64::MAX], [f64::MAX, f64::MAX], [sub, 0.0], -1),
+            // Subnormal triangle
+            ([0.0, 0.0], [sub, 0.0], [0.0, sub], 1),
+            ([0.0, 0.0], [0.0, sub], [sub, 0.0], -1),
+            // Classic Shewchuk near-collinear stress points
+            (
+                [0.5, 0.5],
+                [12.0, 12.0],
+                [24.0, 24.0 + 2.0_f64.powi(-48)],
+                1,
+            ),
+            (
+                [0.5, 0.5],
+                [12.0, 12.0],
+                [24.0, 24.0 - 2.0_f64.powi(-48)],
+                -1,
+            ),
+            ([2.0_f64.powi(-60), 0.0], [1.0, 1.0], [2.0, 2.0], -1),
+        ];
+        for &(a, b, c, expected) in cases {
+            let ref_s = independent_rational_orient2d_ref(a, b, c);
+            assert_eq!(ref_s, expected, "reference mismatch on {a:?} {b:?} {c:?}");
+            assert_eq!(
+                orient2d_exact(a, b, c),
+                Some(expected),
+                "orient2d_exact failed on {a:?} {b:?} {c:?}"
+            );
+            // Anti-symmetry check under swap(b, c)
+            assert_eq!(orient2d_exact(a, c, b), Some(-expected));
+        }
+        // Non-finite inputs must cleanly return None
+        assert_eq!(
+            orient2d_exact([f64::NAN, 0.0], [1.0, 0.0], [0.0, 1.0]),
+            None
+        );
+        assert_eq!(
+            orient2d_exact([f64::INFINITY, 0.0], [1.0, 0.0], [0.0, 1.0]),
+            None
+        );
     }
 }

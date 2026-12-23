@@ -2342,6 +2342,17 @@ impl HainbuchCadApp {
             PropertyAction::ExportSheetMetalDxf(fid) => {
                 self.export_sheet_metal_flat_pattern(Some(fid), false);
             }
+            PropertyAction::HighlightEdge(eid) => {
+                self.selection.clear();
+                self.selection.selected_edges.push(eid);
+                self.status_toast = format!("Betroffene Kante #{eid} im 3D-Viewport hervorgehoben");
+            }
+            PropertyAction::HighlightFace(fid) => {
+                self.selection.clear();
+                self.selection.selected_faces.push(fid);
+                self.status_toast =
+                    format!("Betroffene Flaeche #{fid} im 3D-Viewport hervorgehoben");
+            }
             PropertyAction::Toast(msg) => self.status_toast = msg,
         }
     }

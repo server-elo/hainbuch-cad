@@ -4359,4 +4359,99 @@ mod tests {
             .iter()
             .any(|p| p.name == "Web_P1"));
     }
+
+    #[test]
+    fn http_web_cad_surfaces_failure_report_and_repairs_via_command_engine() {
+        use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // 1. Verify Web CAD frontend HTML exposes the unified failure repair card & command
+        let html_resp = send_http(&isolated, "GET", "/", |_| String::new(), b"");
+        assert_eq!(html_resp.status_line, "HTTP/1.1 200 OK");
+        let html = String::from_utf8(html_resp.body).expect("utf-8 html");
+        assert!(html.contains("renderFailureReportCard"));
+        assert!(html.contains("repair_feature_geometry_fit"));
+
+        // 2. Upload a PartDocument with an oversized Fillet -> verify structured failure_report in /api/doc
+        let mut doc = PartDocument::empty("WebFitRepairPart");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Block",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let base_out = doc.rebuild(0.25);
+        let eid = base_out.mesh.edges[0].id;
+        let fillet_fid = doc.push_feature(
+            "BadFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![eid],
+                edge_signatures: Vec::new(),
+                radius_mm: 25.0,
+                radius_end_mm: None,
+            },
+        );
+        let doc_bytes = serde_json::to_vec(&doc).expect("doc json");
+        let post_doc = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &doc_bytes,
+        );
+        assert_eq!(post_doc.status_line, "HTTP/1.1 200 OK");
+        let st_v: serde_json::Value = serde_json::from_slice(&post_doc.body).expect("state json");
+        let diags = st_v["diagnostics"].as_array().expect("diagnostics array");
+        let fail_diag = diags
+            .iter()
+            .find(|d| d["feature_id"] == fillet_fid && d["failure_report"].is_object())
+            .expect("API must expose structured failure_report for oversized fillet");
+        assert_eq!(fail_diag["failure_report"]["code"]["class"], "Refusal");
+        let fit_json = fail_diag["failure_report"]["fit"].clone();
+        assert!(fit_json["size"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 3. Execute unified transactional repair command via POST /api/command
+        let cmd_body = serde_json::to_vec(&serde_json::json!({
+            "command": {
+                "type": "repair_feature_geometry_fit",
+                "feature_id": fillet_fid,
+                "fit": fit_json,
+            }
+        }))
+        .expect("cmd json");
+        let rep_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &cmd_body,
+        );
+        assert_eq!(rep_resp.status_line, "HTTP/1.1 200 OK");
+        let rep_v: serde_json::Value = serde_json::from_slice(&rep_resp.body).expect("repair json");
+        assert_eq!(rep_v["ok"], true);
+        assert_eq!(rep_v["receipt"]["committed"], true);
+        assert_eq!(
+            rep_v["state"]["diagnostics"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(99),
+            0,
+            "repaired Web CAD part must rebuild with 0 diagnostics"
+        );
+    }
 }

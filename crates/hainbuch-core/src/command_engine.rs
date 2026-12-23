@@ -73,6 +73,12 @@ pub enum DomainCommand {
     DeleteFeature {
         feature_id: FeatureId,
     },
+    /// Applies a verified [`crate::failure::GeometryFit`] repair size bound to a failing feature
+    /// (Fillet, Chamfer, AsymmetricChamfer, or Shell) with transactional rollback on error.
+    RepairFeatureGeometryFit {
+        feature_id: FeatureId,
+        fit: crate::failure::GeometryFit,
+    },
     /// Atomic all-or-nothing batch of commands: if any step fails, the entire batch rolls back.
     Batch {
         commands: Vec<DomainCommand>,
@@ -264,6 +270,13 @@ fn apply_single_command(
             doc.delete_feature_checked(*feature_id)
                 .map_err(CommandError::DagViolation)?;
             Ok(format!("Feature #{feature_id} geloescht"))
+        }
+        DomainCommand::RepairFeatureGeometryFit { feature_id, fit } => {
+            if !doc.features.iter().any(|f| f.id == *feature_id) {
+                return Err(CommandError::FeatureNotFound(*feature_id));
+            }
+            doc.apply_geometry_fit_repair(*feature_id, fit)
+                .map_err(CommandError::InvalidInput)
         }
         DomainCommand::Batch { commands } => {
             if commands.is_empty() {

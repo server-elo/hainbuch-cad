@@ -1871,6 +1871,109 @@ impl PartDocument {
         Ok(())
     }
 
+    /// Applies a verified [`crate::failure::GeometryFit`] repair size bound to `feature_id`,
+    /// updating the failing geometric dimension (fillet radius, chamfer distance, or shell wall
+    /// thickness) to [`crate::failure::GeometryFit::suggested_repair_value`].
+    ///
+    /// Shared single source of truth used by Desktop Property Manager, Web CAD, and `command_engine`.
+    pub fn apply_geometry_fit_repair(
+        &mut self,
+        feature_id: FeatureId,
+        fit: &crate::failure::GeometryFit,
+    ) -> Result<String, String> {
+        let Some(target_val) = fit.suggested_repair_value() else {
+            return Err("Kein gueltiger positiver Reparaturwert im GeometryFit enthalten".into());
+        };
+        let Some(node) = self.features.iter_mut().find(|f| f.id == feature_id) else {
+            return Err(format!("Feature #{feature_id} nicht gefunden"));
+        };
+        let label = node.name.clone();
+        match (&mut node.kind, fit.measure) {
+            (
+                FeatureKind::Fillet {
+                    radius_mm,
+                    radius_end_mm,
+                    ..
+                },
+                crate::failure::FitMeasure::Radius,
+            ) => {
+                *radius_mm = target_val;
+                if let Some(r2) = radius_end_mm.as_mut() {
+                    match fit.bound {
+                        crate::failure::FitBound::AtMost => {
+                            *r2 = (*r2).min(target_val).max(1e-3);
+                        }
+                        crate::failure::FitBound::AtLeast => {
+                            *r2 = (*r2).max(target_val);
+                        }
+                    }
+                }
+                Ok(format!(
+                    "'{label}': Radius auf {target_val:.3} mm angepasst ({})",
+                    fit.format_bound_de()
+                ))
+            }
+            (
+                FeatureKind::Chamfer { distance_mm, .. },
+                crate::failure::FitMeasure::ChamferDistance,
+            ) => {
+                *distance_mm = target_val;
+                Ok(format!(
+                    "'{label}': Fasenabstand auf {target_val:.3} mm angepasst ({})",
+                    fit.format_bound_de()
+                ))
+            }
+            (
+                FeatureKind::AsymmetricChamfer {
+                    dist1_mm, dist2_mm, ..
+                },
+                crate::failure::FitMeasure::ChamferDistance,
+            ) => {
+                let max_d = dist1_mm.max(*dist2_mm);
+                if max_d.is_finite() && max_d > 1e-9 {
+                    let scale = target_val / max_d;
+                    *dist1_mm = ((*dist1_mm * scale) * 1000.0).round().max(1.0) / 1000.0;
+                    *dist2_mm = ((*dist2_mm * scale) * 1000.0).round().max(1.0) / 1000.0;
+                } else {
+                    *dist1_mm = target_val;
+                    *dist2_mm = target_val;
+                }
+                Ok(format!(
+                    "'{label}': Fasenabstaende auf {dist1_mm:.3}/{dist2_mm:.3} mm angepasst ({})",
+                    fit.format_bound_de()
+                ))
+            }
+            (
+                FeatureKind::Shell {
+                    thickness_mm,
+                    face_thickness_overrides,
+                    ..
+                },
+                crate::failure::FitMeasure::WallThickness,
+            ) => {
+                *thickness_mm = target_val;
+                for (_, ov_t) in face_thickness_overrides.iter_mut() {
+                    match fit.bound {
+                        crate::failure::FitBound::AtMost => {
+                            *ov_t = (*ov_t).min(target_val).max(1e-3);
+                        }
+                        crate::failure::FitBound::AtLeast => {
+                            *ov_t = (*ov_t).max(target_val);
+                        }
+                    }
+                }
+                Ok(format!(
+                    "'{label}': Wandstaerke auf {target_val:.3} mm angepasst ({})",
+                    fit.format_bound_de()
+                ))
+            }
+            _ => Err(format!(
+                "Feature #{feature_id} ('{label}') unterstuetzt keine automatische {:?}-Reparatur",
+                fit.measure
+            )),
+        }
+    }
+
     /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.
     /// Repairs a broken/ambiguous topological reference (`MissingReference`, `AmbiguousReference`,
     /// `ReferenceUncertain`) on `feature_id` by re-binding it to newly picked 3D face/edge IDs,
