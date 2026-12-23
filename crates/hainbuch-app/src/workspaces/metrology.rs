@@ -24,9 +24,9 @@ use hainbuch_core::metrology::{
     iso2768_angular_limit_deg, iso2768_chamfer_radius_limit_mm, iso2768_flatness_straightness_mm,
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
     parse_cmm_xyz_csv, run_3d_tolerance_monte_carlo, BalancingAxis, BrepMetrologyReport,
-    CmmAlignmentMode, CmmInspectionReport, CmmUncertaintyConfig, Iso14253Zone, Iso1940Grade,
-    Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, MonteCarlo3DConfig, MonteCarlo3DReport,
-    RegistrationStatus, ToleranceChainLink,
+    CmmAlignmentMode, CmmConformanceScope, CmmInspectionReport, CmmUncertaintyConfig, Iso14253Zone,
+    Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, MetrologyStatus, MonteCarlo3DConfig,
+    MonteCarlo3DReport, RegistrationStatus, ToleranceChainLink,
 };
 use hainbuch_core::rotordynamics::{
     compute_campbell_diagram, CampbellConfig, CampbellReport, CampbellStatus, WhirlDirection,
@@ -1843,6 +1843,25 @@ fn draw_rotordynamics_and_cmm_tab(
                         ))
                         .small()
                         .color(CAD_MUTED),
+                    );
+                    let scope_col = match cr.conformance_scope {
+                        CmmConformanceScope::SurfaceConformant => CAD_GREEN,
+                        CmmConformanceScope::MeasuredPointsOnly
+                        | CmmConformanceScope::NotVerified => CAD_AMBER,
+                        CmmConformanceScope::NonConformant => HAINBUCH_RED,
+                    };
+                    ui.colored_label(
+                        scope_col,
+                        RichText::new(format!(
+                            "Abdeckung: {:?} | {:.1}% Flaeche ({}/{} Flaechen, max. Luecke {:.2} mm, r_cov={:.2} mm)",
+                            cr.conformance_scope,
+                            cr.surface_coverage.covered_area_fraction * 100.0,
+                            cr.surface_coverage.faces_probed_count,
+                            cr.surface_coverage.total_face_count,
+                            cr.surface_coverage.max_uncovered_gap_mm,
+                            cr.surface_coverage.coverage_radius_mm
+                        ))
+                        .small(),
                     );
                     for note in &cr.free_dof_notes {
                         ui.colored_label(

@@ -258,6 +258,15 @@ mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    struct BipartiteAssignmentAuditFfi {
+        matched_count: u32,
+        ambiguous_count: u32,
+        unmatched_count: u32,
+        assigned_cur_1based: Vec<u32>,
+        is_ambiguous: Vec<bool>,
+    }
+
+    #[derive(Debug, Clone)]
     struct OcctMutexProfileFfi {
         acquisitions: u64,
         contended: u64,
@@ -945,6 +954,18 @@ mod ffi {
             orig: &ShapeHandle,
             healed: &ShapeHandle,
         ) -> HealingMatchAuditFfi;
+        fn solve_bipartite_face_assignment_ffi(
+            n_src: u32,
+            n_cur: u32,
+            flat_costs: &[f64],
+        ) -> BipartiteAssignmentAuditFfi;
+        fn check_healing_geom_prerequisites_ffi(
+            is_planar: bool,
+            has_normal_a: bool,
+            has_normal_b: bool,
+            has_curv_a: bool,
+            has_curv_b: bool,
+        ) -> bool;
         fn get_occt_mutex_profile() -> OcctMutexProfileFfi;
         fn reset_occt_mutex_profile();
     }
@@ -1618,6 +1639,53 @@ pub struct HealingMatchAudit {
     pub ambiguous_count: u32,
     pub unmatched_count: u32,
     pub matched_pairs: Vec<(u32, u32)>,
+}
+
+/// Result of the exact global bipartite Hungarian (Kuhn-Munkres) face assignment solver with
+/// global second-best ambiguity verification.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BipartiteAssignmentAudit {
+    pub matched_count: u32,
+    pub ambiguous_count: u32,
+    pub unmatched_count: u32,
+    /// For each source row `i`, assigned 1-based target column (`0` if unmatched or ambiguous).
+    pub assigned_cur_1based: Vec<u32>,
+    pub is_ambiguous: Vec<bool>,
+}
+
+/// Runs the exact C++ Kuhn-Munkres global bipartite assignment + second-best ambiguity verifier
+/// on an `n_src × n_cur` row-major cost matrix (pass `f64::INFINITY` for forbidden edges).
+pub fn solve_bipartite_face_assignment(
+    n_src: u32,
+    n_cur: u32,
+    flat_costs: &[f64],
+) -> BipartiteAssignmentAudit {
+    let r = ffi::solve_bipartite_face_assignment_ffi(n_src, n_cur, flat_costs);
+    BipartiteAssignmentAudit {
+        matched_count: r.matched_count,
+        ambiguous_count: r.ambiguous_count,
+        unmatched_count: r.unmatched_count,
+        assigned_cur_1based: r.assigned_cur_1based,
+        is_ambiguous: r.is_ambiguous,
+    }
+}
+
+/// Evaluates the exact C++ healing identity prerequisites (normals mandatory on BOTH faces;
+/// curvature mandatory on BOTH faces for non-planar surfaces — never silently skipped).
+pub fn check_healing_geom_prerequisites(
+    is_planar: bool,
+    has_normal_a: bool,
+    has_normal_b: bool,
+    has_curv_a: bool,
+    has_curv_b: bool,
+) -> bool {
+    ffi::check_healing_geom_prerequisites_ffi(
+        is_planar,
+        has_normal_a,
+        has_normal_b,
+        has_curv_a,
+        has_curv_b,
+    )
 }
 
 /// Contention profile of the global OCCT recursive kernel mutex (`OcctScopedLock`).

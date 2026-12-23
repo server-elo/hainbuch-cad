@@ -30,6 +30,7 @@ struct EdgeAdjacencyFfi;
 struct BrepPointProjectionFfi;
 struct BooleanRecoveryFfi;
 struct HealingMatchAuditFfi;
+struct BipartiteAssignmentAuditFfi;
 struct OcctMutexProfileFfi;
 struct PmiDatumFfi;
 struct PmiGdtFfi;
@@ -454,6 +455,16 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
 uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape);
 BooleanRecoveryFfi get_boolean_recovery_report(const ShapeHandle& shape);
 HealingMatchAuditFfi audit_healing_face_match(const ShapeHandle& orig, const ShapeHandle& healed);
+BipartiteAssignmentAuditFfi solve_bipartite_face_assignment_ffi(
+    uint32_t n_src,
+    uint32_t n_cur,
+    rust::Slice<const double> flat_costs);
+bool check_healing_geom_prerequisites_ffi(
+    bool is_planar,
+    bool has_normal_a,
+    bool has_normal_b,
+    bool has_curv_a,
+    bool has_curv_b);
 OcctMutexProfileFfi get_occt_mutex_profile();
 void reset_occt_mutex_profile();
 

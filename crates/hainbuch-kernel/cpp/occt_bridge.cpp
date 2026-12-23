@@ -1661,8 +1661,60 @@ struct FaceMatchGeomCpp {
     bool has_normal = false;
     double mean_curvature = 0.0;
     bool has_curvature = false;
+    // Boundary topology & geometry invariants (distinguishes equal-area square vs circle,
+    // different inner hole counts/locations, and rotated contours).
+    uint32_t wire_count = 0;
+    double perimeter_mm = 0.0;
+    double isoperimetric_ratio = 0.0; // 4 * pi * A / P^2 (disk = 1.0, square = 0.7854)
+    uint32_t curve_hist[4] = {0, 0, 0, 0}; // [0]=Line, [1]=Circle, [2]=Conic, [3]=Spline/Other
+    std::vector<gp_Pnt> boundary_samples;
     bool valid = false;
 };
+
+static bool check_healing_geom_prerequisites_cpp(
+    bool is_planar,
+    bool has_normal_a,
+    bool has_normal_b,
+    bool has_curv_a,
+    bool has_curv_b) {
+    // Missing surface normals on EITHER face must NEVER silently bypass the normal check.
+    if (!has_normal_a || !has_normal_b) {
+        return false;
+    }
+    // Non-planar surfaces require verified finite curvature on BOTH faces.
+    if (!is_planar && (!has_curv_a || !has_curv_b)) {
+        return false;
+    }
+    return true;
+}
+
+static double bidirectional_boundary_hausdorff_mm(
+    const std::vector<gp_Pnt>& a,
+    const std::vector<gp_Pnt>& b) {
+    if (a.empty() || b.empty()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    auto directed = [](const std::vector<gp_Pnt>& src, const std::vector<gp_Pnt>& dst) -> double {
+        double max_d = 0.0;
+        for (const auto& p : src) {
+            double best = std::numeric_limits<double>::infinity();
+            for (const auto& q : dst) {
+                double d = p.Distance(q);
+                if (d < best) {
+                    best = d;
+                }
+            }
+            if (!std::isfinite(best)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            if (best > max_d) {
+                max_d = best;
+            }
+        }
+        return max_d;
+    };
+    return std::max(directed(a, b), directed(b, a));
+}
 
 static FaceMatchGeomCpp extract_face_match_geom(const TopoDS_Face& face) {
     FaceMatchGeomCpp g;
@@ -1713,6 +1765,73 @@ static FaceMatchGeomCpp extract_face_match_geom(const TopoDS_Face& face) {
                 }
             }
         }
+
+        // Extract boundary topology & sampled boundary contour points.
+        TopTools_IndexedMapOfShape wires, edges;
+        TopExp::MapShapes(face, TopAbs_WIRE, wires);
+        TopExp::MapShapes(face, TopAbs_EDGE, edges);
+        g.wire_count = safe_map_extent(wires);
+
+        double perim = 0.0;
+        constexpr size_t MAX_SAMPLES = 48;
+        int non_degen_edges = 0;
+        for (int ei = 1; ei <= edges.Extent(); ++ei) {
+            if (!BRep_Tool::Degenerated(TopoDS::Edge(edges(ei)))) {
+                non_degen_edges += 1;
+            }
+        }
+        const int samples_per_edge =
+            (non_degen_edges > 0)
+                ? std::clamp(static_cast<int>(MAX_SAMPLES) / non_degen_edges, 2, 12)
+                : 0;
+        g.boundary_samples.reserve(static_cast<size_t>(std::max(1, non_degen_edges * samples_per_edge)));
+
+        for (int ei = 1; ei <= edges.Extent(); ++ei) {
+            const TopoDS_Edge& e = TopoDS::Edge(edges(ei));
+            if (BRep_Tool::Degenerated(e)) {
+                continue;
+            }
+            GProp_GProps ep;
+            BRepGProp::LinearProperties(e, ep);
+            const double elen = std::abs(ep.Mass());
+            if (std::isfinite(elen) && elen > 0.0) {
+                perim += elen;
+            }
+            BRepAdaptor_Curve ac(e);
+            switch (ac.GetType()) {
+                case GeomAbs_Line:
+                    g.curve_hist[0] += 1;
+                    break;
+                case GeomAbs_Circle:
+                    g.curve_hist[1] += 1;
+                    break;
+                case GeomAbs_Ellipse:
+                case GeomAbs_Hyperbola:
+                case GeomAbs_Parabola:
+                    g.curve_hist[2] += 1;
+                    break;
+                default:
+                    g.curve_hist[3] += 1;
+                    break;
+            }
+            const double fpar = ac.FirstParameter();
+            const double lpar = ac.LastParameter();
+            if (std::isfinite(fpar) && std::isfinite(lpar) && lpar > fpar) {
+                for (int s = 0; s < samples_per_edge; ++s) {
+                    const double t = fpar + (static_cast<double>(s) + 0.5) /
+                                                static_cast<double>(samples_per_edge) * (lpar - fpar);
+                    gp_Pnt sp = ac.Value(t);
+                    if (std::isfinite(sp.X()) && std::isfinite(sp.Y()) && std::isfinite(sp.Z())) {
+                        g.boundary_samples.push_back(sp);
+                    }
+                }
+            }
+        }
+        if (!std::isfinite(perim) || perim <= 1e-9 || g.boundary_samples.empty()) {
+            return g;
+        }
+        g.perimeter_mm = perim;
+        g.isoperimetric_ratio = (4.0 * 3.14159265358979323846 * g.area) / (perim * perim);
         g.valid = true;
     } catch (const Standard_Failure&) {
         g.valid = false;
@@ -1731,46 +1850,247 @@ struct StrictFaceMatchResultCpp {
     uint32_t unmatched_count = 0;
 };
 
+// Exact rectangular Kuhn-Munkres (Hungarian) minimum-cost assignment for `n_rows <= n_cols`.
+// `cost[r * n_cols + c]` must be finite and non-negative.
+// Returns `{total_min_cost, col_for_row}` where `col_for_row[r]` is 0-based column assigned to row `r`.
+static std::pair<double, std::vector<int>> solve_hungarian_rect(
+    int n_rows,
+    int n_cols,
+    const std::vector<double>& cost) {
+    constexpr double INF = 1e30;
+    std::vector<double> u(static_cast<size_t>(n_rows) + 1, 0.0);
+    std::vector<double> v(static_cast<size_t>(n_cols) + 1, 0.0);
+    std::vector<int> p(static_cast<size_t>(n_cols) + 1, 0);
+    std::vector<int> way(static_cast<size_t>(n_cols) + 1, 0);
+
+    for (int i = 1; i <= n_rows; ++i) {
+        p[0] = i;
+        int j0 = 0;
+        std::vector<double> minv(static_cast<size_t>(n_cols) + 1, INF);
+        std::vector<bool> used(static_cast<size_t>(n_cols) + 1, false);
+        do {
+            used[static_cast<size_t>(j0)] = true;
+            const int i0 = p[static_cast<size_t>(j0)];
+            double delta = INF;
+            int j1 = 0;
+            for (int j = 1; j <= n_cols; ++j) {
+                if (!used[static_cast<size_t>(j)]) {
+                    const double cur =
+                        cost[static_cast<size_t>(i0 - 1) * static_cast<size_t>(n_cols) +
+                             static_cast<size_t>(j - 1)] -
+                        u[static_cast<size_t>(i0)] - v[static_cast<size_t>(j)];
+                    if (cur < minv[static_cast<size_t>(j)]) {
+                        minv[static_cast<size_t>(j)] = cur;
+                        way[static_cast<size_t>(j)] = j0;
+                    }
+                    if (minv[static_cast<size_t>(j)] < delta) {
+                        delta = minv[static_cast<size_t>(j)];
+                        j1 = j;
+                    }
+                }
+            }
+            for (int j = 0; j <= n_cols; ++j) {
+                if (used[static_cast<size_t>(j)]) {
+                    u[static_cast<size_t>(p[static_cast<size_t>(j)])] += delta;
+                    v[static_cast<size_t>(j)] -= delta;
+                } else {
+                    minv[static_cast<size_t>(j)] -= delta;
+                }
+            }
+            j0 = j1;
+        } while (p[static_cast<size_t>(j0)] != 0);
+
+        do {
+            const int j1 = way[static_cast<size_t>(j0)];
+            p[static_cast<size_t>(j0)] = p[static_cast<size_t>(j1)];
+            j0 = j1;
+        } while (j0 != 0);
+    }
+
+    std::vector<int> col_for_row(static_cast<size_t>(n_rows), -1);
+    for (int j = 1; j <= n_cols; ++j) {
+        if (p[static_cast<size_t>(j)] > 0) {
+            col_for_row[static_cast<size_t>(p[static_cast<size_t>(j)] - 1)] = j - 1;
+        }
+    }
+    double total = 0.0;
+    for (int r = 0; r < n_rows; ++r) {
+        const int c = col_for_row[static_cast<size_t>(r)];
+        if (c >= 0 && c < n_cols) {
+            total += cost[static_cast<size_t>(r) * static_cast<size_t>(n_cols) +
+                          static_cast<size_t>(c)];
+        }
+    }
+    return {total, std::move(col_for_row)};
+}
+
+// Global bipartite Hungarian assignment with connected-component decomposition and global
+// second-best ambiguity verification.
+// `valid_edges[i]` holds `(cur_1based_idx, score)` for all hard-gate-passing candidates of row `i`
+// (each valid `score` is finite and `< UNMATCHED_COST`).
+static StrictFaceMatchResultCpp solve_bipartite_global_with_ambiguity(
+    size_t n_src,
+    size_t n_cur,
+    const std::vector<std::vector<std::pair<int, double>>>& valid_edges) {
+    StrictFaceMatchResultCpp out;
+    out.matched_cur_index.assign(n_src, 0);
+    out.is_ambiguous.assign(n_src, false);
+
+    constexpr double UNMATCHED_COST = 10.0;
+    constexpr double FORBIDDEN_COST = 100.0;
+    constexpr double AMBIGUITY_MARGIN = 0.15;
+    constexpr double AMBIGUITY_REL = 0.50;
+
+    // Build reverse adjacency for connected-component decomposition of the sparse bipartite graph.
+    std::vector<std::vector<size_t>> cur_to_src(n_cur);
+    for (size_t i = 0; i < n_src; ++i) {
+        for (const auto& [cj, _sc] : valid_edges[i]) {
+            if (cj >= 1 && static_cast<size_t>(cj) < n_cur) {
+                cur_to_src[static_cast<size_t>(cj)].push_back(i);
+            }
+        }
+    }
+
+    std::vector<bool> vis_src(n_src, false);
+    std::vector<bool> vis_cur(n_cur, false);
+
+    for (size_t start_i = 0; start_i < n_src; ++start_i) {
+        if (vis_src[start_i]) {
+            continue;
+        }
+        if (valid_edges[start_i].empty()) {
+            vis_src[start_i] = true;
+            out.unmatched_count += 1;
+            continue;
+        }
+
+        // BFS to isolate connected bipartite component `(comp_src, comp_cur)`.
+        std::vector<size_t> comp_src;
+        std::vector<int> comp_cur;
+        std::vector<size_t> q_src = {start_i};
+        vis_src[start_i] = true;
+        size_t qs = 0;
+        while (qs < q_src.size()) {
+            const size_t u = q_src[qs++];
+            comp_src.push_back(u);
+            for (const auto& [cj, _sc] : valid_edges[u]) {
+                if (cj >= 1 && static_cast<size_t>(cj) < n_cur && !vis_cur[static_cast<size_t>(cj)]) {
+                    vis_cur[static_cast<size_t>(cj)] = true;
+                    comp_cur.push_back(cj);
+                    for (size_t v : cur_to_src[static_cast<size_t>(cj)]) {
+                        if (!vis_src[v]) {
+                            vis_src[v] = true;
+                            q_src.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        const int r_cnt = static_cast<int>(comp_src.size());
+        const int c_cnt = static_cast<int>(comp_cur.size());
+        const int total_cols = c_cnt + r_cnt; // Real target cols [0..c_cnt) + dummy unmatched cols [c_cnt..c_cnt+r_cnt)
+
+        std::map<int, int> cur_to_local;
+        for (int lc = 0; lc < c_cnt; ++lc) {
+            cur_to_local[comp_cur[static_cast<size_t>(lc)]] = lc;
+        }
+
+        std::vector<double> cost(
+            static_cast<size_t>(r_cnt) * static_cast<size_t>(total_cols),
+            FORBIDDEN_COST);
+        for (int lr = 0; lr < r_cnt; ++lr) {
+            const size_t gi = comp_src[static_cast<size_t>(lr)];
+            for (const auto& [cj, sc] : valid_edges[gi]) {
+                auto it = cur_to_local.find(cj);
+                if (it != cur_to_local.end() && std::isfinite(sc) && sc >= 0.0 && sc < UNMATCHED_COST) {
+                    cost[static_cast<size_t>(lr) * static_cast<size_t>(total_cols) +
+                         static_cast<size_t>(it->second)] = sc;
+                }
+            }
+            // Dedicated unmatched dummy column for row `lr`
+            cost[static_cast<size_t>(lr) * static_cast<size_t>(total_cols) +
+                 static_cast<size_t>(c_cnt + lr)] = UNMATCHED_COST;
+        }
+
+        auto [opt_cost, opt_assign] = solve_hungarian_rect(r_cnt, total_cols, cost);
+
+        // Global second-best ambiguity verification per matched edge:
+        // If forbidding edge `(lr, lc)` admits an alternative global assignment within
+        // `AMBIGUITY_MARGIN + edge_cost * AMBIGUITY_REL`, reject the ambiguous assignment(s)!
+        std::vector<bool> local_ambig(static_cast<size_t>(r_cnt), false);
+        for (int lr = 0; lr < r_cnt; ++lr) {
+            const int lc = opt_assign[static_cast<size_t>(lr)];
+            if (lc < 0 || lc >= c_cnt) {
+                continue;
+            }
+            const size_t idx =
+                static_cast<size_t>(lr) * static_cast<size_t>(total_cols) + static_cast<size_t>(lc);
+            const double orig_c = cost[idx];
+            cost[idx] = FORBIDDEN_COST;
+            auto [alt_cost, alt_assign] = solve_hungarian_rect(r_cnt, total_cols, cost);
+            cost[idx] = orig_c;
+
+            const double margin = alt_cost - opt_cost;
+            const double tol = AMBIGUITY_MARGIN + orig_c * AMBIGUITY_REL;
+            if (margin <= tol) {
+                local_ambig[static_cast<size_t>(lr)] = true;
+                // Any competing source row that took over `lc` in the near-tied alternative is also ambiguous.
+                for (int other = 0; other < r_cnt; ++other) {
+                    if (other != lr && alt_assign[static_cast<size_t>(other)] == lc) {
+                        local_ambig[static_cast<size_t>(other)] = true;
+                    }
+                }
+            }
+        }
+
+        for (int lr = 0; lr < r_cnt; ++lr) {
+            const size_t gi = comp_src[static_cast<size_t>(lr)];
+            const int lc = opt_assign[static_cast<size_t>(lr)];
+            if (local_ambig[static_cast<size_t>(lr)]) {
+                out.is_ambiguous[gi] = true;
+                out.ambiguous_count += 1;
+            } else if (lc >= 0 && lc < c_cnt) {
+                out.matched_cur_index[gi] = comp_cur[static_cast<size_t>(lc)];
+                out.matched_count += 1;
+            } else {
+                out.unmatched_count += 1;
+            }
+        }
+    }
+
+    return out;
+}
+
 // Strict global 1:1 face matcher for ShapeFix_Shape history bridging:
-// - Enforces exact surface-type equality (never allows cross-type matching via soft penalty).
-// - Enforces hard acceptance gates on centroid distance, relative area delta, normal alignment,
-//   and mean curvature consistency.
-// - Rejects ambiguous matches whenever two candidate faces compete within the tie band
-//   (both row-wise for one source face and column-wise for one target face).
+// - Enforces exact surface-type equality, mandatory normals on BOTH faces, mandatory curvature on
+//   curved faces, exact wire/hole count, tight centroid/area/perimeter/isoperimetric gates,
+//   curve-class compatibility, and bidirectional boundary Hausdorff distance.
+// - Solves global minimum-cost bipartite assignment via exact Kuhn-Munkres (Hungarian) algorithm
+//   with connected-component decomposition and global second-best ambiguity rejection.
 static StrictFaceMatchResultCpp match_healed_faces_strict(
     const std::vector<FaceMatchGeomCpp>& src_geoms,
     const std::vector<FaceMatchGeomCpp>& cur_geoms,
     const std::vector<bool>& cur_already_claimed,
     double char_scale_mm) {
-    StrictFaceMatchResultCpp out;
     const size_t n_src = src_geoms.size();
     const size_t n_cur = cur_geoms.size();
-    out.matched_cur_index.assign(n_src, 0);
-    out.is_ambiguous.assign(n_src, false);
 
-    const double max_centroid_dist = std::clamp(0.005 * std::max(char_scale_mm, 1e-3), 0.01, 0.50);
-    constexpr double MAX_REL_AREA = 0.05;
-    constexpr double MIN_NORMAL_DOT = 0.995;
-    constexpr double MAX_REL_CURV = 0.15;
-    constexpr double AMBIGUITY_RATIO = 2.0;
-    constexpr double AMBIGUITY_MARGIN = 0.15;
+    const double max_centroid_dist = std::clamp(0.002 * std::max(char_scale_mm, 1e-3), 0.005, 0.20);
+    const double max_boundary_hausdorff = std::max(max_centroid_dist * 1.5, 0.01);
+    constexpr double MAX_REL_AREA = 0.02;
+    constexpr double MAX_REL_PERIM = 0.02;
+    constexpr double MAX_ISOPERIM_DELTA = 0.03;
+    constexpr double MIN_NORMAL_DOT = 0.9996; // ~1.62 deg max normal tilt
+    constexpr double MAX_REL_CURV = 0.05;
 
-    struct CandPair {
-        size_t src_idx;
-        int cur_idx; // 1-based
-        double score;
-    };
-
-    std::vector<CandPair> row_winners;
-    row_winners.reserve(n_src);
+    std::vector<std::vector<std::pair<int, double>>> valid_edges(n_src);
 
     for (size_t i = 0; i < n_src; ++i) {
         const auto& sg = src_geoms[i];
         if (!sg.valid) {
-            out.unmatched_count += 1;
             continue;
         }
-        std::vector<CandPair> row_cands;
         for (size_t j = 1; j < n_cur; ++j) {
             if (j < cur_already_claimed.size() && cur_already_claimed[j]) {
                 continue;
@@ -1783,32 +2103,61 @@ static StrictFaceMatchResultCpp match_healed_faces_strict(
             if (sg.stype != cg.stype) {
                 continue;
             }
-            // Hard Gate 2: centroid distance within tight scale-aware acceptance radius.
+            // Hard Gate 2: mandatory normal & curved-surface curvature prerequisites (NEVER skip!).
+            if (!check_healing_geom_prerequisites_cpp(
+                    sg.stype == GeomAbs_Plane,
+                    sg.has_normal,
+                    cg.has_normal,
+                    sg.has_curvature,
+                    cg.has_curvature)) {
+                continue;
+            }
+            // Hard Gate 3: exact boundary wire/loop count (outer + inner hole loops must match!).
+            if (sg.wire_count != cg.wire_count) {
+                continue;
+            }
+            // Hard Gate 4: curve-class compatibility (rejects all-linear polygon vs all-circular disk).
+            bool shared_curve_class = false;
+            for (int ck = 0; ck < 4; ++ck) {
+                if (sg.curve_hist[ck] > 0 && cg.curve_hist[ck] > 0) {
+                    shared_curve_class = true;
+                    break;
+                }
+            }
+            if (!shared_curve_class) {
+                continue;
+            }
+            // Hard Gate 5: centroid distance within tight scale-aware acceptance radius.
             const double d_c = sg.centroid.Distance(cg.centroid);
             if (!std::isfinite(d_c) || d_c > max_centroid_dist) {
                 continue;
             }
-            // Hard Gate 3: relative area difference <= 5%.
+            // Hard Gate 6: relative area difference <= 2%.
             const double area_denom = std::max(1e-9, std::max(sg.area, cg.area));
             const double rel_a = std::abs(sg.area - cg.area) / area_denom;
             if (!std::isfinite(rel_a) || rel_a > MAX_REL_AREA) {
                 continue;
             }
-            // Hard Gate 4: surface normal alignment (dot >= 0.995, ~5.7 deg).
-            double normal_term = 0.0;
-            if (sg.has_normal != cg.has_normal) {
+            // Hard Gate 7: relative boundary perimeter <= 2% & isoperimetric shape factor <= 0.03.
+            const double perim_denom = std::max(1e-9, std::max(sg.perimeter_mm, cg.perimeter_mm));
+            const double rel_p = std::abs(sg.perimeter_mm - cg.perimeter_mm) / perim_denom;
+            if (!std::isfinite(rel_p) || rel_p > MAX_REL_PERIM) {
                 continue;
             }
-            if (sg.has_normal && cg.has_normal) {
-                const double dot_n = sg.normal.Dot(cg.normal);
-                if (!std::isfinite(dot_n) || dot_n < MIN_NORMAL_DOT) {
-                    continue;
-                }
-                normal_term = (1.0 - std::min(1.0, dot_n)) / (1.0 - MIN_NORMAL_DOT);
+            const double iso_delta = std::abs(sg.isoperimetric_ratio - cg.isoperimetric_ratio);
+            if (!std::isfinite(iso_delta) || iso_delta > MAX_ISOPERIM_DELTA) {
+                continue;
             }
-            // Hard Gate 5: mean curvature consistency for curved faces.
+            // Hard Gate 8: surface normal alignment (dot >= 0.9996, ~1.62 deg).
+            const double dot_n = sg.normal.Dot(cg.normal);
+            if (!std::isfinite(dot_n) || dot_n < MIN_NORMAL_DOT) {
+                continue;
+            }
+            const double normal_term = (1.0 - std::min(1.0, dot_n)) / (1.0 - MIN_NORMAL_DOT);
+
+            // Hard Gate 9: mean curvature consistency for curved faces (<= 5%).
             double curv_term = 0.0;
-            if (sg.has_curvature && cg.has_curvature) {
+            if (sg.stype != GeomAbs_Plane) {
                 const double h_scale = std::max(std::abs(sg.mean_curvature), std::abs(cg.mean_curvature));
                 if (h_scale > 1e-6) {
                     const double rel_h = std::abs(sg.mean_curvature - cg.mean_curvature) / h_scale;
@@ -1818,64 +2167,27 @@ static StrictFaceMatchResultCpp match_healed_faces_strict(
                     curv_term = rel_h / MAX_REL_CURV;
                 }
             }
+            // Hard Gate 10: bidirectional boundary Hausdorff distance (rejects rotated/shifted contours
+            // and shifted inner holes even when area, centroid, perimeter, and wire count match!).
+            const double d_haus = bidirectional_boundary_hausdorff_mm(
+                sg.boundary_samples, cg.boundary_samples);
+            if (!std::isfinite(d_haus) || d_haus > max_boundary_hausdorff) {
+                continue;
+            }
             const double score =
-                (d_c / max_centroid_dist) + (rel_a / MAX_REL_AREA) + normal_term + curv_term;
+                (d_c / max_centroid_dist) +
+                (rel_a / MAX_REL_AREA) +
+                (rel_p / MAX_REL_PERIM) +
+                normal_term +
+                curv_term +
+                (d_haus / max_boundary_hausdorff);
             if (std::isfinite(score)) {
-                row_cands.push_back(CandPair{i, static_cast<int>(j), score});
+                valid_edges[i].push_back({static_cast<int>(j), score});
             }
         }
-
-        if (row_cands.empty()) {
-            out.unmatched_count += 1;
-            continue;
-        }
-        std::sort(row_cands.begin(), row_cands.end(), [](const CandPair& a, const CandPair& b) {
-            return a.score < b.score;
-        });
-        // Row-wise ambiguity rejection: if a second candidate is nearly as good, do NOT guess!
-        if (row_cands.size() >= 2 &&
-            row_cands[1].score <= row_cands[0].score * AMBIGUITY_RATIO + AMBIGUITY_MARGIN) {
-            out.is_ambiguous[i] = true;
-            out.ambiguous_count += 1;
-            continue;
-        }
-        row_winners.push_back(row_cands[0]);
     }
 
-    // Column-wise conflict & global 1:1 assignment:
-    // Group row winners by target `cur_idx` so two nearly-identical source faces competing for the
-    // same healed target face are rejected as ambiguous instead of arbitrarily awarding the first.
-    std::vector<std::vector<CandPair>> by_cur(n_cur);
-    for (const auto& w : row_winners) {
-        if (w.cur_idx >= 1 && static_cast<size_t>(w.cur_idx) < n_cur) {
-            by_cur[static_cast<size_t>(w.cur_idx)].push_back(w);
-        }
-    }
-    for (size_t j = 1; j < n_cur; ++j) {
-        auto& contenders = by_cur[j];
-        if (contenders.empty()) {
-            continue;
-        }
-        std::sort(contenders.begin(), contenders.end(), [](const CandPair& a, const CandPair& b) {
-            return a.score < b.score;
-        });
-        if (contenders.size() >= 2 &&
-            contenders[1].score <= contenders[0].score * AMBIGUITY_RATIO + AMBIGUITY_MARGIN) {
-            for (const auto& c : contenders) {
-                out.is_ambiguous[c.src_idx] = true;
-                out.ambiguous_count += 1;
-            }
-            continue;
-        }
-        // Unique clear winner gets the 1:1 assignment; non-winning contenders remain unmatched.
-        out.matched_cur_index[contenders[0].src_idx] = contenders[0].cur_idx;
-        out.matched_count += 1;
-        for (size_t k = 1; k < contenders.size(); ++k) {
-            out.unmatched_count += 1;
-        }
-    }
-
-    return out;
+    return solve_bipartite_global_with_ambiguity(n_src, n_cur, valid_edges);
 }
 
 static TopoDS_Shape heal_copy_recording_history(
@@ -12571,6 +12883,50 @@ HealingMatchAuditFfi audit_healing_face_match(const ShapeHandle& orig, const Sha
     } catch (...) {
         return out;
     }
+}
+
+BipartiteAssignmentAuditFfi solve_bipartite_face_assignment_ffi(
+    uint32_t n_src,
+    uint32_t n_cur,
+    rust::Slice<const double> flat_costs) {
+    BipartiteAssignmentAuditFfi out{};
+    out.matched_count = 0;
+    out.ambiguous_count = 0;
+    out.unmatched_count = 0;
+    if (n_src == 0 || n_cur == 0 ||
+        flat_costs.size() < static_cast<size_t>(n_src) * static_cast<size_t>(n_cur)) {
+        return out;
+    }
+    std::vector<std::vector<std::pair<int, double>>> valid_edges(static_cast<size_t>(n_src));
+    for (uint32_t i = 0; i < n_src; ++i) {
+        for (uint32_t j = 0; j < n_cur; ++j) {
+            const double sc =
+                flat_costs[static_cast<size_t>(i) * static_cast<size_t>(n_cur) + static_cast<size_t>(j)];
+            if (std::isfinite(sc) && sc >= 0.0 && sc < 9.5) {
+                valid_edges[static_cast<size_t>(i)].push_back({static_cast<int>(j + 1), sc});
+            }
+        }
+    }
+    StrictFaceMatchResultCpp res = solve_bipartite_global_with_ambiguity(
+        static_cast<size_t>(n_src), static_cast<size_t>(n_cur) + 1, valid_edges);
+    out.matched_count = res.matched_count;
+    out.ambiguous_count = res.ambiguous_count;
+    out.unmatched_count = res.unmatched_count;
+    for (size_t i = 0; i < res.matched_cur_index.size(); ++i) {
+        out.assigned_cur_1based.push_back(static_cast<uint32_t>(std::max(0, res.matched_cur_index[i])));
+        out.is_ambiguous.push_back(res.is_ambiguous[i]);
+    }
+    return out;
+}
+
+bool check_healing_geom_prerequisites_ffi(
+    bool is_planar,
+    bool has_normal_a,
+    bool has_normal_b,
+    bool has_curv_a,
+    bool has_curv_b) {
+    return check_healing_geom_prerequisites_cpp(
+        is_planar, has_normal_a, has_normal_b, has_curv_a, has_curv_b);
 }
 
 OcctMutexProfileFfi get_occt_mutex_profile() {

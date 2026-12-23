@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v18.1.0] - 2026-12-23
+
+### Neu in v18.1.0 — Mathematical & Geometric Identity Hardening: Typed CMM `CovarianceResult`, SO(3)-Rotation-Invariant GLS Correlation Model, CMM Surface Coverage Scope, Boundary-Hausdorff C++ Healing Identity & Exact Global Kuhn-Munkres Bipartite Matcher (`val19` 9-Proof Suite, `bench47`, unverändert 36 MCP-Tools)
+- **P0 — Typisiertes CMM-`CovarianceResult` ohne Null-Kovarianz bei ungültigen/leeren Messpunkten (`crates/hainbuch-core/src/metrology.rs`)**:
+  - `compute_icp_registration_covariance()` gibt statt einer Null-Kovarianzmatrix (`[[0.0; 6]; 6]`, `max_point_u_reg_um: 0.0`) nun strikt das typisierte Enum `CovarianceResult::{Verified, RankDeficient, InsufficientData, NumericalFailure}` zurück. Leere, nicht-endliche oder ungültige Messpunkte liefern garantiert `CovarianceResult::InsufficientData` und niemals eine scheinbar perfekte Unsicherheit von `0,0 µm`.
+- **P0 — Strenge C++-Healing-Flächenidentität mit Pflicht-Normalen/-Krümmung & Randgeometrie-Invarianten (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `occt_bridge.h`, `lib.rs`)**:
+  - `check_healing_geom_prerequisites_cpp()` (auditierbar über `check_healing_geom_prerequisites()`) lehnt Flächenpaare mit fehlender Normale (`!has_normal_a || !has_normal_b`) oder fehlender Krümmung auf nicht-planaren Flächen strikt ab (kein stilles Überspringen mehr).
+  - Verschärfte Healing-Toleranzen (`0,005..=0,20 mm` Schwerpunkt, `<= 2%` Fläche, `<= 1,62°` Normale `dot >= 0,9996`, `<= 5%` Krümmung) kombiniert mit echten Randgeometrie- & Topologie-Invarianten: exakte Wire-Anzahl (`wire_count`, unterscheidet z. B. 0 vs. 1 Innenbohrung), Randumfang (`perimeter_mm`), isoperimetrischer Quotient $4\pi A / P^2$ (trennt flächengleiches Quadrat vs. Kreis), Kurventyp-Histogramm (`curve_hist[4]`) und **bidirektionale Rand-Hausdorff-Distanz** (`bidirectional_boundary_hausdorff_mm`, erkennt verschobene Bohrungen und verdrehte Konturen).
+- **P1 — Exakter globaler bipartiter Kuhn-Munkres-(Hungarian-)Matcher mit globaler Second-Best-Mehrdeutigkeitsprüfung (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `occt_bridge.h`, `lib.rs`)**:
+  - Ersetzt die zeilenweise Gewinner-Auswahl in `match_healed_faces_strict()` durch zusammenhangskomponenten-zerlegte, exakte rechteckige Kuhn-Munkres-Zuordnung (`solve_hungarian_rect`, `solve_bipartite_global_with_ambiguity`, direkt testbar über `solve_bipartite_face_assignment()`).
+  - Verifiziert für jede zugeordnete Kante die globale zweitbeste Gesamtlösung (Alternativkosten nach Sperrung dieser Kante): Unterschreitet die globale Kostenmarge das Akzeptanzband, wird die Zuordnung gezielt als `Ambiguous` verworfen statt still erzwungen.
+- **P1 — $SO(3)$-rotationsinvariantes physikalisches GLS-Korrelationsmodell $\Sigma_\xi = (J^T C^{-1} J)^{-1}$ (`crates/hainbuch-core/src/metrology.rs`)**:
+  - Ersetzt die achsenausgerichtete 3D-Zellrasterung und die 6 Hauptachsen-Normalenoktanten durch einen strikt positiv-definiten (SPD), exakt $SO(3)$-rotationsinvarianten Zwei-Komponenten-Raum+Orientierungs-Kernel $k(i,j) = 0{,}5\,e^{-\|n_i-n_j\|^2/(2\ell_n^2)} + 0{,}5\,e^{-\|p_i-p_j\|^2/(2\ell_p^2)-\|n_i-n_j\|^2/(2\ell_n^2)}$, empirische $SO(3)$-invariante Moran's-I-Korrelation $\rho_{\text{sys}}$, exakte Cholesky-GLS-Lösung für $N \le 192$ und $SO(3)$-invariante Farthest-Point-Medoid-Block-GLS für $N > 192$.
+  - Exaktes $N_{\text{eff}} = \mathrm{tr}(M_{\text{GLS}})/\mathrm{tr}(H)$ verhindert den $1/\sqrt{N}$-Unsicherheitskollaps bei 105× korreliertem Oversampling und ist unter beliebigen 3D-Rotationen (z. B. 37° schräger Achse) vollständig invariant.
+- **P1 — CMM-Oberflächenabdeckungs-Engine & expliziter Konformitätsbereich (`crates/hainbuch-core/src/metrology.rs`, `crates/hainbuch-app/src/workspaces/metrology.rs`)**:
+  - Ergänzt `CmmInspectionReport` um `SurfaceCoverageReport` (`covered_area_fraction`, `max_uncovered_gap_mm`, `coverage_radius_mm`, `faces_probed_count`, `total_face_count`, `surface_coverage_sufficient`) und `CmmConformanceScope::{SurfaceConformant, MeasuredPointsOnly, NonConformant, NotVerified}` (durchgängig in JSON/MCP `cad_measure` und im Desktop-Messlabor angezeigt).
+  - Sparsame Eckpunkt-Stichproben können niemals fälschlich Vollflächenkonformität behaupten, sondern werden explizit als `MeasuredPointsOnly` mit Warnhinweis und gemessener Abdeckung ausgewiesen.
+- **Verifikation (`val19` 9-Beweis-Suite + `bench47`)**:
+  - Alle 9 mathematischen und geometrischen Regressionsbeweise in `crates/hainbuch-core/tests/independent_validation_lab.rs` (`val19_v18_1_nine_mathematical_geometry_and_gls_regression_gates`) sowie `bench47_v18_1_hungarian_boundary_identity_so3_gls_and_surface_coverage` in `engineering_benchmarks.rs` + verdrahtet im Release-Gate `.github/workflows/build-windows.yml`.
+
+---
+
 ## [v18.0.0] - 2026-12-23
 
 ### Neu in v18.0.0 — Kernel-to-Metrology Integrity Chain: Strict C++ Healing History, Scale-Aware Boolean Tolerance Policy, 3-State B-Rep Projection Certification, Parametric DAG Blocking & Selective Multi-Body Caching, 6×6 CMM Registration Covariance, Adaptive G2 Continuity & OCCT Mutex Profiling (`val18` 12-Gate Suite, `bench46`, unverändert 36 MCP-Tools)

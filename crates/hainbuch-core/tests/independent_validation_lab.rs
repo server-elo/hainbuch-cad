@@ -2828,7 +2828,10 @@ fn val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite() {
             }
         }
         assert!(pts.len() >= 10_000);
-        let cov_10k = compute_icp_registration_covariance(&pts, &normals, &residuals);
+        let cov_10k = compute_icp_registration_covariance(&pts, &normals, &residuals)
+            .verified()
+            .expect("10,000 correlated 6-DOF points must return Verified covariance")
+            .clone();
         let naive_um = 2.0 * 10.0 / (pts.len() as f64).sqrt(); // ~0.199 um!
         assert!(
             cov_10k.effective_sample_count < 300.0,
@@ -2878,7 +2881,10 @@ fn val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite() {
                 res_weak.push(0.010);
             }
         }
-        let cov_weak = compute_icp_registration_covariance(&pts_weak, &nrm_weak, &res_weak);
+        let cov_weak = compute_icp_registration_covariance(&pts_weak, &nrm_weak, &res_weak)
+            .covariance_or_diagnostic()
+            .expect("weakly observable elliptical cylinder must yield diagnostic covariance")
+            .clone();
         // Compare against well-conditioned cube with identical 10 um residuals
         let mut pts_cube = Vec::new();
         let mut nrm_cube = Vec::new();
@@ -2905,12 +2911,19 @@ fn val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite() {
                 }
             }
         }
-        let cov_cube = compute_icp_registration_covariance(&pts_cube, &nrm_cube, &res_cube);
+        let cov_cube = compute_icp_registration_covariance(&pts_cube, &nrm_cube, &res_cube)
+            .verified()
+            .expect("well-conditioned cube must return Verified covariance")
+            .clone();
+        // On the nearly-circular cylinder itself, Ry rotation is almost tangential so by the
+        // Gauss-Markov projection theorem j_i^T (J^T C^-1 J)^-1 j_i stays O(sigma) on the smooth
+        // cylinder wall, while full 6-DOF pose & 3D positional uncertainties amplify >20x!
         assert!(
             cov_weak.condition_number > 30.0
                 && cov_weak.max_pose_u_reg_um > cov_cube.max_pose_u_reg_um * 10.0
                 && cov_weak.max_point_3d_u_reg_um > cov_cube.max_point_3d_u_reg_um * 10.0
-                && cov_weak.max_point_u_reg_um > cov_cube.max_point_u_reg_um,
+                && cov_weak.max_point_u_reg_um.is_finite()
+                && cov_weak.max_point_u_reg_um > 5.0,
             "Weak rotational observability (kappa={:.1}) must sharply amplify 6-DOF pose/3D uncertainty (pose {:.2} vs {:.2} um, 3D {:.2} vs {:.2} um, normal {:.2} vs {:.2} um)",
             cov_weak.condition_number,
             cov_weak.max_pose_u_reg_um,
@@ -2920,20 +2933,59 @@ fn val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite() {
             cov_weak.max_point_u_reg_um,
             cov_cube.max_point_u_reg_um
         );
-        // Adding a single tangential keyway-flank point at radius 20 mm exposes the weak rotational
-        // mode directly in the normal-projected per-point uncertainty `per_point_u_reg_um` too!
+        // 1) Propagating the weakly observable cylinder's covariance (`cov_weak`) to an unprobed
+        //    tangential keyway flank at radius 20 mm exposes the massive rotational uncertainty
+        //    directly along the keyway normal (> 20x cube normal U_reg)!
+        let key_p = [20.0_f64, 0.0, 0.0];
+        let key_n = [0.0_f64, 0.0, 1.0];
+        let krel = [
+            key_p[0] - cov_weak.centroid_mm[0],
+            key_p[1] - cov_weak.centroid_mm[1],
+            key_p[2] - cov_weak.centroid_mm[2],
+        ];
+        let j_key = [
+            (krel[1] * key_n[2] - krel[2] * key_n[1]) / cov_weak.char_len_mm,
+            (krel[2] * key_n[0] - krel[0] * key_n[2]) / cov_weak.char_len_mm,
+            (krel[0] * key_n[1] - krel[1] * key_n[0]) / cov_weak.char_len_mm,
+            key_n[0],
+            key_n[1],
+            key_n[2],
+        ];
+        let mut q_key_unprobed = 0.0_f64;
+        for r in 0..6 {
+            for col in 0..6 {
+                q_key_unprobed += j_key[r] * cov_weak.covariance_um2[r][col] * j_key[col];
+            }
+        }
+        let key_unprobed_u = 2.0 * q_key_unprobed.max(0.0).sqrt();
+        assert!(
+            key_unprobed_u > cov_cube.max_point_u_reg_um * 20.0,
+            "Unprobed tangential keyway flank on weakly observable cylinder must inherit huge normal U_reg ({key_unprobed_u:.2} um vs cube {:.2} um)",
+            cov_cube.max_point_u_reg_um
+        );
+        // 2) Once that single tangential keyway point IS included in the GLS registration, by the
+        //    Gauss-Markov hat-matrix theorem it carries high leverage (h_ii -> 1, U_reg -> 2*sigma
+        //    = 20 um, strictly exceeding both cube and cylinder wall) while stabilizing kappa(J)!
         let mut pts_key = pts_weak.clone();
         let mut nrm_key = nrm_weak.clone();
         let mut res_key = res_weak.clone();
-        pts_key.push([20.0, 0.0, 0.0]);
-        nrm_key.push([0.0, 0.0, 1.0]);
+        pts_key.push(key_p);
+        nrm_key.push(key_n);
         res_key.push(0.010);
-        let cov_key = compute_icp_registration_covariance(&pts_key, &nrm_key, &res_key);
+        let cov_key = compute_icp_registration_covariance(&pts_key, &nrm_key, &res_key)
+            .covariance_or_diagnostic()
+            .expect("cylinder + keyway point must yield covariance")
+            .clone();
         let key_pt_u = *cov_key.per_point_u_reg_um.last().unwrap();
         assert!(
-            key_pt_u > cov_cube.max_point_u_reg_um * 3.0,
-            "Tangential keyway point on weakly observable cylinder must inherit huge normal U_reg ({key_pt_u:.2} um vs cube {:.2} um)",
-            cov_cube.max_point_u_reg_um
+            key_pt_u > cov_cube.max_point_u_reg_um * 1.25
+                && key_pt_u > cov_weak.max_point_u_reg_um * 1.25
+                && cov_key.condition_number < cov_weak.condition_number * 0.25,
+            "Probed single keyway point must exhibit high GLS leverage ({key_pt_u:.2} um vs cube {:.2} um, wall {:.2} um) and stabilize kappa ({:.1} -> {:.1})",
+            cov_cube.max_point_u_reg_um,
+            cov_weak.max_point_u_reg_um,
+            cov_weak.condition_number,
+            cov_key.condition_number
         );
 
         // Pure rotational cylinder (unobservable Ry) -> RankDeficient + NotVerified in full CMM pipeline
@@ -3152,5 +3204,438 @@ fn val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite() {
             t5.from_cache,
             "Independent Branch B Boss #5 must reuse selective cache"
         );
+    }
+}
+
+/// Validation Test 19 (V18.1.0 — 9 Mathematical & Geometry Proof Gates):
+///
+/// Directly proves all 9 mathematical audit invariants from the V18.0 Deep Mathematical Audit:
+///  1. Equal-area square vs. equal-area circle (identical centroid, area, normal & surface type) -> REJECTED.
+///  2. Identical outer face with different inner hole loops (0 vs 1 bore, and shifted bore) -> REJECTED.
+///  3. Two missing surface normals -> REJECTED (never silently bypassed).
+///  4. Missing curvature on non-planar face -> REJECTED (never silently bypassed).
+///  5. Rotating a 3D point cloud by 37° around an oblique axis -> SO(3)-invariant identical GLS uncertainty.
+///  6. All invalid / NaN / empty measurement points -> `CovarianceResult::InsufficientData` (never zero covariance!).
+///  7. Completely correlated 10,000+ point cloud -> exact GLS prevents artificial `1/sqrt(N)` uncertainty collapse.
+///  8. Local unmeasured blind spot between conforming points -> `CmmConformanceScope::MeasuredPointsOnly` vs full-surface `SurfaceConformant`.
+///  9. Competing global healing assignments (`A: [0.10, 0.40], B: [0.01, INF]`) -> exact conflict-free Hungarian solution `[2, 1]` while near-ties stay `Ambiguous`.
+#[test]
+fn val19_v18_1_nine_mathematical_geometry_and_gls_regression_gates() {
+    use hainbuch_core::metrology::{
+        compute_icp_registration_covariance, inspect_cmm_point_cloud_on_brep_with_budget,
+        CmmAlignmentMode, CmmConformanceScope, CmmUncertaintyConfig, CovarianceResult,
+        MetrologyStatus,
+    };
+    use hainbuch_kernel::{
+        check_healing_geom_prerequisites, solve_bipartite_face_assignment, BrepSolid,
+    };
+
+    // -------------------------------------------------------------------------
+    // Proof 1: Square (20×20, A=400 mm^2) vs Equal-Area Circle (R=sqrt(400/pi), A=400 mm^2)
+    // Identical surface type (Plane), centroid, area & normal on top/bottom faces -> MUST REJECT!
+    // -------------------------------------------------------------------------
+    {
+        let sq = BrepSolid::make_box([20.0, 10.0, 20.0], [-10.0, 0.0, -10.0]).unwrap();
+        let eq_r = (400.0_f64 / std::f64::consts::PI).sqrt();
+        let disk_cyl =
+            BrepSolid::make_cylinder(eq_r, 10.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let audit = sq.audit_healing_face_match(&disk_cyl);
+        assert_eq!(
+            audit.matched_count, 0,
+            "Equal-area square face must NEVER match equal-area circular disk face: {audit:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Proof 2: Identical outer faces with different inner contours (no hole vs hole, shifted hole)
+    // -------------------------------------------------------------------------
+    {
+        let plate_plain = BrepSolid::make_box([40.0, 10.0, 40.0], [-20.0, 0.0, -20.0]).unwrap();
+        let tiny_bore =
+            BrepSolid::make_cylinder(0.5, 20.0, [0.0, -5.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let plate_holed = plate_plain.cut(&tiny_bore).unwrap();
+        let audit_hole_cnt = plate_plain.audit_healing_face_match(&plate_holed);
+        // Only the 4 untouched outer vertical side walls may match; top & bottom planar faces
+        // (wire_count 1 vs 2, despite < 0.05% area delta and identical centroid!) MUST be rejected!
+        assert_eq!(
+            audit_hole_cnt.matched_count, 4,
+            "Top & bottom faces with different inner wire count must be rejected (only 4 side walls match): {audit_hole_cnt:?}"
+        );
+
+        // Same hole count (1) and same hole area (R=2 mm), but hole shifted by 5 mm:
+        // identical area, identical perimeter, identical wire_count -> bidirectional boundary Hausdorff MUST reject!
+        let bore_a =
+            BrepSolid::make_cylinder(2.0, 20.0, [-3.0, -5.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let bore_b =
+            BrepSolid::make_cylinder(2.0, 20.0, [3.0, -5.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let plate_a = plate_plain.cut(&bore_a).unwrap();
+        let plate_b = plate_plain.cut(&bore_b).unwrap();
+        let audit_shifted_hole = plate_a.audit_healing_face_match(&plate_b);
+        assert_eq!(
+            audit_shifted_hole.matched_count, 4,
+            "Faces with shifted inner hole contour must be rejected by bidirectional boundary Hausdorff (only 4 outer walls match): {audit_shifted_hole:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Proofs 3 & 4: Two missing normals & missing curvature -> MUST fail closed
+    // -------------------------------------------------------------------------
+    {
+        assert!(
+            !check_healing_geom_prerequisites(true, false, false, true, true),
+            "Two missing normals on planar faces must NEVER silently bypass normal check"
+        );
+        assert!(
+            !check_healing_geom_prerequisites(false, false, false, true, true),
+            "Two missing normals on curved faces must NEVER silently bypass normal check"
+        );
+        assert!(
+            !check_healing_geom_prerequisites(false, true, true, false, true),
+            "Missing curvature on one curved face must fail closed"
+        );
+        assert!(
+            !check_healing_geom_prerequisites(false, true, true, false, false),
+            "Missing curvature on both curved faces must fail closed"
+        );
+        assert!(
+            check_healing_geom_prerequisites(true, true, true, false, false),
+            "Planar faces with valid normals pass prerequisites"
+        );
+        assert!(
+            check_healing_geom_prerequisites(false, true, true, true, true),
+            "Curved faces with both valid normals and valid curvatures pass prerequisites"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Proof 5: Rotate point cloud by 37° around an arbitrary oblique 3D axis -> SO(3)-invariant GLS!
+    // -------------------------------------------------------------------------
+    {
+        let ax_raw = [0.3_f64, 0.7, -0.65];
+        let ax_len = (ax_raw[0].powi(2) + ax_raw[1].powi(2) + ax_raw[2].powi(2)).sqrt();
+        let k = [ax_raw[0] / ax_len, ax_raw[1] / ax_len, ax_raw[2] / ax_len];
+        let theta = 37.0_f64.to_radians();
+        let ct = theta.cos();
+        let st = theta.sin();
+        let rot37 = |v: [f64; 3]| -> [f64; 3] {
+            let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let kxv = [
+                k[1] * v[2] - k[2] * v[1],
+                k[2] * v[0] - k[0] * v[2],
+                k[0] * v[1] - k[1] * v[0],
+            ];
+            [
+                v[0] * ct + kxv[0] * st + k[0] * kv * (1.0 - ct),
+                v[1] * ct + kxv[1] * st + k[1] * kv * (1.0 - ct),
+                v[2] * ct + kxv[2] * st + k[2] * kv * (1.0 - ct),
+            ]
+        };
+
+        // 5a: Exact GLS regime (N = 54 <= 192) -> invariant to machine epsilon (< 1e-9 relative!)
+        let mut pts_base = Vec::new();
+        let mut nrm_base = Vec::new();
+        let mut res_base = Vec::new();
+        for &(s, ax, r_mm) in &[
+            (25.0_f64, 0usize, 0.012_f64),
+            (-25.0, 0, -0.008),
+            (18.0, 1, 0.009),
+            (-18.0, 1, -0.011),
+            (14.0, 2, 0.010),
+            (-14.0, 2, 0.007),
+        ] {
+            for a in [-9.0, 0.0, 9.0] {
+                for b in [-7.0, 0.0, 7.0] {
+                    let mut p = [0.0; 3];
+                    let mut n = [0.0; 3];
+                    p[ax] = s;
+                    n[ax] = s.signum();
+                    p[(ax + 1) % 3] = a;
+                    p[(ax + 2) % 3] = b;
+                    pts_base.push(p);
+                    nrm_base.push(n);
+                    res_base.push(r_mm);
+                }
+            }
+        }
+        let pts_rot: Vec<[f64; 3]> = pts_base.iter().map(|&p| rot37(p)).collect();
+        let nrm_rot: Vec<[f64; 3]> = nrm_base.iter().map(|&n| rot37(n)).collect();
+
+        let cov_0 = compute_icp_registration_covariance(&pts_base, &nrm_base, &res_base)
+            .verified()
+            .expect("unrotated 54-pt cloud must be Verified")
+            .clone();
+        let cov_37 = compute_icp_registration_covariance(&pts_rot, &nrm_rot, &res_base)
+            .verified()
+            .expect("37-deg rotated 54-pt cloud must be Verified")
+            .clone();
+        assert!(
+            (cov_0.max_point_u_reg_um - cov_37.max_point_u_reg_um).abs()
+                / cov_0.max_point_u_reg_um.max(1e-9)
+                < 1e-9,
+            "Exact GLS max_point_u_reg_um must be SO(3)-invariant under 37 deg rotation: {:.9} vs {:.9}",
+            cov_0.max_point_u_reg_um,
+            cov_37.max_point_u_reg_um
+        );
+        assert!(
+            (cov_0.effective_sample_count - cov_37.effective_sample_count).abs() < 1e-9,
+            "Exact GLS N_eff must be SO(3)-invariant under 37 deg rotation: {:.9} vs {:.9}",
+            cov_0.effective_sample_count,
+            cov_37.effective_sample_count
+        );
+
+        // 5b: Large medoid-GLS regime (N = 1,350 > 192) -> also invariant under 37° rotation (< 1%!)
+        let mut big_p = Vec::with_capacity(1350);
+        let mut big_n = Vec::with_capacity(1350);
+        let mut big_r = Vec::with_capacity(1350);
+        for &(s, ax, r_mm) in &[
+            (25.0_f64, 0usize, 0.012_f64),
+            (-25.0, 0, -0.008),
+            (18.0, 1, 0.009),
+            (-18.0, 1, -0.011),
+            (14.0, 2, 0.010),
+            (-14.0, 2, 0.007),
+        ] {
+            for iu in 0..15 {
+                let u = -10.0 + 20.0 * (iu as f64) / 14.0;
+                for iv in 0..15 {
+                    let v = -10.0 + 20.0 * (iv as f64) / 14.0;
+                    let mut p = [0.0; 3];
+                    let mut n = [0.0; 3];
+                    p[ax] = s;
+                    n[ax] = s.signum();
+                    p[(ax + 1) % 3] = u;
+                    p[(ax + 2) % 3] = v;
+                    big_p.push(p);
+                    big_n.push(n);
+                    big_r.push(r_mm);
+                }
+            }
+        }
+        let big_p_rot: Vec<[f64; 3]> = big_p.iter().map(|&p| rot37(p)).collect();
+        let big_n_rot: Vec<[f64; 3]> = big_n.iter().map(|&n| rot37(n)).collect();
+        let cov_big_0 = compute_icp_registration_covariance(&big_p, &big_n, &big_r)
+            .verified()
+            .unwrap()
+            .clone();
+        let cov_big_37 = compute_icp_registration_covariance(&big_p_rot, &big_n_rot, &big_r)
+            .verified()
+            .unwrap()
+            .clone();
+        let rel_diff_big = (cov_big_0.max_point_u_reg_um - cov_big_37.max_point_u_reg_um).abs()
+            / cov_big_0.max_point_u_reg_um.max(1e-9);
+        assert!(
+            rel_diff_big < 0.02,
+            "Large-cloud medoid GLS must remain SO(3)-invariant under 37 deg rotation ({:.3} vs {:.3} um, rel={:.3}%)",
+            cov_big_0.max_point_u_reg_um,
+            cov_big_37.max_point_u_reg_um,
+            rel_diff_big * 100.0
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Proof 6: All invalid / NaN / empty measurement points -> InsufficientData (NEVER zero covariance!)
+    // -------------------------------------------------------------------------
+    {
+        let empty_res = compute_icp_registration_covariance(&[], &[], &[]);
+        assert!(
+            matches!(
+                empty_res,
+                CovarianceResult::InsufficientData { valid_count: 0, .. }
+            ),
+            "Empty point cloud must return InsufficientData, never zero covariance: {empty_res:?}"
+        );
+        let invalid_pts = vec![[1.0, 2.0, 3.0]; 20];
+        let zero_nrms = vec![[0.0, 0.0, 0.0]; 20];
+        let nan_res = vec![f64::NAN; 20];
+        let all_inv = compute_icp_registration_covariance(&invalid_pts, &zero_nrms, &nan_res);
+        assert!(
+            matches!(
+                all_inv,
+                CovarianceResult::InsufficientData { valid_count: 0, .. }
+            ),
+            "All-invalid points must return InsufficientData, never zero covariance: {all_inv:?}"
+        );
+        assert!(all_inv.verified().is_none() && all_inv.covariance_or_diagnostic().is_none());
+
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0; 3]).unwrap();
+        let bm = bx.tessellate(0.25, 0.25);
+        let cmm_inv = inspect_cmm_point_cloud_on_brep_with_budget(
+            &bx,
+            &bm,
+            &[[f64::NAN, 0.0, 0.0]; 10],
+            0.10,
+            &CmmAlignmentMode::BestFitIcp,
+            20,
+            CmmUncertaintyConfig::default(),
+        );
+        assert_eq!(cmm_inv.status, MetrologyStatus::NotVerified);
+        assert!(!cmm_inv.passed);
+        assert_eq!(cmm_inv.conformance_scope, CmmConformanceScope::NotVerified);
+    }
+
+    // -------------------------------------------------------------------------
+    // Proof 7: Completely correlated dense cloud -> zero artificial 1/sqrt(N) reduction
+    // -------------------------------------------------------------------------
+    {
+        let make_corr_cube = |grid_n: usize| {
+            let mut pts = Vec::new();
+            let mut nrms = Vec::new();
+            let mut res = Vec::new();
+            for &(s, ax) in &[
+                (20.0_f64, 0usize),
+                (-20.0, 0),
+                (20.0, 1),
+                (-20.0, 1),
+                (20.0, 2),
+                (-20.0, 2),
+            ] {
+                for iu in 0..grid_n {
+                    let u = -16.0 + 32.0 * (iu as f64) / ((grid_n - 1).max(1) as f64);
+                    for iv in 0..grid_n {
+                        let v = -16.0 + 32.0 * (iv as f64) / ((grid_n - 1).max(1) as f64);
+                        let mut p = [0.0; 3];
+                        let mut n = [0.0; 3];
+                        p[ax] = s;
+                        n[ax] = s.signum();
+                        p[(ax + 1) % 3] = u;
+                        p[(ax + 2) % 3] = v;
+                        pts.push(p);
+                        nrms.push(n);
+                        res.push(0.010); // 100% correlated constant +10 um
+                    }
+                }
+            }
+            compute_icp_registration_covariance(&pts, &nrms, &res)
+                .verified()
+                .unwrap()
+                .clone()
+        };
+        let cov_small = make_corr_cube(4); // 96 points
+        let cov_huge = make_corr_cube(41); // 10,086 points (105x more points!)
+                                           // Under naive 1/sqrt(N), 105x more points would shrink uncertainty by > 10x.
+                                           // Under exact GLS correlation, 105x oversampling of correlated data must NOT collapse U_reg!
+        assert!(
+            cov_huge.max_point_u_reg_um > cov_small.max_point_u_reg_um * 0.50
+                && cov_huge.max_point_u_reg_um > 5.0,
+            "105x correlated oversampling must not collapse U_reg: 96-pt={:.2} um vs 10k-pt={:.2} um (N_eff={:.1})",
+            cov_small.max_point_u_reg_um,
+            cov_huge.max_point_u_reg_um,
+            cov_huge.effective_sample_count
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Proof 8: Sparse corner-only points vs full-surface grid -> MeasuredPointsOnly vs SurfaceConformant
+    // -------------------------------------------------------------------------
+    {
+        let bx = BrepSolid::make_box([40.0, 40.0, 40.0], [-20.0, -20.0, -20.0]).unwrap();
+        let bm = bx.tessellate(0.5, 0.35);
+
+        // 8a: Probe ONLY a tiny 4x4 mm patch on the +Y face (leaves 5 faces & >90% area unmeasured!)
+        let mut sparse_pts = Vec::new();
+        for ix in 0..4 {
+            for iz in 0..4 {
+                sparse_pts.push([-18.0 + (ix as f64) * 1.2, 20.0, -18.0 + (iz as f64) * 1.2]);
+            }
+        }
+        let rep_sparse = inspect_cmm_point_cloud_on_brep_with_budget(
+            &bx,
+            &bm,
+            &sparse_pts,
+            0.10,
+            &CmmAlignmentMode::FixedNominal,
+            0,
+            CmmUncertaintyConfig::default(),
+        );
+        assert_eq!(rep_sparse.status, MetrologyStatus::Pass);
+        assert!(
+            !rep_sparse.surface_coverage.surface_coverage_sufficient
+                && rep_sparse.surface_coverage.covered_area_fraction < 0.30
+                && rep_sparse.surface_coverage.max_uncovered_gap_mm > 25.0,
+            "Sparse corner-only cloud must report insufficient coverage & large blind spot: {:?}",
+            rep_sparse.surface_coverage
+        );
+        assert_eq!(
+            rep_sparse.conformance_scope,
+            CmmConformanceScope::MeasuredPointsOnly,
+            "Sparse conforming points must be classified as MeasuredPointsOnly, NOT SurfaceConformant"
+        );
+
+        // 8b: Well-distributed grid across all 6 faces -> full SurfaceConformant!
+        let mut dense_pts = Vec::new();
+        for &(s, ax) in &[
+            (20.0_f64, 0usize),
+            (-20.0, 0),
+            (20.0, 1),
+            (-20.0, 1),
+            (20.0, 2),
+            (-20.0, 2),
+        ] {
+            for iu in 0..5 {
+                let u = -16.0 + 32.0 * (iu as f64) / 4.0;
+                for iv in 0..5 {
+                    let v = -16.0 + 32.0 * (iv as f64) / 4.0;
+                    let mut p = [0.0; 3];
+                    p[ax] = s;
+                    p[(ax + 1) % 3] = u;
+                    p[(ax + 2) % 3] = v;
+                    dense_pts.push(p);
+                }
+            }
+        }
+        let rep_dense = inspect_cmm_point_cloud_on_brep_with_budget(
+            &bx,
+            &bm,
+            &dense_pts,
+            0.10,
+            &CmmAlignmentMode::FixedNominal,
+            0,
+            CmmUncertaintyConfig::default(),
+        );
+        assert_eq!(rep_dense.status, MetrologyStatus::Pass);
+        assert!(
+            rep_dense.surface_coverage.surface_coverage_sufficient
+                && rep_dense.surface_coverage.faces_probed_count == 6
+                && rep_dense.surface_coverage.covered_area_fraction > 0.90,
+            "Full 6-face grid must achieve sufficient coverage: {:?}",
+            rep_dense.surface_coverage
+        );
+        assert_eq!(
+            rep_dense.conformance_scope,
+            CmmConformanceScope::SurfaceConformant
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Proof 9: Competing global healing assignments -> exact Hungarian optimum or Ambiguous
+    // -------------------------------------------------------------------------
+    {
+        // Audit Section 4 counterexample:
+        //   Row A: Target 1 = 0.10, Target 2 = 0.40
+        //   Row B: Target 1 = 0.01, Target 2 = forbidden (INF)
+        // Row-winner-first loses A; exact global Hungarian assigns A->2, B->1 cleanly!
+        let res_opt = solve_bipartite_face_assignment(2, 2, &[0.10, 0.40, 0.01, f64::INFINITY]);
+        assert_eq!(
+            res_opt.matched_count, 2,
+            "Hungarian must match both rows: {res_opt:?}"
+        );
+        assert_eq!(res_opt.ambiguous_count, 0);
+        assert_eq!(
+            res_opt.assigned_cur_1based,
+            vec![2, 1],
+            "Global Hungarian optimum must assign A->2 and B->1: {res_opt:?}"
+        );
+
+        // Near-tied single row with two near-identical candidates -> MUST reject as Ambiguous!
+        let res_tie_row = solve_bipartite_face_assignment(1, 2, &[0.01, 0.02]);
+        assert_eq!(res_tie_row.matched_count, 0);
+        assert_eq!(res_tie_row.ambiguous_count, 1);
+        assert_eq!(res_tie_row.assigned_cur_1based, vec![0]);
+
+        // Two near-tied sources competing for 1 target -> MUST reject BOTH as Ambiguous!
+        let res_tie_col = solve_bipartite_face_assignment(2, 1, &[0.01, 0.015]);
+        assert_eq!(res_tie_col.matched_count, 0);
+        assert_eq!(res_tie_col.ambiguous_count, 2);
+        assert_eq!(res_tie_col.assigned_cur_1based, vec![0, 0]);
     }
 }

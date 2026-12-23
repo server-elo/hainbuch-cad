@@ -3339,11 +3339,55 @@ pub enum RegistrationStatus {
     NumericalFailure,
 }
 
+/// Distinguishes whether a CMM inspection certifies full-surface conformance or only discrete
+/// probed-point conformance when surface coverage leaves unmeasured blind spots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CmmConformanceScope {
+    /// Probed points conform within ISO 14253-1 guard bands AND spatial surface coverage is sufficient.
+    SurfaceConformant,
+    /// Probed points conform within ISO 14253-1 guard bands, BUT large unmeasured gaps remain
+    /// between probed points (local surface defects in blind spots cannot be ruled out).
+    MeasuredPointsOnly,
+    /// Probed points violate ISO 1101 profile tolerance outside the uncertainty guard band.
+    NonConformant,
+    /// Conformance could not be established (indeterminate guard band, rank-deficient registration,
+    /// insufficient data, or incomplete B-Rep projection).
+    #[default]
+    NotVerified,
+}
+
+/// Spatial surface-coverage audit evaluating what fraction of the nominal CAD surface was actually
+/// inspected by measured CMM points and the largest unmeasured gap between probed points.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SurfaceCoverageReport {
+    /// Fraction `[0.0, 1.0]` of nominal CAD surface area within `coverage_radius_mm` of a probed point.
+    pub covered_area_fraction: f64,
+    /// Largest distance (mm) from any nominal CAD triangle centroid to the nearest valid probed point.
+    pub max_uncovered_gap_mm: f64,
+    /// Characteristic coverage radius (mm) used to classify local surface area as inspected.
+    pub coverage_radius_mm: f64,
+    /// Number of distinct CAD B-Rep faces that received at least one valid probed point.
+    pub faces_probed_count: usize,
+    /// Total number of B-Rep faces on the nominal CAD model.
+    pub total_face_count: usize,
+    /// `true` iff `covered_area_fraction >= 0.70` and `max_uncovered_gap_mm <= 2.0 * coverage_radius_mm`.
+    pub surface_coverage_sufficient: bool,
+    /// Human-readable engineering summary of coverage quality or blind spots.
+    pub summary_de: String,
+}
+
 /// Complete CMM / 3D-scan point-cloud vs. nominal CAD inspection report (ISO 1101 surface profile).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmmInspectionReport {
     pub status: MetrologyStatus,
     pub passed: bool,
+    /// Explicit conformance scope distinguishing full-surface conformance (`SurfaceConformant`)
+    /// from discrete-point-only conformance (`MeasuredPointsOnly`) when surface coverage is sparse.
+    #[serde(default)]
+    pub conformance_scope: CmmConformanceScope,
+    /// Quantitative spatial surface-coverage audit of measured points over the nominal CAD surface.
+    #[serde(default)]
+    pub surface_coverage: SurfaceCoverageReport,
     pub point_count: usize,
     pub aligned_best_fit: bool,
     #[serde(default)]
@@ -4140,9 +4184,48 @@ fn analyze_icp_registration_observability(
     }
 }
 
-/// Full 6×6 point-to-plane ICP registration covariance model (`Sigma_xi = (sigma^2 / N_eff) * H^+`)
-/// with intraclass-correlation (ICC) / spatial-cluster effective sample count and per-point
-/// uncertainty propagation `U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i)`.
+/// Typed result of 6×6 GLS registration covariance estimation.
+/// Eliminates the dangerous ambiguity of returning an all-zero covariance matrix on invalid,
+/// empty, or numerically failed inputs.
+#[derive(Debug, Clone)]
+pub enum CovarianceResult {
+    /// Full 6-DOF observable registration with valid finite GLS covariance `Sigma_xi = (J^T C^-1 J)^-1`.
+    Verified(IcpRegistrationCovariance),
+    /// Information matrix is rank-deficient (`rank < 6`); carries diagnostics and inflated subspace covariance.
+    RankDeficient {
+        covariance: IcpRegistrationCovariance,
+        unobservable_dof: usize,
+    },
+    /// Fewer than 6 valid finite correspondences (including `valid_count == 0`).
+    InsufficientData {
+        valid_count: usize,
+        required_min: usize,
+    },
+    /// Non-finite input/residual, degenerate Jacobian, or Cholesky factorization failure.
+    NumericalFailure(String),
+}
+
+impl CovarianceResult {
+    /// Returns the inner covariance struct only when registration is fully 6-DOF `Verified`.
+    pub fn verified(&self) -> Option<&IcpRegistrationCovariance> {
+        match self {
+            Self::Verified(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner covariance struct for either `Verified` or `RankDeficient` diagnostics.
+    pub fn covariance_or_diagnostic(&self) -> Option<&IcpRegistrationCovariance> {
+        match self {
+            Self::Verified(c) | Self::RankDeficient { covariance: c, .. } => Some(c),
+            Self::InsufficientData { .. } | Self::NumericalFailure(_) => None,
+        }
+    }
+}
+
+/// Full 6×6 SO(3)-rotation-invariant GLS registration covariance model
+/// `Sigma_xi = sigma_dof^2 * (J^T R^-1 J)^-1` with empirical spatial+orientation correlation kernel
+/// and per-point uncertainty propagation `U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i)`.
 #[derive(Debug, Clone)]
 pub struct IcpRegistrationCovariance {
     /// 6×6 pose covariance matrix in length-normalized `[L_char * dtheta, dt]` coordinates (`um^2`).
@@ -4151,15 +4234,15 @@ pub struct IcpRegistrationCovariance {
     pub centroid_mm: [f64; 3],
     /// Characteristic length `L_char` normalizing rotational columns (mm).
     pub char_len_mm: f64,
-    /// Effective independent sample count `N_eff` after spatial-cluster & ICC correlation adjustment.
+    /// Effective independent sample count `N_eff = tr(J^T R^-1 J) / tr(H)` implied by exact GLS.
     pub effective_sample_count: f64,
-    /// Estimated intraclass correlation `rho_icc in [0, 1]` across spatial-normal clusters.
+    /// Empirical SO(3)-invariant spatial/orientation residual correlation `rho_sys in [0.05, 0.995]`.
     pub intraclass_correlation: f64,
-    /// Number of distinct spatial-normal clusters detected on the aligned point cloud.
+    /// Number of SO(3)-invariant correlation support nodes (`N` for `N <= 256`, medoids for `N > 256`).
     pub spatial_cluster_count: usize,
     /// Observable rank (`0..=6`) of the 6×6 registration information matrix.
     pub rank: usize,
-    /// Singular-value condition number `kappa(J) = sqrt(lambda_max / lambda_min)`.
+    /// Singular-value condition number `kappa(J) = sqrt(lambda_max / lambda_min)` of the GLS information matrix.
     pub condition_number: f64,
     /// Per-point expanded (`k = 2`) registration uncertainty `2 * sqrt(j_i^T Sigma_xi j_i)` (um).
     pub per_point_u_reg_um: Vec<f64>,
@@ -4175,208 +4258,406 @@ pub struct IcpRegistrationCovariance {
     pub max_point_3d_u_reg_um: f64,
 }
 
-/// Computes the 6×6 registration covariance matrix `Sigma_xi ≈ (sigma^2 / N_eff) * (H)^+`
-/// from converged point-to-plane correspondences and propagates it individually to every point
-/// `p_i` via `U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i)`.
+/// Strictly positive-definite, SO(3)-rotation-invariant two-component spatial & orientation kernel:
+/// `k(i, j) = 0.5 * exp(-||n_i - n_j||^2 / (2 l_n^2)) + 0.5 * exp(-||p_i - p_j||^2 / (2 l_p^2) - ||n_i - n_j||^2 / (2 l_n^2))`
+/// Captures both face-wide datum/form correlation and local spatial patch correlation without any
+/// axis-aligned grid or normal-octant quantization.
+#[inline]
+fn so3_invariant_corr_kernel(
+    pi: [f64; 3],
+    ni: [f64; 3],
+    pj: [f64; 3],
+    nj: [f64; 3],
+    inv_2lp2: f64,
+    inv_2ln2: f64,
+) -> f64 {
+    let dp = sub3(pi, pj);
+    let dn = sub3(ni, nj);
+    let dp2 = dot3(dp, dp);
+    let dn2 = dot3(dn, dn);
+    let k_orient = (-dn2 * inv_2ln2).exp();
+    let k_spatial = (-dp2 * inv_2lp2).exp();
+    0.5 * k_orient + 0.5 * k_orient * k_spatial
+}
+
+/// Dense Cholesky factorization `A = L L^T` for an `m × m` symmetric positive-definite matrix
+/// stored in row-major order. Returns lower-triangular `L` or `None` if not SPD.
+fn cholesky_spd(m: usize, a: &[f64]) -> Option<Vec<f64>> {
+    let mut l = vec![0.0_f64; m * m];
+    for i in 0..m {
+        for j in 0..=i {
+            let mut sum = a[i * m + j];
+            for k in 0..j {
+                sum -= l[i * m + k] * l[j * m + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-15 {
+                    return None;
+                }
+                l[i * m + j] = sum.sqrt();
+            } else {
+                let diag = l[j * m + j];
+                if !diag.is_finite() || diag <= 1e-15 {
+                    return None;
+                }
+                l[i * m + j] = sum / diag;
+            }
+        }
+    }
+    Some(l)
+}
+
+/// Computes the SO(3)-rotation-invariant 6×6 Generalized Least-Squares (GLS) registration
+/// covariance `Sigma_xi = sigma_dof^2 * (J^T R^-1 J)^-1` via Cholesky factorization of the
+/// physical spatial+orientation correlation matrix `R`, and propagates it individually to every
+/// point `p_i`.
 ///
-/// Unlike naive `2 * RMS / sqrt(N)`, this accounts for:
-/// 1. Spatial & systematic residual correlation (Kish/ICC effective sample count `N_eff`),
-/// 2. Full 6-DOF rotational/translational conditioning (`1 / lambda_k` amplification for weakly
-///    observable rotations), and
-/// 3. Individual point lever-arm amplification `||(p_i - c) x n_i||`.
+/// Returns [`CovarianceResult::InsufficientData`] whenever fewer than 6 valid finite points exist
+/// (never fabricating a zero-uncertainty matrix!), [`CovarianceResult::NumericalFailure`] on
+/// non-finite/failed numerics, and [`CovarianceResult::RankDeficient`] when `rank < 6`.
 pub fn compute_icp_registration_covariance(
     pts: &[[f64; 3]],
     normals: &[[f64; 3]],
     signed_residuals_mm: &[f64],
-) -> IcpRegistrationCovariance {
+) -> CovarianceResult {
     let n = pts.len().min(normals.len()).min(signed_residuals_mm.len());
-    if n == 0 {
-        return IcpRegistrationCovariance {
-            covariance_um2: [[0.0; 6]; 6],
-            centroid_mm: [0.0; 3],
-            char_len_mm: 1.0,
-            effective_sample_count: 0.0,
-            intraclass_correlation: 1.0,
-            spatial_cluster_count: 0,
-            rank: 0,
-            condition_number: f64::INFINITY,
-            per_point_u_reg_um: Vec::new(),
-            max_point_u_reg_um: 0.0,
-            rms_point_u_reg_um: 0.0,
-            max_pose_u_reg_um: 0.0,
-            max_point_3d_u_reg_um: 0.0,
+    if n < 6 {
+        return CovarianceResult::InsufficientData {
+            valid_count: n,
+            required_min: 6,
         };
     }
 
-    let inv_n = 1.0 / (n as f64);
+    // Filter strictly valid finite points, unit normals, and finite residuals first.
+    let mut valid_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut valid_pts: Vec<[f64; 3]> = Vec::with_capacity(n);
+    let mut valid_nrms: Vec<[f64; 3]> = Vec::with_capacity(n);
+    let mut valid_res_um: Vec<f64> = Vec::with_capacity(n);
+    for i in 0..n {
+        if !pts[i].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let r_mm = signed_residuals_mm[i];
+        if !r_mm.is_finite() {
+            continue;
+        }
+        let Some(un) = unit_dir_or_none(normals[i]) else {
+            continue;
+        };
+        valid_indices.push(i);
+        valid_pts.push(pts[i]);
+        valid_nrms.push(un);
+        valid_res_um.push(r_mm * 1_000.0);
+    }
+
+    let nv = valid_pts.len();
+    if nv < 6 {
+        return CovarianceResult::InsufficientData {
+            valid_count: nv,
+            required_min: 6,
+        };
+    }
+
+    let inv_nv = 1.0 / (nv as f64);
     let mut c = [0.0_f64; 3];
-    for p in &pts[..n] {
+    for p in &valid_pts {
         c[0] += p[0];
         c[1] += p[1];
         c[2] += p[2];
     }
-    c = scale3(c, inv_n);
+    c = scale3(c, inv_nv);
     let mut scale_sq = 0.0;
-    for p in &pts[..n] {
+    for p in &valid_pts {
         let d = sub3(*p, c);
         scale_sq += dot3(d, d);
     }
-    let char_len = (scale_sq * inv_n).sqrt().max(1.0);
+    let char_len = (scale_sq * inv_nv).sqrt().max(1.0);
+    if !char_len.is_finite() {
+        return CovarianceResult::NumericalFailure(
+            "Nicht-endliche charakteristische Laenge".into(),
+        );
+    }
 
-    // Build H = (1/N_valid) * J^T J and collect two-level spatial/face clusters for ICC analysis:
-    //  (1) Principal-normal face groups (`n_bin in 0..6`): detects face-level systematic/form
-    //      correlation so 10,000 points sharing a systematic face error collapse to ~6 DOF.
-    //  (2) Coarse 3D spatial-normal patches (`0.40 * L_char`): detects local patch correlation
-    //      and caps oversampled scan density.
-    let h_cell = (0.40 * char_len).max(2.0);
+    // Build full length-normalized Jacobian rows for all `n` input points (0 for invalid slots)
+    // and normalized baseline H = (1/nv) * J^T J for exact GLS N_eff calibration.
+    let mut j_all: Vec<[f64; 6]> = vec![[0.0; 6]; n];
+    let mut j_valid: Vec<[f64; 6]> = Vec::with_capacity(nv);
     let mut h = [[0.0_f64; 6]; 6];
-    let mut j_rows: Vec<[f64; 6]> = Vec::with_capacity(n);
-    let mut clusters: HashMap<(i64, i64, i64, u8), (usize, f64)> = HashMap::new();
-    let mut face_groups: HashMap<u8, (usize, f64)> = HashMap::new();
-    let mut sum_r_um = 0.0_f64;
     let mut sum_r2_um = 0.0_f64;
-    let mut valid_count = 0usize;
-
-    for i in 0..n {
-        let r_mm = signed_residuals_mm[i];
-        let Some(normal) = unit_dir_or_none(normals[i]) else {
-            j_rows.push([0.0; 6]);
-            continue;
-        };
-        if !r_mm.is_finite() {
-            j_rows.push([0.0; 6]);
-            continue;
-        }
-        let pc = sub3(pts[i], c);
-        let pxn = cross3(pc, normal);
+    for (vi, &orig_idx) in valid_indices.iter().enumerate() {
+        let pc = sub3(valid_pts[vi], c);
+        let un = valid_nrms[vi];
+        let pxn = cross3(pc, un);
         let j = [
             pxn[0] / char_len,
             pxn[1] / char_len,
             pxn[2] / char_len,
-            normal[0],
-            normal[1],
-            normal[2],
+            un[0],
+            un[1],
+            un[2],
         ];
-        j_rows.push(j);
+        j_all[orig_idx] = j;
+        j_valid.push(j);
         for r in 0..6 {
             for col in 0..6 {
                 h[r][col] += j[r] * j[col];
             }
         }
-        let r_um = r_mm * 1_000.0;
-        sum_r_um += r_um;
-        sum_r2_um += r_um * r_um;
-        valid_count += 1;
-
-        let ix = ((pts[i][0] - c[0]) / h_cell).floor() as i64;
-        let iy = ((pts[i][1] - c[1]) / h_cell).floor() as i64;
-        let iz = ((pts[i][2] - c[2]) / h_cell).floor() as i64;
-        // Quantize normal into 6 dominant principal directions so orthogonal faces never merge
-        let ax = normal[0].abs();
-        let ay = normal[1].abs();
-        let az = normal[2].abs();
-        let n_bin: u8 = if ax >= ay && ax >= az {
-            if normal[0] >= 0.0 {
-                0
-            } else {
-                1
-            }
-        } else if ay >= az {
-            if normal[1] >= 0.0 {
-                2
-            } else {
-                3
-            }
-        } else if normal[2] >= 0.0 {
-            4
-        } else {
-            5
-        };
-        let ent = clusters.entry((ix, iy, iz, n_bin)).or_insert((0, 0.0));
-        ent.0 += 1;
-        ent.1 += r_um;
-        let fg = face_groups.entry(n_bin).or_insert((0, 0.0));
-        fg.0 += 1;
-        fg.1 += r_um;
+        sum_r2_um += valid_res_um[vi] * valid_res_um[vi];
     }
-
-    if valid_count == 0 {
-        return IcpRegistrationCovariance {
-            covariance_um2: [[0.0; 6]; 6],
-            centroid_mm: c,
-            char_len_mm: char_len,
-            effective_sample_count: 0.0,
-            intraclass_correlation: 1.0,
-            spatial_cluster_count: 0,
-            rank: 0,
-            condition_number: f64::INFINITY,
-            per_point_u_reg_um: vec![0.0; n],
-            max_point_u_reg_um: 0.0,
-            rms_point_u_reg_um: 0.0,
-            max_pose_u_reg_um: 0.0,
-            max_point_3d_u_reg_um: 0.0,
-        };
-    }
-
-    let inv_valid = 1.0 / (valid_count as f64);
     for row in &mut h {
         for cell in row.iter_mut() {
-            *cell *= inv_valid;
+            *cell *= inv_nv;
+        }
+    }
+    let rms_um = (sum_r2_um * inv_nv).sqrt();
+    if !rms_um.is_finite() {
+        return CovarianceResult::NumericalFailure("Nicht-endlicher Residuen-RMS".into());
+    }
+
+    let l_corr = (0.35 * char_len).max(2.0);
+    let inv_2lp2 = 1.0 / (2.0 * l_corr * l_corr);
+    let l_n = 0.35_f64;
+    let inv_2ln2 = 1.0 / (2.0 * l_n * l_n);
+
+    // Build SO(3)-invariant reduced block nodes (exact 1:1 nodes when nv <= 192;
+    // SO(3)-invariant farthest-point Voronoi medoids in intrinsic (p, n) space when nv > 192).
+    const MAX_EXACT_GLS: usize = 192;
+    const MEDOID_COUNT: usize = 96;
+
+    struct GlsNodeSet {
+        pts: Vec<[f64; 3]>,
+        nrms: Vec<[f64; 3]>,
+        j: Vec<[f64; 6]>,
+        counts: Vec<usize>,
+        mean_r: Vec<f64>,
+    }
+
+    let nodes = if nv <= MAX_EXACT_GLS {
+        GlsNodeSet {
+            pts: valid_pts.clone(),
+            nrms: valid_nrms.clone(),
+            j: j_valid.clone(),
+            counts: vec![1usize; nv],
+            mean_r: valid_res_um.clone(),
+        }
+    } else {
+        // Seed medoid 0 strictly SO(3)-invariantly by maximum radial leverage from centroid `c`.
+        let mut seed0 = 0usize;
+        let mut best_r2 = -1.0_f64;
+        for (vi, &p) in valid_pts.iter().enumerate() {
+            let d = sub3(p, c);
+            let r2 = dot3(d, d);
+            if r2 > best_r2 + 1e-12 {
+                best_r2 = r2;
+                seed0 = vi;
+            }
+        }
+        let m_target = MEDOID_COUNT.min(nv);
+        let mut medoids: Vec<usize> = Vec::with_capacity(m_target);
+        medoids.push(seed0);
+        let mut min_d2 = vec![f64::INFINITY; nv];
+        let mut nearest_m = vec![0usize; nv];
+
+        for k in 0..m_target {
+            let m_idx = medoids[k];
+            let mp = valid_pts[m_idx];
+            let mn = valid_nrms[m_idx];
+            let mut next_seed = 0usize;
+            let mut max_d2 = -1.0_f64;
+            for vi in 0..nv {
+                let dp = sub3(valid_pts[vi], mp);
+                let dn = sub3(valid_nrms[vi], mn);
+                let d2 = dot3(dp, dp) * inv_2lp2 + dot3(dn, dn) * inv_2ln2;
+                if d2 < min_d2[vi] {
+                    min_d2[vi] = d2;
+                    nearest_m[vi] = k;
+                }
+                if min_d2[vi] > max_d2 + 1e-12 {
+                    max_d2 = min_d2[vi];
+                    next_seed = vi;
+                }
+            }
+            if k + 1 < m_target {
+                if max_d2 <= 1e-12 {
+                    break;
+                }
+                medoids.push(next_seed);
+            }
+        }
+
+        let m = medoids.len();
+        let mut sum_p = vec![[0.0_f64; 3]; m];
+        let mut sum_n = vec![[0.0_f64; 3]; m];
+        let mut sum_j = vec![[0.0_f64; 6]; m];
+        let mut cnt = vec![0usize; m];
+        let mut sum_r = vec![0.0_f64; m];
+        for vi in 0..nv {
+            let g = nearest_m[vi];
+            cnt[g] += 1;
+            sum_r[g] += valid_res_um[vi];
+            for k in 0..3 {
+                sum_p[g][k] += valid_pts[vi][k];
+                sum_n[g][k] += valid_nrms[vi][k];
+            }
+            for k in 0..6 {
+                sum_j[g][k] += j_valid[vi][k];
+            }
+        }
+        let mut n_pts = Vec::with_capacity(m);
+        let mut n_nrms = Vec::with_capacity(m);
+        let mut n_j = Vec::with_capacity(m);
+        let mut n_cnt = Vec::with_capacity(m);
+        let mut n_r = Vec::with_capacity(m);
+        for g in 0..m {
+            if cnt[g] == 0 {
+                continue;
+            }
+            let inv_g = 1.0 / (cnt[g] as f64);
+            n_pts.push(scale3(sum_p[g], inv_g));
+            let un = unit_dir_or_none(sum_n[g]).unwrap_or(valid_nrms[medoids[g]]);
+            n_nrms.push(un);
+            let mut jg = [0.0_f64; 6];
+            for k in 0..6 {
+                jg[k] = sum_j[g][k] * inv_g;
+            }
+            n_j.push(jg);
+            n_cnt.push(cnt[g]);
+            n_r.push(sum_r[g] * inv_g);
+        }
+        GlsNodeSet {
+            pts: n_pts,
+            nrms: n_nrms,
+            j: n_j,
+            counts: n_cnt,
+            mean_r: n_r,
+        }
+    };
+    let (node_pts, node_nrms, node_j, node_counts, node_mean_r) =
+        (nodes.pts, nodes.nrms, nodes.j, nodes.counts, nodes.mean_r);
+
+    let m = node_pts.len();
+    if m == 0 {
+        return CovarianceResult::NumericalFailure("Keine gueltigen GLS-Korrelationsknoten".into());
+    }
+
+    // Build symmetric SO(3)-invariant kernel matrix K_{ab} and estimate empirical spatial/orientation
+    // residual correlation rho_sys strictly rotation-invariantly via kernel-weighted Moran's I.
+    let mut k_mat = vec![0.0_f64; m * m];
+    let mut num_corr = 0.0_f64;
+    let mut den_corr = 0.0_f64;
+    for a in 0..m {
+        k_mat[a * m + a] = 1.0;
+        for b in (a + 1)..m {
+            let kab = so3_invariant_corr_kernel(
+                node_pts[a],
+                node_nrms[a],
+                node_pts[b],
+                node_nrms[b],
+                inv_2lp2,
+                inv_2ln2,
+            );
+            k_mat[a * m + b] = kab;
+            k_mat[b * m + a] = kab;
+            let w_ab = kab * (node_counts[a] as f64) * (node_counts[b] as f64);
+            num_corr += w_ab * node_mean_r[a] * node_mean_r[b];
+            den_corr += w_ab;
+        }
+    }
+    // Also incorporate within-cluster correlation for aggregated clouds (nv > MAX_EXACT_GLS)
+    let rho_sys = if rms_um <= 1e-12 {
+        0.05
+    } else {
+        let moran = if den_corr > 1e-12 {
+            (num_corr / (den_corr * rms_um * rms_um)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut between_energy = 0.0_f64;
+        for a in 0..m {
+            between_energy += (node_counts[a] as f64) * node_mean_r[a] * node_mean_r[a];
+        }
+        let cluster_corr = if nv > MAX_EXACT_GLS {
+            ((between_energy * inv_nv) / (rms_um * rms_um)).clamp(0.0, 1.0)
+        } else {
+            moran
+        };
+        moran.max(cluster_corr).clamp(0.05, 0.99)
+    };
+
+    // Assemble exact block-averaged SPD correlation matrix:
+    //   R_{ab} = ((1 - rho_sys) / n_a) * delta_{ab} + rho_sys * K_{ab}
+    // (For nv <= MAX_EXACT_GLS, n_a == 1 so R = (1 - rho_sys) * I + rho_sys * K exactly!)
+    let mut r_mat = vec![0.0_f64; m * m];
+    for a in 0..m {
+        for b in 0..m {
+            let mut val = rho_sys * k_mat[a * m + b];
+            if a == b {
+                val += ((1.0 - rho_sys) / (node_counts[a] as f64)).max(1e-6);
+            }
+            r_mat[a * m + b] = val;
         }
     }
 
-    // Two-level Kish design effect + intraclass correlation (ICC):
-    // Evaluates BOTH face-level correlation (`face_groups`) and spatial-patch correlation
-    // (`clusters`) and takes the conservative minimum `N_eff`.
-    let g_clusters = clusters.len().max(1);
-    let g_faces = face_groups.len().max(1);
-    let mean_r_um = sum_r_um * inv_valid;
-    let rms_um = (sum_r2_um * inv_valid).sqrt();
-    let var_tot = (sum_r2_um * inv_valid - mean_r_um * mean_r_um).max(0.0);
-
-    let compute_group_icc = |groups: &[(usize, f64)]| -> f64 {
-        if rms_um <= 1e-12 {
-            return 0.0;
+    // Factor R = L L^T (with tiny progressive jitter only if numerically near-singular)
+    let Some(l_chol) = cholesky_spd(m, &r_mat).or_else(|| {
+        let mut r_jit = r_mat.clone();
+        for a in 0..m {
+            r_jit[a * m + a] += 1e-4;
         }
-        if var_tot <= 1e-12 * rms_um * rms_um {
-            return 1.0;
-        }
-        let mut vb = 0.0_f64;
-        for &(cnt, sum_g) in groups {
-            let mean_g = sum_g / (cnt as f64);
-            vb += (cnt as f64) * (mean_g - mean_r_um).powi(2);
-        }
-        vb *= inv_valid;
-        let mean_energy_frac = (mean_r_um * mean_r_um / (rms_um * rms_um)).clamp(0.0, 1.0);
-        let group_icc = (vb / var_tot).clamp(0.0, 1.0);
-        group_icc.max(mean_energy_frac)
+        cholesky_spd(m, &r_jit)
+    }) else {
+        return CovarianceResult::NumericalFailure(
+            "Cholesky-Faktorisierung der GLS-Korrelationsmatrix fehlgeschlagen".into(),
+        );
     };
 
-    let cluster_vals: Vec<(usize, f64)> = clusters.values().copied().collect();
-    let face_vals: Vec<(usize, f64)> = face_groups.values().copied().collect();
-    let rho_cluster = compute_group_icc(&cluster_vals);
-    let rho_face = compute_group_icc(&face_vals);
-    let rho_icc = rho_cluster.max(rho_face);
+    // Forward-solve L * Y = J_nodes for all 6 columns -> M_gls = J^T R^-1 J = Y^T Y (6×6 SPD)
+    let mut y_cols = vec![[0.0_f64; 6]; m];
+    for i in 0..m {
+        let diag = l_chol[i * m + i];
+        for col in 0..6 {
+            let mut s = node_j[i][col];
+            for k in 0..i {
+                s -= l_chol[i * m + k] * y_cols[k][col];
+            }
+            y_cols[i][col] = s / diag;
+        }
+    }
+    let mut m_gls = [[0.0_f64; 6]; 6];
+    for row_y in &y_cols {
+        for r in 0..6 {
+            for col in 0..6 {
+                m_gls[r][col] += row_y[r] * row_y[col];
+            }
+        }
+    }
+    if !m_gls.iter().flatten().all(|v| v.is_finite()) {
+        return CovarianceResult::NumericalFailure(
+            "GLS-Informationsmatrix enthaelt nicht-endliche Eintraege".into(),
+        );
+    }
 
-    let m_cluster = (valid_count as f64) / (g_clusters as f64);
-    let n_eff_cluster =
-        (valid_count as f64) / (1.0 + (m_cluster - 1.0).max(0.0) * rho_cluster).max(1.0);
-    let m_face = (valid_count as f64) / (g_faces as f64);
-    let n_eff_face = (valid_count as f64) / (1.0 + (m_face - 1.0).max(0.0) * rho_face).max(1.0);
-    // Conservative spatial correlation ceiling: dense oversampling inside the same spatial patches
-    // cannot multiply independent datum information beyond the occupied spatial-normal patches.
-    let n_eff_spatial_cap = (g_clusters as f64).max(6.0);
-    let n_eff = n_eff_cluster
-        .min(n_eff_face)
-        .min(n_eff_spatial_cap)
-        .clamp(1.0, valid_count as f64);
+    let tr_h: f64 = (0..6).map(|k| h[k][k]).sum();
+    let tr_gls: f64 = (0..6).map(|k| m_gls[k][k]).sum();
+    let n_eff = if tr_h > 1e-12 {
+        (tr_gls / tr_h).clamp(1.0, nv as f64)
+    } else {
+        1.0
+    };
 
-    // Residual standard deviation adjusted for 6 estimated rigid-body parameters
+    // Degrees-of-freedom adjusted residual standard deviation (um)
     let dof_factor = (n_eff / (n_eff - 6.0).max(1.0)).sqrt();
     let sigma_um = rms_um * dof_factor;
 
-    let (evals, evecs) = sym_6x6_jacobi_eigen(h);
+    // Eigendecompose M_gls = V * Lambda_gls * V^T (6×6 symmetric)
+    let (evals, evecs) = sym_6x6_jacobi_eigen(m_gls);
     let lmax = evals[0].max(0.0);
+    if !lmax.is_finite() || lmax <= 1e-12 {
+        return CovarianceResult::NumericalFailure(
+            "GLS-Informationsmatrix ist vollstaendig degeneriert (lambda_max <= 1e-12)".into(),
+        );
+    }
     const REL_LAMBDA_TOL: f64 = 1e-5;
     let abs_tol = (lmax * REL_LAMBDA_TOL).max(1e-18);
 
@@ -4387,27 +4668,20 @@ pub fn compute_icp_registration_covariance(
         }
     }
     let lmin = evals[5].max(0.0);
-    let condition_number = if lmax > 1e-12 && lmin > 1e-30 {
+    let condition_number = if lmin > 1e-30 {
         (lmax / lmin).sqrt()
     } else {
         f64::INFINITY
     };
 
-    // Sigma_xi = (sigma_um^2 / N_eff) * sum_k (1 / lambda_k_eff) * v_k v_k^T
-    // Well-observed modes use exact 1/lambda_k (reflecting exact rotational/translational
-    // conditioning); rank-deficient modes clamp at abs_tol so covariance remains finite while
-    // loudly amplifying uncertainty by >= 1 / sqrt(REL_LAMBDA_TOL) (~316x) alongside RankDeficient.
+    // Exact GLS covariance: Sigma_xi = sigma_um^2 * (J^T R^-1 J)^-1 = sigma_um^2 * sum_k (1/lam_k) v_k v_k^T
     let mut cov = [[0.0_f64; 6]; 6];
-    let scale_cov = if lmax > 1e-12 {
-        (sigma_um * sigma_um) / n_eff
-    } else {
-        0.0
-    };
+    let sigma2 = sigma_um * sigma_um;
     let mut max_pose_var = 0.0_f64;
-    if scale_cov > 0.0 {
+    if sigma2 > 0.0 {
         for k in 0..6 {
             let lam_eff = evals[k].max(abs_tol);
-            let w = scale_cov / lam_eff;
+            let w = sigma2 / lam_eff;
             if w.is_finite() && w > max_pose_var {
                 max_pose_var = w;
             }
@@ -4427,7 +4701,7 @@ pub fn compute_icp_registration_covariance(
     let mut max_u = 0.0_f64;
     let mut max_u_3d = 0.0_f64;
     let mut sum_u2 = 0.0_f64;
-    for (idx, j) in j_rows.iter().enumerate() {
+    for (idx, j) in j_all.iter().enumerate() {
         let mut q = 0.0_f64;
         for r in 0..6 {
             let mut s = 0.0_f64;
@@ -4444,50 +4718,209 @@ pub fn compute_icp_registration_covariance(
             sum_u2 += u_k2 * u_k2;
             per_point_u_reg_um.push(u_k2);
         } else {
-            per_point_u_reg_um.push(0.0);
+            per_point_u_reg_um.push(f64::NAN);
         }
 
-        // Full 3D rigid-body Jacobian J_3x6(p_i) = [-[p_i - c]_x / L_char, I_3]
-        let pc = sub3(pts[idx], c);
-        let rx = pc[0] / char_len;
-        let ry = pc[1] / char_len;
-        let rz = pc[2] / char_len;
-        let j3: [[f64; 6]; 3] = [
-            [0.0, rz, -ry, 1.0, 0.0, 0.0],
-            [-rz, 0.0, rx, 0.0, 1.0, 0.0],
-            [ry, -rx, 0.0, 0.0, 0.0, 1.0],
-        ];
-        let mut tr3 = 0.0_f64;
-        for row3 in &j3 {
-            for r in 0..6 {
-                let mut s = 0.0_f64;
-                for col in 0..6 {
-                    s += cov[r][col] * row3[col];
+        if pts[idx].iter().all(|v| v.is_finite()) {
+            let pc = sub3(pts[idx], c);
+            let rx = pc[0] / char_len;
+            let ry = pc[1] / char_len;
+            let rz = pc[2] / char_len;
+            let j3: [[f64; 6]; 3] = [
+                [0.0, rz, -ry, 1.0, 0.0, 0.0],
+                [-rz, 0.0, rx, 0.0, 1.0, 0.0],
+                [ry, -rx, 0.0, 0.0, 0.0, 1.0],
+            ];
+            let mut tr3 = 0.0_f64;
+            for row3 in &j3 {
+                for r in 0..6 {
+                    let mut s = 0.0_f64;
+                    for col in 0..6 {
+                        s += cov[r][col] * row3[col];
+                    }
+                    tr3 += row3[r] * s;
                 }
-                tr3 += row3[r] * s;
+            }
+            let u3_k2 = 2.0 * tr3.max(0.0).sqrt();
+            if u3_k2.is_finite() && u3_k2 > max_u_3d {
+                max_u_3d = u3_k2;
             }
         }
-        let u3_k2 = 2.0 * tr3.max(0.0).sqrt();
-        if u3_k2.is_finite() && u3_k2 > max_u_3d {
-            max_u_3d = u3_k2;
-        }
     }
-    let rms_u = (sum_u2 / (n as f64)).sqrt();
+    let rms_u = (sum_u2 / (nv as f64)).sqrt();
 
-    IcpRegistrationCovariance {
+    let result_cov = IcpRegistrationCovariance {
         covariance_um2: cov,
         centroid_mm: c,
         char_len_mm: char_len,
         effective_sample_count: n_eff,
-        intraclass_correlation: rho_icc,
-        spatial_cluster_count: g_clusters,
-        rank: rank.min(valid_count),
+        intraclass_correlation: rho_sys,
+        spatial_cluster_count: m,
+        rank: rank.min(nv),
         condition_number,
         per_point_u_reg_um,
         max_point_u_reg_um: max_u,
         rms_point_u_reg_um: rms_u,
         max_pose_u_reg_um,
         max_point_3d_u_reg_um: max_u_3d,
+    };
+
+    if result_cov.rank < 6 {
+        CovarianceResult::RankDeficient {
+            unobservable_dof: 6 - result_cov.rank,
+            covariance: result_cov,
+        }
+    } else {
+        CovarianceResult::Verified(result_cov)
+    }
+}
+
+/// Evaluates spatial surface coverage of aligned CMM probed points over the nominal CAD `mesh`.
+/// Detects unmeasured blind spots where local surface defects between probed points could hide.
+fn evaluate_cmm_surface_coverage(
+    mesh: &RenderMesh,
+    aligned_pts: &[[f64; 3]],
+    probed_face_ids: &[u32],
+    mesh_bmin: [f64; 3],
+    mesh_bmax: [f64; 3],
+) -> SurfaceCoverageReport {
+    let diag = norm3(sub3(mesh_bmax, mesh_bmin)).max(1.0);
+    let coverage_radius_mm = (0.15 * diag).clamp(2.0, 25.0);
+    let total_face_count = mesh.faces.len();
+    let unique_faces: std::collections::HashSet<u32> = probed_face_ids
+        .iter()
+        .copied()
+        .filter(|&fid| fid > 0)
+        .collect();
+    let faces_probed_count = unique_faces.len();
+
+    let valid_pts: Vec<[f64; 3]> = aligned_pts
+        .iter()
+        .copied()
+        .filter(|p| p.iter().all(|v| v.is_finite()))
+        .collect();
+    if valid_pts.is_empty() || mesh.indices.len() < 3 {
+        return SurfaceCoverageReport {
+            covered_area_fraction: 0.0,
+            max_uncovered_gap_mm: diag,
+            coverage_radius_mm,
+            faces_probed_count,
+            total_face_count,
+            surface_coverage_sufficient: false,
+            summary_de: "Keine gueltigen Messpunkte fuer Flaechenabdeckungspruefung vorhanden."
+                .into(),
+        };
+    }
+
+    // Deduplicate dense point clouds onto a fine spatial lookup grid (`r_cov / 4`) for O(1) nearest queries.
+    let cell_sz = (coverage_radius_mm * 0.5).max(0.5);
+    let mut pt_grid: HashMap<(i64, i64, i64), Vec<[f64; 3]>> = HashMap::new();
+    for &p in &valid_pts {
+        let key = (
+            (p[0] / cell_sz).floor() as i64,
+            (p[1] / cell_sz).floor() as i64,
+            (p[2] / cell_sz).floor() as i64,
+        );
+        let bucket = pt_grid.entry(key).or_default();
+        if bucket.len() < 4 {
+            bucket.push(p);
+        }
+    }
+    let coarse_pts: Vec<[f64; 3]> = pt_grid.values().flat_map(|v| v.iter().copied()).collect();
+    let r_cov_sq = coverage_radius_mm * coverage_radius_mm;
+
+    let mut total_area = 0.0_f64;
+    let mut covered_area = 0.0_f64;
+    let mut max_gap_sq = 0.0_f64;
+
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+            continue;
+        }
+        let p0 = f32_to_f64_3(mesh.positions[i0]);
+        let p1 = f32_to_f64_3(mesh.positions[i1]);
+        let p2 = f32_to_f64_3(mesh.positions[i2]);
+        let area = 0.5 * norm3(cross3(sub3(p1, p0), sub3(p2, p0)));
+        if !area.is_finite() || area <= 1e-12 {
+            continue;
+        }
+        let tc = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        // Fast local neighborhood check (3x3x3 around cell -> radius >= cell_sz * 2 = r_cov)
+        let gx = (tc[0] / cell_sz).floor() as i64;
+        let gy = (tc[1] / cell_sz).floor() as i64;
+        let gz = (tc[2] / cell_sz).floor() as i64;
+        let mut best_d2 = f64::INFINITY;
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for dz in -2..=2 {
+                    if let Some(bucket) = pt_grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                        for &q in bucket {
+                            let d = sub3(tc, q);
+                            let d2 = dot3(d, d);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !best_d2.is_finite() {
+            // Exact fallback over deduplicated points to measure true `max_uncovered_gap_mm`
+            for &q in &coarse_pts {
+                let d = sub3(tc, q);
+                let d2 = dot3(d, d);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                }
+            }
+        }
+        total_area += area;
+        if best_d2 <= r_cov_sq {
+            covered_area += area;
+        }
+        if best_d2.is_finite() && best_d2 > max_gap_sq {
+            max_gap_sq = best_d2;
+        }
+    }
+
+    let covered_area_fraction = if total_area > 1e-12 {
+        (covered_area / total_area).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let max_uncovered_gap_mm = max_gap_sq.sqrt();
+    let surface_coverage_sufficient =
+        covered_area_fraction >= 0.70 && max_uncovered_gap_mm <= 2.0 * coverage_radius_mm;
+    let summary_de = if surface_coverage_sufficient {
+        format!(
+            "Flaechenabdeckung ausreichend ({:.1}% innerhalb r={:.1} mm, max. Luecke={:.2} mm, {faces_probed_count}/{total_face_count} Flaechen).",
+            covered_area_fraction * 100.0,
+            coverage_radius_mm,
+            max_uncovered_gap_mm
+        )
+    } else {
+        format!(
+            "Flaechenabdeckung unzureichend ({:.1}% innerhalb r={:.1} mm, max. Luecke={:.2} mm > {:.1} mm, {faces_probed_count}/{total_face_count} Flaechen) — nur angetastete Messpunkte bewertbar.",
+            covered_area_fraction * 100.0,
+            coverage_radius_mm,
+            max_uncovered_gap_mm,
+            2.0 * coverage_radius_mm
+        )
+    };
+    SurfaceCoverageReport {
+        covered_area_fraction,
+        max_uncovered_gap_mm,
+        coverage_radius_mm,
+        faces_probed_count,
+        total_face_count,
+        surface_coverage_sufficient,
+        summary_de,
     }
 }
 
@@ -5356,6 +5789,8 @@ fn inspect_cmm_point_cloud_internal(
                         msg: String| CmmInspectionReport {
         status: MetrologyStatus::NotVerified,
         passed: false,
+        conformance_scope: CmmConformanceScope::NotVerified,
+        surface_coverage: SurfaceCoverageReport::default(),
         point_count: measured_points_mm.len(),
         aligned_best_fit: align_best_fit,
         alignment_mode: mode_label.into(),
@@ -5882,13 +6317,13 @@ fn inspect_cmm_point_cloud_internal(
                     ));
                 }
             }
-            // Verify true 6-DOF registration observability & compute full 6×6 registration
-            // covariance Sigma_xi = (sigma^2 / N_eff) * H^+ with spatial/ICC correlation guard
+            // Verify true 6-DOF registration observability & compute SO(3)-invariant 6×6 GLS
+            // registration covariance Sigma_xi = sigma^2 * (J^T R^-1 J)^-1 with typed error states
             // and per-point lever-arm propagation U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i).
             let final_icp_normals: Vec<[f64; 3]> = cur_corrs.iter().map(|q| q.normal).collect();
             let final_icp_res_mm: Vec<f64> = cur_corrs.iter().map(|q| q.signed_dist_mm).collect();
             let obs = analyze_icp_registration_observability(&cur_pts, &final_icp_normals);
-            let cov = compute_icp_registration_covariance(
+            let cov_res = compute_icp_registration_covariance(
                 &cur_pts,
                 &final_icp_normals,
                 &final_icp_res_mm,
@@ -5907,8 +6342,37 @@ fn inspect_cmm_point_cloud_internal(
                     obs.rank, obs.condition_number
                 ));
             }
-            registration_uncertainty_um = registration_uncertainty_um.max(cov.max_point_u_reg_um);
-            icp_covariance = Some(cov);
+            match cov_res {
+                CovarianceResult::Verified(cov) => {
+                    registration_uncertainty_um =
+                        registration_uncertainty_um.max(cov.max_point_u_reg_um);
+                    icp_covariance = Some(cov);
+                }
+                CovarianceResult::RankDeficient { covariance, .. } => {
+                    observable_dof = observable_dof.min(covariance.rank);
+                    reg_status = RegistrationStatus::RankDeficient;
+                    registration_uncertainty_um =
+                        registration_uncertainty_um.max(covariance.max_point_u_reg_um);
+                    icp_covariance = Some(covariance);
+                }
+                CovarianceResult::InsufficientData {
+                    valid_count,
+                    required_min,
+                } => {
+                    observable_dof = 0;
+                    reg_status = RegistrationStatus::InvalidCorrespondences;
+                    pre_warnings.push(format!(
+                        "Unzureichende gueltige Korrespondenzen fuer 6x6-GLS-Kovarianz ({valid_count} < {required_min}) — keine numerische Freigabe."
+                    ));
+                }
+                CovarianceResult::NumericalFailure(err) => {
+                    observable_dof = 0;
+                    reg_status = RegistrationStatus::NumericalFailure;
+                    pre_warnings.push(format!(
+                        "Numerischer Fehler bei 6x6-GLS-Kovarianzschaetzung: {err}"
+                    ));
+                }
+            }
         }
     }
 
@@ -6142,15 +6606,39 @@ fn inspect_cmm_point_cloud_internal(
         Iso14253Zone::Indeterminate
     };
 
-    let (status, passed) = match decision_zone {
-        Iso14253Zone::Conformance => (MetrologyStatus::Pass, true),
-        Iso14253Zone::NonConformance => (MetrologyStatus::Fail, false),
-        Iso14253Zone::Indeterminate | Iso14253Zone::NotApplicable => {
-            (MetrologyStatus::NotVerified, false)
+    // Evaluate spatial surface coverage of probed points over the nominal CAD surface
+    let probed_fids: Vec<u32> = final_corrs.iter().map(|q| q.face_id).collect();
+    let surface_coverage =
+        evaluate_cmm_surface_coverage(mesh, &cur_pts, &probed_fids, mesh_bmin, mesh_bmax);
+
+    let (status, passed, conformance_scope) = match decision_zone {
+        Iso14253Zone::Conformance => {
+            let scope = if surface_coverage.surface_coverage_sufficient {
+                CmmConformanceScope::SurfaceConformant
+            } else {
+                CmmConformanceScope::MeasuredPointsOnly
+            };
+            (MetrologyStatus::Pass, true, scope)
         }
+        Iso14253Zone::NonConformance => (
+            MetrologyStatus::Fail,
+            false,
+            CmmConformanceScope::NonConformant,
+        ),
+        Iso14253Zone::Indeterminate | Iso14253Zone::NotApplicable => (
+            MetrologyStatus::NotVerified,
+            false,
+            CmmConformanceScope::NotVerified,
+        ),
     };
 
     let mut warnings = pre_warnings;
+    if conformance_scope == CmmConformanceScope::MeasuredPointsOnly {
+        warnings.push(format!(
+            "Nur Messpunkte konform (MeasuredPointsOnly): {}",
+            surface_coverage.summary_de
+        ));
+    }
     if brep_projection_incomplete {
         warnings.push(format!(
             "Strikter B-Rep-Modus: {} fehlgeschlagene Projektion(en), {} Mesh-Fallback(s), global_zertifiziert={} — kein stiller Mesh-Fallback und kein PASS zulaessig (NOT_VERIFIED).",
@@ -6227,6 +6715,8 @@ fn inspect_cmm_point_cloud_internal(
     CmmInspectionReport {
         status,
         passed,
+        conformance_scope,
+        surface_coverage,
         point_count: n_pts,
         aligned_best_fit: align_best_fit,
         alignment_mode: mode_label.into(),

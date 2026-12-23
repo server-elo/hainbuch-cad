@@ -8391,3 +8391,58 @@ fn bench46_v18_0_adaptive_g2_occt_mutex_cam_boss_and_boolean_policy() {
         "Unobstructed rectangular pocket must machine cleanly without wall or floor gouges: {tri_p:?}"
     );
 }
+
+/// Benchmark 47 (V18.1.0): Release Gate for Hungarian Global Face Matching, Boundary Geometry
+/// Identity (Square vs Circle & Inner Contours), Typed `CovarianceResult`, SO(3)-Invariant GLS
+/// Covariance & CMM Surface Coverage Engine (`SurfaceConformant` vs `MeasuredPointsOnly`).
+#[test]
+fn bench47_v18_1_hungarian_boundary_identity_so3_gls_and_surface_coverage() {
+    use hainbuch_core::metrology::{
+        compute_icp_registration_covariance, inspect_cmm_point_cloud_on_brep_with_budget,
+        CmmAlignmentMode, CmmConformanceScope, CmmUncertaintyConfig, CovarianceResult,
+    };
+    use hainbuch_kernel::{solve_bipartite_face_assignment, BrepSolid};
+
+    // 1. Hungarian global assignment resolves competing pair cleanly
+    let h = solve_bipartite_face_assignment(2, 2, &[0.10, 0.40, 0.01, f64::INFINITY]);
+    assert_eq!(h.assigned_cur_1based, vec![2, 1]);
+    assert_eq!(h.ambiguous_count, 0);
+
+    // 2. Boundary identity rejects equal-area square vs circle
+    let sq = BrepSolid::make_box([20.0, 10.0, 20.0], [-10.0, 0.0, -10.0]).unwrap();
+    let eq_r = (400.0_f64 / std::f64::consts::PI).sqrt();
+    let cyl = BrepSolid::make_cylinder(eq_r, 10.0, [0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    assert_eq!(sq.audit_healing_face_match(&cyl).matched_count, 0);
+
+    // 3. Invalid points yield CovarianceResult::InsufficientData (never zero covariance)
+    assert!(matches!(
+        compute_icp_registration_covariance(&[[0.0; 3]; 8], &[[0.0; 3]; 8], &[f64::NAN; 8]),
+        CovarianceResult::InsufficientData { valid_count: 0, .. }
+    ));
+
+    // 4. Surface Coverage Engine distinguishes MeasuredPointsOnly vs SurfaceConformant
+    let flange = PartDocument::sample_hainbuch_flange();
+    let out = flange.rebuild(0.25);
+    let solid = out.solid.as_ref().unwrap();
+    let sparse_pts: Vec<[f64; 3]> = out
+        .mesh
+        .positions
+        .iter()
+        .take(12)
+        .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+        .collect();
+    let rep_sparse = inspect_cmm_point_cloud_on_brep_with_budget(
+        solid,
+        &out.mesh,
+        &sparse_pts,
+        0.10,
+        &CmmAlignmentMode::FixedNominal,
+        0,
+        CmmUncertaintyConfig::default(),
+    );
+    assert_eq!(
+        rep_sparse.conformance_scope,
+        CmmConformanceScope::MeasuredPointsOnly
+    );
+    assert!(!rep_sparse.surface_coverage.surface_coverage_sufficient);
+}
