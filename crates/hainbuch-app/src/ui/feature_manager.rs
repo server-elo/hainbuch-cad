@@ -11,8 +11,7 @@ use crate::document::DocumentController;
 use crate::ui::i18n::t;
 use crate::ui::icons::{cad_icon_for_feature, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GOLD, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
-    SW_PANEL_BG, SW_SURFACE_WHITE,
+    CAD_AMBER, CAD_BLUE, CAD_GOLD, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_SURFACE_WHITE,
 };
 use crate::viewport::PlaneTarget;
 use egui::{Color32, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -137,11 +136,12 @@ pub fn draw_feature_manager(
     let mut action = FeatureTreeAction::None;
     state.hovered_plane = None;
 
+    let tk = crate::ui::theme::active_theme_tokens();
     // Collapsed slim rail with one-click `>>` expand toggle
     if !*panel_visible {
         let rail_frame = Frame::NONE
-            .fill(SW_PANEL_BG)
-            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .fill(tk.panel_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
             .inner_margin(Margin::symmetric(2, 6));
         egui::SidePanel::left("feature_manager_collapsed")
             .resizable(false)
@@ -176,8 +176,8 @@ pub fn draw_feature_manager(
     }
 
     let panel_frame = Frame::NONE
-        .fill(SW_PANEL_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.panel_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
     egui::SidePanel::left("feature_manager")

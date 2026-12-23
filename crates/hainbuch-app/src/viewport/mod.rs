@@ -17,7 +17,10 @@ pub use bvh::MeshBvh;
 pub use camera::{OrbitCamera, ProjectionMode, StandardView};
 pub use diff_overlay::{compute_visual_3d_diff_with_solid, VisualDiffState};
 pub use gestures::{draw_mouse_gesture_wheel, GestureCommand, MouseGestureState};
-pub use gizmos::{draw_drag_gizmo, draw_triad_gizmo, DragGizmoSpec, TriadGizmoSpec};
+pub use gizmos::{
+    draw_drag_gizmo, draw_triad_gizmo, draw_viewport_error_callout, DragGizmoSpec, TriadGizmoSpec,
+    ViewportErrorCallout,
+};
 pub use heads_up::{draw_heads_up_toolbar, HeadsUpAction, HeadsUpState};
 pub use picking::{
     effective_viewport_planes, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,

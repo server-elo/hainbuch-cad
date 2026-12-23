@@ -7,8 +7,7 @@ use crate::commands::{PendingFeatureType, SketchTool};
 use crate::document::{DocumentController, MeshQualityPreset};
 use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
-    CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_MENUBAR_BG, SW_RIBBON_BG,
-    SW_TAB_ACTIVE_BG,
+    active_theme_tokens, ThemeMode, CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
 };
 use crate::ui::{tr, CenterMode, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
@@ -213,6 +212,8 @@ pub enum RibbonAction {
     ExportConfigCsv,
     ImportConfigCsv,
     OpenShortcutsDialog,
+    OpenCommandPalette,
+    SetThemeMode(ThemeMode),
     OpenAboutDialog,
     Undo,
     UndoSteps(usize),
@@ -283,9 +284,10 @@ pub fn draw_command_ribbon(
     // ZONE 1A: Sleek Top Hainbuch CAD Menu Bar
     // Datei | Bearbeiten | Ansicht | Einfuegen | Extras | Fenster | Hilfe
     // -------------------------------------------------------------------------
+    let tk = active_theme_tokens();
     let menubar_frame = Frame::NONE
-        .fill(SW_MENUBAR_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.menubar_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 2));
 
     egui::TopBottomPanel::top("sw_menu_bar_v4")
@@ -805,6 +807,10 @@ pub fn draw_command_ribbon(
 
                 // 7. Hilfe / Help
                 ui.menu_button(tr(lang, "Hilfe", "Help"), |ui| {
+                    if ui.button("Befehlspalette oeffnen (Ctrl+K)...").clicked() {
+                        action = RibbonAction::OpenCommandPalette;
+                        ui.close_menu();
+                    }
                     if ui.button("Tastenkuerzel & Maussteuerung...").clicked() {
                         action = RibbonAction::OpenShortcutsDialog;
                         ui.close_menu();
@@ -814,6 +820,44 @@ pub fn draw_command_ribbon(
                         ui.close_menu();
                     }
                 });
+
+                // Compact Ctrl+K Command Palette & Theme Mode controls
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(lang, "Suche (Ctrl+K)", "Search (Ctrl+K)"))
+                                .small()
+                                .color(tk.text_secondary),
+                        )
+                        .fill(tk.surface_bg)
+                        .stroke(Stroke::new(1.0_f32, tk.border))
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Globale Befehlspalette mit Fuzzy-Suche oeffnen (Ctrl+K)",
+                        "Open global Command Palette with fuzzy search (Ctrl+K)",
+                    ))
+                    .clicked()
+                {
+                    action = RibbonAction::OpenCommandPalette;
+                }
+                let theme_lbl = match lang {
+                    crate::ui::UiLanguage::De => format!("Theme: {}", panels.theme_mode.label_de()),
+                    crate::ui::UiLanguage::En => format!("Theme: {}", panels.theme_mode.label_en()),
+                };
+                if ui
+                    .small_button(theme_lbl)
+                    .on_hover_text(tr(
+                        lang,
+                        "Designmodus umschalten: Hell / Dunkel / Hoher Kontrast",
+                        "Cycle theme: Light / Dark / High Contrast",
+                    ))
+                    .clicked()
+                {
+                    action = RibbonAction::SetThemeMode(panels.theme_mode.next());
+                }
 
                 // Right-aligned Quick Access Toolbar (Hainbuch CAD standard: Neu aufbauen / Wiederholen / Rueckgaengig + Part Title)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -888,8 +932,8 @@ pub fn draw_command_ribbon(
     // Tabs: Features | Skizze | Auswerten | Ansicht | Baugruppe | Zeichnung | Engineering
     // -------------------------------------------------------------------------
     let ribbon_frame = Frame::NONE
-        .fill(SW_RIBBON_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.ribbon_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 4));
 
     egui::TopBottomPanel::top("command_manager_v4")
@@ -912,18 +956,21 @@ pub fn draw_command_ribbon(
                 ] {
                     let is_active = *ribbon_tab == tab;
                     let text = if is_active {
-                        RichText::new(label).strong().size(12.0).color(HAINBUCH_RED)
+                        RichText::new(label)
+                            .strong()
+                            .size(12.0)
+                            .color(tk.accent_primary)
                     } else {
-                        RichText::new(label).size(12.0).color(CAD_NAVY)
+                        RichText::new(label).size(12.0).color(tk.text_primary)
                     };
                     let btn = egui::Button::new(text)
                         .fill(if is_active {
-                            SW_TAB_ACTIVE_BG
+                            tk.tab_active_bg
                         } else {
                             Color32::TRANSPARENT
                         })
                         .stroke(if is_active {
-                            Stroke::new(1.0_f32, SW_BORDER)
+                            Stroke::new(1.0_f32, tk.border)
                         } else {
                             Stroke::NONE
                         })

@@ -9,8 +9,7 @@ use crate::document::PdmRepoStatus;
 use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
-    CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
-    SW_SURFACE_WHITE,
+    CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::ui::{PanelVisibility, TaskPaneTab};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
@@ -295,10 +294,11 @@ pub fn draw_task_pane(
 ) -> TaskPaneAction {
     let mut action = TaskPaneAction::None;
 
+    let tk = crate::ui::theme::active_theme_tokens();
     // 1. Permanent 28px Right-Edge Vertical Icon/Label Rail (`Lib`, `Dat`, `Opt`)
     let rail_frame = Frame::NONE
-        .fill(SW_PANEL_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.panel_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(2, 6));
 
     egui::SidePanel::right("sw_task_pane_rail")
@@ -371,8 +371,8 @@ pub fn draw_task_pane(
 
     // 2. Collapsible Docked 265px Task Pane Drawer
     let drawer_frame = Frame::NONE
-        .fill(SW_PANEL_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.panel_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
     egui::SidePanel::right("sw_task_pane_drawer")

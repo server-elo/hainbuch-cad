@@ -23,9 +23,99 @@
       --text-3: #7b8494;
       --sketch-blue: #155ec2;
       --sketch-black: #111827;
+      --vp-bg-top: #e8ecf2;
+      --vp-bg-bot: #feffff;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
     }
+
+    html[data-theme="dark"] {
+      --obsidian: #11151c;
+      --obsidian-2: #181d26;
+      --surface: #1e2530;
+      --surface-alt: #151a22;
+      --border: #333e4f;
+      --border-strong: #4e5c72;
+      --red: #ef3340;
+      --red-hover: #dc2633;
+      --red-tint: #481e25;
+      --text: #f1f5f9;
+      --text-2: #cbd5e1;
+      --text-3: #94a3b8;
+      --sketch-blue: #60a5fa;
+      --sketch-black: #f8fafc;
+      --vp-bg-top: #161c26;
+      --vp-bg-bot: #2a3240;
+    }
+
+    html[data-theme="high-contrast"] {
+      --obsidian: #000000;
+      --obsidian-2: #0a0c10;
+      --surface: #12161c;
+      --surface-alt: #080a0e;
+      --border: #b4c2d6;
+      --border-strong: #ffffff;
+      --red: #ff404c;
+      --red-hover: #ff1f2d;
+      --red-tint: #580b14;
+      --text: #ffffff;
+      --text-2: #ebf0f5;
+      --text-3: #c8d2de;
+      --sketch-blue: #70c8ff;
+      --sketch-black: #ffffff;
+      --vp-bg-top: #0a0c10;
+      --vp-bg-bot: #1a1f28;
+    }
+
+    html[data-theme="dark"] .num-input,
+    html[data-theme="dark"] select.cad-select,
+    html[data-theme="dark"] .mini-btn,
+    html[data-theme="high-contrast"] .num-input,
+    html[data-theme="high-contrast"] select.cad-select,
+    html[data-theme="high-contrast"] .mini-btn {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    #viewport { background: linear-gradient(180deg, var(--vp-bg-top) 0%, var(--vp-bg-bot) 100%); }
+
+    /* Global Ctrl+K Command Palette */
+    #cmd-palette-backdrop {
+      position: fixed; inset: 0; background: rgba(10, 14, 22, 0.52);
+      display: none; align-items: flex-start; justify-content: center;
+      padding-top: 72px; z-index: 9500;
+    }
+    #cmd-palette-backdrop.visible { display: flex; }
+    #cmd-palette {
+      width: min(540px, 92vw); background: var(--surface); color: var(--text);
+      border: 1.5px solid var(--red); border-radius: 8px;
+      box-shadow: 0 18px 48px rgba(0,0,0,0.38); overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .cmd-pal-hdr {
+      display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+      border-bottom: 1px solid var(--border); background: var(--surface-alt);
+    }
+    .cmd-pal-tag {
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      color: var(--red); flex-shrink: 0;
+    }
+    #cmd-pal-input {
+      flex: 1; border: 1px solid var(--border-strong); border-radius: 4px;
+      padding: 6px 8px; font-size: 13px; background: var(--surface); color: var(--text);
+    }
+    #cmd-pal-input:focus { outline: none; border-color: var(--red); }
+    #cmd-pal-list { max-height: 340px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 3px; }
+    .cmd-pal-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 8px; border-radius: 5px; cursor: pointer; font-size: 12.5px;
+      border: 1px solid transparent;
+    }
+    .cmd-pal-row:hover, .cmd-pal-row.active {
+      background: var(--red-tint); border-color: var(--red);
+    }
+    .cmd-pal-meta { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
 
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
@@ -573,6 +663,8 @@
     </nav>
 
     <div class="top-right">
+      <button class="top-btn" id="btn-cmd-palette" title="Globale Befehlspalette öffnen (Strg+K)">Suche (Ctrl+K)</button>
+      <button class="top-btn" id="btn-theme-toggle" title="Designmodus umschalten: Hell / Dunkel / Hoher Kontrast">Theme: Hell</button>
       <button class="top-btn" id="btn-undo" title="Rückgängig (Strg+Z)" disabled style="padding:5px 7px">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
       </button>
@@ -4849,6 +4941,12 @@ document.getElementById('sec-slider').oninput = (e) => {
 };
 
 window.addEventListener('keydown', e => {
+  // Global Ctrl+K / Cmd+K Command Palette works even while inputs are focused
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    toggleWebCommandPalette();
+    return;
+  }
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || inlineBox.classList.contains('visible')) return;
   const mod = e.ctrlKey || e.metaKey;
@@ -5357,6 +5455,146 @@ if (btnCadImport && inputCadImport) {
     updateScene(data, true);
   };
 }
+
+// ===== Unified Theme System (Light / Dark / High Contrast) & Ctrl+K Command Palette =====
+const WEB_THEMES = [
+  { id: 'light', label: 'Hell' },
+  { id: 'dark', label: 'Dunkel' },
+  { id: 'high-contrast', label: 'Kontrast' },
+];
+let activeWebTheme = localStorage.getItem('hainbuch_theme') || 'light';
+
+function applyWebTheme(themeId) {
+  const found = WEB_THEMES.find(t => t.id === themeId) || WEB_THEMES[0];
+  activeWebTheme = found.id;
+  document.documentElement.setAttribute('data-theme', found.id);
+  try { localStorage.setItem('hainbuch_theme', found.id); } catch {}
+  const btn = document.getElementById('btn-theme-toggle');
+  if (btn) btn.textContent = `Theme: ${found.label}`;
+}
+
+function cycleWebTheme() {
+  const idx = WEB_THEMES.findIndex(t => t.id === activeWebTheme);
+  const next = WEB_THEMES[(idx + 1) % WEB_THEMES.length];
+  applyWebTheme(next.id);
+}
+
+const WEB_COMMAND_CATALOG = [
+  { id: 'sketch.new', label: 'Neue 2D-Skizze starten', cat: 'Skizze', syn: 'sketch skizze 2d profil', run: () => document.getElementById('btn-top-sketch')?.click() },
+  { id: 'tab.features', label: 'Tab: Features (3D-Modellierung)', cat: 'Features', syn: 'features extrude fillet chamfer shell', run: () => document.querySelector('.nav-tab[data-tab="features"]')?.click() },
+  { id: 'tab.assembly', label: 'Tab: Baugruppe (6-DOF Mates)', cat: 'Baugruppe', syn: 'assembly baugruppe mates spannfutter', run: () => document.querySelector('.nav-tab[data-tab="assembly"]')?.click() },
+  { id: 'tab.drawing', label: 'Tab: 2D-Zeichnung (ISO 216)', cat: 'Zeichnung', syn: 'drawing zeichnung pdf dxf', run: () => document.querySelector('.nav-tab[data-tab="drawing"]')?.click() },
+  { id: 'tab.fem', label: 'Tab: FEM-Simulation', cat: 'Engineering', syn: 'fem fea spannung von mises', run: () => document.querySelector('.nav-tab[data-tab="fem"]')?.click() },
+  { id: 'tab.cam', label: 'Tab: CAM / CNC G-Code', cat: 'Engineering', syn: 'cam cnc gcode werkzeugweg', run: () => document.querySelector('.nav-tab[data-tab="cam"]')?.click() },
+  { id: 'tab.evaluate', label: 'Tab: Auswerten & Messen', cat: 'Auswerten', syn: 'evaluate messen masse volumen', run: () => document.querySelector('.nav-tab[data-tab="evaluate"]')?.click() },
+  { id: 'edit.undo', label: 'Rückgängig (Undo)', cat: 'Bearbeiten', sc: 'Ctrl+Z', syn: 'undo rueckgaengig', run: () => document.getElementById('btn-undo')?.click() },
+  { id: 'edit.redo', label: 'Wiederholen (Redo)', cat: 'Bearbeiten', sc: 'Ctrl+Y', syn: 'redo wiederholen', run: () => document.getElementById('btn-redo')?.click() },
+  { id: 'export.step', label: 'STEP exportieren (CAx-IF GVP)', cat: 'Export', syn: 'export step stp cad', run: () => { window.location.href = '/api/export/step'; } },
+  { id: 'export.stl', label: 'STL exportieren (3D-Druck)', cat: 'Export', syn: 'export stl mesh druck', run: () => { window.location.href = '/api/export/stl'; } },
+  { id: 'export.gltf', label: 'glTF 2.0 exportieren', cat: 'Export', syn: 'export gltf 3d web', run: () => { window.location.href = '/api/export/gltf'; } },
+  { id: 'theme.light', label: 'Design: Helles CAD-Theme (Light)', cat: 'Darstellung', syn: 'theme light hell', run: () => applyWebTheme('light') },
+  { id: 'theme.dark', label: 'Design: Dunkles Studio-Theme (Dark)', cat: 'Darstellung', syn: 'theme dark dunkel nacht', run: () => applyWebTheme('dark') },
+  { id: 'theme.hc', label: 'Design: Hoher Kontrast (High Contrast)', cat: 'Darstellung', syn: 'theme contrast kontrast hc', run: () => applyWebTheme('high-contrast') },
+];
+
+let webPalOpen = false;
+let webPalSel = 0;
+
+function ensureWebPaletteDom() {
+  let bd = document.getElementById('cmd-palette-backdrop');
+  if (bd) return bd;
+  bd = document.createElement('div');
+  bd.id = 'cmd-palette-backdrop';
+  const box = document.createElement('div');
+  box.id = 'cmd-palette';
+  const hdr = document.createElement('div');
+  hdr.className = 'cmd-pal-hdr';
+  const tag = document.createElement('span');
+  tag.className = 'cmd-pal-tag';
+  tag.textContent = 'Ctrl+K';
+  const inp = document.createElement('input');
+  inp.id = 'cmd-pal-input';
+  inp.type = 'text';
+  inp.placeholder = 'Befehl, Workspace, Export oder Theme suchen...';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'mini-btn';
+  closeBtn.textContent = 'Esc';
+  closeBtn.onclick = () => closeWebCommandPalette();
+  hdr.append(tag, inp, closeBtn);
+  const list = document.createElement('div');
+  list.id = 'cmd-pal-list';
+  box.append(hdr, list);
+  bd.appendChild(box);
+  bd.onclick = (ev) => { if (ev.target === bd) closeWebCommandPalette(); };
+  inp.oninput = () => { webPalSel = 0; renderWebCommandPalette(); };
+  inp.onkeydown = (ev) => {
+    const items = filterWebCommands(inp.value);
+    if (ev.key === 'Escape') { ev.preventDefault(); closeWebCommandPalette(); }
+    else if (ev.key === 'ArrowDown' && items.length) { ev.preventDefault(); webPalSel = (webPalSel + 1) % items.length; renderWebCommandPalette(); }
+    else if (ev.key === 'ArrowUp' && items.length) { ev.preventDefault(); webPalSel = (webPalSel - 1 + items.length) % items.length; renderWebCommandPalette(); }
+    else if (ev.key === 'Enter' && items[webPalSel]) { ev.preventDefault(); const fn = items[webPalSel].run; closeWebCommandPalette(); fn(); }
+  };
+  document.body.appendChild(bd);
+  return bd;
+}
+
+function filterWebCommands(query) {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return WEB_COMMAND_CATALOG;
+  const tokens = q.split(/\s+/);
+  return WEB_COMMAND_CATALOG.filter(c => {
+    const hay = `${c.label} ${c.cat} ${c.id} ${c.syn || ''}`.toLowerCase();
+    return tokens.every(t => hay.includes(t));
+  });
+}
+
+function renderWebCommandPalette() {
+  const list = document.getElementById('cmd-pal-list');
+  const inp = document.getElementById('cmd-pal-input');
+  if (!list || !inp) return;
+  const items = filterWebCommands(inp.value);
+  if (webPalSel >= items.length) webPalSel = 0;
+  list.innerHTML = '';
+  items.forEach((cmd, idx) => {
+    const row = document.createElement('div');
+    row.className = 'cmd-pal-row' + (idx === webPalSel ? ' active' : '');
+    const lbl = document.createElement('span');
+    lbl.textContent = cmd.label;
+    const meta = document.createElement('span');
+    meta.className = 'cmd-pal-meta';
+    meta.textContent = cmd.sc ? `${cmd.cat} · ${cmd.sc}` : cmd.cat;
+    row.append(lbl, meta);
+    row.onmouseenter = () => { webPalSel = idx; renderWebCommandPalette(); };
+    row.onclick = () => { closeWebCommandPalette(); cmd.run(); };
+    list.appendChild(row);
+  });
+}
+
+function openWebCommandPalette() {
+  const bd = ensureWebPaletteDom();
+  webPalOpen = true;
+  webPalSel = 0;
+  bd.classList.add('visible');
+  const inp = document.getElementById('cmd-pal-input');
+  if (inp) { inp.value = ''; inp.focus(); }
+  renderWebCommandPalette();
+}
+
+function closeWebCommandPalette() {
+  webPalOpen = false;
+  const bd = document.getElementById('cmd-palette-backdrop');
+  if (bd) bd.classList.remove('visible');
+}
+
+function toggleWebCommandPalette() {
+  if (webPalOpen) closeWebCommandPalette();
+  else openWebCommandPalette();
+}
+
+document.getElementById('btn-cmd-palette')?.addEventListener('click', openWebCommandPalette);
+document.getElementById('btn-theme-toggle')?.addEventListener('click', cycleWebTheme);
+applyWebTheme(activeWebTheme);
 
 fetchState(true);
 </script>

@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v19.0.0] - 2026-12-23
+
+### Neu in v19.0.0 — UI/UX Excellence: Semantisches Light/Dark/High-Contrast-Designsystem, Einheitliche Command Registry & Globale `Ctrl+K` Command Palette (Desktop + Web), Asynchrone Abbrechbare 3D-Vorschau, On-Canvas Direct Editing 2.0 & 3D-Error-Recovery-Callout (unverändert 36 MCP-Tools)
+- **P0 — Asynchrone, abbrechbare 3D-Feature-Vorschau ohne UI-Blockade (`crates/hainbuch-app/src/commands/preview_worker.rs`, `feature_cmd.rs`, `app.rs`)**:
+  - Neuer wiederverwendbarer `AsyncPreviewWorker` mit `AtomicU64`-Latest-Wins-Koaleszierung, `CancellationToken`-Sofortabbruch (`< 1 µs`), persistentem warmem `RebuildCache` auf dem Hintergrund-Thread und sauberem `Drop`-Shutdown (0 geleakte Threads auch bei 100 schnellen Slider-Änderungen).
+  - Nicht-blockierende 60-FPS-UI mit dezentem Live-Lade-Pill + `Abbrechen`-Button im 3D-Viewport.
+- **P0 — Einheitliche `CommandRegistry` & globale `Ctrl+K` / `Cmd+K` Command Palette in Desktop & Web-CAD (`ui/command_registry.rs`, `ui/command_palette.rs`, `ui/ribbon.rs`, `hainbuch-web/web/index.html`)**:
+  - 45+ zentrale CAD-Befehle (Features, Skizze, Blech, Auswerten, Ansichten, alle Engineering-Labs, Export, Undo/Redo, Themes, Einheiten/Sprache) mit Fuzzy- & DE/EN-Synonym-Suche, Shortcut-Anzeige, Favoriten (`[*]`), Zuletzt-verwendet-Verlauf und kontextabhängiger Aktivierung (`RibbonContext`), vollständig über bestehende Transaktions-/Undo-Pfade ausgeführt.
+  - Identische globale `Ctrl+K`-Command-Palette + `Suche (Ctrl+K)`-Button im Web-CAD.
+- **P1 — Semantisches Designsystem (`Light` / `Dark` / `High Contrast`) für Desktop & Web (`ui/theme.rs`, alle UI-Panels, 3D-Studio-Backdrop, `hainbuch-web/web/index.html`)**:
+  - Zentrale `ThemeTokens` + `ThemeMode::{Light, Dark, HighContrast}` mit verifiziertem WCAG-2.1-AAA-Kontrast (`>= 10:1` Light/Dark, `>= 15:1` High Contrast), Live-Theme-Umschalter im Top-Menü und `Ctrl+K`, angepasstem 3D-Viewport- & Baugruppen-Studio-Gradient sowie 1:1 synchronisierten CSS-Custom-Properties (`data-theme="dark" | "high-contrast"`) im Web-CAD.
+- **P1 — On-Canvas Direct Editing 2.0, 3D-Error-Recovery-Callout & DAG-Auswirkungsvorschau (`viewport/gizmos.rs`, `app.rs`, `ui/property_manager.rs`)**:
+  - Klickbare Inline-Zahleneingabe direkt am 3D-Gizmo-Maßbadge (`Enter` übernimmt inkl. MMGS/IPS & deutschem Dezimalkomma `,`).
+  - Direkte 3D-On-Canvas-Handles für **Fillet-Radius**, **Chamfer-Abstand**, **AsymmetricChamfer** und **Shell-Wandstärke** direkt an der gewählten Kante/Fläche.
+  - 3D-On-Canvas-Fehler-Callout (`draw_viewport_error_callout`) mit Führungslinie direkt zur fehlerhaften Kante/Fläche (`entity_id`) und Ein-Klick-Reparatur via transaktionalem `DomainCommand::RepairFeatureGeometryFit`.
+  - Transitive DAG-Auswirkungsvorschau (`ctrl.dag.affected_downstream(fid)`) im PropertyManager zeigt sofort alle betroffenen nachgelagerten Features.
+- **Verifikation**:
+  - Automatisierte UI/UX-Regressionstests für WCAG-AAA-Theme-Kontrast, Command-Registry-Fuzzy-/Synonym-Suche, Command-Palette-Favoriten/Verlauf, 100-Burst-Async-Preview-Koaleszierung & Abbruch, On-Canvas-Zahleneingabe, 3D-Ankerauflösung und Web-CAD-Theme-/Command-Palette-HTML.
+
+---
+
 ## [v18.3.0] - 2026-12-23
 
 ### Neu in v18.3.0 — Certified Math Extremwert-Absicherung, Unclassed-Kernel-Fehlertrennung, Saturierendes Subtask-Fuel & Einheitliche Ein-Klick-Geometriereparatur in Desktop & Web-CAD (`val21`, `bench49`, unverändert 36 MCP-Tools)

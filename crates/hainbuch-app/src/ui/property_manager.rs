@@ -10,7 +10,8 @@ use crate::document::DocumentController;
 use crate::ui::i18n::{active_unit_system, drag_length_mm, drag_length_mm_prefixed, t};
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
+    active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
+    SW_BORDER,
 };
 use crate::viewport::{SectionAxis, SectionViewManager, SelectionEngine};
 use egui::{Color32, Frame, Margin, RichText, Stroke};
@@ -65,10 +66,11 @@ pub fn draw_property_manager_panel(
 ) -> PropertyAction {
     let mut action = PropertyAction::None;
 
+    let tk = active_theme_tokens();
     if !*panel_visible && pending_cmd.is_none() {
         let rail_frame = Frame::NONE
-            .fill(SW_PANEL_BG)
-            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .fill(tk.panel_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
             .inner_margin(Margin::symmetric(2, 6));
         egui::SidePanel::right("property_manager_collapsed")
             .resizable(false)
@@ -103,8 +105,8 @@ pub fn draw_property_manager_panel(
     }
 
     let panel_frame = Frame::NONE
-        .fill(SW_PANEL_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.panel_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
     egui::SidePanel::right("property_manager_panel")
@@ -1027,21 +1029,70 @@ pub fn draw_property_manager_contents(
                     rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
                 }
 
-                // Dependency inspection panel (DAG parents & children)
+                // Dependency & Feature-History Impact Preview panel (DAG parents, children & transitive downstream)
                 ui.separator();
                 let parents = ctrl.dag.parents_of(fid);
                 let children = ctrl.dag.children_of(fid);
-                ui.label(RichText::new("Abhaengigkeiten (DAG)").strong().small());
+                let mut downstream: Vec<FeatureId> = ctrl
+                    .dag
+                    .affected_downstream(&[fid])
+                    .into_iter()
+                    .filter(|&id| id != fid)
+                    .collect();
+                downstream.sort_unstable();
+                let tk_dag = active_theme_tokens();
+                ui.label(
+                    RichText::new("Abhaengigkeiten & Auswirkung (DAG)")
+                        .strong()
+                        .small(),
+                );
                 ui.label(
                     RichText::new(format!("Eltern ({}): {:?}", parents.len(), parents))
                         .small()
-                        .color(CAD_AMBER),
+                        .color(tk_dag.accent_warning),
                 );
                 ui.label(
-                    RichText::new(format!("Kinder ({}): {:?}", children.len(), children))
-                        .small()
-                        .color(CAD_BLUE),
+                    RichText::new(format!(
+                        "Direkte Kinder ({}): {:?}",
+                        children.len(),
+                        children
+                    ))
+                    .small()
+                    .color(tk_dag.accent_info),
                 );
+                if downstream.is_empty() {
+                    ui.label(
+                        RichText::new("Auswirkung: Blatt-Feature (0 nachgelagerte Features)")
+                            .small()
+                            .color(tk_dag.accent_success),
+                    );
+                } else {
+                    let names: Vec<String> = downstream
+                        .iter()
+                        .take(5)
+                        .map(|&dfid| {
+                            ctrl.doc
+                                .feature(dfid)
+                                .map(|f| format!("#{dfid} {}", f.name))
+                                .unwrap_or_else(|| format!("#{dfid}"))
+                        })
+                        .collect();
+                    let extra = downstream.len().saturating_sub(names.len());
+                    let suffix = if extra > 0 {
+                        format!(" (+{extra} weitere)")
+                    } else {
+                        String::new()
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Auswirkung ({} betroffen): {}{suffix}",
+                            downstream.len(),
+                            names.join(", ")
+                        ))
+                        .small()
+                        .color(tk_dag.accent_primary),
+                    );
+                }
             });
 
         if mutated {

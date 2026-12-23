@@ -8,7 +8,7 @@
 use crate::commands::PendingFeatureCmd;
 use crate::document::{AutosaveStatus, DocumentController};
 use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_STATUS_BG,
+    active_theme_tokens, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
 };
 use crate::ui::{tr, PanelVisibility, UnitSystem, ViewportTool};
 use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
@@ -117,9 +117,10 @@ pub fn draw_status_bar(
     gpu_backend_name: &str,
     mcp_sync_count: u64,
 ) {
+    let tk = active_theme_tokens();
     let status_frame = Frame::NONE
-        .fill(SW_STATUS_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.status_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 3));
 
     egui::TopBottomPanel::bottom("status_bar_v4")

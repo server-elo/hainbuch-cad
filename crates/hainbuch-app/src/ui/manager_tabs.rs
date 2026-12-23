@@ -12,8 +12,8 @@ use crate::ui::feature_manager::{
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, paint_cad_icon, CadIcon};
 use crate::ui::property_manager::{draw_property_manager_contents, PropertyAction};
 use crate::ui::theme::{
-    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
-    SW_SURFACE_WHITE, SW_TAB_ACTIVE_BG,
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
+    SW_TAB_ACTIVE_BG,
 };
 use crate::ui::{LeftManagerTab, PanelVisibility};
 use crate::viewport::{SectionViewManager, SelectionEngine};
@@ -508,11 +508,12 @@ pub fn draw_left_manager_panel(
         panels.show_feature_manager = true;
     }
 
+    let tk = crate::ui::theme::active_theme_tokens();
     // Collapsed slim left rail with `>>` expand toggle & quick-open tab buttons
     if !panels.show_feature_manager {
         let rail_frame = Frame::NONE
-            .fill(SW_PANEL_BG)
-            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .fill(tk.panel_bg)
+            .stroke(Stroke::new(1.0_f32, tk.border))
             .inner_margin(Margin::symmetric(2, 6));
         egui::SidePanel::left("sw_left_manager_collapsed")
             .resizable(false)
@@ -556,8 +557,8 @@ pub fn draw_left_manager_panel(
     }
 
     let panel_frame = Frame::NONE
-        .fill(SW_PANEL_BG)
-        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .fill(tk.panel_bg)
+        .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
     egui::SidePanel::left("sw_left_manager_unified")

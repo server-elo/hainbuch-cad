@@ -1,3 +1,5 @@
+pub mod command_palette;
+pub mod command_registry;
 pub mod dialogs;
 pub mod feature_manager;
 pub mod i18n;
@@ -10,6 +12,7 @@ pub mod task_pane;
 pub mod theme;
 
 pub use i18n::{tr, UiLanguage, UnitSystem};
+pub use theme::ThemeMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonTab {
@@ -78,6 +81,7 @@ pub struct PanelVisibility {
     pub show_3d_pmi: bool,
     pub unit_system: UnitSystem,
     pub ui_lang: UiLanguage,
+    pub theme_mode: ThemeMode,
 }
 
 impl Default for PanelVisibility {
@@ -93,6 +97,7 @@ impl Default for PanelVisibility {
             show_3d_pmi: true,
             unit_system: UnitSystem::Mm,
             ui_lang: UiLanguage::De,
+            theme_mode: ThemeMode::Light,
         }
     }
 }

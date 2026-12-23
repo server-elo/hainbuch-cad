@@ -247,11 +247,14 @@ pub struct PendingFeatureCmd {
     pub preview_heal_report: Option<DeepHealReport>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
+    pub preview_failure_report: Option<hainbuch_core::failure::GeometryFailureReport>,
+    pub preview_elapsed_ms: f64,
     pub hole_pick_stage: Option<HolePickStage>,
     pub hole_hover_world: Option<[f32; 3]>,
     dirty_since: Option<Instant>,
     has_initial_preview: bool,
     rebuild_cache: RebuildCache,
+    async_worker: Option<crate::commands::preview_worker::AsyncPreviewWorker>,
 }
 
 impl PendingFeatureCmd {
@@ -935,11 +938,14 @@ impl PendingFeatureCmd {
             preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
+            preview_failure_report: None,
+            preview_elapsed_ms: 0.0,
             hole_pick_stage,
             hole_hover_world: None,
             dirty_since: None,
             has_initial_preview: false,
             rebuild_cache: RebuildCache::default(),
+            async_worker: None,
         }
     }
 
@@ -989,11 +995,14 @@ impl PendingFeatureCmd {
             preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
+            preview_failure_report: None,
+            preview_elapsed_ms: 0.0,
             hole_pick_stage: None,
             hole_hover_world: None,
             dirty_since: None,
             has_initial_preview: false,
             rebuild_cache: RebuildCache::default(),
+            async_worker: None,
         }
     }
 
@@ -1823,14 +1832,150 @@ impl PendingFeatureCmd {
         self.preview_heal_report = out.last_heal_report;
         if let Some(diag) = out.diagnostics.iter().find(|d| d.feature_id == fid) {
             self.preview_error = Some(diag.message.clone());
+            self.preview_failure_report = diag.failure_report.clone();
             self.preview_mesh = None;
         } else if !out.mesh.positions.is_empty() {
+            self.preview_failure_report = None;
             self.preview_mesh = Some(Arc::new(out.mesh));
             self.preview_revision = self.preview_revision.wrapping_add(1);
         } else {
+            self.preview_failure_report = None;
             self.preview_mesh = None;
         }
         false
+    }
+
+    /// Non-blocking asynchronous 3D feature preview dispatcher for the 60 FPS interactive UI loop.
+    ///
+    /// Fast `O(1)` previews (`RefPlane`, `RefAxis`, `RefPoint`, `Sketch3D`) and input validation
+    /// complete immediately without spawning work, while all OCCT B-Rep rebuilds run on a dedicated
+    /// reusable [`crate::commands::preview_worker::AsyncPreviewWorker`] with latest-wins coalescing
+    /// and instant cancellation. Returns `true` while a debounced or background preview is active.
+    pub fn poll_or_dispatch_async_preview(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+    ) -> bool {
+        // 1. Always check busy BEFORE polling (linearizable with publish-then-clear-busy in worker)
+        //    so a finished job can never slip between `poll_result()` and `is_preview_computing()`.
+        let mut harvested = false;
+        let still_busy = self.is_preview_computing();
+        if let Some(ref worker) = self.async_worker {
+            if let Some(res) = worker.poll_result() {
+                harvested = true;
+                self.preview_elapsed_ms = res.elapsed_ms;
+                self.preview_heal_report = res.heal_report;
+                self.preview_error = res.error;
+                self.preview_failure_report = res.failure_report;
+                if let Some(m) = res.mesh {
+                    self.preview_mesh = Some(m);
+                    self.preview_revision = self.preview_revision.wrapping_add(1);
+                } else if self.preview_error.is_some() {
+                    self.preview_mesh = None;
+                }
+            }
+        }
+
+        if !self.preview_enabled {
+            self.cancel_preview();
+            self.preview_mesh = None;
+            self.preview_plane_frame = None;
+            self.preview_failure_report = None;
+            self.dirty_since = None;
+            return false;
+        }
+
+        if !self.preview_dirty {
+            self.dirty_since = None;
+            return if harvested {
+                self.is_preview_computing()
+            } else {
+                still_busy || self.is_preview_computing()
+            };
+        }
+
+        // 2. Instant O(1) metadata/plane previews & prerequisite validation stay immediate
+        let is_instant = matches!(
+            self.kind,
+            FeatureKind::RefPlane { .. }
+                | FeatureKind::RefAxis { .. }
+                | FeatureKind::RefPoint { .. }
+                | FeatureKind::Sketch3D { .. }
+        ) || matches!(
+            self.hole_pick_stage,
+            Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
+        ) || match &self.kind {
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } => remove_face_ids.is_empty(),
+            FeatureKind::DeleteFace { face_ids, .. } => face_ids.is_empty(),
+            FeatureKind::MoveFace {
+                face_id, offset_mm, ..
+            } => *face_id == 0 || !offset_mm.is_finite() || offset_mm.abs() < 1e-4,
+            FeatureKind::SplitFace { face_id, .. } => *face_id == 0,
+            FeatureKind::ThickenSurface {
+                face_id,
+                thickness_mm,
+                ..
+            } => *face_id == 0 || !thickness_mm.is_finite() || *thickness_mm <= 1e-4,
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            } => boundary_3d.len() < 3 || !thickness_mm.is_finite() || *thickness_mm <= 1e-4,
+            FeatureKind::SheetMetal { part } => {
+                hainbuch_core::sheet_metal::validate_sheet_metal_part(part).is_err()
+            }
+            _ => false,
+        };
+        if is_instant {
+            self.cancel_preview();
+            return self.update_preview_if_needed(doc, resolved_planes, solid, existing_mesh);
+        }
+
+        // 3. 60ms debounce during continuous slider/gizmo drag after first preview
+        if self.has_initial_preview {
+            let now = Instant::now();
+            match self.dirty_since {
+                None => {
+                    self.dirty_since = Some(now);
+                    return true;
+                }
+                Some(t0) if now.duration_since(t0) < PREVIEW_DEBOUNCE => {
+                    return true;
+                }
+                Some(_) => {}
+            }
+        }
+
+        self.preview_dirty = false;
+        self.dirty_since = None;
+        self.has_initial_preview = true;
+        self.preview_plane_frame = None;
+
+        // 4. Dispatch non-blocking OCCT rebuild to reusable background worker (cancels any superseded preview!)
+        let worker = self
+            .async_worker
+            .get_or_insert_with(crate::commands::preview_worker::AsyncPreviewWorker::new);
+        let _ = worker.submit(doc.clone(), self.name.clone(), self.kind.clone());
+        true
+    }
+
+    /// Cancels any active or queued background preview job immediately (< 1 us).
+    pub fn cancel_preview(&mut self) {
+        if let Some(ref mut worker) = self.async_worker {
+            worker.cancel_current();
+        }
+        self.preview_dirty = false;
+        self.dirty_since = None;
+    }
+
+    /// Returns `true` while an asynchronous OCCT preview rebuild is currently running.
+    pub fn is_preview_computing(&self) -> bool {
+        self.async_worker
+            .as_ref()
+            .is_some_and(crate::commands::preview_worker::AsyncPreviewWorker::is_busy)
     }
 
     /// Validates strict face / parameter prerequisites before committing to the document.

@@ -8,29 +8,32 @@ use crate::document::{
     inspect_pdm_for_file, inspect_pdm_for_optional_file, BackgroundResult, BackgroundWorker,
     DocumentController, LiveSyncBridge,
 };
+use crate::ui::command_palette::{draw_command_palette, CommandPaletteState};
+use crate::ui::command_registry::{CommandTarget, PanelToggleTarget};
 use crate::ui::dialogs::{draw_dialogs, DialogAction, MassPropsDialogState, MeasurePick};
 use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
 use crate::ui::manager_tabs::{
     draw_left_manager_panel, ConfigManagerAction, ConfigManagerState, DimXpertAction, DimXpertState,
 };
 use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction, SketchPlaneTarget};
-use crate::ui::ribbon::{draw_command_ribbon, RibbonAction};
+use crate::ui::ribbon::{draw_command_ribbon, RibbonAction, RibbonContext};
 use crate::ui::status_bar::draw_status_bar;
 use crate::ui::task_pane::{draw_task_pane, TaskPaneAction, TaskPaneState};
 use crate::ui::theme::{
-    apply_hainbuch_theme, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
+    active_theme_tokens, apply_hainbuch_theme, apply_hainbuch_theme_mode, ThemeMode, CAD_AMBER,
+    CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
 };
 use crate::ui::{CenterMode, LeftManagerTab, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
     build_cosmetic_thread_rings, build_selection_breadcrumbs, draw_drag_gizmo,
     draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs, draw_triad_gizmo,
-    draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,
-    pick_sketch_plane_target, plane_target_of, project_world_to_viewport, resolve_pbr_params,
-    BreadcrumbAction, CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec,
-    GestureCommand, HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState,
-    OrbitCamera, PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine,
-    SelectionFilter, SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState,
-    STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    draw_view_cube, draw_viewport_error_callout, effective_viewport_planes, pick_marquee,
+    pick_mesh_bvh, pick_ref_planes_all, pick_sketch_plane_target, plane_target_of,
+    project_world_to_viewport, resolve_pbr_params, BreadcrumbAction, CadGpuResources,
+    CadViewportCallback, DisplayMode, DragGizmoSpec, GestureCommand, HeadsUpAction, HeadsUpState,
+    MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera, PlaneRenderItem, PlaneTarget,
+    SectionViewManager, SelectionEngine, SelectionFilter, SketchPlaneHover, StandardView,
+    TriadGizmoSpec, ViewportErrorCallout, VisualDiffState,
 };
 use crate::workspaces::assembly::AssemblyUiAction;
 use crate::workspaces::calculix_lab::CalculixLabAction;
@@ -110,6 +113,8 @@ pub struct HainbuchCadApp {
     show_library_modal: bool,
     show_view_popup: bool,
     show_shortcuts_modal: bool,
+    command_palette: CommandPaletteState,
+    applied_theme_mode: ThemeMode,
     show_about_modal: bool,
     show_recovery_prompt: bool,
     show_unsaved_close_confirm: bool,
@@ -385,6 +390,8 @@ impl HainbuchCadApp {
             show_library_modal: false,
             show_view_popup: false,
             show_shortcuts_modal: false,
+            command_palette: CommandPaletteState::default(),
+            applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
             show_recovery_prompt: autosave::has_recovery_autosave(),
             show_unsaved_close_confirm: false,
@@ -479,6 +486,8 @@ impl HainbuchCadApp {
             show_library_modal: false,
             show_view_popup: false,
             show_shortcuts_modal: false,
+            command_palette: CommandPaletteState::default(),
+            applied_theme_mode: ThemeMode::Light,
             show_about_modal: false,
             show_recovery_prompt: false,
             show_unsaved_close_confirm: false,
@@ -3035,6 +3044,13 @@ impl HainbuchCadApp {
                 }
             }
             RibbonAction::OpenShortcutsDialog => self.show_shortcuts_modal = true,
+            RibbonAction::OpenCommandPalette => self.command_palette.toggle(),
+            RibbonAction::SetThemeMode(mode) => {
+                self.panels.theme_mode = mode;
+                apply_hainbuch_theme_mode(ctx, mode);
+                self.applied_theme_mode = mode;
+                self.status_toast = format!("Designmodus: {}", mode.label_de());
+            }
             RibbonAction::OpenAboutDialog => self.show_about_modal = true,
             RibbonAction::Undo => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
@@ -3108,16 +3124,16 @@ impl HainbuchCadApp {
             self.bvh = MeshBvh::build(&display_mesh, display_rev);
         }
 
-        // Update live Ghost Preview mesh OR cached RefPlane preview with 60ms debounce + incremental cache
+        // Update live Ghost Preview asynchronously on background worker (never blocks 60 FPS UI!)
         if let Some(ref mut cmd) = self.pending_cmd {
-            let debounce_pending = cmd.update_preview_if_needed(
+            let async_active = cmd.poll_or_dispatch_async_preview(
                 &self.ctrl.doc,
                 &self.ctrl.resolved_planes,
                 self.ctrl.solid.as_ref(),
                 Some(&self.ctrl.mesh),
             );
-            if debounce_pending {
-                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            if async_active {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
         }
 
@@ -3126,17 +3142,18 @@ impl HainbuchCadApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
 
-                // Bright clean Hainbuch CAD light-gray-to-white studio vertical gradient backdrop
+                // Theme-aware studio vertical gradient backdrop (Light / Dark / High Contrast)
+                let tk_vp = active_theme_tokens();
                 let mut bg = egui::Mesh::default();
                 let top_col = Color32::from_rgb(
-                    STUDIO_BG_TOP[0],
-                    STUDIO_BG_TOP[1],
-                    STUDIO_BG_TOP[2],
+                    tk_vp.viewport_bg_top[0],
+                    tk_vp.viewport_bg_top[1],
+                    tk_vp.viewport_bg_top[2],
                 );
                 let bot_col = Color32::from_rgb(
-                    STUDIO_BG_BOTTOM[0],
-                    STUDIO_BG_BOTTOM[1],
-                    STUDIO_BG_BOTTOM[2],
+                    tk_vp.viewport_bg_bottom[0],
+                    tk_vp.viewport_bg_bottom[1],
+                    tk_vp.viewport_bg_bottom[2],
                 );
                 bg.colored_vertex(rect.left_top(), top_col);
                 bg.colored_vertex(rect.right_top(), top_col);
@@ -4651,6 +4668,103 @@ impl HainbuchCadApp {
                                     },
                                 )
                             }),
+                        FeatureKind::Fillet {
+                            edge_ids,
+                            radius_mm,
+                            ..
+                        } => self
+                            .edge_handle_anchor_and_axis(edge_ids.first().copied())
+                            .map(|(base_world, axis_world)| {
+                                (
+                                    4u8,
+                                    DragGizmoSpec {
+                                        base_world,
+                                        axis_world,
+                                        value_mm: *radius_mm,
+                                        label: format!(
+                                            "Radius: {}",
+                                            gizmo_unit.format_length(*radius_mm)
+                                        ),
+                                        color: HAINBUCH_RED,
+                                    },
+                                )
+                            }),
+                        FeatureKind::Chamfer {
+                            edge_ids,
+                            distance_mm,
+                            ..
+                        } => self
+                            .edge_handle_anchor_and_axis(edge_ids.first().copied())
+                            .map(|(base_world, axis_world)| {
+                                (
+                                    5u8,
+                                    DragGizmoSpec {
+                                        base_world,
+                                        axis_world,
+                                        value_mm: *distance_mm,
+                                        label: format!(
+                                            "Fase: {}",
+                                            gizmo_unit.format_length(*distance_mm)
+                                        ),
+                                        color: CAD_AMBER,
+                                    },
+                                )
+                            }),
+                        FeatureKind::AsymmetricChamfer {
+                            edge_ids,
+                            dist1_mm,
+                            ..
+                        } => self
+                            .edge_handle_anchor_and_axis(edge_ids.first().copied())
+                            .map(|(base_world, axis_world)| {
+                                (
+                                    6u8,
+                                    DragGizmoSpec {
+                                        base_world,
+                                        axis_world,
+                                        value_mm: *dist1_mm,
+                                        label: format!(
+                                            "Fase D1: {}",
+                                            gizmo_unit.format_length(*dist1_mm)
+                                        ),
+                                        color: CAD_AMBER,
+                                    },
+                                )
+                            }),
+                        FeatureKind::Shell {
+                            remove_face_ids,
+                            thickness_mm,
+                            ..
+                        } => remove_face_ids.first().and_then(|&rfid| {
+                            self.ctrl
+                                .mesh
+                                .faces
+                                .iter()
+                                .find(|f| f.id == rfid)
+                                .map(|fm| {
+                                    (
+                                        7u8,
+                                        DragGizmoSpec {
+                                            base_world: Vec3::new(
+                                                fm.centroid[0],
+                                                fm.centroid[1],
+                                                fm.centroid[2],
+                                            ),
+                                            axis_world: Vec3::new(
+                                                -fm.normal[0],
+                                                -fm.normal[1],
+                                                -fm.normal[2],
+                                            ),
+                                            value_mm: *thickness_mm,
+                                            label: format!(
+                                                "Wandstaerke: {}",
+                                                gizmo_unit.format_length(*thickness_mm)
+                                            ),
+                                            color: CAD_BLUE,
+                                        },
+                                    )
+                                })
+                        }),
                         _ => None,
                     }
                 } else if self.section.enabled
@@ -4737,11 +4851,189 @@ impl HainbuchCadApp {
                                     }
                                 }
                             }
+                            4 => {
+                                if let Some(ref mut cmd) = self.pending_cmd {
+                                    if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
+                                        *radius_mm =
+                                            ((*radius_mm + delta_mm) * 10.0).round() * 0.1;
+                                        *radius_mm = radius_mm.clamp(0.1, 250.0);
+                                        cmd.preview_dirty = true;
+                                    }
+                                }
+                            }
+                            5 => {
+                                if let Some(ref mut cmd) = self.pending_cmd {
+                                    if let FeatureKind::Chamfer { distance_mm, .. } = &mut cmd.kind
+                                    {
+                                        *distance_mm =
+                                            ((*distance_mm + delta_mm) * 10.0).round() * 0.1;
+                                        *distance_mm = distance_mm.clamp(0.1, 250.0);
+                                        cmd.preview_dirty = true;
+                                    }
+                                }
+                            }
+                            6 => {
+                                if let Some(ref mut cmd) = self.pending_cmd {
+                                    if let FeatureKind::AsymmetricChamfer { dist1_mm, .. } =
+                                        &mut cmd.kind
+                                    {
+                                        *dist1_mm = ((*dist1_mm + delta_mm) * 10.0).round() * 0.1;
+                                        *dist1_mm = dist1_mm.clamp(0.1, 250.0);
+                                        cmd.preview_dirty = true;
+                                    }
+                                }
+                            }
+                            7 => {
+                                if let Some(ref mut cmd) = self.pending_cmd {
+                                    if let FeatureKind::Shell { thickness_mm, .. } = &mut cmd.kind {
+                                        *thickness_mm =
+                                            ((*thickness_mm + delta_mm) * 10.0).round() * 0.1;
+                                        *thickness_mm = thickness_mm.clamp(0.2, 250.0);
+                                        cmd.preview_dirty = true;
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
                 } else if !picking_plane_mode && self.tool == ViewportTool::Select {
-                    // Direct-3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
+                    // Async 3D preview computing pill with instant 1-click Cancel (non-blocking 60 FPS UI)
+                let preview_busy = self
+                    .pending_cmd
+                    .as_ref()
+                    .is_some_and(PendingFeatureCmd::is_preview_computing);
+                if preview_busy {
+                    let mut cancel_preview_clicked = false;
+                    egui::Area::new(egui::Id::new("async_preview_busy_pill"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(rect.center().x - 115.0, rect.top() + 44.0))
+                        .constrain_to(rect)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::new()
+                                .fill(tk_vp.info_bg)
+                                .stroke(Stroke::new(1.2_f32, tk_vp.accent_info))
+                                .corner_radius(5.0)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new("3D-Vorschau rechnet...")
+                                                .small()
+                                                .strong()
+                                                .color(tk_vp.text_primary),
+                                        );
+                                        if ui.small_button("Abbrechen").clicked() {
+                                            cancel_preview_clicked = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if cancel_preview_clicked {
+                        if let Some(ref mut cmd) = self.pending_cmd {
+                            cmd.cancel_preview();
+                        }
+                        self.status_toast = "3D-Vorschau abgebrochen".into();
+                    }
+                }
+
+                // Visual 3D On-Canvas Error Recovery Callout (anchored directly to failing edge/face)
+                let active_callout: Option<(
+                    Option<FeatureId>,
+                    hainbuch_core::failure::GeometryFit,
+                    ViewportErrorCallout,
+                )> = if let Some(ref cmd) = self.pending_cmd {
+                    cmd.preview_failure_report.as_ref().and_then(|rep| {
+                        let fit = rep.fit?;
+                        let anchor = self.anchor_for_geometry_fit(&fit)?;
+                        let repair_button_label = fit.suggested_repair_value().map(|v| {
+                            format!("Uebernehmen ({v:.2} {})", fit.measure.unit())
+                        });
+                        Some((
+                            None,
+                            fit,
+                            ViewportErrorCallout {
+                                anchor_world: anchor,
+                                title: format!("Geometrie-Grenze: {}", rep.code.call),
+                                detail: fit.format_bound_de(),
+                                repair_button_label,
+                            },
+                        ))
+                    })
+                } else if let Some(sel_fid) = self.tree_state.selected_feature {
+                    self.ctrl
+                        .diagnostics
+                        .iter()
+                        .find(|d| d.feature_id == sel_fid && d.failure_report.is_some())
+                        .and_then(|d| {
+                            let rep = d.failure_report.as_ref()?;
+                            let fit = rep.fit?;
+                            let anchor = self.anchor_for_geometry_fit(&fit)?;
+                            let repair_button_label = fit.suggested_repair_value().map(|v| {
+                                format!("Uebernehmen ({v:.2} {})", fit.measure.unit())
+                            });
+                            Some((
+                                Some(sel_fid),
+                                fit,
+                                ViewportErrorCallout {
+                                    anchor_world: anchor,
+                                    title: format!("Feature #{sel_fid}: Geometrie-Grenze"),
+                                    detail: fit.format_bound_de(),
+                                    repair_button_label,
+                                },
+                            ))
+                        })
+                } else {
+                    None
+                };
+                if let Some((target_fid_opt, fit, callout)) = active_callout {
+                    if draw_viewport_error_callout(
+                        ui,
+                        rect,
+                        view_proj,
+                        &callout,
+                        "cad_3d_error_callout_v19",
+                    ) {
+                        if let Some(target_fid) = target_fid_opt {
+                            let cmd = hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                                feature_id: target_fid,
+                                fit,
+                            };
+                            match self.ctrl.apply_domain_command(
+                                &cmd,
+                                &hainbuch_core::command_engine::CommandExecutionOptions::default(),
+                            ) {
+                                Ok(receipt) => {
+                                    self.status_toast =
+                                        format!("On-Canvas repariert: {}", receipt.command_summary);
+                                }
+                                Err(err) => {
+                                    self.status_toast = format!("Reparatur fehlgeschlagen: {err}");
+                                }
+                            }
+                        } else if let Some(ref mut cmd) = self.pending_cmd {
+                            if let Some(v) = fit.suggested_repair_value() {
+                                match &mut cmd.kind {
+                                    FeatureKind::Fillet { radius_mm, .. } => *radius_mm = v,
+                                    FeatureKind::Chamfer { distance_mm, .. } => *distance_mm = v,
+                                    FeatureKind::AsymmetricChamfer { dist1_mm, dist2_mm, .. } => {
+                                        *dist1_mm = v;
+                                        *dist2_mm = v;
+                                    }
+                                    FeatureKind::Shell { thickness_mm, .. } => *thickness_mm = v,
+                                    _ => {}
+                                }
+                                cmd.preview_dirty = true;
+                                self.status_toast = format!(
+                                    "Vorschau-Wert angepasst: {v:.2} {}",
+                                    fit.measure.unit()
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Direct-3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
                     let triad_target: Option<(u8, Option<FeatureId>, TriadGizmoSpec)> =
                         if let Some(ref cmd) = self.pending_cmd {
                             if let FeatureKind::RefPoint { position } = cmd.kind {
@@ -6156,8 +6448,113 @@ impl HainbuchCadApp {
         }
     }
 
+    fn edge_handle_anchor_and_axis(&self, edge_id: Option<u32>) -> Option<(Vec3, Vec3)> {
+        let eid = edge_id?;
+        let edge = self.ctrl.mesh.edges.iter().find(|e| e.id == eid)?;
+        let mid = Vec3::new(edge.midpoint[0], edge.midpoint[1], edge.midpoint[2]);
+        let mc = Vec3::new(
+            ((self.ctrl.mass_props.bbox_min[0] + self.ctrl.mass_props.bbox_max[0]) * 0.5) as f32,
+            ((self.ctrl.mass_props.bbox_min[1] + self.ctrl.mass_props.bbox_max[1]) * 0.5) as f32,
+            ((self.ctrl.mass_props.bbox_min[2] + self.ctrl.mass_props.bbox_max[2]) * 0.5) as f32,
+        );
+        let dir = (mid - mc).normalize_or_zero();
+        let axis = if dir.length_squared() > 0.25 {
+            dir
+        } else {
+            Vec3::Y
+        };
+        Some((mid, axis))
+    }
+
+    fn anchor_for_geometry_fit(&self, fit: &hainbuch_core::failure::GeometryFit) -> Option<Vec3> {
+        let eid = fit.entity_id.filter(|&id| id > 0)?;
+        if matches!(
+            fit.measure,
+            hainbuch_core::failure::FitMeasure::Radius
+                | hainbuch_core::failure::FitMeasure::ChamferDistance
+        ) {
+            self.ctrl
+                .mesh
+                .edges
+                .iter()
+                .find(|e| e.id == eid)
+                .map(|e| Vec3::new(e.midpoint[0], e.midpoint[1], e.midpoint[2]))
+        } else {
+            self.ctrl
+                .mesh
+                .faces
+                .iter()
+                .find(|f| f.id == eid)
+                .map(|f| Vec3::new(f.centroid[0], f.centroid[1], f.centroid[2]))
+        }
+    }
+
+    fn execute_command_target(&mut self, ctx: &egui::Context, target: CommandTarget) {
+        match target {
+            CommandTarget::Ribbon(act) => self.handle_ribbon_action(ctx, act),
+            CommandTarget::SwitchCenter(mode) => {
+                self.center_mode = mode;
+                self.ribbon_tab = match mode {
+                    CenterMode::Viewport3D => RibbonTab::Features,
+                    CenterMode::Sketch2D => RibbonTab::Sketch,
+                    CenterMode::Assembly => RibbonTab::Assembly,
+                    CenterMode::Drawing => RibbonTab::Drawing,
+                    CenterMode::Parameters
+                    | CenterMode::Fem
+                    | CenterMode::Metrology
+                    | CenterMode::CalculixLab
+                    | CenterMode::OpenFoamLab
+                    | CenterMode::Optimize
+                    | CenterMode::Cam => RibbonTab::Engineering,
+                };
+            }
+            CommandTarget::SetTheme(mode) => {
+                self.panels.theme_mode = mode;
+                apply_hainbuch_theme_mode(ctx, mode);
+                self.applied_theme_mode = mode;
+                self.status_toast = format!("Designmodus: {}", mode.label_de());
+            }
+            CommandTarget::ToggleUnits => {
+                self.panels.unit_system = match self.panels.unit_system {
+                    crate::ui::UnitSystem::Mm => crate::ui::UnitSystem::Inch,
+                    crate::ui::UnitSystem::Inch => crate::ui::UnitSystem::Mm,
+                };
+                crate::ui::i18n::set_active_unit_system(self.panels.unit_system);
+                self.status_toast = format!("Einheitensystem: {:?}", self.panels.unit_system);
+            }
+            CommandTarget::ToggleLanguage => {
+                self.panels.ui_lang = match self.panels.ui_lang {
+                    crate::ui::UiLanguage::De => crate::ui::UiLanguage::En,
+                    crate::ui::UiLanguage::En => crate::ui::UiLanguage::De,
+                };
+                crate::ui::i18n::set_active_language(self.panels.ui_lang);
+            }
+            CommandTarget::TogglePanel(t) => match t {
+                PanelToggleTarget::FeatureManager => self.panels.toggle_feature_manager(),
+                PanelToggleTarget::PropertyManager => self.panels.toggle_property_manager(),
+                PanelToggleTarget::TaskPane => {
+                    self.panels.show_task_pane = !self.panels.show_task_pane;
+                }
+                PanelToggleTarget::ShowAll => self.panels.show_all(),
+                PanelToggleTarget::Toggle3dPmi => {
+                    self.panels.show_3d_pmi = !self.panels.show_3d_pmi;
+                }
+                PanelToggleTarget::ToggleMouseGestures => {
+                    self.panels.mouse_gestures_enabled = !self.panels.mouse_gestures_enabled;
+                }
+            },
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        // Global Ctrl+K / Cmd+K opens/toggles Command Palette from anywhere in the app
+        let open_palette_pressed =
+            ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::K));
+        if open_palette_pressed {
+            self.command_palette.toggle();
+            return;
+        }
+        if self.command_palette.open || ctx.wants_keyboard_input() {
             return;
         }
         let mut do_undo = false;
@@ -6645,7 +7042,29 @@ impl eframe::App for HainbuchCadApp {
             }
         }
 
+        if self.panels.theme_mode != self.applied_theme_mode {
+            apply_hainbuch_theme_mode(ctx, self.panels.theme_mode);
+            self.applied_theme_mode = self.panels.theme_mode;
+        }
+
         self.handle_shortcuts(ctx);
+
+        // Global Ctrl+K Command Palette modal
+        if self.command_palette.open {
+            let rctx = RibbonContext::from_document_state(
+                &self.ctrl,
+                self.center_mode,
+                self.active_sketch_id,
+                self.selected_plane,
+                &self.selection,
+                self.pending_cmd.is_some(),
+            );
+            if let Some(cmd_target) =
+                draw_command_palette(ctx, &mut self.command_palette, &rctx, self.panels.ui_lang)
+            {
+                self.execute_command_target(ctx, cmd_target);
+            }
+        }
 
         // 1. Top Hainbuch CAD Menu Bar + CommandManager Ribbon
         let was_in_sketch2d = self.center_mode == CenterMode::Sketch2D;
@@ -8774,5 +9193,90 @@ mod tests {
             hainbuch_core::MaterialKind::AlloySteel42CrMo4
         );
         assert!((app.ctrl.mass_grams - mass_before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn v19_ui_ux_command_registry_theme_async_preview_and_on_canvas_anchors() {
+        use crate::ui::command_registry::{search_commands, COMMAND_CATALOG};
+        use crate::ui::theme::{active_theme_mode, ThemeMode, ThemeTokens};
+        use hainbuch_core::failure::{FitBound, FitMeasure, GeometryFit};
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+
+        // 1. Unified Command Registry executes Dark & HighContrast theme changes cleanly
+        let rctx = RibbonContext::from_document_state(
+            &app.ctrl,
+            app.center_mode,
+            app.active_sketch_id,
+            app.selected_plane,
+            &app.selection,
+            false,
+        );
+        let dark_matches = search_commands("dunkel", crate::ui::UiLanguage::De, &rctx, &[], &[]);
+        assert!(!dark_matches.is_empty());
+        let dark_entry = &COMMAND_CATALOG[dark_matches[0].index];
+        assert_eq!(dark_entry.id, "ui.theme_dark");
+        app.execute_command_target(&ctx, (dark_entry.build_target)());
+        assert_eq!(app.panels.theme_mode, ThemeMode::Dark);
+        assert_eq!(active_theme_mode(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::HighContrast.css_attr(), "high-contrast");
+        assert!(ThemeTokens::for_mode(ThemeMode::Dark).wcag_text_contrast_ratio() >= 10.0);
+        // Restore Light mode for subsequent tests
+        app.execute_command_target(&ctx, CommandTarget::SetTheme(ThemeMode::Light));
+        assert_eq!(active_theme_mode(), ThemeMode::Light);
+
+        // 2. On-Canvas 3D handle anchors & 3D error callout anchors resolve on real B-Rep geometry
+        let first_edge = app.ctrl.mesh.edges[0].id;
+        let first_face = app.ctrl.mesh.faces[0].id;
+        let (anchor, axis) = app
+            .edge_handle_anchor_and_axis(Some(first_edge))
+            .expect("edge handle anchor must resolve on real flange");
+        assert!(anchor.is_finite() && axis.length() > 0.9);
+        let edge_fit =
+            GeometryFit::closed(3.5, FitMeasure::Radius, FitBound::AtMost, Some(first_edge));
+        let face_fit = GeometryFit::closed(
+            2.0,
+            FitMeasure::WallThickness,
+            FitBound::AtMost,
+            Some(first_face),
+        );
+        assert!(app.anchor_for_geometry_fit(&edge_fit).is_some());
+        assert!(app.anchor_for_geometry_fit(&face_fit).is_some());
+
+        // 3. Async cancellable 3D preview pipeline completes cleanly off the UI thread
+        let mut cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[first_edge],
+            &[],
+            Some(&app.ctrl.mesh),
+        );
+        let started = cmd.poll_or_dispatch_async_preview(
+            &app.ctrl.doc,
+            &app.ctrl.resolved_planes,
+            app.ctrl.solid.as_ref(),
+            Some(&app.ctrl.mesh),
+        );
+        assert!(started, "async OCCT preview must dispatch cleanly");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while std::time::Instant::now() < deadline {
+            let busy = cmd.poll_or_dispatch_async_preview(
+                &app.ctrl.doc,
+                &app.ctrl.resolved_planes,
+                app.ctrl.solid.as_ref(),
+                Some(&app.ctrl.mesh),
+            );
+            if !busy && (cmd.preview_mesh.is_some() || cmd.preview_error.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            cmd.preview_mesh.is_some() || cmd.preview_error.is_some(),
+            "async preview must deliver either a mesh or a structured diagnostic"
+        );
+        cmd.cancel_preview();
+        assert!(!cmd.is_preview_computing());
     }
 }

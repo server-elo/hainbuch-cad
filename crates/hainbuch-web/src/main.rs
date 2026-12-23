@@ -4373,6 +4373,11 @@ mod tests {
         let html = String::from_utf8(html_resp.body).expect("utf-8 html");
         assert!(html.contains("renderFailureReportCard"));
         assert!(html.contains("repair_feature_geometry_fit"));
+        assert!(html.contains(r#"html[data-theme="dark"]"#));
+        assert!(html.contains(r#"html[data-theme="high-contrast"]"#));
+        assert!(html.contains("btn-cmd-palette"));
+        assert!(html.contains("btn-theme-toggle"));
+        assert!(html.contains("WEB_COMMAND_CATALOG"));
 
         // 2. Upload a PartDocument with an oversized Fillet -> verify structured failure_report in /api/doc
         let mut doc = PartDocument::empty("WebFitRepairPart");

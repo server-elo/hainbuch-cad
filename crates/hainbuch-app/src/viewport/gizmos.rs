@@ -373,37 +373,233 @@ pub fn draw_drag_gizmo(
         ui.ctx().data_mut(|d| d.remove::<f64>(raw_state_id));
     }
 
-    // Crisp idle readout pill next to handle
+    // Crisp interactive On-Canvas readout pill next to handle:
+    // Clicking the pill opens an inline numeric editor directly on the 3D canvas (Enter applies, Esc cancels).
+    let tk = crate::ui::theme::active_theme_tokens();
+    let edit_open_id = Id::new((id_salt, "on_canvas_edit_open"));
+    let edit_buf_id = Id::new((id_salt, "on_canvas_edit_buf"));
+    let mut is_editing = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(edit_open_id))
+        .unwrap_or(false);
+
     let galley = painter.layout_no_wrap(
         spec.label.clone(),
         FontId::proportional(10.8),
-        Color32::from_rgb(22, 34, 52),
+        tk.text_primary,
     );
     let pad = Vec2::new(6.0, 2.5);
     let sz = galley.size() + pad * 2.0;
     let lx = (handle_px.x + 14.0).clamp(
         viewport_rect.left() + 8.0,
-        (viewport_rect.right() - sz.x - 8.0).max(viewport_rect.left() + 8.0),
+        (viewport_rect.right() - sz.x.max(115.0) - 8.0).max(viewport_rect.left() + 8.0),
     );
     let ly = (handle_px.y - sz.y * 0.5).clamp(
         viewport_rect.top() + 8.0,
-        (viewport_rect.bottom() - sz.y - 8.0).max(viewport_rect.top() + 8.0),
+        (viewport_rect.bottom() - sz.y.max(26.0) - 8.0).max(viewport_rect.top() + 8.0),
     );
+
+    if is_editing {
+        let unit = crate::ui::i18n::active_unit_system();
+        let mut buf = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(edit_buf_id))
+            .unwrap_or_else(|| format!("{:.2}", unit.display_from_mm(spec.value_mm)));
+        let mut committed_delta: Option<f64> = None;
+
+        egui::Area::new(Id::new((id_salt, "on_canvas_inline_area")))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(lx, ly - 3.0))
+            .constrain_to(viewport_rect)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(tk.surface_bg)
+                    .stroke(Stroke::new(1.5_f32, shaft_col))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(5, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut buf)
+                                    .desired_width(64.0)
+                                    .font(FontId::monospace(11.5)),
+                            );
+                            if !te.has_focus() {
+                                te.request_focus();
+                            }
+                            ui.label(
+                                egui::RichText::new(unit.length_suffix())
+                                    .small()
+                                    .color(tk.text_muted),
+                            );
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if enter || ui.small_button("OK").clicked() {
+                                if let Some(new_mm) = parse_on_canvas_value_mm(&buf, unit) {
+                                    let d = new_mm - spec.value_mm;
+                                    if d.is_finite() && d.abs() > 1e-9 {
+                                        committed_delta = Some(d);
+                                    }
+                                }
+                                is_editing = false;
+                            } else if esc {
+                                is_editing = false;
+                            }
+                        });
+                    });
+            });
+
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(edit_open_id, is_editing);
+            d.insert_temp(edit_buf_id, buf);
+        });
+        return committed_delta;
+    }
+
     let pill = Rect::from_min_size(Pos2::new(lx, ly), sz);
-    painter.rect_filled(
-        pill,
-        4.0,
-        Color32::from_rgba_unmultiplied(255, 252, 244, 242),
-    );
+    let pill_resp = egui::Area::new(Id::new((id_salt, "on_canvas_pill_hit")))
+        .order(egui::Order::Middle)
+        .fixed_pos(pill.min)
+        .constrain_to(viewport_rect)
+        .show(ui.ctx(), |ui| {
+            let (_, r) = ui.allocate_exact_size(sz, Sense::click());
+            r
+        })
+        .inner;
+    if pill_resp.clicked() {
+        let unit = crate::ui::i18n::active_unit_system();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(edit_open_id, true);
+            d.insert_temp(
+                edit_buf_id,
+                format!("{:.2}", unit.display_from_mm(spec.value_mm)),
+            );
+        });
+    }
+    let pill_bg = if pill_resp.hovered() {
+        tk.hover_bg
+    } else {
+        tk.surface_bg
+    };
+    painter.rect_filled(pill, 4.0, pill_bg);
     painter.rect_stroke(
         pill,
         4.0_f32,
-        Stroke::new(1.2_f32, shaft_col),
+        Stroke::new(
+            if pill_resp.hovered() {
+                1.6_f32
+            } else {
+                1.2_f32
+            },
+            shaft_col,
+        ),
         egui::StrokeKind::Inside,
     );
-    painter.galley(pill.min + pad, galley, Color32::from_rgb(22, 34, 52));
+    painter.galley(pill.min + pad, galley, tk.text_primary);
+    let _ = pill_resp.on_hover_text("Klicken fuer direkte On-Canvas-Zahleneingabe");
 
     None
+}
+
+/// Parses an On-Canvas typed numeric value (supporting both `.` and German `,` decimal separators)
+/// and converts it from the active display [`UnitSystem`] back into millimeters.
+pub fn parse_on_canvas_value_mm(raw: &str, unit: crate::ui::UnitSystem) -> Option<f64> {
+    let cleaned = raw.trim().replace(',', ".");
+    let parsed: f64 = cleaned.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let mm = unit.to_mm(parsed);
+    mm.is_finite().then_some(mm)
+}
+
+/// Visual 3D On-Canvas error callout anchored directly to a failing B-Rep edge or face.
+#[derive(Debug, Clone)]
+pub struct ViewportErrorCallout {
+    pub anchor_world: Vec3,
+    pub title: String,
+    pub detail: String,
+    pub repair_button_label: Option<String>,
+}
+
+/// Renders a 3D leader line + interactive On-Canvas error recovery callout in `viewport_rect`.
+/// Returns `true` if the user clicked the 1-click On-Canvas repair button.
+pub fn draw_viewport_error_callout(
+    ui: &mut egui::Ui,
+    viewport_rect: Rect,
+    view_proj: Mat4,
+    callout: &ViewportErrorCallout,
+    id_salt: &str,
+) -> bool {
+    let vw = viewport_rect.width().max(1.0);
+    let vh = viewport_rect.height().max(1.0);
+    let Some(anchor_rel) = project_world_to_viewport(view_proj, callout.anchor_world, vw, vh)
+    else {
+        return false;
+    };
+    let anchor_px = Pos2::new(
+        viewport_rect.left() + anchor_rel.x,
+        viewport_rect.top() + anchor_rel.y,
+    );
+    if !viewport_rect.expand(40.0).contains(anchor_px) {
+        return false;
+    }
+
+    let tk = crate::ui::theme::active_theme_tokens();
+    let card_w = 235.0_f32;
+    let card_h = 68.0_f32;
+    let card_x = (anchor_px.x + 28.0).clamp(
+        viewport_rect.left() + 10.0,
+        (viewport_rect.right() - card_w - 10.0).max(viewport_rect.left() + 10.0),
+    );
+    let card_y = (anchor_px.y - card_h - 14.0).clamp(
+        viewport_rect.top() + 44.0,
+        (viewport_rect.bottom() - card_h - 12.0).max(viewport_rect.top() + 44.0),
+    );
+    let card_pos = Pos2::new(card_x, card_y);
+
+    let painter = ui.painter_at(viewport_rect);
+    painter.circle_filled(anchor_px, 5.5, tk.accent_primary);
+    painter.circle_stroke(anchor_px, 8.5, Stroke::new(1.5_f32, tk.accent_primary));
+    painter.line_segment(
+        [anchor_px, Pos2::new(card_pos.x, card_pos.y + card_h * 0.5)],
+        Stroke::new(1.5_f32, tk.accent_primary),
+    );
+
+    let mut repair_clicked = false;
+    egui::Area::new(Id::new(id_salt))
+        .order(egui::Order::Foreground)
+        .fixed_pos(card_pos)
+        .constrain_to(viewport_rect)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(tk.error_bg)
+                .stroke(Stroke::new(1.4_f32, tk.accent_primary))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_max_width(card_w);
+                    ui.colored_label(
+                        tk.accent_primary,
+                        egui::RichText::new(&callout.title).small().strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(&callout.detail)
+                            .small()
+                            .color(tk.text_primary),
+                    );
+                    if let Some(ref btn_lbl) = callout.repair_button_label {
+                        if ui
+                            .small_button(egui::RichText::new(btn_lbl).strong())
+                            .clicked()
+                        {
+                            repair_clicked = true;
+                        }
+                    }
+                });
+        });
+
+    repair_clicked
 }
 
 // ================================================================================================
@@ -906,5 +1102,20 @@ mod tests {
                 "{name} arrow screen length should stay clamped in [42, 66] px, got {len}"
             );
         }
+    }
+
+    #[test]
+    fn parse_on_canvas_value_mm_supports_metric_inch_and_german_comma() {
+        use crate::ui::UnitSystem;
+
+        assert_eq!(parse_on_canvas_value_mm("12.5", UnitSystem::Mm), Some(12.5));
+        assert_eq!(
+            parse_on_canvas_value_mm(" 12,75 ", UnitSystem::Mm),
+            Some(12.75)
+        );
+        let inch_mm = parse_on_canvas_value_mm("1,0", UnitSystem::Inch).expect("1 inch in mm");
+        assert!((inch_mm - 25.4).abs() < 1e-9);
+        assert_eq!(parse_on_canvas_value_mm("NaN", UnitSystem::Mm), None);
+        assert_eq!(parse_on_canvas_value_mm("abc", UnitSystem::Mm), None);
     }
 }

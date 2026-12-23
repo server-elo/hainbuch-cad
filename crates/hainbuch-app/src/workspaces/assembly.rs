@@ -10,7 +10,7 @@ use crate::ui::theme::{
 };
 use crate::viewport::{
     build_culled_lod_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
-    InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    InstancingStats, OrbitCamera,
 };
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::{Mat4, Vec3};
@@ -2316,13 +2316,18 @@ fn draw_assembly_3d_preview(
         }
     }
 
-    // Clean Hainbuch CAD studio backdrop gradient behind the wgpu 3D assembly pass
+    // Clean Hainbuch CAD studio backdrop gradient behind the wgpu 3D assembly pass (theme-aware)
+    let tk_asm = crate::ui::theme::active_theme_tokens();
     let mut bg = egui::Mesh::default();
-    let top_col = Color32::from_rgb(STUDIO_BG_TOP[0], STUDIO_BG_TOP[1], STUDIO_BG_TOP[2]);
+    let top_col = Color32::from_rgb(
+        tk_asm.viewport_bg_top[0],
+        tk_asm.viewport_bg_top[1],
+        tk_asm.viewport_bg_top[2],
+    );
     let bot_col = Color32::from_rgb(
-        STUDIO_BG_BOTTOM[0],
-        STUDIO_BG_BOTTOM[1],
-        STUDIO_BG_BOTTOM[2],
+        tk_asm.viewport_bg_bottom[0],
+        tk_asm.viewport_bg_bottom[1],
+        tk_asm.viewport_bg_bottom[2],
     );
     bg.colored_vertex(rect.left_top(), top_col);
     bg.colored_vertex(rect.right_top(), top_col);
