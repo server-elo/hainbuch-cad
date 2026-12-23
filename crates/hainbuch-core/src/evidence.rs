@@ -688,12 +688,21 @@ impl EngineeringEvidenceGraph {
         let changed_refs: Vec<&str> = changed_roots.iter().map(String::as_str).collect();
         let invalidated_ids = self.invalidate_nodes(&changed_refs);
 
-        // Update root input nodes to Valid with fresh hashes
+        // Update root input nodes to Valid with fresh hashes (unless geometry is stale due to
+        // blocked cyclic/invalid parameter bindings, in which case NODE_GEOMETRY stays Stale).
         for (id, hash, desc) in &root_specs {
-            self.nodes.insert(
-                (*id).to_string(),
-                make_root_node(id, hash, &roots.geometry, desc),
-            );
+            let mut rec = make_root_node(id, hash, &roots.geometry, desc);
+            if *id == NODE_GEOMETRY && build.geometry_stale {
+                rec.status = EvidenceStatus::Stale;
+                rec.verdict = VerificationVerdict::NotVerified;
+                rec.solver_verdict = VerificationVerdict::NotVerified;
+                rec.summary_de = format!(
+                    "Geometrie veraltet: {} Feature(s) wegen DAG-Zyklus oder ungültiger Parameterbindung blockiert ({:?}).",
+                    build.blocked_feature_ids.len(),
+                    build.blocked_feature_ids
+                );
+            }
+            self.nodes.insert((*id).to_string(), rec);
         }
 
         let mut reused_ids = Vec::new();
@@ -836,6 +845,13 @@ impl EngineeringEvidenceGraph {
             let mut limiting = Vec::new();
             let mut verdicts = Vec::new();
             let mut min_validation = ValidationLevel::PhysicallyValidated;
+            if build.geometry_stale {
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(format!(
+                    "{NODE_GEOMETRY}: Parametrische Geometrie veraltet ({} blockierte(s) Feature(s) wegen Zyklus oder ungültiger Parameterbindung)",
+                    build.blocked_feature_ids.len()
+                ));
+            }
             for aid in &analysis_ids {
                 if let Some(n) = self.nodes.get(*aid) {
                     verdicts.push(n.verdict);

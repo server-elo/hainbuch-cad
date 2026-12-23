@@ -4892,7 +4892,7 @@ DN140_Big,140,24,Aluminum6061
             .unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 36);
 
-        // 1. cad_get_state exposes live OCCT/RSS memory_telemetry
+        // 1. cad_get_state exposes live OCCT/RSS memory_telemetry + occt_mutex + stale-geometry state
         let (r_st, p_st) = call_json(&mut srv, 2, "cad_get_state", json!({}));
         assert_eq!(r_st["result"]["isError"], false);
         assert!(
@@ -4901,6 +4901,14 @@ DN140_Big,140,24,Aluminum6061
                 .unwrap()
                 > 0
         );
+        assert!(
+            p_st["memory_telemetry"]["occt_mutex"]["acquisitions"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(p_st["geometry_stale"], false);
+        assert!(p_st["blocked_feature_ids"].as_array().unwrap().is_empty());
 
         // 2. cad_inspect_topology exposes persistent tnp_key per face + split_ancestry
         let (r_top, p_top) = call_json(&mut srv, 3, "cad_inspect_topology", json!({}));

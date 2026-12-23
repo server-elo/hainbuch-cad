@@ -154,6 +154,8 @@
 #include <gp_Vec.hxx>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -187,10 +189,39 @@ static constexpr double MAX_CAD_DIM = 1e6;
 // internal static/global cache races in OCCT 7.6–7.9 when invoked concurrently from
 // parallel Rust test threads or concurrent HTTP workers.
 static std::recursive_mutex g_occt_kernel_mutex;
+static std::atomic<uint64_t> g_occt_mutex_acquisitions{0};
+static std::atomic<uint64_t> g_occt_mutex_contended{0};
+static std::atomic<uint64_t> g_occt_mutex_wait_ns{0};
+static std::atomic<uint64_t> g_occt_mutex_max_wait_ns{0};
+
+struct OcctScopedLock {
+    std::recursive_mutex& m;
+    explicit OcctScopedLock(std::recursive_mutex& mtx) : m(mtx) {
+        g_occt_mutex_acquisitions.fetch_add(1, std::memory_order_relaxed);
+        if (!m.try_lock()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            m.lock();
+            const uint64_t wait_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count());
+            g_occt_mutex_contended.fetch_add(1, std::memory_order_relaxed);
+            g_occt_mutex_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+            uint64_t prev = g_occt_mutex_max_wait_ns.load(std::memory_order_relaxed);
+            while (wait_ns > prev &&
+                   !g_occt_mutex_max_wait_ns.compare_exchange_weak(
+                       prev, wait_ns, std::memory_order_relaxed)) {
+            }
+        }
+    }
+    ~OcctScopedLock() { m.unlock(); }
+    OcctScopedLock(const OcctScopedLock&) = delete;
+    OcctScopedLock& operator=(const OcctScopedLock&) = delete;
+};
 
 ShapeHandle::~ShapeHandle() {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         shape.Nullify();
     } catch (...) {
     }
@@ -198,7 +229,7 @@ ShapeHandle::~ShapeHandle() {
 
 ShapeBatchBuilder::~ShapeBatchBuilder() {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         shapes.Clear();
     } catch (...) {
     }
@@ -206,7 +237,7 @@ ShapeBatchBuilder::~ShapeBatchBuilder() {
 
 AssemblyStepBuilder::~AssemblyStepBuilder() {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         parts.clear();
     } catch (...) {
     }
@@ -525,7 +556,7 @@ static void attach_loft_history(
 std::unique_ptr<ShapeHandle> make_box(
     double dx, double dy, double dz,
     double ox, double oy, double oz) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (!is_valid_pos(dx) || !is_valid_pos(dy) || !is_valid_pos(dz) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz)) {
         throw std::runtime_error("E_INVALID_INPUT|Box dimensions must be finite and positive");
@@ -565,7 +596,7 @@ std::unique_ptr<ShapeHandle> make_cylinder(
     double radius, double height,
     double ox, double oy, double oz,
     double ax, double ay, double az) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (!is_valid_pos(radius) || !is_valid_pos(height) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
         !is_valid_dir(ax, ay, az)) {
@@ -623,7 +654,7 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
     rust::Slice<const double> pts_xy,
     double depth,
     bool symmetric) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Polygon requires at least 3 2D points");
     }
@@ -688,7 +719,7 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     double cx, double cy, double radius,
     double depth,
     bool symmetric) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     gp_Vec u_vec, v_vec, n_vec;
     if (!is_valid_pos(radius) || !std::isfinite(depth) || std::abs(depth) <= 1e-6 ||
         std::abs(depth) > MAX_CAD_DIM || !is_valid_coord(cx) || !is_valid_coord(cy) ||
@@ -741,7 +772,7 @@ std::unique_ptr<ShapeHandle> make_extrude_ellipse_on_frame(
     double rot_rad,
     double height,
     bool symmetric) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     gp_Vec u_vec, v_vec, n_vec;
     if (!is_valid_pos(rx, 1e-3) || !is_valid_pos(ry, 1e-3) ||
         !std::isfinite(height) || std::abs(height) < 1e-4 || std::abs(height) > MAX_CAD_DIM ||
@@ -816,7 +847,7 @@ std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
     rust::Slice<const double> flat_xy,
     double height,
     bool symmetric) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (flat_xy.size() < 6 || (flat_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Closed B-Spline requires at least 3 2D points");
     }
@@ -965,7 +996,7 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
     rust::Slice<const double> seg_coords,
     double depth,
     bool symmetric) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     size_t n_seg = seg_types.size();
     if (n_seg == 0 || seg_coords.size() != n_seg * 6) {
         throw std::runtime_error("E_INVALID_INPUT|Invalid wire segment array for analytical extrusion");
@@ -1077,7 +1108,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     double ax_ox, double ax_oy, double ax_oz,
     double ax_dx, double ax_dy, double ax_dz,
     double angle_deg) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Revolve profile requires at least 3 2D points");
     }
@@ -1498,15 +1529,27 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
     Handle(BRepTools_History) fix_hist;
     std::unique_ptr<ShapeHandle> finalized = finalize_solid(raw_shape, op_name, &fix_hist);
 
-    // Validate every TopAbs_SOLID individually: reject negatively-oriented (sv < 0) or
-    // degenerate sliver solids (< 1e-5 mm^3) and compute exact pre-unify total volume.
+    // Scale-aware sliver volume floor: 1e-5 mm^3 for standard/macro parts, tightened proportionally
+    // for valid micro-components (< 10 mm^3) while still rejecting negative or degenerate slivers.
+    double min_solid_vol_mm3 = 1e-5;
+    if (src_a != nullptr && !src_a->IsNull()) {
+        GProp_GProps ap;
+        BRepGProp::VolumeProperties(*src_a, ap);
+        double va = std::abs(ap.Mass());
+        if (std::isfinite(va) && va > 0.0 && va < 10.0) {
+            min_solid_vol_mm3 = std::max(1e-12, std::min(1e-5, va * 1e-4));
+        }
+    }
+
+    // Validate every TopAbs_SOLID individually: reject negatively-oriented (sv <= 0) or
+    // degenerate sliver solids (< min_solid_vol_mm3) and compute exact pre-unify total volume.
     double pre_total_vol = 0.0;
     int pre_solids = 0;
     for (TopExp_Explorer exp(finalized->shape, TopAbs_SOLID); exp.More(); exp.Next()) {
         GProp_GProps sprops;
         BRepGProp::VolumeProperties(exp.Current(), sprops);
         const double sv = sprops.Mass();
-        if (!std::isfinite(sv) || sv < 1e-5) {
+        if (!std::isfinite(sv) || sv < min_solid_vol_mm3) {
             throw std::runtime_error(
                 std::string("E_ZERO_VOLUME|") + op_name +
                 ": Ergebnis enthaelt einen negativ orientierten oder degenerierten Sliver (< 1e-5 mm^3)");
@@ -1514,7 +1557,7 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
         pre_total_vol += sv;
         pre_solids++;
     }
-    if (pre_solids == 0 || !std::isfinite(pre_total_vol) || pre_total_vol < 1e-5) {
+    if (pre_solids == 0 || !std::isfinite(pre_total_vol) || pre_total_vol < min_solid_vol_mm3) {
         throw std::runtime_error(
             std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
     }
@@ -1537,7 +1580,7 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
             GProp_GProps sprops;
             BRepGProp::VolumeProperties(exp.Current(), sprops);
             const double sv = sprops.Mass();
-            if (!std::isfinite(sv) || sv < 1e-5) {
+            if (!std::isfinite(sv) || sv < min_solid_vol_mm3) {
                 throw std::runtime_error(
                     std::string("E_ZERO_VOLUME|") + op_name +
                     ": Ergebnis enthaelt einen negativ orientierten oder degenerierten Sliver (< 1e-5 mm^3)");
@@ -1545,7 +1588,7 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
             post_total_vol += sv;
             post_solids++;
         }
-        if (post_solids == 0 || !std::isfinite(post_total_vol) || post_total_vol < 1e-5) {
+        if (post_solids == 0 || !std::isfinite(post_total_vol) || post_total_vol < min_solid_vol_mm3) {
             throw std::runtime_error(
                 std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
         }
@@ -1610,9 +1653,236 @@ static bool run_single_boolean_nondestructive(
     return true;
 }
 
+struct FaceMatchGeomCpp {
+    gp_Pnt centroid;
+    double area = 0.0;
+    GeomAbs_SurfaceType stype = GeomAbs_OtherSurface;
+    gp_Vec normal = gp_Vec(0.0, 0.0, 0.0);
+    bool has_normal = false;
+    double mean_curvature = 0.0;
+    bool has_curvature = false;
+    bool valid = false;
+};
+
+static FaceMatchGeomCpp extract_face_match_geom(const TopoDS_Face& face) {
+    FaceMatchGeomCpp g;
+    try {
+        GProp_GProps gp;
+        BRepGProp::SurfaceProperties(face, gp);
+        g.centroid = gp.CentreOfMass();
+        g.area = std::abs(gp.Mass());
+        if (!std::isfinite(g.area) || g.area <= 1e-12 ||
+            !std::isfinite(g.centroid.X()) ||
+            !std::isfinite(g.centroid.Y()) ||
+            !std::isfinite(g.centroid.Z())) {
+            return g;
+        }
+        BRepAdaptor_Surface surf(face, Standard_False);
+        g.stype = surf.GetType();
+        double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+        BRepTools::UVBounds(face, umin, umax, vmin, vmax);
+        if (std::isfinite(umin) && std::isfinite(umax) &&
+            std::isfinite(vmin) && std::isfinite(vmax)) {
+            const double um = 0.5 * (umin + umax);
+            const double vm = 0.5 * (vmin + vmax);
+            if (g.stype == GeomAbs_Plane) {
+                gp_Dir d = planar_face_outward_normal(face, surf);
+                g.normal = gp_Vec(d.X(), d.Y(), d.Z());
+                g.has_normal = true;
+                g.mean_curvature = 0.0;
+                g.has_curvature = true;
+            } else {
+                BRepLProp_SLProps props(surf, um, vm, 2, 1e-6);
+                if (props.IsNormalDefined()) {
+                    gp_Dir nd = props.Normal();
+                    if (face.Orientation() == TopAbs_REVERSED) {
+                        nd.Reverse();
+                    }
+                    g.normal = gp_Vec(nd.X(), nd.Y(), nd.Z());
+                    g.has_normal = true;
+                }
+                if (props.IsCurvatureDefined()) {
+                    double hm = props.MeanCurvature();
+                    if (face.Orientation() == TopAbs_REVERSED) {
+                        hm = -hm;
+                    }
+                    if (std::isfinite(hm)) {
+                        g.mean_curvature = hm;
+                        g.has_curvature = true;
+                    }
+                }
+            }
+        }
+        g.valid = true;
+    } catch (const Standard_Failure&) {
+        g.valid = false;
+    } catch (...) {
+        g.valid = false;
+    }
+    return g;
+}
+
+struct StrictFaceMatchResultCpp {
+    // matched_cur_index[k] = 1-based index into cur_geoms (or 0 if unmatched/ambiguous)
+    std::vector<int> matched_cur_index;
+    std::vector<bool> is_ambiguous;
+    uint32_t matched_count = 0;
+    uint32_t ambiguous_count = 0;
+    uint32_t unmatched_count = 0;
+};
+
+// Strict global 1:1 face matcher for ShapeFix_Shape history bridging:
+// - Enforces exact surface-type equality (never allows cross-type matching via soft penalty).
+// - Enforces hard acceptance gates on centroid distance, relative area delta, normal alignment,
+//   and mean curvature consistency.
+// - Rejects ambiguous matches whenever two candidate faces compete within the tie band
+//   (both row-wise for one source face and column-wise for one target face).
+static StrictFaceMatchResultCpp match_healed_faces_strict(
+    const std::vector<FaceMatchGeomCpp>& src_geoms,
+    const std::vector<FaceMatchGeomCpp>& cur_geoms,
+    const std::vector<bool>& cur_already_claimed,
+    double char_scale_mm) {
+    StrictFaceMatchResultCpp out;
+    const size_t n_src = src_geoms.size();
+    const size_t n_cur = cur_geoms.size();
+    out.matched_cur_index.assign(n_src, 0);
+    out.is_ambiguous.assign(n_src, false);
+
+    const double max_centroid_dist = std::clamp(0.005 * std::max(char_scale_mm, 1e-3), 0.01, 0.50);
+    constexpr double MAX_REL_AREA = 0.05;
+    constexpr double MIN_NORMAL_DOT = 0.995;
+    constexpr double MAX_REL_CURV = 0.15;
+    constexpr double AMBIGUITY_RATIO = 2.0;
+    constexpr double AMBIGUITY_MARGIN = 0.15;
+
+    struct CandPair {
+        size_t src_idx;
+        int cur_idx; // 1-based
+        double score;
+    };
+
+    std::vector<CandPair> row_winners;
+    row_winners.reserve(n_src);
+
+    for (size_t i = 0; i < n_src; ++i) {
+        const auto& sg = src_geoms[i];
+        if (!sg.valid) {
+            out.unmatched_count += 1;
+            continue;
+        }
+        std::vector<CandPair> row_cands;
+        for (size_t j = 1; j < n_cur; ++j) {
+            if (j < cur_already_claimed.size() && cur_already_claimed[j]) {
+                continue;
+            }
+            const auto& cg = cur_geoms[j];
+            if (!cg.valid) {
+                continue;
+            }
+            // Hard Gate 1: exact surface type equality (no soft penalty fallback!).
+            if (sg.stype != cg.stype) {
+                continue;
+            }
+            // Hard Gate 2: centroid distance within tight scale-aware acceptance radius.
+            const double d_c = sg.centroid.Distance(cg.centroid);
+            if (!std::isfinite(d_c) || d_c > max_centroid_dist) {
+                continue;
+            }
+            // Hard Gate 3: relative area difference <= 5%.
+            const double area_denom = std::max(1e-9, std::max(sg.area, cg.area));
+            const double rel_a = std::abs(sg.area - cg.area) / area_denom;
+            if (!std::isfinite(rel_a) || rel_a > MAX_REL_AREA) {
+                continue;
+            }
+            // Hard Gate 4: surface normal alignment (dot >= 0.995, ~5.7 deg).
+            double normal_term = 0.0;
+            if (sg.has_normal != cg.has_normal) {
+                continue;
+            }
+            if (sg.has_normal && cg.has_normal) {
+                const double dot_n = sg.normal.Dot(cg.normal);
+                if (!std::isfinite(dot_n) || dot_n < MIN_NORMAL_DOT) {
+                    continue;
+                }
+                normal_term = (1.0 - std::min(1.0, dot_n)) / (1.0 - MIN_NORMAL_DOT);
+            }
+            // Hard Gate 5: mean curvature consistency for curved faces.
+            double curv_term = 0.0;
+            if (sg.has_curvature && cg.has_curvature) {
+                const double h_scale = std::max(std::abs(sg.mean_curvature), std::abs(cg.mean_curvature));
+                if (h_scale > 1e-6) {
+                    const double rel_h = std::abs(sg.mean_curvature - cg.mean_curvature) / h_scale;
+                    if (!std::isfinite(rel_h) || rel_h > MAX_REL_CURV) {
+                        continue;
+                    }
+                    curv_term = rel_h / MAX_REL_CURV;
+                }
+            }
+            const double score =
+                (d_c / max_centroid_dist) + (rel_a / MAX_REL_AREA) + normal_term + curv_term;
+            if (std::isfinite(score)) {
+                row_cands.push_back(CandPair{i, static_cast<int>(j), score});
+            }
+        }
+
+        if (row_cands.empty()) {
+            out.unmatched_count += 1;
+            continue;
+        }
+        std::sort(row_cands.begin(), row_cands.end(), [](const CandPair& a, const CandPair& b) {
+            return a.score < b.score;
+        });
+        // Row-wise ambiguity rejection: if a second candidate is nearly as good, do NOT guess!
+        if (row_cands.size() >= 2 &&
+            row_cands[1].score <= row_cands[0].score * AMBIGUITY_RATIO + AMBIGUITY_MARGIN) {
+            out.is_ambiguous[i] = true;
+            out.ambiguous_count += 1;
+            continue;
+        }
+        row_winners.push_back(row_cands[0]);
+    }
+
+    // Column-wise conflict & global 1:1 assignment:
+    // Group row winners by target `cur_idx` so two nearly-identical source faces competing for the
+    // same healed target face are rejected as ambiguous instead of arbitrarily awarding the first.
+    std::vector<std::vector<CandPair>> by_cur(n_cur);
+    for (const auto& w : row_winners) {
+        if (w.cur_idx >= 1 && static_cast<size_t>(w.cur_idx) < n_cur) {
+            by_cur[static_cast<size_t>(w.cur_idx)].push_back(w);
+        }
+    }
+    for (size_t j = 1; j < n_cur; ++j) {
+        auto& contenders = by_cur[j];
+        if (contenders.empty()) {
+            continue;
+        }
+        std::sort(contenders.begin(), contenders.end(), [](const CandPair& a, const CandPair& b) {
+            return a.score < b.score;
+        });
+        if (contenders.size() >= 2 &&
+            contenders[1].score <= contenders[0].score * AMBIGUITY_RATIO + AMBIGUITY_MARGIN) {
+            for (const auto& c : contenders) {
+                out.is_ambiguous[c.src_idx] = true;
+                out.ambiguous_count += 1;
+            }
+            continue;
+        }
+        // Unique clear winner gets the 1:1 assignment; non-winning contenders remain unmatched.
+        out.matched_cur_index[contenders[0].src_idx] = contenders[0].cur_idx;
+        out.matched_count += 1;
+        for (size_t k = 1; k < contenders.size(); ++k) {
+            out.unmatched_count += 1;
+        }
+    }
+
+    return out;
+}
+
 static TopoDS_Shape heal_copy_recording_history(
     const TopoDS_Shape& orig,
-    Handle(BRepTools_History)& io_pre_hist) {
+    Handle(BRepTools_History)& io_pre_hist,
+    uint32_t* out_ambiguous_faces = nullptr,
+    uint32_t* out_unmatched_faces = nullptr) {
     if (orig.IsNull()) {
         return orig;
     }
@@ -1635,7 +1905,9 @@ static TopoDS_Shape heal_copy_recording_history(
         }
     }
 
-    // Bridge any intermediate face replaced by ShapeFix_Shape outside Context()->History().
+    // Bridge any intermediate face replaced by ShapeFix_Shape outside Context()->History()
+    // using strict global 1:1 matching with hard geometric thresholds & ambiguity rejection.
+    // Unmatched or ambiguous faces are explicitly recorded as Removed (never force-assigned!).
     TopTools_IndexedMapOfShape orig_faces, cur_faces;
     TopExp::MapShapes(orig, TopAbs_FACE, orig_faces);
     TopExp::MapShapes(cur, TopAbs_FACE, cur_faces);
@@ -1662,58 +1934,8 @@ static TopoDS_Shape heal_copy_recording_history(
             }
         }
 
-        struct CurFaceGeom {
-            gp_Pnt centroid;
-            double area = 0.0;
-            GeomAbs_SurfaceType stype = GeomAbs_OtherSurface;
-        };
-        std::vector<CurFaceGeom> cur_geom;
-        bool built_cur_geom = false;
-        auto ensure_cur_geom = [&]() {
-            if (built_cur_geom) return;
-            built_cur_geom = true;
-            cur_geom.resize(static_cast<size_t>(cur_faces.Extent()) + 1);
-            for (int j = 1; j <= cur_faces.Extent(); ++j) {
-                const TopoDS_Face& cf = TopoDS::Face(cur_faces(j));
-                GProp_GProps gp;
-                BRepGProp::SurfaceProperties(cf, gp);
-                cur_geom[static_cast<size_t>(j)].centroid = gp.CentreOfMass();
-                cur_geom[static_cast<size_t>(j)].area = std::abs(gp.Mass());
-                cur_geom[static_cast<size_t>(j)].stype =
-                    BRepAdaptor_Surface(cf, Standard_False).GetType();
-            }
-        };
-
-        auto find_best_cur_face = [&](const TopoDS_Face& target_f) -> int {
-            ensure_cur_geom();
-            GProp_GProps gp;
-            BRepGProp::SurfaceProperties(target_f, gp);
-            gp_Pnt tc = gp.CentreOfMass();
-            double ta = std::abs(gp.Mass());
-            GeomAbs_SurfaceType ts = BRepAdaptor_Surface(target_f, Standard_False).GetType();
-            int best_j = 0;
-            double best_score = std::numeric_limits<double>::infinity();
-            for (int j = 1; j <= cur_faces.Extent(); ++j) {
-                if (claimed_cur[static_cast<size_t>(j)]) {
-                    continue;
-                }
-                const auto& cg = cur_geom[static_cast<size_t>(j)];
-                double d_c = tc.Distance(cg.centroid);
-                double rel_a = std::abs(ta - cg.area) / std::max(1e-6, std::max(ta, cg.area));
-                double penalty = (ts == cg.stype) ? 0.0 : 50.0;
-                double score = d_c + 10.0 * rel_a + penalty;
-                if (score < best_score) {
-                    best_score = score;
-                    best_j = j;
-                }
-            }
-            if (best_j >= 1) {
-                claimed_cur[static_cast<size_t>(best_j)] = true;
-            }
-            return best_j;
-        };
-
-        Handle(BRepTools_History) bridge_hist;
+        // Collect all dangling source/intermediate faces that disappeared from `cur_faces`.
+        std::vector<TopoDS_Shape> missing_targets;
         for (int i = 1; i <= orig_faces.Extent(); ++i) {
             const TopoDS_Shape& of = orig_faces(i);
             if (local_hist->IsRemoved(of)) {
@@ -1724,26 +1946,63 @@ static TopoDS_Shape heal_copy_recording_history(
                 for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
                     if (it.Value().ShapeType() == TopAbs_FACE &&
                         cur_faces.FindIndex(it.Value()) == 0) {
-                        int bj = find_best_cur_face(TopoDS::Face(it.Value()));
-                        if (bj >= 1) {
-                            if (bridge_hist.IsNull()) {
-                                bridge_hist = new BRepTools_History();
-                            }
-                            bridge_hist->ReplaceModified(it.Value(), cur_faces(bj));
-                        }
+                        missing_targets.push_back(it.Value());
                     }
                 }
             } else if (cur_faces.FindIndex(of) == 0) {
-                int bj = find_best_cur_face(TopoDS::Face(of));
-                if (bj >= 1) {
-                    if (bridge_hist.IsNull()) {
-                        bridge_hist = new BRepTools_History();
-                    }
-                    bridge_hist->ReplaceModified(of, cur_faces(bj));
-                }
+                missing_targets.push_back(of);
             }
         }
-        if (!bridge_hist.IsNull()) {
+
+        if (!missing_targets.empty()) {
+            Bnd_Box bb;
+            BRepBndLib::Add(orig, bb, Standard_False);
+            double char_scale_mm = 10.0;
+            if (!bb.IsVoid()) {
+                double xmin = 0.0, ymin = 0.0, zmin = 0.0, xmax = 0.0, ymax = 0.0, zmax = 0.0;
+                bb.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+                const double dx = xmax - xmin;
+                const double dy = ymax - ymin;
+                const double dz = zmax - zmin;
+                const double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (std::isfinite(diag) && diag > 1e-6) {
+                    char_scale_mm = diag;
+                }
+            }
+
+            std::vector<FaceMatchGeomCpp> src_geoms;
+            src_geoms.reserve(missing_targets.size());
+            for (const auto& mt : missing_targets) {
+                src_geoms.push_back(extract_face_match_geom(TopoDS::Face(mt)));
+            }
+            std::vector<FaceMatchGeomCpp> cur_geoms(static_cast<size_t>(cur_faces.Extent()) + 1);
+            for (int j = 1; j <= cur_faces.Extent(); ++j) {
+                if (!claimed_cur[static_cast<size_t>(j)]) {
+                    cur_geoms[static_cast<size_t>(j)] =
+                        extract_face_match_geom(TopoDS::Face(cur_faces(j)));
+                }
+            }
+
+            StrictFaceMatchResultCpp match = match_healed_faces_strict(
+                src_geoms, cur_geoms, claimed_cur, char_scale_mm);
+            if (out_ambiguous_faces != nullptr) {
+                *out_ambiguous_faces += match.ambiguous_count;
+            }
+            if (out_unmatched_faces != nullptr) {
+                *out_unmatched_faces += match.unmatched_count;
+            }
+
+            Handle(BRepTools_History) bridge_hist = new BRepTools_History();
+            for (size_t k = 0; k < missing_targets.size(); ++k) {
+                const int bj = match.matched_cur_index[k];
+                if (bj >= 1 && bj <= cur_faces.Extent()) {
+                    bridge_hist->ReplaceModified(missing_targets[k], cur_faces(bj));
+                } else {
+                    // Explicitly mark unverified/ambiguous/deleted face as Removed in history
+                    // so downstream TNP never inherits a fabricated identity.
+                    bridge_hist->Remove(missing_targets[k]);
+                }
+            }
             local_hist->Merge(bridge_hist);
         }
     }
@@ -1756,6 +2015,134 @@ static TopoDS_Shape heal_copy_recording_history(
     return cur;
 }
 
+struct GeometryTolerancePolicyCpp {
+    double model_scale_mm = 1.0;
+    double min_edge_length_mm = 1.0;
+    double max_existing_tol_mm = 1e-7;
+    double min_gap_guard_mm = 0.0;
+    double max_allowed_fuzzy_mm = 1e-5;
+    double stage_fuzzies[3] = {1e-7, 1e-6, 1e-5};
+};
+
+static void accumulate_shape_tolerance_metrics(
+    const TopoDS_Shape& shape,
+    Bnd_Box& io_bbox,
+    double& io_min_edge_len,
+    double& io_max_existing_tol) {
+    if (shape.IsNull()) {
+        return;
+    }
+    BRepBndLib::Add(shape, io_bbox, Standard_False);
+    TopTools_IndexedMapOfShape vertices, edges, faces;
+    TopExp::MapShapes(shape, TopAbs_VERTEX, vertices);
+    TopExp::MapShapes(shape, TopAbs_EDGE, edges);
+    TopExp::MapShapes(shape, TopAbs_FACE, faces);
+
+    for (int i = 1; i <= vertices.Extent(); ++i) {
+        double t = BRep_Tool::Tolerance(TopoDS::Vertex(vertices(i)));
+        if (std::isfinite(t) && t > io_max_existing_tol) {
+            io_max_existing_tol = t;
+        }
+    }
+    for (int i = 1; i <= edges.Extent(); ++i) {
+        const TopoDS_Edge& e = TopoDS::Edge(edges(i));
+        double t = BRep_Tool::Tolerance(e);
+        if (std::isfinite(t) && t > io_max_existing_tol) {
+            io_max_existing_tol = t;
+        }
+        if (BRep_Tool::Degenerated(e)) {
+            continue;
+        }
+        GProp_GProps ep;
+        BRepGProp::LinearProperties(e, ep);
+        double elen = std::abs(ep.Mass());
+        if (std::isfinite(elen) && elen > 1e-9 && elen < io_min_edge_len) {
+            io_min_edge_len = elen;
+        }
+    }
+    for (int i = 1; i <= faces.Extent(); ++i) {
+        double t = BRep_Tool::Tolerance(TopoDS::Face(faces(i)));
+        if (std::isfinite(t) && t > io_max_existing_tol) {
+            io_max_existing_tol = t;
+        }
+    }
+}
+
+static GeometryTolerancePolicyCpp compute_geometry_tolerance_policy(
+    const TopoDS_Shape& a,
+    const TopoDS_Shape* b_single,
+    const TopTools_ListOfShape* b_list) {
+    GeometryTolerancePolicyCpp pol;
+    Bnd_Box bb;
+    double min_edge = std::numeric_limits<double>::infinity();
+    double max_tol = 1e-7;
+
+    accumulate_shape_tolerance_metrics(a, bb, min_edge, max_tol);
+    if (b_single != nullptr && !b_single->IsNull()) {
+        accumulate_shape_tolerance_metrics(*b_single, bb, min_edge, max_tol);
+    }
+    if (b_list != nullptr) {
+        for (TopTools_ListOfShape::Iterator it(*b_list); it.More(); it.Next()) {
+            accumulate_shape_tolerance_metrics(it.Value(), bb, min_edge, max_tol);
+        }
+    }
+
+    double scale = 1.0;
+    if (!bb.IsVoid()) {
+        double xmin = 0.0, ymin = 0.0, zmin = 0.0, xmax = 0.0, ymax = 0.0, zmax = 0.0;
+        bb.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+        double diag = std::sqrt(
+            (xmax - xmin) * (xmax - xmin) +
+            (ymax - ymin) * (ymax - ymin) +
+            (zmax - zmin) * (zmax - zmin));
+        if (std::isfinite(diag) && diag > 1e-9) {
+            scale = diag;
+        }
+    }
+    if (!std::isfinite(min_edge)) {
+        min_edge = scale;
+    }
+
+    // Detect microscopic non-zero inter-shape separation gaps (e.g. 0.2 um = 2e-4 mm)
+    // so fuzzy recovery can NEVER collapse a deliberate micro-clearance gap!
+    double min_gap_guard = 0.0;
+    if (b_single != nullptr && !b_single->IsNull() && !a.IsNull()) {
+        try {
+            BRepExtrema_DistShapeShape dist(a, *b_single);
+            if (dist.IsDone() && dist.NbSolution() > 0) {
+                const double d = dist.Value();
+                if (std::isfinite(d) && d > 1e-9 && d < 1e-2) {
+                    min_gap_guard = d;
+                }
+            }
+        } catch (const Standard_Failure&) {
+        }
+    }
+
+    const double feature_cap = std::max(1e-8, 0.25 * min_edge);
+    const double scale_cap = std::clamp(scale * 1e-6, 1e-8, 5e-4);
+    const double existing_cap = std::min(5e-4, std::max(scale_cap, max_tol * 2.0));
+    double max_allowed = std::min(feature_cap, existing_cap);
+    if (min_gap_guard > 0.0) {
+        max_allowed = std::min(max_allowed, 0.25 * min_gap_guard);
+    }
+    max_allowed = std::max(1e-8, max_allowed);
+
+    const double stage1 = std::min(max_allowed, std::max(1e-7, std::min(max_tol, 1e-5)));
+    const double stage2 = std::min(max_allowed, std::max(stage1 * 5.0, max_allowed * 0.25));
+    const double stage3 = max_allowed;
+
+    pol.model_scale_mm = scale;
+    pol.min_edge_length_mm = min_edge;
+    pol.max_existing_tol_mm = max_tol;
+    pol.min_gap_guard_mm = min_gap_guard;
+    pol.max_allowed_fuzzy_mm = max_allowed;
+    pol.stage_fuzzies[0] = stage1;
+    pol.stage_fuzzies[1] = stage2;
+    pol.stage_fuzzies[2] = stage3;
+    return pol;
+}
+
 template <typename Op>
 static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     const TopoDS_Shape& a,
@@ -1765,9 +2152,15 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
         throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
     }
 
+    const GeometryTolerancePolicyCpp policy = compute_geometry_tolerance_policy(a, &b, nullptr);
+
     auto try_stage = [&](const TopoDS_Shape& lhs,
                          const TopoDS_Shape& rhs,
                          double fuzzy,
+                         uint32_t stage_idx,
+                         bool healed,
+                         uint32_t heal_ambig,
+                         uint32_t heal_unmatched,
                          const TopoDS_Shape* orig_a = nullptr,
                          const TopoDS_Shape* orig_b = nullptr,
                          const Handle(BRepTools_History)& pre_hist = Handle(BRepTools_History)())
@@ -1797,19 +2190,36 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
             }
             hist = composed;
         }
-        return finalize_boolean_result(
+        auto res = finalize_boolean_result(
             op.Shape(),
             op_name,
             (orig_a != nullptr) ? orig_a : &lhs,
             (orig_b != nullptr) ? orig_b : &rhs,
             hist);
+        res->boolean_recovery.used_boolean = true;
+        res->boolean_recovery.stage_used = stage_idx;
+        res->boolean_recovery.healing_applied = healed;
+        res->boolean_recovery.fuzzy_used_mm = fuzzy;
+        res->boolean_recovery.max_allowed_fuzzy_mm = policy.max_allowed_fuzzy_mm;
+        res->boolean_recovery.min_edge_length_mm = policy.min_edge_length_mm;
+        res->boolean_recovery.model_scale_mm = policy.model_scale_mm;
+        res->boolean_recovery.max_existing_tol_mm = policy.max_existing_tol_mm;
+        res->boolean_recovery.min_gap_guard_mm = policy.min_gap_guard_mm;
+        res->boolean_recovery.healing_ambiguous_faces = heal_ambig;
+        res->boolean_recovery.healing_unmatched_faces = heal_unmatched;
+        return res;
     };
 
     std::string last_error;
-    const double fuzzies[3] = {1e-5, 1e-4, 5e-4};
-    for (double fuzzy : fuzzies) {
+    double prev_fuzzy = -1.0;
+    for (uint32_t si = 0; si < 3; ++si) {
+        const double fuzzy = policy.stage_fuzzies[si];
+        if (prev_fuzzy > 0.0 && std::abs(fuzzy - prev_fuzzy) <= 1e-12) {
+            continue;
+        }
+        prev_fuzzy = fuzzy;
         try {
-            return try_stage(a, b, fuzzy);
+            return try_stage(a, b, fuzzy, si + 1, false, 0, 0);
         } catch (const Standard_Failure& ex) {
             last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
         } catch (const std::exception& ex) {
@@ -1817,13 +2227,17 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
         }
     }
 
-    // Attempt 4: heal deep copies of `a` and `b` via ShapeFix_Shape while composing pre-fix history
-    // back to original `a` and `b` face indices, then retry with fuzzy = 5e-4.
+    // Attempt 4: heal deep copies of `a` and `b` via strict history-preserving ShapeFix_Shape,
+    // then retry strictly within `policy.max_allowed_fuzzy_mm` (never hardcoded 5e-4!).
     try {
         Handle(BRepTools_History) pre_hist;
-        TopoDS_Shape fixed_a = heal_copy_recording_history(a, pre_hist);
-        TopoDS_Shape fixed_b = heal_copy_recording_history(b, pre_hist);
-        return try_stage(fixed_a, fixed_b, 5e-4, &a, &b, pre_hist);
+        uint32_t heal_ambig = 0;
+        uint32_t heal_unmatched = 0;
+        TopoDS_Shape fixed_a = heal_copy_recording_history(a, pre_hist, &heal_ambig, &heal_unmatched);
+        TopoDS_Shape fixed_b = heal_copy_recording_history(b, pre_hist, &heal_ambig, &heal_unmatched);
+        return try_stage(
+            fixed_a, fixed_b, policy.max_allowed_fuzzy_mm, 4, true,
+            heal_ambig, heal_unmatched, &a, &b, pre_hist);
     } catch (const Standard_Failure& ex) {
         last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
     } catch (const std::exception& ex) {
@@ -1831,7 +2245,7 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     }
 
     if (last_error.empty()) {
-        last_error = std::string("E_BOOLEAN_FAILED|") + op_name + " failed after 4 recovery stages";
+        last_error = std::string("E_BOOLEAN_FAILED|") + op_name + " failed after 4 policy-bounded recovery stages";
     }
     throw std::runtime_error(last_error);
 }
@@ -1850,9 +2264,15 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         return res;
     }
 
+    const GeometryTolerancePolicyCpp policy = compute_geometry_tolerance_policy(base, nullptr, &tool_list);
+
     auto try_batch_stage = [&](const TopoDS_Shape& lhs,
                                const TopTools_ListOfShape& rhs,
                                double fuzzy,
+                               uint32_t stage_idx,
+                               bool healed,
+                               uint32_t heal_ambig,
+                               uint32_t heal_unmatched,
                                const TopoDS_Shape* orig_base = nullptr,
                                const TopTools_ListOfShape* orig_tools = nullptr,
                                const Handle(BRepTools_History)& pre_hist = Handle(BRepTools_History)())
@@ -1880,20 +2300,37 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
             }
             hist = composed;
         }
-        return finalize_boolean_result(
+        auto res = finalize_boolean_result(
             op.Shape(),
             op_name,
             (orig_base != nullptr) ? orig_base : &lhs,
             nullptr,
             hist,
             (orig_tools != nullptr) ? orig_tools : &rhs);
+        res->boolean_recovery.used_boolean = true;
+        res->boolean_recovery.stage_used = stage_idx;
+        res->boolean_recovery.healing_applied = healed;
+        res->boolean_recovery.fuzzy_used_mm = fuzzy;
+        res->boolean_recovery.max_allowed_fuzzy_mm = policy.max_allowed_fuzzy_mm;
+        res->boolean_recovery.min_edge_length_mm = policy.min_edge_length_mm;
+        res->boolean_recovery.model_scale_mm = policy.model_scale_mm;
+        res->boolean_recovery.max_existing_tol_mm = policy.max_existing_tol_mm;
+        res->boolean_recovery.min_gap_guard_mm = policy.min_gap_guard_mm;
+        res->boolean_recovery.healing_ambiguous_faces = heal_ambig;
+        res->boolean_recovery.healing_unmatched_faces = heal_unmatched;
+        return res;
     };
 
     std::string last_error;
-    const double fuzzies[3] = {1e-5, 1e-4, 5e-4};
-    for (double fuzzy : fuzzies) {
+    double prev_fuzzy = -1.0;
+    for (uint32_t si = 0; si < 3; ++si) {
+        const double fuzzy = policy.stage_fuzzies[si];
+        if (prev_fuzzy > 0.0 && std::abs(fuzzy - prev_fuzzy) <= 1e-12) {
+            continue;
+        }
+        prev_fuzzy = fuzzy;
         try {
-            return try_batch_stage(base, tool_list, fuzzy);
+            return try_batch_stage(base, tool_list, fuzzy, si + 1, false, 0, 0);
         } catch (const Standard_Failure& ex) {
             last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
         } catch (const std::exception& ex) {
@@ -1901,15 +2338,18 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
         }
     }
 
-    // Attempt 4: heal deep copies of base and every tool while composing pre-fix history
-    // back to original `base` and `tool_list`, then retry with fuzzy = 5e-4.
+    // Attempt 4: heal deep copies of base and every tool via strict history-preserving healing,
+    // then retry strictly within `policy.max_allowed_fuzzy_mm`.
     try {
         Handle(BRepTools_History) pre_hist;
-        TopoDS_Shape fixed_base = heal_copy_recording_history(base, pre_hist);
+        uint32_t heal_ambig = 0;
+        uint32_t heal_unmatched = 0;
+        TopoDS_Shape fixed_base = heal_copy_recording_history(base, pre_hist, &heal_ambig, &heal_unmatched);
         TopTools_ListOfShape fixed_tools;
         for (TopTools_ListOfShape::Iterator it(tool_list); it.More(); it.Next()) {
             if (!it.Value().IsNull()) {
-                fixed_tools.Append(heal_copy_recording_history(it.Value(), pre_hist));
+                fixed_tools.Append(
+                    heal_copy_recording_history(it.Value(), pre_hist, &heal_ambig, &heal_unmatched));
             }
         }
         if (fixed_tools.IsEmpty()) {
@@ -1923,7 +2363,9 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
             }
             return res;
         }
-        return try_batch_stage(fixed_base, fixed_tools, 5e-4, &base, &tool_list, pre_hist);
+        return try_batch_stage(
+            fixed_base, fixed_tools, policy.max_allowed_fuzzy_mm, 4, true,
+            heal_ambig, heal_unmatched, &base, &tool_list, pre_hist);
     } catch (const Standard_Failure& ex) {
         last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
     } catch (const std::exception& ex) {
@@ -1931,27 +2373,27 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
     }
 
     if (last_error.empty()) {
-        last_error = std::string("E_BOOLEAN_FAILED|") + op_name + " batch failed after 4 recovery stages";
+        last_error = std::string("E_BOOLEAN_FAILED|") + op_name + " batch failed after 4 policy-bounded recovery stages";
     }
     throw std::runtime_error(last_error);
 }
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Fuse>(a.shape, b.shape, "BooleanFuse");
     } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanFuse")
 }
 
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Cut>(a.shape, b.shape, "BooleanCut");
     } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanCut")
 }
 
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Common>(a.shape, b.shape, "BooleanCommon");
     } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanCommon")
@@ -1960,7 +2402,7 @@ std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHan
 static uint32_t count_subshapes(const TopoDS_Shape& s, TopAbs_ShapeEnum kind);
 
 std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|UnifySameDomain: Quellgeometrie ist leer");
     }
@@ -1996,7 +2438,7 @@ std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
 }
 
 std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return std::make_unique<ShapeBatchBuilder>();
     } catch (const Standard_Failure& ex) {
@@ -2010,7 +2452,7 @@ std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
 }
 
 void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         if (!shape.shape.IsNull()) {
             batch.shapes.Append(shape.shape);
@@ -2028,7 +2470,7 @@ void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
 std::unique_ptr<ShapeHandle> fuse_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_batch_boolean_with_healing<BRepAlgoAPI_Fuse>(base.shape, tools.shapes, "BooleanFuseMany");
     } catch (const Standard_Failure& ex) {
@@ -2044,7 +2486,7 @@ std::unique_ptr<ShapeHandle> fuse_many_shapes(
 std::unique_ptr<ShapeHandle> cut_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         return run_batch_boolean_with_healing<BRepAlgoAPI_Cut>(base.shape, tools.shapes, "BooleanCutMany");
     } catch (const Standard_Failure& ex) {
@@ -2080,7 +2522,7 @@ static uint32_t count_subshapes(const TopoDS_Shape& s, TopAbs_ShapeEnum kind) {
 std::unique_ptr<ShapeHandle> deep_heal_shape(
     const ShapeHandle& shape,
     DeepHealFfiResult& report) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     report = DeepHealFfiResult{};
     if (shape.shape.IsNull()) {
         report.error = rust::String("DeepHeal: Quellgeometrie ist leer");
@@ -2182,7 +2624,7 @@ std::unique_ptr<ShapeHandle> deep_heal_shape(
 std::unique_ptr<ShapeHandle> delete_faces_shape(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> face_ids) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|DeleteFaces: Quellgeometrie ist leer");
     }
@@ -2318,7 +2760,7 @@ std::unique_ptr<ShapeHandle> move_face_shape(
     const ShapeHandle& shape,
     uint32_t face_id,
     double offset_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|MoveFace: Quellgeometrie ist leer");
     }
@@ -2742,7 +3184,7 @@ std::unique_ptr<ShapeHandle> split_face_shape(
     double ux, double uy, double uz,
     double vx, double vy, double vz,
     double nx, double ny, double nz) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|SplitFace: Quellgeometrie ist leer");
     }
@@ -2992,7 +3434,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double radius) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Fillet: Quellgeometrie ist leer");
     }
@@ -3073,7 +3515,7 @@ std::unique_ptr<ShapeHandle> apply_variable_fillet(
     rust::Slice<const uint32_t> edge_ids,
     double radius_start,
     double radius_end) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|VariableFillet: Quellgeometrie ist leer");
     }
@@ -3148,7 +3590,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double distance) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Chamfer: Quellgeometrie ist leer");
     }
@@ -3219,7 +3661,7 @@ std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Shell: Quellgeometrie ist leer");
     }
@@ -3346,7 +3788,7 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
     double default_thickness,
     rust::Slice<const uint32_t> override_face_ids,
     rust::Slice<const double> override_thicknesses) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|MultiShell: Quellgeometrie ist leer");
     }
@@ -3910,7 +4352,7 @@ std::unique_ptr<ShapeHandle> thicken_face_shape(
     uint32_t face_id,
     double thickness_mm,
     bool both_sides) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|ThickenFace: Quellgeometrie ist leer");
     }
@@ -3987,7 +4429,7 @@ std::unique_ptr<ShapeHandle> thicken_face_shape(
 std::unique_ptr<ShapeHandle> make_fill_boundary_patch(
     rust::Slice<const double> flat_xyz,
     double thickness_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (flat_xyz.size() < 9 || (flat_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|FillBoundaryPatch requires at least 3 3D boundary points");
     }
@@ -4366,7 +4808,7 @@ static TopoDS_Shape assemble_solids_with_cavities(
 std::unique_ptr<ShapeHandle> knit_sew_shape(
     const ShapeHandle& shape,
     double tolerance_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|SurfaceKnit: Quellgeometrie ist leer");
     }
@@ -4420,7 +4862,7 @@ std::unique_ptr<ShapeHandle> make_ruled_surface_solid(
     rust::Slice<const double> loop_a_xyz,
     rust::Slice<const double> loop_b_xyz,
     double thickness_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (loop_a_xyz.size() < 9 || (loop_a_xyz.size() % 3) != 0 ||
         loop_b_xyz.size() < 9 || (loop_b_xyz.size() % 3) != 0) {
         throw std::runtime_error(
@@ -4513,7 +4955,7 @@ std::unique_ptr<ShapeHandle> trim_solid_by_plane(
     const ShapeHandle& shape,
     double ox, double oy, double oz,
     double nx, double ny, double nz) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|SurfaceTrim: Quellgeometrie ist leer");
     }
@@ -4580,7 +5022,7 @@ std::unique_ptr<ShapeHandle> extend_face_solid(
     const ShapeHandle& shape,
     uint32_t face_id,
     double distance_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|SurfaceExtend: Quellgeometrie ist leer");
     }
@@ -4670,7 +5112,7 @@ std::unique_ptr<ShapeHandle> make_g2_boundary_patch(
     rust::Slice<const double> boundary_xyz,
     rust::Slice<const double> guide_xyz,
     double thickness_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (boundary_xyz.size() < 9 || (boundary_xyz.size() % 3) != 0) {
         throw std::runtime_error(
             "E_INVALID_INPUT|BoundaryPatchG2 requires at least 3 3D boundary points");
@@ -4843,7 +5285,7 @@ std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
     rust::Slice<const double> boundary_xyz,
     rust::Slice<const double> guide_xyz,
     double thickness_mm) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|BoundaryPatchG1: Quellgeometrie ist leer");
     }
@@ -5171,7 +5613,7 @@ rust::Vec<double> project_curve_on_face_3d(
     const ShapeHandle& shape,
     uint32_t face_id,
     rust::Slice<const double> curve_xyz) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|ProjectCurveOnFace: Quellgeometrie ist leer");
     }
@@ -5334,7 +5776,7 @@ std::unique_ptr<ShapeHandle> make_guide_loft_solid(
     rust::Slice<const double> guide_xyz,
     uint32_t num_sections,
     double twist_deg) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (start_loop_xyz.size() < 9 || (start_loop_xyz.size() % 3) != 0 ||
         end_loop_xyz.size() < 9 || (end_loop_xyz.size() % 3) != 0 ||
         guide_xyz.size() < 6 || (guide_xyz.size() % 3) != 0) {
@@ -5789,7 +6231,7 @@ std::unique_ptr<ShapeHandle> curve_driven_pattern_shape(
     rust::Slice<const double> curve_xyz,
     uint32_t count,
     bool align_tangent) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|CurveDrivenPattern: Quellgeometrie ist leer");
     }
@@ -5968,7 +6410,7 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
     rust::Slice<const double> heights,
     rust::Slice<const double> radii,
     bool ruled) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (heights.size() < 2 || heights.size() != radii.size()) {
         throw std::runtime_error("E_INVALID_INPUT|Loft requires at least 2 matching height/radius sections");
     }
@@ -6021,7 +6463,7 @@ std::unique_ptr<ShapeHandle> mirror_shape(
     double ox, double oy, double oz,
     double nx, double ny, double nz,
     bool fuse_with_original) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Mirror: Quellgeometrie ist leer");
     }
@@ -6225,7 +6667,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
     rust::Slice<const double> spine_xyz,
     double profile_radius,
     double inner_radius) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     size_t n_pts = spine_xyz.size() / 3;
     if (n_pts < 2 || (spine_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Sweep spine requires at least 2 3D points");
@@ -6390,7 +6832,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
 std::unique_ptr<ShapeHandle> make_sweep_polygon(
     rust::Slice<const double> spine_xyz,
     rust::Slice<const double> profile_xy) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     size_t n_spine = spine_xyz.size() / 3;
     if (n_spine < 2 || (spine_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Sweep spine requires at least 2 3D points");
@@ -6669,7 +7111,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
     rust::Slice<const double> flat_xyz,
     double outer_r,
     double inner_r) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     size_t n_pts = flat_xyz.size() / 3;
     if (n_pts < 2 || (flat_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|B-Spline sweep spine requires at least 2 3D points");
@@ -6785,7 +7227,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
     rust::Slice<const double> seg_pts_xyz,
     double outer_radius,
     double inner_radius) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     const size_t n_segs = seg_types.size();
     if (n_segs == 0 || seg_pts_xyz.size() != n_segs * 9) {
         throw std::runtime_error(
@@ -7057,7 +7499,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
 std::unique_ptr<ShapeHandle> make_sweep_polygon_bspline(
     rust::Slice<const double> flat_xyz,
     rust::Slice<const double> flat_profile_2d) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     size_t n_spine = flat_xyz.size() / 3;
     if (n_spine < 2 || (flat_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep spine requires at least 2 3D points");
@@ -7154,7 +7596,7 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
     double ox, double oy, double oz,
     double dx, double dy, double dz,
     double angle_deg) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Draft: Quellgeometrie ist leer");
     }
@@ -7232,7 +7674,7 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
     double spacing_x,
     uint32_t count_z,
     double spacing_z) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|LinearPattern: Quellgeometrie ist leer");
     }
@@ -7341,7 +7783,7 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
     double ax_dx, double ax_dy, double ax_dz,
     uint32_t count,
     double total_angle_deg) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|CircularPattern: Quellgeometrie ist leer");
     }
@@ -7447,7 +7889,7 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
     rust::Slice<const uint32_t> section_point_counts,
     rust::Slice<const double> all_xyz,
     bool ruled) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (section_point_counts.size() < 2) {
         throw std::runtime_error("E_INVALID_INPUT|Multi-profile Loft requires at least 2 sections");
     }
@@ -7521,7 +7963,7 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
 }
 
 std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Copy: Quellgeometrie ist leer");
     }
@@ -7549,7 +7991,7 @@ TessellationResult tessellate_shape(
     double linear_deflection,
     double angular_deflection) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         TessellationResult out;
         if (shape.shape.IsNull() ||
             !is_valid_pos(linear_deflection, 1e-6) ||
@@ -8162,7 +8604,7 @@ void compute_volume_props_accurate(
 
 MassPropsResult compute_mass_props(const ShapeHandle& shape) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         MassPropsResult out{};
         if (shape.shape.IsNull()) {
             return out;
@@ -8221,7 +8663,7 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
 
 InertiaPropsResult compute_inertia_props(const ShapeHandle& shape) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         InertiaPropsResult out{};
         out.valid = false;
         if (shape.shape.IsNull()) {
@@ -8584,7 +9026,7 @@ static void export_step_file_with_schema(
     const ShapeHandle& shape,
     rust::Str path,
     const char* schema_name) {
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
     }
@@ -8624,7 +9066,7 @@ static void export_step_file_with_schema(
             Handle(TDocStd_Document) doc;
             ~DocCloser() {
                 try {
-                    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+                    OcctScopedLock lock(g_occt_kernel_mutex);
                     if (!app.IsNull() && !doc.IsNull()) {
                         app->Close(doc);
                     }
@@ -8702,7 +9144,7 @@ void export_step_ap242_semantic_pmi_file(
     rust::Str part_name,
     rust::Slice<const PmiGdtFfi> gdts,
     rust::Slice<const PmiDatumFfi> datums) {
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export null shape to STEP AP242 PMI");
     }
@@ -8743,7 +9185,7 @@ void export_step_ap242_semantic_pmi_file(
             Handle(TDocStd_Document) doc;
             ~DocCloser() {
                 try {
-                    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+                    OcctScopedLock lock(g_occt_kernel_mutex);
                     if (!app.IsNull() && !doc.IsNull()) {
                         app->Close(doc);
                     }
@@ -8943,7 +9385,7 @@ void export_step_ap242_semantic_pmi_file(
 }
 
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         auto b = std::make_unique<AssemblyStepBuilder>();
         b->assembly_name = to_std_string(assembly_name);
@@ -8966,7 +9408,7 @@ void add_assembly_step_part(
     float g,
     float b,
     float a) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         if (shape.shape.IsNull()) {
             return;
@@ -8990,7 +9432,7 @@ void add_assembly_step_part(
 }
 
 void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     if (builder.parts.empty()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty assembly to STEP");
     }
@@ -9018,7 +9460,7 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             Handle(TDocStd_Document) doc;
             ~DocCloser() {
                 try {
-                    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+                    OcctScopedLock lock(g_occt_kernel_mutex);
                     if (!app.IsNull() && !doc.IsNull()) {
                         app->Close(doc);
                     }
@@ -9113,7 +9555,7 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
 }
 
 std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     try {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
@@ -9192,7 +9634,7 @@ static TopoDS_Shape promote_shells_to_solids(const TopoDS_Shape& input, double s
 }
 
 std::unique_ptr<ShapeHandle> import_iges_shape(rust::Str path) {
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     try {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
@@ -9224,7 +9666,7 @@ std::unique_ptr<ShapeHandle> import_iges_shape(rust::Str path) {
 }
 
 std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     try {
         std::string p = to_std_string(path);
         BRep_Builder builder;
@@ -9247,7 +9689,7 @@ std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scal
     static constexpr std::streamoff MAX_STL_FILE_BYTES = 50LL * 1024LL * 1024LL; // 50 MiB
     static constexpr int MAX_STL_TRIANGLES = 100000;
 
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     if (!std::isfinite(scale_factor) || scale_factor <= 1e-4 || scale_factor > 1e4) {
         throw std::runtime_error(
             "E_INVALID_INPUT|STL scale_factor must be finite and in (1e-4, 1e4]");
@@ -9430,7 +9872,7 @@ std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path) {
 }
 
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STL");
     }
@@ -9468,7 +9910,7 @@ void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection
 }
 
 void export_iges_file(const ShapeHandle& shape, rust::Str path) {
-    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to IGES");
     }
@@ -9492,7 +9934,7 @@ void export_iges_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 void export_brep_file(const ShapeHandle& shape, rust::Str path) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to BREP");
     }
@@ -9511,7 +9953,7 @@ void export_brep_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 rust::String export_brep_ascii(const ShapeHandle& shape) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot serialize empty shape to BREP");
     }
@@ -9540,7 +9982,7 @@ std::unique_ptr<ShapeHandle> transform_shape(
     const ShapeHandle& shape,
     double tx, double ty, double tz,
     double rx_deg, double ry_deg, double rz_deg) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot transform empty shape");
     }
@@ -9606,7 +10048,7 @@ std::unique_ptr<ShapeHandle> transform_shape(
 std::unique_ptr<ShapeHandle> combine_compound(
     const ShapeHandle& a,
     const ShapeHandle& b) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (a.shape.IsNull() && b.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|CombineCompound: beide Quellgeometrien sind leer");
     }
@@ -9636,7 +10078,7 @@ CollisionResult check_collision(
     const ShapeHandle& a,
     const ShapeHandle& b) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         CollisionResult res{};
         res.min_distance_mm = 1e9;
         res.interferes = false;
@@ -9751,7 +10193,7 @@ HlrProjectionResult project_hlr_view(
     double up_x, double up_y, double up_z,
     double deflection) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         HlrProjectionResult out{};
         if (shape.shape.IsNull() ||
             !is_valid_dir(dir_x, dir_y, dir_z) ||
@@ -9805,7 +10247,7 @@ rust::Vec<uint8_t> classify_points_in_solid(
     rust::Slice<const double> pts_xyz) {
     const size_t n = pts_xyz.size() / 3;
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         rust::Vec<uint8_t> out;
         out.reserve(n);
         if (shape.shape.IsNull()) {
@@ -9853,7 +10295,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
     rust::Slice<const uint32_t> edge_ids,
     double dist1,
     double dist2) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Asymmetrische Fase: Quellgeometrie ist leer");
     }
@@ -9924,7 +10366,7 @@ FaceFrameResult get_planar_face_frame(
     const ShapeHandle& shape,
     uint32_t face_id) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         FaceFrameResult res{};
         res.valid = false;
         if (shape.shape.IsNull()) {
@@ -9985,7 +10427,7 @@ FaceFrameResult get_cylindrical_face_tangent(
     uint32_t face_id,
     double angle_deg) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         FaceFrameResult res{};
         res.valid = false;
         if (shape.shape.IsNull() || !std::isfinite(angle_deg)) {
@@ -10082,7 +10524,7 @@ FaceMeasureFfiResult measure_min_distance(
     uint32_t face_a,
     uint32_t face_b) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         FaceMeasureFfiResult res{};
         res.valid = false;
         res.has_angle = false;
@@ -10163,7 +10605,7 @@ HlrProjectionResult section_slice_2d(
     double nx, double ny, double nz,
     double deflection) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         HlrProjectionResult out{};
         if (shape.shape.IsNull() ||
             !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
@@ -10278,7 +10720,7 @@ std::unique_ptr<ShapeHandle> section_half_space(
     const ShapeHandle& shape,
     double nx, double ny, double nz,
     double offset) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Leerer Koerper fuer Schnittansicht");
     }
@@ -10464,7 +10906,7 @@ std::unique_ptr<ShapeHandle> apply_helical_thread(
     double length_mm,
     bool is_internal,
     bool left_hand) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|HelicalThread: Quellgeometrie ist leer");
     }
@@ -10689,7 +11131,7 @@ std::unique_ptr<ShapeHandle> apply_knurl(
     double pitch_mm,
     double depth_mm,
     uint8_t pattern_code) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Knurl: Quellgeometrie ist leer");
     }
@@ -10806,7 +11248,7 @@ std::unique_ptr<ShapeHandle> apply_revolved_groove(
     double width_mm,
     double depth_mm,
     bool is_internal) {
-    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|RevolvedGroove: Quellgeometrie ist leer");
     }
@@ -11082,7 +11524,7 @@ rust::Vec<ProjectedCurveFfi> project_face_boundary_2d(
     double vx, double vy, double vz,
     double nx, double ny, double nz) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         if (shape.shape.IsNull() || face_id == 0) {
             return rust::Vec<ProjectedCurveFfi>();
         }
@@ -11117,7 +11559,7 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
     double vx, double vy, double vz,
     double nx, double ny, double nz) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         if (shape.shape.IsNull() || edge_ids.empty()) {
             return rust::Vec<ProjectedCurveFfi>();
         }
@@ -11146,7 +11588,7 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
 
 GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         GeometryAuditFfiResult out{};
         out.is_valid = false;
         out.min_edge_length_mm = 0.0;
@@ -11305,7 +11747,7 @@ GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape) {
 
 ShapeHistoryFfi get_shape_history(const ShapeHandle& shape) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         ShapeHistoryFfi out;
         for (const auto& rec : shape.face_history) {
             FaceHistoryEntryFfi e{};
@@ -11329,7 +11771,7 @@ ShapeHistoryFfi get_shape_history(const ShapeHandle& shape) {
 
 rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         rust::Vec<EdgeAdjacencyFfi> out;
         if (shape.shape.IsNull()) {
             return out;
@@ -11403,7 +11845,7 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
     rust::Slice<const uint32_t> cand_offsets) {
     rust::Vec<BrepPointProjectionFfi> out;
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         const size_t n_pts = pts_xyz.size() / 3;
         out.reserve(n_pts);
         if (shape.shape.IsNull() || n_pts == 0 || cand_offsets.size() != n_pts + 1) {
@@ -11467,9 +11909,10 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             res.normal_x = 0.0;
             res.normal_y = 1.0;
             res.normal_z = 0.0;
-            res.signed_distance_mm = 0.0;
-            res.projection_residual_mm = 0.0;
+            res.signed_distance_mm = std::numeric_limits<double>::quiet_NaN();
+            res.projection_residual_mm = std::numeric_limits<double>::quiet_NaN();
             res.face_id = 0;
+            res.projection_status = 0; // 0 = Invalid, 1 = Unverified, 2 = Valid
             res.globally_certified = false;
             res.valid = false;
 
@@ -11547,12 +11990,21 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             }
 
             // Evaluate exact analytical outward unit normal & on-surface residual at closest point Q.
+            // Never default an unknown or non-finite residual to 0.0: track `residual_verified`
+            // explicitly and classify into Valid / Unverified / Invalid.
             gp_Vec n_out(0.0, 1.0, 0.0);
             bool have_normal = false;
-            double proj_residual_mm = 0.0;
+            bool residual_verified = false;
+            bool surface_eval_failed = false;
+            double proj_residual_mm = std::numeric_limits<double>::quiet_NaN();
             try {
                 const TopoDS_Face& wf = TopoDS::Face(face_map(static_cast<int>(best_fid)));
-                proj_residual_mm = std::max(BRep_Tool::Tolerance(wf), 0.0);
+                const double face_tol = BRep_Tool::Tolerance(wf);
+                if (std::isfinite(face_tol) && face_tol >= 0.0) {
+                    proj_residual_mm = face_tol;
+                } else {
+                    surface_eval_failed = true;
+                }
                 Handle(Geom_Surface) gsurf = BRep_Tool::Surface(wf);
                 if (!gsurf.IsNull()) {
                     double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
@@ -11576,8 +12028,12 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
                         gp_Vec du, dv;
                         asurf.D1(u, v, spt, du, dv);
                         const double surf_gap = best_q.Distance(spt);
-                        if (std::isfinite(surf_gap)) {
+                        if (std::isfinite(surf_gap) && surf_gap >= 0.0 && std::isfinite(proj_residual_mm)) {
                             proj_residual_mm = std::max(proj_residual_mm, surf_gap);
+                            residual_verified = true;
+                        } else {
+                            proj_residual_mm = std::numeric_limits<double>::quiet_NaN();
+                            surface_eval_failed = true;
                         }
                         gp_Vec n = du.Crossed(dv);
                         if (wf.Orientation() == TopAbs_REVERSED) {
@@ -11588,9 +12044,15 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
                             n_out = n * (1.0 / mag);
                             have_normal = true;
                         }
+                    } else {
+                        surface_eval_failed = true;
                     }
+                } else {
+                    surface_eval_failed = true;
                 }
             } catch (const Standard_Failure&) {
+                surface_eval_failed = true;
+                proj_residual_mm = std::numeric_limits<double>::quiet_NaN();
             }
 
             const gp_Vec diff(best_q, p_pt);
@@ -11611,8 +12073,15 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             }
             if (!have_normal && best_dist > 1e-12) {
                 n_out = diff * (sign / best_dist);
-                have_normal = true;
+                have_normal = std::isfinite(n_out.X()) && std::isfinite(n_out.Y()) && std::isfinite(n_out.Z());
             }
+
+            const bool geom_finite =
+                std::isfinite(best_q.X()) && std::isfinite(best_q.Y()) && std::isfinite(best_q.Z()) &&
+                std::isfinite(n_out.X()) && std::isfinite(n_out.Y()) && std::isfinite(n_out.Z()) &&
+                std::isfinite(best_dist) && std::isfinite(sign);
+            const bool residual_finite =
+                std::isfinite(proj_residual_mm) && proj_residual_mm >= 0.0;
 
             res.closest_x = best_q.X();
             res.closest_y = best_q.Y();
@@ -11620,11 +12089,26 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
             res.normal_x = n_out.X();
             res.normal_y = n_out.Y();
             res.normal_z = n_out.Z();
-            res.signed_distance_mm = sign * best_dist;
-            res.projection_residual_mm = std::isfinite(proj_residual_mm) ? proj_residual_mm : 0.0;
+            res.signed_distance_mm = geom_finite ? (sign * best_dist) : std::numeric_limits<double>::quiet_NaN();
+            res.projection_residual_mm = residual_finite ? proj_residual_mm : std::numeric_limits<double>::quiet_NaN();
             res.face_id = best_fid;
-            res.globally_certified = !any_face_eval_failed;
-            res.valid = true;
+
+            if (!geom_finite || !residual_finite) {
+                // Invalid: never coerce non-finite residual or geometry to 0.0 / certified!
+                res.projection_status = 0;
+                res.globally_certified = false;
+                res.valid = false;
+            } else if (any_face_eval_failed || surface_eval_failed || !residual_verified || !have_normal) {
+                // Unverified: finite closest point & tolerance bound, but incomplete certification.
+                res.projection_status = 1;
+                res.globally_certified = false;
+                res.valid = true;
+            } else {
+                // Valid & globally certified across all faces with finite verified surface residual.
+                res.projection_status = 2;
+                res.globally_certified = true;
+                res.valid = true;
+            }
             out.push_back(res);
         }
         return out;
@@ -11635,7 +12119,7 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
 
 uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape) {
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         if (shape.shape.IsNull()) {
             return 0;
         }
@@ -11760,8 +12244,10 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
     out.max_vertex_tol_mm = 0.0;
     out.max_edge_tol_mm = 0.0;
     out.max_face_tol_mm = 0.0;
+    out.adaptive_refinements = 0;
+    out.total_samples_evaluated = 0;
     try {
-        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex);
         if (shape.shape.IsNull()) {
             return out;
         }
@@ -11794,6 +12280,12 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
         TopTools_IndexedDataMapOfShapeListOfShape edge_to_faces;
         TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_to_faces);
         constexpr double RAD_TO_DEG = 180.0 / 3.14159265358979323846;
+
+        auto is_freeform_surf = [](GeomAbs_SurfaceType st) -> bool {
+            return st == GeomAbs_BSplineSurface || st == GeomAbs_BezierSurface ||
+                   st == GeomAbs_OffsetSurface || st == GeomAbs_SurfaceOfRevolution ||
+                   st == GeomAbs_SurfaceOfExtrusion || st == GeomAbs_OtherSurface;
+        };
 
         for (int ei = 1; ei <= edge_to_faces.Extent(); ++ei) {
             try {
@@ -11835,22 +12327,30 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
                 BRepAdaptor_Surface sa(fa, Standard_False);
                 BRepAdaptor_Surface sb(fb, Standard_False);
                 Handle(Geom_Surface) gs_b = BRep_Tool::Surface(fb);
+                const bool edge_is_freeform =
+                    is_freeform_surf(sa.GetType()) || is_freeform_surf(sb.GetType());
 
-                // Sample 5 normalized stations along each interior edge so end-of-edge kinks and
-                // curvature jumps on variable fillets / lofts / freeform patches are never missed.
-                static constexpr double kEdgeFracs[5] = {0.1, 0.3, 0.5, 0.7, 0.9};
+                struct EdgeSample {
+                    bool valid = false;
+                    double frac = 0.0;
+                    double angle_deg = 0.0;
+                    double curv_jump = 0.0;
+                };
+
                 double edge_max_angle_deg = -1.0;
                 double edge_max_curv_jump = 0.0;
                 bool edge_had_valid_sample = false;
 
-                for (double frac : kEdgeFracs) {
+                auto eval_station = [&](double frac) -> EdgeSample {
+                    EdgeSample es;
+                    es.frac = frac;
+                    out.total_samples_evaluated += 1;
                     gp_Pnt2d uv_a = pc_a->Value(pf_a + frac * (pl_a - pf_a));
                     gp_Pnt2d uv_b = pc_b->Value(pf_b + frac * (pl_b - pf_b));
                     gp_Pnt pt_a = sa.Value(uv_a.X(), uv_a.Y());
                     gp_Pnt pt_b = sb.Value(uv_b.X(), uv_b.Y());
                     double gap_mm = pt_a.Distance(pt_b);
                     if (std::isfinite(gap_mm) && gap_mm > 1e-2 && !gs_b.IsNull()) {
-                        // Re-project pt_a onto surface B when pcurve parameterizations differ nonlinearly.
                         ShapeAnalysis_Surface sas_b(gs_b);
                         gp_Pnt2d proj_uv = sas_b.ValueOfUV(pt_a, 1e-6);
                         gp_Pnt proj_pt = sb.Value(proj_uv.X(), proj_uv.Y());
@@ -11867,7 +12367,7 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
                     BRepLProp_SLProps pa(sa, uv_a.X(), uv_a.Y(), 2, 1e-6);
                     BRepLProp_SLProps pb(sb, uv_b.X(), uv_b.Y(), 2, 1e-6);
                     if (!pa.IsNormalDefined() || !pb.IsNormalDefined()) {
-                        continue;
+                        return es;
                     }
                     gp_Dir na = pa.Normal();
                     gp_Dir nb = pb.Normal();
@@ -11880,8 +12380,10 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
                     double cos_a = std::clamp(na.Dot(nb), -1.0, 1.0);
                     double angle_deg = std::acos(cos_a) * RAD_TO_DEG;
                     if (!std::isfinite(angle_deg)) {
-                        continue;
+                        return es;
                     }
+                    es.valid = true;
+                    es.angle_deg = angle_deg;
                     edge_had_valid_sample = true;
                     if (angle_deg > edge_max_angle_deg) {
                         edge_max_angle_deg = angle_deg;
@@ -11897,18 +12399,64 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
                         if (std::isfinite(ha) && std::isfinite(hb)) {
                             double h_scale = std::max(std::abs(ha), std::abs(hb));
                             if (h_scale > 1e-6) {
-                                edge_max_curv_jump =
-                                    std::max(edge_max_curv_jump, std::abs(ha - hb) / h_scale);
+                                es.curv_jump = std::max(es.curv_jump, std::abs(ha - hb) / h_scale);
                             }
                         }
                         if (std::isfinite(ka) && std::isfinite(kb)) {
                             double k_scale = std::max(std::abs(ka), std::abs(kb));
                             if (k_scale > 1e-9) {
-                                edge_max_curv_jump =
-                                    std::max(edge_max_curv_jump, std::abs(ka - kb) / k_scale);
+                                es.curv_jump = std::max(es.curv_jump, std::abs(ka - kb) / k_scale);
                             }
                         }
+                        if (es.curv_jump > edge_max_curv_jump) {
+                            edge_max_curv_jump = es.curv_jump;
+                        }
                     }
+                    return es;
+                };
+
+                // Stage 1: 5 coarse stations along each interior edge.
+                static constexpr double kEdgeFracs[5] = {0.1, 0.3, 0.5, 0.7, 0.9};
+                std::vector<EdgeSample> samples;
+                samples.reserve(16);
+                for (double frac : kEdgeFracs) {
+                    samples.push_back(eval_station(frac));
+                }
+
+                // Stage 2: Adaptive G2 refinement on freeform edges or intervals with significant
+                // tangent/curvature gradient (up to 2 subdivision levels + near-endpoint guards).
+                bool refined_edge = false;
+                if (edge_is_freeform) {
+                    eval_station(0.02);
+                    eval_station(0.98);
+                    refined_edge = true;
+                }
+                for (size_t s = 0; s + 1 < samples.size(); ++s) {
+                    const auto& a_s = samples[s];
+                    const auto& b_s = samples[s + 1];
+                    const bool needs_subdiv =
+                        edge_is_freeform ||
+                        (a_s.valid && b_s.valid &&
+                         (std::abs(a_s.angle_deg - b_s.angle_deg) > 0.25 ||
+                          std::abs(a_s.curv_jump - b_s.curv_jump) > 0.02 ||
+                          (std::max(a_s.angle_deg, b_s.angle_deg) > 0.5 &&
+                           std::max(a_s.angle_deg, b_s.angle_deg) < 2.0)));
+                    if (needs_subdiv) {
+                        const double mid = 0.5 * (a_s.frac + b_s.frac);
+                        EdgeSample m_s = eval_station(mid);
+                        refined_edge = true;
+                        if (m_s.valid && a_s.valid && b_s.valid &&
+                            (std::abs(m_s.curv_jump - a_s.curv_jump) > 0.02 ||
+                             std::abs(b_s.curv_jump - m_s.curv_jump) > 0.02 ||
+                             std::abs(m_s.angle_deg - a_s.angle_deg) > 0.25 ||
+                             std::abs(b_s.angle_deg - m_s.angle_deg) > 0.25)) {
+                            eval_station(0.5 * (a_s.frac + mid));
+                            eval_station(0.5 * (mid + b_s.frac));
+                        }
+                    }
+                }
+                if (refined_edge) {
+                    out.adaptive_refinements += 1;
                 }
 
                 if (!edge_had_valid_sample) {
@@ -11943,6 +12491,102 @@ SurfaceContinuityFfiResult audit_surface_continuity(const ShapeHandle& shape) {
     } catch (...) {
         return out;
     }
+}
+
+BooleanRecoveryFfi get_boolean_recovery_report(const ShapeHandle& shape) {
+    BooleanRecoveryFfi out{};
+    out.used_boolean = shape.boolean_recovery.used_boolean;
+    out.stage_used = shape.boolean_recovery.stage_used;
+    out.healing_applied = shape.boolean_recovery.healing_applied;
+    out.fuzzy_used_mm = shape.boolean_recovery.fuzzy_used_mm;
+    out.max_allowed_fuzzy_mm = shape.boolean_recovery.max_allowed_fuzzy_mm;
+    out.min_edge_length_mm = shape.boolean_recovery.min_edge_length_mm;
+    out.model_scale_mm = shape.boolean_recovery.model_scale_mm;
+    out.max_existing_tol_mm = shape.boolean_recovery.max_existing_tol_mm;
+    out.min_gap_guard_mm = shape.boolean_recovery.min_gap_guard_mm;
+    out.healing_ambiguous_faces = shape.boolean_recovery.healing_ambiguous_faces;
+    out.healing_unmatched_faces = shape.boolean_recovery.healing_unmatched_faces;
+    return out;
+}
+
+HealingMatchAuditFfi audit_healing_face_match(const ShapeHandle& orig, const ShapeHandle& healed) {
+    HealingMatchAuditFfi out{};
+    out.orig_face_count = 0;
+    out.healed_face_count = 0;
+    out.matched_count = 0;
+    out.ambiguous_count = 0;
+    out.unmatched_count = 0;
+    try {
+        OcctScopedLock lock(g_occt_kernel_mutex);
+        if (orig.shape.IsNull() || healed.shape.IsNull()) {
+            return out;
+        }
+        TopTools_IndexedMapOfShape orig_faces, cur_faces;
+        TopExp::MapShapes(orig.shape, TopAbs_FACE, orig_faces);
+        TopExp::MapShapes(healed.shape, TopAbs_FACE, cur_faces);
+        out.orig_face_count = safe_map_extent(orig_faces);
+        out.healed_face_count = safe_map_extent(cur_faces);
+        if (orig_faces.IsEmpty() || cur_faces.IsEmpty()) {
+            out.unmatched_count = out.orig_face_count;
+            return out;
+        }
+
+        Bnd_Box bb;
+        BRepBndLib::Add(orig.shape, bb, Standard_False);
+        double char_scale_mm = 10.0;
+        if (!bb.IsVoid()) {
+            double xmin = 0.0, ymin = 0.0, zmin = 0.0, xmax = 0.0, ymax = 0.0, zmax = 0.0;
+            bb.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+            double diag = std::sqrt(
+                (xmax - xmin) * (xmax - xmin) +
+                (ymax - ymin) * (ymax - ymin) +
+                (zmax - zmin) * (zmax - zmin));
+            if (std::isfinite(diag) && diag > 1e-6) {
+                char_scale_mm = diag;
+            }
+        }
+
+        std::vector<FaceMatchGeomCpp> src_geoms;
+        src_geoms.reserve(static_cast<size_t>(orig_faces.Extent()));
+        for (int i = 1; i <= orig_faces.Extent(); ++i) {
+            src_geoms.push_back(extract_face_match_geom(TopoDS::Face(orig_faces(i))));
+        }
+        std::vector<FaceMatchGeomCpp> cur_geoms(static_cast<size_t>(cur_faces.Extent()) + 1);
+        for (int j = 1; j <= cur_faces.Extent(); ++j) {
+            cur_geoms[static_cast<size_t>(j)] = extract_face_match_geom(TopoDS::Face(cur_faces(j)));
+        }
+        std::vector<bool> claimed(static_cast<size_t>(cur_faces.Extent()) + 1, false);
+        StrictFaceMatchResultCpp res = match_healed_faces_strict(
+            src_geoms, cur_geoms, claimed, char_scale_mm);
+        out.matched_count = res.matched_count;
+        out.ambiguous_count = res.ambiguous_count;
+        out.unmatched_count = res.unmatched_count;
+        for (size_t i = 0; i < res.matched_cur_index.size(); ++i) {
+            if (res.matched_cur_index[i] >= 1) {
+                out.matched_orig_ids.push_back(static_cast<uint32_t>(i + 1));
+                out.matched_healed_ids.push_back(static_cast<uint32_t>(res.matched_cur_index[i]));
+            }
+        }
+        return out;
+    } catch (...) {
+        return out;
+    }
+}
+
+OcctMutexProfileFfi get_occt_mutex_profile() {
+    OcctMutexProfileFfi out{};
+    out.acquisitions = g_occt_mutex_acquisitions.load(std::memory_order_relaxed);
+    out.contended = g_occt_mutex_contended.load(std::memory_order_relaxed);
+    out.total_wait_ns = g_occt_mutex_wait_ns.load(std::memory_order_relaxed);
+    out.max_wait_ns = g_occt_mutex_max_wait_ns.load(std::memory_order_relaxed);
+    return out;
+}
+
+void reset_occt_mutex_profile() {
+    g_occt_mutex_acquisitions.store(0, std::memory_order_relaxed);
+    g_occt_mutex_contended.store(0, std::memory_order_relaxed);
+    g_occt_mutex_wait_ns.store(0, std::memory_order_relaxed);
+    g_occt_mutex_max_wait_ns.store(0, std::memory_order_relaxed);
 }
 
 } // namespace hainbuch

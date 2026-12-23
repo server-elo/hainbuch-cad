@@ -2,8 +2,8 @@
 
 use crate::dag::DependencyGraph;
 use crate::eval::{
-    compute_feature_chain_hash, CacheEntry, DiagCode, EvalState, FeatureDiagnostic, FeatureTiming,
-    RebuildCache, RebuildOutput, CACHE_FORMAT, MAX_CACHE_ENTRIES,
+    compute_dag_branch_hashes, compute_feature_chain_hash, CacheEntry, DiagCode, EvalState,
+    FeatureDiagnostic, FeatureTiming, RebuildCache, RebuildOutput, CACHE_FORMAT, MAX_CACHE_ENTRIES,
 };
 use crate::naming::{EdgeSignature, FaceSignature};
 use crate::params::{eval_expression, resolve_parameters, GlobalParameter, ParameterBinding};
@@ -659,6 +659,14 @@ pub struct PartDocument {
     pub pmi_gdt: Vec<crate::drawing::GdtCallout>,
     #[serde(default)]
     next_id: FeatureId,
+}
+
+struct PreparedEvalPlan {
+    resolved_parameters: HashMap<String, f64>,
+    eval_features: Vec<FeatureNode>,
+    pre_diagnostics: Vec<FeatureDiagnostic>,
+    blocked_features: HashSet<FeatureId>,
+    geometry_stale: bool,
 }
 
 impl PartDocument {
@@ -2068,6 +2076,113 @@ impl PartDocument {
         self.rebuild_impl(Some(cache), linear_deflection, true)
     }
 
+    /// Resolves global parameters, validates the dependency DAG for cycles, applies live parameter
+    /// bindings, and computes the exact set of blocked features (cycle members + features with
+    /// invalid parameter bindings + all their transitive DAG dependents).
+    fn prepare_eval_features(&self, dag: &DependencyGraph) -> PreparedEvalPlan {
+        let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
+        let mut pre_diagnostics = Vec::new();
+        let mut direct_blocked: HashSet<FeatureId> = HashSet::new();
+        let mut has_dangling_binding = false;
+
+        for cyc in dag.detect_cycles() {
+            let cyc_str: Vec<String> = cyc.iter().map(|id| format!("#{id}")).collect();
+            for &fid in &cyc {
+                direct_blocked.insert(fid);
+            }
+            pre_diagnostics.push(FeatureDiagnostic::error(
+                cyc.first().copied().unwrap_or(0),
+                DiagCode::InvalidParameter,
+                format!(
+                    "Zyklische Feature-Abhängigkeit im DAG erkannt (betroffene Features blockiert): {}",
+                    cyc_str.join(" -> ")
+                ),
+            ));
+        }
+        for (pname, perr) in param_errors {
+            pre_diagnostics.push(FeatureDiagnostic::error(
+                0,
+                DiagCode::InvalidParameter,
+                format!("Parameter '{pname}': {perr}"),
+            ));
+        }
+
+        // Apply live parameter bindings onto evaluation features so cache hashes reflect resolved values.
+        // Any invalid field, missing target feature, non-finite value, or failed expression is an ERROR
+        // that blocks the affected feature (and its transitive DAG dependents) instead of silently
+        // evaluating stale geometry!
+        let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
+            self.features.clone()
+        } else {
+            let mut cloned = self.features.clone();
+            for b in &self.parameter_bindings {
+                match eval_expression(&b.expr, &resolved_parameters) {
+                    Ok(val) if val.is_finite() => {
+                        if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
+                            if !apply_feature_field(&mut node.kind, &b.field, val) {
+                                direct_blocked.insert(b.feature_id);
+                                pre_diagnostics.push(FeatureDiagnostic::error(
+                                    b.feature_id,
+                                    DiagCode::InvalidParameter,
+                                    format!(
+                                        "Parameterbindung blockiert: Feld '{}' existiert nicht oder Wert ({val:.4}) ungültig auf '{}'",
+                                        b.field, node.name
+                                    ),
+                                ));
+                            }
+                        } else {
+                            has_dangling_binding = true;
+                            direct_blocked.insert(b.feature_id);
+                            pre_diagnostics.push(FeatureDiagnostic::error(
+                                b.feature_id,
+                                DiagCode::MissingReference,
+                                format!(
+                                    "Parameterbindung blockiert: Ziel-Feature #{} existiert nicht",
+                                    b.feature_id
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(val) => {
+                        direct_blocked.insert(b.feature_id);
+                        pre_diagnostics.push(FeatureDiagnostic::error(
+                            b.feature_id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Parameterbindung für Feld '{}' liefert nicht-endlichen Wert ({val})",
+                                b.field
+                            ),
+                        ));
+                    }
+                    Err(e) => {
+                        direct_blocked.insert(b.feature_id);
+                        pre_diagnostics.push(FeatureDiagnostic::error(
+                            b.feature_id,
+                            DiagCode::InvalidParameter,
+                            format!("Gleichung für Feld '{}': {e}", b.field),
+                        ));
+                    }
+                }
+            }
+            cloned
+        };
+
+        let blocked_features: HashSet<FeatureId> = if direct_blocked.is_empty() {
+            HashSet::new()
+        } else {
+            let seeds: Vec<FeatureId> = direct_blocked.iter().copied().collect();
+            dag.affected_downstream(&seeds)
+        };
+        let geometry_stale = !blocked_features.is_empty() || has_dangling_binding;
+        PreparedEvalPlan {
+            resolved_parameters,
+            eval_features,
+            pre_diagnostics,
+            blocked_features,
+            geometry_stale,
+        }
+    }
+
     /// Evaluates the feature tree and returns a zero-copy shared `Arc<RenderMesh>` directly from
     /// Cache 2.0. On an exact warm cache hit this bypasses both OCCT `EvalState` cloning and
     /// `RenderMesh` vertex/index cloning (`O(1)` atomic refcount bump); on a cold build it
@@ -2080,37 +2195,32 @@ impl PartDocument {
         let deflection_bits = linear_deflection.to_bits();
         if let Some(fa) = cache.final_artifacts.as_ref() {
             if fa.deflection_bits == deflection_bits {
-                let (resolved_parameters, _) = resolve_parameters(&self.parameters);
-                let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
-                    self.features.clone()
-                } else {
-                    let mut cloned = self.features.clone();
-                    for b in &self.parameter_bindings {
-                        if let Ok(val) = eval_expression(&b.expr, &resolved_parameters) {
-                            if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
-                                let _ = apply_feature_field(&mut node.kind, &b.field, val);
-                            }
-                        }
+                let dag = DependencyGraph::build_with_tnp(
+                    &self.features,
+                    &self.tnp_face_refs,
+                    &self.tnp_edge_refs,
+                );
+                let prep = self.prepare_eval_features(&dag);
+                if !prep.geometry_stale {
+                    let limit = self
+                        .rollback_count
+                        .unwrap_or(prep.eval_features.len())
+                        .min(prep.eval_features.len());
+                    let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+                    for feat in &prep.eval_features[..limit] {
+                        prev_hash = prev_hash.and_then(|ph| {
+                            compute_feature_chain_hash(
+                                ph,
+                                feat,
+                                self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                                self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                                prep.blocked_features.contains(&feat.id),
+                            )
+                        });
                     }
-                    cloned
-                };
-                let limit = self
-                    .rollback_count
-                    .unwrap_or(eval_features.len())
-                    .min(eval_features.len());
-                let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
-                for feat in &eval_features[..limit] {
-                    prev_hash = prev_hash.and_then(|ph| {
-                        compute_feature_chain_hash(
-                            ph,
-                            feat,
-                            self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
-                            self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
-                        )
-                    });
-                }
-                if limit > 0 && prev_hash == Some(fa.chain_hash) {
-                    return Some(std::sync::Arc::clone(&fa.mesh));
+                    if limit > 0 && prev_hash == Some(fa.chain_hash) {
+                        return Some(std::sync::Arc::clone(&fa.mesh));
+                    }
                 }
             }
         }
@@ -2123,43 +2233,36 @@ impl PartDocument {
     /// hit this reads directly from the cached terminal `EvalState` in `O(1)` (`~10 us`, zero
     /// OCCT rebuild and zero `RenderMesh` clone).
     pub fn cached_error_count(&self, cache: &mut RebuildCache, linear_deflection: f64) -> usize {
-        let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
         let dag = DependencyGraph::build_with_tnp(
             &self.features,
             &self.tnp_face_refs,
             &self.tnp_edge_refs,
         );
-        let pre_err_count = dag.detect_cycles().len() + param_errors.len();
-        let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
-            self.features.clone()
-        } else {
-            let mut cloned = self.features.clone();
-            for b in &self.parameter_bindings {
-                if let Ok(val) = eval_expression(&b.expr, &resolved_parameters) {
-                    if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
-                        let _ = apply_feature_field(&mut node.kind, &b.field, val);
-                    }
-                }
-            }
-            cloned
-        };
+        let prep = self.prepare_eval_features(&dag);
+        let pre_err_count = prep
+            .pre_diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .count();
         let limit = self
             .rollback_count
-            .unwrap_or(eval_features.len())
-            .min(eval_features.len());
+            .unwrap_or(prep.eval_features.len())
+            .min(prep.eval_features.len());
         if limit == 0 {
             return pre_err_count;
         }
-        if cache.chain_hashes.len() >= limit && cache.entries.len() >= limit {
+        if !prep.geometry_stale && cache.chain_hashes.len() >= limit && cache.entries.len() >= limit
+        {
             let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
             let mut all_match = true;
-            for (i, feat) in eval_features[..limit].iter().enumerate() {
+            for (i, feat) in prep.eval_features[..limit].iter().enumerate() {
                 prev_hash = prev_hash.and_then(|ph| {
                     compute_feature_chain_hash(
                         ph,
                         feat,
                         self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
                         self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        prep.blocked_features.contains(&feat.id),
                     )
                 });
                 if prev_hash != Some(cache.chain_hashes[i]) {
@@ -2200,252 +2303,279 @@ impl PartDocument {
             &self.tnp_face_refs,
             &self.tnp_edge_refs,
         );
-        let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
-        let mut pre_diagnostics = Vec::new();
-        for cyc in dag.detect_cycles() {
-            let cyc_str: Vec<String> = cyc.iter().map(|id| format!("#{id}")).collect();
-            pre_diagnostics.push(FeatureDiagnostic::error(
-                cyc.first().copied().unwrap_or(0),
-                DiagCode::InvalidParameter,
-                format!(
-                    "Zyklische Feature-Abhängigkeit im DAG erkannt: {}",
-                    cyc_str.join(" -> ")
-                ),
-            ));
-        }
-        for (pname, perr) in param_errors {
-            pre_diagnostics.push(FeatureDiagnostic::error(
-                0,
-                DiagCode::InvalidParameter,
-                format!("Parameter '{pname}': {perr}"),
-            ));
-        }
-
-        // Apply live parameter bindings onto evaluation features so cache hashes reflect resolved values.
-        let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
-            self.features.clone()
-        } else {
-            let mut cloned = self.features.clone();
-            for b in &self.parameter_bindings {
-                match eval_expression(&b.expr, &resolved_parameters) {
-                    Ok(val) => {
-                        if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
-                            if !apply_feature_field(&mut node.kind, &b.field, val) {
-                                pre_diagnostics.push(FeatureDiagnostic::warning(
-                                    b.feature_id,
-                                    DiagCode::InvalidParameter,
-                                    format!(
-                                        "Parameterbindung ignoriert: Feld '{}' existiert nicht auf '{}'",
-                                        b.field, node.name
-                                    ),
-                                ));
-                            }
-                        } else {
-                            pre_diagnostics.push(FeatureDiagnostic::warning(
-                                b.feature_id,
-                                DiagCode::MissingReference,
-                                format!(
-                                    "Parameterbindung ignoriert: Ziel-Feature #{} existiert nicht",
-                                    b.feature_id
-                                ),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        pre_diagnostics.push(FeatureDiagnostic::error(
-                            b.feature_id,
-                            DiagCode::InvalidParameter,
-                            format!("Gleichung für Feld '{}': {e}", b.field),
-                        ));
-                    }
-                }
-            }
-            cloned
-        };
+        let PreparedEvalPlan {
+            resolved_parameters,
+            eval_features,
+            mut pre_diagnostics,
+            blocked_features,
+            geometry_stale,
+        } = self.prepare_eval_features(&dag);
+        let directly_diagnosed_blocked: HashSet<FeatureId> = pre_diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .map(|d| d.feature_id)
+            .collect();
+        let mut blocked_feature_ids: Vec<FeatureId> = blocked_features.iter().copied().collect();
+        blocked_feature_ids.sort_unstable();
 
         let limit = self
             .rollback_count
             .unwrap_or(eval_features.len())
             .min(eval_features.len());
 
-        let (mut state, feature_timings, reused_features, evaluated_features, final_chain_hash) =
-            if let Some(c) = cache.as_deref_mut() {
-                let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
-                let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
-                for feat in &eval_features {
-                    let h = prev_hash.and_then(|ph| {
-                        compute_feature_chain_hash(
-                            ph,
-                            feat,
-                            self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
-                            self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
-                        )
-                    });
-                    chain_hashes.push(h);
-                    prev_hash = h;
-                }
+        let dag_branch_hashes = compute_dag_branch_hashes(
+            &eval_features[..limit],
+            &blocked_features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
 
-                let mut k = 0usize;
-                while k < c.chain_hashes.len()
-                    && k < chain_hashes.len()
-                    && chain_hashes[k] == Some(c.chain_hashes[k])
-                {
-                    k += 1;
-                }
-                c.chain_hashes.truncate(k);
-                c.entries.truncate(k);
+        let (
+            mut state,
+            feature_timings,
+            reused_features,
+            evaluated_features,
+            selective_cache_hits,
+            final_chain_hash,
+        ) = if let Some(c) = cache.as_deref_mut() {
+            let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
+            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+            for feat in &eval_features {
+                let h = prev_hash.and_then(|ph| {
+                    compute_feature_chain_hash(
+                        ph,
+                        feat,
+                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        blocked_features.contains(&feat.id),
+                    )
+                });
+                chain_hashes.push(h);
+                prev_hash = h;
+            }
 
-                // Find nearest retained snapshot <= k.min(limit) (supports byte-budgeted prefix eviction!).
-                let max_resume = k.min(limit);
-                let mut start = 0usize;
-                let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
-                if max_resume > 0 {
-                    if let Some(snap_idx) =
-                        c.entries[..max_resume].iter().rposition(|e| e.is_some())
-                    {
-                        if let Some(ref entry) = c.entries[snap_idx] {
-                            match entry.state.try_clone() {
-                                Ok(mut cloned) => {
-                                    cloned.tnp_face_refs = self.tnp_face_refs.clone();
-                                    cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
-                                    start = snap_idx + 1;
-                                    st = cloned;
-                                }
-                                Err(_) => {
-                                    c.clear();
-                                }
+            let mut k = 0usize;
+            while k < c.chain_hashes.len()
+                && k < chain_hashes.len()
+                && chain_hashes[k] == Some(c.chain_hashes[k])
+            {
+                k += 1;
+            }
+            c.chain_hashes.truncate(k);
+            c.entries.truncate(k);
+
+            // Find nearest retained snapshot <= k.min(limit) (supports byte-budgeted prefix eviction!).
+            let max_resume = k.min(limit);
+            let mut start = 0usize;
+            let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+            if max_resume > 0 {
+                if let Some(snap_idx) = c.entries[..max_resume].iter().rposition(|e| e.is_some()) {
+                    if let Some(ref entry) = c.entries[snap_idx] {
+                        match entry.state.try_clone() {
+                            Ok(mut cloned) => {
+                                cloned.tnp_face_refs = self.tnp_face_refs.clone();
+                                cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                                start = snap_idx + 1;
+                                st = cloned;
+                            }
+                            Err(_) => {
+                                c.clear();
                             }
                         }
                     }
                 }
+            }
 
-                let mut timings = Vec::with_capacity(limit);
-                for (i, feat) in eval_features.iter().enumerate().take(start) {
-                    let (fc, ec) = c
-                        .entries
-                        .get(i)
-                        .and_then(|e| e.as_ref())
-                        .map(|ce| (ce.state.last_face_count, ce.state.last_edge_count))
-                        .unwrap_or((st.last_face_count, st.last_edge_count));
+            let mut timings = Vec::with_capacity(limit);
+            for (i, feat) in eval_features.iter().enumerate().take(start) {
+                let (fc, ec) = c
+                    .entries
+                    .get(i)
+                    .and_then(|e| e.as_ref())
+                    .map(|ce| (ce.state.last_face_count, ce.state.last_edge_count))
+                    .unwrap_or((st.last_face_count, st.last_edge_count));
+                timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: 0.0,
+                    from_cache: true,
+                    face_count: fc,
+                    edge_count: ec,
+                });
+            }
+
+            let mut snapshot_ok = true;
+            let mut selective_hits = 0usize;
+            for i in start..limit {
+                let feat = &eval_features[i];
+                if blocked_features.contains(&feat.id) {
+                    if !directly_diagnosed_blocked.contains(&feat.id) {
+                        st.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Feature '{}' (#{}) blockiert wegen vorgelagerter ungültiger Parameterbindung oder Zyklus (Geometrie veraltet).",
+                                feat.name, feat.id
+                            ),
+                        ));
+                    }
                     timings.push(FeatureTiming {
                         feature_id: feat.id,
                         name: feat.name.clone(),
                         icon: feat.icon().to_string(),
                         elapsed_ms: 0.0,
-                        from_cache: true,
-                        face_count: fc,
-                        edge_count: ec,
+                        from_cache: false,
+                        face_count: st.last_face_count,
+                        edge_count: st.last_edge_count,
                     });
+                    snapshot_ok = false;
+                    continue;
                 }
 
-                let mut snapshot_ok = true;
-                for i in start..limit {
-                    let feat = &eval_features[i];
-                    let prev_gen = st.solid_generation;
-                    let prev_had_solid = st.current_solid.is_some();
-                    st.tnp_advanced_inline = false;
-                    let ft0 = Instant::now();
-                    st.apply_feature(feat);
-                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                    if st.solid_generation != prev_gen {
-                        if let Some(ch) = chain_hashes[i] {
-                            st.last_solid_chain_hash = ch;
-                        }
-                        if !st.tnp_advanced_inline {
-                            st.advance_tnp_after_feature(feat.id, prev_had_solid);
-                        }
-                        st.refresh_topology_counts();
-                        if let Some(ref mut q) = st.last_operation_quality {
-                            let tnp_ok = st
-                                .tnp_registry
-                                .verify_completeness(st.last_face_count, None);
-                            q.set_tnp_complete(tnp_ok);
-                        }
-                    }
-                    timings.push(FeatureTiming {
-                        feature_id: feat.id,
-                        name: feat.name.clone(),
-                        icon: feat.icon().to_string(),
-                        elapsed_ms: felapsed,
-                        from_cache: false,
-                        face_count: st.last_face_count,
-                        edge_count: st.last_edge_count,
-                    });
+                let prev_gen = st.solid_generation;
+                let prev_had_solid = st.current_solid.is_some();
+                st.tnp_advanced_inline = false;
+                let ft0 = Instant::now();
+                let selective_hit = st.apply_feature_with_selective_cache(
+                    feat,
+                    dag_branch_hashes.get(&feat.id).copied(),
+                    c,
+                );
+                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                if selective_hit {
+                    selective_hits += 1;
+                }
+                if st.solid_generation != prev_gen {
                     if let Some(ch) = chain_hashes[i] {
-                        if snapshot_ok && i < MAX_CACHE_ENTRIES {
-                            if i < c.chain_hashes.len() {
-                                c.chain_hashes[i] = ch;
-                                if c.entries[i].is_none() {
-                                    if let Ok(cloned) = st.try_clone() {
-                                        let est_b = cloned.estimated_memory_bytes();
-                                        c.entries[i] = Some(CacheEntry {
-                                            state: cloned,
-                                            estimated_bytes: est_b,
-                                        });
-                                    }
-                                }
-                            } else if i == c.chain_hashes.len() {
-                                match st.try_clone() {
-                                    Ok(cloned) => {
-                                        let est_b = cloned.estimated_memory_bytes();
-                                        c.chain_hashes.push(ch);
-                                        c.entries.push(Some(CacheEntry {
-                                            state: cloned,
-                                            estimated_bytes: est_b,
-                                        }));
-                                    }
-                                    Err(_) => {
-                                        c.clear();
-                                        snapshot_ok = false;
-                                    }
+                        st.last_solid_chain_hash = ch;
+                    }
+                    if !st.tnp_advanced_inline {
+                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                    }
+                    st.refresh_topology_counts();
+                    if let Some(ref mut q) = st.last_operation_quality {
+                        let tnp_ok = st
+                            .tnp_registry
+                            .verify_completeness(st.last_face_count, None);
+                        q.set_tnp_complete(tnp_ok);
+                    }
+                }
+                timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: felapsed,
+                    from_cache: selective_hit,
+                    face_count: st.last_face_count,
+                    edge_count: st.last_edge_count,
+                });
+                if let Some(ch) = chain_hashes[i] {
+                    if snapshot_ok && !geometry_stale && i < MAX_CACHE_ENTRIES {
+                        if i < c.chain_hashes.len() {
+                            c.chain_hashes[i] = ch;
+                            if c.entries[i].is_none() {
+                                if let Ok(cloned) = st.try_clone() {
+                                    let est_b = cloned.estimated_memory_bytes();
+                                    c.entries[i] = Some(CacheEntry {
+                                        state: cloned,
+                                        estimated_bytes: est_b,
+                                    });
                                 }
                             }
-                            c.enforce_memory_budget();
+                        } else if i == c.chain_hashes.len() {
+                            match st.try_clone() {
+                                Ok(cloned) => {
+                                    let est_b = cloned.estimated_memory_bytes();
+                                    c.chain_hashes.push(ch);
+                                    c.entries.push(Some(CacheEntry {
+                                        state: cloned,
+                                        estimated_bytes: est_b,
+                                    }));
+                                }
+                                Err(_) => {
+                                    c.clear();
+                                    snapshot_ok = false;
+                                }
+                            }
                         }
-                    } else {
-                        snapshot_ok = false;
+                        c.enforce_memory_budget();
                     }
-                }
-                let fin_ch = if limit > 0 {
-                    chain_hashes[limit - 1]
                 } else {
-                    None
-                };
-                (st, timings, start, limit.saturating_sub(start), fin_ch)
+                    snapshot_ok = false;
+                }
+            }
+            let fin_ch = if limit > 0 && !geometry_stale {
+                chain_hashes[limit - 1]
             } else {
-                let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
-                let mut timings = Vec::with_capacity(limit);
-                for feat in &eval_features[..limit] {
-                    let prev_gen = st.solid_generation;
-                    let prev_had_solid = st.current_solid.is_some();
-                    st.tnp_advanced_inline = false;
-                    let ft0 = Instant::now();
-                    st.apply_feature(feat);
-                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                    if st.solid_generation != prev_gen {
-                        if !st.tnp_advanced_inline {
-                            st.advance_tnp_after_feature(feat.id, prev_had_solid);
-                        }
-                        st.refresh_topology_counts();
-                        if let Some(ref mut q) = st.last_operation_quality {
-                            let tnp_ok = st
-                                .tnp_registry
-                                .verify_completeness(st.last_face_count, None);
-                            q.set_tnp_complete(tnp_ok);
-                        }
+                None
+            };
+            (
+                st,
+                timings,
+                start,
+                limit.saturating_sub(start),
+                selective_hits,
+                fin_ch,
+            )
+        } else {
+            let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+            let mut timings = Vec::with_capacity(limit);
+            let mut eval_count = 0usize;
+            for feat in &eval_features[..limit] {
+                if blocked_features.contains(&feat.id) {
+                    if !directly_diagnosed_blocked.contains(&feat.id) {
+                        st.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            format!(
+                                "Feature '{}' (#{}) blockiert wegen vorgelagerter ungültiger Parameterbindung oder Zyklus (Geometrie veraltet).",
+                                feat.name, feat.id
+                            ),
+                        ));
                     }
                     timings.push(FeatureTiming {
                         feature_id: feat.id,
                         name: feat.name.clone(),
                         icon: feat.icon().to_string(),
-                        elapsed_ms: felapsed,
+                        elapsed_ms: 0.0,
                         from_cache: false,
                         face_count: st.last_face_count,
                         edge_count: st.last_edge_count,
                     });
+                    continue;
                 }
-                (st, timings, 0, limit, None)
-            };
+                let prev_gen = st.solid_generation;
+                let prev_had_solid = st.current_solid.is_some();
+                st.tnp_advanced_inline = false;
+                let ft0 = Instant::now();
+                st.apply_feature(feat);
+                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                eval_count += 1;
+                if st.solid_generation != prev_gen {
+                    if !st.tnp_advanced_inline {
+                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                    }
+                    st.refresh_topology_counts();
+                    if let Some(ref mut q) = st.last_operation_quality {
+                        let tnp_ok = st
+                            .tnp_registry
+                            .verify_completeness(st.last_face_count, None);
+                        q.set_tnp_complete(tnp_ok);
+                    }
+                }
+                timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: felapsed,
+                    from_cache: false,
+                    face_count: st.last_face_count,
+                    edge_count: st.last_edge_count,
+                });
+            }
+            (st, timings, 0, eval_count, 0, None)
+        };
 
         if !pre_diagnostics.is_empty() {
             pre_diagnostics.extend(state.diagnostics);
@@ -2453,11 +2583,13 @@ impl PartDocument {
         }
 
         let deflection_bits = linear_deflection.to_bits();
-        // Cache 2.0 final-artifact fast path:
-        //  (1) Exact full-tree cache hit (evaluated_features == 0 & chain_hash match), OR
-        //  (2) Trailing non-solid fast path (only trailing RefPlane/RefAxis/RefPoint/unused Sketch
-        //      changed after the last solid-producing feature -> solid_generation & solid_chain_hash match!).
-        let cached_hit = if let Some(c) = cache.as_deref() {
+        // Cache 2.0 final-artifact fast path (never serves stale geometry as clean cached artifact!).
+        let cached_hit = if geometry_stale {
+            if let Some(c) = cache.as_deref_mut() {
+                c.final_artifacts = None;
+            }
+            None
+        } else if let Some(c) = cache.as_deref() {
             c.final_artifacts
                 .as_ref()
                 .filter(|fa| {
@@ -2612,6 +2744,9 @@ impl PartDocument {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             reused_features,
             evaluated_features,
+            selective_cache_hits,
+            blocked_feature_ids,
+            geometry_stale,
         }
     }
 }

@@ -28,6 +28,9 @@ struct FaceHistoryEntryFfi;
 struct ShapeHistoryFfi;
 struct EdgeAdjacencyFfi;
 struct BrepPointProjectionFfi;
+struct BooleanRecoveryFfi;
+struct HealingMatchAuditFfi;
+struct OcctMutexProfileFfi;
 struct PmiDatumFfi;
 struct PmiGdtFfi;
 
@@ -38,11 +41,26 @@ struct FaceHistoryRecordCpp {
     uint32_t split_index = 0;
 };
 
+struct BooleanRecoveryRecordCpp {
+    bool used_boolean = false;
+    uint32_t stage_used = 0;
+    bool healing_applied = false;
+    double fuzzy_used_mm = 0.0;
+    double max_allowed_fuzzy_mm = 0.0;
+    double min_edge_length_mm = 0.0;
+    double model_scale_mm = 0.0;
+    double max_existing_tol_mm = 0.0;
+    double min_gap_guard_mm = 0.0;
+    uint32_t healing_ambiguous_faces = 0;
+    uint32_t healing_unmatched_faces = 0;
+};
+
 struct ShapeHandle {
     TopoDS_Shape shape;
     std::vector<FaceHistoryRecordCpp> face_history;
     std::vector<uint32_t> deleted_a_faces;
     std::vector<uint32_t> deleted_b_faces;
+    BooleanRecoveryRecordCpp boolean_recovery;
     ShapeHandle() = default;
     explicit ShapeHandle(const TopoDS_Shape& s) : shape(s) {}
     ~ShapeHandle();
@@ -434,6 +452,10 @@ rust::Vec<BrepPointProjectionFfi> project_points_to_brep_faces(
     rust::Slice<const uint32_t> cand_face_ids,
     rust::Slice<const uint32_t> cand_offsets);
 uint64_t estimate_shape_native_memory_bytes(const ShapeHandle& shape);
+BooleanRecoveryFfi get_boolean_recovery_report(const ShapeHandle& shape);
+HealingMatchAuditFfi audit_healing_face_match(const ShapeHandle& orig, const ShapeHandle& healed);
+OcctMutexProfileFfi get_occt_mutex_profile();
+void reset_occt_mutex_profile();
 
 struct AssemblyStepPartEntry {
     TopoDS_Shape shape;

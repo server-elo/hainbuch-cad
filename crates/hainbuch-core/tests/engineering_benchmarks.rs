@@ -8239,3 +8239,155 @@ fn bench45_v17_9_pmi_tnp_fem_probes_and_industrial_cad() {
     assert!(disc.gci_probe_stress_fine_pct.is_some());
     assert!(disc.fourth_grid_stress_relative_error_pct.is_some());
 }
+
+/// Benchmark 46 (V18.0.0): Adaptive G2 Continuity Refinement, OCCT Mutex Contention Profiling,
+/// Boolean Recovery Telemetry & CAM Stepped-Flange Boss Safety.
+#[test]
+fn bench46_v18_0_adaptive_g2_occt_mutex_cam_boss_and_boolean_policy() {
+    use hainbuch_core::cam::{generate_cam_program, CamConfig};
+    use hainbuch_core::document::FeatureNode;
+    use hainbuch_kernel::{occt_mutex_profile, BrepSolid};
+
+    // Gate 1: Adaptive G2 surface continuity refines freeform/lofted surfaces and counts samples
+    let loft = BrepSolid::loft_polygons(
+        &[
+            vec![
+                [-20.0, 0.0, -20.0],
+                [20.0, 0.0, -20.0],
+                [20.0, 0.0, 20.0],
+                [-20.0, 0.0, 20.0],
+            ],
+            vec![
+                [-14.0, 20.0, -18.0],
+                [18.0, 20.0, -14.0],
+                [14.0, 20.0, 18.0],
+                [-18.0, 20.0, 14.0],
+            ],
+            vec![
+                [-10.0, 40.0, -10.0],
+                [10.0, 40.0, -10.0],
+                [10.0, 40.0, 10.0],
+                [-10.0, 40.0, 10.0],
+            ],
+        ],
+        false, // smooth BSpline loft
+    )
+    .unwrap();
+    let cont = loft.audit_surface_continuity();
+    assert!(cont.evaluated_edge_count > 0);
+    assert!(
+        cont.adaptive_refinements > 0
+            && cont.total_samples_evaluated > cont.evaluated_edge_count * 5,
+        "Adaptive G2 audit must refine freeform/BSpline loft edges beyond 5 fixed stations: {cont:?}"
+    );
+
+    // Gate 2: OCCT mutex contention profiler records acquisitions without overhead
+    let p_before = occt_mutex_profile();
+    let b1 = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
+    let b2 = BrepSolid::make_box([10.0, 10.0, 10.0], [5.0, 0.0, 0.0]).unwrap();
+    let fused = b1.fuse(&b2).unwrap();
+    let p_after = occt_mutex_profile();
+    assert!(
+        p_after.acquisitions > p_before.acquisitions,
+        "OCCT mutex profiler must track live acquisitions: before={p_before:?}, after={p_after:?}"
+    );
+
+    // Gate 3: OperationQualityReport carries BooleanRecoveryReport telemetry
+    let op_q = fused.audit_operation_quality(Some(&b1), "Fuse", true);
+    let br = op_q
+        .boolean_recovery
+        .as_ref()
+        .expect("Boolean quality report must carry BooleanRecoveryReport");
+    assert!(br.used_boolean && br.stage_used >= 1 && br.fuzzy_used_mm <= br.max_allowed_fuzzy_mm);
+
+    // Gate 4: CAM adaptive trochoidal clearing on stepped flange never gouges raised central boss,
+    // while genuinely unobstructed rectangular pockets still machine inside their pocket floor
+    let flange = PartDocument::sample_hainbuch_flange();
+    let out_f = flange.rebuild(0.25);
+    let cam_f = generate_cam_program(
+        &flange,
+        &out_f.mesh,
+        &out_f.mass_props,
+        &CamConfig {
+            enable_adaptive_trochoidal: true,
+            ..CamConfig::default()
+        },
+    );
+    let tri_f = cam_f.safety.tridexel_verification.as_ref().unwrap();
+    assert!(
+        tri_f.safe_for_simulation
+            && tri_f.finish_part_gouges == 0
+            && tri_f.removed_volume_mm3 > 0.0,
+        "Stepped Hainbuch flange adaptive clearing must not gouge central raised boss: {tri_f:?}"
+    );
+
+    // Unobstructed rectangular pocket in a block -> machined cleanly without gouging floor or 4 walls
+    let mut pocket_doc = PartDocument::empty("Rectangular Pocket CAM Test");
+    let mut sk_base = hainbuch_sketch::Sketch2D::new();
+    sk_base.add_rectangle(-40.0, -40.0, 80.0, 80.0, false);
+    pocket_doc.features.push(FeatureNode {
+        id: 1,
+        name: "Block Sketch".into(),
+        suppressed: false,
+        folder: None,
+        kind: FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_base,
+        },
+    });
+    pocket_doc.features.push(FeatureNode {
+        id: 2,
+        name: "Block".into(),
+        suppressed: false,
+        folder: None,
+        kind: FeatureKind::ExtrudeBoss {
+            sketch_id: 1,
+            depth_mm: 30.0,
+            symmetric: false,
+            reverse: false,
+        },
+    });
+    let mut sk_pkt = hainbuch_sketch::Sketch2D::new();
+    sk_pkt.add_rectangle(-20.0, -20.0, 40.0, 40.0, false);
+    pocket_doc.features.push(FeatureNode {
+        id: 3,
+        name: "Pocket Sketch".into(),
+        suppressed: false,
+        folder: None,
+        kind: FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 30.0),
+            plane_feature_id: None,
+            sketch: sk_pkt,
+        },
+    });
+    pocket_doc.features.push(FeatureNode {
+        id: 4,
+        name: "Pocket Cut".into(),
+        suppressed: false,
+        folder: None,
+        kind: FeatureKind::ExtrudeCut {
+            sketch_id: 3,
+            depth_mm: 12.0,
+            through_all: false,
+            symmetric: false,
+            reverse: true,
+        },
+    });
+    let out_p = pocket_doc.rebuild(0.25);
+    assert!(!out_p.has_errors());
+    let cam_p = generate_cam_program(
+        &pocket_doc,
+        &out_p.mesh,
+        &out_p.mass_props,
+        &CamConfig {
+            enable_adaptive_trochoidal: true,
+            ..CamConfig::default()
+        },
+    );
+    let tri_p = cam_p.safety.tridexel_verification.as_ref().unwrap();
+    assert!(
+        tri_p.safe_for_simulation && tri_p.finish_part_gouges == 0 && tri_p.removed_volume_mm3 > 0.0,
+        "Unobstructed rectangular pocket must machine cleanly without wall or floor gouges: {tri_p:?}"
+    );
+}

@@ -923,23 +923,47 @@ impl TnpRegistry {
                         f.id, fp.surface_kind, f.surface_type
                     ));
                 }
-                let d = ((fp.centroid_mm[0] - f64::from(f.centroid[0])).powi(2)
-                    + (fp.centroid_mm[1] - f64::from(f.centroid[1])).powi(2)
-                    + (fp.centroid_mm[2] - f64::from(f.centroid[2])).powi(2))
-                .sqrt();
-                if !d.is_finite() || d > char_tol {
+                if !fp.centroid_mm.iter().all(|v| v.is_finite()) {
                     issues.push(format!(
-                        "face_id {} centroid drift {d:.4} mm > tol {char_tol:.4} mm",
-                        f.id
+                        "face_id {} fingerprint centroid contains non-finite coordinate ({:?})",
+                        f.id, fp.centroid_mm
                     ));
+                } else if !f.centroid.iter().all(|v| v.is_finite()) {
+                    issues.push(format!(
+                        "face_id {} mesh centroid contains non-finite coordinate ({:?})",
+                        f.id, f.centroid
+                    ));
+                } else {
+                    let d = ((fp.centroid_mm[0] - f64::from(f.centroid[0])).powi(2)
+                        + (fp.centroid_mm[1] - f64::from(f.centroid[1])).powi(2)
+                        + (fp.centroid_mm[2] - f64::from(f.centroid[2])).powi(2))
+                    .sqrt();
+                    if !d.is_finite() || d > char_tol {
+                        issues.push(format!(
+                            "face_id {} centroid drift {d:.4} mm > tol {char_tol:.4} mm",
+                            f.id
+                        ));
+                    }
                 }
+                let fp_n_finite = fp.normal.iter().all(|v| v.is_finite());
+                let mesh_n_finite = f.normal.iter().all(|v| v.is_finite());
                 let n1 =
                     (fp.normal[0].powi(2) + fp.normal[1].powi(2) + fp.normal[2].powi(2)).sqrt();
                 let n2 = (f64::from(f.normal[0]).powi(2)
                     + f64::from(f.normal[1]).powi(2)
                     + f64::from(f.normal[2]).powi(2))
                 .sqrt();
-                if n1 > 1e-6 && n2 > 1e-6 {
+                if !fp_n_finite || !n1.is_finite() || n1 <= 1e-6 {
+                    issues.push(format!(
+                        "face_id {} fingerprint normal is degenerate or non-finite ({:?})",
+                        f.id, fp.normal
+                    ));
+                } else if !mesh_n_finite || !n2.is_finite() || n2 <= 1e-6 {
+                    issues.push(format!(
+                        "face_id {} mesh normal is degenerate or non-finite ({:?})",
+                        f.id, f.normal
+                    ));
+                } else {
                     let dot = (fp.normal[0] * f64::from(f.normal[0])
                         + fp.normal[1] * f64::from(f.normal[1])
                         + fp.normal[2] * f64::from(f.normal[2]))
@@ -951,10 +975,20 @@ impl TnpRegistry {
                         ));
                     }
                 }
-                if fp.area_mm2.is_finite() && f.area_mm2.is_finite() {
+                if !fp.area_mm2.is_finite() || fp.area_mm2 <= 0.0 {
+                    issues.push(format!(
+                        "face_id {} fingerprint area is non-finite or non-positive ({})",
+                        f.id, fp.area_mm2
+                    ));
+                } else if !f.area_mm2.is_finite() || f.area_mm2 <= 0.0 {
+                    issues.push(format!(
+                        "face_id {} mesh area is non-finite or non-positive ({})",
+                        f.id, f.area_mm2
+                    ));
+                } else {
                     let area_denom = fp.area_mm2.abs().max(f.area_mm2.abs()).max(1e-6);
                     let rel_area = (fp.area_mm2 - f.area_mm2).abs() / area_denom;
-                    if rel_area > 0.05 {
+                    if !rel_area.is_finite() || rel_area > 0.05 {
                         issues.push(format!(
                             "face_id {} area mismatch {:.2}% > 5.0%",
                             f.id,

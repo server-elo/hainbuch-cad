@@ -261,17 +261,8 @@ fn apply_single_command(
             if !doc.features.iter().any(|f| f.id == *feature_id) {
                 return Err(CommandError::FeatureNotFound(*feature_id));
             }
-            DependencyGraph::can_delete(&doc.features, *feature_id).map_err(|deps| {
-                let msg = deps
-                    .into_iter()
-                    .map(|(fid, nm)| format!("#{fid} ('{nm}')"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                CommandError::DagViolation(format!(
-                    "Feature #{feature_id} hat noch abhaengige Kinder: {msg}"
-                ))
-            })?;
-            doc.features.retain(|f| f.id != *feature_id);
+            doc.delete_feature_checked(*feature_id)
+                .map_err(CommandError::DagViolation)?;
             Ok(format!("Feature #{feature_id} geloescht"))
         }
         DomainCommand::Batch { commands } => {

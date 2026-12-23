@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v18.0.0] - 2026-12-23
+
+### Neu in v18.0.0 — Kernel-to-Metrology Integrity Chain: Strict C++ Healing History, Scale-Aware Boolean Tolerance Policy, 3-State B-Rep Projection Certification, Parametric DAG Blocking & Selective Multi-Body Caching, 6×6 CMM Registration Covariance, Adaptive G2 Continuity & OCCT Mutex Profiling (`val18` 12-Gate Suite, `bench46`, unverändert 36 MCP-Tools)
+- **P0 — C++ Healing History ohne erzwungene Flächenzuordnung (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `occt_bridge.h`, `lib.rs`)**:
+  - Ersetzt den gierigen, unbegrenzten Fallback-Matcher in `heal_copy_recording_history()` durch den neuen strikten globalen 1:1-Matcher `match_healed_faces_strict()` (auch direkt auditierbar via `BrepSolid::audit_healing_face_match()`):
+    - Harte Flächentyp-Gleichheit (`sg.stype == cg.stype`, kein `+50`-Soft-Penalty mehr).
+    - Harte Akzeptanzgrenzen für Schwerpunktabstand (`clamp(0,5% * L_char, 0,01..=0,50) mm`), relative Flächenabweichung (`<= 5%`), Normalenausrichtung (`dot >= 0,995`) und mittlere Krümmung (`<= 15%`).
+    - Zeilen- UND Spalten-Mehrdeutigkeitsprüfung: konkurrieren zwei nahezu identische Flächen innerhalb der Tie-Bandbreite, wird **keine** Fläche blind zugeordnet.
+    - Nicht zugeordnete oder mehrdeutige Flächen werden explizit via `bridge_hist->Remove(...)` als entfernt/unaufgelöst markiert, sodass TNP niemals eine erfundene `Modified`-Identität erbt.
+- **P0 — Skalen- & Feature-bewusste `GeometryTolerancePolicy` + Boolean-Recovery-Telemetrie (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `occt_bridge.h`, `lib.rs`)**:
+  - Ersetzt feste Fuzzy-Toleranzen `{1e-5, 1e-4, 5e-4}` in `run_boolean_with_healing()` und `run_batch_boolean_with_healing()` durch `compute_geometry_tolerance_policy()` aus Modellmaßstab, kleinster Kantenlänge (`feature_cap = 0,25 * min_edge`), bestehenden B-Rep-Toleranzen und mikroskopischer Inter-Shape-Spalt-Prüfung (`min_gap_guard_mm`, schützt z. B. 0,2-µm-Spalte strikt mit `<= 0,05 µm` Fuzzy-Obergrenze).
+  - Skalenbewusste Sliver-Volumengrenze in `finalize_boolean_result()` unterstützt nun auch valide Mikro-Komponenten (`0,05 mm` Baugröße) ohne falsche `E_ZERO_VOLUME`-Ablehnung.
+  - Jede Boolean-Operation speichert ein `BooleanRecoveryReport` direkt am `ShapeHandle` (`BrepSolid::boolean_recovery_report()`), verdrahtet in `OperationQualityReport::boolean_recovery` und `cad_get_state`.
+- **P0 — 3-Zustands-B-Rep-Projektionszertifizierung ohne `NaN -> 0,0`-Koerzierung (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `lib.rs`, `crates/hainbuch-core/src/metrology.rs`)**:
+  - `project_points_to_brep_faces()` initialisiert `proj_residual_mm` mit `NaN` statt `0.0`, verifiziert Oberflächen-Residuen explizit und klassifiziert jeden Punkt über `BrepProjectionStatus::{Invalid, Unverified, Valid}` (`BrepPointProjection::classify_raw()`). Nicht-endliche Residuen oder Koordinaten setzen `valid = false`, `globally_certified = false` und `PointProjectionSource::Failed`.
+- **P0 — Parametrische Engine blockiert zyklische DAG-Abhängigkeiten & ungültige Parameterbindungen (`crates/hainbuch-core/src/document.rs`, `eval.rs`, `evidence.rs`, `crates/hainbuch-agent/src/session.rs`)**:
+  - Neue zentrale `PartDocument::prepare_eval_features()` erhebt fehlgeschlagene `apply_feature_field`-Bindungen, fehlende Ziel-Features und nicht-endliche Ausdrücke zu `Severity::Error` und blockiert zusammen mit `dag.detect_cycles()` alle betroffenen Features sowie deren transitive DAG-Nachfolger (`blocked_feature_ids`).
+  - Die letzte gültige vorgelagerte Geometrie bleibt sichtbar, wird aber explizit als `geometry_stale = true` gekennzeichnet (`RebuildOutput::has_errors() == true`), sperrt Cache-Fast-Paths und blockiert das `EngineeringEvidenceGraph`-Release-Gate (`release_allowed = false`).
+  - Behebt zugleich ein dadurch aufgedecktes Metadaten-Leck in `DomainCommand::DeleteFeature` (`command_engine.rs`): Löschen über die Unified Command Engine delegiert nun an `PartDocument::delete_feature_checked()`, sodass verwaiste `parameter_bindings`, TNP-Referenzen, `rollback_count` und `configurations` rückstandsfrei bereinigt werden.
+- **P0 — Statistische 6×6-CMM-ICP-Registrierungskovarianz & punktindividuelle Unsicherheitsfortpflanzung (`crates/hainbuch-core/src/metrology.rs`)**:
+  - Ersetzt das naive `2 * RMS / sqrt(N)` durch `compute_icp_registration_covariance()` mit voller 6×6-Kovarianzmatrix $\Sigma_\xi = (\sigma^2 / N_{\text{eff}}) H^+$, 2-stufiger Intraklassenkorrelations- & Raumcluster-Korrektur (`effective_sample_count` verhindert $1/\sqrt{N}$-Kollaps bei 10.000 korrelierten Punkten), voller 6-DOF-Pose-/3D-Kovarianz (`max_pose_u_reg_um`, `max_point_3d_u_reg_um` für schlecht beobachtbare Rotationen) sowie individueller Punkt-Unsicherheit $U_{\text{reg}}(p_i, k=2) = 2\sqrt{j_i^T \Sigma_\xi j_i}$ in `CmmPointDeviation::registration_uncertainty_um`.
+- **P0 — CAM-Multi-Keepout-Fix für gestufte Flansche mit Zentralzapfen (`crates/hainbuch-core/src/cam.rs`)**:
+  - Behebt den vom neuen `v17.9.0`-Multi-Keepout-Tri-Dexel-Verifizierer aufgedeckten realen CAM-Gouge-Bug auf `sample_hainbuch_flange()`: `pocket_floor` filtert gestufte Ringflächen mit hineinragendem Innenzapfen/Boss sowie kreisförmige Stufen mit `< 85%` Rechteck-Füllgrad sauber aus und schaltet auf kollisionsfreies Deckflächen-Clearing oberhalb `mp.bbox_max[1]` um (während echte hindernisfreie Rechtecktaschen weiterhin vollständig trochoidal bearbeitet und gegen Boden + 4 Wände geprüft werden).
+- **P1 — Vollständige TNP-Geometrievalidierung, selektive DAG-Multi-Body-Cache-Invalidierung, adaptive G2-Stetigkeitsprüfung & OCCT-Mutex-Profiling (`tnp.rs`, `eval.rs`, `document.rs`, `occt_bridge.cpp`, `session.rs`, `hainbuch-web`)**:
+  - `TnpRegistry::completeness_issues()` ergänzt die fehlenden `else`-Fehlerzweige und weist `NaN`/nicht-positive Flächeninhalte sowie Null-/nicht-endliche Normalen strikt zurück.
+  - `RebuildCache` ergänzt selektive DAG-Zweig-Caches (`cached_ref_planes`, `cached_sketches`, `cached_branch_solids` inkl. Byte-Budget-Eviction und `RebuildOutput::selective_cache_hits`), sodass Bearbeitungen an Multi-Body-Zweig A den unabhängigen Zweig B selektiv wiederverwenden.
+  - `audit_surface_continuity()` verfeinert Freiform-/NURBS-Kanten und Intervalle mit hohem Tangenten-/Krümmungsgradienten adaptiv (bis zu 2 Unterteilungsstufen + Endpunkt-Guards `0,02`/`0,98`; meldet `adaptive_refinements` & `total_samples_evaluated`).
+  - `OcctScopedLock` misst nebenwirkungsfrei im Fast-Path alle `g_occt_kernel_mutex`-Akquisitionen, Konflikte und Wartezeiten (`occt_mutex_profile()`), live verdrahtet in MCP `cad_get_state` und Web `/api/health`.
+- **Verifikation (`val18` 12-Gate V18 Regression Suite + `bench46`)**:
+  - Alle 12 geforderten V18-Regressionsgates in `crates/hainbuch-core/tests/independent_validation_lab.rs` (`val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite`) sowie `bench46_v18_0_adaptive_g2_occt_mutex_cam_boss_and_boolean_policy` in `engineering_benchmarks.rs` + verdrahtet im Release-Gate `.github/workflows/build-windows.yml`.
+
+---
+
 ## [v17.9.0] - 2026-12-23
 
 ### Neu in v17.9.0 — Certified PMI FaceSignature Defense, Precision TNP Completeness, True 3D FEM Probe Interpolation & 4-Grid Local Stress Verification + 10-Component Industrial CAD Reference Lab (`industrial_cad_lab`, `val17`, `bench45`, unverändert 36 MCP-Tools)

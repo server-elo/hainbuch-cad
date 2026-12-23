@@ -968,6 +968,7 @@ impl AgentSession {
             .collect();
 
         let cstats = hainbuch_core::cache::cache_stats();
+        let occt_mtx = hainbuch_kernel::occt_mutex_profile();
         let memory_telemetry = json!({
             "cache_entries": cstats.entries,
             "memory_bytes": cstats.memory_bytes,
@@ -980,10 +981,19 @@ impl AgentSession {
             "cache_misses": cstats.misses,
             "cache_evictions": cstats.evictions,
             "single_flight_coalesced": cstats.single_flight_coalesced,
+            "occt_mutex": {
+                "acquisitions": occt_mtx.acquisitions,
+                "contended": occt_mtx.contended,
+                "total_wait_ns": occt_mtx.total_wait_ns,
+                "max_wait_ns": occt_mtx.max_wait_ns,
+            },
         });
 
         json!({
             "ok": !self.last_build.has_errors(),
+            "geometry_stale": self.last_build.geometry_stale,
+            "blocked_feature_ids": self.last_build.blocked_feature_ids,
+            "selective_cache_hits": self.last_build.selective_cache_hits,
             "part_name": self.doc.name,
             "material": format!("{:?}", self.doc.material),
             "material_label": self.doc.material.name(),
@@ -992,6 +1002,7 @@ impl AgentSession {
             "mesh_quality": mesh_quality,
             "inertia_kg_mm2": inertia_kg_mm2,
             "memory_telemetry": memory_telemetry,
+            "last_operation_quality": self.last_build.last_operation_quality,
             "features": features,
             "feature_timings": feature_timings,
             "geometry_audit": geometry_audit,

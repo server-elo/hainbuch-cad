@@ -1763,16 +1763,41 @@ pub fn generate_cam_program(
     if config.enable_adaptive_trochoidal {
         let t_rough = &tools[1];
         let t_fin = &tools[2];
+        // Only select genuinely rectangular, unobstructed interior pocket floors for rectangular
+        // adaptive trochoidal clearing: reject annular/stepped shelves that contain a central raised
+        // boss/island (which a rectangular pocket pass would gouge!) and circular pockets whose
+        // bounding-box corners lie inside finished material.
+        let has_interior_protrusion = |pf: &hainbuch_kernel::FaceInfo| -> bool {
+            let fx0 = pf.bbox_min[0] as f64;
+            let fx1 = pf.bbox_max[0] as f64;
+            let fy0 = -(pf.bbox_max[2] as f64);
+            let fy1 = -(pf.bbox_min[2] as f64);
+            let z_floor = pf.centroid[1] as f64;
+            mesh.faces.iter().any(|other| {
+                other.id != pf.id
+                    && (other.bbox_max[1] as f64) > z_floor + 0.5
+                    && (other.bbox_min[0] as f64) > fx0 + 0.2
+                    && (other.bbox_max[0] as f64) < fx1 - 0.2
+                    && -(other.bbox_max[2] as f64) > fy0 + 0.2
+                    && -(other.bbox_min[2] as f64) < fy1 - 0.2
+            })
+        };
         let pocket_floor = mesh
             .faces
             .iter()
             .filter(|f| {
+                let dx = (f.bbox_max[0] - f.bbox_min[0]) as f64;
+                let dz = (f.bbox_max[2] - f.bbox_min[2]) as f64;
+                let rect_area = (dx * dz).max(1e-6);
+                let fill_ratio = f.area_mm2 / rect_area;
                 f.is_planar
                     && f.normal[1] > 0.95
                     && (f.centroid[1] as f64) < mp.bbox_max[1] - 0.5
                     && (f.centroid[1] as f64) > mp.bbox_min[1] + 0.5
-                    && (f.bbox_max[0] - f.bbox_min[0]) as f64 > t_rough.diameter_mm + 2.0
-                    && (f.bbox_max[2] - f.bbox_min[2]) as f64 > t_rough.diameter_mm + 2.0
+                    && dx > t_rough.diameter_mm + 2.0
+                    && dz > t_rough.diameter_mm + 2.0
+                    && fill_ratio >= 0.85
+                    && !has_interior_protrusion(f)
             })
             .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2));
 
@@ -1786,13 +1811,16 @@ pub fn generate_cam_program(
                 pf.centroid[1] as f64,
             )
         } else {
+            // Top-face stock clearing above `mp.bbox_max[1]` (never dipping below the finished top!).
+            let z_clear_bot = mp.bbox_max[1];
+            let z_clear_top = stock_max[1].max(z_clear_bot + 0.5);
             (
                 stock_min[0],
                 stock_max[0],
                 -stock_max[2],
                 -stock_min[2],
-                stock_max[1],
-                mp.bbox_max[1].min(stock_max[1] - 0.5),
+                z_clear_top,
+                z_clear_bot,
             )
         };
 

@@ -2341,3 +2341,816 @@ fn val17_v17_9_certified_pmi_signatures_precision_tnp_and_4grid_probe_stress() {
         "Multi-keepout Tri-Dexel must catch lateral pocket-wall gouge: {cam_rep:?}"
     );
 }
+
+/// Validation Test 18 (V18.0.0 — Complete 12-Gate Kernel, Parametric DAG, TNP & Metrology Suite):
+///
+/// Independently verifies all 12 V18 regression gates across the `OCCT -> History -> TNP -> DAG -> Metrology` chain:
+///  1. Healing with two nearly identical faces -> strict ambiguity rejection (zero guessed matches).
+///  2. Healing without any geometrically matching replacement -> hard surface-type/centroid rejection (zero forced matches).
+///  3. Boolean with a 0.2 um clearance gap -> policy caps fuzzy strictly < 0.2 um and preserves both solids.
+///  4. Boolean across extreme model scales (micro 0.05 mm vs macro 5,000 mm vs mixed-scale) -> adaptive tolerance policy.
+///  5. Cyclic DAG feature dependencies -> affected cycle & downstream features hard-blocked + `geometry_stale = true` + evidence gate blocked.
+///  6. Invalid parameter binding (bad field & missing target) -> feature blocked with `Severity::Error` + `geometry_stale = true` (no stale geometry).
+///  7. TNP fingerprint with `NaN` / non-positive area -> `verify_completeness` fails closed.
+///  8. TNP fingerprint with zero / `NaN` normal -> `verify_completeness` fails closed.
+///  9. CMM ICP with 10,000 correlated points -> 6×6 covariance + ICC effective `N_eff` prevents `1/sqrt(N)` collapse.
+/// 10. CMM ICP with weakly observable rotation -> 6×6 covariance amplifies rotational uncertainty dramatically vs well-conditioned 6-DOF cube.
+/// 11. Non-finite B-Rep projection residual -> 3-state `BrepProjectionStatus::Invalid` (never coerced to `0.0` or `globally_certified`).
+/// 12. Selective DAG-based cache invalidation on independent multi-body branches -> editing Branch A reuses Branch B (`selective_cache_hits >= 3`).
+#[test]
+fn val18_v18_0_twelve_gate_kernel_dag_tnp_metrology_regression_suite() {
+    use hainbuch_core::document::{FeatureKind, FeatureNode, PartDocument};
+    use hainbuch_core::engineering::EngineeringScenario;
+    use hainbuch_core::eval::{RebuildCache, Severity};
+    use hainbuch_core::evidence::EngineeringEvidenceGraph;
+    use hainbuch_core::metrology::{
+        compute_icp_registration_covariance, inspect_cmm_point_cloud_on_brep_with_budget,
+        CmmAlignmentMode, CmmUncertaintyConfig, MetrologyStatus, RegistrationStatus,
+    };
+    use hainbuch_core::params::ParameterBinding;
+    use hainbuch_core::{BasePlane, PlaneRef, RefPlaneDef};
+    use hainbuch_kernel::{BrepPointProjection, BrepProjectionStatus, BrepSolid};
+    use hainbuch_sketch::Sketch2D;
+
+    // -------------------------------------------------------------------------
+    // Gate 1: Healing with two nearly identical faces -> MUST reject as Ambiguous
+    // -------------------------------------------------------------------------
+    {
+        let orig = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let twin_a = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let twin_b = BrepSolid::make_box([20.0, 20.0, 20.0], [0.002, 0.0, 0.0]).unwrap();
+        let healed_ambig = twin_a.combine_compound(&twin_b).unwrap();
+        let audit = orig.audit_healing_face_match(&healed_ambig);
+        assert_eq!(audit.orig_face_count, 6);
+        assert_eq!(audit.healed_face_count, 12);
+        assert_eq!(
+            audit.ambiguous_count, 6,
+            "All 6 box faces facing near-identical 2 um twin candidates must be rejected as ambiguous: {audit:?}"
+        );
+        assert_eq!(
+            audit.matched_count, 0,
+            "Ambiguous healing faces must NEVER be force-matched: {audit:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 2: Healing without geometrically matching replacement -> ZERO forced matches
+    // -------------------------------------------------------------------------
+    {
+        let orig = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        // 2a: Wrong surface type (cylinder centered at identical centroid)
+        let cyl = BrepSolid::make_cylinder(10.0, 20.0, [10.0, 0.0, 10.0], [0.0, 1.0, 0.0]).unwrap();
+        let audit_type = orig.audit_healing_face_match(&cyl);
+        assert_eq!(
+            audit_type.matched_count, 0,
+            "Surface type mismatch (Plane vs Cylinder) must produce zero forced matches: {audit_type:?}"
+        );
+        // 2b: Excessive centroid drift (+5 mm offset)
+        let shifted = BrepSolid::make_box([20.0, 20.0, 20.0], [5.0, 0.0, 0.0]).unwrap();
+        let audit_drift = orig.audit_healing_face_match(&shifted);
+        assert_eq!(
+            audit_drift.matched_count, 0,
+            "5 mm shifted faces exceed acceptance threshold and must not be force-matched: {audit_drift:?}"
+        );
+        assert_eq!(audit_drift.unmatched_count, 6);
+        // 2c: Positive control — tiny 1 um perturbation uniquely matches all 6 faces
+        let tiny_shift = BrepSolid::make_box([20.0, 20.0, 20.0], [0.001, 0.0, 0.0]).unwrap();
+        let audit_ok = orig.audit_healing_face_match(&tiny_shift);
+        assert_eq!(
+            audit_ok.matched_count, 6,
+            "Tiny 1 um shift must match all 6 faces: {audit_ok:?}"
+        );
+        assert_eq!(audit_ok.ambiguous_count, 0);
+        assert_eq!(audit_ok.unmatched_count, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 3: Boolean with a 0.2 um (2e-4 mm) clearance gap -> gap preserved!
+    // -------------------------------------------------------------------------
+    {
+        let box_a = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).unwrap();
+        let box_b = BrepSolid::make_box([10.0, 10.0, 10.0], [10.0002, 0.0, 0.0]).unwrap();
+        let fused = box_a.fuse(&box_b).unwrap();
+        let br = fused.boolean_recovery_report();
+        assert!(br.used_boolean, "Boolean recovery report must be populated");
+        assert!(
+            br.min_gap_guard_mm > 1.5e-4 && br.min_gap_guard_mm < 2.5e-4,
+            "Policy must detect 0.2 um inter-shape gap: {br:?}"
+        );
+        assert!(
+            br.max_allowed_fuzzy_mm <= 6.0e-5 && br.fuzzy_used_mm < 2.0e-4,
+            "Fuzzy tolerance must stay strictly below 0.2 um gap (0.05 um cap): {br:?}"
+        );
+        let mp = fused.mass_properties();
+        assert_eq!(
+            mp.num_solids, 2,
+            "0.2 um clearance gap must NOT be collapsed into 1 merged solid (num_solids={})",
+            mp.num_solids
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 4: Boolean across extreme model scales (micro 0.05 mm vs macro 5,000 mm)
+    // -------------------------------------------------------------------------
+    {
+        let micro_base = BrepSolid::make_box([0.05, 0.05, 0.05], [0.0, 0.0, 0.0]).unwrap();
+        let micro_tool =
+            BrepSolid::make_cylinder(0.01, 0.08, [0.025, -0.015, 0.025], [0.0, 1.0, 0.0]).unwrap();
+        let micro_res = micro_base.cut(&micro_tool).unwrap();
+        let br_micro = micro_res.boolean_recovery_report();
+        assert!(
+            br_micro.max_allowed_fuzzy_mm <= 1e-6,
+            "Micro 0.05 mm Boolean must tighten tolerance ceiling below 1e-6 mm: {br_micro:?}"
+        );
+        let micro_v = micro_res.mass_properties().volume_mm3;
+        let expected_micro_v = 0.05_f64.powi(3) - std::f64::consts::PI * 0.01_f64.powi(2) * 0.05;
+        assert!(
+            (micro_v - expected_micro_v).abs() / expected_micro_v < 0.01,
+            "Micro cut volume mismatch: got {micro_v} vs expected {expected_micro_v}"
+        );
+
+        let macro_base = BrepSolid::make_box([5000.0, 500.0, 5000.0], [0.0, 0.0, 0.0]).unwrap();
+        let macro_tool =
+            BrepSolid::make_cylinder(200.0, 700.0, [2500.0, -100.0, 2500.0], [0.0, 1.0, 0.0])
+                .unwrap();
+        let macro_res = macro_base.cut(&macro_tool).unwrap();
+        let br_macro = macro_res.boolean_recovery_report();
+        assert!(
+            br_macro.max_allowed_fuzzy_mm > br_micro.max_allowed_fuzzy_mm * 100.0,
+            "Macro 5,000 mm policy ({:.2e}) must scale cleanly above micro policy ({:.2e})",
+            br_macro.max_allowed_fuzzy_mm,
+            br_micro.max_allowed_fuzzy_mm
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 5: Cyclic DAG feature dependencies -> hard-blocked + geometry_stale
+    // -------------------------------------------------------------------------
+    {
+        let mut doc = PartDocument::empty("V18 Cyclic DAG Test");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+        doc.features.push(FeatureNode {
+            id: 1,
+            name: "Base Sketch".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 2,
+            name: "Base Boss".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+        // Cyclic pair: RefPlane #3 -> #4 -> #3, plus downstream Sketch #5 & ExtrudeBoss #6
+        doc.features.push(FeatureNode {
+            id: 3,
+            name: "Cyclic Plane A".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: Some(4),
+                    base: BasePlane::Top,
+                    offset_mm: 10.0,
+                    angle_deg: 0.0,
+                    angle_v_deg: 0.0,
+                }),
+                visible: true,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 4,
+            name: "Cyclic Plane B".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: Some(3),
+                    base: BasePlane::Top,
+                    offset_mm: 10.0,
+                    angle_deg: 0.0,
+                    angle_v_deg: 0.0,
+                }),
+                visible: true,
+            },
+        });
+        let mut sk5 = Sketch2D::new();
+        sk5.add_rectangle(0.0, 0.0, 10.0, 10.0, false);
+        doc.features.push(FeatureNode {
+            id: 5,
+            name: "Downstream Sketch".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: Some(3),
+                sketch: sk5,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 6,
+            name: "Downstream Boss".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 5,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+
+        let out = doc.rebuild(0.25);
+        assert!(
+            out.geometry_stale,
+            "Cyclic DAG must mark geometry_stale=true"
+        );
+        assert!(out.has_errors(), "Cyclic DAG must report error status");
+        for blocked_id in [3u32, 4, 5, 6] {
+            assert!(
+                out.blocked_feature_ids.contains(&blocked_id),
+                "Feature #{blocked_id} must be blocked by cyclic DAG: {:?}",
+                out.blocked_feature_ids
+            );
+        }
+        // Valid upstream Base Boss (#2) remains intact & visible as stale pre-error model
+        assert!(
+            (out.mass_props.volume_mm3 - 18_000.0).abs() < 10.0,
+            "Upstream solid should remain intact while cyclic downstream features are blocked (vol={})",
+            out.mass_props.volume_mm3
+        );
+        // Evidence release gate must block release when geometry is stale
+        let ev = EngineeringEvidenceGraph::build(&doc, &out, &EngineeringScenario::default());
+        assert!(
+            !ev.release_allowed,
+            "EngineeringEvidenceGraph must block release when geometry_stale=true"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 6: Invalid parameter binding -> feature blocked (Severity::Error) + stale
+    // -------------------------------------------------------------------------
+    {
+        let mut doc = PartDocument::empty("V18 Invalid Binding Test");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        doc.features.push(FeatureNode {
+            id: 1,
+            name: "Base Sketch".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 2,
+            name: "Base Boss".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+        let mut sk3 = Sketch2D::new();
+        sk3.add_rectangle(50.0, 0.0, 20.0, 20.0, false);
+        doc.features.push(FeatureNode {
+            id: 3,
+            name: "Secondary Sketch".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk3,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 4,
+            name: "Secondary Boss".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 3,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+        doc.parameter_bindings.push(ParameterBinding {
+            feature_id: 4,
+            field: "nonexistent_field_xyz".into(),
+            expr: "25.0".into(),
+        });
+
+        let out = doc.rebuild(0.25);
+        assert!(
+            out.geometry_stale && out.has_errors(),
+            "Invalid parameter binding must block feature and mark geometry stale"
+        );
+        assert!(
+            out.blocked_feature_ids.contains(&4),
+            "Feature #4 must be blocked: {:?}",
+            out.blocked_feature_ids
+        );
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.feature_id == 4 && d.severity == Severity::Error),
+            "Invalid binding must emit Severity::Error (not silently ignored warning): {:?}",
+            out.diagnostics
+        );
+        // Feature #4 must NOT be evaluated with stale depth 15 mm -> volume stays only Base Boss (4,000 mm^3)!
+        assert!(
+            (out.mass_props.volume_mm3 - 4_000.0).abs() < 10.0,
+            "Blocked Feature #4 must not execute with stale parameter (vol={})",
+            out.mass_props.volume_mm3
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gates 7 & 8: TNP fingerprint with NaN area and zero normal -> MUST fail
+    // -------------------------------------------------------------------------
+    {
+        let mut doc = PartDocument::empty("V18 TNP Fingerprint Strictness");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        doc.features.push(FeatureNode {
+            id: 1,
+            name: "Sk".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 2,
+            name: "Box".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+        let out = doc.rebuild(0.25);
+        assert!(
+            out.tnp_registry
+                .verify_completeness(out.mesh.faces.len(), Some(&out.mesh)),
+            "Baseline box TNP completeness must pass"
+        );
+        let first_key = out
+            .tnp_registry
+            .face_id_to_key
+            .get(&out.mesh.faces[0].id)
+            .cloned()
+            .unwrap();
+
+        // Gate 7: NaN area
+        let mut nan_area = out.tnp_registry.clone();
+        nan_area
+            .face_fingerprints
+            .get_mut(&first_key)
+            .unwrap()
+            .area_mm2 = f64::NAN;
+        let issues_nan = nan_area.completeness_issues(out.mesh.faces.len(), Some(&out.mesh));
+        assert!(
+            !issues_nan.is_empty() && issues_nan.iter().any(|s| s.contains("area")),
+            "NaN fingerprint area must fail verify_completeness: {issues_nan:?}"
+        );
+
+        // Gate 8: Zero normal
+        let mut zero_n = out.tnp_registry.clone();
+        zero_n.face_fingerprints.get_mut(&first_key).unwrap().normal = [0.0, 0.0, 0.0];
+        let issues_zero = zero_n.completeness_issues(out.mesh.faces.len(), Some(&out.mesh));
+        assert!(
+            !issues_zero.is_empty() && issues_zero.iter().any(|s| s.contains("normal")),
+            "Zero fingerprint normal must fail verify_completeness: {issues_zero:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 9: CMM ICP with 10,000 correlated points -> no 1/sqrt(N) collapse!
+    // -------------------------------------------------------------------------
+    {
+        let mut pts = Vec::with_capacity(10_000);
+        let mut normals = Vec::with_capacity(10_000);
+        let mut residuals = Vec::with_capacity(10_000);
+        struct FaceSpec {
+            o: [f64; 3],
+            n: [f64; 3],
+            u: [f64; 3],
+            v: [f64; 3],
+            r_mm: f64,
+        }
+        let face_specs = [
+            FaceSpec {
+                o: [20.0, 0.0, 0.0],
+                n: [1.0, 0.0, 0.0],
+                u: [0.0, 1.0, 0.0],
+                v: [0.0, 0.0, 1.0],
+                r_mm: 0.010,
+            },
+            FaceSpec {
+                o: [-20.0, 0.0, 0.0],
+                n: [-1.0, 0.0, 0.0],
+                u: [0.0, 1.0, 0.0],
+                v: [0.0, 0.0, 1.0],
+                r_mm: 0.010,
+            },
+            FaceSpec {
+                o: [0.0, 20.0, 0.0],
+                n: [0.0, 1.0, 0.0],
+                u: [1.0, 0.0, 0.0],
+                v: [0.0, 0.0, 1.0],
+                r_mm: -0.010,
+            },
+            FaceSpec {
+                o: [0.0, -20.0, 0.0],
+                n: [0.0, -1.0, 0.0],
+                u: [1.0, 0.0, 0.0],
+                v: [0.0, 0.0, 1.0],
+                r_mm: -0.010,
+            },
+            FaceSpec {
+                o: [0.0, 0.0, 20.0],
+                n: [0.0, 0.0, 1.0],
+                u: [1.0, 0.0, 0.0],
+                v: [0.0, 1.0, 0.0],
+                r_mm: 0.010,
+            },
+            FaceSpec {
+                o: [0.0, 0.0, -20.0],
+                n: [0.0, 0.0, -1.0],
+                u: [1.0, 0.0, 0.0],
+                v: [0.0, 1.0, 0.0],
+                r_mm: 0.010,
+            },
+        ];
+        // 6 faces * 41 * 41 = 10,086 correlated points with 10 um face-level residual
+        for FaceSpec { o, n, u, v, r_mm } in face_specs {
+            for iu in 0..41 {
+                let su = -18.0 + 36.0 * (iu as f64) / 40.0;
+                for iv in 0..41 {
+                    let sv = -18.0 + 36.0 * (iv as f64) / 40.0;
+                    pts.push([
+                        o[0] + su * u[0] + sv * v[0],
+                        o[1] + su * u[1] + sv * v[1],
+                        o[2] + su * u[2] + sv * v[2],
+                    ]);
+                    normals.push(n);
+                    residuals.push(r_mm);
+                }
+            }
+        }
+        assert!(pts.len() >= 10_000);
+        let cov_10k = compute_icp_registration_covariance(&pts, &normals, &residuals);
+        let naive_um = 2.0 * 10.0 / (pts.len() as f64).sqrt(); // ~0.199 um!
+        assert!(
+            cov_10k.effective_sample_count < 300.0,
+            "10,000 correlated points must collapse to bounded N_eff (got {:.1})",
+            cov_10k.effective_sample_count
+        );
+        assert!(
+            cov_10k.max_point_u_reg_um > 3.0 && cov_10k.max_point_u_reg_um > naive_um * 15.0,
+            "6x6 covariance U_reg ({:.3} um) must prevent naive 1/sqrt(N) collapse ({:.3} um)",
+            cov_10k.max_point_u_reg_um,
+            naive_um
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 10: CMM ICP with weakly observable rotation -> amplified covariance + RankDeficient
+    // -------------------------------------------------------------------------
+    {
+        // Weakly observable rotation around Y: nearly circular cylinder with tiny 1.5% ellipticity
+        let mut pts_weak = Vec::new();
+        let mut nrm_weak = Vec::new();
+        let mut res_weak = Vec::new();
+        let rx = 20.0_f64;
+        let rz = 19.7_f64;
+        for iz in 0..5 {
+            let y = -16.0 + 8.0 * (iz as f64);
+            for ia in 0..36 {
+                let th = 2.0 * std::f64::consts::PI * (ia as f64) / 36.0;
+                let px = rx * th.cos();
+                let pz = rz * th.sin();
+                let nx = th.cos() / rx;
+                let nz = th.sin() / rz;
+                let nl = (nx * nx + nz * nz).sqrt();
+                pts_weak.push([px, y, pz]);
+                nrm_weak.push([nx / nl, 0.0, nz / nl]);
+                res_weak.push(0.010);
+            }
+        }
+        // Add top & bottom planar cap points so 5 DOFs are strong and only Ry rotation is weak
+        for ix in [-10.0, 0.0, 10.0] {
+            for iz in [-10.0, 0.0, 10.0] {
+                pts_weak.push([ix, 20.0, iz]);
+                nrm_weak.push([0.0, 1.0, 0.0]);
+                res_weak.push(0.010);
+                pts_weak.push([ix, -20.0, iz]);
+                nrm_weak.push([0.0, -1.0, 0.0]);
+                res_weak.push(0.010);
+            }
+        }
+        let cov_weak = compute_icp_registration_covariance(&pts_weak, &nrm_weak, &res_weak);
+        // Compare against well-conditioned cube with identical 10 um residuals
+        let mut pts_cube = Vec::new();
+        let mut nrm_cube = Vec::new();
+        let mut res_cube = Vec::new();
+        for &(s, ax) in &[
+            (20.0_f64, 0usize),
+            (-20.0, 0),
+            (20.0, 1),
+            (-20.0, 1),
+            (20.0, 2),
+            (-20.0, 2),
+        ] {
+            for a in [-12.0, 0.0, 12.0] {
+                for b in [-12.0, 0.0, 12.0] {
+                    let mut p = [0.0; 3];
+                    let mut n = [0.0; 3];
+                    p[ax] = s;
+                    n[ax] = s.signum();
+                    p[(ax + 1) % 3] = a;
+                    p[(ax + 2) % 3] = b;
+                    pts_cube.push(p);
+                    nrm_cube.push(n);
+                    res_cube.push(0.010);
+                }
+            }
+        }
+        let cov_cube = compute_icp_registration_covariance(&pts_cube, &nrm_cube, &res_cube);
+        assert!(
+            cov_weak.condition_number > 30.0
+                && cov_weak.max_pose_u_reg_um > cov_cube.max_pose_u_reg_um * 10.0
+                && cov_weak.max_point_3d_u_reg_um > cov_cube.max_point_3d_u_reg_um * 10.0
+                && cov_weak.max_point_u_reg_um > cov_cube.max_point_u_reg_um,
+            "Weak rotational observability (kappa={:.1}) must sharply amplify 6-DOF pose/3D uncertainty (pose {:.2} vs {:.2} um, 3D {:.2} vs {:.2} um, normal {:.2} vs {:.2} um)",
+            cov_weak.condition_number,
+            cov_weak.max_pose_u_reg_um,
+            cov_cube.max_pose_u_reg_um,
+            cov_weak.max_point_3d_u_reg_um,
+            cov_cube.max_point_3d_u_reg_um,
+            cov_weak.max_point_u_reg_um,
+            cov_cube.max_point_u_reg_um
+        );
+        // Adding a single tangential keyway-flank point at radius 20 mm exposes the weak rotational
+        // mode directly in the normal-projected per-point uncertainty `per_point_u_reg_um` too!
+        let mut pts_key = pts_weak.clone();
+        let mut nrm_key = nrm_weak.clone();
+        let mut res_key = res_weak.clone();
+        pts_key.push([20.0, 0.0, 0.0]);
+        nrm_key.push([0.0, 0.0, 1.0]);
+        res_key.push(0.010);
+        let cov_key = compute_icp_registration_covariance(&pts_key, &nrm_key, &res_key);
+        let key_pt_u = *cov_key.per_point_u_reg_um.last().unwrap();
+        assert!(
+            key_pt_u > cov_cube.max_point_u_reg_um * 3.0,
+            "Tangential keyway point on weakly observable cylinder must inherit huge normal U_reg ({key_pt_u:.2} um vs cube {:.2} um)",
+            cov_cube.max_point_u_reg_um
+        );
+
+        // Pure rotational cylinder (unobservable Ry) -> RankDeficient + NotVerified in full CMM pipeline
+        let cyl = BrepSolid::make_cylinder(20.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let cyl_mesh = cyl.tessellate(0.25, 0.25);
+        let mut cyl_pts = Vec::new();
+        for ia in 0..24 {
+            let th = 2.0 * std::f64::consts::PI * (ia as f64) / 24.0;
+            for y in [5.0, 20.0, 35.0] {
+                cyl_pts.push([20.005 * th.cos(), y, 20.005 * th.sin()]);
+            }
+        }
+        let cmm_cyl = inspect_cmm_point_cloud_on_brep_with_budget(
+            &cyl,
+            &cyl_mesh,
+            &cyl_pts,
+            0.10,
+            &CmmAlignmentMode::BestFitIcp,
+            25,
+            CmmUncertaintyConfig::default(),
+        );
+        assert_eq!(
+            cmm_cyl.registration_status,
+            RegistrationStatus::RankDeficient
+        );
+        assert_eq!(cmm_cyl.status, MetrologyStatus::NotVerified);
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 11: Non-finite B-Rep projection residual -> Invalid (NEVER coerced to 0.0!)
+    // -------------------------------------------------------------------------
+    {
+        let p_nan = BrepPointProjection::classify_raw(
+            [1.0, 2.0, 3.0],
+            [0.0, 1.0, 0.0],
+            0.005,
+            f64::NAN,
+            1,
+            2,
+            true,
+            true,
+        );
+        assert_eq!(p_nan.status, BrepProjectionStatus::Invalid);
+        assert!(!p_nan.valid && !p_nan.globally_certified);
+        assert!(
+            p_nan.projection_residual_mm.is_nan(),
+            "Non-finite projection residual must stay NaN (never coerced to 0.0)"
+        );
+
+        let p_inf = BrepPointProjection::classify_raw(
+            [1.0, 2.0, 3.0],
+            [0.0, 1.0, 0.0],
+            0.005,
+            f64::INFINITY,
+            1,
+            2,
+            true,
+            true,
+        );
+        assert_eq!(p_inf.status, BrepProjectionStatus::Invalid);
+        assert!(!p_inf.valid && !p_inf.globally_certified);
+
+        let p_unv = BrepPointProjection::classify_raw(
+            [1.0, 2.0, 3.0],
+            [0.0, 1.0, 0.0],
+            0.005,
+            1e-6,
+            1,
+            1,
+            false,
+            true,
+        );
+        assert_eq!(p_unv.status, BrepProjectionStatus::Unverified);
+        assert!(p_unv.valid && !p_unv.globally_certified);
+
+        // Live OCCT B-Rep projection with NaN point -> Invalid & NaN residual
+        let bx = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
+        let projs = bx.project_points_to_faces(&[[f64::NAN, 5.0, 5.0]], &[vec![1]]);
+        assert_eq!(projs.len(), 1);
+        assert_eq!(projs[0].status, BrepProjectionStatus::Invalid);
+        assert!(!projs[0].valid && !projs[0].globally_certified);
+        assert!(projs[0].projection_residual_mm.is_nan());
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 12: Selective DAG-based cache invalidation on independent multi-body branches
+    // -------------------------------------------------------------------------
+    {
+        let mut doc = PartDocument::empty("V18 Selective Multi-Body DAG Cache");
+        let mut sk_a = Sketch2D::new();
+        sk_a.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        doc.features.push(FeatureNode {
+            id: 1,
+            name: "Branch A Sketch".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_a,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 2,
+            name: "Branch A Boss".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+        // Independent Branch B: RefPlane #3 -> Sketch #4 -> ExtrudeBoss #5 (disjoint at X=[100..120])
+        doc.features.push(FeatureNode {
+            id: 3,
+            name: "Branch B Plane".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: None,
+                    base: BasePlane::Top,
+                    offset_mm: 5.0,
+                    angle_deg: 0.0,
+                    angle_v_deg: 0.0,
+                }),
+                visible: true,
+            },
+        });
+        let mut sk_b = Sketch2D::new();
+        sk_b.add_rectangle(100.0, 0.0, 20.0, 20.0, false);
+        doc.features.push(FeatureNode {
+            id: 4,
+            name: "Branch B Sketch".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: Some(3),
+                sketch: sk_b,
+            },
+        });
+        doc.features.push(FeatureNode {
+            id: 5,
+            name: "Branch B Boss".into(),
+            suppressed: false,
+            folder: None,
+            kind: FeatureKind::ExtrudeBoss {
+                sketch_id: 4,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        });
+
+        let mut cache = RebuildCache::default();
+        let out1 = doc.rebuild_incremental(&mut cache, 0.25);
+        assert!(!out1.has_errors());
+        assert_eq!(out1.mass_props.num_solids, 2);
+        assert!((out1.mass_props.volume_mm3 - 10_000.0).abs() < 20.0);
+
+        // Edit Branch A (feature #2) depth 10 -> 25 mm: linear prefix cache breaks at #2,
+        // yet independent Branch B (#3 RefPlane, #4 Sketch, #5 ExtrudeBoss) MUST hit selective DAG cache!
+        if let FeatureKind::ExtrudeBoss {
+            ref mut depth_mm, ..
+        } = doc.features[1].kind
+        {
+            *depth_mm = 25.0;
+        }
+        let out2 = doc.rebuild_incremental(&mut cache, 0.25);
+        assert!(!out2.has_errors());
+        assert_eq!(out2.mass_props.num_solids, 2);
+        assert!(
+            (out2.mass_props.volume_mm3 - 16_000.0).abs() < 20.0,
+            "Multi-body volume after Branch A edit must be 16,000 mm^3 (got {})",
+            out2.mass_props.volume_mm3
+        );
+        assert!(
+            out2.selective_cache_hits >= 3,
+            "Independent Branch B (#3 RefPlane, #4 Sketch, #5 Boss) must hit selective DAG cache (hits={})",
+            out2.selective_cache_hits
+        );
+        let t2 = out2
+            .feature_timings
+            .iter()
+            .find(|t| t.feature_id == 2)
+            .unwrap();
+        let t3 = out2
+            .feature_timings
+            .iter()
+            .find(|t| t.feature_id == 3)
+            .unwrap();
+        let t4 = out2
+            .feature_timings
+            .iter()
+            .find(|t| t.feature_id == 4)
+            .unwrap();
+        let t5 = out2
+            .feature_timings
+            .iter()
+            .find(|t| t.feature_id == 5)
+            .unwrap();
+        assert!(!t2.from_cache, "Edited Branch A Boss #2 must be recomputed");
+        assert!(
+            t3.from_cache,
+            "Independent Branch B Plane #3 must reuse selective cache"
+        );
+        assert!(
+            t4.from_cache,
+            "Independent Branch B Sketch #4 must reuse selective cache"
+        );
+        assert!(
+            t5.from_cache,
+            "Independent Branch B Boss #5 must reuse selective cache"
+        );
+    }
+}

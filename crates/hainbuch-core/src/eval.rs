@@ -139,6 +139,15 @@ pub struct RebuildOutput {
     pub elapsed_ms: f64,
     pub reused_features: usize,
     pub evaluated_features: usize,
+    /// Number of independent DAG branch features reused selectively past the linear prefix cutoff
+    /// (independent sketches, reference planes, and multi-body solid branches).
+    pub selective_cache_hits: usize,
+    /// Sorted IDs of features blocked from evaluating due to cyclic DAG dependencies or invalid
+    /// parameter bindings.
+    pub blocked_feature_ids: Vec<FeatureId>,
+    /// True when any feature was blocked (cycle or invalid parameter binding) so the retained
+    /// geometry represents a stale pre-error state and must not pass engineering release gates.
+    pub geometry_stale: bool,
 }
 
 impl RebuildOutput {
@@ -185,10 +194,37 @@ pub(crate) struct CachedFinalArtifacts {
     pub(crate) estimated_bytes: usize,
 }
 
+pub(crate) struct CachedSketchArtifact {
+    pub(crate) dag_hash: u64,
+    pub(crate) frame: PlaneFrame,
+    pub(crate) profiles: Vec<ClosedProfile2D>,
+    pub(crate) report: Option<SolveReport>,
+    pub(crate) diagnostics: Vec<FeatureDiagnostic>,
+    pub(crate) failed: bool,
+}
+
+pub(crate) struct CachedRefPlaneArtifact {
+    pub(crate) dag_hash: u64,
+    pub(crate) frame: Option<PlaneFrame>,
+    pub(crate) angle_deg: f64,
+    pub(crate) diagnostics: Vec<FeatureDiagnostic>,
+    pub(crate) failed: bool,
+}
+
+pub(crate) struct CachedBranchSolidArtifact {
+    pub(crate) dag_hash: u64,
+    pub(crate) solids: Vec<(BrepSolid, crate::tnp::TnpRegistry)>,
+    pub(crate) diagnostics: Vec<FeatureDiagnostic>,
+    pub(crate) estimated_bytes: usize,
+}
+
 pub struct RebuildCache {
     pub(crate) chain_hashes: Vec<u64>,
     pub(crate) entries: Vec<Option<CacheEntry>>,
     pub(crate) final_artifacts: Option<CachedFinalArtifacts>,
+    pub(crate) cached_sketches: HashMap<FeatureId, CachedSketchArtifact>,
+    pub(crate) cached_ref_planes: HashMap<FeatureId, CachedRefPlaneArtifact>,
+    pub(crate) cached_branch_solids: HashMap<FeatureId, CachedBranchSolidArtifact>,
     pub(crate) max_memory_bytes: usize,
     pub(crate) evictions: usize,
 }
@@ -199,6 +235,9 @@ impl Default for RebuildCache {
             chain_hashes: Vec::new(),
             entries: Vec::new(),
             final_artifacts: None,
+            cached_sketches: HashMap::new(),
+            cached_ref_planes: HashMap::new(),
+            cached_branch_solids: HashMap::new(),
             max_memory_bytes: DEFAULT_CACHE_MEMORY_BUDGET_BYTES,
             evictions: 0,
         }
@@ -218,6 +257,9 @@ impl RebuildCache {
         self.chain_hashes.clear();
         self.entries.clear();
         self.final_artifacts = None;
+        self.cached_sketches.clear();
+        self.cached_ref_planes.clear();
+        self.cached_branch_solids.clear();
     }
 
     /// Total estimated heap + native OCCT B-Rep bytes currently retained in Cache 2.0.
@@ -227,12 +269,17 @@ impl RebuildCache {
             .iter()
             .filter_map(|e| e.as_ref().map(|ce| ce.estimated_bytes))
             .sum();
+        let branch_b: usize = self
+            .cached_branch_solids
+            .values()
+            .map(|b| b.estimated_bytes)
+            .sum();
         let final_b = self
             .final_artifacts
             .as_ref()
             .map(|fa| fa.estimated_bytes)
             .unwrap_or(0);
-        entries_b + final_b
+        entries_b + branch_b + final_b
     }
 
     pub fn max_memory_bytes(&self) -> usize {
@@ -268,6 +315,20 @@ impl RebuildCache {
             if let Some(evicted) = self.entries[idx].take() {
                 total = total.saturating_sub(evicted.estimated_bytes);
                 self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        if total > self.max_memory_bytes && !self.cached_branch_solids.is_empty() {
+            let mut branch_ids: Vec<FeatureId> =
+                self.cached_branch_solids.keys().copied().collect();
+            branch_ids.sort_unstable();
+            for bid in branch_ids {
+                if total <= self.max_memory_bytes {
+                    break;
+                }
+                if let Some(evicted) = self.cached_branch_solids.remove(&bid) {
+                    total = total.saturating_sub(evicted.estimated_bytes);
+                    self.evictions = self.evictions.saturating_add(1);
+                }
             }
         }
         if total > self.max_memory_bytes {
@@ -847,9 +908,11 @@ impl EvalState {
 
 impl RebuildOutput {
     pub fn has_errors(&self) -> bool {
-        self.diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
+        self.geometry_stale
+            || self
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
     }
 }
 
@@ -864,6 +927,7 @@ pub(crate) fn compute_feature_chain_hash(
     feat: &FeatureNode,
     tnp_faces: Option<&[crate::tnp::TnpFaceKey]>,
     tnp_edges: Option<&[crate::tnp::TnpEdgeKey]>,
+    is_blocked: bool,
 ) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let bytes =
@@ -871,6 +935,7 @@ pub(crate) fn compute_feature_chain_hash(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     CACHE_FORMAT.hash(&mut hasher);
     prev_hash.hash(&mut hasher);
+    is_blocked.hash(&mut hasher);
     bytes.hash(&mut hasher);
     if let FeatureKind::ImportedStep { path } = &feat.kind {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -889,6 +954,67 @@ pub(crate) fn compute_feature_chain_hash(
         }
     }
     Some(hasher.finish())
+}
+
+/// Computes DAG-local branch hashes that depend ONLY on each feature's own definition and its
+/// structural non-solid DAG parents (`RefPlane` -> `Sketch` -> independent `ExtrudeBoss` branch),
+/// enabling selective cache reuse of independent branches even after an earlier feature changes.
+pub(crate) fn compute_dag_branch_hashes(
+    features: &[FeatureNode],
+    blocked: &HashSet<FeatureId>,
+    tnp_face_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+    tnp_edge_refs: &HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+) -> HashMap<FeatureId, u64> {
+    use std::hash::{Hash, Hasher};
+    let mut out: HashMap<FeatureId, u64> = HashMap::with_capacity(features.len());
+    for feat in features {
+        if feat.suppressed || blocked.contains(&feat.id) {
+            continue;
+        }
+        let parent_hash_opt: Option<u64> = match &feat.kind {
+            FeatureKind::RefPlane { definition, .. } => match definition {
+                None | Some(RefPlaneDef::ThroughThreePoints { .. }) => Some(0),
+                Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: None,
+                    ..
+                }) => Some(0),
+                Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: Some(pid),
+                    ..
+                }) => out.get(pid).copied(),
+                Some(RefPlaneDef::ParallelToFace { .. })
+                | Some(RefPlaneDef::MidplaneBetweenFaces { .. })
+                | Some(RefPlaneDef::TangentToCylinder { .. }) => None,
+            },
+            FeatureKind::Sketch {
+                plane_feature_id, ..
+            } => match plane_feature_id {
+                None => Some(0),
+                Some(pid) => out.get(pid).copied(),
+            },
+            FeatureKind::ExtrudeBoss { sketch_id, .. } => out.get(sketch_id).copied(),
+            _ => None,
+        };
+        let Some(parent_h) = parent_hash_opt else {
+            continue;
+        };
+        let Ok(bytes) = serde_json::to_vec(&(
+            feat.id,
+            feat.suppressed,
+            &feat.kind,
+            tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+            tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+        )) else {
+            continue;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        CACHE_FORMAT.hash(&mut hasher);
+        0xD46B_A4C4_u64.hash(&mut hasher);
+        parent_h.hash(&mut hasher);
+        bytes.hash(&mut hasher);
+        out.insert(feat.id, hasher.finish());
+    }
+    out
 }
 
 fn dynamic_through_all_depth(solid: &BrepSolid) -> f64 {
@@ -917,6 +1043,251 @@ pub(crate) fn valid_coord(v: f64) -> bool {
 }
 
 impl EvalState {
+    /// Evaluates `feat` while consulting and populating the selective DAG-branch caches in `cache`
+    /// (`cached_ref_planes`, `cached_sketches`, and `cached_branch_solids`). Returns `true` when an
+    /// independent DAG branch artifact was reused selectively past the linear prefix cache cutoff.
+    pub(crate) fn apply_feature_with_selective_cache(
+        &mut self,
+        feat: &FeatureNode,
+        dag_branch_hash: Option<u64>,
+        cache: &mut RebuildCache,
+    ) -> bool {
+        if feat.suppressed {
+            return false;
+        }
+        let Some(bh) = dag_branch_hash else {
+            self.apply_feature(feat);
+            return false;
+        };
+
+        match &feat.kind {
+            FeatureKind::RefPlane { visible, .. } => {
+                if let Some(hit) = cache.cached_ref_planes.get(&feat.id) {
+                    if hit.dag_hash == bh {
+                        self.last_evaluated_id = Some(feat.id);
+                        self.diagnostics.extend(hit.diagnostics.iter().cloned());
+                        if hit.failed {
+                            self.failed_ref_planes.insert(feat.id);
+                        } else if let Some(frame) = hit.frame {
+                            self.ref_planes.insert(feat.id, frame);
+                            self.resolved_user_planes.push(ResolvedRefPlane {
+                                feature_id: Some(feat.id),
+                                base_plane: None,
+                                name: feat.name.clone(),
+                                frame,
+                                visible: *visible,
+                                color: [0.88, 0.54, 0.12],
+                                is_standard: false,
+                            });
+                            self.ref_geometry.push(RefGeometry::Plane {
+                                id: feat.id,
+                                name: feat.name.clone(),
+                                frame,
+                                angle_deg: hit.angle_deg,
+                            });
+                        }
+                        return true;
+                    }
+                }
+                let diag_start = self.diagnostics.len();
+                let rg_start = self.ref_geometry.len();
+                self.apply_feature(feat);
+                let new_diags = self.diagnostics[diag_start..].to_vec();
+                let failed = self.failed_ref_planes.contains(&feat.id);
+                let frame = self.ref_planes.get(&feat.id).copied();
+                let angle_deg = self.ref_geometry[rg_start..]
+                    .iter()
+                    .find_map(|rg| match rg {
+                        RefGeometry::Plane { id, angle_deg, .. } if *id == feat.id => {
+                            Some(*angle_deg)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                cache.cached_ref_planes.insert(
+                    feat.id,
+                    CachedRefPlaneArtifact {
+                        dag_hash: bh,
+                        frame,
+                        angle_deg,
+                        diagnostics: new_diags,
+                        failed,
+                    },
+                );
+                false
+            }
+            FeatureKind::Sketch { .. } => {
+                if let Some(hit) = cache.cached_sketches.get(&feat.id) {
+                    if hit.dag_hash == bh {
+                        self.last_evaluated_id = Some(feat.id);
+                        self.diagnostics.extend(hit.diagnostics.iter().cloned());
+                        if let Some(ref rep) = hit.report {
+                            self.sketch_reports.insert(feat.id, rep.clone());
+                        }
+                        if hit.failed {
+                            self.failed_sketches.insert(feat.id);
+                        } else {
+                            self.sketches
+                                .insert(feat.id, (hit.frame, hit.profiles.clone()));
+                        }
+                        return true;
+                    }
+                }
+                let diag_start = self.diagnostics.len();
+                self.apply_feature(feat);
+                let new_diags = self.diagnostics[diag_start..].to_vec();
+                let failed = self.failed_sketches.contains(&feat.id);
+                let (frame, profiles) = self
+                    .sketches
+                    .get(&feat.id)
+                    .cloned()
+                    .unwrap_or_else(|| (PlaneFrame::front(), Vec::new()));
+                let report = self.sketch_reports.get(&feat.id).cloned();
+                cache.cached_sketches.insert(
+                    feat.id,
+                    CachedSketchArtifact {
+                        dag_hash: bh,
+                        frame,
+                        profiles,
+                        report,
+                        diagnostics: new_diags,
+                        failed,
+                    },
+                );
+                false
+            }
+            FeatureKind::ExtrudeBoss {
+                sketch_id,
+                depth_mm,
+                symmetric,
+                reverse,
+            } => {
+                if let Some(hit) = cache.cached_branch_solids.get(&feat.id) {
+                    if hit.dag_hash == bh {
+                        let cloned_solids: Result<Vec<(BrepSolid, crate::tnp::TnpRegistry)>, _> =
+                            hit.solids
+                                .iter()
+                                .map(|(s, tnp)| s.deep_copy().map(|cs| (cs, tnp.clone())))
+                                .collect();
+                        if let Ok(solids) = cloned_solids {
+                            self.last_evaluated_id = Some(feat.id);
+                            self.diagnostics.extend(hit.diagnostics.iter().cloned());
+                            for (part, part_tnp) in solids {
+                                match self.take_solid() {
+                                    None => {
+                                        self.tnp_registry = part_tnp;
+                                        self.tnp_advanced_inline = true;
+                                        self.set_solid(Some(part));
+                                    }
+                                    Some(prev) => match prev.fuse(&part) {
+                                        Ok(fused) => {
+                                            self.tnp_registry =
+                                                crate::tnp::TnpRegistry::propagate_operation(
+                                                    feat.id,
+                                                    &self.tnp_registry,
+                                                    Some(&part_tnp),
+                                                    &fused,
+                                                );
+                                            self.tnp_advanced_inline = true;
+                                            self.set_solid(Some(fused));
+                                        }
+                                        Err(e) => {
+                                            self.diagnostics
+                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                            self.restore_solid_unchanged(prev);
+                                        }
+                                    },
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+                if !valid_pos(*depth_mm, 0.001) || self.failed_sketches.contains(sketch_id) {
+                    self.apply_feature(feat);
+                    return false;
+                }
+                if let Some((frame, profiles)) = self.sketches.get(sketch_id).cloned() {
+                    if profiles.is_empty() {
+                        self.apply_feature(feat);
+                        return false;
+                    }
+                    self.last_evaluated_id = Some(feat.id);
+                    let depth = if *reverse { -*depth_mm } else { *depth_mm };
+                    let (solids, errs) =
+                        extrude_profiles_nested(feat.id, frame, &profiles, depth, *symmetric);
+                    let mut branch_diags = Vec::with_capacity(errs.len());
+                    for e in errs {
+                        let d = FeatureDiagnostic::kernel(feat.id, &e);
+                        branch_diags.push(d.clone());
+                        self.diagnostics.push(d);
+                    }
+                    let mut cached_clones = Vec::with_capacity(solids.len());
+                    let mut est_bytes = 0usize;
+                    let mut clone_ok = true;
+                    for (part, part_tnp) in &solids {
+                        match part.deep_copy() {
+                            Ok(cp) => {
+                                est_bytes = est_bytes.saturating_add(cp.native_memory_bytes());
+                                cached_clones.push((cp, part_tnp.clone()));
+                            }
+                            Err(_) => {
+                                clone_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if clone_ok && !cached_clones.is_empty() {
+                        cache.cached_branch_solids.insert(
+                            feat.id,
+                            CachedBranchSolidArtifact {
+                                dag_hash: bh,
+                                solids: cached_clones,
+                                diagnostics: branch_diags,
+                                estimated_bytes: est_bytes,
+                            },
+                        );
+                    }
+                    for (part, part_tnp) in solids {
+                        match self.take_solid() {
+                            None => {
+                                self.tnp_registry = part_tnp;
+                                self.tnp_advanced_inline = true;
+                                self.set_solid(Some(part));
+                            }
+                            Some(prev) => match prev.fuse(&part) {
+                                Ok(fused) => {
+                                    self.tnp_registry =
+                                        crate::tnp::TnpRegistry::propagate_operation(
+                                            feat.id,
+                                            &self.tnp_registry,
+                                            Some(&part_tnp),
+                                            &fused,
+                                        );
+                                    self.tnp_advanced_inline = true;
+                                    self.set_solid(Some(fused));
+                                }
+                                Err(e) => {
+                                    self.diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                    self.restore_solid_unchanged(prev);
+                                }
+                            },
+                        }
+                    }
+                    false
+                } else {
+                    self.apply_feature(feat);
+                    false
+                }
+            }
+            _ => {
+                self.apply_feature(feat);
+                false
+            }
+        }
+    }
+
     pub(crate) fn apply_feature(&mut self, feat: &FeatureNode) {
         if feat.suppressed {
             return;

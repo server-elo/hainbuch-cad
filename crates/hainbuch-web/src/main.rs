@@ -1828,6 +1828,7 @@ fn handle_client_with_timeout_and_token(
         }
         ("GET", "/api/health") => {
             let cstats = hainbuch_core::cache::cache_stats();
+            let occt_mtx = hainbuch_kernel::occt_mutex_profile();
             let payload = serde_json::json!({
                 "status": "ok",
                 "version": VERSION,
@@ -1843,6 +1844,12 @@ fn handle_client_with_timeout_and_token(
                     "process_rss_bytes": cstats.process_rss_bytes,
                     "cache_hits": cstats.hits,
                     "cache_misses": cstats.misses,
+                    "occt_mutex": {
+                        "acquisitions": occt_mtx.acquisitions,
+                        "contended": occt_mtx.contended,
+                        "total_wait_ns": occt_mtx.total_wait_ns,
+                        "max_wait_ns": occt_mtx.max_wait_ns,
+                    },
                 },
             });
             let json = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());

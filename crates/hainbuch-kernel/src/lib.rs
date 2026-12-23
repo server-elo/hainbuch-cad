@@ -85,6 +85,7 @@ mod ffi {
         signed_distance_mm: f64,
         projection_residual_mm: f64,
         face_id: u32,
+        projection_status: u8,
         globally_certified: bool,
         valid: bool,
     }
@@ -226,6 +227,42 @@ mod ffi {
         max_vertex_tol_mm: f64,
         max_edge_tol_mm: f64,
         max_face_tol_mm: f64,
+        adaptive_refinements: u32,
+        total_samples_evaluated: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct BooleanRecoveryFfi {
+        used_boolean: bool,
+        stage_used: u32,
+        healing_applied: bool,
+        fuzzy_used_mm: f64,
+        max_allowed_fuzzy_mm: f64,
+        min_edge_length_mm: f64,
+        model_scale_mm: f64,
+        max_existing_tol_mm: f64,
+        min_gap_guard_mm: f64,
+        healing_ambiguous_faces: u32,
+        healing_unmatched_faces: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct HealingMatchAuditFfi {
+        orig_face_count: u32,
+        healed_face_count: u32,
+        matched_count: u32,
+        ambiguous_count: u32,
+        unmatched_count: u32,
+        matched_orig_ids: Vec<u32>,
+        matched_healed_ids: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct OcctMutexProfileFfi {
+        acquisitions: u64,
+        contended: u64,
+        total_wait_ns: u64,
+        max_wait_ns: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -903,6 +940,13 @@ mod ffi {
             cand_offsets: &[u32],
         ) -> Vec<BrepPointProjectionFfi>;
         fn estimate_shape_native_memory_bytes(shape: &ShapeHandle) -> u64;
+        fn get_boolean_recovery_report(shape: &ShapeHandle) -> BooleanRecoveryFfi;
+        fn audit_healing_face_match(
+            orig: &ShapeHandle,
+            healed: &ShapeHandle,
+        ) -> HealingMatchAuditFfi;
+        fn get_occt_mutex_profile() -> OcctMutexProfileFfi;
+        fn reset_occt_mutex_profile();
     }
 }
 
@@ -1456,6 +1500,19 @@ pub struct FaceInfo {
     pub adjacency_hash: u64,
 }
 
+/// Three-state certification status of an analytical B-Rep point projection.
+/// Never coerces an unknown or non-finite projection residual to `0.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BrepProjectionStatus {
+    /// Projection failed or produced non-finite coordinates, normal, distance, or residual.
+    #[default]
+    Invalid,
+    /// Closest point and finite tolerance bound found, but global certification or UV residual was incomplete.
+    Unverified,
+    /// Globally certified across all solid faces with verified finite on-surface residual.
+    Valid,
+}
+
 /// Exact double-precision projection of a 3D point onto the closest trimmed B-Rep face via OCCT,
 /// certified globally across all solid faces via exact analytical face AABB lower bounds.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -1467,8 +1524,126 @@ pub struct BrepPointProjection {
     pub projection_residual_mm: f64,
     pub face_id: u32,
     #[serde(default)]
+    pub status: BrepProjectionStatus,
+    #[serde(default)]
     pub globally_certified: bool,
     pub valid: bool,
+}
+
+impl BrepPointProjection {
+    /// Strictly validates and classifies a raw B-Rep projection result into the three-state
+    /// [`BrepProjectionStatus`] contract (`Valid` / `Unverified` / `Invalid`). Any non-finite
+    /// coordinate, normal, signed distance, or projection residual is rejected as `Invalid`
+    /// (`valid = false`, `globally_certified = false`, `projection_residual_mm = NaN`), never
+    /// coerced to `0.0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_raw(
+        closest_mm: [f64; 3],
+        normal: [f64; 3],
+        signed_distance_mm: f64,
+        projection_residual_mm: f64,
+        face_id: u32,
+        raw_status_code: u8,
+        raw_globally_certified: bool,
+        raw_valid: bool,
+    ) -> Self {
+        let geom_finite = closest_mm.iter().all(|v| v.is_finite())
+            && normal.iter().all(|v| v.is_finite())
+            && signed_distance_mm.is_finite();
+        let residual_finite = projection_residual_mm.is_finite() && projection_residual_mm >= 0.0;
+        if !raw_valid || !geom_finite || !residual_finite || face_id == 0 || raw_status_code == 0 {
+            return Self {
+                closest_mm,
+                normal,
+                signed_distance_mm: if geom_finite {
+                    signed_distance_mm
+                } else {
+                    f64::NAN
+                },
+                projection_residual_mm: f64::NAN,
+                face_id,
+                status: BrepProjectionStatus::Invalid,
+                globally_certified: false,
+                valid: false,
+            };
+        }
+        if raw_status_code == 2 && raw_globally_certified {
+            Self {
+                closest_mm,
+                normal,
+                signed_distance_mm,
+                projection_residual_mm,
+                face_id,
+                status: BrepProjectionStatus::Valid,
+                globally_certified: true,
+                valid: true,
+            }
+        } else {
+            Self {
+                closest_mm,
+                normal,
+                signed_distance_mm,
+                projection_residual_mm,
+                face_id,
+                status: BrepProjectionStatus::Unverified,
+                globally_certified: false,
+                valid: true,
+            }
+        }
+    }
+}
+
+/// Telemetry emitted by the scale- and feature-aware `GeometryTolerancePolicy` after a Boolean operation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BooleanRecoveryReport {
+    pub used_boolean: bool,
+    pub stage_used: u32,
+    pub healing_applied: bool,
+    pub fuzzy_used_mm: f64,
+    pub max_allowed_fuzzy_mm: f64,
+    pub min_edge_length_mm: f64,
+    pub model_scale_mm: f64,
+    pub max_existing_tol_mm: f64,
+    pub min_gap_guard_mm: f64,
+    pub healing_ambiguous_faces: u32,
+    pub healing_unmatched_faces: u32,
+}
+
+/// Strict global 1:1 face-matching audit between a pre-healing and post-healing B-Rep shape.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HealingMatchAudit {
+    pub orig_face_count: u32,
+    pub healed_face_count: u32,
+    pub matched_count: u32,
+    pub ambiguous_count: u32,
+    pub unmatched_count: u32,
+    pub matched_pairs: Vec<(u32, u32)>,
+}
+
+/// Contention profile of the global OCCT recursive kernel mutex (`OcctScopedLock`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct OcctMutexProfile {
+    pub acquisitions: u64,
+    pub contended: u64,
+    pub total_wait_ns: u64,
+    pub max_wait_ns: u64,
+}
+
+/// Returns the cumulative OCCT kernel mutex acquisition & contention profile since process start
+/// (or since the last [`reset_occt_mutex_profile`] call).
+pub fn occt_mutex_profile() -> OcctMutexProfile {
+    let p = ffi::get_occt_mutex_profile();
+    OcctMutexProfile {
+        acquisitions: p.acquisitions,
+        contended: p.contended,
+        total_wait_ns: p.total_wait_ns,
+        max_wait_ns: p.max_wait_ns,
+    }
+}
+
+/// Resets the cumulative OCCT kernel mutex contention counters (for targeted benchmarks/profiling).
+pub fn reset_occt_mutex_profile() {
+    ffi::reset_occt_mutex_profile();
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3213,16 +3388,57 @@ impl BrepSolid {
         }
         ffi::project_points_to_brep_faces(&self.inner, &pts_xyz, &flat_cands, &offsets)
             .into_iter()
-            .map(|r| BrepPointProjection {
-                closest_mm: [r.closest_x, r.closest_y, r.closest_z],
-                normal: [r.normal_x, r.normal_y, r.normal_z],
-                signed_distance_mm: r.signed_distance_mm,
-                projection_residual_mm: r.projection_residual_mm,
-                face_id: r.face_id,
-                globally_certified: r.globally_certified,
-                valid: r.valid,
+            .map(|r| {
+                BrepPointProjection::classify_raw(
+                    [r.closest_x, r.closest_y, r.closest_z],
+                    [r.normal_x, r.normal_y, r.normal_z],
+                    r.signed_distance_mm,
+                    r.projection_residual_mm,
+                    r.face_id,
+                    r.projection_status,
+                    r.globally_certified,
+                    r.valid,
+                )
             })
             .collect()
+    }
+
+    /// Returns the scale-aware Boolean tolerance & recovery telemetry recorded when this solid was
+    /// produced by a Boolean operation (`fuse`, `cut`, `common`, or batch Boolean).
+    pub fn boolean_recovery_report(&self) -> BooleanRecoveryReport {
+        let r = ffi::get_boolean_recovery_report(&self.inner);
+        BooleanRecoveryReport {
+            used_boolean: r.used_boolean,
+            stage_used: r.stage_used,
+            healing_applied: r.healing_applied,
+            fuzzy_used_mm: r.fuzzy_used_mm,
+            max_allowed_fuzzy_mm: r.max_allowed_fuzzy_mm,
+            min_edge_length_mm: r.min_edge_length_mm,
+            model_scale_mm: r.model_scale_mm,
+            max_existing_tol_mm: r.max_existing_tol_mm,
+            min_gap_guard_mm: r.min_gap_guard_mm,
+            healing_ambiguous_faces: r.healing_ambiguous_faces,
+            healing_unmatched_faces: r.healing_unmatched_faces,
+        }
+    }
+
+    /// Audits strict 1:1 geometric face matching between `self` (original) and `healed` using the
+    /// exact same C++ `match_healed_faces_strict` algorithm invoked during healing history bridging.
+    pub fn audit_healing_face_match(&self, healed: &BrepSolid) -> HealingMatchAudit {
+        let r = ffi::audit_healing_face_match(&self.inner, &healed.inner);
+        let matched_pairs = r
+            .matched_orig_ids
+            .into_iter()
+            .zip(r.matched_healed_ids)
+            .collect();
+        HealingMatchAudit {
+            orig_face_count: r.orig_face_count,
+            healed_face_count: r.healed_face_count,
+            matched_count: r.matched_count,
+            ambiguous_count: r.ambiguous_count,
+            unmatched_count: r.unmatched_count,
+            matched_pairs,
+        }
     }
 
     /// Walks the actual OpenCASCADE topology, NURBS/Bezier poles & knot arrays, PCurves,
@@ -3709,11 +3925,14 @@ impl BrepSolid {
             max_vertex_tol_mm: r.max_vertex_tol_mm,
             max_edge_tol_mm: r.max_edge_tol_mm,
             max_face_tol_mm: r.max_face_tol_mm,
+            adaptive_refinements: r.adaptive_refinements,
+            total_samples_evaluated: r.total_samples_evaluated,
         }
     }
 
     /// Produces a structured [`OperationQualityReport`] auditing post-operation topology validity,
-    /// watertightness, volume delta, sliver faces, short edges, self-intersection risk, and TNP completeness.
+    /// watertightness, volume delta, sliver faces, short edges, self-intersection risk, TNP completeness,
+    /// and Boolean tolerance-policy recovery telemetry.
     pub fn audit_operation_quality(
         &self,
         before: Option<&BrepSolid>,
@@ -3725,7 +3944,23 @@ impl BrepSolid {
             .map(|b| b.mass_properties().volume_mm3)
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
-        OperationQualityReport::from_audit(operation, &audit, vol_before, tnp_complete)
+        let mut rep =
+            OperationQualityReport::from_audit(operation, &audit, vol_before, tnp_complete);
+        let br = self.boolean_recovery_report();
+        if br.used_boolean {
+            if br.healing_applied {
+                rep.warnings.push(format!(
+                    "Operation '{operation}': Boolean-Recovery Stufe {} mit ShapeFix_Shape (fuzzy={:.2e} mm <= Limit {:.2e} mm, mehrdeutig={}, unzugeordnet={}).",
+                    br.stage_used,
+                    br.fuzzy_used_mm,
+                    br.max_allowed_fuzzy_mm,
+                    br.healing_ambiguous_faces,
+                    br.healing_unmatched_faces
+                ));
+            }
+            rep.boolean_recovery = Some(br);
+        }
+        rep
     }
 
     /// Binary-searches `(0.05, failed_radius_mm)` for the largest fillet radius on `edge_ids` that
@@ -3875,10 +4110,17 @@ pub struct SurfaceContinuityReport {
     pub max_edge_tol_mm: f64,
     /// Maximum local OCCT face tolerance (`BRep_Tool::Tolerance`, mm).
     pub max_face_tol_mm: f64,
+    /// Number of interior edges that triggered adaptive G2 subdivision beyond the 5 base stations.
+    #[serde(default)]
+    pub adaptive_refinements: u32,
+    /// Total number of edge stations evaluated across all interior edges.
+    #[serde(default)]
+    pub total_samples_evaluated: u32,
 }
 
 /// Structured post-operation B-Rep quality telemetry (topology validity, watertightness, volume
-/// conservation/delta, sliver & short-edge counts, self-intersection risk, and TNP completeness).
+/// conservation/delta, sliver & short-edge counts, self-intersection risk, TNP completeness,
+/// and optional Boolean tolerance-policy recovery telemetry).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OperationQualityReport {
     pub operation: String,
@@ -3891,6 +4133,8 @@ pub struct OperationQualityReport {
     pub short_edge_count: usize,
     pub self_intersection_risk: bool,
     pub tnp_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boolean_recovery: Option<BooleanRecoveryReport>,
     pub warnings: Vec<String>,
 }
 
@@ -3962,6 +4206,7 @@ impl OperationQualityReport {
             short_edge_count,
             self_intersection_risk,
             tnp_complete,
+            boolean_recovery: None,
             warnings,
         }
     }

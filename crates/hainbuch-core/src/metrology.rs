@@ -3255,6 +3255,13 @@ pub struct CmmUncertaintyBudget {
     pub geometry_reference_uncertainty_um: f64,
     pub combined_expanded_uncertainty_um: f64,
     pub coverage_factor_k: f64,
+    /// Effective independent sample count `N_eff` after spatial-cluster & intraclass correlation
+    /// (ICC) correction (prevents artificial `1/sqrt(N)` collapse on correlated point clouds).
+    #[serde(default)]
+    pub effective_sample_count: f64,
+    /// Worst-case per-point propagated registration uncertainty `max_i 2*sqrt(j_i^T Sigma_xi j_i)` (um).
+    #[serde(default)]
+    pub max_point_registration_uncertainty_um: f64,
     pub contributors: Vec<String>,
 }
 
@@ -3273,6 +3280,9 @@ pub struct CmmPointDeviation {
     /// Per-point geometric projection uncertainty / surface residual in micrometers.
     #[serde(default)]
     pub projection_uncertainty_um: f64,
+    /// Per-point expanded (`k = 2`) registration uncertainty `2 * sqrt(j_i^T Sigma_xi j_i)` in micrometers.
+    #[serde(default)]
+    pub registration_uncertainty_um: f64,
     /// `true` when OCCT global analytical face-AABB lower-bound certification proved no closer face exists.
     #[serde(default)]
     pub globally_certified: bool,
@@ -4127,6 +4137,357 @@ fn analyze_icp_registration_observability(
         rank: rank.min(n),
         condition_number,
         unobservable_notes,
+    }
+}
+
+/// Full 6×6 point-to-plane ICP registration covariance model (`Sigma_xi = (sigma^2 / N_eff) * H^+`)
+/// with intraclass-correlation (ICC) / spatial-cluster effective sample count and per-point
+/// uncertainty propagation `U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i)`.
+#[derive(Debug, Clone)]
+pub struct IcpRegistrationCovariance {
+    /// 6×6 pose covariance matrix in length-normalized `[L_char * dtheta, dt]` coordinates (`um^2`).
+    pub covariance_um2: [[f64; 6]; 6],
+    /// Centroid used for rotational lever-arm calculation (mm).
+    pub centroid_mm: [f64; 3],
+    /// Characteristic length `L_char` normalizing rotational columns (mm).
+    pub char_len_mm: f64,
+    /// Effective independent sample count `N_eff` after spatial-cluster & ICC correlation adjustment.
+    pub effective_sample_count: f64,
+    /// Estimated intraclass correlation `rho_icc in [0, 1]` across spatial-normal clusters.
+    pub intraclass_correlation: f64,
+    /// Number of distinct spatial-normal clusters detected on the aligned point cloud.
+    pub spatial_cluster_count: usize,
+    /// Observable rank (`0..=6`) of the 6×6 registration information matrix.
+    pub rank: usize,
+    /// Singular-value condition number `kappa(J) = sqrt(lambda_max / lambda_min)`.
+    pub condition_number: f64,
+    /// Per-point expanded (`k = 2`) registration uncertainty `2 * sqrt(j_i^T Sigma_xi j_i)` (um).
+    pub per_point_u_reg_um: Vec<f64>,
+    /// Maximum per-point expanded (`k = 2`) normal-projected registration uncertainty (um).
+    pub max_point_u_reg_um: f64,
+    /// RMS per-point expanded (`k = 2`) normal-projected registration uncertainty (um).
+    pub rms_point_u_reg_um: f64,
+    /// Worst-case 6-DOF pose mode expanded (`k = 2`) uncertainty `2 * sqrt(lambda_max(Sigma_xi))` (um at `L_char`).
+    /// Directly exposes weakly observable rotational modes even when all surface normals are nearly radial.
+    pub max_pose_u_reg_um: f64,
+    /// Maximum per-point full 3D positional expanded (`k = 2`) registration uncertainty
+    /// `2 * max_i sqrt(tr(J_{3x6}(p_i) Sigma_xi J_{3x6}(p_i)^T))` (um).
+    pub max_point_3d_u_reg_um: f64,
+}
+
+/// Computes the 6×6 registration covariance matrix `Sigma_xi ≈ (sigma^2 / N_eff) * (H)^+`
+/// from converged point-to-plane correspondences and propagates it individually to every point
+/// `p_i` via `U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i)`.
+///
+/// Unlike naive `2 * RMS / sqrt(N)`, this accounts for:
+/// 1. Spatial & systematic residual correlation (Kish/ICC effective sample count `N_eff`),
+/// 2. Full 6-DOF rotational/translational conditioning (`1 / lambda_k` amplification for weakly
+///    observable rotations), and
+/// 3. Individual point lever-arm amplification `||(p_i - c) x n_i||`.
+pub fn compute_icp_registration_covariance(
+    pts: &[[f64; 3]],
+    normals: &[[f64; 3]],
+    signed_residuals_mm: &[f64],
+) -> IcpRegistrationCovariance {
+    let n = pts.len().min(normals.len()).min(signed_residuals_mm.len());
+    if n == 0 {
+        return IcpRegistrationCovariance {
+            covariance_um2: [[0.0; 6]; 6],
+            centroid_mm: [0.0; 3],
+            char_len_mm: 1.0,
+            effective_sample_count: 0.0,
+            intraclass_correlation: 1.0,
+            spatial_cluster_count: 0,
+            rank: 0,
+            condition_number: f64::INFINITY,
+            per_point_u_reg_um: Vec::new(),
+            max_point_u_reg_um: 0.0,
+            rms_point_u_reg_um: 0.0,
+            max_pose_u_reg_um: 0.0,
+            max_point_3d_u_reg_um: 0.0,
+        };
+    }
+
+    let inv_n = 1.0 / (n as f64);
+    let mut c = [0.0_f64; 3];
+    for p in &pts[..n] {
+        c[0] += p[0];
+        c[1] += p[1];
+        c[2] += p[2];
+    }
+    c = scale3(c, inv_n);
+    let mut scale_sq = 0.0;
+    for p in &pts[..n] {
+        let d = sub3(*p, c);
+        scale_sq += dot3(d, d);
+    }
+    let char_len = (scale_sq * inv_n).sqrt().max(1.0);
+
+    // Build H = (1/N_valid) * J^T J and collect two-level spatial/face clusters for ICC analysis:
+    //  (1) Principal-normal face groups (`n_bin in 0..6`): detects face-level systematic/form
+    //      correlation so 10,000 points sharing a systematic face error collapse to ~6 DOF.
+    //  (2) Coarse 3D spatial-normal patches (`0.40 * L_char`): detects local patch correlation
+    //      and caps oversampled scan density.
+    let h_cell = (0.40 * char_len).max(2.0);
+    let mut h = [[0.0_f64; 6]; 6];
+    let mut j_rows: Vec<[f64; 6]> = Vec::with_capacity(n);
+    let mut clusters: HashMap<(i64, i64, i64, u8), (usize, f64)> = HashMap::new();
+    let mut face_groups: HashMap<u8, (usize, f64)> = HashMap::new();
+    let mut sum_r_um = 0.0_f64;
+    let mut sum_r2_um = 0.0_f64;
+    let mut valid_count = 0usize;
+
+    for i in 0..n {
+        let r_mm = signed_residuals_mm[i];
+        let Some(normal) = unit_dir_or_none(normals[i]) else {
+            j_rows.push([0.0; 6]);
+            continue;
+        };
+        if !r_mm.is_finite() {
+            j_rows.push([0.0; 6]);
+            continue;
+        }
+        let pc = sub3(pts[i], c);
+        let pxn = cross3(pc, normal);
+        let j = [
+            pxn[0] / char_len,
+            pxn[1] / char_len,
+            pxn[2] / char_len,
+            normal[0],
+            normal[1],
+            normal[2],
+        ];
+        j_rows.push(j);
+        for r in 0..6 {
+            for col in 0..6 {
+                h[r][col] += j[r] * j[col];
+            }
+        }
+        let r_um = r_mm * 1_000.0;
+        sum_r_um += r_um;
+        sum_r2_um += r_um * r_um;
+        valid_count += 1;
+
+        let ix = ((pts[i][0] - c[0]) / h_cell).floor() as i64;
+        let iy = ((pts[i][1] - c[1]) / h_cell).floor() as i64;
+        let iz = ((pts[i][2] - c[2]) / h_cell).floor() as i64;
+        // Quantize normal into 6 dominant principal directions so orthogonal faces never merge
+        let ax = normal[0].abs();
+        let ay = normal[1].abs();
+        let az = normal[2].abs();
+        let n_bin: u8 = if ax >= ay && ax >= az {
+            if normal[0] >= 0.0 {
+                0
+            } else {
+                1
+            }
+        } else if ay >= az {
+            if normal[1] >= 0.0 {
+                2
+            } else {
+                3
+            }
+        } else if normal[2] >= 0.0 {
+            4
+        } else {
+            5
+        };
+        let ent = clusters.entry((ix, iy, iz, n_bin)).or_insert((0, 0.0));
+        ent.0 += 1;
+        ent.1 += r_um;
+        let fg = face_groups.entry(n_bin).or_insert((0, 0.0));
+        fg.0 += 1;
+        fg.1 += r_um;
+    }
+
+    if valid_count == 0 {
+        return IcpRegistrationCovariance {
+            covariance_um2: [[0.0; 6]; 6],
+            centroid_mm: c,
+            char_len_mm: char_len,
+            effective_sample_count: 0.0,
+            intraclass_correlation: 1.0,
+            spatial_cluster_count: 0,
+            rank: 0,
+            condition_number: f64::INFINITY,
+            per_point_u_reg_um: vec![0.0; n],
+            max_point_u_reg_um: 0.0,
+            rms_point_u_reg_um: 0.0,
+            max_pose_u_reg_um: 0.0,
+            max_point_3d_u_reg_um: 0.0,
+        };
+    }
+
+    let inv_valid = 1.0 / (valid_count as f64);
+    for row in &mut h {
+        for cell in row.iter_mut() {
+            *cell *= inv_valid;
+        }
+    }
+
+    // Two-level Kish design effect + intraclass correlation (ICC):
+    // Evaluates BOTH face-level correlation (`face_groups`) and spatial-patch correlation
+    // (`clusters`) and takes the conservative minimum `N_eff`.
+    let g_clusters = clusters.len().max(1);
+    let g_faces = face_groups.len().max(1);
+    let mean_r_um = sum_r_um * inv_valid;
+    let rms_um = (sum_r2_um * inv_valid).sqrt();
+    let var_tot = (sum_r2_um * inv_valid - mean_r_um * mean_r_um).max(0.0);
+
+    let compute_group_icc = |groups: &[(usize, f64)]| -> f64 {
+        if rms_um <= 1e-12 {
+            return 0.0;
+        }
+        if var_tot <= 1e-12 * rms_um * rms_um {
+            return 1.0;
+        }
+        let mut vb = 0.0_f64;
+        for &(cnt, sum_g) in groups {
+            let mean_g = sum_g / (cnt as f64);
+            vb += (cnt as f64) * (mean_g - mean_r_um).powi(2);
+        }
+        vb *= inv_valid;
+        let mean_energy_frac = (mean_r_um * mean_r_um / (rms_um * rms_um)).clamp(0.0, 1.0);
+        let group_icc = (vb / var_tot).clamp(0.0, 1.0);
+        group_icc.max(mean_energy_frac)
+    };
+
+    let cluster_vals: Vec<(usize, f64)> = clusters.values().copied().collect();
+    let face_vals: Vec<(usize, f64)> = face_groups.values().copied().collect();
+    let rho_cluster = compute_group_icc(&cluster_vals);
+    let rho_face = compute_group_icc(&face_vals);
+    let rho_icc = rho_cluster.max(rho_face);
+
+    let m_cluster = (valid_count as f64) / (g_clusters as f64);
+    let n_eff_cluster =
+        (valid_count as f64) / (1.0 + (m_cluster - 1.0).max(0.0) * rho_cluster).max(1.0);
+    let m_face = (valid_count as f64) / (g_faces as f64);
+    let n_eff_face = (valid_count as f64) / (1.0 + (m_face - 1.0).max(0.0) * rho_face).max(1.0);
+    // Conservative spatial correlation ceiling: dense oversampling inside the same spatial patches
+    // cannot multiply independent datum information beyond the occupied spatial-normal patches.
+    let n_eff_spatial_cap = (g_clusters as f64).max(6.0);
+    let n_eff = n_eff_cluster
+        .min(n_eff_face)
+        .min(n_eff_spatial_cap)
+        .clamp(1.0, valid_count as f64);
+
+    // Residual standard deviation adjusted for 6 estimated rigid-body parameters
+    let dof_factor = (n_eff / (n_eff - 6.0).max(1.0)).sqrt();
+    let sigma_um = rms_um * dof_factor;
+
+    let (evals, evecs) = sym_6x6_jacobi_eigen(h);
+    let lmax = evals[0].max(0.0);
+    const REL_LAMBDA_TOL: f64 = 1e-5;
+    let abs_tol = (lmax * REL_LAMBDA_TOL).max(1e-18);
+
+    let mut rank = 0usize;
+    for &lam_raw in &evals {
+        if lam_raw.is_finite() && lam_raw > abs_tol {
+            rank += 1;
+        }
+    }
+    let lmin = evals[5].max(0.0);
+    let condition_number = if lmax > 1e-12 && lmin > 1e-30 {
+        (lmax / lmin).sqrt()
+    } else {
+        f64::INFINITY
+    };
+
+    // Sigma_xi = (sigma_um^2 / N_eff) * sum_k (1 / lambda_k_eff) * v_k v_k^T
+    // Well-observed modes use exact 1/lambda_k (reflecting exact rotational/translational
+    // conditioning); rank-deficient modes clamp at abs_tol so covariance remains finite while
+    // loudly amplifying uncertainty by >= 1 / sqrt(REL_LAMBDA_TOL) (~316x) alongside RankDeficient.
+    let mut cov = [[0.0_f64; 6]; 6];
+    let scale_cov = if lmax > 1e-12 {
+        (sigma_um * sigma_um) / n_eff
+    } else {
+        0.0
+    };
+    let mut max_pose_var = 0.0_f64;
+    if scale_cov > 0.0 {
+        for k in 0..6 {
+            let lam_eff = evals[k].max(abs_tol);
+            let w = scale_cov / lam_eff;
+            if w.is_finite() && w > max_pose_var {
+                max_pose_var = w;
+            }
+            for r in 0..6 {
+                for col in 0..6 {
+                    cov[r][col] += w * evecs[r][k] * evecs[col][k];
+                }
+            }
+        }
+    }
+    let max_pose_u_reg_um = 2.0 * max_pose_var.max(0.0).sqrt();
+
+    // Propagate covariance individually to each point:
+    //  - Normal-projected surface profile uncertainty: U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i)
+    //  - Full 3D positional uncertainty: U_3d(p_i, k=2) = 2 * sqrt(tr(J_3x6(p_i) Sigma_xi J_3x6(p_i)^T))
+    let mut per_point_u_reg_um = Vec::with_capacity(n);
+    let mut max_u = 0.0_f64;
+    let mut max_u_3d = 0.0_f64;
+    let mut sum_u2 = 0.0_f64;
+    for (idx, j) in j_rows.iter().enumerate() {
+        let mut q = 0.0_f64;
+        for r in 0..6 {
+            let mut s = 0.0_f64;
+            for col in 0..6 {
+                s += cov[r][col] * j[col];
+            }
+            q += j[r] * s;
+        }
+        let u_k2 = 2.0 * q.max(0.0).sqrt();
+        if u_k2.is_finite() {
+            if u_k2 > max_u {
+                max_u = u_k2;
+            }
+            sum_u2 += u_k2 * u_k2;
+            per_point_u_reg_um.push(u_k2);
+        } else {
+            per_point_u_reg_um.push(0.0);
+        }
+
+        // Full 3D rigid-body Jacobian J_3x6(p_i) = [-[p_i - c]_x / L_char, I_3]
+        let pc = sub3(pts[idx], c);
+        let rx = pc[0] / char_len;
+        let ry = pc[1] / char_len;
+        let rz = pc[2] / char_len;
+        let j3: [[f64; 6]; 3] = [
+            [0.0, rz, -ry, 1.0, 0.0, 0.0],
+            [-rz, 0.0, rx, 0.0, 1.0, 0.0],
+            [ry, -rx, 0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut tr3 = 0.0_f64;
+        for row3 in &j3 {
+            for r in 0..6 {
+                let mut s = 0.0_f64;
+                for col in 0..6 {
+                    s += cov[r][col] * row3[col];
+                }
+                tr3 += row3[r] * s;
+            }
+        }
+        let u3_k2 = 2.0 * tr3.max(0.0).sqrt();
+        if u3_k2.is_finite() && u3_k2 > max_u_3d {
+            max_u_3d = u3_k2;
+        }
+    }
+    let rms_u = (sum_u2 / (n as f64)).sqrt();
+
+    IcpRegistrationCovariance {
+        covariance_um2: cov,
+        centroid_mm: c,
+        char_len_mm: char_len,
+        effective_sample_count: n_eff,
+        intraclass_correlation: rho_icc,
+        spatial_cluster_count: g_clusters,
+        rank: rank.min(valid_count),
+        condition_number,
+        per_point_u_reg_um,
+        max_point_u_reg_um: max_u,
+        rms_point_u_reg_um: rms_u,
+        max_pose_u_reg_um,
+        max_point_3d_u_reg_um: max_u_3d,
     }
 }
 
@@ -5221,14 +5582,17 @@ fn inspect_cmm_point_cloud_internal(
                 .enumerate()
                 .map(|(i, &p)| {
                     if let Some(pr) = projs.get(i) {
-                        if pr.valid && pr.signed_distance_mm.is_finite() && pr.face_id > 0 {
-                            let res_um = if pr.projection_residual_mm.is_finite()
-                                && pr.projection_residual_mm >= 0.0
-                            {
-                                pr.projection_residual_mm * 1_000.0
-                            } else {
-                                0.0
-                            };
+                        if pr.status != hainbuch_kernel::BrepProjectionStatus::Invalid
+                            && pr.valid
+                            && pr.signed_distance_mm.is_finite()
+                            && pr.projection_residual_mm.is_finite()
+                            && pr.projection_residual_mm >= 0.0
+                            && pr.face_id > 0
+                        {
+                            let res_um = pr.projection_residual_mm * 1_000.0;
+                            let certified = pr.status
+                                == hainbuch_kernel::BrepProjectionStatus::Valid
+                                && pr.globally_certified;
                             return CmmSurfaceQuery {
                                 closest_mm: pr.closest_mm,
                                 normal: pr.normal,
@@ -5236,7 +5600,7 @@ fn inspect_cmm_point_cloud_internal(
                                 face_id: pr.face_id,
                                 source: PointProjectionSource::ExactBRep,
                                 proj_uncertainty_um: res_um,
-                                globally_certified: pr.globally_certified,
+                                globally_certified: certified,
                             };
                         }
                     }
@@ -5301,6 +5665,7 @@ fn inspect_cmm_point_cloud_internal(
     let mut pre_warnings: Vec<String> = Vec::new();
     let mut datum_axis_tilt_deg: Option<f64> = None;
     let mut registration_uncertainty_um = uncertainty_cfg.registration_uncertainty_floor_um;
+    let mut icp_covariance: Option<IcpRegistrationCovariance> = None;
 
     match alignment {
         CmmAlignmentMode::FixedNominal => {
@@ -5517,10 +5882,17 @@ fn inspect_cmm_point_cloud_internal(
                     ));
                 }
             }
-            // Verify true 6-DOF registration observability on the final surface correspondences
-            // via the length-normalized 6x6 point-to-plane Jacobian H = (1/N) J^T J.
+            // Verify true 6-DOF registration observability & compute full 6×6 registration
+            // covariance Sigma_xi = (sigma^2 / N_eff) * H^+ with spatial/ICC correlation guard
+            // and per-point lever-arm propagation U_reg(p_i, k=2) = 2 * sqrt(j_i^T Sigma_xi j_i).
             let final_icp_normals: Vec<[f64; 3]> = cur_corrs.iter().map(|q| q.normal).collect();
+            let final_icp_res_mm: Vec<f64> = cur_corrs.iter().map(|q| q.signed_dist_mm).collect();
             let obs = analyze_icp_registration_observability(&cur_pts, &final_icp_normals);
+            let cov = compute_icp_registration_covariance(
+                &cur_pts,
+                &final_icp_normals,
+                &final_icp_res_mm,
+            );
             observable_dof = observable_dof.min(obs.rank);
             registration_condition_number = Some(obs.condition_number);
             if obs.rank < 6 {
@@ -5535,9 +5907,8 @@ fn inspect_cmm_point_cloud_internal(
                     obs.rank, obs.condition_number
                 ));
             }
-            // Expanded (k=2) registration uncertainty from converged ICP residual over N points
-            let icp_reg_u_um = 2.0 * (cur_rms * 1_000.0) / (cur_pts.len().max(1) as f64).sqrt();
-            registration_uncertainty_um = registration_uncertainty_um.max(icp_reg_u_um);
+            registration_uncertainty_um = registration_uncertainty_um.max(cov.max_point_u_reg_um);
+            icp_covariance = Some(cov);
         }
     }
 
@@ -5600,6 +5971,11 @@ fn inspect_cmm_point_cloud_internal(
             }
             abs_devs_um.push(abs_um);
         }
+        let pt_reg_u_um = icp_covariance
+            .as_ref()
+            .and_then(|c| c.per_point_u_reg_um.get(idx).copied())
+            .unwrap_or(registration_uncertainty_um)
+            .max(uncertainty_cfg.registration_uncertainty_floor_um);
         devs.push(CmmPointDeviation {
             point_index: idx,
             aligned_point_mm: p,
@@ -5608,6 +5984,7 @@ fn inspect_cmm_point_cloud_internal(
             face_id: qres.face_id,
             projection_source: qres.source,
             projection_uncertainty_um: qres.proj_uncertainty_um,
+            registration_uncertainty_um: pt_reg_u_um,
             globally_certified: qres.globally_certified,
         });
     }
@@ -5705,6 +6082,30 @@ fn inspect_cmm_point_cloud_internal(
             "Hinweis: Thermische Unsicherheit nicht konfiguriert (U_therm=0 um angenommen).".into(),
         );
     }
+    if let Some(ref cov) = icp_covariance {
+        contributors.push(format!(
+            "6x6-ICP-Kovarianz: N_eff={:.1}/{n_pts} (ICC={:.2}, Cluster={}, max_pt_U_reg={:.3} um, rms_pt_U_reg={:.3} um, pose_max={:.2} um, 3D_max={:.2} um, kappa={:.1})",
+            cov.effective_sample_count,
+            cov.intraclass_correlation,
+            cov.spatial_cluster_count,
+            cov.max_point_u_reg_um,
+            cov.rms_point_u_reg_um,
+            cov.max_pose_u_reg_um,
+            cov.max_point_3d_u_reg_um,
+            cov.condition_number
+        ));
+    }
+    let effective_sample_count = icp_covariance
+        .as_ref()
+        .map(|c| c.effective_sample_count)
+        .unwrap_or(n_valid as f64);
+    let max_point_registration_uncertainty_um = icp_covariance
+        .as_ref()
+        .map(|c| {
+            c.max_point_u_reg_um
+                .max(uncertainty_cfg.registration_uncertainty_floor_um)
+        })
+        .unwrap_or(registration_uncertainty_um);
     let uncertainty_budget = CmmUncertaintyBudget {
         probe_uncertainty_um,
         registration_uncertainty_um,
@@ -5712,6 +6113,8 @@ fn inspect_cmm_point_cloud_internal(
         geometry_reference_uncertainty_um,
         combined_expanded_uncertainty_um: combined_uncertainty_um,
         coverage_factor_k: 2.0,
+        effective_sample_count,
+        max_point_registration_uncertainty_um,
         contributors,
     };
 
