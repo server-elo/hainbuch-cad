@@ -406,56 +406,128 @@ struct RootHashes {
     requirements: ContentHash,
 }
 
+fn quantize_for_hash(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 1e6).round()
+    } else {
+        v
+    }
+}
+
 fn compute_root_hashes(
     doc: &PartDocument,
     build: &RebuildOutput,
     scenario: &EngineeringScenario,
 ) -> RootHashes {
-    let geom_payload = serde_json::json!({
-        "features": &doc.features,
-        "parameters": &doc.parameters,
-        "volume_mm3": (build.mass_props.volume_mm3 * 1e6).round(),
-        "surface_area_mm2": (build.mass_props.surface_area_mm2 * 1e6).round(),
-        "bbox_min": build.mass_props.bbox_min.map(|v| (v * 1e6).round()),
-        "bbox_max": build.mass_props.bbox_max.map(|v| (v * 1e6).round()),
-        "face_count": build.mesh.faces.len(),
-        "edge_count": build.mesh.edges.len(),
-    });
-    let mat_payload = serde_json::json!({
-        "material": doc.material,
-        "density_g_cm3": doc.material.density_g_cm3(),
-        "youngs_modulus_mpa": doc.material.youngs_modulus_mpa(),
-        "poissons_ratio": doc.material.poissons_ratio(),
-        "yield_strength_mpa": doc.material.yield_strength_mpa(),
-        "thermal_expansion_per_k": doc.material.thermal_expansion_per_k(),
-    });
-    let thermal_payload = serde_json::json!({
-        "delta_temp_k": scenario.delta_temp_k.0,
-    });
-    let kin_payload = serde_json::json!({
-        "operating_rpm": scenario.operating_rpm.0,
-        "manufacturer_max_rpm": scenario.effective_manufacturer_max_rpm(),
-        "manufacturer_spec": &scenario.manufacturer_spec,
-        "spin_axis": scenario.spin_axis,
-        "bearing_stiffness_n_mm": scenario.bearing_stiffness_n_mm,
-        "overhang_mm": scenario.overhang.0,
-    });
-    let loads_payload = serde_json::json!({
-        "axial_draw_force_n": scenario.axial_draw_force.0,
-        "cone_half_angle_deg": scenario.cone_half_angle_deg,
-        "cutting_torque_nm": scenario.cutting_torque.0,
-        "axial_cutting_force_n": scenario.axial_cutting_force.0,
-        "workpiece_od_mm": scenario.workpiece_od.0,
-        "workpiece_id_mm": scenario.workpiece_id.0,
-        "workpiece_material": scenario.workpiece_material,
-        "workpiece_friction_mu": scenario.workpiece_friction_mu,
-        "friction_uncertainty_pct": scenario.friction_uncertainty_pct,
-        "manufacturer_spec": &scenario.manufacturer_spec,
-    });
-    let req_payload = serde_json::json!({
-        "min_wall_mm": scenario.min_wall.0,
-        "target_max_tir_um": scenario.target_max_tir_um,
-    });
+    #[derive(Serialize)]
+    struct GeomRootPayload<'a> {
+        features: &'a [crate::FeatureNode],
+        parameters: &'a [crate::GlobalParameter],
+        parameter_bindings: &'a [crate::ParameterBinding],
+        rollback_count: Option<usize>,
+        geometry_stale: bool,
+        blocked_feature_ids: &'a [crate::FeatureId],
+        has_solid: bool,
+        volume_mm3: f64,
+        surface_area_mm2: f64,
+        bbox_min: [f64; 3],
+        bbox_max: [f64; 3],
+        face_count: usize,
+        edge_count: usize,
+    }
+    #[derive(Serialize)]
+    struct MatRootPayload {
+        material: crate::MaterialKind,
+        density_g_cm3: f64,
+        youngs_modulus_mpa: f64,
+        poissons_ratio: f64,
+        yield_strength_mpa: f64,
+        thermal_expansion_per_k: f64,
+    }
+    #[derive(Serialize)]
+    struct ThermalRootPayload {
+        delta_temp_k: f64,
+    }
+    #[derive(Serialize)]
+    struct KinRootPayload<'a> {
+        operating_rpm: f64,
+        manufacturer_max_rpm_raw: Option<f64>,
+        effective_manufacturer_max_rpm: Option<f64>,
+        manufacturer_spec: &'a Option<ManufacturerSpecBinding>,
+        spin_axis: crate::metrology::BalancingAxis,
+        bearing_stiffness_n_mm: f64,
+        overhang_mm: f64,
+    }
+    #[derive(Serialize)]
+    struct LoadsRootPayload<'a> {
+        axial_draw_force_n: f64,
+        cone_half_angle_deg: f64,
+        cutting_torque_nm: f64,
+        axial_cutting_force_n: f64,
+        workpiece_od_mm: f64,
+        workpiece_id_mm: f64,
+        workpiece_material: crate::MaterialKind,
+        workpiece_friction_mu: f64,
+        friction_uncertainty_pct: f64,
+        manufacturer_spec: &'a Option<ManufacturerSpecBinding>,
+    }
+    #[derive(Serialize)]
+    struct ReqRootPayload {
+        min_wall_mm: f64,
+        target_max_tir_um: f64,
+    }
+
+    let geom_payload = GeomRootPayload {
+        features: &doc.features,
+        parameters: &doc.parameters,
+        parameter_bindings: &doc.parameter_bindings,
+        rollback_count: doc.rollback_count,
+        geometry_stale: build.geometry_stale,
+        blocked_feature_ids: &build.blocked_feature_ids,
+        has_solid: build.solid.is_some(),
+        volume_mm3: quantize_for_hash(build.mass_props.volume_mm3),
+        surface_area_mm2: quantize_for_hash(build.mass_props.surface_area_mm2),
+        bbox_min: build.mass_props.bbox_min.map(quantize_for_hash),
+        bbox_max: build.mass_props.bbox_max.map(quantize_for_hash),
+        face_count: build.mesh.faces.len(),
+        edge_count: build.mesh.edges.len(),
+    };
+    let mat_payload = MatRootPayload {
+        material: doc.material,
+        density_g_cm3: doc.material.density_g_cm3(),
+        youngs_modulus_mpa: doc.material.youngs_modulus_mpa(),
+        poissons_ratio: doc.material.poissons_ratio(),
+        yield_strength_mpa: doc.material.yield_strength_mpa(),
+        thermal_expansion_per_k: doc.material.thermal_expansion_per_k(),
+    };
+    let thermal_payload = ThermalRootPayload {
+        delta_temp_k: scenario.delta_temp_k.0,
+    };
+    let kin_payload = KinRootPayload {
+        operating_rpm: scenario.operating_rpm.0,
+        manufacturer_max_rpm_raw: scenario.manufacturer_max_rpm.map(|r| r.0),
+        effective_manufacturer_max_rpm: scenario.effective_manufacturer_max_rpm(),
+        manufacturer_spec: &scenario.manufacturer_spec,
+        spin_axis: scenario.spin_axis,
+        bearing_stiffness_n_mm: scenario.bearing_stiffness_n_mm,
+        overhang_mm: scenario.overhang.0,
+    };
+    let loads_payload = LoadsRootPayload {
+        axial_draw_force_n: scenario.axial_draw_force.0,
+        cone_half_angle_deg: scenario.cone_half_angle_deg,
+        cutting_torque_nm: scenario.cutting_torque.0,
+        axial_cutting_force_n: scenario.axial_cutting_force.0,
+        workpiece_od_mm: scenario.workpiece_od.0,
+        workpiece_id_mm: scenario.workpiece_id.0,
+        workpiece_material: scenario.workpiece_material,
+        workpiece_friction_mu: scenario.workpiece_friction_mu,
+        friction_uncertainty_pct: scenario.friction_uncertainty_pct,
+        manufacturer_spec: &scenario.manufacturer_spec,
+    };
+    let req_payload = ReqRootPayload {
+        min_wall_mm: scenario.min_wall.0,
+        target_max_tir_um: scenario.target_max_tir_um,
+    };
     RootHashes {
         geometry: ContentHash::from_json(&geom_payload),
         material: ContentHash::from_json(&mat_payload),
@@ -724,13 +796,28 @@ impl EngineeringEvidenceGraph {
 
         // Helper: preserve immutable physical_validation_history when a node is recomputed
         // after an upstream design edit (clearing active `physical_validation` so stale sign-offs
-        // never carry over, while keeping the full append-only audit trail intact).
+        // never carry over, while keeping the full append-only audit trail intact and enforcing
+        // prior physical FAIL records if the design is reverted back to a previously failed revision).
         let insert_preserving_history =
             |nodes: &mut BTreeMap<String, EvidenceNodeRecord>,
              key: &str,
              mut rec: EvidenceNodeRecord| {
                 if let Some(prev) = nodes.get(key) {
                     rec.physical_validation_history = prev.physical_validation_history.clone();
+                }
+                let has_hist_fail_for_rev = rec
+                    .physical_validation_history
+                    .iter()
+                    .any(|h| !h.passed_physical_test && h.bound_input_hash == rec.input_hash);
+                if has_hist_fail_for_rev {
+                    if rec.verdict != VerificationVerdict::SolverError {
+                        rec.verdict = VerificationVerdict::Fail;
+                        rec.status = EvidenceStatus::Failed;
+                    }
+                    rec.summary_de = format!(
+                        "FAIL (historischer physischer FAIL-Pruefbericht fuer unveraenderte Eingabe-Revision vorhanden) — {}",
+                        rec.summary_de
+                    );
                 }
                 nodes.insert(key.to_string(), rec);
             };
@@ -837,7 +924,13 @@ impl EngineeringEvidenceGraph {
             }
         }
         let gate_input = combine_hashes(&gate_hash_parts);
-        let gate_reusable = can_reuse(self, NODE_RELEASE_GATE, &gate_input);
+        let all_roots_fresh = !build.geometry_stale
+            && root_specs.iter().all(|(id, _, _)| {
+                self.nodes
+                    .get(*id)
+                    .is_some_and(|n| n.status != EvidenceStatus::Stale)
+            });
+        let gate_reusable = all_roots_fresh && can_reuse(self, NODE_RELEASE_GATE, &gate_input);
         if gate_reusable {
             reused_ids.push(NODE_RELEASE_GATE.to_string());
         } else {
@@ -876,6 +969,7 @@ impl EngineeringEvidenceGraph {
                 VerificationVerdict::Pass
             };
             let release_allowed = overall_verdict == VerificationVerdict::Pass
+                && all_roots_fresh
                 && analysis_ids.iter().all(|aid| {
                     self.nodes
                         .get(*aid)
@@ -956,40 +1050,84 @@ impl EngineeringEvidenceGraph {
 
     /// Canonical JSON byte payload hashed by both SHA-256 integrity checks and HMAC-SHA256 signatures.
     /// Covers EVERY provenance-critical field AND cryptographically binds ALL stored full computation
-    /// artifacts (`self.artifacts` via live canonical SHA-256 `artifact_manifest`) as well as every
+    /// artifacts (`self.artifacts` via live canonical SHA-256 `artifact_manifest`), every `BTreeMap`
+    /// node map key (`map_key`), distinct non-finite float tags (never collapsed to `null`), and every
     /// node's immutable append-only `physical_validation_history`.
     fn canonical_certificate_payload_bytes(&self) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct CanonicalNodePayload<'a> {
+            map_key: &'a str,
+            id: &'a EvidenceId,
+            input_hash: &'a ContentHash,
+            model_hash: &'a ContentHash,
+            solver: &'a SolverIdentity,
+            dependencies: &'a [EvidenceId],
+            uncertainty: &'a UncertaintyBudget,
+            assumptions: &'a [ModelAssumption],
+            validation: ValidationLevel,
+            status: EvidenceStatus,
+            solver_verdict: VerificationVerdict,
+            verdict: VerificationVerdict,
+            key_metrics: &'a BTreeMap<String, f64>,
+            physical_validation: &'a Option<PhysicalValidationRecord>,
+            physical_validation_history: &'a [PhysicalValidationRecord],
+            summary_de: &'a str,
+        }
+        #[derive(Serialize)]
+        struct CanonicalCertPayload<'a> {
+            hainbuch_version: &'static str,
+            part_name: &'a str,
+            model_hash: &'a ContentHash,
+            overall_verdict: VerificationVerdict,
+            release_allowed: bool,
+            limiting_factors: &'a [String],
+            documented_limitations: &'a [String],
+            artifact_manifest: &'a BTreeMap<String, ArtifactManifestEntry>,
+            manufacturer_spec: &'a Option<ManufacturerSpecBinding>,
+            nodes: Vec<CanonicalNodePayload<'a>>,
+        }
+
         let live_manifest = compute_live_artifact_manifest(&self.artifacts);
-        let payload = serde_json::json!({
-            "hainbuch_version": env!("CARGO_PKG_VERSION"),
-            "part_name": &self.part_name,
-            "model_hash": &self.model_hash,
-            "overall_verdict": self.overall_verdict,
-            "release_allowed": self.release_allowed,
-            "limiting_factors": &self.limiting_factors,
-            "documented_limitations": &self.documented_limitations,
-            "artifact_manifest": &live_manifest,
-            "manufacturer_spec": &self.manufacturer_spec,
-            "nodes": self.nodes.values().map(|n| serde_json::json!({
-                "id": &n.id,
-                "input_hash": &n.input_hash,
-                "model_hash": &n.model_hash,
-                "solver": &n.solver,
-                "dependencies": &n.dependencies,
-                "uncertainty": &n.uncertainty,
-                "assumptions": &n.assumptions,
-                "validation": n.validation,
-                "status": n.status,
-                "solver_verdict": n.solver_verdict,
-                "verdict": n.verdict,
-                "key_metrics": &n.key_metrics,
-                "physical_validation": &n.physical_validation,
-                "physical_validation_history": &n.physical_validation_history,
-                "summary_de": &n.summary_de,
-            })).collect::<Vec<_>>(),
-        });
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|(map_key, n)| CanonicalNodePayload {
+                map_key: map_key.as_str(),
+                id: &n.id,
+                input_hash: &n.input_hash,
+                model_hash: &n.model_hash,
+                solver: &n.solver,
+                dependencies: &n.dependencies,
+                uncertainty: &n.uncertainty,
+                assumptions: &n.assumptions,
+                validation: n.validation,
+                status: n.status,
+                solver_verdict: n.solver_verdict,
+                verdict: n.verdict,
+                key_metrics: &n.key_metrics,
+                physical_validation: &n.physical_validation,
+                physical_validation_history: &n.physical_validation_history,
+                summary_de: &n.summary_de,
+            })
+            .collect();
+        let payload = CanonicalCertPayload {
+            hainbuch_version: env!("CARGO_PKG_VERSION"),
+            part_name: &self.part_name,
+            model_hash: &self.model_hash,
+            overall_verdict: self.overall_verdict,
+            release_allowed: self.release_allowed,
+            limiting_factors: &self.limiting_factors,
+            documented_limitations: &self.documented_limitations,
+            artifact_manifest: &live_manifest,
+            manufacturer_spec: &self.manufacturer_spec,
+            nodes,
+        };
         let mut out = String::with_capacity(2048);
-        crate::cache::write_canonical_json(&payload, &mut out);
+        if let Ok(canon) = crate::cache::canonical_serde::to_canonical_value(&payload) {
+            crate::cache::write_canonical_json(&canon, &mut out);
+        } else if let Ok(fallback) = serde_json::to_value(&payload) {
+            crate::cache::write_canonical_json(&fallback, &mut out);
+        }
         out.into_bytes()
     }
 
@@ -1100,14 +1238,27 @@ impl EngineeringEvidenceGraph {
                 return Err("Gemessene Unsicherheit muss endlich und >= 0 sein.".into());
             }
         }
-        let Some(node) = self.nodes.get_mut(node_id) else {
+        let Some(existing_node) = self.nodes.get(node_id) else {
             return Err(format!("Evidenzknoten '{node_id}' nicht gefunden."));
         };
-        if node.status == EvidenceStatus::Stale {
+        if existing_node.status == EvidenceStatus::Stale {
             return Err(format!(
                 "Evidenzknoten '{node_id}' ist veraltet (Stale) — vor physischer Freigabe neu berechnen."
             ));
         }
+        if let Some(stale_dep) = existing_node.dependencies.iter().find(|d| {
+            self.nodes
+                .get(d.as_str())
+                .is_some_and(|dn| dn.status == EvidenceStatus::Stale)
+        }) {
+            return Err(format!(
+                "Abhaengiger Eingabeknoten '{}' von '{}' ist veraltet (Stale) — vor physischer Freigabe Geometrie/Eingaben korrigieren und neu berechnen.",
+                stale_dep.0, node_id
+            ));
+        }
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return Err(format!("Evidenzknoten '{node_id}' nicht gefunden."));
+        };
 
         let baseline_unit = node.uncertainty.unit.trim().to_string();
         let requested_unit = unit
@@ -1122,7 +1273,9 @@ impl EngineeringEvidenceGraph {
             Some(u) if !baseline_unit.is_empty() && requested_unit != baseline_unit => {
                 if node_id == NODE_MONTE_CARLO {
                     match requested_unit.as_str() {
-                        "ppm" | "ppm (95% upper bound)" => (Some(u), baseline_unit.clone()),
+                        "ppm" | "ppm (95% upper bound)" => {
+                            (Some(u), "ppm (95% upper bound)".to_string())
+                        }
                         "um" | "µm" => (Some(u), "um".to_string()),
                         "mm" => (Some(u * 1_000.0), "um".to_string()),
                         _ => {
@@ -1168,6 +1321,10 @@ impl EngineeringEvidenceGraph {
 
         // Append immutable hash-chained physical test record WITHOUT erasing solver_verdict
         // OR any previous physical test records in `physical_validation_history`!
+        let has_prior_fail_same_rev = node
+            .physical_validation_history
+            .iter()
+            .any(|h| !h.passed_physical_test && h.bound_input_hash == node.input_hash);
         let prev_record_sha256 = node
             .physical_validation_history
             .last()
@@ -1203,11 +1360,14 @@ impl EngineeringEvidenceGraph {
 
         // Combine solver_verdict and physical test result strictly conservatively:
         // - SolverError NEVER disappears even if physical test passed!
-        // - Failed physical test ALWAYS forces Fail!
-        // - Only upgrade to ValidationLevel::PhysicallyValidated when BOTH solver and physical test passed!
+        // - Failed physical test (current OR historical on unchanged input_hash) ALWAYS forces Fail
+        //   and blocks upgrading to ValidationLevel::PhysicallyValidated!
+        // - Only upgrade to ValidationLevel::PhysicallyValidated when solver passed, current test
+        //   passed, AND no prior physical FAIL exists on the exact same unchanged input_hash!
         let combined_verdict = match (node.solver_verdict, passed_physical_test) {
             (VerificationVerdict::SolverError, _) => VerificationVerdict::SolverError,
             (_, false) => VerificationVerdict::Fail,
+            (_, true) if has_prior_fail_same_rev => VerificationVerdict::Fail,
             (VerificationVerdict::Fail, true) => VerificationVerdict::Fail,
             (VerificationVerdict::NotVerified, true) => VerificationVerdict::NotVerified,
             (VerificationVerdict::Pass, true) => {
@@ -1226,7 +1386,15 @@ impl EngineeringEvidenceGraph {
             node.summary_de
         );
 
-        // Recompute release gate aggregate state from all 5 analysis nodes
+        // Recompute release gate aggregate state from ALL root input nodes + all 5 analysis nodes
+        let root_ids = [
+            NODE_GEOMETRY,
+            NODE_MATERIAL,
+            NODE_THERMAL,
+            NODE_KINEMATICS,
+            NODE_CLAMPING_LOADS,
+            NODE_REQUIREMENTS,
+        ];
         let analysis_ids = [
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
@@ -1237,6 +1405,16 @@ impl EngineeringEvidenceGraph {
         let mut limiting = Vec::new();
         let mut verdicts = Vec::new();
         let mut min_validation = ValidationLevel::PhysicallyValidated;
+        let mut all_roots_fresh = true;
+        for rid in &root_ids {
+            if let Some(rn) = self.nodes.get(*rid) {
+                if rn.status == EvidenceStatus::Stale {
+                    all_roots_fresh = false;
+                    verdicts.push(VerificationVerdict::NotVerified);
+                    limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
+                }
+            }
+        }
         for aid in &analysis_ids {
             if let Some(n) = self.nodes.get(*aid) {
                 verdicts.push(n.verdict);
@@ -1261,6 +1439,7 @@ impl EngineeringEvidenceGraph {
             VerificationVerdict::Pass
         };
         let release_allowed = overall_verdict == VerificationVerdict::Pass
+            && all_roots_fresh
             && analysis_ids.iter().all(|aid| {
                 self.nodes
                     .get(*aid)
@@ -1409,6 +1588,48 @@ impl EngineeringEvidenceGraph {
             }
         }
 
+        // Verify every map key in `self.nodes` matches its inner `node.id` so key-shifting attacks
+        // can NEVER substitute one analysis node for another under policy lookup.
+        for (map_key, node) in &self.nodes {
+            if map_key != &node.id.0 {
+                violations.push(PolicyViolation {
+                    node_id: map_key.clone(),
+                    code: "NODE_ID_MISMATCH".into(),
+                    message_de: format!(
+                        "Evidenz-Map-Schluessel '{}' stimmt nicht mit Knoten-ID '{}' ueberein (moegliche Schluessel-Manipulation).",
+                        map_key, node.id.0
+                    ),
+                });
+            }
+        }
+
+        // Check all root input nodes (especially `NODE_GEOMETRY` on `geometry_stale`) when
+        // `policy.forbid_stale` is enabled so stale parametric geometry ALWAYS blocks policy pass.
+        let root_ids = [
+            NODE_GEOMETRY,
+            NODE_MATERIAL,
+            NODE_THERMAL,
+            NODE_KINEMATICS,
+            NODE_CLAMPING_LOADS,
+            NODE_REQUIREMENTS,
+        ];
+        if policy.forbid_stale {
+            for rid in &root_ids {
+                if let Some(rn) = self.nodes.get(*rid) {
+                    if rn.status == EvidenceStatus::Stale {
+                        violations.push(PolicyViolation {
+                            node_id: rn.id.0.clone(),
+                            code: "STALE_EVIDENCE".into(),
+                            message_de: format!(
+                                "Eingabeknoten '{}' ist veraltet (Stale) — Neuberechnung/Behebung vor Freigabe erforderlich.",
+                                rn.id.0
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         let analysis_ids = [
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
@@ -1441,8 +1662,12 @@ impl EngineeringEvidenceGraph {
                     ),
                 });
             }
+            let mut active_physical_fail_for_rev = false;
             if let Some(ref pv) = node.physical_validation {
                 if !pv.passed_physical_test {
+                    if pv.bound_input_hash == node.input_hash {
+                        active_physical_fail_for_rev = true;
+                    }
                     violations.push(PolicyViolation {
                         node_id: node.id.0.clone(),
                         code: "PHYSICAL_TEST_FAILED".into(),
@@ -1464,7 +1689,7 @@ impl EngineeringEvidenceGraph {
                 }
             }
             // Verify append-only hash-chain integrity of `physical_validation_history` AND detect
-            // conflicting PASS-after-FAIL physical tests on the exact same unmodified input revision!
+            // BOTH conflicting PASS-after-FAIL AND edit+revert replays of a previously failed revision!
             let mut expected_prev_hash: Option<String> = None;
             let mut history_chain_ok = true;
             let mut has_failed_for_current_rev = false;
@@ -1488,19 +1713,28 @@ impl EngineeringEvidenceGraph {
                     ),
                 });
             }
-            if has_failed_for_current_rev
-                && node.physical_validation.as_ref().is_some_and(|pv| {
+            if has_failed_for_current_rev {
+                if node.physical_validation.as_ref().is_some_and(|pv| {
                     pv.passed_physical_test && pv.bound_input_hash == node.input_hash
-                })
-            {
-                violations.push(PolicyViolation {
-                    node_id: node.id.0.clone(),
-                    code: "PHYSICAL_TEST_CONFLICT".into(),
-                    message_de: format!(
-                        "Knoten '{}' besitzt einen frueheren physischen FAIL-Pruefbericht auf derselben unveraenderten Eingabe-Revision — ein spaeteres PASS darf ein FAIL ohne Konstruktionsaenderung nicht stillschweigend ueberschreiben.",
-                        node.id.0
-                    ),
-                });
+                }) {
+                    violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "PHYSICAL_TEST_CONFLICT".into(),
+                        message_de: format!(
+                            "Knoten '{}' besitzt einen frueheren physischen FAIL-Pruefbericht auf derselben unveraenderten Eingabe-Revision — ein spaeteres PASS darf ein FAIL ohne Konstruktionsaenderung nicht stillschweigend ueberschreiben.",
+                            node.id.0
+                        ),
+                    });
+                } else if !active_physical_fail_for_rev {
+                    violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "PHYSICAL_TEST_FAILED".into(),
+                        message_de: format!(
+                            "Knoten '{}' besitzt einen unveraenderten historischen physischen FAIL-Pruefbericht fuer diese Eingabe-Revision (Rueckkehr auf fehlerhafte Revision blockiert).",
+                            node.id.0
+                        ),
+                    });
+                }
             }
             if policy.forbid_stale && node.status == EvidenceStatus::Stale {
                 violations.push(PolicyViolation {
@@ -2177,12 +2411,24 @@ fn compute_monte_carlo_evidence(
             "Deterministic PRNG 3D TIR vector stack-up + Wilson/one-sided 95% CI + ISO 22514-2 Cpk"
                 .into(),
     };
-    let thermal_drift_um = (doc.material.thermal_expansion_per_k()
-        * scenario.workpiece_od.micrometers()
-        * 0.5
-        * scenario.delta_temp_k.0.abs()
-        * 0.35)
-        .max(0.5);
+    let alpha = doc.material.thermal_expansion_per_k();
+    let wp_od_mm = scenario.workpiece_od.0;
+    let delta_t = scenario.delta_temp_k.0;
+    let thermal_drift_um = if alpha.is_finite()
+        && alpha >= 0.0
+        && wp_od_mm.is_finite()
+        && wp_od_mm > 0.0
+        && delta_t.is_finite()
+    {
+        let raw = alpha * scenario.workpiece_od.micrometers() * 0.5 * delta_t.abs() * 0.35;
+        if raw.is_finite() {
+            raw.max(0.5)
+        } else {
+            f64::NAN
+        }
+    } else {
+        f64::NAN
+    };
     let mut mc_cfg = MonteCarlo3DConfig {
         eval_overhang_mm: scenario.overhang.0,
         target_max_tir_um: scenario.target_max_tir_um,

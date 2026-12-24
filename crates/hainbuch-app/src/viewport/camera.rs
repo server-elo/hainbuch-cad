@@ -38,11 +38,25 @@ impl FloatingOriginFrame {
     /// `(u, v) in [0, 1]^2` directly in floating-origin space (`origin_shift_mm` subtracted) so
     /// picking remains free of `f32` cancellation jitter even beyond `100,000 mm`.
     pub fn screen_ray_rel(&self, u: f32, v: f32) -> (Vec3, Vec3) {
+        if !u.is_finite()
+            || !v.is_finite()
+            || !self.view_proj_rel.is_finite()
+            || self.view_proj_rel.determinant().abs() <= 1e-12
+        {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        }
         let ndc_x = 2.0 * u - 1.0;
         let ndc_y = 1.0 - 2.0 * v;
         let inv_vp = self.view_proj_rel.inverse();
         let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
         let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if !near_h.is_finite()
+            || !far_h.is_finite()
+            || near_h.w.abs() <= 1e-12
+            || far_h.w.abs() <= 1e-12
+        {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        }
         let near = near_h.truncate() / near_h.w;
         let far = far_h.truncate() / far_h.w;
         (near, (far - near).normalize_or_zero())
@@ -78,8 +92,8 @@ pub enum StandardView {
 
 #[derive(Debug, Clone)]
 struct CameraTransition {
-    start_target: Vec3,
-    end_target: Vec3,
+    start_target_f64: [f64; 3],
+    end_target_f64: [f64; 3],
     start_yaw: f32,
     end_yaw: f32,
     start_pitch: f32,
@@ -124,37 +138,86 @@ impl Default for OrbitCamera {
 }
 
 impl OrbitCamera {
+    /// Orthonormal camera right/up/backward (`+Z`) basis derived directly from `(yaw, pitch)`
+    /// without subtracting `(target + offset) - target`, completely immune to `f32` cancellation
+    /// even at `1e8+ mm` floating-origin world coordinates.
+    fn camera_basis(&self) -> (Vec3, Vec3, Vec3) {
+        let yaw = if self.yaw.is_finite() { self.yaw } else { 0.0 };
+        let pitch = if self.pitch.is_finite() {
+            self.pitch.clamp(-1.54, 1.54)
+        } else {
+            0.0
+        };
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let z_cam = Vec3::new(cp * sy, sp, cp * cy);
+        let right = Vec3::new(cy, 0.0, -sy);
+        let up = Vec3::new(-sp * sy, cp, -sp * cy);
+        (right, up, z_cam)
+    }
+
     pub fn eye(&self) -> Vec3 {
-        let cp = self.pitch.cos();
-        let offset = Vec3::new(
-            self.distance * cp * self.yaw.sin(),
-            self.distance * self.pitch.sin(),
-            self.distance * cp * self.yaw.cos(),
-        );
-        self.target + offset
+        let (_, _, z_cam) = self.camera_basis();
+        let dist = if self.distance.is_finite() {
+            self.distance
+        } else {
+            230.0
+        };
+        self.target + z_cam * dist
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye(), self.target, Vec3::Y)
+        let (right, up, z_cam) = self.camera_basis();
+        let eye = self.eye();
+        Mat4::from_cols(
+            Vec4::new(right.x, up.x, z_cam.x, 0.0),
+            Vec4::new(right.y, up.y, z_cam.y, 0.0),
+            Vec4::new(right.z, up.z, z_cam.z, 0.0),
+            Vec4::new(-right.dot(eye), -up.dot(eye), -z_cam.dot(eye), 1.0),
+        )
     }
 
     pub fn ortho_half_height(&self) -> f32 {
-        (self.distance * (self.fov_y_rad * 0.5).tan()).max(1.0)
+        let dist = if self.distance.is_finite() {
+            self.distance.max(0.5)
+        } else {
+            230.0
+        };
+        let fov = if self.fov_y_rad.is_finite() {
+            self.fov_y_rad.clamp(0.05, 3.0)
+        } else {
+            38.0_f32.to_radians()
+        };
+        (dist * (fov * 0.5).tan()).max(1.0)
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        let aspect = aspect.max(0.01);
+        let aspect = if aspect.is_finite() {
+            aspect.clamp(0.01, 100.0)
+        } else {
+            1.0
+        };
+        let dist = if self.distance.is_finite() {
+            self.distance.max(0.5)
+        } else {
+            230.0
+        };
+        let fov = if self.fov_y_rad.is_finite() {
+            self.fov_y_rad.clamp(0.05, 3.0)
+        } else {
+            38.0_f32.to_radians()
+        };
         match self.projection {
             ProjectionMode::Perspective => {
-                let near = (self.distance * 0.002).max(0.1);
-                let far = (self.distance * 40.0).max(5000.0);
-                Mat4::perspective_rh(self.fov_y_rad, aspect, near, far)
+                let near = (dist * 0.002).max(0.1);
+                let far = (dist * 40.0).max(5000.0);
+                Mat4::perspective_rh(fov, aspect, near, far)
             }
             ProjectionMode::Orthographic => {
                 let hh = self.ortho_half_height();
                 let hw = hh * aspect;
                 // Wide depth range centered around target so zoomed ortho views never clip geometry
-                let span = (self.distance * 12.0).max(4000.0);
+                let span = (dist * 12.0).max(4000.0);
                 Mat4::orthographic_rh(-hw, hw, -hh, hh, -span * 0.5, span)
             }
         }
@@ -236,17 +299,30 @@ impl OrbitCamera {
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         self.transition = None;
-        self.yaw -= dx * 0.0075;
-        self.pitch = (self.pitch + dy * 0.0075).clamp(-1.54, 1.54);
+        let next_yaw = self.yaw - dx * 0.0075;
+        let next_pitch = self.pitch + dy * 0.0075;
+        if next_yaw.is_finite() && next_pitch.is_finite() {
+            self.yaw = next_yaw;
+            self.pitch = next_pitch.clamp(-1.54, 1.54);
+        }
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
+        if !dx.is_finite() || !dy.is_finite() || !viewport_height.is_finite() {
+            return;
+        }
         self.transition = None;
-        let view = self.view_matrix();
-        let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize();
-        let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize();
+        // Derive camera basis directly from (yaw, pitch) instead of `f32` `view_matrix()` so
+        // panning stays cancellation-free at large floating-origin coordinates (`|target| >> dist`).
+        let (right, up, _) = self.camera_basis();
         let scale = f64::from((2.0 * self.ortho_half_height()) / viewport_height.max(1.0));
+        if !scale.is_finite() {
+            return;
+        }
         let mut t = self.target_f64();
         t[0] += (f64::from(up.x) * f64::from(dy) - f64::from(right.x) * f64::from(dx)) * scale;
         t[1] += (f64::from(up.y) * f64::from(dy) - f64::from(right.y) * f64::from(dx)) * scale;
@@ -255,10 +331,19 @@ impl OrbitCamera {
     }
 
     pub fn zoom(&mut self, scroll_delta: f32) {
+        if !scroll_delta.is_finite() {
+            return;
+        }
         self.transition = None;
         let factor = (-scroll_delta * 0.0052).exp();
+        if !factor.is_finite() {
+            return;
+        }
         let max_d = self.max_distance.max(50_000.0);
-        self.distance = (self.distance * factor).clamp(5.0, max_d);
+        let next_d = self.distance * factor;
+        if next_d.is_finite() {
+            self.distance = next_d.clamp(5.0, max_d);
+        }
     }
 
     pub fn zoom_by_factor(&mut self, factor: f32) {
@@ -279,14 +364,44 @@ impl OrbitCamera {
         distance: f32,
         duration_s: f32,
     ) {
-        if !target.is_finite() || !yaw.is_finite() || !pitch.is_finite() || !distance.is_finite() {
+        if !target.is_finite() {
+            return;
+        }
+        self.start_transition_to_f64(
+            [
+                f64::from(target.x),
+                f64::from(target.y),
+                f64::from(target.z),
+            ],
+            yaw,
+            pitch,
+            distance,
+            duration_s,
+        );
+    }
+
+    /// Full `f64`-target precision smooth camera transition preserving floating-origin accuracy.
+    pub fn start_transition_to_f64(
+        &mut self,
+        target_f64: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        duration_s: f32,
+    ) {
+        if !target_f64.iter().all(|v| v.is_finite())
+            || !yaw.is_finite()
+            || !pitch.is_finite()
+            || !distance.is_finite()
+            || !duration_s.is_finite()
+        {
             return;
         }
         let end_pitch = pitch.clamp(-1.535, 1.535);
         let max_d = self.max_distance.max(50_000.0);
         let end_distance = distance.clamp(5.0, max_d);
         if duration_s <= 1e-4 {
-            self.target = target;
+            self.set_target_f64(target_f64);
             self.yaw = yaw;
             self.pitch = end_pitch;
             self.distance = end_distance;
@@ -302,8 +417,8 @@ impl OrbitCamera {
             dyaw += tau;
         }
         self.transition = Some(CameraTransition {
-            start_target: self.target,
-            end_target: target,
+            start_target_f64: self.target_f64(),
+            end_target_f64: target_f64,
             start_yaw: self.yaw,
             end_yaw: self.yaw + dyaw,
             start_pitch: self.pitch,
@@ -334,18 +449,33 @@ impl OrbitCamera {
         } else {
             1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
         };
-        self.target = tr.start_target.lerp(tr.end_target, s);
-        self.yaw = tr.start_yaw + (tr.end_yaw - tr.start_yaw) * s;
-        self.pitch = (tr.start_pitch + (tr.end_pitch - tr.start_pitch) * s).clamp(-1.535, 1.535);
-        self.distance = tr.start_distance + (tr.end_distance - tr.start_distance) * s;
+        let s64 = f64::from(s);
+        let interp_target = [
+            tr.start_target_f64[0] + (tr.end_target_f64[0] - tr.start_target_f64[0]) * s64,
+            tr.start_target_f64[1] + (tr.end_target_f64[1] - tr.start_target_f64[1]) * s64,
+            tr.start_target_f64[2] + (tr.end_target_f64[2] - tr.start_target_f64[2]) * s64,
+        ];
+        let end_target = tr.end_target_f64;
+        let next_yaw = tr.start_yaw + (tr.end_yaw - tr.start_yaw) * s;
+        let next_pitch =
+            (tr.start_pitch + (tr.end_pitch - tr.start_pitch) * s).clamp(-1.535, 1.535);
+        let next_distance = tr.start_distance + (tr.end_distance - tr.start_distance) * s;
+        let end_yaw = tr.end_yaw;
+        let end_pitch = tr.end_pitch;
+        let end_distance = tr.end_distance;
+
         if u >= 1.0 {
-            self.target = tr.end_target;
-            self.yaw = tr.end_yaw;
-            self.pitch = tr.end_pitch;
-            self.distance = tr.end_distance;
+            self.set_target_f64(end_target);
+            self.yaw = end_yaw;
+            self.pitch = end_pitch;
+            self.distance = end_distance;
             self.transition = None;
             false
         } else {
+            self.set_target_f64(interp_target);
+            self.yaw = next_yaw;
+            self.pitch = next_pitch;
+            self.distance = next_distance;
             true
         }
     }
@@ -465,7 +595,7 @@ impl OrbitCamera {
         self.push_view_history();
         let mut goal = self.clone();
         goal.set_standard_view_raw(view);
-        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+        self.start_transition_to_f64(goal.target_f64(), goal.yaw, goal.pitch, goal.distance, 0.24);
     }
 
     pub fn transition_to_direction(&mut self, dir: Vec3) {
@@ -475,7 +605,7 @@ impl OrbitCamera {
         self.push_view_history();
         let mut goal = self.clone();
         goal.look_from_direction(dir);
-        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+        self.start_transition_to_f64(goal.target_f64(), goal.yaw, goal.pitch, goal.distance, 0.24);
     }
 
     pub fn transition_to_frame(&mut self, frame: &PlaneFrame) {
@@ -490,7 +620,7 @@ impl OrbitCamera {
         self.push_view_history();
         let mut goal = self.clone();
         goal.align_normal_to_frame_raw(frame);
-        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.26);
+        self.start_transition_to_f64(goal.target_f64(), goal.yaw, goal.pitch, goal.distance, 0.26);
     }
 
     pub fn transition_to_saved_view(&mut self, sv: &SavedCameraView) {
@@ -500,7 +630,8 @@ impl OrbitCamera {
     /// Sets the camera orbit pivot directly to a 3D point (e.g. selected face/edge/plane centroid).
     pub fn focus_point(&mut self, point: Vec3) {
         if point.is_finite() {
-            self.target = point;
+            self.transition = None;
+            self.set_target_f64([f64::from(point.x), f64::from(point.y), f64::from(point.z)]);
         }
     }
 
@@ -513,6 +644,7 @@ impl OrbitCamera {
         if d.length_squared() < 0.5 {
             return;
         }
+        self.transition = None;
         let horiz = (d.x * d.x + d.z * d.z).sqrt();
         self.pitch = d.y.atan2(horiz).clamp(-1.535, 1.535);
         if horiz > 1e-4 {
@@ -534,18 +666,14 @@ impl OrbitCamera {
         if !normal.is_finite() || normal.normalize_or_zero().length_squared() < 0.5 {
             return;
         }
+        self.transition = None;
         self.push_view_history();
         self.align_normal_to_frame_raw(frame);
     }
 
     fn align_normal_to_frame_raw(&mut self, frame: &PlaneFrame) {
-        let origin = Vec3::new(
-            frame.origin[0] as f32,
-            frame.origin[1] as f32,
-            frame.origin[2] as f32,
-        );
-        if origin.is_finite() {
-            self.target = origin;
+        if frame.origin.iter().all(|v| v.is_finite()) {
+            self.set_target_f64(frame.origin);
         }
 
         let normal = Vec3::new(
@@ -591,7 +719,12 @@ impl OrbitCamera {
 
     #[cfg(test)]
     pub fn apply_saved_view(&mut self, sv: &SavedCameraView) {
-        self.target = Vec3::from_array(sv.target);
+        self.transition = None;
+        self.set_target_f64([
+            f64::from(sv.target[0]),
+            f64::from(sv.target[1]),
+            f64::from(sv.target[2]),
+        ]);
         self.yaw = sv.yaw;
         self.pitch = sv.pitch;
         self.distance = sv.distance;
@@ -603,32 +736,61 @@ impl OrbitCamera {
     }
 
     pub fn set_standard_view(&mut self, view: StandardView) {
+        self.transition = None;
         self.push_view_history();
         self.set_standard_view_raw(view);
     }
 
     pub fn fit_bbox(&mut self, min: [f64; 3], max: [f64; 3]) {
-        let lo = Vec3::new(min[0] as f32, min[1] as f32, min[2] as f32);
-        let hi = Vec3::new(max[0] as f32, max[1] as f32, max[2] as f32);
-        let diag = (hi - lo).length();
-        if diag.is_finite() && diag > 1e-3 {
-            self.push_view_history();
-            self.target = (lo + hi) * 0.5;
-            self.max_distance = (diag * 20.0).max(50_000.0);
-            self.distance = (diag * 1.45).clamp(20.0, self.max_distance);
+        if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) {
+            return;
         }
+        let dx = max[0] - min[0];
+        let dy = max[1] - min[1];
+        let dz = max[2] - min[2];
+        let diag_f64 = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !diag_f64.is_finite() || diag_f64 <= 1e-3 {
+            return;
+        }
+        let max_d_f64 = (diag_f64 * 20.0).max(50_000.0);
+        if !max_d_f64.is_finite() || max_d_f64 > f64::from(f32::MAX) * 0.25 {
+            return;
+        }
+        let center_f64 = [min[0] + 0.5 * dx, min[1] + 0.5 * dy, min[2] + 0.5 * dz];
+        if !center_f64.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.transition = None;
+        self.push_view_history();
+        self.set_target_f64(center_f64);
+        self.max_distance = max_d_f64 as f32;
+        self.distance = ((diag_f64 * 1.45) as f32).clamp(20.0, self.max_distance);
     }
 
     /// Computes a world-space ray `(origin, unit_direction)` from normalized viewport coords `u, v in [0, 1]`.
     pub fn screen_ray(&self, u: f32, v: f32, aspect: f32) -> (Vec3, Vec3) {
+        if !u.is_finite() || !v.is_finite() {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        }
+        let vp = self.view_proj(aspect);
+        if !vp.is_finite() || vp.determinant().abs() <= 1e-12 {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        }
         let ndc_x = 2.0 * u - 1.0;
         let ndc_y = 1.0 - 2.0 * v;
-        let inv_vp = self.view_proj(aspect).inverse();
+        let inv_vp = vp.inverse();
         let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
         let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if !near_h.is_finite()
+            || !far_h.is_finite()
+            || near_h.w.abs() <= 1e-12
+            || far_h.w.abs() <= 1e-12
+        {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        }
         let near = near_h.truncate() / near_h.w;
         let far = far_h.truncate() / far_h.w;
-        (near, (far - near).normalize())
+        (near, (far - near).normalize_or_zero())
     }
 }
 
@@ -978,5 +1140,91 @@ mod tests {
         assert!((cam.target - initial_target).length() < 1e-2);
         assert!((cam.distance - initial_dist).abs() < 1e-1);
         assert_eq!(cam.projection, ProjectionMode::Perspective);
+    }
+
+    #[test]
+    fn v19_2_1_camera_guards_nonfinite_inputs_large_origin_pan_and_transition_cancellation() {
+        // 1. Collapsed pane (aspect = +Inf / NaN) MUST stay finite in both projections & rays
+        let mut cam = OrbitCamera::default();
+        for mode in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+            cam.projection = mode;
+            for bad_aspect in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -2.0] {
+                let pm = cam.proj_matrix(bad_aspect);
+                assert!(
+                    pm.is_finite(),
+                    "proj_matrix({bad_aspect}) in {mode:?} must be finite"
+                );
+                let (orig, dir) = cam.screen_ray(0.5, 0.5, bad_aspect);
+                assert!(orig.is_finite() && dir.is_finite());
+                assert!(dir.length() > 0.99);
+            }
+        }
+
+        // 2. Non-finite orbit / zoom / duration_s MUST NOT poison camera or freeze transitions
+        let mut cam2 = OrbitCamera::default();
+        let (y0, p0, d0) = (cam2.yaw, cam2.pitch, cam2.distance);
+        cam2.orbit(f32::NAN, f32::INFINITY);
+        cam2.zoom(f32::NAN);
+        cam2.zoom(f32::NEG_INFINITY);
+        assert_eq!((cam2.yaw, cam2.pitch, cam2.distance), (y0, p0, d0));
+        cam2.start_transition_to(Vec3::new(10.0, 20.0, 30.0), 1.0, 0.2, 150.0, f32::INFINITY);
+        assert!(
+            !cam2.is_transitioning(),
+            "duration_s = INFINITY MUST be rejected instead of pinning transition forever"
+        );
+
+        // 3. Floating-origin pan at |target| = 1e8 mm with distance = 5 mm stays cancellation-free
+        let mut cam_far = OrbitCamera::default();
+        cam_far.set_standard_view(StandardView::Front);
+        cam_far.set_target_f64([1.0e8, 2.0e7, -3.0e7]);
+        cam_far.distance = 5.0;
+        let t_before = cam_far.target_f64();
+        cam_far.pan(50.0, 25.0, 500.0);
+        let t_after = cam_far.target_f64();
+        assert!(t_after.iter().all(|v| v.is_finite()));
+        assert!(
+            (t_after[0] - t_before[0]).abs() > 1e-4 && (t_after[1] - t_before[1]).abs() > 1e-4,
+            "pan at 1e8 mm must move cleanly without f32 cancellation: before={t_before:?}, after={t_after:?}"
+        );
+
+        // 4. Instant setters cancel active transitions and sync target_f64 (incl. fit_bbox at 1e7 mm)
+        let mut cam_tr = OrbitCamera::default();
+        cam_tr.start_transition_to(Vec3::new(50.0, 50.0, 50.0), 1.2, 0.4, 300.0, 1.0);
+        assert!(cam_tr.is_transitioning());
+        cam_tr.fit_bbox(
+            [1.0e7, 2.0e7, 3.0e7],
+            [1.0e7 + 10.0, 2.0e7 + 10.0, 3.0e7 + 10.0],
+        );
+        assert!(
+            !cam_tr.is_transitioning(),
+            "fit_bbox must cancel active transition"
+        );
+        let tf = cam_tr.target_f64();
+        assert!((tf[0] - (1.0e7 + 5.0)).abs() < 1e-6);
+        assert!((tf[1] - (2.0e7 + 5.0)).abs() < 1e-6);
+        assert!((tf[2] - (3.0e7 + 5.0)).abs() < 1e-6);
+
+        cam_tr.start_transition_to(Vec3::ZERO, 0.1, 0.1, 100.0, 1.0);
+        cam_tr.focus_point(Vec3::new(1.0, 2.0, 3.0));
+        assert!(!cam_tr.is_transitioning());
+        assert_eq!(cam_tr.target_f64(), [1.0, 2.0, 3.0]);
+
+        cam_tr.start_transition_to(Vec3::ZERO, 0.1, 0.1, 100.0, 1.0);
+        cam_tr.set_standard_view(StandardView::Top);
+        assert!(!cam_tr.is_transitioning());
+
+        cam_tr.start_transition_to(Vec3::ZERO, 0.1, 0.1, 100.0, 1.0);
+        cam_tr.look_from_direction(Vec3::X);
+        assert!(!cam_tr.is_transitioning());
+
+        cam_tr.start_transition_to(Vec3::ZERO, 0.1, 0.1, 100.0, 1.0);
+        cam_tr.align_normal_to_frame(&PlaneFrame {
+            origin: [1.0e6 + 0.125, -5.0, 2.5],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        });
+        assert!(!cam_tr.is_transitioning());
+        assert!((cam_tr.target_f64()[0] - (1.0e6 + 0.125)).abs() < 1e-9);
     }
 }

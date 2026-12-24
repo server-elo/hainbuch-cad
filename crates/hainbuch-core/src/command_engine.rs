@@ -367,28 +367,36 @@ pub fn execute_domain_command_with_cache(
     collect_repair_targets(cmd, &mut repair_targets);
 
     // Measure pre-edit error baseline on the caller's warm cache (O(1) ~10 us lookup on a warm
-    // hit, zero redundant cold rebuild!) when rollback or repair downstream checks need it.
-    let (prev_err_count, prev_error_features) =
+    // hit, zero redundant cold rebuild!) using structured error identities `(feature_id, code,
+    // kernel_code, message)` so even an error-swap inside the SAME feature triggers rollback.
+    let (prev_err_count, prev_error_features, prev_error_identities) =
         if !repair_targets.is_empty() || (opts.auto_rollback_on_error && !opts.dry_run) {
-            let err_fids = doc.cached_error_features(cache, opts.deflection_mm);
+            let err_identities = doc.cached_error_identities(cache, opts.deflection_mm);
+            let err_fids: std::collections::HashSet<FeatureId> =
+                err_identities.iter().map(|(fid, _, _, _)| *fid).collect();
             let err_cnt = doc.cached_error_count(cache, opts.deflection_mm);
-            (err_cnt, err_fids)
+            (err_cnt, err_fids, err_identities)
         } else {
-            (0, std::collections::HashSet::new())
+            (
+                0,
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            )
         };
 
     // Transactional cache isolation:
     // - `dry_run`: ALWAYS evaluates on an isolated scratch cache -> ZERO caller cache mutations!
-    // - `auto_rollback_on_error`: stages EVERY cache delta against `cache` with full warm-prefix
-    //   read speed and commits atomically ONLY AFTER passing all rollback & verification gates
-    //   (on rollback, `staged_commit` is dropped -> caller cache stays 100% intact!).
+    // - `auto_rollback_on_error` OR any `RepairFeatureGeometryFit` target: stages EVERY cache
+    //   delta against `cache` with full warm-prefix read speed and commits atomically ONLY AFTER
+    //   passing all rollback & mandatory repair verification gates (on rollback, `staged_commit`
+    //   is dropped -> caller cache stays 100% intact even when `auto_rollback_on_error == false`!).
     let (build, staged_commit) = if opts.dry_run {
         let mut scratch_cache = RebuildCache::default();
         (
             candidate.rebuild_incremental(&mut scratch_cache, opts.deflection_mm),
             None,
         )
-    } else if opts.auto_rollback_on_error {
+    } else if opts.auto_rollback_on_error || !repair_targets.is_empty() {
         let (out, staged) = candidate.rebuild_staged_against_cache(cache, opts.deflection_mm);
         (out, Some(staged))
     } else {
@@ -525,16 +533,23 @@ pub fn execute_domain_command_with_cache(
         repair_verifications.first().map(|rec| rec.status.clone())
     };
 
-    // Roll back on non-dry-run edits that introduce NEW error features, increase total errors,
-    // or leave any repaired feature geometrically infeasible!
-    let has_new_error_feature = build
-        .diagnostics
-        .iter()
-        .any(|d| d.severity == Severity::Error && !prev_error_features.contains(&d.feature_id));
-    let introduced_errors = has_new_error_feature
-        || (!errors.is_empty() && errors.len() > prev_err_count)
-        || repair_infeasible_reason.is_some();
-    if introduced_errors && opts.auto_rollback_on_error && !opts.dry_run {
+    // Roll back on non-dry-run edits that:
+    // 1) leave ANY repaired feature geometrically infeasible (`BoundConformingButInfeasible`) —
+    //    MANDATORY regardless of `opts.auto_rollback_on_error` so infeasible repairs can NEVER
+    //    commit silently, OR
+    // 2) introduce any NEW structured error diagnostic `(feature_id, code, kernel_code, message)`
+    //    (catching error swaps inside the SAME feature!) or increase total error count when
+    //    `opts.auto_rollback_on_error` is enabled.
+    let has_new_error_identity = build.diagnostics.iter().any(|d| {
+        d.severity == Severity::Error
+            && !prev_error_identities.contains(&crate::document::diagnostic_error_identity(d))
+    });
+    let introduced_errors =
+        has_new_error_identity || (!errors.is_empty() && errors.len() > prev_err_count);
+    let must_rollback = !opts.dry_run
+        && (repair_infeasible_reason.is_some()
+            || (introduced_errors && opts.auto_rollback_on_error));
+    if must_rollback {
         // Dropping `staged_commit` leaves the caller's `cache` 100% untouched!
         drop(staged_commit);
         let mut rb_errors = errors;

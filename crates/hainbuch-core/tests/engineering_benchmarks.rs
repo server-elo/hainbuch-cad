@@ -9149,3 +9149,135 @@ fn bench53_v19_2_deep_audit_sweep_integrity_gates() {
     assert_eq!(match1.matched_count, 1);
     assert_eq!(match1.ambiguous_count, 0);
 }
+
+/// BENCH-54 (v19.2.1): End-to-End Evidence HMAC/Stale-Geometry/History Gate, Mandatory Infeasible
+/// Repair Rollback, Fail-Closed STEP Units, Monotonic Resource Limits & Tolerance-Scan Hardening.
+#[test]
+fn bench54_v19_2_1_evidence_tolerance_command_and_determinism_gate() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::EngineeringScenario;
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, ValidationPolicy, NODE_BALANCING, NODE_CLAMPING,
+    };
+    use hainbuch_core::job::JobContext;
+    use hainbuch_core::step_validation::{verify_step_validation_properties, StepValidationStatus};
+    use hainbuch_core::tolerance_scan::{
+        default_chuck_tolerance_specs, run_assembly_tolerance_scan, ScanLoadCase, TrafficLight,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_sketch::Sketch2D;
+
+    // 1. Evidence HMAC key-shift defense
+    let flange = PartDocument::sample_hainbuch_flange();
+    let fbuild = flange.rebuild(0.35);
+    let mut eg = EngineeringEvidenceGraph::build(&flange, &fbuild, &EngineeringScenario::default());
+    let key = b"HAINBUCH-BENCH54-SECRET-KEY-2026";
+    eg.sign_certificate_hmac("BENCH54", key).expect("sign");
+    assert!(eg.verify_certificate_signature(key));
+    let mut bad = eg.clone();
+    let b_node = bad.nodes.remove(NODE_BALANCING).expect("bal");
+    let c_node = bad.nodes.remove(NODE_CLAMPING).expect("clamp");
+    bad.nodes.insert("0_shift".into(), b_node);
+    bad.nodes.insert(NODE_BALANCING.into(), c_node);
+    assert!(!bad.verify_certificate_signature(key));
+    assert!(bad
+        .evaluate_policy_with_key(&ValidationPolicy::concept_design(), Some(key))
+        .violations
+        .iter()
+        .any(|v| v.code == "NODE_ID_MISMATCH"));
+
+    // 2. CommandEngine mandatory infeasible-repair rollback under auto_rollback_on_error: false
+    let mut doc = PartDocument::empty("Bench54_Repair");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+    let sk_id = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Box20",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut cache = RebuildCache::default();
+    let b0 = doc.rebuild_incremental(&mut cache, 0.25);
+    let fid = doc.push_feature(
+        "BadF",
+        FeatureKind::Fillet {
+            edge_ids: vec![b0.mesh.edges[0].id],
+            edge_signatures: Vec::new(),
+            radius_mm: 40.0,
+            radius_end_mm: None,
+        },
+    );
+    let fb = doc.rebuild_incremental(&mut cache, 0.25);
+    let rep = fb
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == fid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("rep");
+    let bad_batch = DomainCommand::Batch {
+        commands: vec![
+            DomainCommand::RepairFeatureGeometryFit {
+                feature_id: fid,
+                fit: rep.fit.expect("fit"),
+                provenance: rep.provenance.clone(),
+            },
+            DomainCommand::DeleteFeature { feature_id: fid },
+        ],
+    };
+    let opts = CommandExecutionOptions {
+        auto_rollback_on_error: false,
+        dry_run: false,
+        deflection_mm: 0.25,
+    };
+    assert!(execute_domain_command_with_cache(&mut doc, &mut cache, &bad_batch, &opts).is_err());
+    assert_eq!(
+        doc.rebuild_incremental(&mut cache, 0.25).evaluated_features,
+        0
+    );
+
+    // 3. Fail-closed STEP CONVERSION_BASED_UNIT('INCH', $) + monotonic JobContext limits + NaN tol scan
+    let bare_inch = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#3=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4)) REPRESENTATION_CONTEXT('','3D'));\n\
+#4=(CONVERSION_BASED_UNIT('INCH',$) LENGTH_UNIT() NAMED_UNIT(*));\n\
+#10=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.0),#4);\n\
+#13=REPRESENTATION('geometric validation property',(#10),#3);\n\
+#14=PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#15=PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+    assert_eq!(
+        verify_step_validation_properties(bare_inch, 16387.064, 3870.96, [0.0; 3], 25.4, 1e-3)
+            .status,
+        StepValidationStatus::Discrepancy
+    );
+    let ctx = JobContext::new()
+        .with_resource_limits(Some(8_000), Some(32 << 20))
+        .with_resource_limits(None, Some(128 << 20));
+    assert_eq!(ctx.max_dofs, Some(8_000));
+    assert_eq!(ctx.memory_budget_bytes, Some(32 << 20));
+
+    let mut specs = default_chuck_tolerance_specs();
+    specs[0].candidate_wider_tol = f64::NAN;
+    let trep = run_assembly_tolerance_scan("Bench54", &ScanLoadCase::default(), &specs, 128);
+    assert_eq!(
+        trep.items
+            .iter()
+            .find(|i| i.name == specs[0].name)
+            .expect("item")
+            .traffic_light,
+        TrafficLight::RedKeepTight
+    );
+}

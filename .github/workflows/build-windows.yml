@@ -105,6 +105,7 @@ jobs:
           cargo test -p hainbuch-core --test engineering_benchmarks bench51_
           cargo test -p hainbuch-core --test engineering_benchmarks bench52_
           cargo test -p hainbuch-core --test engineering_benchmarks bench53_
+          cargo test -p hainbuch-core --test engineering_benchmarks bench54_
 
   build-windows:
     runs-on: windows-latest

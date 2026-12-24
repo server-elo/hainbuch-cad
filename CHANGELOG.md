@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v19.2.1] - 2026-12-24
+
+### Behoben & Gehärtet in v19.2.1 — Evidence-HMAC-/Stale-Geometry-/History-Härtung, CommandEngine-/STEP-/Job-Fail-Closed-Schranken, deterministisches Gmsh/CalculiX & ToleranceScan-Sicherheit sowie Floating-Origin-Kamera-Präzision (`val26`, `bench54`, unverändert 36 MCP-Tools)
+- **P0/P1 — Evidence Graph Kryptografie, `geometry_stale`-Gate & Prüfhistorie** ([evidence.rs](crates/hainbuch-core/src/evidence.rs)):
+  - Bindet alle `nodes`-`BTreeMap`-Schlüssel (`map_key`) und typisierte kanonische Nicht-Endlichkeits-Tags (ohne `serde_json::json!`-`null`-Kollaps) direkt in `canonical_certificate_payload_bytes()` ein und prüft in `evaluate_policy_with_key()` für jeden Eintrag `map_key == node.id` (`NODE_ID_MISMATCH`) — schließt ordnungserhaltende HMAC-/Policy-Key-Shift-Bypässe.
+  - Schließt alle drei gekoppelten `geometry_stale`-Release-Gate-Lücken: `compute_root_hashes()` umfasst nun `parameter_bindings`, `rollback_count`, `geometry_stale`, `blocked_feature_ids` und `has_solid`; `record_physical_validation()` blockiert Aufzeichnungen bei veralteten Upstream-Abhängigkeiten und bewahrt Root-Stale-Blocker beim Gate-Recompute; `evaluate_policy_with_key()` prüft unter `forbid_stale` auch alle 6 `input.*`-Wurzelknoten.
+  - Schützt historische physische `FAIL`-Prüfberichte auf unverändertem `input_hash` sowohl gegen erneute `PASS`-Aufzeichnung (kein Upgrade auf `PhysicallyValidated`, `release_allowed = false`) als auch gegen Edit+Revert (`H_A → H_B → H_A`, erzwingt `Fail` und `PHYSICAL_TEST_FAILED`).
+  - Hasht das rohe `scenario.manufacturer_max_rpm` zusätzlich zum effektiven Wert (verhindert Cache-Reuse bei Hersteller-Limit-Überschreitung), korrigiert die `NODE_MONTE_CARLO`-Einheiten-Beibehaltung (`"ppm (95% upper bound)"`) und lehnt `NaN`/negative `workpiece_od`/`delta_temp_k`-Werte fail-closed ab.
+- **P1/P2 — Command Engine, STEP CAx-IF & Ressourcen-Schranken** ([document.rs](crates/hainbuch-core/src/document.rs), [command_engine.rs](crates/hainbuch-core/src/command_engine.rs), [step_validation.rs](crates/hainbuch-core/src/step_validation.rs), [job.rs](crates/hainbuch-core/src/job.rs)):
+  - Vergleicht beim Auto-Rollback strukturierte Fehleridentitäten `(feature_id, code, kernel_code, message)` via `cached_error_identities()`, sodass auch ein Fehlerwechsel innerhalb desselben Features sauber zurückgerollt wird.
+  - Erzwingt Rollback und gestaffelte Cache-Isolation (`StagedCacheCommit`) bei `BoundConformingButInfeasible`-Reparaturen unabhängig von `auto_rollback_on_error: false`.
+  - Entfernt den stillen Namens-Fallback (`'INCH'`/`'FOOT'`) in `resolve_conversion_based_unit_scale` ohne auflösbare `MEASURE_WITH_UNIT`-Referenz (strikt fail-closed).
+  - Macht `JobContext::with_resource_limits()` analog zu `with_fuel()` strikt monoton (nur enger ziehend, niemals abschwächend).
+- **P1/P2 — Deterministisches Gmsh/CalculiX & ToleranceScan-Härtung** ([fem.rs](crates/hainbuch-core/src/fem.rs), [tolerance_scan.rs](crates/hainbuch-core/src/tolerance_scan.rs)):
+  - Ergänzt `General.NumThreads = 1;` und `Mesh.RandomSeed = 1;` in `build_gmsh_healing_geo` sowie deterministische Bolzen-Auswahl und kanonisch sortierte `*NSET`-Karten für reproduzierbare Multi-Body-CalculiX-Läufe.
+  - Klassifiziert nicht-endliche/`> 1e5` `candidate_wider_tol`-Werte fail-closed als `TrafficLight::RedKeepTight` mit `0.0` Kosteneinsparung (inkl. direkter Single-Item-Anwendung bei doppelten Kategorien), begrenzt `cone_angle_arcmin <= 2700` vor `tan()`, sichert `compute_rigid_worst_case_runout_um` & `classify_tolerance_item` gegen `NaN`/`Inf`, lehnt nicht-endliche `ScanLoadCase`/`BoltPreloadSpec`-Werte vor jedem `.inp`-Export ab, behebt Multi-Body-BCs für fixierte Sekundärkörper & `ComponentId`-Metadaten und verwirft korrupte `NaN`/`****`-Zeilen in `parse_frd_data_line` ohne Spaltenverschiebung.
+- **P1/P2 — Viewport-Kamera Floating-Origin & Endlichkeits-Schranken** ([camera.rs](crates/hainbuch-app/src/viewport/camera.rs)):
+  - Begrenzt `aspect` (`+Inf`/`NaN` bei eingeklappten Panels) und `fov_y_rad` in `proj_matrix()`, sichert `screen_ray()`/`screen_ray_rel()` gegen singuläre Matrizen und `w == 0`, leitet `pan()` und `view_matrix()` direkt aus `(yaw, pitch)` ohne `f32`-Auslöschung bei `1e8+ mm` her, schützt `orbit()`/`zoom()`/`start_transition_to(duration_s)` gegen `NaN`/`Inf` und bricht aktive Transitions inkl. `f64`-`target_f64`-Synchronisation in allen Sofort-Settern ab.
+- **Validierung & Benchmarks**: Neues `val26_v19_2_1_evidence_command_step_job_and_tolerance_scan_hardening` (inkl. echtem Mid-Flight-Warm-Cache-Abbruchtest), `bench54_v19_2_1_evidence_tolerance_command_and_determinism_gate` (im Release-Gate verdrahtet) und neue `camera.rs`-Regressionstests.
+
+---
+
 ## [v19.2.0] - 2026-12-24
 
 ### Behoben & Gehärtet in v19.2.0 — Ganzheitlicher 6-Crate Deep-Bug-Sweep: C++-FFI- & Bipartite-Härtung, Atomares Staged-Caching, STEP-SI-Präfix- & Parser-Korrekturen, Solver-Integrität, Desktop-UI/Gizmo-Präzision & Web-/MCP-End-to-End-Verdrahtung (`val25`, `bench53`, unverändert 36 MCP-Tools)

@@ -693,7 +693,10 @@ pub fn run_assembly_tolerance_scan(
         n_samples,
     );
 
-    let elastic_averaging_gain_pct = if rigid_worst_case_runout_um > 1e-6 {
+    let elastic_averaging_gain_pct = if rigid_worst_case_runout_um.is_finite()
+        && rigid_worst_case_runout_um > 1e-6
+        && base_sim.p99_runout_um.is_finite()
+    {
         ((rigid_worst_case_runout_um - base_sim.p99_runout_um) / rigid_worst_case_runout_um * 100.0)
             .clamp(0.0, 99.9)
     } else {
@@ -705,10 +708,51 @@ pub fn run_assembly_tolerance_scan(
     let mut overconstraint_detected = false;
     let mut max_overconstraint_relief_um = 0.0_f64;
 
-    for (idx, spec) in active_specs.iter().enumerate() {
-        let mut widened_specs = active_specs.clone();
-        widened_specs[idx].current_tol = spec.candidate_wider_tol;
-        let widened_params = extract_tol_params(&widened_specs);
+    for spec in &active_specs {
+        let clean_cost_saving = if spec.estimated_cost_saving_pct.is_finite()
+            && spec.estimated_cost_saving_pct >= 0.0
+        {
+            spec.estimated_cost_saving_pct
+        } else {
+            0.0
+        };
+        let max_valid_cand = if spec.category == ToleranceCategory::ConeAnglePairing {
+            2700.0
+        } else {
+            1.0e5
+        };
+        let candidate_valid = spec.candidate_wider_tol.is_finite()
+            && spec.candidate_wider_tol >= 0.0
+            && spec.candidate_wider_tol <= max_valid_cand;
+
+        if !candidate_valid {
+            items.push(ToleranceSensitivityItem {
+                name: spec.name.clone(),
+                category: spec.category,
+                unit: spec.unit.clone(),
+                current_tol: spec.current_tol,
+                candidate_wider_tol: spec.candidate_wider_tol,
+                traffic_light: TrafficLight::RedKeepTight,
+                baseline_elastic_p99_runout_um: base_sim.p99_runout_um,
+                widened_elastic_p99_runout_um: base_sim.p99_runout_um,
+                delta_runout_um: 0.0,
+                widened_cone_bearing_pct: base_sim.mean_bearing_pct,
+                widened_wear_work_mj: base_sim.mean_wear_work_mj,
+                overconstrained_relief_um: 0.0,
+                estimated_cost_saving_pct: 0.0,
+                recommendation_de: "ROT (Ungültiger Toleranzkandidat — Aufweitung blockiert)".into(),
+                engineering_reason_de: format!(
+                    "Kandidaten-Toleranzwert ({}) ist nicht endlich oder außerhalb des gültigen physikalischen Bereichs [0, {:.0}] {} — Fail-Closed auf ROT gesetzt.",
+                    spec.candidate_wider_tol, max_valid_cand, spec.unit
+                ),
+            });
+            continue;
+        }
+
+        // Apply the single-item override directly to `base_params` so duplicate categories
+        // never silently overwrite an earlier spec entry during sensitivity evaluation.
+        let mut widened_params = base_params;
+        apply_tol_param(&mut widened_params, spec.category, spec.candidate_wider_tol);
         let wide_sim = simulate_360_elastic_ensemble(
             load_case,
             &widened_params,
@@ -762,7 +806,7 @@ pub fn run_assembly_tolerance_scan(
             widened_cone_bearing_pct: wide_sim.mean_bearing_pct,
             widened_wear_work_mj: wide_sim.mean_wear_work_mj,
             overconstrained_relief_um,
-            estimated_cost_saving_pct: spec.estimated_cost_saving_pct,
+            estimated_cost_saving_pct: clean_cost_saving,
             recommendation_de,
             engineering_reason_de,
         });
@@ -830,6 +874,18 @@ struct TolParamBundle {
     non_func_pocket_mm: f64,
 }
 
+fn apply_tol_param(b: &mut TolParamBundle, category: ToleranceCategory, value: f64) {
+    let v = value.abs();
+    match category {
+        ToleranceCategory::ConeAnglePairing => b.cone_angle_arcmin = v.min(2700.0),
+        ToleranceCategory::EndstopFlatness => b.endstop_flatness_um = v,
+        ToleranceCategory::PistonGuideClearance => b.piston_guide_clearance_um = v,
+        ToleranceCategory::SegmentWallThickness => b.segment_wall_um = v,
+        ToleranceCategory::ElastomerSlotWidth => b.elastomer_slot_mm = v,
+        ToleranceCategory::NonFunctionalPocket => b.non_func_pocket_mm = v,
+    }
+}
+
 fn extract_tol_params(specs: &[ToleranceParameterSpec]) -> TolParamBundle {
     let mut b = TolParamBundle {
         cone_angle_arcmin: 1.0,
@@ -843,28 +899,32 @@ fn extract_tol_params(specs: &[ToleranceParameterSpec]) -> TolParamBundle {
         if !s.current_tol.is_finite() || s.current_tol.abs() > 1.0e5 {
             continue;
         }
-        let v = s.current_tol.abs();
-        match s.category {
-            ToleranceCategory::ConeAnglePairing => b.cone_angle_arcmin = v,
-            ToleranceCategory::EndstopFlatness => b.endstop_flatness_um = v,
-            ToleranceCategory::PistonGuideClearance => b.piston_guide_clearance_um = v,
-            ToleranceCategory::SegmentWallThickness => b.segment_wall_um = v,
-            ToleranceCategory::ElastomerSlotWidth => b.elastomer_slot_mm = v,
-            ToleranceCategory::NonFunctionalPocket => b.non_func_pocket_mm = v,
-        }
+        apply_tol_param(&mut b, s.category, s.current_tol);
     }
     b
 }
 
 fn compute_rigid_worst_case_runout_um(lc: &ScanLoadCase, p: &TolParamBundle) -> f64 {
-    let wp_dia = lc.workpiece_dia_mm.max(5.0);
-    let overhang = lc.cutting_overhang_mm.max(5.0);
-    let cone_len = lc.cone_contact_length_mm.max(5.0);
+    let wp_dia = if lc.workpiece_dia_mm.is_finite() {
+        lc.workpiece_dia_mm.max(5.0)
+    } else {
+        40.0
+    };
+    let overhang = if lc.cutting_overhang_mm.is_finite() {
+        lc.cutting_overhang_mm.max(5.0)
+    } else {
+        65.0
+    };
+    let cone_len = if lc.cone_contact_length_mm.is_finite() {
+        lc.cone_contact_length_mm.max(5.0)
+    } else {
+        45.0
+    };
 
     // Classic rigid-body worst-case TIR stack-up (no 360° elastic averaging)
     let tir_wall = 2.0 * p.segment_wall_um;
     let tir_endstop = 2.0 * (p.endstop_flatness_um / wp_dia) * overhang * 0.55;
-    let d_alpha_rad = (p.cone_angle_arcmin / 60.0).to_radians();
+    let d_alpha_rad = (p.cone_angle_arcmin.clamp(0.0, 2700.0) / 60.0).to_radians();
     let tir_cone = 2.0 * cone_len * d_alpha_rad.tan() * 1000.0 * 0.65;
     let tir_guide = 0.5 * p.piston_guide_clearance_um;
     let tir_slot = 6.0 * p.elastomer_slot_mm; // naive rigid assumption: 0.05 mm -> 0.3 µm
@@ -987,7 +1047,7 @@ fn simulate_360_elastic_ensemble(
         let mut ey_um = (-k_xy * rhs_x + k_xx * rhs_y) / det_k;
 
         // 2. Cone Angle Mismatch -> Bearing Contact % + Edge-Loading Tilt + Wear Friction Work
-        let d_alpha_arcmin = z(12) * p.cone_angle_arcmin;
+        let d_alpha_arcmin = (z(12) * p.cone_angle_arcmin).clamp(-2700.0, 2700.0);
         let d_alpha_rad = (d_alpha_arcmin / 60.0).to_radians();
         let g_cone_um = cone_len * d_alpha_rad.abs().tan() * 1000.0;
         let bearing_frac = (delta_flat_um / (delta_flat_um + 0.45 * g_cone_um)).clamp(0.12, 1.0);
@@ -1153,6 +1213,22 @@ fn classify_tolerance_item(
     widened_bearing_pct: f64,
     delta_bearing_pct: f64,
 ) -> TrafficLight {
+    // Fail-closed on any non-finite simulation metric
+    if !widened_p99_um.is_finite()
+        || !delta_runout_um.is_finite()
+        || !overconstrained_relief_um.is_finite()
+        || !widened_bearing_pct.is_finite()
+        || !delta_bearing_pct.is_finite()
+    {
+        return TrafficLight::RedKeepTight;
+    }
+    // Fail-closed if target_max_runout_um is non-finite or non-positive so NaN never disables the limit
+    let safe_target = if target_max_runout_um.is_finite() && target_max_runout_um > 0.0 {
+        target_max_runout_um
+    } else {
+        0.0
+    };
+
     // 1. Static overconstraint: widening actively REDUCES runout!
     if overconstrained_relief_um > 0.5 {
         return TrafficLight::RedOverconstrained;
@@ -1161,17 +1237,17 @@ fn classify_tolerance_item(
     // 2. Severe functional degradation: bearing collapse or substantial TIR blow-up
     let bearing_collapsed = widened_bearing_pct < 65.0 && delta_bearing_pct < -2.0;
     let severe_tir_jump =
-        delta_runout_um > 1.8 || (widened_p99_um > target_max_runout_um && delta_runout_um > 0.6);
+        delta_runout_um > 1.8 || (widened_p99_um > safe_target && delta_runout_um > 0.6);
 
     if bearing_collapsed || severe_tir_jump {
         if category == ToleranceCategory::ConeAnglePairing
             && widened_bearing_pct >= 58.0
-            && widened_p99_um <= target_max_runout_um * 1.15
+            && widened_p99_um <= safe_target * 1.15
         {
             return TrafficLight::YellowControlDirection;
         }
         if category == ToleranceCategory::EndstopFlatness
-            && widened_p99_um <= target_max_runout_um * 1.15
+            && widened_p99_um <= safe_target * 1.15
             && delta_runout_um <= 3.0
         {
             return TrafficLight::YellowControlDirection;
@@ -1552,6 +1628,65 @@ struct GeneratedBolt1D {
     ring_label: String,
 }
 
+/// Validates that all numeric fields in a [`ScanLoadCase`] (and its [`BoltPreloadSpec`] rings)
+/// are finite and physically bounded so CalculiX `.inp` exporters NEVER emit literal `NaN`/`inf`.
+fn validate_calculix_load_case(lc: &ScanLoadCase) -> Result<(), CoreError> {
+    let check_finite = |name: &str, v: f64| -> Result<(), CoreError> {
+        if !v.is_finite() {
+            return Err(CoreError::InvalidDocument(format!(
+                "Ungueltiger nicht-endlicher Lastfall-Parameter '{name}' ({v}) fuer CalculiX .inp Export"
+            )));
+        }
+        Ok(())
+    };
+    check_finite("axial_draw_force_n", lc.axial_draw_force_n)?;
+    check_finite("spindle_rpm", lc.spindle_rpm)?;
+    if lc.spindle_rpm < 0.0 || lc.spindle_rpm > 1.0e6 {
+        return Err(CoreError::InvalidDocument(format!(
+            "Ungueltige Spindeldrehzahl ({}) fuer CalculiX .inp Export (erwartet 0..=1e6 rpm)",
+            lc.spindle_rpm
+        )));
+    }
+    let omega = 2.0 * PI * lc.spindle_rpm / 60.0;
+    if !(omega * omega).is_finite() {
+        return Err(CoreError::InvalidDocument(
+            "Uebergelaufene Zentrifugalbeschleunigung (omega^2) fuer CalculiX .inp Export".into(),
+        ));
+    }
+    check_finite("radial_cutting_force_n", lc.radial_cutting_force_n)?;
+    check_finite("axial_cutting_force_n", lc.axial_cutting_force_n)?;
+    check_finite("cone_half_angle_deg", lc.cone_half_angle_deg)?;
+    check_finite("cone_friction_mu", lc.cone_friction_mu)?;
+    if lc.cone_friction_mu < 0.0 {
+        return Err(CoreError::InvalidDocument(format!(
+            "Negativer Reibwert cone_friction_mu ({}) fuer CalculiX .inp Export unzulaessig",
+            lc.cone_friction_mu
+        )));
+    }
+    check_finite("workpiece_dia_mm", lc.workpiece_dia_mm)?;
+    check_finite("cutting_overhang_mm", lc.cutting_overhang_mm)?;
+    check_finite("cone_contact_length_mm", lc.cone_contact_length_mm)?;
+    check_finite("max_allowed_gap_um", lc.max_allowed_gap_um)?;
+    check_finite("target_max_runout_um", lc.target_max_runout_um)?;
+    for (idx, bolt) in lc.bolts.iter().enumerate() {
+        if !bolt.bolt_circle_dia_mm.is_finite() || bolt.bolt_circle_dia_mm <= 0.0 {
+            return Err(CoreError::InvalidDocument(format!(
+                "Ungueltiger Schraubenteilkreis bolt_circle_dia_mm ({}) in Schraubenring #{idx}",
+                bolt.bolt_circle_dia_mm
+            )));
+        }
+        if !bolt.preload_per_bolt_n.is_finite() || bolt.preload_per_bolt_n <= 0.0 {
+            return Err(CoreError::InvalidDocument(format!(
+                "Ungueltige Schraubenvorspannkraft preload_per_bolt_n ({}) in Schraubenring #{idx}",
+                bolt.preload_per_bolt_n
+            )));
+        }
+        check_finite("bolt_stiffness_n_per_mm", bolt.bolt_stiffness_n_per_mm)?;
+        check_finite("flange_stiffness_n_per_mm", bolt.flange_stiffness_n_per_mm)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_b31_pretension_bolts(
     bolt_specs: &[BoltPreloadSpec],
@@ -1589,27 +1724,37 @@ fn build_b31_pretension_bolts(
 
     for (bi, spec) in bolt_specs.iter().enumerate() {
         let n_bolts = spec.bolt_count.clamp(1, 12);
-        let r_bolt = (0.5 * spec.bolt_circle_dia_mm).clamp(r_max * 0.25, r_max * 0.95);
+        let raw_r_bolt = if spec.bolt_circle_dia_mm.is_finite() && spec.bolt_circle_dia_mm > 0.0 {
+            0.5 * spec.bolt_circle_dia_mm
+        } else {
+            r_max * 0.7
+        };
+        let r_bolt = raw_r_bolt.clamp(r_max * 0.25, r_max * 0.95);
         let d_bolt = parse_bolt_diameter_mm(&spec.bolt_size_label);
-        let preload_n = spec.preload_per_bolt_n.max(100.0);
+        let preload_n = if spec.preload_per_bolt_n.is_finite() {
+            spec.preload_per_bolt_n.clamp(100.0, 1.0e7)
+        } else {
+            10_000.0
+        };
 
         for k in 0..n_bolts {
             let theta = 2.0 * PI * (k as f64) / (n_bolts as f64);
             let tx = cx + r_bolt * theta.cos();
             let tz = cz + r_bolt * theta.sin();
 
-            // Strictly pick a UNIQUE unused free flange node so each *EQUATION dependent DOF is unique
+            // Strictly pick a UNIQUE unused free flange node deterministically (tie-broken by gid)
+            // so each *EQUATION dependent DOF is unique and reproducible across runs.
             let best_free = free_candidates
                 .iter()
                 .filter(|(gid, _)| !used_flange_nodes.contains(gid))
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|(ga, a), (gb, b)| {
                     let da = (a[0] - tx).powi(2)
                         + (a[1] - flange_target_y).powi(2)
                         + (a[2] - tz).powi(2);
                     let db = (b[0] - tx).powi(2)
                         + (b[1] - flange_target_y).powi(2)
                         + (b[2] - tz).powi(2);
-                    da.total_cmp(&db)
+                    da.total_cmp(&db).then_with(|| ga.cmp(gb))
                 });
 
             let Some(&(flange_nid, flange_pos)) = best_free else {
@@ -1777,6 +1922,7 @@ pub fn export_calculix_inp(
     cfg: &CalculixExportConfig,
     out_path: &Path,
 ) -> Result<CalculixExportReport, CoreError> {
+    validate_calculix_load_case(load_case)?;
     let (work_doc, defeature_report) = if cfg.auto_defeature {
         let (d, rep) = defeature_for_simulation(doc, &cfg.defeature_config, false);
         (d, Some(rep))
@@ -2460,6 +2606,7 @@ pub fn export_assembly_calculix_inp(
     cfg: &CalculixExportConfig,
     out_path: &Path,
 ) -> Result<CalculixExportReport, CoreError> {
+    validate_calculix_load_case(load_case)?;
     // Optionally auto-defeature embedded parts so small cosmetic fillets/engravings do not create
     // tiny sliver tetrahedra under bolt heads or contact patches
     let work_asm = if cfg.auto_defeature {
@@ -2482,19 +2629,60 @@ pub fn export_assembly_calculix_inp(
         ));
     }
 
-    // Match component materials, IDs, and fixed/grounded flags from assembly components
+    // Match component materials, IDs, and fixed/grounded flags from assembly components by unique
+    // `ComponentId` first (via `build.components[comp_idx].id`), falling back to name/part_number
+    // only if absent so repeated identical component instances (e.g. jaw segments) NEVER collide.
+    let mut part_materials_by_id: HashMap<u32, MaterialKind> = HashMap::new();
+    let mut comp_fixed_by_id: HashMap<u32, bool> = HashMap::new();
     let mut part_materials: HashMap<String, MaterialKind> = HashMap::new();
     let mut comp_meta_by_name: HashMap<String, (u32, bool)> = HashMap::new();
     for comp in &work_asm.components {
-        comp_meta_by_name.insert(comp.name.clone(), (comp.id, comp.fixed));
+        comp_fixed_by_id.insert(comp.id, comp.fixed);
+        comp_meta_by_name
+            .entry(comp.name.clone())
+            .or_insert((comp.id, comp.fixed));
         comp_meta_by_name
             .entry(comp.part_number.clone())
             .or_insert((comp.id, comp.fixed));
         if let ComponentSource::EmbeddedPart(part) = &comp.source {
-            part_materials.insert(comp.name.clone(), part.material);
-            part_materials.insert(comp.part_number.clone(), part.material);
+            part_materials_by_id.insert(comp.id, part.material);
+            part_materials
+                .entry(comp.name.clone())
+                .or_insert(part.material);
+            part_materials
+                .entry(comp.part_number.clone())
+                .or_insert(part.material);
         }
     }
+
+    let resolve_comp_meta = |comp_idx: usize, fallback_slot: usize| -> (u32, bool, MaterialKind) {
+        let cp = &build.component_parts[comp_idx];
+        if let Some(rc) = build.components.get(comp_idx) {
+            let cid = rc.id;
+            let fixed = comp_fixed_by_id
+                .get(&cid)
+                .copied()
+                .unwrap_or(fallback_slot == 0);
+            let mat = part_materials_by_id
+                .get(&cid)
+                .or_else(|| part_materials.get(&cp.name))
+                .or_else(|| part_materials.get(&cp.part_number))
+                .copied()
+                .unwrap_or(MaterialKind::AlloySteel42CrMo4);
+            return (cid, fixed, mat);
+        }
+        let (cid, fixed) = comp_meta_by_name
+            .get(&cp.name)
+            .or_else(|| comp_meta_by_name.get(&cp.part_number))
+            .copied()
+            .unwrap_or(((fallback_slot + 1) as u32, fallback_slot == 0));
+        let mat = part_materials
+            .get(&cp.name)
+            .or_else(|| part_materials.get(&cp.part_number))
+            .copied()
+            .unwrap_or(MaterialKind::AlloySteel42CrMo4);
+        (cid, fixed, mat)
+    };
 
     // Rank built solids with grounded/fixed components FIRST, then by volume descending,
     // so grounded spindle flanges are never dropped or replaced as Body 1 by larger free bodies.
@@ -2512,16 +2700,8 @@ pub fn export_assembly_calculix_inp(
         })
         .collect();
     ranked.sort_by(|a, b| {
-        let fix_a = comp_meta_by_name
-            .get(&build.component_parts[a.0].name)
-            .or_else(|| comp_meta_by_name.get(&build.component_parts[a.0].part_number))
-            .map(|m| m.1)
-            .unwrap_or(false);
-        let fix_b = comp_meta_by_name
-            .get(&build.component_parts[b.0].name)
-            .or_else(|| comp_meta_by_name.get(&build.component_parts[b.0].part_number))
-            .map(|m| m.1)
-            .unwrap_or(false);
+        let (_, fix_a, _) = resolve_comp_meta(a.0, a.0);
+        let (_, fix_b, _) = resolve_comp_meta(b.0, b.0);
         fix_b.cmp(&fix_a).then_with(|| b.1.total_cmp(&a.1))
     });
     let mut omitted_components: Vec<String> = Vec::new();
@@ -2583,20 +2763,11 @@ pub fn export_assembly_calculix_inp(
             }
         }
 
-        let material = part_materials
-            .get(&cp.name)
-            .or_else(|| part_materials.get(&cp.part_number))
-            .copied()
-            .unwrap_or(MaterialKind::AlloySteel42CrMo4);
+        let (comp_id, is_fixed, material) = resolve_comp_meta(comp_idx, b_slot);
 
         next_node_id += nodes.len();
         next_elem_id += tets.len();
 
-        let (comp_id, is_fixed) = comp_meta_by_name
-            .get(&cp.name)
-            .or_else(|| comp_meta_by_name.get(&cp.part_number))
-            .copied()
-            .unwrap_or(((b_slot + 1) as u32, b_slot == 0));
         bodies.push(MeshedAssemblyBody {
             body_index: b_slot + 1,
             comp_id,
@@ -2783,32 +2954,33 @@ pub fn export_assembly_calculix_inp(
         let slave = &bodies[1];
         let s_dy = (slave.bmax[1] - slave.bmin[1]).max(1e-3);
         let s_tol = (s_dy * 0.14).max(0.5);
-        for (i, p) in slave.nodes.iter().enumerate() {
-            let gid = slave.node_offset + i + 1;
-            if all_slave_contact_nodes.contains(&gid) {
-                continue;
-            }
-            if p[1] >= slave.bmax[1] - s_tol {
-                n_slave_draw.push(gid);
-                n_slave_guide_xz.push(gid);
-            }
-        }
-        if n_slave_draw.is_empty() {
-            if let Some(gid) = (slave.node_offset + 1..=slave.node_offset + slave.nodes.len())
-                .rev()
-                .find(|id| !all_slave_contact_nodes.contains(id))
-            {
-                n_slave_draw.push(gid);
-                n_slave_guide_xz.push(gid);
-            } else {
-                n_slave_draw.push(slave.node_offset + slave.nodes.len());
-            }
-        }
         if slave.is_fixed {
+            // Fixed secondary body: ground non-contact nodes without applying conflicting
+            // draw-tube guides or SPRING1 elements.
             let tol_b = (s_dy * 0.12).max(0.5);
+            let mut added = 0usize;
             for (i, p) in slave.nodes.iter().enumerate() {
                 let gid = slave.node_offset + i + 1;
                 if p[1] <= slave.bmin[1] + tol_b && !all_slave_contact_nodes.contains(&gid) {
+                    n_aux_body_fix.push(gid);
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                // Bottom face is entirely in contact: ground remote top non-contact nodes instead
+                for (i, p) in slave.nodes.iter().enumerate() {
+                    let gid = slave.node_offset + i + 1;
+                    if p[1] >= slave.bmax[1] - tol_b && !all_slave_contact_nodes.contains(&gid) {
+                        n_aux_body_fix.push(gid);
+                        added += 1;
+                    }
+                }
+            }
+            if added == 0 {
+                if let Some(gid) = (0..slave.nodes.len())
+                    .map(|i| slave.node_offset + i + 1)
+                    .find(|g| !all_slave_contact_nodes.contains(g))
+                {
                     n_aux_body_fix.push(gid);
                 }
             }
@@ -2816,26 +2988,50 @@ pub fn export_assembly_calculix_inp(
                 "Body 2 ({}): Fixed (Assembly-Fixierung)",
                 slave.name
             ));
-        } else if grounded_or_coupled[1] {
-            body_bc_summary.push(format!(
-                "Body 2 ({}): ContactCoupled (DrawLoad + GuideXZ + AxialSpring)",
-                slave.name
-            ));
         } else {
-            let tol_b = (s_dy * 0.12).max(0.5);
             for (i, p) in slave.nodes.iter().enumerate() {
-                if p[1] <= slave.bmin[1] + tol_b {
-                    n_aux_body_fix.push(slave.node_offset + i + 1);
+                let gid = slave.node_offset + i + 1;
+                if all_slave_contact_nodes.contains(&gid) {
+                    continue;
+                }
+                if p[1] >= slave.bmax[1] - s_tol {
+                    n_slave_draw.push(gid);
+                    n_slave_guide_xz.push(gid);
                 }
             }
-            export_warnings.push(format!(
-                "Body 2 ('{}') ist über keinen gültigen Kontakt mit Body 1 verbunden — Hilfslagerung (N_AUX_BODY_FIX) gesetzt.",
-                slave.name
-            ));
-            body_bc_summary.push(format!(
-                "Body 2 ({}): StabilizedFallback (keine Kontaktverbindung)",
-                slave.name
-            ));
+            if n_slave_draw.is_empty() {
+                if let Some(gid) = (slave.node_offset + 1..=slave.node_offset + slave.nodes.len())
+                    .rev()
+                    .find(|id| !all_slave_contact_nodes.contains(id))
+                {
+                    n_slave_draw.push(gid);
+                    n_slave_guide_xz.push(gid);
+                } else {
+                    n_slave_draw.push(slave.node_offset + slave.nodes.len());
+                }
+            }
+            if grounded_or_coupled[1] {
+                body_bc_summary.push(format!(
+                    "Body 2 ({}): ContactCoupled (DrawLoad + GuideXZ + AxialSpring)",
+                    slave.name
+                ));
+            } else {
+                let tol_b = (s_dy * 0.12).max(0.5);
+                for (i, p) in slave.nodes.iter().enumerate() {
+                    let gid = slave.node_offset + i + 1;
+                    if p[1] <= slave.bmin[1] + tol_b && !all_slave_contact_nodes.contains(&gid) {
+                        n_aux_body_fix.push(gid);
+                    }
+                }
+                export_warnings.push(format!(
+                    "Body 2 ('{}') ist über keinen gültigen Kontakt mit Body 1 verbunden — Hilfslagerung (N_AUX_BODY_FIX) gesetzt.",
+                    slave.name
+                ));
+                body_bc_summary.push(format!(
+                    "Body 2 ({}): StabilizedFallback (keine Kontaktverbindung)",
+                    slave.name
+                ));
+            }
         }
     }
 
@@ -2853,7 +3049,12 @@ pub fn export_assembly_calculix_inp(
                 }
             }
             if added == 0 && !b.nodes.is_empty() {
-                n_aux_body_fix.push(b.node_offset + 1);
+                if let Some(gid) = (0..b.nodes.len())
+                    .map(|i| b.node_offset + i + 1)
+                    .find(|g| !all_slave_contact_nodes.contains(g))
+                {
+                    n_aux_body_fix.push(gid);
+                }
             }
             body_bc_summary.push(format!(
                 "Body {} ({}): Fixed (Assembly-Fixierung)",
@@ -3112,6 +3313,20 @@ pub fn export_assembly_calculix_inp(
             b.body_index
         );
     }
+
+    // Canonical deterministic ordering for all node sets before writing *NSET / SPRING1 cards
+    n_spindle_fix.sort_unstable();
+    n_spindle_fix.dedup();
+    n_cone_contact.sort_unstable();
+    n_cone_contact.dedup();
+    n_slave_draw.sort_unstable();
+    n_slave_draw.dedup();
+    n_slave_guide_xz.sort_unstable();
+    n_slave_guide_xz.dedup();
+    aux_contact_guide_nodes.sort_unstable();
+    aux_contact_guide_nodes.dedup();
+    n_aux_body_fix.sort_unstable();
+    n_aux_body_fix.dedup();
 
     // Node sets
     write_ccx_nset(&mut inp, "N_SPINDLE_FIX", &n_spindle_fix);
@@ -4778,8 +4993,9 @@ fn parse_frd_data_line(line: &str) -> Option<(usize, Vec<f64>)> {
             }
         }
         if !has_digit {
-            p += 1;
-            continue;
+            // Reject corrupted FORTRAN/non-finite tokens (`NaN`, `Inf`, `****`) instead of
+            // skipping bytes and silently left-shifting all subsequent result columns.
+            return None;
         }
         if p < tb.len() && matches!(tb[p], b'e' | b'E' | b'd' | b'D') {
             let exp_mark = p;
@@ -4801,8 +5017,9 @@ fn parse_frd_data_line(line: &str) -> Option<(usize, Vec<f64>)> {
         } else {
             tok.parse::<f64>()
         };
-        if let Ok(v) = parsed {
-            vals.push(v);
+        match parsed {
+            Ok(v) if v.is_finite() => vals.push(v),
+            _ => return None,
         }
     }
     Some((node_id, vals))

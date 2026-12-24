@@ -5697,3 +5697,565 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         candidate_value: 1.0,
     };
 }
+
+/// VAL-26 (v19.2.1): Deep Audit Hardening — Evidence Graph HMAC Map-Key Integrity, Stale-Geometry
+/// Release-Gate Lock, Historical Physical-FAIL Edit+Revert Immunity, Raw Manufacturer RPM Hashing,
+/// CommandEngine Same-Feature Error-Swap & Mandatory Infeasible-Repair Rollback, Fail-Closed STEP
+/// Conversion Units, Monotonic `JobContext::with_resource_limits`, Mid-Flight Warm-Cache
+/// Cancellation, and `tolerance_scan` Finite/Bound/FRD-Alignment Guards.
+#[test]
+fn val26_v19_2_1_evidence_command_step_job_and_tolerance_scan_hardening() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::{
+        EngineeringScenario, ForceN, LengthMm, ManufacturerSpecBinding, Rpm, TemperatureDeltaK,
+    };
+    use hainbuch_core::evidence::{
+        EngineeringEvidenceGraph, EvidenceStatus, ValidationLevel, ValidationPolicy,
+        NODE_BALANCING, NODE_CLAMPING, NODE_GEOMETRY, NODE_MONTE_CARLO, NODE_RELEASE_GATE,
+        NODE_WALL_THICKNESS,
+    };
+    use hainbuch_core::job::{CancellationToken, JobContext};
+    use hainbuch_core::step_validation::{verify_step_validation_properties, StepValidationStatus};
+    use hainbuch_core::tolerance_scan::{
+        default_chuck_tolerance_specs, export_calculix_inp, parse_calculix_frd,
+        run_assembly_tolerance_scan, CalculixExportConfig, ScanLoadCase, ToleranceCategory,
+        TrafficLight,
+    };
+    use hainbuch_core::{
+        BasePlane, FeatureKind, GlobalParameter, ParameterBinding, PartDocument, PlaneRef,
+        RebuildCache,
+    };
+    use hainbuch_sketch::Sketch2D;
+
+    // -------------------------------------------------------------------------
+    // 1. Evidence Graph: HMAC map-key shift bypass defense (`NODE_ID_MISMATCH`)
+    // -------------------------------------------------------------------------
+    {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let build = doc.rebuild(0.35);
+        let scenario = EngineeringScenario::default();
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &scenario);
+        let key = b"HAINBUCH-TEST-HMAC-SECRET-2026!!";
+        graph
+            .sign_certificate_hmac("QA-2026", key)
+            .expect("sign_certificate_hmac");
+        assert!(graph.verify_certificate_signature(key));
+
+        // Perform an order-preserving key shift keeping `self.nodes.values()` order identical!
+        let mut shifted = graph.clone();
+        let bal_node = shifted.nodes.remove(NODE_BALANCING).expect("bal");
+        let clamp_node = shifted.nodes.remove(NODE_CLAMPING).expect("clamp");
+        let mc_node = shifted.nodes.remove(NODE_MONTE_CARLO).expect("mc");
+        shifted.nodes.insert("0_ignored".to_string(), bal_node);
+        shifted.nodes.insert(NODE_BALANCING.to_string(), clamp_node);
+        shifted.nodes.insert(NODE_CLAMPING.to_string(), mc_node);
+        assert!(
+            !shifted.verify_certificate_integrity(),
+            "Map-key shift MUST break canonical SHA-256 certificate integrity"
+        );
+        assert!(
+            !shifted.verify_certificate_signature(key),
+            "Map-key shift MUST break HMAC-SHA256 signature verification"
+        );
+        let pol = shifted.evaluate_policy_with_key(&ValidationPolicy::concept_design(), Some(key));
+        assert!(
+            pol.violations.iter().any(|v| v.code == "NODE_ID_MISMATCH"),
+            "Map-key shift MUST emit NODE_ID_MISMATCH: {:?}",
+            pol.violations
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Evidence Graph: `geometry_stale` release-gate lock + root hash sensitivity
+    // -------------------------------------------------------------------------
+    {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let valid_build = doc.rebuild(0.35);
+        assert!(!valid_build.geometry_stale);
+        let scenario = EngineeringScenario::default();
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &valid_build, &scenario);
+        let orig_geom_hash = graph.nodes[NODE_GEOMETRY].input_hash.clone();
+
+        // Inject a dangling parameter binding -> transitions geometry_stale false -> true
+        doc.parameters
+            .push(GlobalParameter::new("bad_p", "nonexistent_var + 5"));
+        doc.parameter_bindings.push(ParameterBinding {
+            feature_id: doc.features[0].id,
+            field: "nonexistent_field".into(),
+            expr: "bad_p".into(),
+        });
+        let stale_build = doc.rebuild(0.35);
+        assert!(
+            stale_build.geometry_stale,
+            "invalid parameter binding must mark build.geometry_stale = true"
+        );
+
+        let refresh = graph.refresh_incremental(&doc, &stale_build, &scenario);
+        assert_ne!(
+            graph.nodes[NODE_GEOMETRY].input_hash, orig_geom_hash,
+            "geometry_stale transition MUST alter NODE_GEOMETRY input_hash"
+        );
+        assert_eq!(graph.nodes[NODE_GEOMETRY].status, EvidenceStatus::Stale);
+        assert!(!refresh.release_allowed);
+        assert!(!graph.release_allowed);
+
+        // Policy evaluation MUST catch stale NODE_GEOMETRY under forbid_stale
+        let pol = graph.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(
+            !pol.compliant
+                && pol
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "STALE_EVIDENCE" && v.node_id == NODE_GEOMETRY),
+            "forbid_stale policy MUST flag stale NODE_GEOMETRY: {:?}",
+            pol.violations
+        );
+
+        // Recording physical validation on a geometry-dependent node MUST be rejected
+        assert!(
+            graph
+                .record_physical_validation(
+                    NODE_CLAMPING,
+                    "DIN6386-STALE",
+                    Some(50.0),
+                    Some("N"),
+                    true
+                )
+                .is_err(),
+            "physical validation on node with stale NODE_GEOMETRY dependency MUST fail"
+        );
+
+        // Recording physical validation on non-geometry node (NODE_MONTE_CARLO) MUST NOT clear
+        // the stale-geometry release-gate blocker!
+        graph
+            .record_physical_validation(NODE_MONTE_CARLO, "CMM-STALE", Some(1.0), Some("um"), true)
+            .expect("monte carlo does not depend on NODE_GEOMETRY");
+        assert!(
+            !graph.release_allowed,
+            "recording physical validation on non-geometry node MUST NOT flip release_allowed to true while NODE_GEOMETRY is Stale"
+        );
+        assert!(
+            !graph
+                .evaluate_release(&ValidationPolicy::concept_design())
+                .release_allowed
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Evidence Graph: Historical Physical-FAIL Re-test & Edit+Revert Lock,
+    //    Raw manufacturer_max_rpm hashing, MC unit & NaN guards
+    // -------------------------------------------------------------------------
+    {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let build = doc.rebuild(0.35);
+        let spec = ManufacturerSpecBinding {
+            manufacturer: "HAINBUCH GmbH".into(),
+            product_family: "TOPlus Mini".into(),
+            product_code: "TOPlus-Mini-65".into(),
+            product_revision: "Rev. 2026-A".into(),
+            datasheet_ref: "HB-TOPlus-65-2026".into(),
+            max_rpm: Rpm(7_000.0),
+            max_axial_draw_force_n: ForceN(55_000.0),
+            max_clamping_force_n: Some(ForceN(160_000.0)),
+            min_workpiece_od_mm: Some(LengthMm(4.0)),
+            max_workpiece_od_mm: Some(LengthMm(65.0)),
+            spec_sha256: String::new(),
+        }
+        .with_computed_hash();
+        let mut sc = EngineeringScenario {
+            manufacturer_spec: Some(spec),
+            manufacturer_max_rpm: Some(Rpm(6_500.0)),
+            ..Default::default()
+        };
+
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        // Changing raw manufacturer_max_rpm above spec.max_rpm (while effective_manufacturer_max_rpm
+        // stays clamped to spec.max_rpm!) MUST invalidate kinematics + clamping on incremental refresh!
+        sc.manufacturer_max_rpm = Some(Rpm(9_500.0));
+        let rpm_ref = graph.refresh_incremental(&doc, &build, &sc);
+        assert!(
+            rpm_ref.recomputed_ids.contains(&NODE_CLAMPING.to_string()),
+            "raw manufacturer_max_rpm exceeding spec.max_rpm MUST trigger clamping recompute: {:?}",
+            rpm_ref.recomputed_ids
+        );
+        assert!(
+            !graph.release_allowed,
+            "exceeding spec.max_rpm via raw manufacturer_max_rpm MUST block release"
+        );
+
+        // Reset to compliant RPM for physical-FAIL tests
+        sc.manufacturer_max_rpm = Some(Rpm(6_500.0));
+        let _ = graph.refresh_incremental(&doc, &build, &sc);
+
+        // Record physical FAIL on NODE_CLAMPING at Rev A
+        graph
+            .record_physical_validation(NODE_CLAMPING, "RIG-FAIL-1", Some(120.0), Some("N"), false)
+            .expect("record fail");
+        assert!(!graph.release_allowed);
+
+        // Recording PASS on same unchanged Rev A MUST NOT upgrade to PhysicallyValidated or allow release!
+        graph
+            .record_physical_validation(NODE_CLAMPING, "RIG-PASS-2", Some(100.0), Some("N"), true)
+            .expect("record pass after fail");
+        assert_ne!(
+            graph.nodes[NODE_CLAMPING].validation,
+            ValidationLevel::PhysicallyValidated,
+            "PASS after FAIL on identical input_hash MUST NOT upgrade to PhysicallyValidated"
+        );
+        assert!(!graph.release_allowed);
+        let conf = graph.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(conf
+            .violations
+            .iter()
+            .any(|v| v.code == "PHYSICAL_TEST_CONFLICT"));
+
+        // Edit+Revert (Rev A -> Rev B -> Rev A) MUST still remain blocked by history FAIL!
+        let orig_dt = sc.delta_temp_k;
+        sc.delta_temp_k = TemperatureDeltaK(orig_dt.0 + 12.0);
+        let _ = graph.refresh_incremental(&doc, &build, &sc);
+        assert!(graph.nodes[NODE_CLAMPING].physical_validation.is_none());
+        sc.delta_temp_k = orig_dt;
+        let _ = graph.refresh_incremental(&doc, &build, &sc);
+        assert!(
+            !graph.release_allowed,
+            "Reverting back to previously physically-failed revision H_A MUST remain blocked"
+        );
+        let rev_pol = graph.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(
+            rev_pol
+                .violations
+                .iter()
+                .any(|v| v.code == "PHYSICAL_TEST_FAILED"),
+            "Edit+Revert to failed revision MUST emit PHYSICAL_TEST_FAILED: {:?}",
+            rev_pol.violations
+        );
+
+        // NODE_MONTE_CARLO unit preservation: recording "um" then "ppm" MUST NOT keep unit="um"
+        graph
+            .record_physical_validation(NODE_MONTE_CARLO, "CMM-UM-1", Some(0.8), Some("um"), true)
+            .expect("record um");
+        assert_eq!(graph.nodes[NODE_MONTE_CARLO].uncertainty.unit, "um");
+        graph
+            .record_physical_validation(
+                NODE_MONTE_CARLO,
+                "STAT-PPM-2",
+                Some(120.0),
+                Some("ppm"),
+                true,
+            )
+            .expect("record ppm");
+        assert_eq!(
+            graph.nodes[NODE_MONTE_CARLO].uncertainty.unit, "ppm (95% upper bound)",
+            "ppm measurement on NODE_MONTE_CARLO must not be mislabeled as um"
+        );
+
+        // NaN delta_temp_k MUST NOT be swallowed to 0.5 um in compute_monte_carlo_evidence
+        let bad_sc = EngineeringScenario {
+            delta_temp_k: TemperatureDeltaK(f64::NAN),
+            ..Default::default()
+        };
+        let bad_g = EngineeringEvidenceGraph::build(&doc, &build, &bad_sc);
+        assert_ne!(
+            bad_g.nodes[NODE_MONTE_CARLO].status,
+            EvidenceStatus::Valid,
+            "NaN delta_temp_k MUST NOT produce Valid/Pass Monte Carlo evidence"
+        );
+        assert!(!bad_g.release_allowed);
+        let _ = (NODE_WALL_THICKNESS, NODE_RELEASE_GATE);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. CommandEngine: Same-feature error-swap rollback + mandatory infeasible
+    //    repair rollback even with `auto_rollback_on_error: false`
+    // -------------------------------------------------------------------------
+    {
+        let mut doc = PartDocument::empty("Val26_CmdEngine");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-12.0, -12.0, 24.0, 24.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Box24",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 24.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut cache = RebuildCache::default();
+        let base = doc.rebuild_incremental(&mut cache, 0.25);
+        let f_id = doc.push_feature(
+            "BadFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![base.mesh.edges[0].id],
+                edge_signatures: Vec::new(),
+                radius_mm: 40.0,
+                radius_end_mm: None,
+            },
+        );
+        let fail_b = doc.rebuild_incremental(&mut cache, 0.25);
+        let rep = fail_b
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == f_id)
+            .and_then(|d| d.failure_report.as_ref())
+            .expect("fillet failure report");
+
+        // 4a. Same-feature error swap via parametric SetGlobalParameter:
+        // Bind `f_id.radius_mm = R_fillet` (= 40.0 -> OCCT Fillet error on f_id), then change
+        // `R_fillet` to `55` (different failing radius / message on the EXACT same f_id, total
+        // error count remaining 1!) -> structured error-identity diff MUST roll it back!
+        let mut swap_doc = doc.clone();
+        swap_doc
+            .parameters
+            .push(GlobalParameter::new("R_fillet", "40"));
+        swap_doc.parameter_bindings.push(ParameterBinding {
+            feature_id: f_id,
+            field: "radius_mm".into(),
+            expr: "R_fillet".into(),
+        });
+        let mut swap_cache = RebuildCache::default();
+        let _ = swap_doc.rebuild_incremental(&mut swap_cache, 0.25);
+        let swap_cmd = DomainCommand::SetGlobalParameter {
+            name: "R_fillet".into(),
+            expression: "55".into(),
+            unit: "mm".into(),
+            description: "Different failing radius on same feature".into(),
+        };
+        let swap_res = execute_domain_command_with_cache(
+            &mut swap_doc,
+            &mut swap_cache,
+            &swap_cmd,
+            &CommandExecutionOptions::default(),
+        );
+        assert!(
+            swap_res.is_err(),
+            "Replacing one error with a DIFFERENT error on the same feature_id MUST roll back"
+        );
+        assert_eq!(
+            swap_doc
+                .rebuild_incremental(&mut swap_cache, 0.25)
+                .evaluated_features,
+            0,
+            "Same-feature error-swap rollback must leave warm cache 100% intact"
+        );
+
+        // 4b. Infeasible repair with `auto_rollback_on_error: false` MUST STILL roll back
+        // unconditionally and leave both `doc` and `cache` untouched!
+        let infeasible_batch = DomainCommand::Batch {
+            commands: vec![
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: f_id,
+                    fit: rep.fit.expect("fit"),
+                    provenance: rep.provenance.clone(),
+                },
+                DomainCommand::DeleteFeature { feature_id: f_id },
+            ],
+        };
+        let no_auto_opts = CommandExecutionOptions {
+            auto_rollback_on_error: false,
+            dry_run: false,
+            deflection_mm: 0.25,
+        };
+        let inf_res = execute_domain_command_with_cache(
+            &mut doc,
+            &mut cache,
+            &infeasible_batch,
+            &no_auto_opts,
+        );
+        assert!(
+            inf_res.is_err(),
+            "BoundConformingButInfeasible repair MUST roll back even when auto_rollback_on_error == false"
+        );
+        assert!(
+            doc.features.iter().any(|f| f.id == f_id),
+            "Rolled-back infeasible repair batch must NOT have deleted feature"
+        );
+        assert_eq!(
+            doc.rebuild_incremental(&mut cache, 0.25).evaluated_features,
+            0,
+            "Mandatory infeasible-repair rollback must preserve warm cache even when auto_rollback_on_error == false"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. STEP Fail-Closed Missing MEASURE_WITH_UNIT + Monotonic Resource Limits
+    // -------------------------------------------------------------------------
+    {
+        let bare_inch_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4)) REPRESENTATION_CONTEXT('','3D') );\n\
+#4 = ( CONVERSION_BASED_UNIT('INCH',$) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#10 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.0),#4);\n\
+#13 = REPRESENTATION('geometric validation property',(#10),#3);\n\
+#14 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#15 = PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let rep = verify_step_validation_properties(
+            bare_inch_step,
+            25.4_f64.powi(3),
+            6.0 * 25.4 * 25.4,
+            [0.0; 3],
+            25.4,
+            1e-3,
+        );
+        assert_eq!(
+            rep.status,
+            StepValidationStatus::Discrepancy,
+            "CONVERSION_BASED_UNIT('INCH', $) without MEASURE_WITH_UNIT MUST fail closed, got {rep:?}"
+        );
+
+        let base_ctx = JobContext::new().with_resource_limits(Some(10_000), Some(64 * 1024 * 1024));
+        let attempt_remove = base_ctx.with_resource_limits(None, None);
+        assert_eq!(attempt_remove.max_dofs, Some(10_000));
+        assert_eq!(attempt_remove.memory_budget_bytes, Some(64 * 1024 * 1024));
+        let attempt_widen = base_ctx.with_resource_limits(Some(99_000), Some(512 * 1024 * 1024));
+        assert_eq!(attempt_widen.max_dofs, Some(10_000));
+        assert_eq!(attempt_widen.memory_budget_bytes, Some(64 * 1024 * 1024));
+        let tightened = base_ctx.with_resource_limits(Some(4_000), Some(16 * 1024 * 1024));
+        assert_eq!(tightened.max_dofs, Some(4_000));
+        assert_eq!(tightened.memory_budget_bytes, Some(16 * 1024 * 1024));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Genuine Mid-Flight Warm-Cache Cancellation Atomicity
+    // -------------------------------------------------------------------------
+    {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let mut cache = RebuildCache::default();
+        let warm = doc.rebuild_incremental(&mut cache, 0.25);
+        assert!(!warm.has_errors() && warm.solid.is_some());
+        let saved_len = cache.len();
+        assert!(saved_len >= 2);
+
+        // Mutate the last feature on a clone and cancel mid-flight from a concurrent thread
+        let mut edited = doc.clone();
+        if let Some(last) = edited.features.last_mut() {
+            last.name = format!("{}_midflight", last.name);
+        }
+        // Trigger a fresh multi-feature rebuild while a concurrent canceller fires mid-flight
+        let tok = CancellationToken::new();
+        let tok_bg = tok.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            tok_bg.cancel();
+        });
+        let out_mid = edited.rebuild_incremental_cancellable(&mut cache, 0.08, Some(&tok));
+        let _ = cancel_thread.join();
+        if out_mid.cancelled {
+            // If cancelled mid-flight, original warm cache for `doc` MUST remain 100% intact!
+            assert_eq!(cache.len(), saved_len);
+            let check = doc.rebuild_incremental(&mut cache, 0.25);
+            assert_eq!(
+                check.evaluated_features, 0,
+                "mid-flight cancelled rebuild MUST NOT corrupt or evict warm cache"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. ToleranceScan: NaN/Inf candidate fail-closed, tan() bound, CalculiX
+    //    exporter rejection & FRD column-alignment integrity
+    // -------------------------------------------------------------------------
+    {
+        let mut specs = default_chuck_tolerance_specs();
+        specs[0].candidate_wider_tol = f64::NAN;
+        specs[0].estimated_cost_saving_pct = f64::NAN;
+        specs[1].candidate_wider_tol = f64::INFINITY;
+        let lc = ScanLoadCase {
+            target_max_runout_um: f64::NAN,
+            workpiece_dia_mm: f64::INFINITY,
+            ..Default::default()
+        };
+        let rep = run_assembly_tolerance_scan("Val26_BadInputs", &lc, &specs, 256);
+        assert!(rep.elastic_averaging_gain_pct.is_finite());
+        assert!(rep.total_safe_cost_saving_pct.is_finite());
+        for bad_name in [&specs[0].name, &specs[1].name] {
+            let item = rep
+                .items
+                .iter()
+                .find(|i| &i.name == bad_name)
+                .expect("item");
+            assert_eq!(
+                item.traffic_light,
+                TrafficLight::RedKeepTight,
+                "NaN/Inf candidate_wider_tol MUST classify fail-closed as RedKeepTight, got {:?}",
+                item.traffic_light
+            );
+            assert_eq!(item.estimated_cost_saving_pct, 0.0);
+        }
+
+        // Large cone angle (> 90 deg = 5400 arcmin) must stay finite and non-negative (no tan() flip!)
+        let mut big_cone_specs = default_chuck_tolerance_specs();
+        for s in &mut big_cone_specs {
+            if s.category == ToleranceCategory::ConeAnglePairing {
+                s.current_tol = 6000.0;
+                s.candidate_wider_tol = 6000.0;
+            }
+        }
+        let big_rep = run_assembly_tolerance_scan(
+            "Val26_BigCone",
+            &ScanLoadCase::default(),
+            &big_cone_specs,
+            128,
+        );
+        assert!(
+            big_rep.rigid_worst_case_runout_um.is_finite()
+                && big_rep.rigid_worst_case_runout_um > 0.0
+                && big_rep.elastic_p99_runout_um.is_finite()
+                && big_rep.elastic_p99_runout_um >= 0.0
+        );
+
+        // CalculiX exporter rejects NaN/Inf load-case inputs before writing .inp
+        let flange = PartDocument::sample_hainbuch_flange();
+        let bad_lc = ScanLoadCase {
+            cone_friction_mu: f64::NAN,
+            ..Default::default()
+        };
+        let bad_path = std::env::temp_dir().join("hainbuch_val26_bad_lc.inp");
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(
+            export_calculix_inp(
+                &flange,
+                &bad_lc,
+                &CalculixExportConfig::default(),
+                &bad_path
+            )
+            .is_err(),
+            "NaN cone_friction_mu MUST be rejected by export_calculix_inp"
+        );
+        assert!(!bad_path.exists());
+
+        let inf_rpm_lc = ScanLoadCase {
+            spindle_rpm: f64::INFINITY,
+            ..Default::default()
+        };
+        assert!(export_calculix_inp(
+            &flange,
+            &inf_rpm_lc,
+            &CalculixExportConfig::default(),
+            &bad_path
+        )
+        .is_err());
+
+        // FRD parser rejects corrupted NaN/**** contact lines instead of left-shifting columns
+        let bad_frd = "    -4  CONTACT      6    1\n\
+ -1         1         NaN 0.00000E+00 0.00000E+00 0.00000E+00 9.99000E+02 0.00000E+00\n\
+ -1         2************ 0.00000E+00 0.00000E+00 0.00000E+00 8.88000E+02 0.00000E+00\n\
+    -3\n";
+        let parsed = parse_calculix_frd(bad_frd);
+        assert_eq!(
+            parsed.max_contact_pressure_mpa, 0.0,
+            "corrupted NaN/**** FRD lines MUST NOT left-shift CSHEAR1 into CPRESS"
+        );
+    }
+}

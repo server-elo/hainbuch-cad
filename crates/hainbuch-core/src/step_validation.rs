@@ -584,17 +584,11 @@ fn resolve_conversion_based_unit_scale(
         .unwrap_or_default()
         .trim()
         .to_ascii_uppercase();
-    if !is_area_unit && !is_vol_unit {
-        if unit_name == "INCH" {
-            return Ok(25.4_f64.powi(power));
-        }
-        if unit_name == "FOOT" {
-            return Ok(304.8_f64.powi(power));
-        }
-    }
+    // Strict fail-closed policy: NEVER guess conversion factors from unit names like 'INCH' or
+    // 'FOOT' when `MEASURE_WITH_UNIT` is missing (`$`) or unresolvable.
     Err(format!(
-        "Unbekannte STEP-CONVERSION_BASED_UNIT ohne aufloesbare MEASURE_WITH_UNIT in #{}",
-        ent.id
+        "STEP-CONVERSION_BASED_UNIT #{} ('{}') besitzt keine aufloesbare MEASURE_WITH_UNIT-Referenz (stillschweigender Namens-Fallback unzulaessig)",
+        ent.id, unit_name
     ))
 }
 

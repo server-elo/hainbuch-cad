@@ -384,18 +384,32 @@ impl JobContext {
     }
 
     /// Returns a cloned context sharing the same cancellation token, deadline, and progress
-    /// counter, with explicit post-mesh DOF and memory ceilings enforced before solver assembly.
+    /// counter, with monotonic (tighten-only) post-mesh DOF and memory ceilings enforced before
+    /// solver assembly.
+    ///
+    /// Security invariant: `with_resource_limits(None, None)` or larger limits can NEVER weaken
+    /// or remove an existing tighter ceiling on `self`.
     pub fn with_resource_limits(
         &self,
         max_dofs: Option<usize>,
         memory_budget_bytes: Option<usize>,
     ) -> Self {
+        let eff_dofs = match (self.max_dofs, max_dofs) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        let eff_mem = match (self.memory_budget_bytes, memory_budget_bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
         Self {
             cancellation: self.cancellation.clone(),
             deadline: self.deadline,
             progress: Arc::clone(&self.progress),
-            max_dofs,
-            memory_budget_bytes,
+            max_dofs: eff_dofs,
+            memory_budget_bytes: eff_mem,
             fuel_limit: self.fuel_limit,
             fuel_spent: Arc::clone(&self.fuel_spent),
         }

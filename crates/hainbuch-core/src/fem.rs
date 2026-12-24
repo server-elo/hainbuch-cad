@@ -1755,6 +1755,8 @@ pub fn build_gmsh_healing_geo(
     };
     format!(
         "SetFactory(\"OpenCASCADE\");\n\
+         General.NumThreads = 1;\n\
+         Mesh.RandomSeed = 1;\n\
          Geometry.OCCFixDegenerated = 1;\n\
          Geometry.OCCFixSmallEdges = 1;\n\
          Geometry.OCCFixSmallFaces = 1;\n\

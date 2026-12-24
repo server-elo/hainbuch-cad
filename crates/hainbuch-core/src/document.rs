@@ -2745,8 +2745,96 @@ impl PartDocument {
         self.rebuild_impl(Some(cache), linear_deflection, false, None)
             .mesh_arc
     }
+}
 
-    /// Returns the set of `FeatureId`s currently carrying `Severity::Error` diagnostics using the
+/// Structured identity of a `Severity::Error` diagnostic used to detect error swaps inside
+/// the exact same feature (where feature ID and total error count remain unchanged).
+pub(crate) type ErrorDiagnosticIdentity = (FeatureId, String, Option<String>, String);
+
+pub(crate) fn diagnostic_error_identity(
+    d: &crate::eval::FeatureDiagnostic,
+) -> ErrorDiagnosticIdentity {
+    (
+        d.feature_id,
+        format!("{:?}", d.code),
+        d.kernel_code.map(|kc| format!("{kc:?}")),
+        d.message.clone(),
+    )
+}
+
+impl PartDocument {
+    /// Returns structured `Severity::Error` diagnostic identities `(feature_id, code, kernel_code, message)`
+    /// on the current document using the caller's warm `RebuildCache` (`O(1)` on warm hit, zero redundant
+    /// cold rebuild) so transactional command rollback detects both new-feature errors AND error swaps
+    /// inside the same feature.
+    pub(crate) fn cached_error_identities(
+        &self,
+        cache: &mut RebuildCache,
+        linear_deflection: f64,
+    ) -> HashSet<ErrorDiagnosticIdentity> {
+        let dag = DependencyGraph::build_with_tnp(
+            &self.features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
+        let prep = self.prepare_eval_features(&dag);
+        let mut err_ids: HashSet<ErrorDiagnosticIdentity> = prep
+            .pre_diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .map(diagnostic_error_identity)
+            .collect();
+        let limit = self
+            .rollback_count
+            .unwrap_or(prep.eval_features.len())
+            .min(prep.eval_features.len());
+        if limit == 0 {
+            return err_ids;
+        }
+        if !prep.geometry_stale && cache.chain_hashes.len() >= limit && cache.entries.len() >= limit
+        {
+            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+            let mut all_match = true;
+            for (i, feat) in prep.eval_features[..limit].iter().enumerate() {
+                prev_hash = prev_hash.and_then(|ph| {
+                    compute_feature_chain_hash(
+                        ph,
+                        feat,
+                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        prep.blocked_features.contains(&feat.id),
+                    )
+                });
+                if prev_hash != Some(cache.chain_hashes[i]) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                if let Some(Some(entry)) = cache.entries.get(limit - 1) {
+                    err_ids.extend(
+                        entry
+                            .state
+                            .diagnostics
+                            .iter()
+                            .filter(|d| d.severity == crate::eval::Severity::Error)
+                            .map(diagnostic_error_identity),
+                    );
+                    return err_ids;
+                }
+            }
+        }
+        self.rebuild_impl(Some(cache), linear_deflection, false, None)
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .map(diagnostic_error_identity)
+            .collect()
+    }
+}
+
+impl PartDocument {
+    /// Returns the set of `FeatureId`s currently carrying a `Severity::Error` diagnostic using the
     /// caller's warm `RebuildCache` (`O(1)` on warm hit, zero redundant cold rebuild).
     pub fn cached_error_features(
         &self,
