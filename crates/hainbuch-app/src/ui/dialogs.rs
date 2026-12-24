@@ -916,6 +916,7 @@ pub fn draw_dialogs(
                         };
                         ctrl.push_undo_atomic();
                         ctrl.doc.saved_views.push(camera.save_view(name));
+                        ctrl.refresh_provenance_hashes_after_visual_edit();
                         ctrl.dirty = true;
                         new_view_name.clear();
                     }
@@ -936,6 +937,7 @@ pub fn draw_dialogs(
                 if let Some(ri) = remove_idx {
                     ctrl.push_undo_atomic();
                     ctrl.doc.saved_views.remove(ri);
+                    ctrl.refresh_provenance_hashes_after_visual_edit();
                     ctrl.dirty = true;
                 }
             });

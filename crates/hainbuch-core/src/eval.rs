@@ -1056,6 +1056,128 @@ pub(crate) fn valid_coord(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_CAD_DIM_MM
 }
 
+/// Read/write routing for selective DAG-branch caching during both direct incremental rebuilds
+/// and atomic staged/cancellable speculative rebuilds.
+pub(crate) enum SelectiveCacheTarget<'a> {
+    Direct(&'a mut RebuildCache),
+    Staged {
+        base: &'a RebuildCache,
+        overlay: &'a mut RebuildCache,
+    },
+}
+
+impl SelectiveCacheTarget<'_> {
+    fn get_ref_plane(&self, id: FeatureId) -> Option<&CachedRefPlaneArtifact> {
+        match self {
+            Self::Direct(c) => c.cached_ref_planes.get(&id),
+            Self::Staged { base, overlay } => overlay
+                .cached_ref_planes
+                .get(&id)
+                .or_else(|| base.cached_ref_planes.get(&id)),
+        }
+    }
+
+    fn insert_ref_plane(&mut self, id: FeatureId, art: CachedRefPlaneArtifact) {
+        match self {
+            Self::Direct(c) => {
+                c.cached_ref_planes.insert(id, art);
+            }
+            Self::Staged { overlay, .. } => {
+                overlay.cached_ref_planes.insert(id, art);
+            }
+        }
+    }
+
+    fn get_sketch(&self, id: FeatureId) -> Option<&CachedSketchArtifact> {
+        match self {
+            Self::Direct(c) => c.cached_sketches.get(&id),
+            Self::Staged { base, overlay } => overlay
+                .cached_sketches
+                .get(&id)
+                .or_else(|| base.cached_sketches.get(&id)),
+        }
+    }
+
+    fn insert_sketch(&mut self, id: FeatureId, art: CachedSketchArtifact) {
+        match self {
+            Self::Direct(c) => {
+                c.cached_sketches.insert(id, art);
+            }
+            Self::Staged { overlay, .. } => {
+                overlay.cached_sketches.insert(id, art);
+            }
+        }
+    }
+
+    fn get_branch_solid(&self, id: FeatureId) -> Option<&CachedBranchSolidArtifact> {
+        match self {
+            Self::Direct(c) => c.cached_branch_solids.get(&id),
+            Self::Staged { base, overlay } => overlay
+                .cached_branch_solids
+                .get(&id)
+                .or_else(|| base.cached_branch_solids.get(&id)),
+        }
+    }
+
+    fn insert_branch_solid(&mut self, id: FeatureId, art: CachedBranchSolidArtifact) {
+        match self {
+            Self::Direct(c) => {
+                c.cached_branch_solids.insert(id, art);
+            }
+            Self::Staged { overlay, .. } => {
+                overlay.cached_branch_solids.insert(id, art);
+            }
+        }
+    }
+}
+
+/// Atomic staged delta produced by a cancellable or speculative transactional rebuild.
+/// Dropping it without calling [`Self::commit_into`] leaves the caller's [`RebuildCache`]
+/// 100% untouched (zero prefix truncation, zero selective cache pollution, zero lost artifacts).
+pub(crate) struct StagedCacheCommit {
+    pub(crate) clear_first: bool,
+    pub(crate) truncate_prefix: usize,
+    pub(crate) replace_entries: Vec<(usize, u64, CacheEntry)>,
+    pub(crate) append_entries: Vec<(u64, CacheEntry)>,
+    pub(crate) selective_overlay: RebuildCache,
+    pub(crate) update_final_artifacts: bool,
+    pub(crate) final_artifacts: Option<CachedFinalArtifacts>,
+}
+
+impl StagedCacheCommit {
+    pub(crate) fn commit_into(self, cache: &mut RebuildCache) {
+        if self.clear_first {
+            cache.clear();
+        } else {
+            cache.chain_hashes.truncate(self.truncate_prefix);
+            cache.entries.truncate(self.truncate_prefix);
+        }
+        for (idx, ch, entry) in self.replace_entries {
+            if idx < cache.chain_hashes.len() && idx < cache.entries.len() {
+                cache.chain_hashes[idx] = ch;
+                cache.entries[idx] = Some(entry);
+            }
+        }
+        for (ch, entry) in self.append_entries {
+            cache.chain_hashes.push(ch);
+            cache.entries.push(Some(entry));
+        }
+        cache
+            .cached_ref_planes
+            .extend(self.selective_overlay.cached_ref_planes);
+        cache
+            .cached_sketches
+            .extend(self.selective_overlay.cached_sketches);
+        cache
+            .cached_branch_solids
+            .extend(self.selective_overlay.cached_branch_solids);
+        if self.update_final_artifacts {
+            cache.final_artifacts = self.final_artifacts;
+        }
+        cache.enforce_memory_budget();
+    }
+}
+
 impl EvalState {
     /// Evaluates `feat` while consulting and populating the selective DAG-branch caches in `cache`
     /// (`cached_ref_planes`, `cached_sketches`, and `cached_branch_solids`). Returns `true` when an
@@ -1064,7 +1186,7 @@ impl EvalState {
         &mut self,
         feat: &FeatureNode,
         dag_branch_hash: Option<u64>,
-        cache: &mut RebuildCache,
+        cache: &mut SelectiveCacheTarget<'_>,
     ) -> bool {
         if feat.suppressed {
             return false;
@@ -1076,7 +1198,7 @@ impl EvalState {
 
         match &feat.kind {
             FeatureKind::RefPlane { visible, .. } => {
-                if let Some(hit) = cache.cached_ref_planes.get(&feat.id) {
+                if let Some(hit) = cache.get_ref_plane(feat.id) {
                     if hit.dag_hash == bh {
                         self.last_evaluated_id = Some(feat.id);
                         self.diagnostics.extend(hit.diagnostics.iter().cloned());
@@ -1106,7 +1228,16 @@ impl EvalState {
                 let diag_start = self.diagnostics.len();
                 let rg_start = self.ref_geometry.len();
                 self.apply_feature(feat);
+                if hainbuch_kernel::ScopedOcctCancelGuard::current_thread_is_cancelled() {
+                    return false;
+                }
                 let new_diags = self.diagnostics[diag_start..].to_vec();
+                if new_diags
+                    .iter()
+                    .any(|d| d.kernel_code == Some(KernelErrorCode::Cancelled))
+                {
+                    return false;
+                }
                 let failed = self.failed_ref_planes.contains(&feat.id);
                 let frame = self.ref_planes.get(&feat.id).copied();
                 let angle_deg = self.ref_geometry[rg_start..]
@@ -1118,7 +1249,7 @@ impl EvalState {
                         _ => None,
                     })
                     .unwrap_or(0.0);
-                cache.cached_ref_planes.insert(
+                cache.insert_ref_plane(
                     feat.id,
                     CachedRefPlaneArtifact {
                         dag_hash: bh,
@@ -1131,7 +1262,7 @@ impl EvalState {
                 false
             }
             FeatureKind::Sketch { .. } => {
-                if let Some(hit) = cache.cached_sketches.get(&feat.id) {
+                if let Some(hit) = cache.get_sketch(feat.id) {
                     if hit.dag_hash == bh {
                         self.last_evaluated_id = Some(feat.id);
                         self.diagnostics.extend(hit.diagnostics.iter().cloned());
@@ -1149,7 +1280,16 @@ impl EvalState {
                 }
                 let diag_start = self.diagnostics.len();
                 self.apply_feature(feat);
+                if hainbuch_kernel::ScopedOcctCancelGuard::current_thread_is_cancelled() {
+                    return false;
+                }
                 let new_diags = self.diagnostics[diag_start..].to_vec();
+                if new_diags
+                    .iter()
+                    .any(|d| d.kernel_code == Some(KernelErrorCode::Cancelled))
+                {
+                    return false;
+                }
                 let failed = self.failed_sketches.contains(&feat.id);
                 let (frame, profiles) = self
                     .sketches
@@ -1157,7 +1297,7 @@ impl EvalState {
                     .cloned()
                     .unwrap_or_else(|| (PlaneFrame::front(), Vec::new()));
                 let report = self.sketch_reports.get(&feat.id).cloned();
-                cache.cached_sketches.insert(
+                cache.insert_sketch(
                     feat.id,
                     CachedSketchArtifact {
                         dag_hash: bh,
@@ -1176,7 +1316,7 @@ impl EvalState {
                 symmetric,
                 reverse,
             } => {
-                if let Some(hit) = cache.cached_branch_solids.get(&feat.id) {
+                if let Some(hit) = cache.get_branch_solid(feat.id) {
                     if hit.dag_hash == bh {
                         let cloned_solids: Result<Vec<(BrepSolid, crate::tnp::TnpRegistry)>, _> =
                             hit.solids
@@ -1230,11 +1370,17 @@ impl EvalState {
                     let depth = if *reverse { -*depth_mm } else { *depth_mm };
                     let (solids, errs) =
                         extrude_profiles_nested(feat.id, frame, &profiles, depth, *symmetric);
+                    let cancelled_during_extrude =
+                        hainbuch_kernel::ScopedOcctCancelGuard::current_thread_is_cancelled()
+                            || errs.iter().any(|e| e.code == KernelErrorCode::Cancelled);
                     let mut branch_diags = Vec::with_capacity(errs.len());
                     for e in errs {
                         let d = FeatureDiagnostic::kernel(feat.id, &e);
                         branch_diags.push(d.clone());
                         self.diagnostics.push(d);
+                    }
+                    if cancelled_during_extrude {
+                        return false;
                     }
                     let mut cached_clones = Vec::with_capacity(solids.len());
                     let mut est_bytes = 0usize;
@@ -1251,8 +1397,11 @@ impl EvalState {
                             }
                         }
                     }
-                    if clone_ok && !cached_clones.is_empty() {
-                        cache.cached_branch_solids.insert(
+                    if clone_ok
+                        && !cached_clones.is_empty()
+                        && !hainbuch_kernel::ScopedOcctCancelGuard::current_thread_is_cancelled()
+                    {
+                        cache.insert_branch_solid(
                             feat.id,
                             CachedBranchSolidArtifact {
                                 dag_hash: bh,
@@ -1977,7 +2126,10 @@ impl EvalState {
                                 || !q.volume_after_mm3.is_finite()
                                 || q.volume_after_mm3 <= 0.0
                             {
-                                let max_r = base.find_max_fillet_radius(&target_ids, *radius_mm);
+                                let probe_max_r = radius_end_mm
+                                    .filter(|r2| r2.is_finite())
+                                    .map_or(*radius_mm, |r2| radius_mm.max(r2));
+                                let max_r = base.find_max_fillet_radius(&target_ids, probe_max_r);
                                 let hint = max_r
                                     .map(|rm| {
                                         format!(
@@ -1990,7 +2142,7 @@ impl EvalState {
                                     101,
                                     "eval::fillet",
                                     crate::failure::FitMeasure::Radius,
-                                    *radius_mm,
+                                    probe_max_r,
                                     max_r,
                                     target_ids.first().copied(),
                                 );
@@ -2000,7 +2152,7 @@ impl EvalState {
                                         DiagCode::Kernel,
                                         format!(
                                             "Verrundung R={:.2} mm ergab ungültige B-Rep-Topologie (atomarer Rollback){hint}",
-                                            *radius_mm
+                                            probe_max_r
                                         ),
                                     )
                                     .with_failure_report(fail_rep),
@@ -2012,7 +2164,10 @@ impl EvalState {
                             }
                         }
                         Err(e) => {
-                            let max_r = base.find_max_fillet_radius(&target_ids, *radius_mm);
+                            let probe_max_r = radius_end_mm
+                                .filter(|r2| r2.is_finite())
+                                .map_or(*radius_mm, |r2| radius_mm.max(r2));
+                            let max_r = base.find_max_fillet_radius(&target_ids, probe_max_r);
                             let hint = max_r
                                 .map(|rm| {
                                     format!(
@@ -2400,8 +2555,11 @@ impl EvalState {
                                 || (base_mp.volume_mm3 > 0.0
                                     && q.volume_after_mm3 >= base_mp.volume_mm3 * 1.05);
                             if invalid_shell {
-                                let max_w =
-                                    base.find_max_shell_thickness(&target_ids, *thickness_mm);
+                                let probe_max_t = resolved_overrides.iter().fold(
+                                    *thickness_mm,
+                                    |acc, &(_, t)| if t.is_finite() { acc.max(t) } else { acc },
+                                );
+                                let max_w = base.find_max_shell_thickness(&target_ids, probe_max_t);
                                 let hint = max_w
                                     .map(|wm| {
                                         format!(" — maximal mögliche Wandstärke: ~{wm:.2} mm")
@@ -2412,7 +2570,7 @@ impl EvalState {
                                     201,
                                     "eval::shell",
                                     crate::failure::FitMeasure::WallThickness,
-                                    *thickness_mm,
+                                    probe_max_t,
                                     max_w,
                                     target_ids.first().copied(),
                                 );
@@ -2422,7 +2580,7 @@ impl EvalState {
                                         DiagCode::Kernel,
                                         format!(
                                             "Wandstärke (Shell t={:.2} mm) ergab ungültige oder selbstüberschneidende Topologie (atomarer Rollback auf Ausgangskörper){hint}",
-                                            *thickness_mm
+                                            probe_max_t
                                         ),
                                     )
                                     .with_failure_report(fail_rep),
@@ -2434,7 +2592,17 @@ impl EvalState {
                             }
                         }
                         Err(e) => {
-                            let max_w = base.find_max_shell_thickness(&target_ids, *thickness_mm);
+                            let probe_max_t =
+                                resolved_overrides
+                                    .iter()
+                                    .fold(*thickness_mm, |acc, &(_, t)| {
+                                        if t.is_finite() {
+                                            acc.max(t)
+                                        } else {
+                                            acc
+                                        }
+                                    });
+                            let max_w = base.find_max_shell_thickness(&target_ids, probe_max_t);
                             let hint = max_w
                                 .map(|wm| format!(" — maximal mögliche Wandstärke: ~{wm:.2} mm"))
                                 .unwrap_or_default();

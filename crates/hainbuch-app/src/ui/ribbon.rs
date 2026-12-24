@@ -1974,6 +1974,7 @@ pub fn draw_command_ribbon(
                                         ctrl.doc.material = mat;
                                         ctrl.mass_grams = (ctrl.mass_props.volume_mm3 / 1000.0)
                                             * ctrl.doc.material.density_g_cm3();
+                                        ctrl.refresh_provenance_hashes_after_visual_edit();
                                         ctrl.dirty = true;
                                         action = RibbonAction::MaterialChanged;
                                     }

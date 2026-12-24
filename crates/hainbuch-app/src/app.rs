@@ -1111,6 +1111,19 @@ impl HainbuchCadApp {
                 rp.visible = vis;
             }
         }
+        self.ctrl.refresh_provenance_hashes_after_visual_edit();
+    }
+
+    /// Cancels and clears any active pending feature command (stopping its background preview
+    /// worker and wiping leaked On-Canvas gizmo inline-edit state).
+    fn cancel_pending_cmd(&mut self, ctx: &egui::Context) {
+        if let Some(mut cmd) = self.pending_cmd.take() {
+            cmd.cancel_preview();
+            for gizmo_kind in 0u8..8u8 {
+                let gizmo_id = format!("cad_active_gizmo_v4_{gizmo_kind}_{}", cmd.name);
+                crate::viewport::gizmos::clear_drag_gizmo_inline_state(ctx, &gizmo_id);
+            }
+        }
     }
 
     fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
@@ -2663,7 +2676,36 @@ impl HainbuchCadApp {
                         .save_file(),
                 ) {
                     match solid.export_step(&p) {
-                        Ok(()) => self.status_toast = format!("STEP exportiert: {}", p.display()),
+                        Ok(()) => {
+                            let mp = solid.mass_properties();
+                            let gvp_note = std::fs::read_to_string(&p)
+                                .map_err(|e| e.to_string())
+                                .and_then(|raw| {
+                                    hainbuch_core::step_validation::inject_step_validation_properties(
+                                        &raw,
+                                        mp.volume_mm3,
+                                        mp.surface_area_mm2,
+                                        mp.center_of_mass,
+                                    )
+                                })
+                                .and_then(|with_gvp| {
+                                    std::fs::write(&p, with_gvp).map_err(|e| e.to_string())
+                                });
+                            match gvp_note {
+                                Ok(()) => {
+                                    self.status_toast = format!(
+                                        "STEP inkl. CAx-IF GVP exportiert: {}",
+                                        p.display()
+                                    );
+                                }
+                                Err(gvp_err) => {
+                                    self.status_toast = format!(
+                                        "STEP exportiert (CAx-IF GVP Hinweis: {gvp_err}): {}",
+                                        p.display()
+                                    );
+                                }
+                            }
+                        }
                         Err(e) => self.status_toast = format!("STEP-Export fehlgeschlagen: {e}"),
                     }
                 }
@@ -3055,16 +3097,20 @@ impl HainbuchCadApp {
             RibbonAction::Undo => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                     self.undo_active_sketch();
-                } else if self.ctrl.undo_step() {
-                    self.featureworks_report = None;
-                    self.sync_pmi_from_part_to_drawing();
-                    self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                } else {
+                    self.cancel_pending_cmd(ctx);
+                    if self.ctrl.undo_step() {
+                        self.featureworks_report = None;
+                        self.sync_pmi_from_part_to_drawing();
+                        self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                    }
                 }
             }
             RibbonAction::UndoSteps(n) => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                     self.undo_active_sketch_steps(n);
                 } else {
+                    self.cancel_pending_cmd(ctx);
                     let done = self.ctrl.undo_steps(n);
                     if done > 0 {
                         self.featureworks_report = None;
@@ -3076,13 +3122,17 @@ impl HainbuchCadApp {
             RibbonAction::Redo => {
                 if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                     self.redo_active_sketch();
-                } else if self.ctrl.redo_step() {
-                    self.featureworks_report = None;
-                    self.sync_pmi_from_part_to_drawing();
-                    self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+                } else {
+                    self.cancel_pending_cmd(ctx);
+                    if self.ctrl.redo_step() {
+                        self.featureworks_report = None;
+                        self.sync_pmi_from_part_to_drawing();
+                        self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+                    }
                 }
             }
             RibbonAction::Rebuild => {
+                self.cancel_pending_cmd(ctx);
                 self.ctrl.rebuild();
                 self.featureworks_report = None;
                 self.status_toast = format!("Neu aufgebaut in {:.1} ms", self.ctrl.rebuild_ms);
@@ -4532,30 +4582,42 @@ impl HainbuchCadApp {
                         FeatureKind::ExtrudeBoss {
                             sketch_id,
                             depth_mm,
+                            symmetric,
                             reverse,
                             ..
                         }
                         | FeatureKind::ExtrudeCut {
                             sketch_id,
                             depth_mm,
+                            symmetric,
                             reverse,
                             ..
                         } => {
                             let f = self.resolve_sketch_plane_frame(*sketch_id);
                             let sign = if *reverse { -1.0 } else { 1.0 };
+                            let axis_world = Vec3::new(
+                                (f.normal[0] * sign) as f32,
+                                (f.normal[1] * sign) as f32,
+                                (f.normal[2] * sign) as f32,
+                            )
+                            .normalize_or_zero();
+                            let origin = Vec3::new(
+                                f.origin[0] as f32,
+                                f.origin[1] as f32,
+                                f.origin[2] as f32,
+                            );
+                            // For symmetric extrusions, seat the base on the lower cap (-depth/2)
+                            // so `base_world + axis_world * depth_mm` sits flush on the upper cap (+depth/2)!
+                            let base_world = if *symmetric {
+                                origin - axis_world * ((*depth_mm * 0.5) as f32)
+                            } else {
+                                origin
+                            };
                             Some((
                                 0u8,
                                 DragGizmoSpec {
-                                    base_world: Vec3::new(
-                                        f.origin[0] as f32,
-                                        f.origin[1] as f32,
-                                        f.origin[2] as f32,
-                                    ),
-                                    axis_world: Vec3::new(
-                                        (f.normal[0] * sign) as f32,
-                                        (f.normal[1] * sign) as f32,
-                                        (f.normal[2] * sign) as f32,
-                                    ),
+                                    base_world,
+                                    axis_world,
                                     value_mm: *depth_mm,
                                     label: format!("Tiefe: {}", gizmo_unit.format_length(*depth_mm)),
                                     color: if cmd.cmd_type.is_subtractive() {
@@ -4771,7 +4833,11 @@ impl HainbuchCadApp {
                     && self.section.plane1.enabled
                     && !picking_plane_mode
                 {
-                    let n = self.section.plane1.axis.normal(self.section.plane1.flip);
+                    // SectionPlane always satisfies `u · p = offset_mm` along the unflipped axis `u`,
+                    // so projecting `mc` orthogonal to `u` seats `base_world + u * offset_mm`
+                    // directly on the live cutting plane and keeps drag direction consistent even when `flip == true`.
+                    let u_arr = self.section.plane1.axis.normal(false);
+                    let u_vec = Vec3::new(u_arr[0] as f32, u_arr[1] as f32, u_arr[2] as f32);
                     let mc = Vec3::new(
                         ((self.ctrl.mass_props.bbox_min[0] + self.ctrl.mass_props.bbox_max[0]) * 0.5)
                             as f32,
@@ -4780,11 +4846,12 @@ impl HainbuchCadApp {
                         ((self.ctrl.mass_props.bbox_min[2] + self.ctrl.mass_props.bbox_max[2]) * 0.5)
                             as f32,
                     );
+                    let plane_base = mc - u_vec * mc.dot(u_vec);
                     Some((
                         2u8,
                         DragGizmoSpec {
-                            base_world: mc,
-                            axis_world: Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32),
+                            base_world: plane_base,
+                            axis_world: u_vec,
                             value_mm: self.section.plane1.offset_mm as f64,
                             label: format!(
                                 "Schnitt: {}",
@@ -4807,11 +4874,13 @@ impl HainbuchCadApp {
                     );
                     if let Some(edit) = draw_drag_gizmo(ui, rect, view_proj, &spec, &gizmo_id) {
                         let delta_mm = edit.delta_mm;
-                        let snap_or_exact = |val: f64, step: f64| -> f64 {
+                        // Preserve exact snap granularity from `draw_drag_gizmo` (Alt=0.1mm, Default=1mm,
+                        // Shift=5mm) and exact typed values without coercing back to a coarse 0.5mm grid.
+                        let clean_val = |val: f64| -> f64 {
                             if edit.exact_typed {
                                 val
                             } else {
-                                (val / step).round() * step
+                                (val * 1000.0).round() / 1000.0
                             }
                         };
                         match gizmo_kind {
@@ -4820,8 +4889,8 @@ impl HainbuchCadApp {
                                     match &mut cmd.kind {
                                         FeatureKind::ExtrudeBoss { depth_mm, .. }
                                         | FeatureKind::ExtrudeCut { depth_mm, .. } => {
-                                            *depth_mm = snap_or_exact(*depth_mm + delta_mm, 0.5)
-                                                .clamp(0.5, 2000.0);
+                                            *depth_mm =
+                                                clean_val(*depth_mm + delta_mm).clamp(0.1, 2000.0);
                                             cmd.preview_dirty = true;
                                         }
                                         _ => {}
@@ -4836,16 +4905,14 @@ impl HainbuchCadApp {
                                     {
                                         match definition {
                                             Some(RefPlaneDef::OffsetAngle { offset_mm, .. }) => {
-                                                *offset_mm =
-                                                    snap_or_exact(*offset_mm + delta_mm, 0.5)
-                                                        .clamp(-2000.0, 2000.0);
+                                                *offset_mm = clean_val(*offset_mm + delta_mm)
+                                                    .clamp(-2000.0, 2000.0);
                                                 plane.offset_mm = *offset_mm;
                                                 cmd.preview_dirty = true;
                                             }
                                             Some(RefPlaneDef::ParallelToFace { offset_mm, .. }) => {
-                                                *offset_mm =
-                                                    snap_or_exact(*offset_mm + delta_mm, 0.5)
-                                                        .clamp(-2000.0, 2000.0);
+                                                *offset_mm = clean_val(*offset_mm + delta_mm)
+                                                    .clamp(-2000.0, 2000.0);
                                                 cmd.preview_dirty = true;
                                             }
                                             _ => {}
@@ -4861,7 +4928,8 @@ impl HainbuchCadApp {
                             3 => {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::MoveFace { offset_mm, .. } = &mut cmd.kind {
-                                        *offset_mm = (*offset_mm + delta_mm).clamp(-500.0, 500.0);
+                                        *offset_mm =
+                                            clean_val(*offset_mm + delta_mm).clamp(-500.0, 500.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4869,8 +4937,8 @@ impl HainbuchCadApp {
                             4 => {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::Fillet { radius_mm, .. } = &mut cmd.kind {
-                                        *radius_mm = snap_or_exact(*radius_mm + delta_mm, 0.1)
-                                            .clamp(0.01, 250.0);
+                                        *radius_mm =
+                                            clean_val(*radius_mm + delta_mm).clamp(0.01, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4879,8 +4947,8 @@ impl HainbuchCadApp {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::Chamfer { distance_mm, .. } = &mut cmd.kind
                                     {
-                                        *distance_mm = snap_or_exact(*distance_mm + delta_mm, 0.1)
-                                            .clamp(0.01, 250.0);
+                                        *distance_mm =
+                                            clean_val(*distance_mm + delta_mm).clamp(0.01, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4890,8 +4958,8 @@ impl HainbuchCadApp {
                                     if let FeatureKind::AsymmetricChamfer { dist1_mm, .. } =
                                         &mut cmd.kind
                                     {
-                                        *dist1_mm = snap_or_exact(*dist1_mm + delta_mm, 0.1)
-                                            .clamp(0.01, 250.0);
+                                        *dist1_mm =
+                                            clean_val(*dist1_mm + delta_mm).clamp(0.01, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -4900,8 +4968,7 @@ impl HainbuchCadApp {
                                 if let Some(ref mut cmd) = self.pending_cmd {
                                     if let FeatureKind::Shell { thickness_mm, .. } = &mut cmd.kind {
                                         *thickness_mm =
-                                            snap_or_exact(*thickness_mm + delta_mm, 0.1)
-                                                .clamp(0.05, 250.0);
+                                            clean_val(*thickness_mm + delta_mm).clamp(0.05, 250.0);
                                         cmd.preview_dirty = true;
                                     }
                                 }
@@ -5162,10 +5229,12 @@ impl HainbuchCadApp {
                                 fit,
                                 provenance,
                             };
-                            match self.ctrl.apply_domain_command(
-                                &cmd,
-                                &hainbuch_core::command_engine::CommandExecutionOptions::default(),
-                            ) {
+                            let repair_opts =
+                                hainbuch_core::command_engine::CommandExecutionOptions {
+                                    deflection_mm: self.ctrl.mesh_quality_preset.deflection_mm(),
+                                    ..Default::default()
+                                };
+                            match self.ctrl.apply_domain_command(&cmd, &repair_opts) {
                                 Ok(receipt) => {
                                     let badge = match receipt.repair_verification {
                                         Some(hainbuch_core::failure::RepairVerificationStatus::GeometricallyVerified { .. }) => {
@@ -5188,6 +5257,8 @@ impl HainbuchCadApp {
                                 &fit,
                             ) {
                                 Ok(summary) => {
+                                    cmd.preview_failure_report = None;
+                                    cmd.preview_error = None;
                                     cmd.preview_dirty = true;
                                     self.status_toast = format!("Vorschau angepasst: {summary}");
                                 }
@@ -6603,6 +6674,7 @@ impl HainbuchCadApp {
         let mut do_save = false;
         let mut do_delete = false;
         let mut do_esc = false;
+        let mut do_rebuild_shortcut = false;
         let mut do_pivot = false;
         let mut do_toggle_plane_filter = false;
         let mut do_prev_view = false;
@@ -6670,7 +6742,7 @@ impl HainbuchCadApp {
                 do_esc = true;
             }
             if i.modifiers.command && i.key_pressed(egui::Key::B) {
-                self.ctrl.rebuild();
+                do_rebuild_shortcut = true;
             }
             if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                 if i.modifiers.shift {
@@ -6722,7 +6794,7 @@ impl HainbuchCadApp {
                 self.banner_hover_plane = None;
                 self.status_toast = "Skizzen-Ebenenauswahl abgebrochen".into();
             } else if self.pending_cmd.is_some() {
-                self.pending_cmd = None;
+                self.cancel_pending_cmd(ctx);
                 self.status_toast = "Befehl abgebrochen".into();
             } else {
                 self.tool = ViewportTool::Select;
@@ -6731,22 +6803,32 @@ impl HainbuchCadApp {
                 self.selected_plane = None;
             }
         }
+        if do_rebuild_shortcut {
+            self.cancel_pending_cmd(ctx);
+            self.ctrl.rebuild();
+        }
         if do_undo {
             if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                 self.undo_active_sketch();
-            } else if self.ctrl.undo_step() {
-                self.featureworks_report = None;
-                self.sync_pmi_from_part_to_drawing();
-                self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+            } else {
+                self.cancel_pending_cmd(ctx);
+                if self.ctrl.undo_step() {
+                    self.featureworks_report = None;
+                    self.sync_pmi_from_part_to_drawing();
+                    self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                }
             }
         }
         if do_redo {
             if self.center_mode == CenterMode::Sketch2D && self.active_sketch_id.is_some() {
                 self.redo_active_sketch();
-            } else if self.ctrl.redo_step() {
-                self.featureworks_report = None;
-                self.sync_pmi_from_part_to_drawing();
-                self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+            } else {
+                self.cancel_pending_cmd(ctx);
+                if self.ctrl.redo_step() {
+                    self.featureworks_report = None;
+                    self.sync_pmi_from_part_to_drawing();
+                    self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+                }
             }
         }
         if do_save {
@@ -7332,6 +7414,7 @@ impl eframe::App for HainbuchCadApp {
                         self.ctrl.doc.material = mat;
                         self.ctrl.mass_grams = (self.ctrl.mass_props.volume_mm3 / 1000.0)
                             * self.ctrl.doc.material.density_g_cm3();
+                        self.ctrl.refresh_provenance_hashes_after_visual_edit();
                         self.ctrl.dirty = true;
                         self.workspaces.optimize.force_resync();
                     }

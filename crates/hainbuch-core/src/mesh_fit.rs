@@ -570,15 +570,31 @@ pub fn reconstruct_analytical_solid_from_mesh(
             .map(|e| e.z_max)
             .fold(f64::NEG_INFINITY, f64::max);
         for c in &int_cyls {
-            // Only pad bore ends that lie on the outer axial caps of the enclosing external cylinder(s)
-            // so through-bores cut cleanly without coplanar slivers while blind holes / counterbore
-            // shoulders are NEVER over-cut by 0.05 mm!
-            let pad_lo = if (c.z_min - ext_z_min).abs() <= 0.15 {
+            // Only pad bore ends that actually lie flush (<= 0.02 mm) on the outer axial caps of
+            // the locally enclosing external cylinder(s) (radius > bore radius, overlapping axially),
+            // so stepped flange through-bores cut cleanly without coplanar slivers while thin
+            // blind-hole floors (e.g. 0.04 mm) or counterbore shoulders are NEVER punctured!
+            let mut local_z_min = f64::INFINITY;
+            let mut local_z_max = f64::NEG_INFINITY;
+            for e in &ext_cyls {
+                if e.radius > c.radius + 1e-4
+                    && e.z_max >= c.z_min - 0.02
+                    && e.z_min <= c.z_max + 0.02
+                {
+                    local_z_min = local_z_min.min(e.z_min);
+                    local_z_max = local_z_max.max(e.z_max);
+                }
+            }
+            if !local_z_min.is_finite() {
+                local_z_min = ext_z_min;
+                local_z_max = ext_z_max;
+            }
+            let pad_lo = if (c.z_min - local_z_min).abs() <= 0.02 {
                 0.05
             } else {
                 0.0
             };
-            let pad_hi = if (c.z_max - ext_z_max).abs() <= 0.15 {
+            let pad_hi = if (c.z_max - local_z_max).abs() <= 0.02 {
                 0.05
             } else {
                 0.0

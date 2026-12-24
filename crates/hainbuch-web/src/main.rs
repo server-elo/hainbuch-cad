@@ -2077,34 +2077,24 @@ fn handle_client_with_timeout_and_token(
             }
             match serde_json::from_slice::<ApiCommandRequest>(&body) {
                 Ok(req) => {
-                    let (seq, sec, mut doc_copy, mut cache) = {
-                        let mut guard = lock_state(&state);
-                        guard.request_seq += 1;
-                        let seq = guard.request_seq;
-                        let sec = guard.section;
-                        let doc_copy = guard.doc.clone();
-                        let cache = std::mem::take(&mut guard.cache);
-                        (seq, sec, doc_copy, cache)
-                    };
                     let opts = hainbuch_core::command_engine::CommandExecutionOptions {
                         dry_run: req.dry_run,
                         auto_rollback_on_error: req.auto_rollback_on_error,
                         deflection_mm: 0.18,
                     };
-                    match hainbuch_core::command_engine::execute_domain_command_with_cache(
-                        &mut doc_copy,
-                        &mut cache,
-                        &req.command,
-                        &opts,
-                    ) {
-                        Ok((receipt, rebuilt)) => {
-                            if receipt.dry_run {
-                                let mut guard = lock_state(&state);
-                                if guard.cache.is_empty() {
-                                    guard.cache = cache;
-                                }
+                    if req.dry_run {
+                        let mut doc_copy = lock_state(&state).doc.clone();
+                        let mut scratch_cache = RebuildCache::default();
+                        match hainbuch_core::command_engine::execute_domain_command_with_cache(
+                            &mut doc_copy,
+                            &mut scratch_cache,
+                            &req.command,
+                            &opts,
+                        ) {
+                            Ok((receipt, _)) => {
                                 let payload = serde_json::json!({
                                     "ok": true,
+                                    "stale": false,
                                     "receipt": receipt,
                                 });
                                 let json =
@@ -2117,51 +2107,101 @@ fn handle_client_with_timeout_and_token(
                                     cookie_extra,
                                     &json,
                                 );
-                            } else {
+                            }
+                            Err(cmd_err) => {
+                                json_error(
+                                    &mut stream,
+                                    co,
+                                    "400 Bad Request",
+                                    "command_error",
+                                    &cmd_err.to_string(),
+                                );
+                            }
+                        }
+                    } else {
+                        let (seq, sec, sec_seq, mut doc_copy, mut cache) = {
+                            let mut guard = lock_state(&state);
+                            guard.request_seq += 1;
+                            let seq = guard.request_seq;
+                            let sec = guard.section;
+                            let sec_seq = guard.section_seq;
+                            let doc_copy = guard.doc.clone();
+                            let cache = std::mem::take(&mut guard.cache);
+                            (seq, sec, sec_seq, doc_copy, cache)
+                        };
+                        match hainbuch_core::command_engine::execute_domain_command_with_cache(
+                            &mut doc_copy,
+                            &mut cache,
+                            &req.command,
+                            &opts,
+                        ) {
+                            Ok((mut receipt, rebuilt)) => {
                                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-                                let state_val: serde_json::Value = {
+                                let (stale, state_val): (bool, serde_json::Value) = {
                                     let mut guard = lock_state(&state);
-                                    if seq > guard.doc_revision {
+                                    let is_stale = seq <= guard.doc_revision;
+                                    if !is_stale {
                                         guard.doc_revision = seq;
                                         guard.doc = doc_copy;
+                                        if guard.section_seq == sec_seq {
+                                            guard.section_mesh = sec_mesh;
+                                        } else {
+                                            guard.section_mesh = compute_section_mesh(
+                                                rebuilt.solid.as_ref(),
+                                                guard.section,
+                                            );
+                                        }
                                         guard.last_build = rebuilt;
                                         guard.cache = cache;
-                                        guard.section_mesh = sec_mesh;
                                         guard.last_drawing = None;
                                         guard.last_cam = None;
+                                    } else {
+                                        receipt.committed = false;
+                                        if guard.cache.is_empty() {
+                                            guard.cache = cache;
+                                        }
                                     }
-                                    serde_json::from_slice(&serialize_state(&guard))
-                                        .unwrap_or_default()
+                                    (
+                                        is_stale,
+                                        serde_json::from_slice(&serialize_state(&guard))
+                                            .unwrap_or_default(),
+                                    )
                                 };
                                 let payload = serde_json::json!({
-                                    "ok": true,
+                                    "ok": !stale,
+                                    "stale": stale,
                                     "receipt": receipt,
                                     "state": state_val,
                                 });
                                 let json =
                                     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                                let extra_hdr = if stale {
+                                    format!("{cookie_extra}X-Hainbuch-Stale: 1\r\n")
+                                } else {
+                                    cookie_extra.to_string()
+                                };
                                 send_response(
                                     &mut stream,
                                     co,
                                     "200 OK",
                                     "application/json",
-                                    cookie_extra,
+                                    &extra_hdr,
                                     &json,
                                 );
                             }
-                        }
-                        Err(cmd_err) => {
-                            let mut guard = lock_state(&state);
-                            if guard.cache.is_empty() {
-                                guard.cache = cache;
+                            Err(cmd_err) => {
+                                let mut guard = lock_state(&state);
+                                if guard.cache.is_empty() {
+                                    guard.cache = cache;
+                                }
+                                json_error(
+                                    &mut stream,
+                                    co,
+                                    "400 Bad Request",
+                                    "command_error",
+                                    &cmd_err.to_string(),
+                                );
                             }
-                            json_error(
-                                &mut stream,
-                                co,
-                                "400 Bad Request",
-                                "command_error",
-                                &cmd_err.to_string(),
-                            );
                         }
                     }
                 }

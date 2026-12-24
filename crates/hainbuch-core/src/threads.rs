@@ -2642,7 +2642,9 @@ impl Iso965ToleranceClass {
     fn valid_grades(pg: u8, cg: u8, pos: Iso965Position) -> bool {
         match pos.side() {
             ThreadSide::Internal => (4..=8).contains(&pg) && (4..=8).contains(&cg),
-            ThreadSide::External => (3..=9).contains(&pg) && (4..=8).contains(&cg),
+            // ISO 965-1 Table 2 defines ONLY crest grades 4, 6, 8 for external major diameter Td
+            // (grades 5 and 7 do NOT exist for external crest tolerances).
+            ThreadSide::External => (3..=9).contains(&pg) && matches!(cg, 4 | 6 | 8),
         }
     }
 
@@ -2664,6 +2666,9 @@ pub struct Iso965ThreadLimits {
     pub pitch_mm: f64,
     pub side: ThreadSide,
     pub tolerance_class: String,
+    /// `true` for left-hand threads (`-LH` / `LH`), `false` for standard right-hand (`RH`).
+    #[serde(default)]
+    pub left_hand: bool,
     /// Fundamental deviation `EI` (>= 0 internal) or `es` (<= 0 external) in micrometres.
     pub fundamental_deviation_um: f64,
     /// Pitch diameter tolerance `TD2` (internal) or `Td2` (external) in micrometres.
@@ -2916,6 +2921,7 @@ pub fn compute_iso965_thread_limits(
         pitch_mm,
         side: class.position.side(),
         tolerance_class: class_code,
+        left_hand: false,
         fundamental_deviation_um: dev_um,
         pitch_tolerance_um: pitch_tol_um,
         crest_tolerance_um: crest_tol_um,
@@ -2951,10 +2957,19 @@ pub fn parse_iso965_thread_limits(designation: &str) -> Result<Iso965ThreadLimit
     if hyphen_parts.is_empty() {
         return Err(format!("Ungueltige Gewindebezeichnung '{raw}'"));
     }
+    let mut left_hand = false;
+    let mut saw_lh = false;
+    let mut saw_rh = false;
     for (idx, seg) in hyphen_parts.iter().enumerate() {
         if idx == 0 {
             for w in seg.split_whitespace() {
-                if w.eq_ignore_ascii_case("LH") || w.eq_ignore_ascii_case("RH") {
+                if w.eq_ignore_ascii_case("LH") {
+                    saw_lh = true;
+                    left_hand = true;
+                    continue;
+                }
+                if w.eq_ignore_ascii_case("RH") {
+                    saw_rh = true;
                     continue;
                 }
                 if class_opt.is_none()
@@ -2968,7 +2983,13 @@ pub fn parse_iso965_thread_limits(designation: &str) -> Result<Iso965ThreadLimit
             }
         } else {
             for w in seg.split_whitespace() {
-                if w.eq_ignore_ascii_case("LH") || w.eq_ignore_ascii_case("RH") {
+                if w.eq_ignore_ascii_case("LH") {
+                    saw_lh = true;
+                    left_hand = true;
+                    continue;
+                }
+                if w.eq_ignore_ascii_case("RH") {
+                    saw_rh = true;
                     continue;
                 }
                 if class_opt.is_none() {
@@ -2978,6 +2999,11 @@ pub fn parse_iso965_thread_limits(designation: &str) -> Result<Iso965ThreadLimit
                 }
             }
         }
+    }
+    if saw_lh && saw_rh {
+        return Err(format!(
+            "Widerspruechliche Gangrichtung (LH und RH gleichzeitig) in '{raw}'"
+        ));
     }
     let base_part = base_tokens.concat();
     let class = class_opt.ok_or_else(|| {
@@ -3004,7 +3030,12 @@ pub fn parse_iso965_thread_limits(designation: &str) -> Result<Iso965ThreadLimit
         (spec.nominal_dia_mm, spec.pitch_mm)
     };
 
-    compute_iso965_thread_limits(d_mm, p_mm, class)
+    let mut limits = compute_iso965_thread_limits(d_mm, p_mm, class)?;
+    limits.left_hand = left_hand;
+    if left_hand {
+        limits.designation.push_str("-LH");
+    }
+    Ok(limits)
 }
 
 /// Checks mechanical fit & flank clearance between a mating external and internal ISO 965-1 thread
@@ -3023,6 +3054,15 @@ pub fn check_iso965_thread_fit(
     if int.side != ThreadSide::Internal {
         return Err(format!(
             "Zweiter Operand '{internal_designation}' ist kein Innengewinde (Grossbuchstaben G/H)"
+        ));
+    }
+    if ext.left_hand != int.left_hand {
+        return Err(format!(
+            "Gewindepaarung inkompatibel (gegenlaeufige Gangrichtung): {} ({}) vs {} ({})",
+            ext.designation,
+            if ext.left_hand { "LH" } else { "RH" },
+            int.designation,
+            if int.left_hand { "LH" } else { "RH" }
         ));
     }
     if (ext.nominal_dia_mm - int.nominal_dia_mm).abs() > 1e-4

@@ -31,6 +31,7 @@ pub struct PreviewJobResult {
     pub generation: u64,
     pub mesh: Option<Arc<RenderMesh>>,
     pub error: Option<String>,
+    pub warning: Option<String>,
     pub failure_report: Option<GeometryFailureReport>,
     pub heal_report: Option<DeepHealReport>,
     pub elapsed_ms: f64,
@@ -136,6 +137,9 @@ impl AsyncPreviewWorker {
 
     /// Returns `true` while a preview job is queued or actively running on the worker thread.
     pub fn is_busy(&self) -> bool {
+        if self.handle.is_none() {
+            return false;
+        }
         let queued = self
             .mailbox
             .pending
@@ -239,26 +243,29 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
             .find(|d| d.feature_id == fid && d.severity != hainbuch_core::eval::Severity::Error);
 
         let mesh_opt = (!out.mesh.positions.is_empty()).then(|| Arc::new(out.mesh));
-        let (mesh, error, failure_report) = if let Some(diag) = err_diag {
+        let (mesh, error, warning, failure_report) = if let Some(diag) = err_diag {
             (
                 None,
                 Some(diag.message.clone()),
+                None,
                 diag.failure_report.clone(),
             )
         } else if let Some(wdiag) = warn_diag {
             (
                 mesh_opt,
+                None,
                 Some(wdiag.message.clone()),
                 wdiag.failure_report.clone(),
             )
         } else {
-            (mesh_opt, None, None)
+            (mesh_opt, None, None, None)
         };
 
         let result = PreviewJobResult {
             generation: job.generation,
             mesh,
             error,
+            warning,
             failure_report,
             heal_report: out.last_heal_report,
             elapsed_ms,

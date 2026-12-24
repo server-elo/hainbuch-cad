@@ -5,7 +5,6 @@
 //! enforces identical input validation, DAG dependency checks, deterministic execution, dry-run
 //! evaluation, atomic rollback on error, and cryptographic provenance hashes.
 
-use crate::dag::DependencyGraph;
 use crate::document::PartDocument;
 use crate::eval::{RebuildCache, RebuildOutput, Severity};
 use crate::evidence::ContentHash;
@@ -143,20 +142,25 @@ fn validate_identifier(name: &str, label: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Applies a single `DomainCommand` to `doc` and returns `(summary, did_non_repair_mutation)`.
+///
+/// `repair_anchor_hash` is `Some(&before_doc_hash)` only before any non-repair command mutates
+/// `doc` inside a `Batch`; once any non-repair mutation occurs, subsequent repairs MUST match the
+/// live `ContentHash::from_json(doc)` so stale provenance cannot silently mutate a changed model.
 fn apply_single_command(
     doc: &mut PartDocument,
     cmd: &DomainCommand,
-    tx_base_doc_hash: &ContentHash,
-) -> Result<String, CommandError> {
+    repair_anchor_hash: Option<&ContentHash>,
+) -> Result<(String, bool), CommandError> {
     match cmd {
         DomainCommand::SetPartName { name } => {
             validate_identifier(name, "Bauteilname")?;
             doc.name = name.trim().to_string();
-            Ok(format!("Bauteil umbenannt in '{}'", doc.name))
+            Ok((format!("Bauteil umbenannt in '{}'", doc.name), true))
         }
         DomainCommand::SetMaterial { material } => {
             doc.material = *material;
-            Ok(format!("Werkstoff gesetzt auf {:?}", material))
+            Ok((format!("Werkstoff gesetzt auf {:?}", material), true))
         }
         DomainCommand::SetGlobalParameter {
             name,
@@ -200,7 +204,7 @@ fn apply_single_command(
                     )));
                 }
             }
-            Ok(format!("Parameter '{}' = {}", name.trim(), expr_trim))
+            Ok((format!("Parameter '{}' = {}", name.trim(), expr_trim), true))
         }
         DomainCommand::RenameFeature {
             feature_id,
@@ -213,9 +217,9 @@ fn apply_single_command(
                 .find(|f| f.id == *feature_id)
                 .ok_or(CommandError::FeatureNotFound(*feature_id))?;
             node.name = new_name.trim().to_string();
-            Ok(format!(
-                "Feature #{feature_id} umbenannt in '{}'",
-                node.name
+            Ok((
+                format!("Feature #{feature_id} umbenannt in '{}'", node.name),
+                true,
             ))
         }
         DomainCommand::SetFeatureSuppressed {
@@ -225,35 +229,18 @@ fn apply_single_command(
             if !doc.features.iter().any(|f| f.id == *feature_id) {
                 return Err(CommandError::FeatureNotFound(*feature_id));
             }
-            if *suppressed {
-                let cascade = DependencyGraph::suppression_cascade(&doc.features, *feature_id);
-                for f in &mut doc.features {
-                    if f.id == *feature_id || cascade.contains(&f.id) {
-                        f.suppressed = true;
-                    }
-                }
-                Ok(format!(
+            let cascade = doc
+                .set_feature_suppressed_checked(*feature_id, *suppressed)
+                .map_err(CommandError::DagViolation)?;
+            let summary = if *suppressed {
+                format!(
                     "Feature #{feature_id} (+ {} abhaengige Features) unterdrueckt",
                     cascade.len()
-                ))
+                )
             } else {
-                let dag = DependencyGraph::build(&doc.features);
-                let ancestors = dag.ancestors_of(*feature_id);
-                let suppressed_parent = doc
-                    .features
-                    .iter()
-                    .find(|f| ancestors.contains(&f.id) && f.suppressed);
-                if let Some(p) = suppressed_parent {
-                    return Err(CommandError::DagViolation(format!(
-                        "Feature #{feature_id} kann nicht aktiviert werden solange Eltern-Feature #{} ('{}') unterdrueckt ist",
-                        p.id, p.name
-                    )));
-                }
-                if let Some(f) = doc.features.iter_mut().find(|f| f.id == *feature_id) {
-                    f.suppressed = false;
-                }
-                Ok(format!("Feature #{feature_id} aktiviert"))
-            }
+                format!("Feature #{feature_id} aktiviert")
+            };
+            Ok((summary, true))
         }
         DomainCommand::MoveFeature {
             feature_id,
@@ -262,17 +249,11 @@ fn apply_single_command(
             if !doc.features.iter().any(|f| f.id == *feature_id) {
                 return Err(CommandError::FeatureNotFound(*feature_id));
             }
-            DependencyGraph::can_move(&doc.features, *feature_id, *target_index)
+            doc.move_feature_checked(*feature_id, *target_index)
                 .map_err(CommandError::DagViolation)?;
-            let from_idx = doc
-                .features
-                .iter()
-                .position(|f| f.id == *feature_id)
-                .ok_or(CommandError::FeatureNotFound(*feature_id))?;
-            let node = doc.features.remove(from_idx);
-            doc.features.insert(*target_index, node);
-            Ok(format!(
-                "Feature #{feature_id} auf Position {target_index} verschoben"
+            Ok((
+                format!("Feature #{feature_id} auf Position {target_index} verschoben"),
+                true,
             ))
         }
         DomainCommand::DeleteFeature { feature_id } => {
@@ -281,7 +262,7 @@ fn apply_single_command(
             }
             doc.delete_feature_checked(*feature_id)
                 .map_err(CommandError::DagViolation)?;
-            Ok(format!("Feature #{feature_id} geloescht"))
+            Ok((format!("Feature #{feature_id} geloescht"), true))
         }
         DomainCommand::RepairFeatureGeometryFit {
             feature_id,
@@ -297,26 +278,38 @@ fn apply_single_command(
                         .into(),
                 ));
             };
-            doc.apply_verified_geometry_fit_repair_for_revision(
-                *feature_id,
-                fit,
-                prov,
-                tx_base_doc_hash,
-            )
-            .map_err(CommandError::InvalidInput)
+            let live_fallback = ContentHash::from_json(doc);
+            let check_hash = repair_anchor_hash.unwrap_or(&live_fallback);
+            let summary = doc
+                .apply_verified_geometry_fit_repair_for_revision(*feature_id, fit, prov, check_hash)
+                .map_err(CommandError::InvalidInput)?;
+            Ok((summary, false))
         }
         DomainCommand::Batch { commands } => {
             if commands.is_empty() {
                 return Err(CommandError::InvalidInput("Leerer Batch-Befehl".into()));
             }
             let mut summaries = Vec::with_capacity(commands.len());
+            let mut non_repair_mutated = false;
             for sub in commands {
-                summaries.push(apply_single_command(doc, sub, tx_base_doc_hash)?);
+                let anchor = if non_repair_mutated {
+                    None
+                } else {
+                    repair_anchor_hash
+                };
+                let (sub_summary, sub_non_repair) = apply_single_command(doc, sub, anchor)?;
+                if sub_non_repair {
+                    non_repair_mutated = true;
+                }
+                summaries.push(sub_summary);
             }
-            Ok(format!(
-                "Batch ({} Schritte): {}",
-                commands.len(),
-                summaries.join("; ")
+            Ok((
+                format!(
+                    "Batch ({} Schritte): {}",
+                    commands.len(),
+                    summaries.join("; ")
+                ),
+                non_repair_mutated,
             ))
         }
     }
@@ -338,52 +331,10 @@ pub fn execute_domain_command_with_cache(
     }
 
     let before_doc_hash = ContentHash::from_json(doc);
-    // Measure pre-edit error baseline on the caller's warm cache (O(1) ~10 us lookup on a warm
-    // hit, zero cold rebuild!) so users are NEVER locked out of fixing/deleting broken features
-    // on a part that already has pre-existing errors.
-    let prev_err_count = if opts.auto_rollback_on_error && !opts.dry_run {
-        doc.cached_error_count(cache, opts.deflection_mm)
-    } else {
-        0
-    };
+    // Validate & apply the command to `candidate` FIRST so invalid/rejected commands NEVER touch
+    // or warm the caller's `RebuildCache`!
     let mut candidate = doc.clone();
-
-    let summary = apply_single_command(&mut candidate, cmd, &before_doc_hash)?;
-
-    // FIX-11 Transactional cache isolation:
-    // - `dry_run`: ALWAYS evaluates on an isolated scratch cache -> ZERO caller cache mutations!
-    // - committed / failed: record existing chain hashes beforehand; if auto-rollback triggers,
-    //   evict every entry added during the failed candidate rebuild so caller cache stays pure.
-    let (build, pre_cache_hashes) = if opts.dry_run {
-        let mut scratch_cache = RebuildCache::default();
-        (
-            candidate.rebuild_incremental(&mut scratch_cache, opts.deflection_mm),
-            None,
-        )
-    } else {
-        let existing: std::collections::HashSet<u64> = cache.chain_hashes.iter().copied().collect();
-        (
-            candidate.rebuild_incremental(cache, opts.deflection_mm),
-            Some(existing),
-        )
-    };
-
-    let errors: Vec<String> = build
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .map(|d| format!("[{:?}] {}", d.code, d.message))
-        .collect();
-    let warning_count = build
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .count();
-    let diagnostics: Vec<String> = build
-        .diagnostics
-        .iter()
-        .map(|d| format!("[{:?}/{:?}] {}", d.severity, d.code, d.message))
-        .collect();
+    let (summary, _) = apply_single_command(&mut candidate, cmd, Some(&before_doc_hash))?;
 
     // Collect any feature IDs explicitly targeted by RepairFeatureGeometryFit (incl. inside Batch)
     // so transactional repair verification guarantees EVERY target feature rebuilds cleanly under
@@ -415,20 +366,54 @@ pub fn execute_domain_command_with_cache(
     let mut repair_targets = Vec::new();
     collect_repair_targets(cmd, &mut repair_targets);
 
-    // Baseline non-target error features for strict downstream regression checks when repairing
-    let baseline_error_features: std::collections::HashSet<FeatureId> = if repair_targets.is_empty()
-    {
-        std::collections::HashSet::new()
+    // Measure pre-edit error baseline on the caller's warm cache (O(1) ~10 us lookup on a warm
+    // hit, zero redundant cold rebuild!) when rollback or repair downstream checks need it.
+    let (prev_err_count, prev_error_features) =
+        if !repair_targets.is_empty() || (opts.auto_rollback_on_error && !opts.dry_run) {
+            let err_fids = doc.cached_error_features(cache, opts.deflection_mm);
+            let err_cnt = doc.cached_error_count(cache, opts.deflection_mm);
+            (err_cnt, err_fids)
+        } else {
+            (0, std::collections::HashSet::new())
+        };
+
+    // Transactional cache isolation:
+    // - `dry_run`: ALWAYS evaluates on an isolated scratch cache -> ZERO caller cache mutations!
+    // - `auto_rollback_on_error`: stages EVERY cache delta against `cache` with full warm-prefix
+    //   read speed and commits atomically ONLY AFTER passing all rollback & verification gates
+    //   (on rollback, `staged_commit` is dropped -> caller cache stays 100% intact!).
+    let (build, staged_commit) = if opts.dry_run {
+        let mut scratch_cache = RebuildCache::default();
+        (
+            candidate.rebuild_incremental(&mut scratch_cache, opts.deflection_mm),
+            None,
+        )
+    } else if opts.auto_rollback_on_error {
+        let (out, staged) = candidate.rebuild_staged_against_cache(cache, opts.deflection_mm);
+        (out, Some(staged))
     } else {
-        let mut scratch = RebuildCache::default();
-        let pre_build = doc.rebuild_incremental(&mut scratch, opts.deflection_mm);
-        pre_build
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .map(|d| d.feature_id)
-            .collect()
+        (
+            candidate.rebuild_incremental(cache, opts.deflection_mm),
+            None,
+        )
     };
+
+    let errors: Vec<String> = build
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("[{:?}] {}", d.code, d.message))
+        .collect();
+    let warning_count = build
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    let diagnostics: Vec<String> = build
+        .diagnostics
+        .iter()
+        .map(|d| format!("[{:?}/{:?}] {}", d.severity, d.code, d.message))
+        .collect();
 
     let mut repair_verifications: Vec<crate::failure::RepairVerificationRecord> = Vec::new();
     let mut repair_infeasible_reason: Option<(f64, String)> = None;
@@ -436,8 +421,9 @@ pub fn execute_domain_command_with_cache(
         let policy = crate::failure::GeometryVerificationPolicy::strict();
         let all_target_ids: std::collections::HashSet<FeatureId> =
             repair_targets.iter().map(|(fid, _, _)| *fid).collect();
-        let baseline_non_target: std::collections::HashSet<FeatureId> = baseline_error_features
-            .into_iter()
+        let baseline_non_target: std::collections::HashSet<FeatureId> = prev_error_features
+            .iter()
+            .copied()
             .filter(|fid| !all_target_ids.contains(fid))
             .collect();
 
@@ -457,10 +443,9 @@ pub fn execute_domain_command_with_cache(
         }
 
         for (rfid, rfit, rprov) in ordered_targets {
-            let (param_name, actual_val, tnp_keys) = candidate
-                .extract_repair_binding(rfid, rfit.measure)
-                .unwrap_or_else(|| {
-                    (
+            let (param_name, actual_val, tnp_keys, post_batch_check) =
+                match candidate.extract_repair_binding(rfid, rfit.measure) {
+                    None => (
                         rprov
                             .as_ref()
                             .map(|p| p.parameter_name.clone())
@@ -470,20 +455,31 @@ pub fn execute_domain_command_with_cache(
                             .as_ref()
                             .map(|p| p.tnp_ref_keys.clone())
                             .unwrap_or_default(),
-                    )
-                });
-            // Also verify the final post-batch parameter STILL satisfies the certified fit bound!
-            let post_batch_check = if !rfit.is_satisfied_by(actual_val) {
-                Err(format!(
-                    "Nachgelagerter Batch-Schritt setzte {} auf {} {} ausserhalb der Grenze {}",
-                    param_name,
-                    crate::failure::GeometryFit::format_size_value(actual_val),
-                    rfit.measure.unit(),
-                    rfit.format_bound_de()
-                ))
-            } else {
-                policy.verify_rebuild_for_feature(&build, rfid, &baseline_non_target)
-            };
+                        Err(format!(
+                            "Repariertes Feature #{rfid} wurde im Batch entfernt oder besitzt keinen {:?}-Parameter mehr",
+                            rfit.measure
+                        )),
+                    ),
+                    Some((pname, binding_val, keys)) => {
+                        let check = match candidate.feature_satisfies_geometry_fit(rfid, &rfit) {
+                            Err(msg) => Err(format!(
+                                "Nachgelagerter Batch-Schritt verletzte zertifizierte Grenze fuer Feature #{rfid}: {msg}"
+                            )),
+                            Ok(verified_param_val) => policy
+                                .verify_rebuild_for_feature_in_document(
+                                    &candidate,
+                                    &build,
+                                    rfid,
+                                    &baseline_non_target,
+                                )
+                                .map(|vol| (verified_param_val, vol)),
+                        };
+                        match check {
+                            Ok((vval, vol)) => (pname, vval, keys, Ok(vol)),
+                            Err(reason) => (pname, binding_val, keys, Err(reason)),
+                        }
+                    }
+                };
 
             let status = match post_batch_check {
                 Ok(rebuilt_volume_mm3) => {
@@ -529,20 +525,18 @@ pub fn execute_domain_command_with_cache(
         repair_verifications.first().map(|rec| rec.status.clone())
     };
 
-    // Roll back on non-dry-run edits that introduce NEW errors OR leave a repaired feature broken!
-    let introduced_errors =
-        (!errors.is_empty() && errors.len() > prev_err_count) || repair_infeasible_reason.is_some();
+    // Roll back on non-dry-run edits that introduce NEW error features, increase total errors,
+    // or leave any repaired feature geometrically infeasible!
+    let has_new_error_feature = build
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && !prev_error_features.contains(&d.feature_id));
+    let introduced_errors = has_new_error_feature
+        || (!errors.is_empty() && errors.len() > prev_err_count)
+        || repair_infeasible_reason.is_some();
     if introduced_errors && opts.auto_rollback_on_error && !opts.dry_run {
-        if let Some(pre) = pre_cache_hashes {
-            let keep_len = cache
-                .chain_hashes
-                .iter()
-                .take_while(|h| pre.contains(h))
-                .count();
-            cache.chain_hashes.truncate(keep_len);
-            cache.entries.truncate(keep_len);
-            cache.final_artifacts = None;
-        }
+        // Dropping `staged_commit` leaves the caller's `cache` 100% untouched!
+        drop(staged_commit);
         let mut rb_errors = errors;
         if let Some((attempted, reason)) = repair_infeasible_reason {
             rb_errors.push(format!(
@@ -556,6 +550,9 @@ pub fn execute_domain_command_with_cache(
     let after_doc_hash = ContentHash::from_json(&candidate);
     let committed = !opts.dry_run;
     if committed {
+        if let Some(staged) = staged_commit {
+            staged.commit_into(cache);
+        }
         *doc = candidate;
     }
 

@@ -5498,8 +5498,24 @@ pub fn compute_richardson_gci(
                     if p1.is_finite() && p2.is_finite() && p3.is_finite() =>
                 {
                     let qp = evaluate_quantity_gci(p1, p2, p3, r12, r23, formal_p);
-                    if qp.gci_fine_pct.is_finite() {
+                    let qp_mono = matches!(
+                        qp.status,
+                        GciConvergenceStatus::AsymptoticMonotonic
+                            | GciConvergenceStatus::NonAsymptoticMonotonic
+                    );
+                    let p_scale = p1.abs().max(p2.abs()).max(p3.abs()).max(1e-6);
+                    let p_spread_rel = (p2 - p1).abs().max((p3 - p2).abs()) / p_scale;
+                    // On an exact/far-field constant stress state (e.g. uniform tensile bar),
+                    // Hex8/Tet10 stress at an interior probe is already mesh-independent within
+                    // iterative solver / f32-sampling tolerance (<= 0.1% spread across all 3 grids)
+                    // while global displacement & strain energy confirm active monotonic refinement;
+                    // any genuine oscillation or divergence (> 0.1% spread) still fails closed.
+                    let qp_exact_constant_field = monotonic && p_spread_rel <= 1e-3;
+                    if qp_mono && qp.gci_fine_pct.is_finite() {
                         worst_gci = worst_gci.max(qp.gci_fine_pct);
+                    } else if qp_exact_constant_field {
+                        let noise_bound_pct = (p_spread_rel * 300.0).min(0.5);
+                        worst_gci = worst_gci.max(noise_bound_pct);
                     } else {
                         all_valid = false;
                     }
@@ -5632,7 +5648,12 @@ pub fn compute_richardson_gci(
                     (None, err_s)
                 };
 
+                let pred3_bands_bounded = pred3.gci_disp_fine_pct.is_finite()
+                    && pred3.gci_energy_fine_pct.is_finite()
+                    && pred3.gci_disp_fine_pct <= 50.0
+                    && pred3.gci_energy_fine_pct <= 50.0;
                 let ok = pred3.monotonic_convergence
+                    && pred3_bands_bounded
                     && monotonic
                     && err4_u_pct.is_finite()
                     && err4_e_pct.is_finite()
@@ -6121,12 +6142,19 @@ pub fn run_adaptive_mesh_convergence(
                                 | GciConvergenceStatus::InsufficientRefinement
                         )
                     });
+                    let has_stress_probes = !last.probe_von_mises_mpa.is_empty();
+                    let max_gci_stress = (target_stress * 2.0).max(1.0);
+                    let failed_probe_gci_3grid = has_stress_probes
+                        && disc.as_ref().is_some_and(|g| {
+                            g.gci_probe_stress_fine_pct
+                                .is_none_or(|p| !p.is_finite() || p > max_gci_stress)
+                        });
                     let excessive_gci_3grid = disc.as_ref().is_some_and(|g| {
                         !g.gci_disp_fine_pct.is_finite()
                             || !g.gci_energy_fine_pct.is_finite()
                             || g.gci_disp_fine_pct > max_gci_disp
                             || g.gci_energy_fine_pct > max_gci_energy
-                    });
+                    }) || failed_probe_gci_3grid;
                     // P0 guard: even when `require_4grid_verification == false`, an explicitly
                     // FAILED 4th-grid verification (`Some(false)`) MUST ALWAYS block `Converged`!
                     let failed_4grid = disc
@@ -6156,6 +6184,10 @@ pub fn run_adaptive_mesh_convergence(
                                 "3-Netz-Richardson-Ordnung nicht eindeutig verifiziert (OrderUnresolved — kein automatisches Konvergenz-PASS)."
                                     .into(),
                             );
+                        } else if failed_probe_gci_3grid {
+                            warnings.push(format!(
+                                "3-Netz-GCI der konfigurierten 3D-Spannungssonden nicht konvergiert oder ueberschreitet Limit (GCI_probe <= {max_gci_stress:.2}%) — kein Konvergenz-PASS."
+                            ));
                         } else if excessive_gci_3grid {
                             warnings.push(format!(
                                 "3-Netz-GCI-Diskretisierungsunsicherheit ueberschreitet zulaessiges Limit (GCI_u <= {max_gci_disp:.2}%, GCI_E <= {max_gci_energy:.2}%) trotz kleinem Stufenschritt — weitere Verfeinerung erforderlich."
@@ -10389,8 +10421,11 @@ mod tests {
                 ac_rep.verdict,
                 ConvergenceVerdict::Converged | ConvergenceVerdict::StressSingularityDetected
             ),
-            "Adaptive convergence on tensile bar should converge or flag singularity: {:?}",
-            ac_rep.summary_de
+            "Adaptive convergence on tensile bar should converge or flag singularity: {:?}, warnings={:?}, disc={:?}, probes={:?}",
+            ac_rep.summary_de,
+            ac_rep.warnings,
+            ac_rep.discretization_estimate,
+            ac_rep.steps.iter().map(|s| &s.probe_von_mises_mpa).collect::<Vec<_>>()
         );
         assert!(ac_rep.steps.len() >= 2);
         assert!(ac_rep.steps[0].strain_energy_mj > 0.0);

@@ -201,7 +201,14 @@ impl GeometryFit {
             (FitBound::AtMost, true) => self.size * 0.98,
             (FitBound::AtMost, false) => self.size * 0.95,
             (FitBound::AtLeast, true) => self.size,
-            (FitBound::AtLeast, false) => self.size * 1.05,
+            (FitBound::AtLeast, false) => {
+                let scaled = self.size * 1.05;
+                if scaled.is_finite() {
+                    scaled
+                } else {
+                    self.size.next_up()
+                }
+            }
         };
         self.round_within_bound(raw)
     }
@@ -296,6 +303,46 @@ impl GeometryVerificationPolicy {
         }
     }
 
+    /// Evaluates `build` against all policy criteria for `target_feature_id` AND confirms the
+    /// target feature actually exists, is unsuppressed, is within the active rollback window of
+    /// `candidate_doc`, and executed during `build`.
+    pub fn verify_rebuild_for_feature_in_document(
+        &self,
+        candidate_doc: &crate::PartDocument,
+        build: &crate::eval::RebuildOutput,
+        target_feature_id: crate::FeatureId,
+        baseline_non_target_error_features: &std::collections::HashSet<crate::FeatureId>,
+    ) -> Result<f64, String> {
+        let Some(idx) = candidate_doc
+            .features
+            .iter()
+            .position(|f| f.id == target_feature_id)
+        else {
+            return Err(format!(
+                "Repariertes Feature #{target_feature_id} existiert im Dokument nicht mehr"
+            ));
+        };
+        if candidate_doc.features[idx].suppressed {
+            return Err(format!(
+                "Repariertes Feature #{target_feature_id} ist unterdrueckt (suppressed) und wurde nicht geometrisch verifiziert"
+            ));
+        }
+        let active_limit = candidate_doc
+            .rollback_count
+            .unwrap_or(candidate_doc.features.len())
+            .min(candidate_doc.features.len());
+        if idx >= active_limit {
+            return Err(format!(
+                "Repariertes Feature #{target_feature_id} liegt hinter dem Rollback-Balken ({idx} >= {active_limit}) und wurde nicht ausgewertet"
+            ));
+        }
+        self.verify_rebuild_for_feature(
+            build,
+            target_feature_id,
+            baseline_non_target_error_features,
+        )
+    }
+
     /// Evaluates `build` against all policy criteria for `target_feature_id`, returning `Ok(volume_mm3)`
     /// or a concrete failure reason describing which verification criterion failed.
     pub fn verify_rebuild_for_feature(
@@ -320,6 +367,15 @@ impl GeometryVerificationPolicy {
         if !vol.is_finite() || vol <= 0.0 {
             return Err(format!(
                 "Ungueltiges oder nicht-endliches Volumen nach Reparatur ({vol} mm^3)"
+            ));
+        }
+        if !build
+            .feature_timings
+            .iter()
+            .any(|t| t.feature_id == target_feature_id)
+        {
+            return Err(format!(
+                "Repariertes Feature #{target_feature_id} wurde im Rebuild nicht ausgewertet (fehlender FeatureTiming-Nachweis)"
             ));
         }
 

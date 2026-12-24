@@ -400,6 +400,9 @@ pub(crate) fn extrude_profiles_nested(
         let mut solid = match extrude_profile(frame, &profiles[i], depth, symmetric) {
             Ok(s) => s,
             Err(e) => {
+                if e.code == hainbuch_kernel::KernelErrorCode::Cancelled {
+                    return (Vec::new(), vec![e]);
+                }
                 errs.push(e);
                 continue;
             }
@@ -421,10 +424,20 @@ pub(crate) fn extrude_profiles_nested(
                                 );
                                 solid = holed;
                             }
-                            Err(e) => errs.push(e),
+                            Err(e) => {
+                                if e.code == hainbuch_kernel::KernelErrorCode::Cancelled {
+                                    return (Vec::new(), vec![e]);
+                                }
+                                errs.push(e);
+                            }
                         }
                     }
-                    Err(e) => errs.push(e),
+                    Err(e) => {
+                        if e.code == hainbuch_kernel::KernelErrorCode::Cancelled {
+                            return (Vec::new(), vec![e]);
+                        }
+                        errs.push(e);
+                    }
                 }
             }
         }

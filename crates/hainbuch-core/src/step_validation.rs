@@ -115,9 +115,14 @@ fn strip_p21_comments(src: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Finds ASCII `keyword` (case-insensitive) starting at byte offset `start` strictly OUTSIDE
-/// single-quoted STEP string literals and `/* ... */` block comments.
-fn find_p21_keyword_outside_strings(src: &str, keyword: &str, start: usize) -> Option<usize> {
+/// Finds a Part-21 section marker (`DATA;` or `ENDSEC;`) with optional whitespace and
+/// `/* ... */` comments between keyword and `;`, strictly OUTSIDE single-quoted string literals
+/// and block comments. Returns `(keyword_start, offset_after_semicolon)`.
+fn find_p21_section_marker_outside_strings(
+    src: &str,
+    keyword: &str,
+    start: usize,
+) -> Option<(usize, usize)> {
     let bytes = src.as_bytes();
     let kw = keyword.as_bytes();
     if kw.is_empty() || start >= bytes.len() {
@@ -152,9 +157,109 @@ fn find_p21_keyword_outside_strings(src: &str, keyword: &str, start: usize) -> O
             continue;
         }
         if i + kw.len() <= bytes.len() && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
             if prev_ok {
-                return Some(i);
+                let mut j = i + kw.len();
+                let next_ok =
+                    j >= bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_');
+                if next_ok {
+                    while j < bytes.len() {
+                        if bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                            continue;
+                        }
+                        if bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'*' {
+                            j += 2;
+                            while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/')
+                            {
+                                j += 1;
+                            }
+                            j = (j + 2).min(bytes.len());
+                            continue;
+                        }
+                        break;
+                    }
+                    if j < bytes.len() && bytes[j] == b';' {
+                        return Some((i, j + 1));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts the exact balanced parenthesized argument slice immediately following `keyword`
+/// (case-insensitive, outside single-quoted STEP string literals).
+fn extract_clause_paren_inner<'a>(src: &'a str, keyword: &str) -> Option<&'a str> {
+    let bytes = src.as_bytes();
+    let kw = keyword.as_bytes();
+    if kw.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + kw.len() <= bytes.len() && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let mut j = i + kw.len();
+            let next_ok =
+                j >= bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_');
+            if prev_ok && next_ok {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    let inner_start = j + 1;
+                    let mut depth = 1i32;
+                    let mut k = inner_start;
+                    let mut k_in_str = false;
+                    while k < bytes.len() {
+                        let c = bytes[k];
+                        if k_in_str {
+                            if c == b'\'' {
+                                if k + 1 < bytes.len() && bytes[k + 1] == b'\'' {
+                                    k += 2;
+                                    continue;
+                                }
+                                k_in_str = false;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        match c {
+                            b'\'' => k_in_str = true,
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Some(&src[inner_start..k]);
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    return None;
+                }
             }
         }
         i += 1;
@@ -166,10 +271,11 @@ fn find_p21_keyword_outside_strings(src: &str, keyword: &str, start: usize) -> O
 fn parse_p21_entities(step_text: &str) -> BTreeMap<u64, P21Entity> {
     let clean = strip_p21_comments(step_text);
     let mut map = BTreeMap::new();
-    // Locate `DATA;` section outside strings/comments
-    let data_start = find_p21_keyword_outside_strings(&clean, "DATA;", 0).map_or(0, |p| p + 5);
-    let data_end =
-        find_p21_keyword_outside_strings(&clean, "ENDSEC;", data_start).unwrap_or(clean.len());
+    // Locate `DATA;` section outside strings/comments (supporting `DATA ;` / `DATA\n;`)
+    let data_start =
+        find_p21_section_marker_outside_strings(&clean, "DATA", 0).map_or(0, |(_, end)| end);
+    let data_end = find_p21_section_marker_outside_strings(&clean, "ENDSEC", data_start)
+        .map_or(clean.len(), |(pos, _)| pos);
     let section = &clean[data_start..data_end];
 
     // Split into `;`-terminated statements respecting single-quoted strings
@@ -354,62 +460,72 @@ fn parse_si_unit_args(text_up: &str) -> Option<(f64, String)> {
     Some((mult, name))
 }
 
-/// Extracts `#ref` list from a `GLOBAL_UNIT_ASSIGNED_CONTEXT((#u1, #u2, ...))` clause regardless of spacing.
+/// Extracts `#ref` list strictly from a `GLOBAL_UNIT_ASSIGNED_CONTEXT((#u1, #u2, ...))` clause
+/// using balanced quote-aware parenthesis matching (never leaks into sibling clauses).
 fn extract_global_unit_refs(ent: &P21Entity) -> Vec<u64> {
     let raw = if ent.kind == "GLOBAL_UNIT_ASSIGNED_CONTEXT" {
         ent.args_raw.as_str()
     } else if ent.kind == "__COMPLEX__" {
-        let up = ent.args_raw.to_ascii_uppercase();
-        let Some(pos) = up.find("GLOBAL_UNIT_ASSIGNED_CONTEXT") else {
+        let Some(inner) = extract_clause_paren_inner(&ent.args_raw, "GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        else {
             return Vec::new();
         };
-        let after = &ent.args_raw[pos + "GLOBAL_UNIT_ASSIGNED_CONTEXT".len()..];
-        let Some(o1) = after.find('(') else {
-            return Vec::new();
-        };
-        let rest1 = &after[o1 + 1..];
-        let Some(o2) = rest1.find('(') else {
-            return Vec::new();
-        };
-        let rest2 = &rest1[o2 + 1..];
-        let Some(c2) = rest2.find(')') else {
-            return Vec::new();
-        };
-        &rest2[..c2]
+        inner
     } else {
         return Vec::new();
     };
     parse_p21_ref_list(raw)
 }
 
-/// Resolves a `CONVERSION_BASED_UNIT` conversion factor to mm, following its referenced
-/// `LENGTH_MEASURE_WITH_UNIT` / `MEASURE_WITH_UNIT` entity with strict cycle detection.
-fn resolve_conversion_based_unit_mm(
+/// Extracts `(factor, base_unit_ref)` from a simple or `__COMPLEX__` `MEASURE_WITH_UNIT` entity.
+fn extract_measure_with_unit_args(mwu: &P21Entity) -> Option<(f64, u64)> {
+    let raw = if mwu.kind == "__COMPLEX__" {
+        extract_clause_paren_inner(&mwu.args_raw, "MEASURE_WITH_UNIT")
+            .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "LENGTH_MEASURE_WITH_UNIT"))
+            .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "AREA_MEASURE_WITH_UNIT"))
+            .or_else(|| extract_clause_paren_inner(&mwu.args_raw, "VOLUME_MEASURE_WITH_UNIT"))?
+    } else {
+        mwu.args_raw.as_str()
+    };
+    let margs = split_p21_args(raw);
+    let factor = margs.first().and_then(|a| parse_p21_f64(a))?;
+    let base_ref = margs.get(1).and_then(|a| parse_p21_ref(a))?;
+    (factor.is_finite() && factor > 0.0).then_some((factor, base_ref))
+}
+
+/// Resolves a `CONVERSION_BASED_UNIT` conversion factor to mm (or mm^2/mm^3 for direct
+/// `AREA_UNIT`/`VOLUME_UNIT` conversion units), following its referenced `MEASURE_WITH_UNIT`
+/// entity with quote-aware parsing and strict cycle detection.
+fn resolve_conversion_based_unit_scale(
     entities: &BTreeMap<u64, P21Entity>,
     ent: &P21Entity,
+    power: i32,
     visited: &mut BTreeSet<u64>,
 ) -> Result<f64, String> {
     let raw = if ent.kind == "CONVERSION_BASED_UNIT" {
         ent.args_raw.as_str()
     } else if ent.kind == "__COMPLEX__" {
-        let up = ent.args_raw.to_ascii_uppercase();
-        if let Some(pos) = up.find("CONVERSION_BASED_UNIT") {
-            let after = &ent.args_raw[pos + "CONVERSION_BASED_UNIT".len()..];
-            if let (Some(o), Some(c)) = (after.find('('), after.find(')')) {
-                if c > o {
-                    &after[o + 1..c]
-                } else {
-                    ent.args_raw.as_str()
-                }
-            } else {
-                ent.args_raw.as_str()
-            }
-        } else {
-            ent.args_raw.as_str()
-        }
+        extract_clause_paren_inner(&ent.args_raw, "CONVERSION_BASED_UNIT")
+            .unwrap_or(ent.args_raw.as_str())
     } else {
         ent.args_raw.as_str()
     };
+    let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+    let is_area_unit = up.contains("AREA_UNIT") && !up.contains("LENGTH_UNIT");
+    let is_vol_unit = up.contains("VOLUME_UNIT") && !up.contains("LENGTH_UNIT");
+    if is_area_unit && power != 2 {
+        return Err(format!(
+            "Inkompatible STEP-AREA_UNIT CONVERSION_BASED_UNIT #{} fuer Dimension ^{power}",
+            ent.id
+        ));
+    }
+    if is_vol_unit && power != 3 {
+        return Err(format!(
+            "Inkompatible STEP-VOLUME_UNIT CONVERSION_BASED_UNIT #{} fuer Dimension ^{power}",
+            ent.id
+        ));
+    }
+
     let args = split_p21_args(raw);
     if let Some(mwu_id) = args.get(1).and_then(|a| parse_p21_ref(a)) {
         if !visited.insert(mwu_id) {
@@ -424,14 +540,37 @@ fn resolve_conversion_based_unit_mm(
                 ent.id
             ));
         };
-        let margs = split_p21_args(&mwu.args_raw);
-        let factor = margs.first().and_then(|a| parse_p21_f64(a));
-        let base_ref = margs.get(1).and_then(|a| parse_p21_ref(a));
-        let res = match (factor, base_ref) {
-            (Some(f), Some(bu_id)) if f > 0.0 => {
-                resolve_length_scale_mm_checked(entities, bu_id, visited).map(|base| f * base)
+        let res = match extract_measure_with_unit_args(mwu) {
+            Some((f, bu_id)) => {
+                let base_res = if is_area_unit {
+                    resolve_measure_unit_scale_checked(entities, bu_id, 2, visited)
+                } else if is_vol_unit {
+                    resolve_measure_unit_scale_checked(entities, bu_id, 3, visited)
+                } else {
+                    resolve_length_scale_mm_checked(entities, bu_id, visited)
+                };
+                base_res.and_then(|base| {
+                    let unit_val = f * base;
+                    if !unit_val.is_finite() || unit_val <= 0.0 {
+                        return Err(format!(
+                            "Ungueltiger oder uebergelaufener Umrechnungsfaktor in MEASURE_WITH_UNIT #{mwu_id}"
+                        ));
+                    }
+                    let final_scale = if is_area_unit || is_vol_unit {
+                        unit_val
+                    } else {
+                        unit_val.powi(power)
+                    };
+                    if !final_scale.is_finite() || final_scale <= 0.0 {
+                        return Err(format!(
+                            "Uebergelaufener Skalierungsfaktor fuer CONVERSION_BASED_UNIT #{}",
+                            ent.id
+                        ));
+                    }
+                    Ok(final_scale)
+                })
             }
-            _ => Err(format!(
+            None => Err(format!(
                 "Ungueltige STEP-MEASURE_WITH_UNIT-Definition in #{mwu_id}"
             )),
         };
@@ -439,17 +578,32 @@ fn resolve_conversion_based_unit_mm(
         return res;
     }
 
-    let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
-    if up.contains("'INCH'") {
-        return Ok(25.4);
-    }
-    if up.contains("'FOOT'") {
-        return Ok(304.8);
+    let unit_name = args
+        .first()
+        .and_then(|a| parse_p21_string(a))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    if !is_area_unit && !is_vol_unit {
+        if unit_name == "INCH" {
+            return Ok(25.4_f64.powi(power));
+        }
+        if unit_name == "FOOT" {
+            return Ok(304.8_f64.powi(power));
+        }
     }
     Err(format!(
         "Unbekannte STEP-CONVERSION_BASED_UNIT ohne aufloesbare MEASURE_WITH_UNIT in #{}",
         ent.id
     ))
+}
+
+fn resolve_conversion_based_unit_mm(
+    entities: &BTreeMap<u64, P21Entity>,
+    ent: &P21Entity,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    resolve_conversion_based_unit_scale(entities, ent, 1, visited)
 }
 
 fn is_non_length_unit_entity(text_up: &str) -> bool {
@@ -569,24 +723,48 @@ fn resolve_measure_unit_scale_checked(
                 ));
             };
             if unit_name == ".CUBIC_METRE." && power == 3 {
-                return Ok(1e9 * prefix_mult);
+                let s = (1000.0 * prefix_mult).powi(3);
+                if s.is_finite() && s > 0.0 {
+                    return Ok(s);
+                }
+                return Err(format!("Ungueltige SI_UNIT-Skalierung in #{unit_ref_id}"));
             }
             if unit_name == ".SQUARE_METRE." && power == 2 {
-                return Ok(1e6 * prefix_mult);
+                let s = (1000.0 * prefix_mult).powi(2);
+                if s.is_finite() && s > 0.0 {
+                    return Ok(s);
+                }
+                return Err(format!("Ungueltige SI_UNIT-Skalierung in #{unit_ref_id}"));
             }
             if unit_name == ".METRE." {
-                return Ok((1000.0 * prefix_mult).powi(power));
+                let s = (1000.0 * prefix_mult).powi(power);
+                if s.is_finite() && s > 0.0 {
+                    return Ok(s);
+                }
+                return Err(format!("Ungueltige SI_UNIT-Skalierung in #{unit_ref_id}"));
             }
             return Err(format!(
                 "Inkompatible STEP-SI_UNIT ({unit_name}) in #{unit_ref_id} fuer Dimension ^{power}"
             ));
         }
         if up.contains("CONVERSION_BASED_UNIT") {
-            let len_mm = resolve_conversion_based_unit_mm(entities, ent, visited)?;
-            return Ok(len_mm.powi(power));
+            return resolve_conversion_based_unit_scale(entities, ent, power, visited);
         }
-        if ent.kind == "DERIVED_UNIT" {
-            let args = split_p21_args(&ent.args_raw);
+        if ent.kind == "DERIVED_UNIT" || (ent.kind == "__COMPLEX__" && up.contains("DERIVED_UNIT"))
+        {
+            let derived_raw = if ent.kind == "DERIVED_UNIT" {
+                ent.args_raw.as_str()
+            } else {
+                match extract_clause_paren_inner(&ent.args_raw, "DERIVED_UNIT") {
+                    Some(inner) => inner,
+                    None => {
+                        return Err(format!(
+                            "Ungueltige komplexe STEP-DERIVED_UNIT in #{unit_ref_id}"
+                        ));
+                    }
+                }
+            };
+            let args = split_p21_args(derived_raw);
             let Some(elems_raw) = args.first() else {
                 return Err(format!("Leere STEP-DERIVED_UNIT in #{unit_ref_id}"));
             };
@@ -623,6 +801,11 @@ fn resolve_measure_unit_scale_checked(
                             "Fehlender Exponent in DERIVED_UNIT_ELEMENT #{elem_id}"
                         ));
                     };
+                    if !exp_f.is_finite() || !(1.0..=16.0).contains(&exp_f) {
+                        return Err(format!(
+                            "Ungueltiger Exponent {exp_f} in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    }
                     let exp = exp_f.round() as i32;
                     if (exp_f - f64::from(exp)).abs() > 1e-6 || exp <= 0 {
                         return Err(format!(
@@ -630,12 +813,28 @@ fn resolve_measure_unit_scale_checked(
                         ));
                     }
                     let base_len = resolve_length_scale_mm_checked(entities, u_id, visited)?;
-                    Ok((base_len.powi(exp), exp))
+                    let elem_scale = base_len.powi(exp);
+                    if !elem_scale.is_finite() || elem_scale <= 0.0 {
+                        return Err(format!(
+                            "Uebergelaufene Skalierung in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    }
+                    Ok((elem_scale, exp))
                 })();
                 visited.remove(&elem_id);
                 let (s, e) = elem_res?;
                 total_scale *= s;
-                total_exp += e;
+                let Some(next_exp) = total_exp.checked_add(e) else {
+                    return Err(format!(
+                        "Exponenten-Ueberlauf in STEP-DERIVED_UNIT #{unit_ref_id}"
+                    ));
+                };
+                total_exp = next_exp;
+                if !total_scale.is_finite() || total_scale <= 0.0 {
+                    return Err(format!(
+                        "Skalierungs-Ueberlauf in STEP-DERIVED_UNIT #{unit_ref_id}"
+                    ));
+                }
             }
             if total_exp != power || !total_scale.is_finite() || total_scale <= 0.0 {
                 return Err(format!(
@@ -716,6 +915,9 @@ pub fn parse_step_validation_properties_detailed(
                 continue;
             }
             let Some(item) = entities.get(&item_id) else {
+                unit_errors.push(format!(
+                    "Fehlende CAx-IF Item-Entitaet #{item_id} in REPRESENTATION #{rep_id}"
+                ));
                 continue;
             };
             let quantity = match item.kind.as_str() {
@@ -738,42 +940,64 @@ pub fn parse_step_validation_properties_detailed(
                                 &mut BTreeSet::new(),
                             )
                         } else {
-                            ctx_len_res.clone().map(|l| l.powi(power))
+                            ctx_len_res.clone().and_then(|l| {
+                                let s = l.powi(power);
+                                if s.is_finite() && s > 0.0 {
+                                    Ok(s)
+                                } else {
+                                    Err(format!(
+                                        "Uebergelaufene Kontext-Skalierung (^{power}) in REPRESENTATION #{rep_id}"
+                                    ))
+                                }
+                            })
+                        }
+                    };
+                    let mut scale_measure = |label: &str, v: f64, power: i32| -> Option<f64> {
+                        match resolve_scale(power) {
+                            Ok(scale) => {
+                                let scaled = v * scale;
+                                if scaled.is_finite() {
+                                    Some(scaled)
+                                } else {
+                                    unit_errors.push(format!(
+                                        "Item #{item_id} ({label}): skalierter Wert nicht endlich"
+                                    ));
+                                    None
+                                }
+                            }
+                            Err(e) => {
+                                unit_errors.push(format!("Item #{item_id} ({label}): {e}"));
+                                None
+                            }
                         }
                     };
                     match (name.as_str(), val) {
-                        ("volume measure", Some(v)) => match resolve_scale(3) {
-                            Ok(scale) => Some(StepValidationQuantity::VolumeMm3(v * scale)),
-                            Err(e) => {
-                                unit_errors.push(format!("Item #{item_id} (volume measure): {e}"));
-                                None
-                            }
-                        },
-                        ("surface area measure", Some(v)) => match resolve_scale(2) {
-                            Ok(scale) => Some(StepValidationQuantity::SurfaceAreaMm2(v * scale)),
-                            Err(e) => {
-                                unit_errors
-                                    .push(format!("Item #{item_id} (surface area measure): {e}"));
-                                None
-                            }
-                        },
-                        ("wetted area measure", Some(v)) => match resolve_scale(2) {
-                            Ok(scale) => Some(StepValidationQuantity::WettedAreaMm2(v * scale)),
-                            Err(e) => {
-                                unit_errors
-                                    .push(format!("Item #{item_id} (wetted area measure): {e}"));
-                                None
-                            }
-                        },
-                        ("independent surface area measure", Some(v)) => match resolve_scale(2) {
-                            Ok(scale) => Some(StepValidationQuantity::SheetAreaMm2(v * scale)),
-                            Err(e) => {
-                                unit_errors.push(format!(
-                                    "Item #{item_id} (independent surface area measure): {e}"
-                                ));
-                                None
-                            }
-                        },
+                        ("volume measure", Some(v)) => scale_measure("volume measure", v, 3)
+                            .map(StepValidationQuantity::VolumeMm3),
+                        ("surface area measure", Some(v)) => {
+                            scale_measure("surface area measure", v, 2)
+                                .map(StepValidationQuantity::SurfaceAreaMm2)
+                        }
+                        ("wetted area measure", Some(v)) => {
+                            scale_measure("wetted area measure", v, 2)
+                                .map(StepValidationQuantity::WettedAreaMm2)
+                        }
+                        ("independent surface area measure", Some(v)) => {
+                            scale_measure("independent surface area measure", v, 2)
+                                .map(StepValidationQuantity::SheetAreaMm2)
+                        }
+                        (
+                            "volume measure"
+                            | "surface area measure"
+                            | "wetted area measure"
+                            | "independent surface area measure",
+                            None,
+                        ) => {
+                            unit_errors.push(format!(
+                                "Item #{item_id} ({name}): ungueltiger oder nicht-endlicher Zahlenwert"
+                            ));
+                            None
+                        }
                         _ => None,
                     }
                 }
@@ -785,44 +1009,50 @@ pub fn parse_step_validation_properties_detailed(
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_lowercase();
-                    let coords_raw = iargs.get(1).map(String::as_str).unwrap_or("");
-                    let inner = coords_raw
-                        .trim()
-                        .strip_prefix('(')
-                        .and_then(|r| r.strip_suffix(')'))
-                        .unwrap_or(coords_raw);
-                    let nums: Vec<f64> = split_p21_args(inner)
-                        .into_iter()
-                        .filter_map(|x| parse_p21_f64(&x))
-                        .collect();
-                    if nums.len() == 3 {
-                        match name.as_str() {
-                            "centre point" | "center point" => match &ctx_len_res {
-                                Ok(ctx_len_mm) => Some(StepValidationQuantity::CentroidMm([
-                                    nums[0] * ctx_len_mm,
-                                    nums[1] * ctx_len_mm,
-                                    nums[2] * ctx_len_mm,
-                                ])),
+                    let is_solid_cog = matches!(name.as_str(), "centre point" | "center point");
+                    let is_sheet_cog = matches!(
+                        name.as_str(),
+                        "surface centre point" | "surface center point"
+                    );
+                    if is_solid_cog || is_sheet_cog {
+                        let coords_raw = iargs.get(1).map(String::as_str).unwrap_or("");
+                        let inner = coords_raw
+                            .trim()
+                            .strip_prefix('(')
+                            .and_then(|r| r.strip_suffix(')'))
+                            .unwrap_or(coords_raw);
+                        let raw_parts = split_p21_args(inner);
+                        let nums: Vec<f64> =
+                            raw_parts.iter().filter_map(|x| parse_p21_f64(x)).collect();
+                        if raw_parts.len() != 3 || nums.len() != 3 {
+                            unit_errors.push(format!(
+                                "Item #{item_id} ({name}): CARTESIAN_POINT benoetigt exakt 3 endliche Koordinaten"
+                            ));
+                            None
+                        } else {
+                            match &ctx_len_res {
+                                Ok(ctx_len_mm) => {
+                                    let scaled = [
+                                        nums[0] * ctx_len_mm,
+                                        nums[1] * ctx_len_mm,
+                                        nums[2] * ctx_len_mm,
+                                    ];
+                                    if !scaled.iter().all(|c| c.is_finite()) {
+                                        unit_errors.push(format!(
+                                            "Item #{item_id} ({name}): skalierte Schwerpunktkoordinaten nicht endlich"
+                                        ));
+                                        None
+                                    } else if is_solid_cog {
+                                        Some(StepValidationQuantity::CentroidMm(scaled))
+                                    } else {
+                                        Some(StepValidationQuantity::SheetCentroidMm(scaled))
+                                    }
+                                }
                                 Err(e) => {
-                                    unit_errors
-                                        .push(format!("Item #{item_id} (centre point): {e}"));
+                                    unit_errors.push(format!("Item #{item_id} ({name}): {e}"));
                                     None
                                 }
-                            },
-                            "surface centre point" | "surface center point" => match &ctx_len_res {
-                                Ok(ctx_len_mm) => Some(StepValidationQuantity::SheetCentroidMm([
-                                    nums[0] * ctx_len_mm,
-                                    nums[1] * ctx_len_mm,
-                                    nums[2] * ctx_len_mm,
-                                ])),
-                                Err(e) => {
-                                    unit_errors.push(format!(
-                                        "Item #{item_id} (surface centre point): {e}"
-                                    ));
-                                    None
-                                }
-                            },
-                            _ => None,
+                            }
                         }
                     } else {
                         None
@@ -892,41 +1122,63 @@ pub fn verify_step_validation_properties(
         match prop.quantity {
             StepValidationQuantity::VolumeMm3(stated_v) => {
                 checked_count += 1;
-                let denom = stated_v.abs().max(measured_vol_mm3.abs()).max(1e-9);
-                let rel = (measured_vol_mm3 - stated_v).abs() / denom;
-                vol_err_opt = Some(if rel.is_finite() {
-                    vol_err_opt.map_or(rel, |prev| prev.max(rel))
-                } else {
-                    f64::INFINITY
-                });
-                if !measured_vol_mm3.is_finite() || !rel.is_finite() || rel > tol {
+                if !stated_v.is_finite()
+                    || stated_v <= 0.0
+                    || !measured_vol_mm3.is_finite()
+                    || measured_vol_mm3 <= 0.0
+                {
+                    vol_err_opt = Some(f64::INFINITY);
                     warnings.push(format!(
-                        "CAx-IF Volumen-Abweichung {:.3}% (STEP-Soll {:.3} mm³, OCCT-Ist {:.3} mm³ > Limit {:.3}%)",
-                        rel * 100.0,
-                        stated_v,
-                        measured_vol_mm3,
-                        tol * 100.0
+                        "CAx-IF Volumen ungueltig oder nicht positiv (STEP-Soll {stated_v:.3} mm³, OCCT-Ist {measured_vol_mm3:.3} mm³)"
                     ));
+                } else {
+                    let denom = stated_v.max(measured_vol_mm3).max(f64::MIN_POSITIVE);
+                    let rel = (measured_vol_mm3 - stated_v).abs() / denom;
+                    vol_err_opt = Some(if rel.is_finite() {
+                        vol_err_opt.map_or(rel, |prev| prev.max(rel))
+                    } else {
+                        f64::INFINITY
+                    });
+                    if !rel.is_finite() || rel > tol {
+                        warnings.push(format!(
+                            "CAx-IF Volumen-Abweichung {:.3}% (STEP-Soll {:.3} mm³, OCCT-Ist {:.3} mm³ > Limit {:.3}%)",
+                            rel * 100.0,
+                            stated_v,
+                            measured_vol_mm3,
+                            tol * 100.0
+                        ));
+                    }
                 }
             }
             StepValidationQuantity::SurfaceAreaMm2(stated_a)
             | StepValidationQuantity::WettedAreaMm2(stated_a) => {
                 checked_count += 1;
-                let denom = stated_a.abs().max(measured_area_mm2.abs()).max(1e-9);
-                let rel = (measured_area_mm2 - stated_a).abs() / denom;
-                area_err_opt = Some(if rel.is_finite() {
-                    area_err_opt.map_or(rel, |prev| prev.max(rel))
-                } else {
-                    f64::INFINITY
-                });
-                if !measured_area_mm2.is_finite() || !rel.is_finite() || rel > tol {
+                if !stated_a.is_finite()
+                    || stated_a <= 0.0
+                    || !measured_area_mm2.is_finite()
+                    || measured_area_mm2 <= 0.0
+                {
+                    area_err_opt = Some(f64::INFINITY);
                     warnings.push(format!(
-                        "CAx-IF Oberflaechen-Abweichung {:.3}% (STEP-Soll {:.3} mm², OCCT-Ist {:.3} mm² > Limit {:.3}%)",
-                        rel * 100.0,
-                        stated_a,
-                        measured_area_mm2,
-                        tol * 100.0
+                        "CAx-IF Oberflaeche ungueltig oder nicht positiv (STEP-Soll {stated_a:.3} mm², OCCT-Ist {measured_area_mm2:.3} mm²)"
                     ));
+                } else {
+                    let denom = stated_a.max(measured_area_mm2).max(f64::MIN_POSITIVE);
+                    let rel = (measured_area_mm2 - stated_a).abs() / denom;
+                    area_err_opt = Some(if rel.is_finite() {
+                        area_err_opt.map_or(rel, |prev| prev.max(rel))
+                    } else {
+                        f64::INFINITY
+                    });
+                    if !rel.is_finite() || rel > tol {
+                        warnings.push(format!(
+                            "CAx-IF Oberflaechen-Abweichung {:.3}% (STEP-Soll {:.3} mm², OCCT-Ist {:.3} mm² > Limit {:.3}%)",
+                            rel * 100.0,
+                            stated_a,
+                            measured_area_mm2,
+                            tol * 100.0
+                        ));
+                    }
                 }
             }
             StepValidationQuantity::CentroidMm(stated_c) => {
@@ -941,7 +1193,8 @@ pub fn verify_step_validation_properties(
                     f64::INFINITY
                 });
                 let limit_mm = tol * char_l;
-                if !measured_cog_mm.iter().all(|v| v.is_finite())
+                if !stated_c.iter().all(|v| v.is_finite())
+                    || !measured_cog_mm.iter().all(|v| v.is_finite())
                     || !dist.is_finite()
                     || dist > limit_mm
                 {
@@ -1025,8 +1278,25 @@ pub fn inject_step_validation_properties(
     if entities.is_empty() {
         return Err("STEP-Datei enthaelt keine gueltige DATA-Sektion".into());
     }
-    // Avoid double-injection if CAx-IF validation properties already exist
-    if !parse_step_validation_properties(step_text).is_empty() {
+    // Avoid double-injection if valid solid CAx-IF validation properties already exist;
+    // fail closed if existing GVP records have unit/syntax errors.
+    let (existing_props, existing_errs) = parse_step_validation_properties_detailed(step_text);
+    if !existing_errs.is_empty() {
+        return Err(format!(
+            "STEP-Datei enthaelt bereits fehlerhafte CAx-IF Validation Properties: {}",
+            existing_errs.join("; ")
+        ));
+    }
+    let has_solid_gvp = existing_props.iter().any(|p| {
+        matches!(
+            p.quantity,
+            StepValidationQuantity::VolumeMm3(_)
+                | StepValidationQuantity::SurfaceAreaMm2(_)
+                | StepValidationQuantity::WettedAreaMm2(_)
+                | StepValidationQuantity::CentroidMm(_)
+        )
+    });
+    if has_solid_gvp {
         return Ok(step_text.to_string());
     }
 
@@ -1063,10 +1333,11 @@ pub fn inject_step_validation_properties(
         })?;
 
     // Locate the `ENDSEC;` that closes `DATA;` strictly outside string literals and comments
-    let data_pos = find_p21_keyword_outside_strings(step_text, "DATA;", 0)
+    let (_, data_after) = find_p21_section_marker_outside_strings(step_text, "DATA", 0)
         .ok_or_else(|| "DATA;-Abschnitt in STEP-Datei fehlt".to_string())?;
-    let insert_at = find_p21_keyword_outside_strings(step_text, "ENDSEC;", data_pos + 5)
-        .ok_or_else(|| "ENDSEC; in DATA-Abschnitt der STEP-Datei fehlt".to_string())?;
+    let (insert_at, _) =
+        find_p21_section_marker_outside_strings(step_text, "ENDSEC", data_after)
+            .ok_or_else(|| "ENDSEC; in DATA-Abschnitt der STEP-Datei fehlt".to_string())?;
 
     // Convert centroid from mm into the file's representation context length unit (fail-closed on
     // cyclic or unrecognized context units — NEVER silently assume millimetres!)

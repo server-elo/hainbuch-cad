@@ -3213,6 +3213,7 @@ async function undoDoc() {
   updateUndoButtons();
   if (!(await pushDocNow())) {
     docRedoStack.pop();
+    docUndoStack.push(restoredSnap);
     currentState.doc = JSON.parse(prevSnap);
     updateUndoButtons();
     await fetchState(false);
@@ -3228,6 +3229,7 @@ async function redoDoc() {
   updateUndoButtons();
   if (!(await pushDocNow())) {
     docUndoStack.pop();
+    docRedoStack.push(restoredSnap);
     currentState.doc = JSON.parse(prevSnap);
     updateUndoButtons();
     await fetchState(false);
@@ -3245,7 +3247,8 @@ async function pushDocNow() {
   if (!r.ok) {
     try {
       const err = await r.json();
-      if (err?.message) document.getElementById('pick-hud').textContent = `Fehler: ${err.message}`;
+      const errMsg = err?.error || err?.message;
+      if (errMsg) document.getElementById('pick-hud').textContent = `Fehler: ${errMsg}`;
     } catch {}
     return false;
   }
@@ -3257,9 +3260,13 @@ async function pushDocNow() {
 }
 
 async function executeDomainCommand(command, opts = {}) {
-  if (!currentState) return false;
-  femReqSeq++;
-  const reqSeq = ++docReqSeq;
+  if (!currentState) return { ok: false, stale: false, receipt: null, error: 'Kein aktives Dokument' };
+  const isDryRun = Boolean(opts.dry_run);
+  let reqSeq = docReqSeq;
+  if (!isDryRun) {
+    femReqSeq++;
+    reqSeq = ++docReqSeq;
+  }
   let r;
   try {
     r = await fetch('/api/command', {
@@ -3267,25 +3274,31 @@ async function executeDomainCommand(command, opts = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         command,
-        dry_run: Boolean(opts.dry_run),
+        dry_run: isDryRun,
         auto_rollback_on_error: opts.auto_rollback_on_error !== false,
       }),
     });
   } catch (err) {
-    document.getElementById('pick-hud').textContent = `Verbindungsfehler: ${err?.message || err}`;
-    return false;
+    const msg = `Verbindungsfehler: ${err?.message || err}`;
+    document.getElementById('pick-hud').textContent = msg;
+    return { ok: false, stale: false, receipt: null, error: msg };
   }
   if (!r.ok) {
+    let errMsg = `HTTP ${r.status}`;
     try {
       const err = await r.json();
-      if (err?.message) document.getElementById('pick-hud').textContent = `Fehler: ${err.message}`;
+      errMsg = err?.error || err?.message || errMsg;
+      document.getElementById('pick-hud').textContent = `Fehler: ${errMsg}`;
     } catch {}
-    return false;
+    return { ok: false, stale: false, receipt: null, error: errMsg };
   }
   const data = await r.json();
-  if (reqSeq !== docReqSeq) return true;
-  if (data?.state) updateScene(data.state, false);
-  return Boolean(data?.ok);
+  const isStale = (!isDryRun && reqSeq !== docReqSeq) || r.headers.get('X-Hainbuch-Stale') === '1' || Boolean(data?.stale);
+  if (isStale) {
+    return { ok: false, stale: true, receipt: data?.receipt || null, error: null };
+  }
+  if (!isDryRun && data?.state) updateScene(data.state, false);
+  return { ok: Boolean(data?.ok), stale: false, receipt: data?.receipt || null, error: null };
 }
 
 function featureIconSvg(kind) {
@@ -3426,14 +3439,16 @@ function renderUI() {
     cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
     cb.onclick = async (e) => {
       e.stopPropagation();
-      pushUndoSnapshot();
+      const preSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
       const targetSup = !cb.checked;
-      const ok = await executeDomainCommand({
+      const res = await executeDomainCommand({
         type: 'set_feature_suppressed',
         feature_id: f.id,
         suppressed: targetSup,
       });
-      if (!ok) {
+      if (res.ok && !res.stale && res.receipt?.committed) {
+        if (preSnap) pushUndoSnapshotRaw(preSnap);
+      } else {
         cb.checked = !targetSup;
       }
     };
@@ -3830,8 +3845,10 @@ function renderFailureReportCard(container, diag, compact) {
         btn.disabled = true;
         const preSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
         try {
-          const ok = await executeDomainCommand(repairPayload);
-          if (ok && preSnap) pushUndoSnapshotRaw(preSnap);
+          const res = await executeDomainCommand(repairPayload);
+          if (res.ok && !res.stale && res.receipt?.committed && preSnap) {
+            pushUndoSnapshotRaw(preSnap);
+          }
         } finally {
           btn.disabled = !hasProvenance;
         }
@@ -3851,11 +3868,20 @@ function renderFailureReportCard(container, diag, compact) {
         if (!hasProvenance) return;
         dryBtn.disabled = true;
         try {
-          const ok = await executeDomainCommand(repairPayload, { dry_run: true });
+          const res = await executeDomainCommand(repairPayload, { dry_run: true });
           dryStatus.style.display = 'block';
-          dryStatus.textContent = ok
-            ? `Dry-Run geometrisch verifiziert: Reparaturwert ${fitFormatNum(suggested)} ${unit} baubar (Modell unverändert).`
-            : 'Dry-Run abgelehnt (Rollback): Wert geometrisch nicht baubar oder Revision veraltet.';
+          const rv = res.receipt?.repair_verification;
+          const infeasible = rv && typeof rv === 'object' && rv.BoundConformingButInfeasible;
+          const verified = rv && typeof rv === 'object' && rv.GeometricallyVerified;
+          if (res.ok && verified && (res.receipt?.error_count ?? 0) === 0) {
+            dryStatus.textContent = `Dry-Run geometrisch verifiziert: Reparaturwert ${fitFormatNum(suggested)} ${unit} baubar (Modell unverändert).`;
+          } else if (infeasible) {
+            dryStatus.textContent = `Dry-Run NICHT machbar: ${infeasible.reason || 'B-Rep-Verifikation fehlgeschlagen'} (Modell unverändert).`;
+          } else if (res.ok && res.receipt) {
+            dryStatus.textContent = `Dry-Run mit ${res.receipt.error_count} Fehler(n) / ${res.receipt.warning_count} Warnung(en) — nicht verifiziert.`;
+          } else {
+            dryStatus.textContent = `Dry-Run abgelehnt (Rollback): ${res.error || 'Wert geometrisch nicht baubar oder Revision veraltet.'}`;
+          }
         } finally {
           dryBtn.disabled = !hasProvenance;
         }

@@ -2746,6 +2746,10 @@ impl AssemblyDocument {
                         lambda = (lambda * 10.0).min(1e8);
                         continue;
                     };
+                    if !dq.iter().all(|v| v.is_finite()) {
+                        lambda = (lambda * 10.0).min(1e8);
+                        continue;
+                    }
                     let max_dq = dq.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
                     if max_dq < 1e-10 {
                         break;
@@ -6423,6 +6427,10 @@ fn solve_kinematic_poses_lm(
             lambda = (lambda * 10.0).min(1e8);
             continue;
         };
+        if !dq.iter().all(|v| v.is_finite()) {
+            lambda = (lambda * 10.0).min(1e8);
+            continue;
+        }
         let max_dq = dq.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if max_dq < 1e-10 {
             break;
@@ -6441,7 +6449,7 @@ fn solve_kinematic_poses_lm(
         let poses_try = apply_tangent_step(&free_poses, &dq);
         let (r_try, _, _) = eval_residuals_with_bases(&poses_try, None);
         let cost_try: f64 = r_try.iter().map(|v| v * v).sum();
-        if cost_try < cost_cur {
+        if cost_try.is_finite() && cost_try < cost_cur {
             free_poses = poses_try;
             lambda = (lambda * 0.3).max(1e-10);
         } else {
@@ -7906,7 +7914,7 @@ fn solve_dense_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>
                 pivot_row = r;
             }
         }
-        if max_val < 1e-14 {
+        if !max_val.is_finite() || max_val < 1e-14 {
             return None;
         }
         if pivot_row != col {
@@ -7916,6 +7924,9 @@ fn solve_dense_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>
             b.swap(col, pivot_row);
         }
         let piv = a[col * n + col];
+        if !piv.is_finite() || piv.abs() < 1e-14 {
+            return None;
+        }
         for r in (col + 1)..n {
             let factor = a[r * n + col] / piv;
             if factor.abs() < 1e-18 {
@@ -7934,6 +7945,9 @@ fn solve_dense_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>
             sum -= a[i * n + k] * x[k];
         }
         x[i] = sum / a[i * n + i];
+    }
+    if !x.iter().all(|v| v.is_finite()) {
+        return None;
     }
     Some(x)
 }
@@ -8383,14 +8397,18 @@ impl SparseGivensQr {
         row.retain(|&(c, v)| c < self.n_cols && v.is_finite() && v.abs() > 1e-15);
         row.sort_unstable_by_key(|&(c, _)| c);
         while let Some(&(piv_col, x_piv)) = row.first() {
-            if x_piv.abs() <= tol {
-                row.remove(0);
-                continue;
-            }
             if self.rows[piv_col].is_empty() {
+                if x_piv.abs() <= tol {
+                    row.remove(0);
+                    continue;
+                }
                 self.rows[piv_col] = row;
                 self.rank += 1;
                 return true;
+            }
+            if x_piv.abs() <= 1e-15 {
+                row.remove(0);
+                continue;
             }
             let r_piv = self.rows[piv_col][0].1;
             let hyp = r_piv.hypot(x_piv);

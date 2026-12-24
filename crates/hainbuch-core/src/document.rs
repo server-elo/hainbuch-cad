@@ -1881,8 +1881,18 @@ impl PartDocument {
     ) -> Option<(String, f64, Vec<String>)> {
         let node = self.features.iter().find(|f| f.id == feature_id)?;
         let (param_name, orig_val) = match (&node.kind, measure) {
-            (FeatureKind::Fillet { radius_mm, .. }, crate::failure::FitMeasure::Radius) => {
-                ("radius_mm".to_string(), *radius_mm)
+            (
+                FeatureKind::Fillet {
+                    radius_mm,
+                    radius_end_mm,
+                    ..
+                },
+                crate::failure::FitMeasure::Radius,
+            ) => {
+                let eff = radius_end_mm
+                    .filter(|r2| r2.is_finite())
+                    .map_or(*radius_mm, |r2| radius_mm.max(r2));
+                ("radius_mm".to_string(), eff)
             }
             (
                 FeatureKind::Chamfer { distance_mm, .. },
@@ -1895,9 +1905,24 @@ impl PartDocument {
                 crate::failure::FitMeasure::ChamferDistance,
             ) => ("dist1_mm/dist2_mm".to_string(), dist1_mm.max(*dist2_mm)),
             (
-                FeatureKind::Shell { thickness_mm, .. },
+                FeatureKind::Shell {
+                    thickness_mm,
+                    face_thickness_overrides,
+                    ..
+                },
                 crate::failure::FitMeasure::WallThickness,
-            ) => ("thickness_mm".to_string(), *thickness_mm),
+            ) => {
+                let eff = face_thickness_overrides
+                    .iter()
+                    .fold(*thickness_mm, |acc, &(_, ov_t)| {
+                        if ov_t.is_finite() {
+                            acc.max(ov_t)
+                        } else {
+                            acc
+                        }
+                    });
+                ("thickness_mm".to_string(), eff)
+            }
             _ => return None,
         };
         let mut keys = Vec::new();
@@ -1913,6 +1938,84 @@ impl PartDocument {
         }
         keys.sort();
         Some((param_name, orig_val, keys))
+    }
+
+    /// Verifies that EVERY dimension governed by `fit.measure` on `feature_id` (including
+    /// variable fillet `radius_end_mm`, BOTH asymmetric chamfer distances `dist1_mm` & `dist2_mm`,
+    /// and ALL shell `face_thickness_overrides`) satisfies `fit.is_satisfied_by(...)`.
+    pub(crate) fn feature_satisfies_geometry_fit(
+        &self,
+        feature_id: FeatureId,
+        fit: &crate::failure::GeometryFit,
+    ) -> Result<f64, String> {
+        let Some(node) = self.features.iter().find(|f| f.id == feature_id) else {
+            return Err(format!("Feature #{feature_id} nicht gefunden"));
+        };
+        let check_val = |label: &str, v: f64| -> Result<(), String> {
+            if !fit.is_satisfied_by(v) {
+                return Err(format!(
+                    "Parameter '{label}' = {} {} verletzt zertifizierte Grenze {}",
+                    crate::failure::GeometryFit::format_size_value(v),
+                    fit.measure.unit(),
+                    fit.format_bound_de()
+                ));
+            }
+            Ok(())
+        };
+        match (&node.kind, fit.measure) {
+            (
+                FeatureKind::Fillet {
+                    radius_mm,
+                    radius_end_mm,
+                    ..
+                },
+                crate::failure::FitMeasure::Radius,
+            ) => {
+                check_val("radius_mm", *radius_mm)?;
+                if let Some(r2) = *radius_end_mm {
+                    check_val("radius_end_mm", r2)?;
+                }
+                Ok(*radius_mm)
+            }
+            (
+                FeatureKind::Chamfer { distance_mm, .. },
+                crate::failure::FitMeasure::ChamferDistance,
+            ) => {
+                check_val("distance_mm", *distance_mm)?;
+                Ok(*distance_mm)
+            }
+            (
+                FeatureKind::AsymmetricChamfer {
+                    dist1_mm, dist2_mm, ..
+                },
+                crate::failure::FitMeasure::ChamferDistance,
+            ) => {
+                check_val("dist1_mm", *dist1_mm)?;
+                check_val("dist2_mm", *dist2_mm)?;
+                Ok(match fit.bound {
+                    crate::failure::FitBound::AtMost => dist1_mm.max(*dist2_mm),
+                    crate::failure::FitBound::AtLeast => dist1_mm.min(*dist2_mm),
+                })
+            }
+            (
+                FeatureKind::Shell {
+                    thickness_mm,
+                    face_thickness_overrides,
+                    ..
+                },
+                crate::failure::FitMeasure::WallThickness,
+            ) => {
+                check_val("thickness_mm", *thickness_mm)?;
+                for &(fid, ov_t) in face_thickness_overrides {
+                    check_val(&format!("face_thickness_overrides[{fid}]"), ov_t)?;
+                }
+                Ok(*thickness_mm)
+            }
+            _ => Err(format!(
+                "Feature #{feature_id} besitzt keinen passenden {:?}-Parameter",
+                fit.measure
+            )),
+        }
     }
 
     /// Builds a cryptographic & topological [`crate::failure::RepairProvenance`] binding
@@ -2004,7 +2107,13 @@ impl PartDocument {
                 let (new_d1, new_d2) = match fit.bound {
                     crate::failure::FitBound::AtMost => {
                         let max_d = d1_orig.max(d2_orig);
-                        if max_d.is_finite() && max_d > 1e-12 && d1_orig > 0.0 && d2_orig > 0.0 {
+                        if d1_orig.is_finite()
+                            && d2_orig.is_finite()
+                            && max_d.is_finite()
+                            && max_d > 1e-12
+                            && d1_orig > 0.0
+                            && d2_orig > 0.0
+                        {
                             let scale = target_val / max_d;
                             let s1 = fit
                                 .round_within_bound(d1_orig * scale)
@@ -2019,7 +2128,13 @@ impl PartDocument {
                     }
                     crate::failure::FitBound::AtLeast => {
                         let min_d = d1_orig.min(d2_orig);
-                        if min_d.is_finite() && min_d > 1e-12 && d1_orig > 0.0 && d2_orig > 0.0 {
+                        if d1_orig.is_finite()
+                            && d2_orig.is_finite()
+                            && min_d.is_finite()
+                            && min_d > 1e-12
+                            && d1_orig > 0.0
+                            && d2_orig > 0.0
+                        {
                             let scale = (target_val / min_d).max(1.0);
                             let s1 = fit
                                 .round_within_bound(d1_orig * scale)
@@ -2193,35 +2308,37 @@ impl PartDocument {
         cache: &mut RebuildCache,
         linear_deflection: f64,
     ) -> Result<(crate::failure::TransactionalRepairOutcome, RebuildOutput), String> {
-        // Capture pre-repair non-target error features on a warm baseline so we detect any newly
-        // introduced downstream breakage while still allowing repairs on models with pre-existing errors.
-        let baseline = self.rebuild_incremental(cache, linear_deflection);
-        let baseline_non_target_errors: HashSet<FeatureId> = baseline
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == crate::eval::Severity::Error && d.feature_id != feature_id)
-            .map(|d| d.feature_id)
-            .collect();
-
+        if !linear_deflection.is_finite() || linear_deflection <= 0.0 {
+            return Err("linear_deflection muss endlich und > 0 sein".into());
+        }
+        // Validate provenance, parameter bindings, and bound conformance FIRST so rejected/stale
+        // repairs NEVER touch or warm the caller's `RebuildCache`!
         let mut candidate = self.clone();
         let summary_de =
             candidate.apply_verified_geometry_fit_repair(feature_id, fit, expected_provenance)?;
-        let (param_name, attempted_val, tnp_ref_keys) = candidate
-            .extract_repair_binding(feature_id, fit.measure)
-            .unwrap_or_else(|| {
-                (
-                    expected_provenance.parameter_name.clone(),
-                    fit.suggested_repair_value().unwrap_or(fit.size),
-                    expected_provenance.tnp_ref_keys.clone(),
-                )
-            });
+        let Some((param_name, _, tnp_ref_keys)) =
+            candidate.extract_repair_binding(feature_id, fit.measure)
+        else {
+            return Err(format!(
+                "Repariertes Feature #{feature_id} besitzt keinen passenden {:?}-Parameter",
+                fit.measure
+            ));
+        };
+        let attempted_val = candidate.feature_satisfies_geometry_fit(feature_id, fit)?;
 
-        // Speculative rebuild on isolated cache so a geometrically infeasible candidate NEVER
-        // mutates `self` or pollutes the caller's `RebuildCache`.
-        let mut scratch_cache = RebuildCache::default();
-        let build = candidate.rebuild_incremental(&mut scratch_cache, linear_deflection);
+        // Capture pre-repair non-target error features on a warm baseline (O(1) on warm hit) so
+        // we detect any newly introduced downstream breakage while allowing repairs on parts with
+        // unrelated pre-existing errors.
+        let mut baseline_non_target_errors = self.cached_error_features(cache, linear_deflection);
+        baseline_non_target_errors.remove(&feature_id);
+
+        // Speculative staged rebuild reading warm prefix entries from `cache` with ZERO mutations
+        // to `cache` until strict verification succeeds!
+        let (build, staged_commit) =
+            candidate.rebuild_staged_against_cache(cache, linear_deflection);
         let policy = crate::failure::GeometryVerificationPolicy::strict();
-        let verified_vol = match policy.verify_rebuild_for_feature(
+        let verified_vol = match policy.verify_rebuild_for_feature_in_document(
+            &candidate,
             &build,
             feature_id,
             &baseline_non_target_errors,
@@ -2236,9 +2353,10 @@ impl PartDocument {
             }
         };
 
-        // Atomically commit BOTH verified document AND verified cache artifacts — zero second rebuild!
+        // Atomically commit BOTH verified document AND staged cache delta (preserving cache budget,
+        // eviction counters, warm prefix, and unaffected selective caches — zero second rebuild!).
         *self = candidate;
-        *cache = scratch_cache;
+        staged_commit.commit_into(cache);
         let verification = crate::failure::RepairVerificationStatus::GeometricallyVerified {
             verified_value: attempted_val,
             rebuilt_volume_mm3: verified_vol,
@@ -2628,6 +2746,85 @@ impl PartDocument {
             .mesh_arc
     }
 
+    /// Returns the set of `FeatureId`s currently carrying `Severity::Error` diagnostics using the
+    /// caller's warm `RebuildCache` (`O(1)` on warm hit, zero redundant cold rebuild).
+    pub fn cached_error_features(
+        &self,
+        cache: &mut RebuildCache,
+        linear_deflection: f64,
+    ) -> HashSet<FeatureId> {
+        let dag = DependencyGraph::build_with_tnp(
+            &self.features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
+        let prep = self.prepare_eval_features(&dag);
+        let mut err_fids: HashSet<FeatureId> = prep
+            .pre_diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .map(|d| d.feature_id)
+            .collect();
+        let limit = self
+            .rollback_count
+            .unwrap_or(prep.eval_features.len())
+            .min(prep.eval_features.len());
+        if limit == 0 {
+            return err_fids;
+        }
+        if !prep.geometry_stale && cache.chain_hashes.len() >= limit && cache.entries.len() >= limit
+        {
+            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+            let mut all_match = true;
+            for (i, feat) in prep.eval_features[..limit].iter().enumerate() {
+                prev_hash = prev_hash.and_then(|ph| {
+                    compute_feature_chain_hash(
+                        ph,
+                        feat,
+                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                        prep.blocked_features.contains(&feat.id),
+                    )
+                });
+                if prev_hash != Some(cache.chain_hashes[i]) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                if let Some(Some(entry)) = cache.entries.get(limit - 1) {
+                    err_fids.extend(
+                        entry
+                            .state
+                            .diagnostics
+                            .iter()
+                            .filter(|d| d.severity == crate::eval::Severity::Error)
+                            .map(|d| d.feature_id),
+                    );
+                    return err_fids;
+                }
+            }
+        }
+        self.rebuild_impl(Some(cache), linear_deflection, false, None)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .map(|d| d.feature_id)
+            .collect()
+    }
+
+    /// Evaluates `self` against an immutable reference to `base_cache` (reusing warm prefix
+    /// snapshots, selective DAG branch caches, and final artifacts at full speed) while staging
+    /// EVERY cache write into a [`crate::eval::StagedCacheCommit`] so a rollback or cancellation
+    /// leaves `base_cache` 100% untouched.
+    pub(crate) fn rebuild_staged_against_cache(
+        &self,
+        base_cache: &RebuildCache,
+        linear_deflection: f64,
+    ) -> (RebuildOutput, crate::eval::StagedCacheCommit) {
+        self.rebuild_staged_impl(base_cache, linear_deflection, true, None)
+    }
+
     /// Returns the number of `Severity::Error` diagnostics on the current document using the
     /// caller's warm `RebuildCache` without performing a redundant cold rebuild. On a warm cache
     /// hit this reads directly from the cached terminal `EvalState` in `O(1)` (`~10 us`, zero
@@ -2733,6 +2930,17 @@ impl PartDocument {
             &self.tnp_face_refs,
             &self.tnp_edge_refs,
         );
+
+        if cancel.is_some() {
+            if let Some(c) = cache {
+                let (out, staged) =
+                    self.rebuild_staged_impl(c, linear_deflection, materialize_owned_mesh, cancel);
+                if !out.cancelled && !is_cancelled() {
+                    staged.commit_into(c);
+                }
+                return out;
+            }
+        }
 
         let (
             mut state,
@@ -2862,10 +3070,11 @@ impl PartDocument {
                     let prev_had_solid = st.current_solid.is_some();
                     st.tnp_advanced_inline = false;
                     let ft0 = Instant::now();
+                    let mut target = crate::eval::SelectiveCacheTarget::Direct(c);
                     let selective_hit = st.apply_feature_with_selective_cache(
                         feat,
                         dag_branch_hashes.get(&feat.id).copied(),
-                        c,
+                        &mut target,
                     );
                     let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                     eval_count += 1;
@@ -3271,6 +3480,565 @@ impl PartDocument {
             geometry_stale,
             cancelled: false,
         }
+    }
+
+    fn rebuild_staged_impl(
+        &self,
+        base_cache: &RebuildCache,
+        linear_deflection: f64,
+        materialize_owned_mesh: bool,
+        cancel: Option<&crate::job::CancellationToken>,
+    ) -> (RebuildOutput, crate::eval::StagedCacheCommit) {
+        let t0 = Instant::now();
+        let _occt_cancel_guard =
+            cancel.map(|tok| hainbuch_kernel::ScopedOcctCancelGuard::bind(tok.kernel_flag()));
+        let is_cancelled = || cancel.is_some_and(crate::job::CancellationToken::is_cancelled);
+
+        let dag = DependencyGraph::build_with_tnp(
+            &self.features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
+        let PreparedEvalPlan {
+            resolved_parameters,
+            eval_features,
+            mut pre_diagnostics,
+            blocked_features,
+            geometry_stale,
+        } = self.prepare_eval_features(&dag);
+        let directly_diagnosed_blocked: HashSet<FeatureId> = pre_diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error)
+            .map(|d| d.feature_id)
+            .collect();
+        let mut blocked_feature_ids: Vec<FeatureId> = blocked_features.iter().copied().collect();
+        blocked_feature_ids.sort_unstable();
+
+        let limit = self
+            .rollback_count
+            .unwrap_or(eval_features.len())
+            .min(eval_features.len());
+        let dag_branch_hashes = compute_dag_branch_hashes(
+            &eval_features[..limit],
+            &blocked_features,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        );
+
+        let mut staged = crate::eval::StagedCacheCommit {
+            clear_first: false,
+            truncate_prefix: base_cache.chain_hashes.len(),
+            replace_entries: Vec::new(),
+            append_entries: Vec::new(),
+            selective_overlay: RebuildCache::default(),
+            update_final_artifacts: false,
+            final_artifacts: None,
+        };
+
+        let make_cancelled =
+            |st: EvalState,
+             timings: Vec<FeatureTiming>,
+             reused: usize,
+             evaluated: usize,
+             sel_hits: usize,
+             res_params: HashMap<String, f64>,
+             dep_graph: DependencyGraph,
+             blocked_ids: Vec<FeatureId>,
+             stale: bool,
+             staged_commit: crate::eval::StagedCacheCommit| {
+                (
+                    RebuildOutput {
+                        solid: None,
+                        mesh: RenderMesh::default(),
+                        mesh_arc: None,
+                        mass_props: MassProperties::default(),
+                        mass_grams: 0.0,
+                        diagnostics: st.diagnostics,
+                        sketch_reports: st.sketch_reports,
+                        reference_geometry: Vec::new(),
+                        resolved_planes: Vec::new(),
+                        resolved_parameters: res_params,
+                        dag: dep_graph,
+                        detected_threads: Vec::new(),
+                        detected_knurls: Vec::new(),
+                        feature_timings: timings,
+                        geometry_audit: None,
+                        last_operation_quality: None,
+                        last_heal_report: None,
+                        tnp_registry: st.tnp_registry,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        reused_features: reused,
+                        evaluated_features: evaluated,
+                        selective_cache_hits: sel_hits,
+                        blocked_feature_ids: blocked_ids,
+                        geometry_stale: stale,
+                        cancelled: true,
+                    },
+                    staged_commit,
+                )
+            };
+
+        if is_cancelled() {
+            return make_cancelled(
+                EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone()),
+                Vec::new(),
+                0,
+                0,
+                0,
+                resolved_parameters,
+                dag,
+                blocked_feature_ids,
+                geometry_stale,
+                staged,
+            );
+        }
+
+        let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
+        let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+        for feat in &eval_features {
+            let h = prev_hash.and_then(|ph| {
+                compute_feature_chain_hash(
+                    ph,
+                    feat,
+                    self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                    self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                    blocked_features.contains(&feat.id),
+                )
+            });
+            chain_hashes.push(h);
+            prev_hash = h;
+        }
+
+        let mut k = 0usize;
+        while k < base_cache.chain_hashes.len()
+            && k < chain_hashes.len()
+            && chain_hashes[k] == Some(base_cache.chain_hashes[k])
+        {
+            k += 1;
+        }
+        staged.truncate_prefix = k;
+
+        let max_resume = k.min(limit);
+        let mut start = 0usize;
+        let mut state = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
+        let mut virtual_len = k;
+        if max_resume > 0 {
+            if let Some(snap_idx) = base_cache.entries[..max_resume]
+                .iter()
+                .rposition(|e| e.is_some())
+            {
+                if let Some(ref entry) = base_cache.entries[snap_idx] {
+                    match entry.state.try_clone() {
+                        Ok(mut cloned) => {
+                            cloned.tnp_face_refs = self.tnp_face_refs.clone();
+                            cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                            start = snap_idx + 1;
+                            state = cloned;
+                        }
+                        Err(_) => {
+                            staged.clear_first = true;
+                            staged.truncate_prefix = 0;
+                            virtual_len = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut feature_timings = Vec::with_capacity(limit);
+        for (i, feat) in eval_features.iter().enumerate().take(start) {
+            let (fc, ec) = base_cache
+                .entries
+                .get(i)
+                .and_then(|e| e.as_ref())
+                .map(|ce| (ce.state.last_face_count, ce.state.last_edge_count))
+                .unwrap_or((state.last_face_count, state.last_edge_count));
+            feature_timings.push(FeatureTiming {
+                feature_id: feat.id,
+                name: feat.name.clone(),
+                icon: feat.icon().to_string(),
+                elapsed_ms: 0.0,
+                from_cache: true,
+                face_count: fc,
+                edge_count: ec,
+            });
+        }
+
+        let mut snapshot_ok = true;
+        let mut selective_cache_hits = 0usize;
+        let mut evaluated_features = 0usize;
+        for i in start..limit {
+            if is_cancelled() {
+                return make_cancelled(
+                    state,
+                    feature_timings,
+                    start,
+                    evaluated_features,
+                    selective_cache_hits,
+                    resolved_parameters,
+                    dag,
+                    blocked_feature_ids,
+                    geometry_stale,
+                    staged,
+                );
+            }
+            let feat = &eval_features[i];
+            if blocked_features.contains(&feat.id) {
+                if !directly_diagnosed_blocked.contains(&feat.id) {
+                    state.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        format!(
+                            "Feature '{}' (#{}) blockiert wegen vorgelagerter ungültiger Parameterbindung oder Zyklus (Geometrie veraltet).",
+                            feat.name, feat.id
+                        ),
+                    ));
+                }
+                feature_timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: 0.0,
+                    from_cache: false,
+                    face_count: state.last_face_count,
+                    edge_count: state.last_edge_count,
+                });
+                snapshot_ok = false;
+                evaluated_features += 1;
+                continue;
+            }
+
+            let prev_gen = state.solid_generation;
+            let prev_had_solid = state.current_solid.is_some();
+            state.tnp_advanced_inline = false;
+            let ft0 = Instant::now();
+            let mut target = crate::eval::SelectiveCacheTarget::Staged {
+                base: base_cache,
+                overlay: &mut staged.selective_overlay,
+            };
+            let selective_hit = state.apply_feature_with_selective_cache(
+                feat,
+                dag_branch_hashes.get(&feat.id).copied(),
+                &mut target,
+            );
+            let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+            evaluated_features += 1;
+            if is_cancelled() {
+                return make_cancelled(
+                    state,
+                    feature_timings,
+                    start,
+                    evaluated_features,
+                    selective_cache_hits,
+                    resolved_parameters,
+                    dag,
+                    blocked_feature_ids,
+                    geometry_stale,
+                    staged,
+                );
+            }
+            if selective_hit {
+                selective_cache_hits += 1;
+            }
+            if state.solid_generation != prev_gen {
+                if let Some(ch) = chain_hashes[i] {
+                    state.last_solid_chain_hash = ch;
+                }
+                if !state.tnp_advanced_inline {
+                    state.advance_tnp_after_feature(feat.id, prev_had_solid);
+                }
+                state.refresh_topology_counts();
+                if let Some(ref mut q) = state.last_operation_quality {
+                    let tnp_ok = state
+                        .tnp_registry
+                        .verify_completeness(state.last_face_count, None);
+                    q.set_tnp_complete(tnp_ok);
+                }
+            }
+            feature_timings.push(FeatureTiming {
+                feature_id: feat.id,
+                name: feat.name.clone(),
+                icon: feat.icon().to_string(),
+                elapsed_ms: felapsed,
+                from_cache: selective_hit,
+                face_count: state.last_face_count,
+                edge_count: state.last_edge_count,
+            });
+            if let Some(ch) = chain_hashes[i] {
+                if snapshot_ok && !geometry_stale && i < MAX_CACHE_ENTRIES {
+                    if !staged.clear_first && i < staged.truncate_prefix {
+                        if base_cache.entries.get(i).is_none_or(Option::is_none) {
+                            if let Ok(cloned) = state.try_clone() {
+                                let est_b = cloned.estimated_memory_bytes();
+                                staged.replace_entries.push((
+                                    i,
+                                    ch,
+                                    CacheEntry {
+                                        state: cloned,
+                                        estimated_bytes: est_b,
+                                    },
+                                ));
+                            }
+                        }
+                    } else if i == virtual_len {
+                        match state.try_clone() {
+                            Ok(cloned) => {
+                                let est_b = cloned.estimated_memory_bytes();
+                                staged.append_entries.push((
+                                    ch,
+                                    CacheEntry {
+                                        state: cloned,
+                                        estimated_bytes: est_b,
+                                    },
+                                ));
+                                virtual_len += 1;
+                            }
+                            Err(_) => {
+                                snapshot_ok = false;
+                            }
+                        }
+                    }
+                }
+            } else {
+                snapshot_ok = false;
+            }
+        }
+
+        let final_chain_hash = if limit > 0 && !geometry_stale {
+            chain_hashes[limit - 1]
+        } else {
+            None
+        };
+
+        if is_cancelled() {
+            return make_cancelled(
+                state,
+                feature_timings,
+                start,
+                evaluated_features,
+                selective_cache_hits,
+                resolved_parameters,
+                dag,
+                blocked_feature_ids,
+                geometry_stale,
+                staged,
+            );
+        }
+
+        if !pre_diagnostics.is_empty() {
+            pre_diagnostics.extend(state.diagnostics);
+            state.diagnostics = pre_diagnostics;
+        }
+
+        if state
+            .diagnostics
+            .iter()
+            .any(|d| d.failure_report.as_ref().is_some_and(|r| r.fit.is_some()))
+        {
+            let doc_hash = crate::evidence::ContentHash::from_json(self);
+            for diag in &mut state.diagnostics {
+                if let Some(ref mut rep) = diag.failure_report {
+                    if let Some(fit) = rep.fit {
+                        rep.provenance =
+                            self.build_repair_provenance(diag.feature_id, fit.measure, &doc_hash);
+                    }
+                }
+            }
+        }
+
+        let deflection_bits = linear_deflection.to_bits();
+        let cached_hit = if geometry_stale {
+            staged.update_final_artifacts = true;
+            staged.final_artifacts = None;
+            None
+        } else {
+            base_cache
+                .final_artifacts
+                .as_ref()
+                .filter(|fa| {
+                    fa.deflection_bits == deflection_bits
+                        && ((evaluated_features == 0 && Some(fa.chain_hash) == final_chain_hash)
+                            || (state.current_solid.is_some()
+                                && state.solid_generation > 0
+                                && state.last_solid_chain_hash != 0
+                                && fa.solid_generation == state.solid_generation
+                                && fa.solid_chain_hash == state.last_solid_chain_hash))
+                })
+                .map(|fa| {
+                    (
+                        std::sync::Arc::clone(&fa.mesh),
+                        fa.mass_props,
+                        fa.geometry_audit.clone(),
+                    )
+                })
+        };
+
+        let (mesh_arc_opt, mesh, mass_props, geometry_audit) =
+            if let Some((m_arc, mp, ga)) = cached_hit {
+                let m_owned = if materialize_owned_mesh {
+                    (*m_arc).clone()
+                } else {
+                    RenderMesh::default()
+                };
+                (Some(m_arc), m_owned, mp, ga)
+            } else if let Some(ref solid) = state.current_solid {
+                let m_raw = solid.tessellate(linear_deflection, 0.25);
+                if is_cancelled() {
+                    return make_cancelled(
+                        state,
+                        feature_timings,
+                        start,
+                        evaluated_features,
+                        selective_cache_hits,
+                        resolved_parameters,
+                        dag,
+                        blocked_feature_ids,
+                        geometry_stale,
+                        staged,
+                    );
+                }
+                let mp = solid.mass_properties();
+                let ga = Some(solid.validate_geometry_report());
+                if is_cancelled() {
+                    return make_cancelled(
+                        state,
+                        feature_timings,
+                        start,
+                        evaluated_features,
+                        selective_cache_hits,
+                        resolved_parameters,
+                        dag,
+                        blocked_feature_ids,
+                        geometry_stale,
+                        staged,
+                    );
+                }
+                let m_arc = std::sync::Arc::new(m_raw);
+                let m_owned = if materialize_owned_mesh {
+                    (*m_arc).clone()
+                } else {
+                    RenderMesh::default()
+                };
+                if let Some(fin_ch) = final_chain_hash {
+                    let est_b = crate::eval::estimate_mesh_bytes(&m_arc);
+                    staged.update_final_artifacts = true;
+                    staged.final_artifacts = Some(crate::eval::CachedFinalArtifacts {
+                        chain_hash: fin_ch,
+                        solid_chain_hash: state.last_solid_chain_hash,
+                        solid_generation: state.solid_generation,
+                        deflection_bits,
+                        mesh: std::sync::Arc::clone(&m_arc),
+                        mass_props: mp,
+                        geometry_audit: ga.clone(),
+                        estimated_bytes: est_b,
+                    });
+                }
+                (Some(m_arc), m_owned, mp, ga)
+            } else {
+                staged.update_final_artifacts = true;
+                staged.final_artifacts = None;
+                (None, RenderMesh::default(), MassProperties::default(), None)
+            };
+
+        if let (Some(ref solid), Some(ref m_arc)) = (&state.current_solid, &mesh_arc_opt) {
+            if !m_arc.faces.is_empty()
+                && state.tnp_registry.face_fingerprints.len() != m_arc.faces.len()
+            {
+                state
+                    .tnp_registry
+                    .populate_fingerprints_from_mesh(m_arc, solid);
+            }
+        }
+
+        let last_operation_quality = state.last_operation_quality.or_else(|| {
+            let tnp_ok = state
+                .tnp_registry
+                .verify_completeness(mass_props.num_faces as usize, mesh_arc_opt.as_deref());
+            geometry_audit.as_ref().map(|audit| {
+                hainbuch_kernel::OperationQualityReport::from_audit("Rebuild", audit, 0.0, tnp_ok)
+            })
+        });
+
+        if mass_props.num_solids > 1 {
+            if let Some(fid) = state.last_evaluated_id {
+                state.diagnostics.push(FeatureDiagnostic::warning(
+                    fid,
+                    DiagCode::MultipleSolids,
+                    format!(
+                        "Bauteil besteht aus {} getrennten Volumenkörpern",
+                        mass_props.num_solids
+                    ),
+                ));
+            }
+        }
+
+        let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
+
+        for up in &mut state.resolved_user_planes {
+            if let Some(fid) = up.feature_id {
+                if let Some(f) = self.features.iter().find(|n| n.id == fid) {
+                    up.name = f.name.clone();
+                }
+            }
+        }
+        for rg in &mut state.ref_geometry {
+            let (rg_id, rg_name) = match rg {
+                crate::eval::RefGeometry::Plane { id, name, .. }
+                | crate::eval::RefGeometry::Axis { id, name, .. }
+                | crate::eval::RefGeometry::Point { id, name, .. } => (*id, name),
+            };
+            if let Some(f) = self.features.iter().find(|n| n.id == rg_id) {
+                *rg_name = f.name.clone();
+            }
+        }
+
+        let mut resolved_planes = Vec::with_capacity(6 + state.resolved_user_planes.len());
+        for bp in BasePlane::ALL_SIX {
+            resolved_planes.push(ResolvedRefPlane {
+                feature_id: None,
+                base_plane: Some(bp),
+                name: bp.label().to_string(),
+                frame: bp.frame(),
+                visible: self.standard_plane_visibility[bp.index()],
+                color: bp.color(),
+                is_standard: true,
+            });
+        }
+        resolved_planes.extend(state.resolved_user_planes);
+
+        let detected_threads = recognize_threads_from_mesh(&mesh, &state.explicit_threads);
+        let detected_knurls = state.detected_knurls;
+
+        (
+            RebuildOutput {
+                solid: state.current_solid,
+                mesh,
+                mesh_arc: mesh_arc_opt,
+                mass_props,
+                mass_grams,
+                diagnostics: state.diagnostics,
+                sketch_reports: state.sketch_reports,
+                reference_geometry: state.ref_geometry,
+                resolved_planes,
+                resolved_parameters,
+                dag,
+                detected_threads,
+                detected_knurls,
+                feature_timings,
+                geometry_audit,
+                last_operation_quality,
+                last_heal_report: state.last_heal_report,
+                tnp_registry: state.tnp_registry,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                reused_features: start,
+                evaluated_features,
+                selective_cache_hits,
+                blocked_feature_ids,
+                geometry_stale,
+                cancelled: false,
+            },
+            staged,
+        )
     }
 }
 

@@ -3677,6 +3677,12 @@ impl BrepSolid {
         let angular = (deflection * 3.0).clamp(0.08, 0.25);
         let mesh = self.tessellate(deflection, angular);
         if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+            if ScopedOcctCancelGuard::current_thread_is_cancelled() {
+                return Err(KernelError {
+                    code: KernelErrorCode::Cancelled,
+                    message: "OBJ export cooperatively cancelled during tessellation".to_string(),
+                });
+            }
             return Err(KernelError {
                 code: KernelErrorCode::NullShape,
                 message: "Cannot export empty tessellated mesh to OBJ".to_string(),
@@ -3730,6 +3736,12 @@ impl BrepSolid {
         let angular = (deflection * 3.0).clamp(0.08, 0.25);
         let mesh = self.tessellate(deflection, angular);
         if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+            if ScopedOcctCancelGuard::current_thread_is_cancelled() {
+                return Err(KernelError {
+                    code: KernelErrorCode::Cancelled,
+                    message: "glTF export cooperatively cancelled during tessellation".to_string(),
+                });
+            }
             return Err(KernelError {
                 code: KernelErrorCode::NullShape,
                 message: "Cannot export empty tessellated mesh to glTF".to_string(),

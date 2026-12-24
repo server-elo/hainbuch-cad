@@ -260,6 +260,37 @@ impl DocumentController {
         self.push_undo_labeled("Modell-Aenderung");
     }
 
+    /// Refreshes `RepairProvenance.doc_hash` on cached diagnostics after a non-rebuilding visual
+    /// UI edit (plane visibility, saved views, material change) ONLY when the feature's parameter
+    /// value and persistent TNP bindings still match verbatim.
+    pub fn refresh_provenance_hashes_after_visual_edit(&mut self) {
+        if !self.diagnostics.iter().any(|d| {
+            d.failure_report
+                .as_ref()
+                .is_some_and(|r| r.provenance.is_some() && r.fit.is_some())
+        }) {
+            return;
+        }
+        let live_hash = hainbuch_core::evidence::ContentHash::from_json(&self.doc);
+        for diag in &mut self.diagnostics {
+            if let Some(ref mut rep) = diag.failure_report {
+                if let (Some(fit), Some(prev_prov)) = (rep.fit, rep.provenance.as_ref()) {
+                    if let Some(fresh) =
+                        self.doc
+                            .build_repair_provenance(diag.feature_id, fit.measure, &live_hash)
+                    {
+                        if fresh.parameter_name == prev_prov.parameter_name
+                            && (fresh.original_value - prev_prov.original_value).abs() <= 1e-9
+                            && fresh.tnp_ref_keys == prev_prov.tnp_ref_keys
+                        {
+                            rep.provenance = Some(fresh);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Executes a validated [`hainbuch_core::command_engine::DomainCommand`] through the unified
     /// Command Engine (shared identically with Web, CLI, and MCP), pushing an Undo snapshot and
     /// applying the incremental rebuild ONLY when committed and state actually changed.
@@ -271,22 +302,40 @@ impl DocumentController {
         hainbuch_core::command_engine::CommandReceipt,
         hainbuch_core::command_engine::CommandError,
     > {
-        // Flush any open interactive preview transaction BEFORE mutating `self.doc` so
-        // `push_undo_snapshot_labeled` never triggers a redundant post-mutation OCCT rebuild.
-        if !opts.dry_run && self.active_tx.is_some() {
-            self.commit_transaction();
-        }
+        // Hold any open interactive transaction across execution so a rejected/rolled-back
+        // command NEVER prematurely commits the user's unfinished transaction!
+        let saved_tx = if !opts.dry_run {
+            self.active_tx.take()
+        } else {
+            None
+        };
         let pre_snapshot = self.doc.clone();
-        let (receipt, out) = hainbuch_core::command_engine::execute_domain_command_with_cache(
+        let exec_res = hainbuch_core::command_engine::execute_domain_command_with_cache(
             &mut self.doc,
             &mut self.rebuild_cache,
             cmd,
             opts,
-        )?;
+        );
+        let (receipt, out) = match exec_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if saved_tx.is_some() {
+                    self.active_tx = saved_tx;
+                }
+                return Err(err);
+            }
+        };
         if receipt.committed && receipt.before_doc_hash != receipt.after_doc_hash {
+            if let Some(tx) = saved_tx {
+                if tx.modified {
+                    self.record_undo_entry(tx.snapshot, tx.label);
+                }
+            }
             self.push_undo_snapshot_labeled(pre_snapshot, receipt.command_summary.clone());
             self.apply_rebuild_output(out);
             self.mark_autosave_dirty();
+        } else if saved_tx.is_some() {
+            self.active_tx = saved_tx;
         }
         Ok(receipt)
     }

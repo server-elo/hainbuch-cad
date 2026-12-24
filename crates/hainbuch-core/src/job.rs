@@ -29,10 +29,10 @@ impl CancellationToken {
         self.kernel_flag.cancel();
     }
 
-    /// Returns `true` once [`Self::cancel`] has been invoked.
+    /// Returns `true` once [`Self::cancel`] or the paired kernel flag has been triggered.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire) || self.kernel_flag.is_cancelled()
     }
 
     /// Returns the paired OpenCASCADE C++ atomic cancellation flag for RAII thread binding.
@@ -121,9 +121,16 @@ impl FuelState {
         self.limit
     }
 
-    /// Sets `spent` directly (useful in saturation/overflow regression tests).
+    /// Sets `spent` directly on standalone, unclosed, reservation-free states
+    /// (intended for saturation/overflow regression tests; no-op on hierarchical or active states).
     pub fn store(&self, spent: u64, _order: Ordering) {
+        if self.parent.is_some() {
+            return;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.reserved > 0 {
+            return;
+        }
         g.spent = spent;
     }
 
@@ -145,6 +152,43 @@ impl FuelState {
     pub fn load_committed(&self) -> u64 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.spent.saturating_add(g.reserved)
+    }
+
+    fn check_ready(&self, caller_tighter_limit: Option<u64>) -> Result<(), JobError> {
+        let eff_limit = self.effective_limit(caller_tighter_limit);
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Err(JobError::OutOfFuel);
+        }
+        if let Some(lim) = eff_limit {
+            let Some(committed) = g.spent.checked_add(g.reserved) else {
+                return Err(JobError::OutOfFuel);
+            };
+            if committed > lim {
+                return Err(JobError::OutOfFuel);
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_closed(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+    }
+
+    /// Atomically closes a standalone (`parent.is_none()`) subtask state for `merge_subtask_fuel`,
+    /// returning its full committed work (`spent + reserved`) so un-settled reservations are never
+    /// dropped and already-merged or reserved-child states cannot be double-merged.
+    fn close_standalone_for_merge(&self) -> Result<u64, JobError> {
+        if self.parent.is_some() {
+            return Err(JobError::OutOfFuel);
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Err(JobError::OutOfFuel);
+        }
+        g.closed = true;
+        g.spent.checked_add(g.reserved).ok_or(JobError::OutOfFuel)
     }
 
     #[inline]
@@ -195,19 +239,18 @@ impl FuelState {
         if g.closed {
             return Err(JobError::OutOfFuel);
         }
+        let Some(next_reserved) = g.reserved.checked_add(requested) else {
+            return Err(JobError::OutOfFuel);
+        };
+        let Some(committed) = g.spent.checked_add(next_reserved) else {
+            return Err(JobError::OutOfFuel);
+        };
         if let Some(lim) = eff_limit {
-            let Some(committed) = g
-                .spent
-                .checked_add(g.reserved)
-                .and_then(|v| v.checked_add(requested))
-            else {
-                return Err(JobError::OutOfFuel);
-            };
             if committed > lim {
                 return Err(JobError::OutOfFuel);
             }
         }
-        g.reserved = g.reserved.saturating_add(requested);
+        g.reserved = next_reserved;
         Ok(())
     }
 
@@ -288,6 +331,20 @@ impl JobContext {
             memory_budget_bytes: None,
             fuel_limit: None,
             fuel_spent: Arc::new(FuelState::new()),
+        }
+    }
+
+    /// Creates a new [`JobContext`] combining a wall-clock deadline with an immutable
+    /// deterministic fuel ceiling stored directly in [`FuelState`].
+    pub fn with_deadline_and_fuel(deadline: Instant, fuel_limit: u64) -> Self {
+        Self {
+            cancellation: CancellationToken::new(),
+            deadline: Some(deadline),
+            progress: Arc::new(AtomicU32::new(0)),
+            max_dofs: None,
+            memory_budget_bytes: None,
+            fuel_limit: Some(fuel_limit),
+            fuel_spent: Arc::new(FuelState::with_limit(Some(fuel_limit), None)),
         }
     }
 
@@ -391,15 +448,7 @@ impl JobContext {
                 return Err(JobError::DeadlineExceeded);
             }
         }
-        if self.fuel_spent.is_closed() {
-            return Err(JobError::OutOfFuel);
-        }
-        if let Some(limit) = self.fuel_spent.effective_limit(self.fuel_limit) {
-            if self.fuel_spent.load_committed() > limit {
-                return Err(JobError::OutOfFuel);
-            }
-        }
-        Ok(())
+        self.fuel_spent.check_ready(self.fuel_limit)
     }
 
     /// Consumes `units` of deterministic work fuel atomically (overflow-safe saturation)
@@ -426,6 +475,10 @@ impl JobContext {
     /// [`Self::reserve_subtask_budget`], which atomically reserves `requested_limit` from this
     /// parent's `fuel_limit` before work starts and refunds unused fuel upon settlement.
     pub fn subtask_budget(&self, subtask_fuel_limit: u64) -> Self {
+        let state = Arc::new(FuelState::with_limit(Some(subtask_fuel_limit), None));
+        if self.check().is_err() {
+            state.mark_closed();
+        }
         Self {
             cancellation: self.cancellation.clone(),
             deadline: self.deadline,
@@ -433,7 +486,7 @@ impl JobContext {
             max_dofs: self.max_dofs,
             memory_budget_bytes: self.memory_budget_bytes,
             fuel_limit: Some(subtask_fuel_limit),
-            fuel_spent: Arc::new(FuelState::with_limit(Some(subtask_fuel_limit), None)),
+            fuel_spent: state,
         }
     }
 
@@ -470,10 +523,12 @@ impl JobContext {
         })
     }
 
-    /// Deterministically merges a finished subtask's consumed fuel into this parent context in a
-    /// fixed caller-defined order (overflow-safe saturating addition).
+    /// Deterministically closes a finished standalone subtask created by [`Self::subtask_budget`]
+    /// and merges its full committed fuel (`spent + reserved`) into this parent context in a
+    /// fixed caller-defined order (overflow-safe, prevents reuse or double-merging).
     pub fn merge_subtask_fuel(&self, subtask: &JobContext) -> Result<(), JobError> {
-        self.consume_fuel(subtask.fuel_spent())
+        let total_committed = subtask.fuel_spent.close_standalone_for_merge()?;
+        self.consume_fuel(total_committed)
     }
 
     /// Returns total deterministic work units consumed so far.

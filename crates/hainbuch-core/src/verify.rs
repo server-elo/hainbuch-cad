@@ -1027,18 +1027,17 @@ pub fn verify_part_engineering(
                 .and_then(|()| {
                     // Embed CAx-IF Geometric Validation Properties before re-import so OCCT
                     // compatibility and CAx-IF volume/area/centroid fidelity are proved end-to-end.
-                    if let Ok(raw_step) = std::fs::read_to_string(&tmp_path) {
-                        if let Ok(with_gvp) =
-                            crate::step_validation::inject_step_validation_properties(
-                                &raw_step,
-                                mp.volume_mm3,
-                                mp.surface_area_mm2,
-                                mp.center_of_mass,
-                            )
-                        {
-                            let _ = std::fs::write(&tmp_path, with_gvp);
-                        }
-                    }
+                    let raw_step = std::fs::read_to_string(&tmp_path)
+                        .map_err(|e| format!("STEP read failed before CAx-IF injection: {e}"))?;
+                    let with_gvp = crate::step_validation::inject_step_validation_properties(
+                        &raw_step,
+                        mp.volume_mm3,
+                        mp.surface_area_mm2,
+                        mp.center_of_mass,
+                    )
+                    .map_err(|e| format!("CAx-IF GVP injection failed: {e}"))?;
+                    std::fs::write(&tmp_path, with_gvp)
+                        .map_err(|e| format!("STEP write failed after CAx-IF injection: {e}"))?;
                     let reimp = BrepSolid::import_step(&tmp_path)
                         .map_err(|e| format!("STEP re-import failed: {e}"))?;
                     let mp2 = reimp.mass_properties();
@@ -1076,8 +1075,7 @@ pub fn verify_part_engineering(
         let _ = std::fs::remove_file(&tmp_path);
         match rt_res {
             Ok((vol_err_pct, bb_err, valid_reimp, gvp_status)) => {
-                let gvp_ok =
-                    gvp_status != crate::step_validation::StepValidationStatus::Discrepancy;
+                let gvp_ok = gvp_status == crate::step_validation::StepValidationStatus::Verified;
                 let ok = valid_reimp
                     && gvp_ok
                     && vol_err_pct <= spec.step_volume_tolerance_pct

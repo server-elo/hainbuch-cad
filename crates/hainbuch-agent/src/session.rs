@@ -809,13 +809,22 @@ impl AgentSession {
             out.diagnostics
                 .iter()
                 .map(|d| {
-                    json!({
+                    let mut obj = json!({
                         "feature_id": d.feature_id,
                         "severity": format!("{:?}", d.severity),
                         "code": format!("{:?}", d.code),
                         "kernel_code": d.kernel_code.map(|k| format!("{k:?}")),
                         "message": d.message,
-                    })
+                    });
+                    if let Some(ref rep) = d.failure_report {
+                        if let Some(map) = obj.as_object_mut() {
+                            map.insert(
+                                "failure_report".to_string(),
+                                serde_json::to_value(rep).unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                    obj
                 })
                 .collect(),
         )
@@ -3794,7 +3803,7 @@ impl AgentSession {
         };
         let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
             return ToolResult::err(
-                "Missing required 'action' (suppress|unsuppress|rename|move|delete|set_fields)",
+                "Missing required 'action' (suppress|unsuppress|rename|move|delete|set_fields|repair_fit)",
                 json!({}),
             );
         };
@@ -3806,12 +3815,12 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        // Route rename/move/delete/suppress/unsuppress directly through the unified
+        // Route rename/move/delete/suppress/unsuppress/repair_fit directly through the unified
         // hainbuch_core::command_engine (shared identically with Desktop & Web /api/command)
-        // for consistent validation, receipts, and hash-gated undo hygiene.
+        // for consistent validation, receipts, provenance enforcement, and hash-gated undo hygiene.
         if matches!(
             action,
-            "rename" | "move" | "delete" | "suppress" | "unsuppress"
+            "rename" | "move" | "delete" | "suppress" | "unsuppress" | "repair_fit"
         ) {
             let cmd = match action {
                 "rename" => {
@@ -3853,6 +3862,61 @@ impl AgentSession {
                         suppressed: false,
                     }
                 }
+                "repair_fit" => {
+                    let diag_rep = self
+                        .last_build
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.feature_id == fid)
+                        .find_map(|d| d.failure_report.as_ref().filter(|r| r.fit.is_some()));
+                    let fit: hainbuch_core::failure::GeometryFit = if let Some(fit_val) =
+                        args.get("fit")
+                    {
+                        match serde_json::from_value(fit_val.clone()) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                return ToolResult::err(
+                                    format!("Invalid 'fit' payload for repair_fit: {e}"),
+                                    json!({ "rolled_back": true }),
+                                );
+                            }
+                        }
+                    } else if let Some(f) = diag_rep.and_then(|r| r.fit) {
+                        f
+                    } else {
+                        return ToolResult::err(
+                            format!(
+                                "repair_fit requires explicit 'fit' or an active GeometryFailureReport with fit on feature #{fid}"
+                            ),
+                            json!({ "rolled_back": true }),
+                        );
+                    };
+                    let provenance: Option<hainbuch_core::failure::RepairProvenance> =
+                        if let Some(prov_val) = args.get("provenance") {
+                            if prov_val.is_null() {
+                                None
+                            } else {
+                                match serde_json::from_value(prov_val.clone()) {
+                                    Ok(p) => Some(p),
+                                    Err(e) => {
+                                        return ToolResult::err(
+                                            format!(
+                                                "Invalid 'provenance' payload for repair_fit: {e}"
+                                            ),
+                                            json!({ "rolled_back": true }),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            diag_rep.and_then(|r| r.provenance.clone())
+                        };
+                    hainbuch_core::command_engine::DomainCommand::RepairFeatureGeometryFit {
+                        feature_id: fid,
+                        fit,
+                        provenance,
+                    }
+                }
                 _ => {
                     hainbuch_core::command_engine::DomainCommand::DeleteFeature { feature_id: fid }
                 }
@@ -3885,16 +3949,33 @@ impl AgentSession {
                     let mass_props_json = Self::mass_props_json(&build_out);
                     let diagnostics_json = Self::diagnostics_json(&build_out);
                     let cascaded_ids: Vec<FeatureId> =
-                        if matches!(action, "suppress" | "unsuppress") && receipt.committed {
-                            self.doc
-                                .features
-                                .iter()
-                                .filter(|f| {
-                                    f.id != fid
-                                        && prev_suppressed.get(&f.id).copied() != Some(f.suppressed)
-                                })
-                                .map(|f| f.id)
-                                .collect()
+                        if matches!(action, "suppress" | "unsuppress") {
+                            if receipt.committed {
+                                self.doc
+                                    .features
+                                    .iter()
+                                    .filter(|f| {
+                                        f.id != fid
+                                            && prev_suppressed.get(&f.id).copied()
+                                                != Some(f.suppressed)
+                                    })
+                                    .map(|f| f.id)
+                                    .collect()
+                            } else {
+                                let mut preview_doc = self.doc.clone();
+                                let _ = preview_doc
+                                    .set_feature_suppressed_checked(fid, action == "suppress");
+                                preview_doc
+                                    .features
+                                    .iter()
+                                    .filter(|f| {
+                                        f.id != fid
+                                            && prev_suppressed.get(&f.id).copied()
+                                                != Some(f.suppressed)
+                                    })
+                                    .map(|f| f.id)
+                                    .collect()
+                            }
                         } else {
                             Vec::new()
                         };
@@ -3904,8 +3985,14 @@ impl AgentSession {
                         }
                         self.last_build = build_out;
                     }
+                    let repair_verified = receipt.repair_verification.as_ref().is_none_or(|st| {
+                        matches!(
+                            st,
+                            hainbuch_core::failure::RepairVerificationStatus::GeometricallyVerified { .. }
+                        )
+                    });
                     ToolResult::ok(json!({
-                        "ok": receipt.error_count == 0,
+                        "ok": receipt.error_count == 0 && repair_verified,
                         "dry_run": receipt.dry_run,
                         "committed": receipt.committed,
                         "feature_id": Some(fid),
@@ -3919,7 +4006,17 @@ impl AgentSession {
                     }))
                 }
                 Err(cmd_err) => {
-                    self.cache.clear();
+                    // Preserve warm `self.cache` on dry_run, pre-rebuild validation errors, and
+                    // staged auto-rollback failures (only clear if non-rollback RebuildFailed mutated it).
+                    if !dry_run
+                        && !auto_rollback
+                        && matches!(
+                            cmd_err,
+                            hainbuch_core::command_engine::CommandError::RebuildFailed(_)
+                        )
+                    {
+                        self.cache.clear();
+                    }
                     ToolResult::err(cmd_err.to_string(), json!({ "rolled_back": true }))
                 }
             };
@@ -7695,21 +7792,32 @@ impl AgentSession {
             };
         }
 
+        let mut caxif_gvp_injected: Option<bool> = None;
+        let mut caxif_gvp_warning: Option<String> = None;
         let res = match format.as_str() {
             "step" | "stp" => solid.export_step(&p).map(|()| {
                 // Embed CAx-IF Geometric Validation Properties (volume, surface area, centroid)
-                // so downstream CAD systems can verify imported B-Rep fidelity.
+                // so downstream CAD systems can verify imported B-Rep fidelity, and surface any
+                // injection failure transparently in the tool payload.
                 let mp = solid.mass_properties();
-                if let Ok(raw_step) = std::fs::read_to_string(&p) {
-                    if let Ok(with_gvp) =
+                match std::fs::read_to_string(&p)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw_step| {
                         hainbuch_core::step_validation::inject_step_validation_properties(
                             &raw_step,
                             mp.volume_mm3,
                             mp.surface_area_mm2,
                             mp.center_of_mass,
                         )
-                    {
-                        let _ = std::fs::write(&p, with_gvp);
+                    })
+                    .and_then(|with_gvp| std::fs::write(&p, with_gvp).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        caxif_gvp_injected = Some(true);
+                    }
+                    Err(err) => {
+                        caxif_gvp_injected = Some(false);
+                        caxif_gvp_warning = Some(err);
                     }
                 }
             }),
@@ -7760,14 +7868,23 @@ impl AgentSession {
         match res {
             Ok(()) => {
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                ToolResult::ok(json!({
+                let mut payload = json!({
                     "ok": true,
                     "format": format,
                     "output_path": p.to_string_lossy(),
                     "bytes_written": size,
                     "model_fingerprint_sha256": self.model_fingerprint(),
                     "mass_properties": Self::mass_props_json(&self.last_build),
-                }))
+                });
+                if let Some(injected) = caxif_gvp_injected {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("caxif_gvp_injected".to_string(), json!(injected));
+                        if let Some(warn) = caxif_gvp_warning {
+                            map.insert("caxif_gvp_warning".to_string(), json!(warn));
+                        }
+                    }
+                }
+                ToolResult::ok(payload)
             }
             Err(e) => ToolResult::err(format!("Export failed: {e}"), json!({})),
         }

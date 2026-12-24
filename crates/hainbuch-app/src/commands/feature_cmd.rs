@@ -247,6 +247,7 @@ pub struct PendingFeatureCmd {
     pub preview_heal_report: Option<DeepHealReport>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
+    pub preview_warning: Option<String>,
     pub preview_failure_report: Option<hainbuch_core::failure::GeometryFailureReport>,
     pub preview_elapsed_ms: f64,
     pub hole_pick_stage: Option<HolePickStage>,
@@ -938,6 +939,7 @@ impl PendingFeatureCmd {
             preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
+            preview_warning: None,
             preview_failure_report: None,
             preview_elapsed_ms: 0.0,
             hole_pick_stage,
@@ -995,6 +997,7 @@ impl PendingFeatureCmd {
             preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
+            preview_warning: None,
             preview_failure_report: None,
             preview_elapsed_ms: 0.0,
             hole_pick_stage: None,
@@ -1606,6 +1609,8 @@ impl PendingFeatureCmd {
         self.preview_dirty = false;
         self.dirty_since = None;
         self.preview_error = None;
+        self.preview_warning = None;
+        self.preview_failure_report = None;
         self.has_initial_preview = true;
 
         if let FeatureKind::Shell {
@@ -1822,25 +1827,55 @@ impl PendingFeatureCmd {
             self.preview_dirty = false;
             self.preview_mesh = None;
             self.preview_error = None;
+            self.preview_warning = None;
+            self.preview_failure_report = None;
             return false;
         }
 
         let mut scratch = doc.clone();
-        scratch.rollback_count = None;
-        let fid = scratch.push_feature(self.name.clone(), self.kind.clone());
+        // Match AsyncPreviewWorker & commit: preserve active rollback bar position when rolled back!
+        let fid = if let Some(rb) = scratch.rollback_count {
+            let insert_idx = rb.min(scratch.features.len());
+            let new_fid = scratch.push_feature(self.name.clone(), self.kind.clone());
+            if let Some(node) = scratch.features.pop() {
+                scratch.features.insert(insert_idx, node);
+            }
+            scratch.rollback_count = Some(insert_idx + 1);
+            new_fid
+        } else {
+            scratch.push_feature(self.name.clone(), self.kind.clone())
+        };
         let out = scratch.rebuild_incremental(&mut self.rebuild_cache, 0.28);
         self.preview_heal_report = out.last_heal_report;
-        if let Some(diag) = out.diagnostics.iter().find(|d| d.feature_id == fid) {
+        let err_diag = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.feature_id == fid && d.severity == hainbuch_core::eval::Severity::Error)
+            .max_by_key(|d| usize::from(d.failure_report.is_some()));
+        let warn_diag = out
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == fid && d.severity != hainbuch_core::eval::Severity::Error);
+        if let Some(diag) = err_diag {
             self.preview_error = Some(diag.message.clone());
+            self.preview_warning = None;
             self.preview_failure_report = diag.failure_report.clone();
             self.preview_mesh = None;
-        } else if !out.mesh.positions.is_empty() {
-            self.preview_failure_report = None;
-            self.preview_mesh = Some(Arc::new(out.mesh));
-            self.preview_revision = self.preview_revision.wrapping_add(1);
         } else {
-            self.preview_failure_report = None;
-            self.preview_mesh = None;
+            self.preview_error = None;
+            if let Some(wdiag) = warn_diag {
+                self.preview_warning = Some(wdiag.message.clone());
+                self.preview_failure_report = wdiag.failure_report.clone();
+            } else {
+                self.preview_warning = None;
+                self.preview_failure_report = None;
+            }
+            if !out.mesh.positions.is_empty() {
+                self.preview_mesh = Some(Arc::new(out.mesh));
+                self.preview_revision = self.preview_revision.wrapping_add(1);
+            } else {
+                self.preview_mesh = None;
+            }
         }
         false
     }
@@ -1868,11 +1903,12 @@ impl PendingFeatureCmd {
                 self.preview_elapsed_ms = res.elapsed_ms;
                 self.preview_heal_report = res.heal_report;
                 self.preview_error = res.error;
+                self.preview_warning = res.warning;
                 self.preview_failure_report = res.failure_report;
                 if let Some(m) = res.mesh {
                     self.preview_mesh = Some(m);
                     self.preview_revision = self.preview_revision.wrapping_add(1);
-                } else if self.preview_error.is_some() {
+                } else {
                     self.preview_mesh = None;
                 }
             }
@@ -1882,6 +1918,7 @@ impl PendingFeatureCmd {
             self.cancel_preview();
             self.preview_mesh = None;
             self.preview_plane_frame = None;
+            self.preview_warning = None;
             self.preview_failure_report = None;
             self.dirty_since = None;
             return false;
@@ -1930,7 +1967,12 @@ impl PendingFeatureCmd {
             _ => false,
         };
         if is_instant {
-            self.cancel_preview();
+            // Cancel any superseded background worker job WITHOUT clearing `preview_dirty` so
+            // `update_preview_if_needed` actually runs the instant plane/validation update!
+            if let Some(ref mut worker) = self.async_worker {
+                worker.cancel_current();
+            }
+            self.dirty_since = None;
             return self.update_preview_if_needed(doc, resolved_planes, solid, existing_mesh);
         }
 
@@ -1953,6 +1995,7 @@ impl PendingFeatureCmd {
         self.dirty_since = None;
         self.has_initial_preview = true;
         self.preview_plane_frame = None;
+        self.preview_failure_report = None;
 
         // 4. Dispatch non-blocking OCCT rebuild to reusable background worker (cancels any superseded preview!)
         let worker = self
@@ -2083,8 +2126,11 @@ impl PendingFeatureCmd {
 
     /// Commits this pending command into `ctrl` with a single atomic Undo snapshot,
     /// using the typed `PartDocument` builders for Direct Editing and Deep Heal.
-    pub fn commit(self, ctrl: &mut DocumentController) -> Result<FeatureId, String> {
+    pub fn commit(mut self, ctrl: &mut DocumentController) -> Result<FeatureId, String> {
         self.validate_before_commit()?;
+        // Stop any active background preview worker BEFORE touching OCCT on commit so the worker
+        // never contends for `g_occt_kernel_mutex` during `ctrl.rebuild()`.
+        self.cancel_preview();
 
         ctrl.push_undo_labeled(format!("Feature: {}", self.name));
         let mesh_ref = (!ctrl.mesh.faces.is_empty()).then_some(ctrl.mesh.as_ref());
@@ -2291,6 +2337,17 @@ impl PendingFeatureCmd {
             FeatureKind::PipeRouting { spec } => ctrl.doc.add_pipe_routing(self.name, spec),
             other => ctrl.doc.push_feature(self.name, other),
         };
+        // Align committed insertion position with sync & async preview when rollback bar is active.
+        if let Some(rb) = ctrl.doc.rollback_count {
+            let insert_idx = rb.min(ctrl.doc.features.len().saturating_sub(1));
+            if let Some(cur_pos) = ctrl.doc.features.iter().position(|f| f.id == fid) {
+                if cur_pos > insert_idx {
+                    let node = ctrl.doc.features.remove(cur_pos);
+                    ctrl.doc.features.insert(insert_idx, node);
+                    ctrl.doc.rollback_count = Some(insert_idx + 1);
+                }
+            }
+        }
         ctrl.doc.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);
         ctrl.rebuild();
         Ok(fid)
@@ -3103,6 +3160,20 @@ mod tests {
         assert!(
             cmd2.select_hole_face(&compound_face).is_err(),
             "compound 2-axis tilt not representable by PlaneRef must return Err instead of drilling off-axis"
+        );
+    }
+
+    #[test]
+    fn poll_or_dispatch_async_preview_renders_instant_ref_plane_immediately() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let mut cmd = PendingFeatureCmd::start_ref_plane_offset(BasePlane::Top, None, "Oben", 25.0);
+        assert!(cmd.preview_dirty);
+        assert!(cmd.preview_plane_frame.is_none());
+        let computing = cmd.poll_or_dispatch_async_preview(&doc, &[], None, None);
+        assert!(!computing);
+        assert!(
+            cmd.preview_plane_frame.is_some(),
+            "instant RefPlane preview must populate preview_plane_frame instead of clearing preview_dirty before updating"
         );
     }
 }

@@ -1166,7 +1166,7 @@ impl TnpRegistry {
                 scored.push((score, fid));
             }
         }
-        if scored.len() < 2 {
+        if scored.len() != cands.len() || scored.len() < 2 {
             return base;
         }
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1233,7 +1233,7 @@ impl TnpRegistry {
                 scored.push((score, eid));
             }
         }
-        if scored.len() < 2 {
+        if scored.len() != cands.len() || scored.len() < 2 {
             return base;
         }
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

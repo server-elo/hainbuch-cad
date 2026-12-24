@@ -9036,3 +9036,116 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     );
     with_occt_cancellation(&f1, || ());
 }
+
+/// BENCH-53 (v19.2.0): End-to-End Deep Bug Audit Verification Gate — staged cache preservation on
+/// transactional rollback, SI-prefix squared/cubed STEP CAx-IF round-trip, ISO 965-1 handedness &
+/// Table 2 crest enforcement, and unique high-cost bipartite face matching.
+#[test]
+fn bench53_v19_2_deep_audit_sweep_integrity_gates() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::step_validation::{
+        inject_step_validation_properties, verify_step_validation_properties, StepValidationStatus,
+    };
+    use hainbuch_core::threads::{check_iso965_thread_fit, Iso965ToleranceClass};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_kernel::{solve_bipartite_face_assignment, BrepSolid};
+    use hainbuch_sketch::Sketch2D;
+
+    // 1. Staged cache preservation across auto-rollback (0 warm prefix loss!)
+    let mut doc = PartDocument::empty("Bench53_StagedRollback");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-12.0, -12.0, 24.0, 24.0, false);
+    let sk_id = doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Box24",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut cache = RebuildCache::default();
+    let base = doc.rebuild_incremental(&mut cache, 0.25);
+    assert_eq!(cache.len(), 2);
+    let f_id = doc.push_feature(
+        "BadF",
+        FeatureKind::Fillet {
+            edge_ids: vec![base.mesh.edges[0].id],
+            edge_signatures: Vec::new(),
+            radius_mm: 40.0,
+            radius_end_mm: None,
+        },
+    );
+    let fail = doc.rebuild_incremental(&mut cache, 0.25);
+    let rep = fail
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == f_id)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("rep");
+    // Infeasible batch (delete repaired feature) must roll back AND keep warm cache at len == 3!
+    let bad_batch = DomainCommand::Batch {
+        commands: vec![
+            DomainCommand::RepairFeatureGeometryFit {
+                feature_id: f_id,
+                fit: rep.fit.expect("fit"),
+                provenance: rep.provenance.clone(),
+            },
+            DomainCommand::DeleteFeature { feature_id: f_id },
+        ],
+    };
+    assert!(execute_domain_command_with_cache(
+        &mut doc,
+        &mut cache,
+        &bad_batch,
+        &CommandExecutionOptions::default(),
+    )
+    .is_err());
+    let warm_after = doc.rebuild_incremental(&mut cache, 0.25);
+    assert_eq!(
+        warm_after.evaluated_features, 0,
+        "rolled-back command must preserve warm cache completely"
+    );
+
+    // 2. STEP export + CAx-IF injection + round-trip verification
+    let b = BrepSolid::make_box([30.0, 20.0, 10.0], [0.0, 0.0, 0.0]).expect("box");
+    let mp = b.mass_properties();
+    let tmp = std::env::temp_dir().join("hainbuch_bench53_gvp.step");
+    b.export_step(&tmp).expect("export_step");
+    let raw = std::fs::read_to_string(&tmp).expect("read");
+    let with_gvp = inject_step_validation_properties(
+        &raw,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+    )
+    .expect("inject_gvp");
+    let vrep = verify_step_validation_properties(
+        &with_gvp,
+        mp.volume_mm3,
+        mp.surface_area_mm2,
+        mp.center_of_mass,
+        30.0,
+        1e-3,
+    );
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(vrep.status, StepValidationStatus::Verified);
+
+    // 3. ISO 965-1 & Bipartite matching gates
+    assert!(Iso965ToleranceClass::parse("5g").is_none());
+    assert!(check_iso965_thread_fit("M12x1.5-6g-LH", "M12x1.5-6H").is_err());
+    assert!(check_iso965_thread_fit("M12x1.5-6g-LH", "M12x1.5-6H-LH").is_ok());
+    let match1 = solve_bipartite_face_assignment(1, 1, &[8.0]);
+    assert_eq!(match1.matched_count, 1);
+    assert_eq!(match1.ambiguous_count, 0);
+}

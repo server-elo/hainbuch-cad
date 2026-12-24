@@ -89,6 +89,66 @@ pub fn screen_drag_to_axis_delta_mm(
     }
 }
 
+/// Converts a 2D viewport pixel drag vector into exact 3D millimeter displacements `(da, db)`
+/// along two non-collinear world axes `axis_a` and `axis_b` using exact 2x2 screen-space Jacobian
+/// inversion (prevents cross-axis double counting when projected axes are non-orthogonal on screen).
+pub fn screen_drag_to_plane_delta_mm(
+    view_proj: Mat4,
+    viewport_w: f32,
+    viewport_h: f32,
+    handle_world_pos: Vec3,
+    axis_a: Vec3,
+    axis_b: Vec3,
+    drag_delta_px: glam::Vec2,
+) -> Option<(f64, f64)> {
+    let ua = axis_a.normalize_or_zero();
+    let ub = axis_b.normalize_or_zero();
+    if ua.length_squared() < 0.5 || ub.length_squared() < 0.5 {
+        return None;
+    }
+    let ref_mm = 10.0_f32;
+    let s0 = project_world_to_viewport(view_proj, handle_world_pos, viewport_w, viewport_h)?;
+    let sa = project_world_to_viewport(
+        view_proj,
+        handle_world_pos + ua * ref_mm,
+        viewport_w,
+        viewport_h,
+    )?;
+    let sb = project_world_to_viewport(
+        view_proj,
+        handle_world_pos + ub * ref_mm,
+        viewport_w,
+        viewport_h,
+    )?;
+    let ja = (sa - s0) / ref_mm;
+    let jb = (sb - s0) / ref_mm;
+    let det = (ja.x as f64) * (jb.y as f64) - (ja.y as f64) * (jb.x as f64);
+    if !det.is_finite() || det.abs() < 1e-4 {
+        return None;
+    }
+    let dx = drag_delta_px.x as f64;
+    let dy = drag_delta_px.y as f64;
+    let da = (dx * (jb.y as f64) - dy * (jb.x as f64)) / det;
+    let db = ((ja.x as f64) * dy - (ja.y as f64) * dx) / det;
+    if da.is_finite() && db.is_finite() {
+        Some((da, db))
+    } else {
+        None
+    }
+}
+
+/// Clears any persisted On-Canvas drag or inline-edit temporary state for `id_salt` when a
+/// pending feature command is cancelled, committed, or invalidated by Undo/Redo.
+pub fn clear_drag_gizmo_inline_state(ctx: &egui::Context, id_salt: &str) {
+    ctx.data_mut(|d| {
+        d.remove::<f64>(Id::new((id_salt, "direct_drag_raw_mm")));
+        d.remove::<bool>(Id::new((id_salt, "on_canvas_edit_open")));
+        d.remove::<bool>(Id::new((id_salt, "on_canvas_edit_just_opened")));
+        d.remove::<String>(Id::new((id_salt, "on_canvas_edit_buf")));
+        d.remove::<crate::ui::UnitSystem>(Id::new((id_salt, "on_canvas_edit_unit")));
+    });
+}
+
 /// Renders the Hainbuch CAD Direct-3D 2D Overlay Ruler parallel to the screen-space drag axis
 /// with 1 mm / 5 mm / 10 mm tick marks and a live HAINBUCH-Red value indicator.
 #[allow(clippy::too_many_arguments)]
@@ -875,14 +935,16 @@ pub fn draw_triad_gizmo(
                 .unwrap_or((0.0, 0.0));
             if dpx.length_sq() > 1e-4 {
                 let g = glam::Vec2::new(dpx.x, dpx.y);
-                if let Some(da) =
-                    screen_drag_to_axis_delta_mm(view_proj, vw, vh, spec.origin_world, dir_a, g)
-                {
+                if let Some((da, db)) = screen_drag_to_plane_delta_mm(
+                    view_proj,
+                    vw,
+                    vh,
+                    spec.origin_world,
+                    dir_a,
+                    dir_b,
+                    g,
+                ) {
                     acc_a += da;
-                }
-                if let Some(db) =
-                    screen_drag_to_axis_delta_mm(view_proj, vw, vh, spec.origin_world, dir_b, g)
-                {
                     acc_b += db;
                 }
             }
@@ -1162,5 +1224,31 @@ mod tests {
         assert!((inch_mm - 25.4).abs() < 1e-9);
         assert_eq!(parse_on_canvas_value_mm("NaN", UnitSystem::Mm), None);
         assert_eq!(parse_on_canvas_value_mm("abc", UnitSystem::Mm), None);
+    }
+
+    #[test]
+    fn screen_drag_to_plane_delta_mm_recovers_exact_non_orthogonal_isometric_plane_deltas() {
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.distance = 220.0;
+        cam.set_standard_view(StandardView::Isometric);
+        let vw = 800.0_f32;
+        let vh = 600.0_f32;
+        let aspect = vw / vh;
+        for mode in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+            cam.projection = mode;
+            let vp = cam.view_proj(aspect);
+            let origin = Vec3::new(10.0, 5.0, -8.0);
+            let p0 = project_world_to_viewport(vp, origin, vw, vh).unwrap();
+            let p1 = project_world_to_viewport(vp, origin + Vec3::X * 12.0 - Vec3::Z * 7.0, vw, vh)
+                .unwrap();
+            let (dx, dz) =
+                screen_drag_to_plane_delta_mm(vp, vw, vh, origin, Vec3::X, Vec3::Z, p1 - p0)
+                    .expect("isometric XZ plane drag must invert cleanly");
+            assert!(
+                (dx - 12.0).abs() < 0.25 && (dz + 7.0).abs() < 0.25,
+                "expected (+12, -7) mm in {mode:?}, got ({dx:.3}, {dz:.3})"
+            );
+        }
     }
 }

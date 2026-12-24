@@ -5247,3 +5247,453 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(inject_step_validation_properties(unknown, 1000.0, 600.0, [0.0; 3]).is_err());
     }
 }
+
+/// VAL-25 (v19.2.0): Comprehensive Deep Bug Audit Sweep Regression Suite covering all P0/P1/P2
+/// fixes across C++ Kernel FFI, Fuel/Cancellation Concurrency, Atomic Cache & Repair Verification,
+/// STEP CAx-IF Unit Scaling & Parser Edge Cases, ISO 965-1 Threads, TNP Fingerprints, and FEM GCI.
+#[test]
+fn val25_v19_2_deep_bug_sweep_regression_gates() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::failure::{
+        FitBound, FitMeasure, GeometryFit, GeometryVerificationPolicy, RepairVerificationStatus,
+    };
+    use hainbuch_core::fem::{
+        compute_richardson_gci, AdaptiveConvergenceStep, FemMesherKind, GciConvergenceStatus,
+    };
+    use hainbuch_core::job::{CancellationToken, JobContext, JobError};
+    use hainbuch_core::step_validation::{
+        inject_step_validation_properties, verify_step_validation_properties, StepValidationStatus,
+    };
+    use hainbuch_core::threads::{
+        check_iso965_thread_fit, parse_iso965_thread_limits, Iso965ToleranceClass,
+    };
+    use hainbuch_core::tnp::{
+        TnpFaceKey, TnpGeometryFingerprint, TnpRegistry, TnpResolutionOutcome, TnpResolutionPolicy,
+        TnpRole, TnpSplitLink,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_kernel::{
+        solve_bipartite_face_assignment, with_occt_cancellation, BrepSolid, KernelCancelFlag,
+        KernelErrorCode, SurfaceKind,
+    };
+    use hainbuch_sketch::Sketch2D;
+    use std::collections::HashSet;
+
+    // 1. C++ Kernel FFI: bipartite overflow guard + unique non-ambiguous high-cost match +
+    //    deep_copy boolean_recovery preservation + project_points length invariant + cancel export!
+    {
+        let huge = solve_bipartite_face_assignment(5000, 5000, &[]);
+        assert_eq!(huge.matched_count, 0);
+
+        // Unique 1x1 face match with cost 7.5 (below 9.5 acceptance, previously falsely rejected
+        // against dummy UNMATCHED_COST = 10.0 because 10.0 - 7.5 < 0.35 * 10.0!)
+        let unique = solve_bipartite_face_assignment(1, 1, &[7.5]);
+        assert_eq!(unique.matched_count, 1);
+        assert_eq!(unique.ambiguous_count, 0);
+
+        let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box1");
+        let b2 =
+            BrepSolid::make_cylinder(5.0, 30.0, [10.0, 10.0, -5.0], [0.0, 0.0, 1.0]).expect("cyl");
+        let cut = b1.cut(&b2).expect("cut");
+        assert!(cut.boolean_recovery_report().used_boolean);
+        let copied = cut.deep_copy().expect("deep_copy");
+        assert!(
+            copied.boolean_recovery_report().used_boolean,
+            "deep_copy must preserve boolean_recovery telemetry"
+        );
+
+        // project_points_to_faces MUST ALWAYS return exactly `n_pts` entries even on empty candidates!
+        let proj = copied.project_points_to_faces(&[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], &[]);
+        assert_eq!(proj.len(), 2);
+
+        // export_obj / export_gltf under active cancelled flag must report Cancelled (never NullShape!)
+        let flag = KernelCancelFlag::new();
+        flag.cancel();
+        let tmp_obj = std::env::temp_dir().join("hainbuch_val25_cancel.obj");
+        let tmp_gltf = std::env::temp_dir().join("hainbuch_val25_cancel.gltf");
+        let err_obj =
+            with_occt_cancellation(&flag, || copied.export_obj_with_deflection(&tmp_obj, 0.2))
+                .expect_err("cancelled OBJ export must error");
+        assert_eq!(err_obj.code, KernelErrorCode::Cancelled);
+        let err_gltf =
+            with_occt_cancellation(&flag, || copied.export_gltf_with_deflection(&tmp_gltf, 0.2))
+                .expect_err("cancelled glTF export must error");
+        assert_eq!(err_gltf.code, KernelErrorCode::Cancelled);
+        let _ = std::fs::remove_file(&tmp_obj);
+        let _ = std::fs::remove_file(&tmp_gltf);
+    }
+
+    // 2. Fuel & Cancellation Concurrency invariants (`job.rs`)
+    {
+        let tok = CancellationToken::new();
+        tok.kernel_flag().cancel();
+        assert!(
+            tok.is_cancelled(),
+            "CancellationToken::is_cancelled must observe direct kernel_flag().cancel()"
+        );
+
+        // Unbounded context MUST still reject u64::MAX reservation overflow (checked_add)!
+        let unbounded = JobContext::new();
+        let r1 = unbounded
+            .reserve_subtask_budget(u64::MAX - 5)
+            .expect("first large reserve");
+        assert_eq!(
+            unbounded.reserve_subtask_budget(10).err(),
+            Some(JobError::OutOfFuel)
+        );
+        // FuelState::store() MUST be a no-op while reservation is active!
+        unbounded
+            .fuel_spent
+            .store(12345, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(unbounded.fuel_spent(), 0);
+        r1.settle();
+
+        // subtask_budget() on a cancelled parent returns a closed subtask
+        let cancelled_parent = JobContext::with_fuel_limit(100);
+        cancelled_parent.cancel();
+        let closed_sub = cancelled_parent.subtask_budget(50);
+        assert!(closed_sub.fuel_spent.is_closed());
+        assert_eq!(closed_sub.consume_fuel(1), Err(JobError::Cancelled));
+
+        // merge_subtask_fuel() counts spent + reserved AND rejects double-merge!
+        let p = JobContext::with_fuel_limit(100);
+        let s = p.subtask_budget(60);
+        s.consume_fuel(15).expect("sub spend 15");
+        let _active_sub_res = s.reserve_subtask_budget(20).expect("sub reserve 20");
+        p.merge_subtask_fuel(&s).expect("first merge");
+        assert_eq!(
+            p.fuel_spent(),
+            35,
+            "merge must include spent(15)+reserved(20)"
+        );
+        assert_eq!(
+            p.merge_subtask_fuel(&s),
+            Err(JobError::OutOfFuel),
+            "second merge of same subtask must fail"
+        );
+    }
+
+    // 3. Core Cache Atomicity on Cancellation + Strict Active-Feature Verification + Batch Provenance
+    {
+        let mut doc = PartDocument::empty("Val25_CacheAndBatch");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Box20",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut cache = RebuildCache::default();
+        let base_out = doc.rebuild_incremental(&mut cache, 0.25);
+        assert_eq!(cache.len(), 2);
+
+        // Pre-cancelled rebuild against a modified document MUST leave warm `cache` 100% intact!
+        let mut doc_mod = doc.clone();
+        doc_mod.push_feature(
+            "ExtraFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![base_out.mesh.edges[0].id],
+                edge_signatures: Vec::new(),
+                radius_mm: 2.0,
+                radius_end_mm: None,
+            },
+        );
+        let pre_tok = CancellationToken::new();
+        pre_tok.cancel();
+        let aborted = doc_mod.rebuild_incremental_cancellable(&mut cache, 0.25, Some(&pre_tok));
+        assert!(aborted.cancelled);
+        assert_eq!(
+            cache.len(),
+            2,
+            "cancelled rebuild must NOT truncate caller cache"
+        );
+        let warm_after = doc.rebuild_incremental(&mut cache, 0.25);
+        assert_eq!(
+            warm_after.evaluated_features, 0,
+            "warm cache must survive aborted cancellable rebuild with 0 re-evaluations"
+        );
+
+        // Suppressed or rolled-back feature MUST be rejected by verify_rebuild_for_feature_in_document!
+        let bad_fid = doc.push_feature(
+            "OversizedFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![base_out.mesh.edges[0].id],
+                edge_signatures: Vec::new(),
+                radius_mm: 30.0,
+                radius_end_mm: None,
+            },
+        );
+        let failed = doc.rebuild_incremental(&mut cache, 0.25);
+        let rep = failed
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == bad_fid)
+            .and_then(|d| d.failure_report.as_ref())
+            .expect("fillet failure report");
+        let mut suppressed_doc = doc.clone();
+        suppressed_doc
+            .feature_mut(bad_fid)
+            .expect("node")
+            .suppressed = true;
+        let mut sc = RebuildCache::default();
+        let sup_build = suppressed_doc.rebuild_incremental(&mut sc, 0.25);
+        assert!(
+            GeometryVerificationPolicy::strict()
+                .verify_rebuild_for_feature_in_document(
+                    &suppressed_doc,
+                    &sup_build,
+                    bad_fid,
+                    &HashSet::new()
+                )
+                .is_err(),
+            "suppressed target feature must NEVER verify as GeometricallyVerified"
+        );
+
+        // Batch provenance bypass defense: non-repair mutation BEFORE RepairFeatureGeometryFit
+        // invalidates the earlier provenance hash!
+        let stale_batch = DomainCommand::Batch {
+            commands: vec![
+                DomainCommand::SetPartName {
+                    name: "MutatedBeforeRepair".into(),
+                },
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: bad_fid,
+                    fit: rep.fit.expect("fit"),
+                    provenance: rep.provenance.clone(),
+                },
+            ],
+        };
+        assert!(
+            execute_domain_command_with_cache(
+                &mut doc,
+                &mut cache,
+                &stale_batch,
+                &CommandExecutionOptions::default(),
+            )
+            .is_err(),
+            "Batch must reject stale provenance after earlier non-repair edit"
+        );
+
+        // Batch repairing and then deleting the repaired feature MUST fail verification & roll back
+        // while keeping warm `cache` completely intact!
+        let delete_after_repair = DomainCommand::Batch {
+            commands: vec![
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: bad_fid,
+                    fit: rep.fit.expect("fit"),
+                    provenance: rep.provenance.clone(),
+                },
+                DomainCommand::DeleteFeature {
+                    feature_id: bad_fid,
+                },
+            ],
+        };
+        assert!(
+            execute_domain_command_with_cache(
+                &mut doc,
+                &mut cache,
+                &delete_after_repair,
+                &CommandExecutionOptions::default(),
+            )
+            .is_err(),
+            "Batch deleting repaired feature must fail verification & roll back"
+        );
+        assert!(
+            doc.features.iter().any(|f| f.id == bad_fid),
+            "rolled-back batch must preserve original feature"
+        );
+
+        // Open AtLeast near f64::MAX must never overflow to None!
+        let huge_fit =
+            GeometryFit::open(f64::MAX / 1.01, FitMeasure::Radius, FitBound::AtLeast, None);
+        let sug = huge_fit
+            .suggested_repair_value()
+            .expect("open AtLeast near f64::MAX must produce finite next_up");
+        assert!(sug.is_finite() && huge_fit.is_satisfied_by(sug));
+    }
+
+    // 4. STEP CAx-IF Unit Scaling (SI prefix squared/cubed), parser edge cases, & fail-closed zeros!
+    {
+        // SI_UNIT(.MILLI., .SQUARE_METRE.) = 1 mm^2, SI_UNIT(.MILLI., .CUBIC_METRE.) = 1 mm^3!
+        let si_prefix_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA /* comment */ ;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4)) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#99)) REPRESENTATION_CONTEXT('','3D') );\n\
+#4 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#5 = ( AREA_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.SQUARE_METRE.) );\n\
+#6 = ( VOLUME_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.CUBIC_METRE.) );\n\
+#10 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(8000.0),#6);\n\
+#11 = MEASURE_REPRESENTATION_ITEM('surface area measure',AREA_MEASURE(2400.0),#5);\n\
+#12 = CARTESIAN_POINT('centre point',(10.0,10.0,10.0));\n\
+#13 = REPRESENTATION('geometric validation property',(#10,#11,#12),#3);\n\
+#14 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#15 = PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+ENDSEC ;\nEND-ISO-10303-21;\n";
+        let rep = verify_step_validation_properties(
+            si_prefix_step,
+            8000.0,
+            2400.0,
+            [10.0, 10.0, 10.0],
+            20.0,
+            1e-3,
+        );
+        assert_eq!(
+            rep.status,
+            StepValidationStatus::Verified,
+            "MILLI SQUARE_METRE / CUBIC_METRE + DATA/*c*/; must verify cleanly, got {rep:?}"
+        );
+
+        // Zero / negative stated volume or dangling GVP item MUST fail closed as Discrepancy!
+        let zero_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4)) REPRESENTATION_CONTEXT('','3D') );\n\
+#4 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#10 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(0.0),#4);\n\
+#13 = REPRESENTATION('geometric validation property',(#10,#999),#3);\n\
+#14 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#15 = PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let zrep = verify_step_validation_properties(zero_step, 0.0, 100.0, [0.0; 3], 10.0, 1e-3);
+        assert_eq!(zrep.status, StepValidationStatus::Discrepancy);
+        assert!(inject_step_validation_properties(zero_step, 100.0, 100.0, [0.0; 3]).is_err());
+
+        // Quoted parens in CONVERSION_BASED_UNIT('INCH (US)', #mwu) + complex DERIVED_UNIT
+        let inch_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4)) REPRESENTATION_CONTEXT('','3D') );\n\
+#4 = ( CONVERSION_BASED_UNIT('INCH (US)',#5) LENGTH_UNIT() NAMED_UNIT(#6) );\n\
+#5 = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#7) );\n\
+#7 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#8 = DERIVED_UNIT_ELEMENT(#4,2.0);\n\
+#9 = ( AREA_UNIT() DERIVED_UNIT((#8)) );\n\
+#11 = MEASURE_REPRESENTATION_ITEM('surface area measure',AREA_MEASURE(1.0),#9);\n\
+#13 = REPRESENTATION('geometric validation property',(#11),#3);\n\
+#14 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#15 = PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let irep =
+            verify_step_validation_properties(inch_step, 1000.0, 25.4 * 25.4, [0.0; 3], 25.4, 1e-3);
+        assert_eq!(
+            irep.status,
+            StepValidationStatus::Verified,
+            "CONVERSION_BASED_UNIT('INCH (US)') + complex DERIVED_UNIT must verify cleanly, got {irep:?}"
+        );
+    }
+
+    // 5. ISO 965-1 Thread Handedness & Table 2 External Crest Grades + TNP Incomplete Fingerprint + FEM Probe GCI
+    {
+        assert!(Iso965ToleranceClass::parse("5g").is_none());
+        assert!(Iso965ToleranceClass::parse("7g").is_none());
+        assert!(Iso965ToleranceClass::parse("4g5g").is_none());
+        assert!(Iso965ToleranceClass::parse("5g6g").is_some());
+        assert!(parse_iso965_thread_limits("M10-6g LH RH").is_err());
+        let lh = parse_iso965_thread_limits("M10-6g-LH").expect("M10-6g-LH");
+        assert!(lh.left_hand);
+        assert!(
+            check_iso965_thread_fit("M10-6g-LH", "M10-6H").is_err(),
+            "LH external + RH internal thread fit MUST be rejected"
+        );
+        assert!(
+            check_iso965_thread_fit("M10-6g-LH", "M10-6H-LH").is_ok(),
+            "LH external + LH internal matching thread fit must succeed"
+        );
+
+        // TNP partial fingerprint guard: missing fingerprint on 1 of 2 ambiguous candidates -> AmbiguousSplit!
+        let mut reg = TnpRegistry::new();
+        reg.characteristic_length_mm = 20.0;
+        let parent_key = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 0,
+        };
+        let k1 = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 1,
+        };
+        let k2 = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 2,
+        };
+        reg.face_id_to_key.insert(10, k1.clone());
+        reg.face_id_to_key.insert(11, k2.clone());
+        reg.key_to_face_ids.insert(k1.clone(), vec![10]);
+        reg.key_to_face_ids.insert(k2.clone(), vec![11]);
+        reg.split_ancestry.push(TnpSplitLink {
+            parent: parent_key.clone(),
+            children: vec![k1.clone(), k2],
+        });
+        reg.face_fingerprints.insert(
+            k1,
+            TnpGeometryFingerprint {
+                surface_kind: SurfaceKind::Plane,
+                area_mm2: 100.0,
+                centroid_mm: [0.0, 0.0, 10.0],
+                normal: [0.0, 0.0, 1.0],
+                adjacency_hash: 42,
+            },
+        );
+        let res = reg.resolve_face_with_fingerprint_hint(
+            &parent_key,
+            Some([0.0, 0.0, 10.0]),
+            Some([0.0, 0.0, 1.0]),
+            Some(SurfaceKind::Plane),
+            TnpResolutionPolicy::ExactOne,
+        );
+        assert!(
+            matches!(res, TnpResolutionOutcome::AmbiguousSplit(_)),
+            "missing fingerprint on a competing split sibling MUST remain AmbiguousSplit, got {res:?}"
+        );
+
+        // FEM 3-grid oscillatory stress probe -> gci_probe_stress_fine_pct MUST be None!
+        let mk_step = |step: usize, h: f64, u: f64, e: f64, probe_s: f64| AdaptiveConvergenceStep {
+            grid_resolution: step * 4,
+            characteristic_h_mm: Some(h),
+            num_elements: ((100.0 / h).powi(3)) as usize,
+            num_dofs: 3000 * step,
+            max_displacement_mm: u,
+            max_von_mises_mpa: probe_s,
+            strain_energy_mj: e,
+            probe_von_mises_mpa: vec![Some(probe_s)],
+            disp_delta_pct: None,
+            stress_delta_pct: None,
+            energy_delta_pct: None,
+            equilibrium_error_rel: 1e-12,
+            elapsed_ms: 1.0,
+        };
+        let osc_steps = vec![
+            mk_step(1, 4.0, 1.0 - 0.16, 10.0 - 1.6, 100.0),
+            mk_step(2, 2.0, 1.0 - 0.04, 10.0 - 0.4, 120.0),
+            mk_step(3, 1.0, 1.0 - 0.01, 10.0 - 0.1, 110.0), // oscillatory probe: +20 then -10!
+        ];
+        let disc =
+            compute_richardson_gci(&osc_steps, FemMesherKind::ConformalTet10Gmsh).expect("disc");
+        assert_eq!(disc.disp_status, GciConvergenceStatus::AsymptoticMonotonic);
+        assert!(
+            disc.gci_probe_stress_fine_pct.is_none(),
+            "oscillatory 3D stress probe MUST return gci_probe_stress_fine_pct = None, got {:?}",
+            disc.gci_probe_stress_fine_pct
+        );
+    }
+
+    let _ = RepairVerificationStatus::BoundConformingUnverified {
+        candidate_value: 1.0,
+    };
+}

@@ -950,10 +950,12 @@ pub fn draw_property_manager_contents(
                                         "Kryptografische Revisionsbindung (RepairProvenance) fehlt — Bauteil bitte neu berechnen",
                                     );
                                 if apply_resp.clicked() {
-                                    match ctrl.apply_domain_command(
-                                        &repair_cmd,
-                                        &hainbuch_core::command_engine::CommandExecutionOptions::default(),
-                                    ) {
+                                    let apply_opts =
+                                        hainbuch_core::command_engine::CommandExecutionOptions {
+                                            deflection_mm: ctrl.mesh_quality_preset.deflection_mm(),
+                                            ..Default::default()
+                                        };
+                                    match ctrl.apply_domain_command(&repair_cmd, &apply_opts) {
                                         Ok(receipt) => {
                                             let badge_txt = match receipt.repair_verification {
                                                 Some(hainbuch_core::failure::RepairVerificationStatus::GeometricallyVerified { .. }) => {
@@ -985,16 +987,40 @@ pub fn draw_property_manager_contents(
                                     let dry_opts =
                                         hainbuch_core::command_engine::CommandExecutionOptions {
                                             dry_run: true,
+                                            deflection_mm: ctrl.mesh_quality_preset.deflection_mm(),
                                             ..Default::default()
                                         };
                                     match ctrl.apply_domain_command(&repair_cmd, &dry_opts) {
                                         Ok(receipt) => {
-                                            action = PropertyAction::Toast(format!(
-                                                "Dry-Run geometrisch verifiziert: {} ({} Fehler, {} Warnungen)",
-                                                receipt.command_summary,
-                                                receipt.error_count,
-                                                receipt.warning_count
-                                            ));
+                                            match receipt.repair_verification {
+                                                Some(hainbuch_core::failure::RepairVerificationStatus::GeometricallyVerified { .. })
+                                                    if receipt.error_count == 0 =>
+                                                {
+                                                    action = PropertyAction::Toast(format!(
+                                                        "Dry-Run geometrisch verifiziert: {} ({} Warnungen)",
+                                                        receipt.command_summary,
+                                                        receipt.warning_count
+                                                    ));
+                                                }
+                                                Some(hainbuch_core::failure::RepairVerificationStatus::BoundConformingButInfeasible {
+                                                    attempted_value,
+                                                    ref reason,
+                                                }) => {
+                                                    action = PropertyAction::Toast(format!(
+                                                        "Dry-Run NICHT machbar (bei {} {}): {reason}",
+                                                        hainbuch_core::failure::GeometryFit::format_size_value(attempted_value),
+                                                        fit.measure.unit()
+                                                    ));
+                                                }
+                                                _ => {
+                                                    action = PropertyAction::Toast(format!(
+                                                        "Dry-Run mit {} Fehler(n) / {} Warnung(en): {}",
+                                                        receipt.error_count,
+                                                        receipt.warning_count,
+                                                        receipt.command_summary
+                                                    ));
+                                                }
+                                            }
                                         }
                                         Err(err) => {
                                             action = PropertyAction::Toast(format!(

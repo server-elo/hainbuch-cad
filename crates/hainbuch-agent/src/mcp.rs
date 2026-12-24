@@ -977,16 +977,18 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_edit_feature",
-            "description": "Modify an existing feature in the feature tree: suppress, unsuppress, rename, DAG-checked move, DAG-checked delete, or update parameters (set_fields, including thread, knurl, groove, and hole_wizard fields).",
+            "description": "Modify an existing feature in the feature tree: suppress, unsuppress, rename, DAG-checked move, DAG-checked delete, update parameters (set_fields, including thread, knurl, groove, and hole_wizard fields), or apply a provenance-verified transactional geometry-fit repair (repair_fit).",
             "inputSchema": {
                 "type": "object",
                 "required": ["feature_id", "action"],
                 "properties": {
                     "feature_id": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["suppress", "unsuppress", "rename", "move", "delete", "set_fields"] },
+                    "action": { "type": "string", "enum": ["suppress", "unsuppress", "rename", "move", "delete", "set_fields", "repair_fit"] },
                     "name": { "type": "string" },
                     "target_index": { "type": "integer" },
                     "fields": { "type": "object" },
+                    "fit": { "type": "object", "description": "Optional GeometryFit override for action='repair_fit' (defaults to latest diagnostic failure_report.fit on feature_id)." },
+                    "provenance": { "type": "object", "description": "Optional RepairProvenance override for action='repair_fit' (defaults to latest diagnostic failure_report.provenance on feature_id)." },
                     "dry_run": { "type": "boolean", "default": false },
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
@@ -5052,5 +5054,114 @@ DN140_Big,140,24,Aluminum6061
             p_fem2["verdict"], "Converged",
             "2-grid adaptive FEM with require_3grid_richardson=true must not report Converged"
         );
+    }
+
+    #[test]
+    fn mcp_v19_2_exposes_failure_report_repair_fit_dry_run_cascade_and_step_gvp_status() {
+        let mut srv = McpServer::new(AgentSession::new_empty("McpV19_2Repair"));
+        let (_, _) = call_json(
+            &mut srv,
+            1,
+            "cad_add_sketch",
+            json!({
+                "name": "BaseSk",
+                "plane": "top",
+                "entities": [
+                    { "type": "rectangle", "x": -10.0, "y": -10.0, "width": 20.0, "height": 20.0 }
+                ]
+            }),
+        );
+        let (_, p_ext) = call_json(
+            &mut srv,
+            2,
+            "cad_add_feature",
+            json!({
+                "type": "extrude_boss",
+                "name": "BaseBox",
+                "sketch_id": 1,
+                "depth_mm": 20.0
+            }),
+        );
+        assert_eq!(p_ext["ok"], true);
+        let (_, p_topo) = call_json(&mut srv, 3, "cad_inspect_topology", json!({}));
+        let edge_id = p_topo["edges"][0]["id"].as_u64().expect("edge id");
+
+        // 1. Add oversized fillet with auto_rollback_on_error=false -> diagnostics MUST expose failure_report!
+        let (_, p_bad) = call_json(
+            &mut srv,
+            4,
+            "cad_add_feature",
+            json!({
+                "type": "fillet",
+                "name": "BigFillet",
+                "edge_ids": [edge_id],
+                "radius_mm": 40.0,
+                "auto_rollback_on_error": false
+            }),
+        );
+        let fillet_fid = p_bad["feature_id"].as_u64().expect("fillet fid");
+        let diag_has_report = p_bad["diagnostics"].as_array().is_some_and(|arr| {
+            arr.iter().any(|d| {
+                d["feature_id"].as_u64() == Some(fillet_fid) && d["failure_report"].is_object()
+            })
+        });
+        assert!(
+            diag_has_report,
+            "MCP diagnostics_json MUST include structured failure_report for AI agents"
+        );
+
+        // 2. Dry-run suppress on BaseSk (fid 1) MUST compute cascaded_feature_ids!
+        let (r_dry, p_dry) = call_json(
+            &mut srv,
+            5,
+            "cad_edit_feature",
+            json!({
+                "feature_id": 1,
+                "action": "suppress",
+                "dry_run": true
+            }),
+        );
+        assert_eq!(r_dry["result"]["isError"], false);
+        assert_eq!(p_dry["dry_run"], true);
+        assert!(
+            !p_dry["extra"]["cascaded_feature_ids"]
+                .as_array()
+                .expect("cascaded array")
+                .is_empty(),
+            "dry_run suppress MUST populate cascaded_feature_ids"
+        );
+
+        // 3. Repair oversized fillet via cad_edit_feature(action='repair_fit') -> GeometricallyVerified!
+        let (r_rep, p_rep) = call_json(
+            &mut srv,
+            6,
+            "cad_edit_feature",
+            json!({
+                "feature_id": fillet_fid,
+                "action": "repair_fit"
+            }),
+        );
+        assert_eq!(r_rep["result"]["isError"], false);
+        assert_eq!(p_rep["ok"], true);
+        assert_eq!(p_rep["committed"], true);
+        assert!(
+            p_rep["command_receipt"]["repair_verification"]["GeometricallyVerified"].is_object(),
+            "repair_fit must return GeometricallyVerified receipt: {p_rep:?}"
+        );
+
+        // 4. cad_export(format='step') MUST transparently report caxif_gvp_injected == true!
+        let tmp = std::env::temp_dir().join("hainbuch_mcp_v19_2_gvp.step");
+        let (r_exp, p_exp) = call_json(
+            &mut srv,
+            7,
+            "cad_export",
+            json!({
+                "format": "step",
+                "path": tmp.to_string_lossy()
+            }),
+        );
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(r_exp["result"]["isError"], false);
+        assert_eq!(p_exp["caxif_gvp_injected"], true);
     }
 }
