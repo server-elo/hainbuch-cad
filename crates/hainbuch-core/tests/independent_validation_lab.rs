@@ -6383,6 +6383,11 @@ fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() 
         sample_std_dev: None,
         instrument_uncertainty_k2: 95.0,
         uncertainty_unit: "N".into(),
+        accreditation_body: None,
+        accreditation_number: None,
+        raw_certificate_sha256: None,
+        lab_signature_key_id: None,
+        lab_signature_hmac_sha256: None,
     };
     assert!(
         graph
@@ -6468,6 +6473,11 @@ fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() 
         sample_std_dev: None,
         instrument_uncertainty_k2: 120.0,
         uncertainty_unit: "N".into(),
+        accreditation_body: None,
+        accreditation_number: None,
+        raw_certificate_sha256: None,
+        lab_signature_key_id: None,
+        lab_signature_hmac_sha256: None,
     };
     let expected_clamp_meas_u = clamp_cert.combined_measurement_uncertainty_k2();
     // s = 30.0 N, n = 3 -> u_A = 30/sqrt(3) = 17.3205 N, u_B = 60.0 N -> k=2: 2*hypot(17.3205, 60) = 124.89996 N
@@ -6498,6 +6508,11 @@ fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() 
         sample_std_dev: None,
         instrument_uncertainty_k2: 0.04,
         uncertainty_unit: "mm/s".into(),
+        accreditation_body: None,
+        accreditation_number: None,
+        raw_certificate_sha256: None,
+        lab_signature_key_id: None,
+        lab_signature_hmac_sha256: None,
     };
 
     let cmm_cert = PhysicalCalibrationCertificate {
@@ -6525,6 +6540,11 @@ fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() 
         sample_std_dev: None,
         instrument_uncertainty_k2: 0.6,
         uncertainty_unit: "um".into(),
+        accreditation_body: None,
+        accreditation_number: None,
+        raw_certificate_sha256: None,
+        lab_signature_key_id: None,
+        lab_signature_hmac_sha256: None,
     };
 
     graph
@@ -6855,5 +6875,567 @@ fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() 
         step_ver.status,
         StepValidationStatus::Discrepancy,
         "Over-deep STEP unit chain must never fall back to mm"
+    );
+}
+
+/// 28. V19.4 End-to-End Floating-Origin Mesh Precision, Cryptographic Accredited Lab Calibration
+///     Signatures, `FemIntegrityCertificate` + `NODE_STRUCTURAL_FEM` Evidence Attachment, and
+///     Complex Multi-Feature Real-World Transactional TNP Repair:
+///     1. C++ `tessellate_shape` pre-shifts vertices/edges in `f64` before `f32` conversion so a
+///        `1 um` (`0.001 mm`) precision step on a 10 mm gauge block at `[500k, 900k, -750k] mm`
+///        survives with `< 0.01 um` error even though raw `f32` collapses it completely.
+///     2. `TrustedCalibrationLabRegistry` + `PhysicalCalibrationCertificate::sign_as_laboratory`
+///        enforce DAkkS / ISO/IEC 17025 lab signatures + 64-hex external document SHA-256 hashes;
+///        self-declared certs, tampered samples, tampered doc hashes, and revoked labs all FAIL
+///        `ValidationPolicy::accredited_lab_signed_release()`.
+///     3. `FemResult::verify_integrity()` seals every solve (engine/OCCT version, geometry/BC/field
+///        SHA-256, 6-DOF equilibrium invariants); tampering scalars or a single nodal stress breaks
+///        verification & is rejected by `EngineeringEvidenceGraph::attach_fem_evidence`; material
+///        edits mark attached `NODE_STRUCTURAL_FEM` stale and block `release_allowed`.
+///     4. Complex stepped flange with upstream face-splitting slot cut, `SketchOnFace`,
+///        `MidplaneBetweenFaces`, and `Fillet` + downstream feature proves transactional
+///        `DomainCommand::RepairTnpReference` across multi-face, single-face, and edge references
+///        (ambiguity/count rejection, persistent TNP key binding, atomic rollback + warm cache).
+#[test]
+fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repair() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::drawing::sha256_hex;
+    use hainbuch_core::engineering::{
+        EngineeringScenario, ForceN, LengthMm, ManufacturerSpecBinding, Rpm,
+    };
+    use hainbuch_core::eval::{DiagCode, RebuildCache};
+    use hainbuch_core::evidence::{
+        CalibrationVerificationTier, ContentHash, EngineeringEvidenceGraph, EvidenceStatus,
+        PhysicalCalibrationCertificate, PhysicalMeasuredSample, TrustedCalibrationLab,
+        TrustedCalibrationLabRegistry, ValidationPolicy, NODE_BALANCING, NODE_CLAMPING,
+        NODE_MONTE_CARLO, NODE_STRUCTURAL_FEM,
+    };
+    use hainbuch_core::failure::RepairVerificationStatus;
+    use hainbuch_core::tnp::{TnpEdgeKey, TnpFaceKey, TnpRole};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RefPlaneDef};
+    use hainbuch_sketch::Sketch2D;
+
+    // -------------------------------------------------------------------------
+    // 1. End-to-End Floating-Origin B-Rep Tessellation (1 um step at 750,000 mm)
+    // -------------------------------------------------------------------------
+    let far = [500_000.0_f64, 900_000.0_f64, -750_000.0_f64];
+    let base_far = BrepSolid::make_box([10.0, 10.0, 10.0], far).expect("far base");
+    let step_far =
+        BrepSolid::make_box([5.0, 10.0, 0.001], [far[0], far[1], far[2] + 10.0]).expect("1um step");
+    let gauge_far = base_far.fuse(&step_far).expect("fuse far gauge");
+    let mesh_far = gauge_far.tessellate(0.05, 0.25);
+    assert!(mesh_far.has_floating_origin_local());
+    assert!(mesh_far.has_floating_origin_local_edges());
+    // Verify local_positions recover exact 1 um step while raw f32 world positions lose it!
+    let mut z_levels_local: Vec<f64> = Vec::new();
+    for p in &mesh_far.local_positions {
+        let z = f64::from(p[2]);
+        if !z_levels_local.iter().any(|&ez| (ez - z).abs() < 1e-5) {
+            z_levels_local.push(z);
+        }
+    }
+    z_levels_local.sort_by(f64::total_cmp);
+    assert!(
+        z_levels_local.len() >= 3,
+        "Floating-origin local_positions must preserve all 3 Z levels at -750k mm: {z_levels_local:?}"
+    );
+    let step_h =
+        z_levels_local[z_levels_local.len() - 1] - z_levels_local[z_levels_local.len() - 2];
+    assert!(
+        (step_h - 0.001).abs() < 1e-5,
+        "1 um step height must survive within < 0.01 um, got {step_h:.9} mm"
+    );
+    // Also verify world_position_f64 reconstructs exact f64 coordinates within < 0.01 um
+    let mut z_world_f64: Vec<f64> = Vec::new();
+    for i in 0..mesh_far.positions.len() {
+        let wp = mesh_far.world_position_f64(i).expect("world f64");
+        if !z_world_f64.iter().any(|&ez| (ez - wp[2]).abs() < 1e-5) {
+            z_world_f64.push(wp[2]);
+        }
+    }
+    z_world_f64.sort_by(f64::total_cmp);
+    assert!(z_world_f64.len() >= 3);
+    assert!(
+        ((z_world_f64[z_world_f64.len() - 1] - z_world_f64[z_world_f64.len() - 2]) - 0.001).abs()
+            < 1e-5
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Cryptographic Accredited Calibration Laboratory Signatures (DAkkS / ISO 17025)
+    // -------------------------------------------------------------------------
+    let sym_params = hainbuch_core::workholding::WorkholdingCandidateParams {
+        candidate_id: "VAL28-TOPLUS".into(),
+        outer_diameter_mm: 96.0,
+        body_length_mm: 52.0,
+        bore_diameter_mm: 44.0,
+        wedge_angle_deg: 15.0,
+        axial_draw_force_kn: 42.0,
+        overhang_mm: 45.0,
+        bolt_circle_dia_mm: 70.0,
+        bolt_circle_hole_count: 6,
+        bolt_hole_dia_mm: 8.4,
+    };
+    let mut chuck_doc = hainbuch_core::workholding::build_workholding_part_document(
+        &sym_params,
+        MaterialKind::AlloySteel42CrMo4,
+    );
+    let chuck_build = chuck_doc.rebuild(0.2);
+    let sc = EngineeringScenario {
+        manufacturer_spec: Some(
+            ManufacturerSpecBinding {
+                manufacturer: "HAINBUCH GmbH".into(),
+                product_family: "TOPlus".into(),
+                product_code: "TOPlus-mini-65".into(),
+                product_revision: "Rev.2026".into(),
+                datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                spec_sha256: String::new(),
+                max_rpm: Rpm(8_000.0),
+                max_axial_draw_force_n: ForceN(55_000.0),
+                max_clamping_force_n: Some(ForceN(180_000.0)),
+                min_workpiece_od_mm: Some(LengthMm(4.0)),
+                max_workpiece_od_mm: Some(LengthMm(65.0)),
+            }
+            .with_computed_hash(),
+        ),
+        ..Default::default()
+    };
+    let mut graph = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &sc);
+
+    let dakks_lab = TrustedCalibrationLab {
+        lab_key_id: "DAKKS-DE-15001-KEY2026".into(),
+        lab_name: "Kalibrierlabor Marbach GmbH".into(),
+        accreditation_body: "DAkkS".into(),
+        accreditation_number: "D-K-15001-01-00".into(),
+        valid_until_iso: "2028-12-31".into(),
+        active: true,
+        hmac_secret_key: b"dakks-iso17025-accredited-lab-key-2026".to_vec(),
+    };
+    let mut lab_reg = TrustedCalibrationLabRegistry::new();
+    lab_reg
+        .register_lab(dakks_lab.clone())
+        .expect("register DAkkS lab");
+
+    let mk_cert = |inst: &str, std_ref: &str, v1: f64, v2: f64, u_k2: f64, unit: &str| {
+        PhysicalCalibrationCertificate {
+            instrument_id: inst.into(),
+            calibration_certificate_id: format!("DAKKS-{inst}-2026-009"),
+            calibration_valid_until_iso: "2027-12-31".into(),
+            test_date_iso: "2026-12-24".into(),
+            standard_ref: std_ref.into(),
+            ambient_temp_c: Some(20.1),
+            samples: vec![
+                PhysicalMeasuredSample {
+                    label: "Run 1".into(),
+                    measured_value: v1,
+                    unit: unit.into(),
+                    nominal_or_limit: None,
+                },
+                PhysicalMeasuredSample {
+                    label: "Run 2".into(),
+                    measured_value: v2,
+                    unit: unit.into(),
+                    nominal_or_limit: None,
+                },
+            ],
+            sample_mean: None,
+            sample_std_dev: None,
+            instrument_uncertainty_k2: u_k2,
+            uncertainty_unit: unit.into(),
+            accreditation_body: None,
+            accreditation_number: None,
+            raw_certificate_sha256: None,
+            lab_signature_key_id: None,
+            lab_signature_hmac_sha256: None,
+        }
+    };
+
+    let mut c_clamp = mk_cert("TESTIT-PRO", "DIN 6386", 68_420.0, 68_480.0, 110.0, "N");
+    let mut c_bal = mk_cert("SCHENCK-CAB", "ISO 21940-11", 0.41, 0.43, 0.04, "mm/s");
+    let mut c_cmm = mk_cert("ZEISS-PRISMO", "ISO 10360-2", 2.1, 2.3, 0.6, "um");
+
+    // 2a. Self-declared certs MUST report SelfDeclared & FAIL `accredited_lab_signed_release()`
+    assert_eq!(
+        c_clamp.verification_tier(Some(&lab_reg)),
+        CalibrationVerificationTier::SelfDeclared
+    );
+    let mut self_decl_graph = graph.clone();
+    self_decl_graph
+        .record_calibrated_physical_validation(NODE_CLAMPING, "SELF-01", c_clamp.clone(), true)
+        .expect("self clamp");
+    self_decl_graph
+        .record_calibrated_physical_validation(NODE_BALANCING, "SELF-02", c_bal.clone(), true)
+        .expect("self bal");
+    self_decl_graph
+        .record_calibrated_physical_validation(NODE_MONTE_CARLO, "SELF-03", c_cmm.clone(), true)
+        .expect("self cmm");
+    let qa_key = b"hainbuch-v19-4-qa-release-key-2026";
+    self_decl_graph
+        .sign_certificate_hmac("QA-RELEASE-01", qa_key)
+        .expect("sign");
+    let lab_pol = ValidationPolicy::accredited_lab_signed_release();
+    let self_eval =
+        self_decl_graph.evaluate_release_with_registries(&lab_pol, Some(qa_key), Some(&lab_reg));
+    assert!(!self_eval.release_allowed);
+    assert!(self_eval
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "CALIBRATION_LAB_SIGNATURE_MISSING"));
+
+    // 2b. Sign all 3 certificates with accredited DAkkS lab & external PDF SHA-256 -> PASS!
+    c_clamp
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:DIN6386-CERT-2026-009"))
+        .expect("sign clamp cert");
+    c_bal
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:ISO21940-CERT-2026-009"))
+        .expect("sign bal cert");
+    c_cmm
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:ISO10360-CERT-2026-009"))
+        .expect("sign cmm cert");
+    assert_eq!(
+        c_clamp.verification_tier(Some(&lab_reg)),
+        CalibrationVerificationTier::AccreditedLabSigned
+    );
+
+    graph
+        .record_calibrated_physical_validation(NODE_CLAMPING, "DAKKS-01", c_clamp.clone(), true)
+        .expect("lab clamp");
+    graph
+        .record_calibrated_physical_validation(NODE_BALANCING, "DAKKS-02", c_bal.clone(), true)
+        .expect("lab bal");
+    graph
+        .record_calibrated_physical_validation(NODE_MONTE_CARLO, "DAKKS-03", c_cmm.clone(), true)
+        .expect("lab cmm");
+    graph
+        .sign_certificate_hmac("QA-RELEASE-01", qa_key)
+        .expect("sign");
+    let lab_pass = graph.evaluate_release_with_registries(&lab_pol, Some(qa_key), Some(&lab_reg));
+    assert!(
+        lab_pass.release_allowed,
+        "Lab-signed accredited release MUST pass: {:?}",
+        lab_pass.policy_report.violations
+    );
+
+    // 2c. Tampering a single measurement value invalidates laboratory signature!
+    let mut tampered_cert = c_clamp.clone();
+    tampered_cert.samples[0].measured_value = 99_999.0;
+    assert!(
+        tampered_cert.verify_laboratory_signature(&lab_reg).is_err(),
+        "Altering a measurement sample MUST invalidate the lab HMAC signature"
+    );
+
+    // 2d. Revoking the laboratory key in the registry immediately blocks release!
+    let mut revoked_reg = lab_reg.clone();
+    assert!(revoked_reg.revoke_lab(&dakks_lab.lab_key_id));
+    let revoked_eval =
+        graph.evaluate_release_with_registries(&lab_pol, Some(qa_key), Some(&revoked_reg));
+    assert!(!revoked_eval.release_allowed);
+    assert!(revoked_eval
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "CALIBRATION_LAB_SIGNATURE_INVALID"));
+
+    // -------------------------------------------------------------------------
+    // 3. `FemIntegrityCertificate` & `NODE_STRUCTURAL_FEM` Evidence Attachment
+    // -------------------------------------------------------------------------
+    let bar = BrepSolid::make_box([20.0, 100.0, 20.0], [0.0, 0.0, 0.0]).expect("bar");
+    let bar_mesh = bar.tessellate(0.25, 0.5);
+    let bar_mp = bar.mass_properties();
+    let fem_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -500.0],
+        ..Default::default()
+    };
+    let fem_res = run_fem_analysis(&bar, &bar_mesh, &bar_mp, &fem_cfg);
+    assert_eq!(fem_res.status, FemStatus::Valid);
+    assert!(
+        fem_res.verify_integrity(),
+        "Fresh FEM solve MUST carry a valid FemIntegrityCertificate"
+    );
+    let cert = fem_res.integrity.as_ref().expect("integrity cert");
+    assert_eq!(cert.engine_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(cert.occt_version, hainbuch_kernel::occt_version());
+
+    // Tampering scalar stress OR single nodal stress field MUST fail verify_integrity() & attach!
+    let mut tampered_scalar = fem_res.clone();
+    tampered_scalar.max_von_mises_mpa *= 0.5;
+    assert!(!tampered_scalar.verify_integrity());
+    assert!(graph.attach_fem_evidence(&tampered_scalar, 1.5).is_err());
+
+    let mut tampered_field = fem_res.clone();
+    if let Some(first_vm) = tampered_field.vertex_von_mises_mpa.first_mut() {
+        *first_vm += 1.0;
+    }
+    assert!(!tampered_field.verify_integrity());
+    assert!(graph.attach_fem_evidence(&tampered_field, 1.5).is_err());
+
+    // Attach valid FEM result, require_verified_fem = true -> PASS!
+    graph
+        .attach_fem_evidence(&fem_res, 1.5)
+        .expect("attach verified FEM evidence");
+    graph
+        .sign_certificate_hmac("QA-RELEASE-01", qa_key)
+        .expect("re-sign after FEM attach");
+    let mut fem_pol = ValidationPolicy::accredited_lab_signed_release();
+    fem_pol.require_verified_fem = true;
+    let fem_pass = graph.evaluate_release_with_registries(&fem_pol, Some(qa_key), Some(&lab_reg));
+    assert!(
+        fem_pass.release_allowed,
+        "Graph with verified FEM + DAkkS lab signatures MUST pass: {:?}",
+        fem_pass.policy_report.violations
+    );
+
+    // Post-attachment tampering of stored FemResult artifact trips FEM_INTEGRITY_INVALID!
+    let mut post_tamper = graph.clone();
+    if let Some(ref mut fem_art) = post_tamper.artifacts.structural_fem {
+        fem_art.result.min_safety_factor = 999.0;
+    }
+    let post_eval =
+        post_tamper.evaluate_release_with_registries(&fem_pol, Some(qa_key), Some(&lab_reg));
+    assert!(!post_eval.release_allowed);
+    assert!(post_eval
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_INTEGRITY_INVALID"));
+
+    // Changing material on part marks NODE_STRUCTURAL_FEM Stale and blocks release_allowed!
+    chuck_doc.material = MaterialKind::Aluminum6061;
+    let _ = graph.refresh_incremental(&chuck_doc, &chuck_build, &sc);
+    assert_eq!(
+        graph.nodes[NODE_STRUCTURAL_FEM].status,
+        EvidenceStatus::Stale,
+        "Material edit MUST mark attached NODE_STRUCTURAL_FEM Stale"
+    );
+    assert!(
+        !graph.release_allowed,
+        "Stale NODE_STRUCTURAL_FEM MUST block release_allowed"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Complex Real-World Multi-Feature Transactional TNP Repair
+    //    (Stepped Flange + Upstream Face-Splitting Slot Cut + SketchOnFace + Midplane + Fillet)
+    // -------------------------------------------------------------------------
+    let mut cdoc = PartDocument::sample_hainbuch_flange();
+    // Add an upstream rectangular slot slicing from y=42 mm through the y=46 mm hub top face
+    // to create genuinely split top faces (TnpSplitLink) and fresh sharp slot edges.
+    let mut slot_sk = Sketch2D::new();
+    slot_sk.add_rectangle(0.0, 0.0, 90.0, 10.0, false);
+    let slot_sk_id = cdoc.push_feature(
+        "TopSplitSlotSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 42.0),
+            plane_feature_id: None,
+            sketch: slot_sk,
+        },
+    );
+    cdoc.push_feature(
+        "TopSplitSlotCut",
+        FeatureKind::ExtrudeCut {
+            sketch_id: slot_sk_id,
+            depth_mm: 6.0,
+            symmetric: false,
+            reverse: false,
+            through_all: false,
+        },
+    );
+    let mut ccache = RebuildCache::default();
+    let pre_split = cdoc.rebuild_incremental(&mut ccache, 0.25);
+    assert!(pre_split.solid.is_some() && !pre_split.has_errors());
+    // Find two distinct planar faces with valid ExactOne TNP keys & one circular edge
+    let planar_faces: Vec<u32> = pre_split
+        .mesh
+        .faces
+        .iter()
+        .filter(|f| {
+            f.is_planar
+                && pre_split
+                    .tnp_registry
+                    .face_id_to_key
+                    .get(&f.id)
+                    .and_then(|k| pre_split.tnp_registry.key_to_face_ids.get(k))
+                    .is_some_and(|ids| ids.len() == 1 && ids[0] == f.id)
+        })
+        .map(|f| f.id)
+        .collect();
+    assert!(
+        planar_faces.len() >= 2,
+        "Expected >= 2 planar ExactOne faces on stepped flange"
+    );
+    let f_a = planar_faces[0];
+    let f_b = planar_faces[1];
+    let pre_solid = pre_split.solid.as_ref().expect("pre_split solid");
+    let valid_edge = pre_split
+        .mesh
+        .edges
+        .iter()
+        .find(|e| {
+            e.length_mm > 5.0
+                && pre_split
+                    .tnp_registry
+                    .edge_id_to_key
+                    .get(&e.id)
+                    .and_then(|k| pre_split.tnp_registry.key_to_edge_ids.get(k))
+                    .is_some_and(|ids| ids.len() == 1 && ids[0] == e.id)
+                && pre_solid.fillet(&[e.id], 0.8).is_ok()
+        })
+        .expect("filletable flange edge with ExactOne TNP key")
+        .id;
+
+    let stale_f = TnpFaceKey {
+        feature_id: 9999,
+        role: TnpRole::CapTop,
+        local_index: 0,
+        split_index: 0,
+    };
+    let stale_f2 = TnpFaceKey {
+        feature_id: 9999,
+        role: TnpRole::Side,
+        local_index: 1,
+        split_index: 0,
+    };
+
+    // Add 3 dependent TNP features: SketchOnFace, MidplaneBetweenFaces, and Fillet
+    let mut boss_sk = Sketch2D::new();
+    boss_sk.add_circle(0.0, 0.0, 3.0, false);
+    let sof_id = cdoc.push_feature(
+        "BrokenSketchOnFace",
+        FeatureKind::SketchOnFace {
+            face_id: 999_999,
+            face_signature: Default::default(),
+            fallback_plane: PlaneRef::new(BasePlane::Top, 46.0),
+            sketch: boss_sk,
+        },
+    );
+    cdoc.tnp_face_refs.insert(sof_id, vec![stale_f.clone()]);
+
+    let mid_id = cdoc.push_feature(
+        "BrokenMidplane",
+        FeatureKind::RefPlane {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            definition: Some(RefPlaneDef::MidplaneBetweenFaces {
+                face1_id: 999_991,
+                face1_signature: Default::default(),
+                face2_id: 999_992,
+                face2_signature: Default::default(),
+            }),
+            visible: true,
+        },
+    );
+    cdoc.tnp_face_refs
+        .insert(mid_id, vec![stale_f.clone(), stale_f2.clone()]);
+
+    let fil_id = cdoc.push_feature(
+        "BrokenFlangeFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![999_999],
+            edge_signatures: Vec::new(),
+            radius_mm: 0.8,
+            radius_end_mm: None,
+        },
+    );
+    cdoc.tnp_edge_refs
+        .insert(fil_id, vec![TnpEdgeKey::canonical(stale_f, stale_f2, 0)]);
+
+    let broken_out = cdoc.rebuild_incremental(&mut ccache, 0.25);
+    assert!(broken_out
+        .diagnostics
+        .iter()
+        .any(|d| d.feature_id == sof_id && d.code == DiagCode::MissingReference));
+    assert!(broken_out
+        .diagnostics
+        .iter()
+        .any(|d| d.feature_id == mid_id && d.code == DiagCode::MissingReference));
+    assert!(broken_out
+        .diagnostics
+        .iter()
+        .any(|d| d.feature_id == fil_id && d.code == DiagCode::MissingReference));
+
+    let opts = CommandExecutionOptions {
+        dry_run: false,
+        auto_rollback_on_error: true,
+        deflection_mm: 0.25,
+    };
+
+    // 4a. SketchOnFace rejects ambiguous 2-face selection, accepts exact 1 face
+    let h0 = ContentHash::from_json(&cdoc);
+    assert!(execute_domain_command_with_cache(
+        &mut cdoc,
+        &mut ccache,
+        &DomainCommand::RepairTnpReference {
+            feature_id: sof_id,
+            replacement_face_ids: vec![f_a, f_b],
+            replacement_edge_ids: Vec::new(),
+            expected_doc_hash: Some(h0.clone()),
+        },
+        &opts,
+    )
+    .is_err());
+
+    // 4b. MidplaneBetweenFaces rejects 1 face and rejects duplicate [f_a, f_a]
+    for bad_mid in [vec![f_a], vec![f_a, f_a]] {
+        assert!(execute_domain_command_with_cache(
+            &mut cdoc,
+            &mut ccache,
+            &DomainCommand::RepairTnpReference {
+                feature_id: mid_id,
+                replacement_face_ids: bad_mid,
+                replacement_edge_ids: Vec::new(),
+                expected_doc_hash: Some(h0.clone()),
+            },
+            &opts,
+        )
+        .is_err());
+    }
+
+    // 4c. Atomic multi-feature Batch repairs ALL THREE broken TNP features cleanly in one transaction!
+    let batch_repair = DomainCommand::Batch {
+        commands: vec![
+            DomainCommand::RepairTnpReference {
+                feature_id: sof_id,
+                replacement_face_ids: vec![f_a],
+                replacement_edge_ids: Vec::new(),
+                expected_doc_hash: Some(h0.clone()),
+            },
+            DomainCommand::RepairTnpReference {
+                feature_id: mid_id,
+                replacement_face_ids: vec![f_a, f_b],
+                replacement_edge_ids: Vec::new(),
+                expected_doc_hash: Some(h0.clone()),
+            },
+            DomainCommand::RepairTnpReference {
+                feature_id: fil_id,
+                replacement_face_ids: Vec::new(),
+                replacement_edge_ids: vec![valid_edge],
+                expected_doc_hash: Some(h0),
+            },
+        ],
+    };
+    let (batch_rec, batch_build) =
+        execute_domain_command_with_cache(&mut cdoc, &mut ccache, &batch_repair, &opts)
+            .expect("atomic 3-feature TNP repair batch on complex stepped flange must commit");
+    assert!(batch_rec.committed);
+    assert_eq!(batch_rec.error_count, 0);
+    assert_eq!(batch_rec.repair_verifications.len(), 3);
+    assert!(batch_rec.repair_verifications.iter().all(|r| matches!(
+        r.status,
+        RepairVerificationStatus::GeometricallyVerified { .. }
+    )));
+    assert_eq!(cdoc.tnp_face_refs[&sof_id].len(), 1);
+    assert_eq!(cdoc.tnp_face_refs[&mid_id].len(), 2);
+    assert_eq!(cdoc.tnp_edge_refs[&fil_id].len(), 1);
+    assert!(batch_build.solid.is_some() && batch_build.mass_props.volume_mm3 > 0.0);
+    assert_eq!(
+        cdoc.rebuild_incremental(&mut ccache, 0.25)
+            .evaluated_features,
+        0,
+        "Staged cache commit must stay warm after multi-feature TNP repair"
     );
 }

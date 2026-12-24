@@ -1,0 +1,1726 @@
+//! Parametric `PartDocument`, `FeatureKind`, `FeatureNode`, configurations, and `.hcad` persistence.
+
+use crate::dag::DependencyGraph;
+use crate::eval::{
+    compute_dag_branch_hashes, compute_feature_chain_hash, CacheEntry, DiagCode, EvalState,
+    FeatureDiagnostic, FeatureTiming, RebuildCache, RebuildOutput, CACHE_FORMAT, MAX_CACHE_ENTRIES,
+};
+use crate::naming::{EdgeSignature, FaceSignature};
+use crate::params::{eval_expression, resolve_parameters, GlobalParameter, ParameterBinding};
+use crate::threads::{recognize_threads_from_mesh, KnurlPattern};
+use crate::{
+    default_countersink_angle, default_std_plane_visibility, default_text_spacing, default_true,
+    legacy_schema_version, BasePlane, CoreError, FeatureId, MaterialKind, PlaneRef, RefPlaneDef,
+    ResolvedRefPlane, SavedCameraView, CURRENT_SCHEMA_VERSION,
+};
+use hainbuch_kernel::{BrepSolid, KernelError, KernelErrorCode, MassProperties, RenderMesh};
+use hainbuch_sketch::{Sketch2D, Sketch3D};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FeatureKind {
+    Sketch {
+        plane: PlaneRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_feature_id: Option<FeatureId>,
+        sketch: Sketch2D,
+    },
+    ExtrudeBoss {
+        sketch_id: FeatureId,
+        depth_mm: f64,
+        symmetric: bool,
+        reverse: bool,
+    },
+    ExtrudeCut {
+        sketch_id: FeatureId,
+        depth_mm: f64,
+        through_all: bool,
+        symmetric: bool,
+        reverse: bool,
+    },
+    HoleWizard {
+        plane: PlaneRef,
+        x_mm: f64,
+        y_mm: f64,
+        diameter_mm: f64,
+        depth_mm: f64,
+        through_all: bool,
+        counterbore_dia_mm: f64,
+        counterbore_depth_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_designation: Option<String>,
+        #[serde(default)]
+        countersink_dia_mm: f64,
+        #[serde(default = "default_countersink_angle")]
+        countersink_angle_deg: f64,
+        #[serde(default)]
+        modeled_thread_3d: bool,
+    },
+    CircularHolePattern {
+        plane: PlaneRef,
+        bolt_circle_dia_mm: f64,
+        hole_dia_mm: f64,
+        count: u32,
+        start_angle_deg: f64,
+        depth_mm: f64,
+        through_all: bool,
+    },
+    Fillet {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        radius_mm: f64,
+        /// Optional end radius for variable-radius fillets (`radius_mm` -> `radius_end_mm`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius_end_mm: Option<f64>,
+    },
+    Chamfer {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        distance_mm: f64,
+    },
+    Shell {
+        remove_face_ids: Vec<u32>,
+        #[serde(default)]
+        face_signatures: Vec<FaceSignature>,
+        thickness_mm: f64,
+        /// Optional per-face wall thickness overrides `(face_id, thickness_mm)` for Multi-Thickness Shell.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_thickness_overrides: Vec<(u32, f64)>,
+    },
+    LoftConic {
+        plane: PlaneRef,
+        bottom_dia_mm: f64,
+        mid_dia_mm: f64,
+        top_dia_mm: f64,
+        height_mm: f64,
+        ruled: bool,
+    },
+    RevolveBoss {
+        sketch_id: FeatureId,
+        angle_deg: f64,
+    },
+    MirrorBody {
+        plane: PlaneRef,
+        fuse: bool,
+    },
+    SweepPipe {
+        #[serde(default)]
+        spine_points: Vec<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spine_sketch_3d_id: Option<FeatureId>,
+        outer_dia_mm: f64,
+        wall_mm: f64,
+        cut: bool,
+    },
+    Draft {
+        neutral_plane: PlaneRef,
+        angle_deg: f64,
+    },
+    LinearPattern {
+        count_x: u32,
+        spacing_x_mm: f64,
+        count_z: u32,
+        spacing_z_mm: f64,
+    },
+    CircularBodyPattern {
+        axis_plane: PlaneRef,
+        #[serde(default)]
+        axis_ref: Option<FeatureId>,
+        count: u32,
+        total_angle_deg: f64,
+    },
+    RefPlane {
+        plane: PlaneRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<RefPlaneDef>,
+        #[serde(default = "default_true")]
+        visible: bool,
+    },
+    RefAxis {
+        origin: [f64; 3],
+        direction: [f64; 3],
+    },
+    RefPoint {
+        position: [f64; 3],
+    },
+    Rib {
+        plane: PlaneRef,
+        x1_mm: f64,
+        y1_mm: f64,
+        x2_mm: f64,
+        y2_mm: f64,
+        thickness_mm: f64,
+        height_mm: f64,
+    },
+    MultiSketchLoft {
+        sketch_ids: Vec<FeatureId>,
+        ruled: bool,
+    },
+    ImportedStep {
+        path: PathBuf,
+    },
+    /// Sketch dynamically attached to a planar B-Rep face via topological FaceSignature.
+    SketchOnFace {
+        face_id: u32,
+        face_signature: FaceSignature,
+        fallback_plane: PlaneRef,
+        sketch: Sketch2D,
+    },
+    /// Asymmetric two-distance chamfer on selected edges.
+    AsymmetricChamfer {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        dist1_mm: f64,
+        dist2_mm: f64,
+    },
+    /// Multi-body boolean combine (Fuse / Cut / Common) against an extruded secondary sketch body.
+    BooleanCombine {
+        op: BooleanOp,
+        secondary_sketch_id: FeatureId,
+        depth_mm: f64,
+        symmetric: bool,
+    },
+    /// Subtractive revolution of a closed 2D sketch profile around its local V axis.
+    RevolveCut {
+        sketch_id: FeatureId,
+        angle_deg: f64,
+    },
+    /// Sweeps a closed 2D sketch profile along an arbitrary 3D polyline/spline spine (additive or subtractive).
+    SweepProfile {
+        sketch_id: FeatureId,
+        #[serde(default)]
+        spine_points: Vec<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spine_sketch_3d_id: Option<FeatureId>,
+        cut: bool,
+    },
+    /// Parametric 3D sketch (Line3D chains, 3D interpolating splines, analytical helices) for 3D guide sweeps.
+    Sketch3D {
+        sketch: Sketch3D,
+    },
+    /// Parametric ISO / DIN thread (cosmetic engineering metadata or true 3D helical B-Rep cut).
+    Thread {
+        #[serde(default)]
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        #[serde(default)]
+        x_mm: f64,
+        #[serde(default)]
+        y_mm: f64,
+        designation: String,
+        nominal_dia_mm: f64,
+        pitch_mm: f64,
+        length_mm: f64,
+        #[serde(default)]
+        through_all: bool,
+        #[serde(default)]
+        is_internal: bool,
+        #[serde(default)]
+        left_hand: bool,
+        #[serde(default)]
+        modeled_3d: bool,
+        #[serde(default)]
+        add_chamfer_lead: bool,
+    },
+    /// DIN 82 knurling pattern (RAA / RGE / RBL / RBR) on a cylindrical surface.
+    Knurl {
+        #[serde(default)]
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        pattern: KnurlPattern,
+        pitch_mm: f64,
+        length_mm: f64,
+        #[serde(default)]
+        offset_mm: f64,
+        depth_mm: f64,
+        #[serde(default)]
+        modeled_3d: bool,
+    },
+    /// Revolved annular groove / undercut (DIN 76 relief groove or DIN 3771 O-Ring groove).
+    Groove {
+        #[serde(default)]
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        #[serde(default)]
+        offset_mm: f64,
+        width_mm: f64,
+        depth_mm: f64,
+        #[serde(default)]
+        is_internal: bool,
+    },
+    /// Direct editing: delete selected faces and close surrounding surfaces.
+    DeleteFace {
+        face_ids: Vec<u32>,
+        #[serde(default)]
+        face_signatures: Vec<FaceSignature>,
+    },
+    /// Direct editing: offset a planar or cylindrical face along its outward normal.
+    MoveFace {
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        offset_mm: f64,
+    },
+    /// Direct editing: split a face along its intersection with a reference plane.
+    SplitFace {
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_feature_id: Option<FeatureId>,
+    },
+    /// Multi-stage B-Rep geometry healing (wireframe repair, small-face cleanup, domain unification).
+    DeepHeal,
+    /// Parametric DIN 6935 sheet-metal part with 3D bent flanges and laser-cut holes.
+    SheetMetal {
+        part: crate::sheet_metal::SheetMetalPart,
+    },
+    /// 3D geometric stroke text engraving or embossing on a plane or planar B-Rep face.
+    TextEngrave {
+        text: String,
+        plane: PlaneRef,
+        #[serde(default)]
+        plane_feature_id: Option<FeatureId>,
+        #[serde(default)]
+        face_id: Option<u32>,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        height_mm: f64,
+        depth_mm: f64,
+        #[serde(default = "default_text_spacing")]
+        spacing_mm: f64,
+        #[serde(default)]
+        emboss: bool,
+    },
+    /// Surface modeling: thicken a selected planar or curved B-Rep face into a solid body.
+    ThickenSurface {
+        face_id: u32,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        thickness_mm: f64,
+        #[serde(default)]
+        both_sides: bool,
+    },
+    /// Surface modeling: fill a 3D boundary loop into a thickened surface patch solid.
+    FillPatch {
+        boundary_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    },
+    /// Surface modeling: stitch/sew B-Rep faces within `tolerance_mm` into a watertight solid (`BRepBuilderAPI_Sewing`).
+    SurfaceKnit {
+        tolerance_mm: f64,
+    },
+    /// Surface modeling: developable ruled surface solid/shell between two 3D closed profile loops.
+    RuledSurface {
+        loop_a_3d: Vec<[f64; 3]>,
+        loop_b_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        thickness_mm: f64,
+    },
+    /// Surface modeling: trim current solid with an oriented plane (retains half-space `(p-origin).n >= 0`).
+    SurfaceTrim {
+        plane_origin_mm: [f64; 3],
+        plane_normal: [f64; 3],
+    },
+    /// Surface modeling: extend a selected B-Rep face outward by `distance_mm` and fuse cleanly.
+    SurfaceExtend {
+        face_id: u32,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        distance_mm: f64,
+    },
+    /// Surface modeling: curvature-guided (G2/plate-energy) boundary patch solid with interior guide points
+    /// and optional G1-tangent support face (`support_face_id`).
+    BoundaryPatchG2 {
+        boundary_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        interior_guides_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+        #[serde(default)]
+        support_face_id: Option<u32>,
+    },
+    /// Pro Surfacing: smooth guide-curve loft / variable-section sweep morphing `start_loop_3d` into
+    /// `end_loop_3d` along a 3D $C^2$ guide rail with optional axial twist.
+    GuideLoft {
+        start_loop_3d: Vec<[f64; 3]>,
+        end_loop_3d: Vec<[f64; 3]>,
+        guide_curve_3d: Vec<[f64; 3]>,
+        #[serde(default = "default_guide_loft_sections")]
+        num_sections: u32,
+        #[serde(default)]
+        twist_deg: f64,
+    },
+    /// Parametric 3D Curve-Driven Pattern replicating the active body evenly along a 3D curve.
+    CurveDrivenPattern {
+        curve_3d: Vec<[f64; 3]>,
+        count: u32,
+        #[serde(default = "default_align_tangent")]
+        align_tangent: bool,
+    },
+    /// Structural Weldments: DIN/EN steel profile 3D mitered frame with automatic Saw Cut List.
+    WeldmentFrame {
+        spec: crate::weldments::WeldmentFrameSpec,
+    },
+    /// DIN 2605 / EN 10255 3D Pipe Routing with tangent-arc bends and CNC YBC Bend Schedule.
+    PipeRouting {
+        spec: crate::routing::PipeRouteSpec,
+    },
+    /// Tree-native Sheet Metal base plate feature (starts an editable bend-by-bend FeatureManager workflow).
+    SheetBaseFlange {
+        base_width_mm: f64,
+        base_depth_mm: f64,
+        params: crate::sheet_metal::SheetMetalParams,
+    },
+    /// Tree-native Sheet Metal individual edge flange bend (independently suppressible & editable in tree).
+    SheetEdgeFlange {
+        flange: crate::sheet_metal::EdgeFlangeSpec,
+    },
+    /// Tree-native Sheet Metal live Unfold / Refold state toggle (suppress to refold back to 3D!).
+    SheetUnfold {
+        unfolded: bool,
+    },
+}
+
+fn default_guide_loft_sections() -> u32 {
+    8
+}
+
+fn default_align_tangent() -> bool {
+    true
+}
+
+impl FeatureKind {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            FeatureKind::Sketch { .. } => "Skizze",
+            FeatureKind::SketchOnFace { .. } => "Skizze auf Flaeche",
+            FeatureKind::Sketch3D { .. } => "3D-Skizze",
+            FeatureKind::ExtrudeBoss { .. } => "Linear ausgetragen (Aufsatz)",
+            FeatureKind::ExtrudeCut { .. } => "Linear ausgetragen (Schnitt)",
+            FeatureKind::HoleWizard { .. } => "Bohrungsassistent",
+            FeatureKind::CircularHolePattern { .. } => "Kreisfoermiges Bohrungsmuster",
+            FeatureKind::Fillet { .. } => "Verrundung",
+            FeatureKind::Chamfer { .. } => "Fase",
+            FeatureKind::AsymmetricChamfer { .. } => "Asymmetrische Fase",
+            FeatureKind::Shell { .. } => "Wandstaerke",
+            FeatureKind::LoftConic { .. } => "Ausformung",
+            FeatureKind::RevolveBoss { .. } => "Rotationsaufsatz",
+            FeatureKind::MirrorBody { .. } => "Koerper spiegeln",
+            FeatureKind::SweepPipe { .. } => "Rohraustragung",
+            FeatureKind::Draft { .. } => "Formschraege",
+            FeatureKind::LinearPattern { .. } => "Lineares Muster",
+            FeatureKind::CircularBodyPattern { .. } => "Kreisfoermiges Muster",
+            FeatureKind::RefPlane { .. } => "Bezugsebene",
+            FeatureKind::RefAxis { .. } => "Bezugsachse",
+            FeatureKind::RefPoint { .. } => "Bezugspunkt",
+            FeatureKind::Rib { .. } => "Rippe",
+            FeatureKind::MultiSketchLoft { .. } => "Mehrfach-Ausformung",
+            FeatureKind::ImportedStep { .. } => "CAD-Import",
+            FeatureKind::BooleanCombine { .. } => "Boolesche Kombination",
+            FeatureKind::RevolveCut { .. } => "Rotationsschnitt",
+            FeatureKind::SweepProfile { .. } => "Profilaustragung",
+            FeatureKind::Thread { .. } => "Gewinde",
+            FeatureKind::Knurl { .. } => "Raendelung",
+            FeatureKind::Groove { .. } => "Einstich",
+            FeatureKind::DeleteFace { .. } => "Flaeche loeschen",
+            FeatureKind::MoveFace { .. } => "Flaeche verschieben",
+            FeatureKind::SplitFace { .. } => "Flaeche teilen",
+            FeatureKind::DeepHeal => "Geometrie heilen",
+            FeatureKind::SheetMetal { .. } => "Blech",
+            FeatureKind::TextEngrave { .. } => "3D-Gravur",
+            FeatureKind::ThickenSurface { .. } => "Flaeche aufdicken",
+            FeatureKind::FillPatch { .. } => "Flaeche fuellen",
+            FeatureKind::SurfaceKnit { .. } => "Flaechen zusammenfuegen (Knit)",
+            FeatureKind::RuledSurface { .. } => "Regelflaeche (Ruled)",
+            FeatureKind::SurfaceTrim { .. } => "Flaeche trimmen (Trim)",
+            FeatureKind::SurfaceExtend { .. } => "Flaeche verlaengern (Extend)",
+            FeatureKind::BoundaryPatchG2 { .. } => "G2-Grenzflicken (Boundary Patch)",
+            FeatureKind::GuideLoft { .. } => "Leitkurven-Loft (Guide Loft)",
+            FeatureKind::CurveDrivenPattern { .. } => "Kurvenmuster (Curve Pattern)",
+            FeatureKind::WeldmentFrame { .. } => "Schweisskonstruktion (Stahlprofil)",
+            FeatureKind::PipeRouting { .. } => "Rohrleitung (DIN 2605 Routing)",
+            FeatureKind::SheetBaseFlange { .. } => "Blech-Basisflansch",
+            FeatureKind::SheetEdgeFlange { .. } => "Blech-Kantenlasche",
+            FeatureKind::SheetUnfold { .. } => "Blech Abwickeln/Falten",
+        }
+    }
+
+    /// Returns the explicit `(face_ids, edge_ids)` topological reference IDs stored on this feature.
+    /// Used by Desktop UI & MCP editors to detect when the user changed a face/edge selection and
+    /// invalidate stale TNP bindings so edits never snap back to old TNP targets.
+    pub fn explicit_topo_ref_ids(&self) -> (Vec<u32>, Vec<u32>) {
+        match self {
+            FeatureKind::Fillet { edge_ids, .. }
+            | FeatureKind::Chamfer { edge_ids, .. }
+            | FeatureKind::AsymmetricChamfer { edge_ids, .. } => (Vec::new(), edge_ids.clone()),
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } => (remove_face_ids.clone(), Vec::new()),
+            FeatureKind::DeleteFace { face_ids, .. } => (face_ids.clone(), Vec::new()),
+            FeatureKind::SketchOnFace { face_id, .. }
+            | FeatureKind::MoveFace { face_id, .. }
+            | FeatureKind::SplitFace { face_id, .. }
+            | FeatureKind::ThickenSurface { face_id, .. }
+            | FeatureKind::SurfaceExtend { face_id, .. }
+            | FeatureKind::Thread { face_id, .. }
+            | FeatureKind::Knurl { face_id, .. }
+            | FeatureKind::Groove { face_id, .. } => (vec![*face_id], Vec::new()),
+            FeatureKind::TextEngrave { face_id, .. } => {
+                (face_id.iter().copied().collect(), Vec::new())
+            }
+            FeatureKind::RefPlane {
+                definition: Some(def),
+                ..
+            } => match def {
+                RefPlaneDef::ParallelToFace { face_id, .. }
+                | RefPlaneDef::TangentToCylinder { face_id, .. } => (vec![*face_id], Vec::new()),
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id, face2_id, ..
+                } => (vec![*face1_id, *face2_id], Vec::new()),
+                _ => (Vec::new(), Vec::new()),
+            },
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+}
+
+/// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
+/// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch.
+pub fn import_cad_file(path: &Path) -> Result<BrepSolid, KernelError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "step" | "stp" => BrepSolid::import_step(path),
+        "iges" | "igs" => BrepSolid::import_iges(path),
+        "brep" | "brp" => BrepSolid::import_brep(path),
+        "stl" => BrepSolid::import_stl(path),
+        "" => BrepSolid::import_step(path),
+        other => Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: format!(
+                "Nicht unterstuetztes CAD-Importformat '.{other}' (unterstuetzt: .step, .stp, .iges, .igs, .brep, .brp, .stl)"
+            ),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BooleanOp {
+    Fuse,
+    Cut,
+    Common,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartConfiguration {
+    pub name: String,
+    #[serde(default)]
+    pub suppressed_features: Vec<FeatureId>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub parameter_overrides: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_override: Option<MaterialKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureNode {
+    pub id: FeatureId,
+    pub name: String,
+    pub suppressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub kind: FeatureKind,
+}
+
+impl FeatureNode {
+    pub fn icon(&self) -> &'static str {
+        match &self.kind {
+            FeatureKind::Sketch { .. } => "[S]",
+            FeatureKind::SketchOnFace { .. } => "[SF]",
+            FeatureKind::Sketch3D { .. } => "[3D]",
+            FeatureKind::ExtrudeBoss { .. } => "[+]",
+            FeatureKind::ExtrudeCut { .. } => "[-]",
+            FeatureKind::HoleWizard { .. } => "[O]",
+            FeatureKind::CircularHolePattern { .. } => "[*]",
+            FeatureKind::Fillet { .. } => "[R]",
+            FeatureKind::Chamfer { .. } => "[C]",
+            FeatureKind::AsymmetricChamfer { .. } => "[C2]",
+            FeatureKind::Shell { .. } => "[SH]",
+            FeatureKind::LoftConic { .. } => "[LF]",
+            FeatureKind::RevolveBoss { .. } => "[RV]",
+            FeatureKind::MirrorBody { .. } => "[MR]",
+            FeatureKind::SweepPipe { .. } => "[SW]",
+            FeatureKind::Draft { .. } => "[DR]",
+            FeatureKind::LinearPattern { .. } => "[LP]",
+            FeatureKind::CircularBodyPattern { .. } => "[CP]",
+            FeatureKind::RefPlane { .. } => "[PL]",
+            FeatureKind::RefAxis { .. } => "[AX]",
+            FeatureKind::RefPoint { .. } => "[PT]",
+            FeatureKind::Rib { .. } => "[RB]",
+            FeatureKind::MultiSketchLoft { .. } => "[ML]",
+            FeatureKind::ImportedStep { .. } => "[ST]",
+            FeatureKind::BooleanCombine { .. } => "[BL]",
+            FeatureKind::RevolveCut { .. } => "[RC]",
+            FeatureKind::SweepProfile { .. } => "[SP]",
+            FeatureKind::Thread { .. } => "[TH]",
+            FeatureKind::Knurl { .. } => "[KN]",
+            FeatureKind::Groove { .. } => "[GR]",
+            FeatureKind::DeleteFace { .. } => "[DF]",
+            FeatureKind::MoveFace { .. } => "[MF]",
+            FeatureKind::SplitFace { .. } => "[TL]",
+            FeatureKind::DeepHeal => "[HL]",
+            FeatureKind::SheetMetal { .. } => "[BL]",
+            FeatureKind::TextEngrave { .. } => "[TX]",
+            FeatureKind::ThickenSurface { .. } => "[TH]",
+            FeatureKind::FillPatch { .. } => "[FP]",
+            FeatureKind::SurfaceKnit { .. } => "[KN]",
+            FeatureKind::RuledSurface { .. } => "[RL]",
+            FeatureKind::SurfaceTrim { .. } => "[TR]",
+            FeatureKind::SurfaceExtend { .. } => "[EX]",
+            FeatureKind::BoundaryPatchG2 { .. } => "[G2]",
+            FeatureKind::GuideLoft { .. } => "[GL]",
+            FeatureKind::CurveDrivenPattern { .. } => "[CP]",
+            FeatureKind::WeldmentFrame { .. } => "[WM]",
+            FeatureKind::PipeRouting { .. } => "[PR]",
+            FeatureKind::SheetBaseFlange { .. } => "[BF]",
+            FeatureKind::SheetEdgeFlange { .. } => "[EF]",
+            FeatureKind::SheetUnfold { .. } => "[UF]",
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartDocument {
+    #[serde(default = "legacy_schema_version")]
+    pub schema_version: u32,
+    pub name: String,
+    pub material: MaterialKind,
+    pub features: Vec<FeatureNode>,
+    /// Optional rollback cutoff (number of features evaluated from the start).
+    pub rollback_count: Option<usize>,
+    #[serde(default)]
+    pub configurations: Vec<PartConfiguration>,
+    #[serde(default)]
+    pub active_configuration: Option<String>,
+    /// Baseline global parameters snapshotted before configuration overrides are applied,
+    /// ensuring switching configurations cleanly resets previous overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_baseline_parameters: Vec<GlobalParameter>,
+    /// Baseline material snapshotted before configuration overrides are applied,
+    /// ensuring switching to a configuration without a material override restores the original material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_baseline_material: Option<MaterialKind>,
+    /// Tracks whether the configuration baseline (including possibly empty parameter list) has been captured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub config_baseline_captured: bool,
+    #[serde(default)]
+    pub parameters: Vec<GlobalParameter>,
+    #[serde(default)]
+    pub parameter_bindings: Vec<ParameterBinding>,
+    /// Per-plane visibility for the 6 standard planes (Front, Back, Top, Bottom, Right, Left).
+    #[serde(default = "default_std_plane_visibility")]
+    pub standard_plane_visibility: [bool; 6],
+    /// Persistent custom 3D camera views saved with the part document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_views: Vec<SavedCameraView>,
+    /// History-backed OCCT `BRepTools_History` Topological Naming face references keyed by feature ID.
+    /// When present for a feature, `PartDocument::rebuild()` resolves these exact topological provenance
+    /// keys FIRST, falling back to geometric `FaceSignature` only when absent or for imported STEP bodies.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+    /// History-backed OCCT `BRepTools_History` Topological Naming edge references keyed by feature ID.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    /// Persistent 3D MBD / PMI datum tags saved natively in `.hcad` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_datums: Vec<crate::drawing::DatumTag>,
+    /// Persistent 3D MBD / PMI GD&T feature control frames saved natively in `.hcad` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_gdt: Vec<crate::drawing::GdtCallout>,
+    #[serde(default)]
+    next_id: FeatureId,
+}
+
+mod rebuild;
+mod repair;
+mod samples;
+
+pub(crate) use rebuild::apply_feature_field;
+pub(crate) use repair::{diagnostic_error_identity, ErrorDiagnosticIdentity};
+
+impl PartDocument {
+    pub fn empty(name: impl Into<String>) -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            name: name.into(),
+            material: MaterialKind::AlloySteel42CrMo4,
+            features: Vec::new(),
+            rollback_count: None,
+            configurations: Vec::new(),
+            active_configuration: None,
+            config_baseline_parameters: Vec::new(),
+            config_baseline_material: None,
+            config_baseline_captured: false,
+            parameters: Vec::new(),
+            parameter_bindings: Vec::new(),
+            standard_plane_visibility: default_std_plane_visibility(),
+            saved_views: Vec::new(),
+            tnp_face_refs: HashMap::new(),
+            tnp_edge_refs: HashMap::new(),
+            pmi_datums: Vec::new(),
+            pmi_gdt: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Binds exact OCCT `BRepTools_History` TNP face keys to a downstream feature (`SketchOnFace`,
+    /// `Shell`, `MoveFace`, `DeleteFace`, `SplitFace`, `ThickenSurface`).
+    pub fn bind_tnp_faces(&mut self, feat_id: FeatureId, keys: Vec<crate::tnp::TnpFaceKey>) {
+        if keys.is_empty() {
+            self.tnp_face_refs.remove(&feat_id);
+        } else {
+            self.tnp_face_refs.insert(feat_id, keys);
+        }
+    }
+
+    /// Binds exact OCCT `BRepTools_History` TNP edge keys to a downstream feature (`Fillet`,
+    /// `Chamfer`, `AsymmetricChamfer`).
+    pub fn bind_tnp_edges(&mut self, feat_id: FeatureId, keys: Vec<crate::tnp::TnpEdgeKey>) {
+        if keys.is_empty() {
+            self.tnp_edge_refs.remove(&feat_id);
+        } else {
+            self.tnp_edge_refs.insert(feat_id, keys);
+        }
+    }
+
+    /// Synchronizes all PMI datum and GD&T face bindings against the current rebuilt `mesh` and
+    /// `tnp_registry`:
+    /// - Re-resolves persistent `tnp_face_key` (`ExactOne`) to the live `target_face_id` and
+    ///   refreshes `target_face_signature` (clearing stale `target_face_id` if the face vanished or
+    ///   split ambiguously).
+    /// - Upgrades bare numeric `target_face_id` bindings to persistent `tnp_face_key` +
+    ///   `target_face_signature` when valid, or clears `target_face_id` if an existing signature no
+    ///   longer matches the live face.
+    pub fn sync_pmi_bindings(&mut self, mesh: &RenderMesh, tnp_registry: &crate::tnp::TnpRegistry) {
+        let char_len = if tnp_registry.characteristic_length_mm.is_finite()
+            && tnp_registry.characteristic_length_mm > 1e-6
+        {
+            tnp_registry.characteristic_length_mm
+        } else {
+            100.0
+        };
+        let sync_one = |target_face_id: &mut Option<u32>,
+                        tnp_face_key: &mut Option<crate::tnp::TnpFaceKey>,
+                        target_face_signature: &mut Option<FaceSignature>| {
+            if let Some(ref tk) = *tnp_face_key {
+                match tnp_registry
+                    .resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne)
+                {
+                    crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                        let fid = hits[0];
+                        *target_face_id = Some(fid);
+                        if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
+                            *target_face_signature = Some(FaceSignature::from(f));
+                        }
+                    }
+                    _ => {
+                        *target_face_id = None;
+                    }
+                }
+            } else if let Some(fid) = *target_face_id {
+                if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
+                    let sig_ok = target_face_signature
+                        .as_ref()
+                        .is_none_or(|sig| sig.matches_live_face(f, char_len));
+                    if sig_ok {
+                        if let Some(tk) = tnp_registry.face_id_to_key.get(&fid) {
+                            *tnp_face_key = Some(tk.clone());
+                        }
+                        *target_face_signature = Some(FaceSignature::from(f));
+                    } else {
+                        // Stale numeric face ID after geometry edit — clear so it can never hijack!
+                        *target_face_id = None;
+                    }
+                } else {
+                    *target_face_id = None;
+                }
+            }
+        };
+        for dt in &mut self.pmi_datums {
+            sync_one(
+                &mut dt.target_face_id,
+                &mut dt.tnp_face_key,
+                &mut dt.target_face_signature,
+            );
+        }
+        for g in &mut self.pmi_gdt {
+            sync_one(
+                &mut g.target_face_id,
+                &mut g.tnp_face_key,
+                &mut g.target_face_signature,
+            );
+        }
+    }
+
+    /// Automatically captures stable OCCT `BRepTools_History` TNP face/edge keys for `feat_id`
+    /// from the pre-feature `registry`. Call this right after pushing a face- or edge-referencing
+    /// feature (in Desktop UI, MCP/CLI, or scripts) so downstream rebuilds survive resizes,
+    /// face splits, reorders, and suppression toggles without geometric guessing.
+    pub fn auto_bind_tnp_for_feature(
+        &mut self,
+        feat_id: FeatureId,
+        registry: &crate::tnp::TnpRegistry,
+    ) {
+        let Some(node) = self.feature(feat_id) else {
+            return;
+        };
+        let mut face_keys: Vec<crate::tnp::TnpFaceKey> = Vec::new();
+        let mut edge_keys: Vec<crate::tnp::TnpEdgeKey> = Vec::new();
+        match &node.kind {
+            FeatureKind::Fillet { edge_ids, .. }
+            | FeatureKind::Chamfer { edge_ids, .. }
+            | FeatureKind::AsymmetricChamfer { edge_ids, .. } => {
+                for eid in edge_ids {
+                    if let Some(k) = registry.edge_id_to_key.get(eid) {
+                        edge_keys.push(k.clone());
+                    }
+                }
+            }
+            FeatureKind::Shell {
+                remove_face_ids,
+                face_thickness_overrides,
+                ..
+            } => {
+                let mut rem_keys = Vec::with_capacity(remove_face_ids.len());
+                for fid in remove_face_ids {
+                    if let Some(k) = registry.face_id_to_key.get(fid) {
+                        rem_keys.push(k.clone());
+                    }
+                }
+                if !face_thickness_overrides.is_empty() && rem_keys.len() == remove_face_ids.len() {
+                    let mut ov_keys = Vec::with_capacity(face_thickness_overrides.len());
+                    for &(ov_fid, _) in face_thickness_overrides {
+                        if let Some(k) = registry.face_id_to_key.get(&ov_fid) {
+                            ov_keys.push(k.clone());
+                        }
+                    }
+                    if ov_keys.len() == face_thickness_overrides.len() {
+                        rem_keys.extend(ov_keys);
+                    }
+                }
+                face_keys.extend(rem_keys);
+            }
+            FeatureKind::DeleteFace { face_ids, .. } => {
+                for fid in face_ids {
+                    if let Some(k) = registry.face_id_to_key.get(fid) {
+                        face_keys.push(k.clone());
+                    }
+                }
+            }
+            FeatureKind::SketchOnFace { face_id, .. }
+            | FeatureKind::MoveFace { face_id, .. }
+            | FeatureKind::SplitFace { face_id, .. }
+            | FeatureKind::ThickenSurface { face_id, .. }
+            | FeatureKind::SurfaceExtend { face_id, .. } => {
+                if let Some(k) = registry.face_id_to_key.get(face_id) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::Thread { face_id, .. }
+            | FeatureKind::Knurl { face_id, .. }
+            | FeatureKind::Groove { face_id, .. }
+                if *face_id > 0 =>
+            {
+                if let Some(k) = registry.face_id_to_key.get(face_id) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::TextEngrave {
+                face_id: Some(fid), ..
+            } if *fid > 0 => {
+                if let Some(k) = registry.face_id_to_key.get(fid) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id: Some(fid),
+                ..
+            } if *fid > 0 => {
+                if let Some(k) = registry.face_id_to_key.get(fid) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::RefPlane {
+                definition: Some(def),
+                ..
+            } => match def {
+                RefPlaneDef::ParallelToFace { face_id, .. }
+                | RefPlaneDef::TangentToCylinder { face_id, .. } => {
+                    if let Some(k) = registry.face_id_to_key.get(face_id) {
+                        face_keys.push(k.clone());
+                    }
+                }
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id, face2_id, ..
+                } => {
+                    if let (Some(k1), Some(k2)) = (
+                        registry.face_id_to_key.get(face1_id),
+                        registry.face_id_to_key.get(face2_id),
+                    ) {
+                        face_keys.push(k1.clone());
+                        face_keys.push(k2.clone());
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if !face_keys.is_empty() {
+            self.tnp_face_refs.insert(feat_id, face_keys);
+        }
+        if !edge_keys.is_empty() {
+            self.tnp_edge_refs.insert(feat_id, edge_keys);
+        }
+    }
+
+    pub fn is_standard_plane_visible(&self, plane: BasePlane) -> bool {
+        self.standard_plane_visibility[plane.index()]
+    }
+
+    pub fn set_standard_plane_visible(&mut self, plane: BasePlane, visible: bool) {
+        self.standard_plane_visibility[plane.index()] = visible;
+    }
+
+    pub fn toggle_standard_plane_visible(&mut self, plane: BasePlane) -> bool {
+        let idx = plane.index();
+        self.standard_plane_visibility[idx] = !self.standard_plane_visibility[idx];
+        self.standard_plane_visibility[idx]
+    }
+
+    pub fn dependency_graph(&self) -> DependencyGraph {
+        DependencyGraph::build_with_tnp(&self.features, &self.tnp_face_refs, &self.tnp_edge_refs)
+    }
+
+    pub fn move_feature_checked(&mut self, id: FeatureId, target_idx: usize) -> Result<(), String> {
+        DependencyGraph::can_move_with_tnp(
+            &self.features,
+            id,
+            target_idx,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        )?;
+        let from_idx = self
+            .features
+            .iter()
+            .position(|f| f.id == id)
+            .ok_or_else(|| format!("Feature #{id} nicht gefunden"))?;
+        let feat = self.features.remove(from_idx);
+        self.features.insert(target_idx, feat);
+        Ok(())
+    }
+
+    /// Safely deletes a feature only if no downstream feature explicitly depends on it.
+    pub fn delete_feature_checked(&mut self, id: FeatureId) -> Result<(), String> {
+        let Some(del_idx) = self.features.iter().position(|f| f.id == id) else {
+            return Err(format!("Feature #{id} nicht gefunden"));
+        };
+        if let Err(deps) = DependencyGraph::can_delete_with_tnp(
+            &self.features,
+            id,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        ) {
+            let names: Vec<String> = deps
+                .iter()
+                .map(|(did, name)| format!("'{}' (#{})", name, did))
+                .collect();
+            return Err(format!(
+                "Löschen blockiert: Feature #{} wird direkt referenziert von {}",
+                id,
+                names.join(", ")
+            ));
+        }
+        self.features.remove(del_idx);
+        if let Some(rc) = self.rollback_count {
+            let next_rc = if del_idx < rc {
+                rc.saturating_sub(1)
+            } else {
+                rc.min(self.features.len())
+            };
+            self.rollback_count = Some(next_rc);
+        }
+        self.parameter_bindings.retain(|b| b.feature_id != id);
+        self.tnp_face_refs.remove(&id);
+        for keys in self.tnp_face_refs.values_mut() {
+            keys.retain(|k| k.feature_id != id);
+        }
+        self.tnp_face_refs.retain(|_, v| !v.is_empty());
+        self.tnp_edge_refs.remove(&id);
+        for keys in self.tnp_edge_refs.values_mut() {
+            keys.retain(|k| k.face_a.feature_id != id && k.face_b.feature_id != id);
+        }
+        self.tnp_edge_refs.retain(|_, v| !v.is_empty());
+        for cfg in &mut self.configurations {
+            cfg.suppressed_features.retain(|&fid| fid != id);
+        }
+        Ok(())
+    }
+
+    /// Authoritative suppression toggle: suppressing a parent automatically cascade-suppresses
+    /// dependent downstream children (returning their IDs); unsuppressing verifies parent prerequisites.
+    pub fn set_feature_suppressed_checked(
+        &mut self,
+        id: FeatureId,
+        suppressed: bool,
+    ) -> Result<Vec<FeatureId>, String> {
+        if !self.features.iter().any(|f| f.id == id) {
+            return Err(format!("Feature #{id} nicht gefunden"));
+        }
+        if suppressed {
+            let cascade = DependencyGraph::suppression_cascade_with_tnp(
+                &self.features,
+                id,
+                &self.tnp_face_refs,
+                &self.tnp_edge_refs,
+            );
+            for f in &mut self.features {
+                if f.id == id || cascade.contains(&f.id) {
+                    f.suppressed = true;
+                }
+            }
+            Ok(cascade)
+        } else {
+            let target_idx = self
+                .features
+                .iter()
+                .position(|f| f.id == id)
+                .ok_or_else(|| format!("Feature #{id} nicht gefunden"))?;
+            let target_kind = self.features[target_idx].kind.clone();
+            let target_name = self.features[target_idx].name.clone();
+
+            // 1. Verify direct sketch / plane / axis / topological parents are not suppressed.
+            let dag = self.dependency_graph();
+            let is_topo_ref = DependencyGraph::has_topological_ref_for(
+                id,
+                &target_kind,
+                &self.tnp_face_refs,
+                &self.tnp_edge_refs,
+            );
+            let check_parents: Vec<FeatureId> = if is_topo_ref {
+                dag.ancestors_of(id).into_iter().collect()
+            } else {
+                dag.parents_of(id).to_vec()
+            };
+            for pid in check_parents {
+                if let Some(p) = self.feature(pid) {
+                    let is_direct_ref = match &target_kind {
+                        FeatureKind::Sketch {
+                            plane_feature_id, ..
+                        }
+                        | FeatureKind::SplitFace {
+                            plane_feature_id, ..
+                        }
+                        | FeatureKind::TextEngrave {
+                            plane_feature_id, ..
+                        } => *plane_feature_id == Some(pid),
+                        FeatureKind::RefPlane {
+                            definition:
+                                Some(RefPlaneDef::OffsetAngle {
+                                    parent_plane_id, ..
+                                }),
+                            ..
+                        } => *parent_plane_id == Some(pid),
+                        FeatureKind::ExtrudeBoss { sketch_id, .. }
+                        | FeatureKind::ExtrudeCut { sketch_id, .. }
+                        | FeatureKind::RevolveBoss { sketch_id, .. }
+                        | FeatureKind::RevolveCut { sketch_id, .. } => *sketch_id == pid,
+                        FeatureKind::SweepPipe {
+                            spine_sketch_3d_id, ..
+                        } => *spine_sketch_3d_id == Some(pid),
+                        FeatureKind::SweepProfile {
+                            sketch_id,
+                            spine_sketch_3d_id,
+                            ..
+                        } => *sketch_id == pid || *spine_sketch_3d_id == Some(pid),
+                        FeatureKind::MultiSketchLoft { sketch_ids, .. } => {
+                            sketch_ids.contains(&pid)
+                        }
+                        FeatureKind::BooleanCombine {
+                            secondary_sketch_id,
+                            ..
+                        } => *secondary_sketch_id == pid,
+                        FeatureKind::CircularBodyPattern { axis_ref, .. } => *axis_ref == Some(pid),
+                        _ => false,
+                    };
+                    if (is_direct_ref || is_topo_ref) && p.suppressed {
+                        return Err(format!(
+                            "Aktivieren blockiert: Eltern-Feature '{}' (#{}) ist unterdrückt",
+                            p.name, p.id
+                        ));
+                    }
+                }
+            }
+
+            // 2. Verify base-body prerequisite: modifying features cannot be unsuppressed
+            // unless an active solid-creating feature exists before them in the tree.
+            if DependencyGraph::requires_base_body(&target_kind) {
+                let has_active_base = self.features[..target_idx]
+                    .iter()
+                    .any(|f| !f.suppressed && DependencyGraph::creates_base_solid(&f.kind));
+                if !has_active_base {
+                    return Err(format!(
+                        "Aktivieren blockiert: '{}' (#{}) benötigt einen aktiven Grundkörper davor",
+                        target_name, id
+                    ));
+                }
+            }
+
+            if let Some(f) = self.feature_mut(id) {
+                f.suppressed = false;
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn set_parameter(
+        &mut self,
+        name: impl Into<String>,
+        expr: impl Into<String>,
+        unit: impl Into<String>,
+        comment: impl Into<String>,
+    ) {
+        let name = name.into();
+        let expr = expr.into();
+        let unit = unit.into();
+        let comment = comment.into();
+        if let Some(p) = self.parameters.iter_mut().find(|p| p.name == name) {
+            p.expr = expr.clone();
+            p.unit = unit.clone();
+            p.comment = comment.clone();
+            if self.config_baseline_captured && self.active_configuration.is_none() {
+                if let Some(bp) = self
+                    .config_baseline_parameters
+                    .iter_mut()
+                    .find(|bp| bp.name == name)
+                {
+                    bp.expr = expr;
+                    bp.unit = unit;
+                    bp.comment = comment;
+                } else {
+                    self.config_baseline_parameters
+                        .push(GlobalParameter::with_comment(name, expr, unit, comment));
+                }
+            }
+        } else {
+            let gp = GlobalParameter::with_comment(name.clone(), expr, unit, comment);
+            if self.config_baseline_captured
+                && !self
+                    .config_baseline_parameters
+                    .iter()
+                    .any(|bp| bp.name == name)
+            {
+                self.config_baseline_parameters.push(gp.clone());
+            }
+            self.parameters.push(gp);
+        }
+    }
+
+    pub fn bind_parameter(
+        &mut self,
+        feature_id: FeatureId,
+        field: impl Into<String>,
+        expr: impl Into<String>,
+    ) {
+        let field = field.into();
+        if let Some(b) = self
+            .parameter_bindings
+            .iter_mut()
+            .find(|b| b.feature_id == feature_id && b.field == field)
+        {
+            b.expr = expr.into();
+        } else {
+            self.parameter_bindings.push(ParameterBinding {
+                feature_id,
+                field,
+                expr: expr.into(),
+            });
+        }
+    }
+
+    pub fn push_feature(&mut self, name: impl Into<String>, kind: FeatureKind) -> FeatureId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.features.push(FeatureNode {
+            id,
+            name: name.into(),
+            suppressed: false,
+            folder: None,
+            kind,
+        });
+        id
+    }
+
+    pub fn add_delete_face(
+        &mut self,
+        name: impl Into<String>,
+        face_ids: Vec<u32>,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signatures = match mesh {
+            Some(m) => face_ids
+                .iter()
+                .filter_map(|&fid| {
+                    m.faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(FaceSignature::from)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        self.push_feature(
+            name,
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            },
+        )
+    }
+
+    pub fn add_move_face(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        offset_mm: f64,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        });
+        self.push_feature(
+            name,
+            FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                offset_mm,
+            },
+        )
+    }
+
+    pub fn add_split_face(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        plane: PlaneRef,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        });
+        self.push_feature(
+            name,
+            FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                plane,
+                plane_feature_id: None,
+            },
+        )
+    }
+
+    pub fn add_deep_heal(&mut self, name: impl Into<String>) -> FeatureId {
+        self.push_feature(name, FeatureKind::DeepHeal)
+    }
+
+    pub fn add_sketch_3d(&mut self, name: impl Into<String>, sketch: Sketch3D) -> FeatureId {
+        self.push_feature(name, FeatureKind::Sketch3D { sketch })
+    }
+
+    pub fn add_sheet_metal(
+        &mut self,
+        name: impl Into<String>,
+        part: crate::sheet_metal::SheetMetalPart,
+    ) -> FeatureId {
+        self.push_feature(name, FeatureKind::SheetMetal { part })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_text_engrave(
+        &mut self,
+        name: impl Into<String>,
+        text: impl Into<String>,
+        plane: PlaneRef,
+        plane_feature_id: Option<FeatureId>,
+        face_id: Option<u32>,
+        height_mm: f64,
+        depth_mm: f64,
+        spacing_mm: f64,
+        emboss: bool,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = face_id.and_then(|fid| {
+            mesh.and_then(|m| {
+                m.faces
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .map(FaceSignature::from)
+            })
+        });
+        self.push_feature(
+            name,
+            FeatureKind::TextEngrave {
+                text: text.into(),
+                plane,
+                plane_feature_id,
+                face_id,
+                face_signature,
+                height_mm,
+                depth_mm,
+                spacing_mm,
+                emboss,
+            },
+        )
+    }
+
+    pub fn add_thicken_surface(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        thickness_mm: f64,
+        both_sides: bool,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        });
+        self.push_feature(
+            name,
+            FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                thickness_mm,
+                both_sides,
+            },
+        )
+    }
+
+    pub fn add_fill_patch(
+        &mut self,
+        name: impl Into<String>,
+        boundary_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            },
+        )
+    }
+
+    pub fn add_surface_knit(&mut self, name: impl Into<String>, tolerance_mm: f64) -> FeatureId {
+        self.push_feature(name, FeatureKind::SurfaceKnit { tolerance_mm })
+    }
+
+    pub fn add_ruled_surface(
+        &mut self,
+        name: impl Into<String>,
+        loop_a_3d: Vec<[f64; 3]>,
+        loop_b_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::RuledSurface {
+                loop_a_3d,
+                loop_b_3d,
+                thickness_mm,
+            },
+        )
+    }
+
+    pub fn add_surface_trim(
+        &mut self,
+        name: impl Into<String>,
+        plane_origin_mm: [f64; 3],
+        plane_normal: [f64; 3],
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::SurfaceTrim {
+                plane_origin_mm,
+                plane_normal,
+            },
+        )
+    }
+
+    pub fn add_surface_extend(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        face_signature: Option<FaceSignature>,
+        distance_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                distance_mm,
+            },
+        )
+    }
+
+    pub fn add_boundary_patch_g2(
+        &mut self,
+        name: impl Into<String>,
+        boundary_3d: Vec<[f64; 3]>,
+        interior_guides_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                interior_guides_3d,
+                thickness_mm,
+                support_face_id: None,
+            },
+        )
+    }
+
+    pub fn add_guide_loft(
+        &mut self,
+        name: impl Into<String>,
+        start_loop_3d: Vec<[f64; 3]>,
+        end_loop_3d: Vec<[f64; 3]>,
+        guide_curve_3d: Vec<[f64; 3]>,
+        num_sections: u32,
+        twist_deg: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::GuideLoft {
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                num_sections,
+                twist_deg,
+            },
+        )
+    }
+
+    pub fn add_curve_driven_pattern(
+        &mut self,
+        name: impl Into<String>,
+        curve_3d: Vec<[f64; 3]>,
+        count: u32,
+        align_tangent: bool,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::CurveDrivenPattern {
+                curve_3d,
+                count,
+                align_tangent,
+            },
+        )
+    }
+
+    pub fn add_weldment_frame(
+        &mut self,
+        name: impl Into<String>,
+        spec: crate::weldments::WeldmentFrameSpec,
+    ) -> FeatureId {
+        self.push_feature(name, FeatureKind::WeldmentFrame { spec })
+    }
+
+    pub fn add_pipe_routing(
+        &mut self,
+        name: impl Into<String>,
+        spec: crate::routing::PipeRouteSpec,
+    ) -> FeatureId {
+        self.push_feature(name, FeatureKind::PipeRouting { spec })
+    }
+
+    pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
+        self.features.iter().find(|f| f.id == id)
+    }
+
+    pub fn feature_mut(&mut self, id: FeatureId) -> Option<&mut FeatureNode> {
+        self.features.iter_mut().find(|f| f.id == id)
+    }
+
+    pub fn move_feature(&mut self, id: FeatureId, new_index: usize) -> bool {
+        let Some(old_index) = self.features.iter().position(|f| f.id == id) else {
+            return false;
+        };
+        if self.features.is_empty() {
+            return false;
+        }
+        let target = new_index.min(self.features.len().saturating_sub(1));
+        if old_index == target {
+            return false;
+        }
+        if DependencyGraph::can_move_with_tnp(
+            &self.features,
+            id,
+            target,
+            &self.tnp_face_refs,
+            &self.tnp_edge_refs,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let node = self.features.remove(old_index);
+        self.features.insert(target, node);
+        true
+    }
+
+    pub fn set_feature_folder(&mut self, id: FeatureId, folder: Option<String>) -> bool {
+        let clean = folder.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        let Some(feat) = self.feature_mut(id) else {
+            return false;
+        };
+        feat.folder = clean;
+        true
+    }
+
+    pub fn save_configuration(&mut self, name: impl Into<String>) {
+        if !self.config_baseline_captured && self.active_configuration.is_none() {
+            self.config_baseline_parameters = self.parameters.clone();
+            self.config_baseline_material = Some(self.material);
+            self.config_baseline_captured = true;
+        }
+        let name = name.into();
+        let suppressed_features: Vec<FeatureId> = self
+            .features
+            .iter()
+            .filter(|f| f.suppressed)
+            .map(|f| f.id)
+            .collect();
+        let parameter_overrides: HashMap<String, String> = self
+            .parameters
+            .iter()
+            .map(|p| (p.name.clone(), p.expr.clone()))
+            .collect();
+        let material_override = Some(self.material);
+        if let Some(cfg) = self.configurations.iter_mut().find(|c| c.name == name) {
+            cfg.suppressed_features = suppressed_features;
+            cfg.parameter_overrides = parameter_overrides;
+            cfg.material_override = material_override;
+        } else {
+            self.configurations.push(PartConfiguration {
+                name: name.clone(),
+                suppressed_features,
+                parameter_overrides,
+                material_override,
+            });
+        }
+        self.active_configuration = Some(name);
+    }
+
+    pub fn activate_configuration(&mut self, name: &str) -> bool {
+        let Some(cfg) = self.configurations.iter().find(|c| c.name == name).cloned() else {
+            return false;
+        };
+        if !self.config_baseline_captured && self.active_configuration.is_none() {
+            self.config_baseline_parameters = self.parameters.clone();
+            self.config_baseline_material = Some(self.material);
+            self.config_baseline_captured = true;
+        } else if self.config_baseline_material.is_none() {
+            self.config_baseline_material = Some(self.material);
+        }
+        for feat in &mut self.features {
+            feat.suppressed = cfg.suppressed_features.contains(&feat.id);
+        }
+        // Enforce parent->child suppression consistency so no active feature is orphaned.
+        let suppressed_ids: Vec<FeatureId> = self
+            .features
+            .iter()
+            .filter(|f| f.suppressed)
+            .map(|f| f.id)
+            .collect();
+        for sid in suppressed_ids {
+            let cascade = DependencyGraph::suppression_cascade_with_tnp(
+                &self.features,
+                sid,
+                &self.tnp_face_refs,
+                &self.tnp_edge_refs,
+            );
+            for cid in cascade {
+                if let Some(f) = self.feature_mut(cid) {
+                    f.suppressed = true;
+                }
+            }
+        }
+        // Cleanly reset parameters to baseline before applying target configuration overrides
+        // so previous configuration overrides never leak into the next configuration (even when
+        // the baseline parameter list was initially empty).
+        if self.config_baseline_captured || !self.config_baseline_parameters.is_empty() {
+            self.parameters = self.config_baseline_parameters.clone();
+        }
+        // Apply per-configuration parameter expression overrides.
+        for (pname, pexpr) in &cfg.parameter_overrides {
+            if let Some(existing) = self.parameters.iter_mut().find(|p| p.name == *pname) {
+                existing.expr = pexpr.clone();
+            } else {
+                self.parameters.push(GlobalParameter::new(pname, pexpr));
+            }
+        }
+        // Apply per-configuration material override, or cleanly restore baseline material.
+        if let Some(mat) = cfg.material_override {
+            self.material = mat;
+        } else if let Some(base_mat) = self.config_baseline_material {
+            self.material = base_mat;
+        }
+        self.active_configuration = Some(cfg.name);
+        true
+    }
+
+    pub fn delete_configuration(&mut self, name: &str) -> bool {
+        let prev_len = self.configurations.len();
+        self.configurations.retain(|c| c.name != name);
+        let removed = self.configurations.len() != prev_len;
+        if removed && self.active_configuration.as_deref() == Some(name) {
+            self.active_configuration = None;
+        }
+        removed
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
+        let mut out = self.clone();
+        out.schema_version = CURRENT_SCHEMA_VERSION;
+        let json = serde_json::to_string_pretty(&out)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("part");
+        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, json)?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
+        let json = std::fs::read_to_string(path)?;
+        Self::from_json_str(&json)
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
+        Self::from_json_value(serde_json::from_str(s)?)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::from_json_value(serde_json::from_slice(bytes)?)
+    }
+
+    fn from_json_value(mut val: serde_json::Value) -> Result<Self, CoreError> {
+        let version = match val.get("schema_version") {
+            None | Some(serde_json::Value::Null) => 1,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| CoreError::InvalidDocument("Ungültige schema_version".into()))?,
+        };
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(CoreError::UnsupportedVersion {
+                found: version,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        Self::migrate_value(&mut val, version);
+        let mut doc: Self = serde_json::from_value(val)?;
+        doc.repair_ids()?;
+        Ok(doc)
+    }
+
+    fn migrate_value(val: &mut serde_json::Value, from_version: u32) {
+        if let Some(obj) = val.as_object_mut() {
+            if from_version < 2 {
+                obj.insert(
+                    "schema_version".to_string(),
+                    serde_json::Value::from(CURRENT_SCHEMA_VERSION),
+                );
+                obj.entry("rollback_count".to_string())
+                    .or_insert(serde_json::Value::Null);
+            }
+        }
+    }
+
+    pub fn repair_ids(&mut self) -> Result<(), CoreError> {
+        let mut seen = HashSet::new();
+        let mut max_id = 0u32;
+        for f in &self.features {
+            if f.id == 0 || f.id == u32::MAX {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Ungültige Feature-ID #{} (0 und u32::MAX sind reserviert)",
+                    f.id
+                )));
+            }
+            if !seen.insert(f.id) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Doppelte Feature-ID #{}",
+                    f.id
+                )));
+            }
+            max_id = max_id.max(f.id);
+        }
+        if self.next_id <= max_id {
+            self.next_id = max_id.checked_add(1).ok_or_else(|| {
+                CoreError::InvalidDocument("Feature-ID Überlauf (u32::MAX)".to_string())
+            })?;
+        }
+        if let Some(rc) = self.rollback_count {
+            self.rollback_count = Some(rc.min(self.features.len()));
+        }
+        self.schema_version = CURRENT_SCHEMA_VERSION;
+        Ok(())
+    }
+}

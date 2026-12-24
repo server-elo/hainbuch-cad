@@ -76,6 +76,11 @@ mod ffi {
         edge_segment_ids: Vec<u32>,
         faces: Vec<FaceMeta>,
         edges: Vec<EdgeMeta>,
+        origin_x: f64,
+        origin_y: f64,
+        origin_z: f64,
+        local_positions: Vec<f32>,
+        local_edge_positions: Vec<f32>,
     }
 
     #[derive(Debug, Clone)]
@@ -1881,6 +1886,17 @@ pub struct RenderMesh {
     pub edge_segment_ids: Vec<u32>,
     pub faces: Vec<FaceInfo>,
     pub edges: Vec<EdgeInfo>,
+    /// Exact `f64` floating-origin anchor (mm) subtracted in C++ from OCCT `gp_Pnt` vertices before
+    /// `f32` conversion so `local_positions` and `local_edge_positions` retain sub-micron fidelity
+    /// even at `100,000,000+ mm` world coordinates.
+    #[serde(default)]
+    pub origin_offset_mm: [f64; 3],
+    /// Lossless floating-origin-relative vertex positions `(world_f64 - origin_offset_mm) as f32`.
+    #[serde(default)]
+    pub local_positions: Vec<[f32; 3]>,
+    /// Lossless floating-origin-relative edge polyline positions `(world_f64 - origin_offset_mm) as f32`.
+    #[serde(default)]
+    pub local_edge_positions: Vec<[f32; 3]>,
 }
 
 /// Overall industrial quality classification for a tessellated triangle mesh.
@@ -1916,6 +1932,77 @@ pub struct MeshQualityReport {
 }
 
 impl RenderMesh {
+    /// Returns `true` when lossless pre-quantized floating-origin local vertex coordinates are present.
+    pub fn has_floating_origin_local(&self) -> bool {
+        !self.local_positions.is_empty() && self.local_positions.len() == self.positions.len()
+    }
+
+    /// Returns `true` when lossless pre-quantized floating-origin local edge endpoints are present.
+    pub fn has_floating_origin_local_edges(&self) -> bool {
+        !self.local_edge_positions.is_empty()
+            && self.local_edge_positions.len() == self.edge_positions.len()
+    }
+
+    /// Reconstructs the `f64` world-space coordinate of vertex `idx` using `origin_offset_mm + local_positions[idx]`
+    /// when available (preserving sub-micron deltas even at `1e8+ mm`), falling back to `positions[idx]`.
+    pub fn world_position_f64(&self, idx: usize) -> Option<[f64; 3]> {
+        if self.has_floating_origin_local() {
+            let lp = *self.local_positions.get(idx)?;
+            Some([
+                self.origin_offset_mm[0] + f64::from(lp[0]),
+                self.origin_offset_mm[1] + f64::from(lp[1]),
+                self.origin_offset_mm[2] + f64::from(lp[2]),
+            ])
+        } else {
+            let wp = *self.positions.get(idx)?;
+            Some([f64::from(wp[0]), f64::from(wp[1]), f64::from(wp[2])])
+        }
+    }
+
+    /// Computes vertex `idx` relative to an arbitrary `f64` floating-origin camera anchor `anchor_mm`
+    /// without `f32` world-coordinate quantization loss (`(origin_offset_mm - anchor_mm) + local_f32`).
+    pub fn position_relative_to_f64(&self, idx: usize, anchor_mm: [f64; 3]) -> Option<[f32; 3]> {
+        if self.has_floating_origin_local() {
+            let lp = *self.local_positions.get(idx)?;
+            Some([
+                ((self.origin_offset_mm[0] - anchor_mm[0]) + f64::from(lp[0])) as f32,
+                ((self.origin_offset_mm[1] - anchor_mm[1]) + f64::from(lp[1])) as f32,
+                ((self.origin_offset_mm[2] - anchor_mm[2]) + f64::from(lp[2])) as f32,
+            ])
+        } else {
+            let wp = *self.positions.get(idx)?;
+            Some([
+                (f64::from(wp[0]) - anchor_mm[0]) as f32,
+                (f64::from(wp[1]) - anchor_mm[1]) as f32,
+                (f64::from(wp[2]) - anchor_mm[2]) as f32,
+            ])
+        }
+    }
+
+    /// Computes edge polyline endpoint `idx` relative to an arbitrary `f64` floating-origin anchor
+    /// without `f32` world-coordinate quantization loss.
+    pub fn edge_position_relative_to_f64(
+        &self,
+        idx: usize,
+        anchor_mm: [f64; 3],
+    ) -> Option<[f32; 3]> {
+        if self.has_floating_origin_local_edges() {
+            let lp = *self.local_edge_positions.get(idx)?;
+            Some([
+                ((self.origin_offset_mm[0] - anchor_mm[0]) + f64::from(lp[0])) as f32,
+                ((self.origin_offset_mm[1] - anchor_mm[1]) + f64::from(lp[1])) as f32,
+                ((self.origin_offset_mm[2] - anchor_mm[2]) + f64::from(lp[2])) as f32,
+            ])
+        } else {
+            let wp = *self.edge_positions.get(idx)?;
+            Some([
+                (f64::from(wp[0]) - anchor_mm[0]) as f32,
+                (f64::from(wp[1]) - anchor_mm[1]) as f32,
+                (f64::from(wp[2]) - anchor_mm[2]) as f32,
+            ])
+        }
+    }
+
     /// Audits mesh topology (watertightness & manifoldness after boundary-artifact-free
     /// spatial-hash vertex welding), triangle shape quality (minimum angle, normalized
     /// circumradius/inradius aspect ratio, edge lengths, degenerates), and tetrahedral
@@ -3168,6 +3255,9 @@ impl BrepSolid {
         let positions = raw.positions.as_chunks::<3>().0.to_vec();
         let normals = raw.normals.as_chunks::<3>().0.to_vec();
         let edge_positions = raw.edge_positions.as_chunks::<3>().0.to_vec();
+        let local_positions = raw.local_positions.as_chunks::<3>().0.to_vec();
+        let local_edge_positions = raw.local_edge_positions.as_chunks::<3>().0.to_vec();
+        let origin_offset_mm = [raw.origin_x, raw.origin_y, raw.origin_z];
         let faces: Vec<FaceInfo> = raw
             .faces
             .into_iter()
@@ -3232,6 +3322,9 @@ impl BrepSolid {
             edge_segment_ids: raw.edge_segment_ids,
             faces,
             edges,
+            origin_offset_mm,
+            local_positions,
+            local_edge_positions,
         }
     }
 

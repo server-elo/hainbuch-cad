@@ -5323,6 +5323,9 @@ fn merge_component_meshes(comps: &[ComponentRenderData]) -> RenderMesh {
         edge_segment_ids,
         faces,
         edges: Vec::new(),
+        origin_offset_mm: [0.0; 3],
+        local_positions: Vec::new(),
+        local_edge_positions: Vec::new(),
     }
 }
 
@@ -5434,6 +5437,31 @@ fn transform_render_mesh_pose(
             nf
         })
         .collect();
+    let new_origin_offset_mm = v3_add(translation_mm, q.rot_vec(local.origin_offset_mm));
+    let local_positions: Vec<[f32; 3]> = if local.has_floating_origin_local() {
+        local
+            .local_positions
+            .iter()
+            .map(|p| {
+                let v = q.rot_vec([p[0] as f64, p[1] as f64, p[2] as f64]);
+                [v[0] as f32, v[1] as f32, v[2] as f32]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let local_edge_positions: Vec<[f32; 3]> = if local.has_floating_origin_local_edges() {
+        local
+            .local_edge_positions
+            .iter()
+            .map(|p| {
+                let v = q.rot_vec([p[0] as f64, p[1] as f64, p[2] as f64]);
+                [v[0] as f32, v[1] as f32, v[2] as f32]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     RenderMesh {
         positions,
         normals,
@@ -5443,6 +5471,9 @@ fn transform_render_mesh_pose(
         edge_segment_ids: local.edge_segment_ids.clone(),
         faces,
         edges: Vec::new(),
+        origin_offset_mm: new_origin_offset_mm,
+        local_positions,
+        local_edge_positions,
     }
 }
 
@@ -5554,6 +5585,9 @@ fn reflect_render_mesh(
         edge_segment_ids: world.edge_segment_ids.clone(),
         faces,
         edges: Vec::new(),
+        origin_offset_mm: [0.0; 3],
+        local_positions: Vec::new(),
+        local_edge_positions: Vec::new(),
     }
 }
 

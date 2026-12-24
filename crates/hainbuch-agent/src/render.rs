@@ -674,8 +674,8 @@ fn render_pane_geometry(
     }
 
     // Compute floating-origin anchor & bounding diagonal in f64 (matching Desktop FloatingOriginFrame)
-    // so meshes located far from world origin (e.g. 100,000+ mm in plant/machine coordinates) suffer
-    // zero f32 vertex/matrix jitter during headless orthographic rasterization.
+    // AND read lossless C++-pre-shifted `mesh.local_positions` / `mesh.local_edge_positions` relative
+    // to `mesh.origin_offset_mm` so even a 1 um detail at 100,000,000 mm suffers ZERO f32 quantization!
     let (bmin_f64, bmax_f64) = {
         let mp_ok = mass_props.bbox_min.iter().all(|v| v.is_finite())
             && mass_props.bbox_max.iter().all(|v| v.is_finite())
@@ -687,12 +687,13 @@ fn render_pane_geometry(
         } else {
             let mut mn = [f64::INFINITY; 3];
             let mut mx = [f64::NEG_INFINITY; 3];
-            for p in &mesh.positions {
-                if p.iter().all(|v| v.is_finite()) {
-                    for k in 0..3 {
-                        let v = f64::from(p[k]);
-                        mn[k] = mn[k].min(v);
-                        mx[k] = mx[k].max(v);
+            for idx in 0..mesh.positions.len() {
+                if let Some(p) = mesh.world_position_f64(idx) {
+                    if p.iter().all(|v| v.is_finite()) {
+                        for k in 0..3 {
+                            mn[k] = mn[k].min(p[k]);
+                            mx[k] = mx[k].max(p[k]);
+                        }
                     }
                 }
             }
@@ -724,12 +725,22 @@ fn render_pane_geometry(
     // Camera-relative view matrix centered at Vec3::ZERO (zero world-origin subtraction loss!)
     let eye_rel = eye_dir_safe * dist;
     let view = Mat4::look_at_rh(eye_rel, Vec3::ZERO, up_hint);
-    let to_rel = |p: [f32; 3]| -> Vec3 {
+    let to_rel_point = |p: [f32; 3]| -> Vec3 {
         Vec3::new(
             (f64::from(p[0]) - origin_shift_f64[0]) as f32,
             (f64::from(p[1]) - origin_shift_f64[1]) as f32,
             (f64::from(p[2]) - origin_shift_f64[2]) as f32,
         )
+    };
+    let vert_rel = |idx: usize| -> Vec3 {
+        mesh.position_relative_to_f64(idx, origin_shift_f64)
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::NAN)
+    };
+    let edge_rel = |idx: usize| -> Vec3 {
+        mesh.edge_position_relative_to_f64(idx, origin_shift_f64)
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::NAN)
     };
 
     // Compute tight orthographic bounds from all finite mesh vertices in floating-origin camera space
@@ -739,11 +750,12 @@ fn render_pane_geometry(
     let mut max_cy = f32::NEG_INFINITY;
     let mut min_cz = f32::INFINITY;
     let mut max_cz = f32::NEG_INFINITY;
-    for &p in &mesh.positions {
-        if !p.iter().all(|v| v.is_finite()) {
+    for idx in 0..mesh.positions.len() {
+        let pr = vert_rel(idx);
+        if !pr.is_finite() {
             continue;
         }
-        let q = view.transform_point3(to_rel(p));
+        let q = view.transform_point3(pr);
         if !q.is_finite() {
             continue;
         }
@@ -819,9 +831,9 @@ fn render_pane_geometry(
         {
             continue;
         }
-        let p0 = to_rel(mesh.positions[i0]);
-        let p1 = to_rel(mesh.positions[i1]);
-        let p2 = to_rel(mesh.positions[i2]);
+        let p0 = vert_rel(i0);
+        let p1 = vert_rel(i1);
+        let p2 = vert_rel(i2);
         let n0 = Vec3::from_array(mesh.normals[i0]).normalize_or_zero();
         let n1 = Vec3::from_array(mesh.normals[i1]).normalize_or_zero();
         let n2 = Vec3::from_array(mesh.normals[i2]).normalize_or_zero();
@@ -908,9 +920,10 @@ fn render_pane_geometry(
     // 2. Crisp depth-tested B-Rep silhouette & crease edges (clipped to viewport to prevent huge step counts)
     let edge_col = [22, 28, 38];
     let max_edge_steps = ((vw + vh) as i32).max(1).saturating_mul(2);
-    for seg in mesh.edge_positions.as_chunks::<2>().0 {
-        let a = project(to_rel(seg[0]));
-        let b = project(to_rel(seg[1]));
+    let n_edge_segs = mesh.edge_positions.len() / 2;
+    for seg_i in 0..n_edge_segs {
+        let a = project(edge_rel(seg_i * 2));
+        let b = project(edge_rel(seg_i * 2 + 1));
         let Some((ca, cb)) = clip_segment_2d(
             a,
             b,
@@ -974,7 +987,7 @@ fn render_pane_geometry(
             }
             // Prefer exact projected 3D face centroid if it lands directly on that visible face;
             // otherwise fall back to the visible-pixel screen centroid (handles rings, bores & concave faces).
-            let proj_c = project(to_rel(f.centroid));
+            let proj_c = project(to_rel_point(f.centroid));
             let px_c = proj_c.x.round() as i32;
             let py_c = proj_c.y.round() as i32;
             let centroid_on_face = px_c >= min_px
@@ -2020,6 +2033,114 @@ mod tests {
         assert!(
             mean_abs_diff < 2.5,
             "Floating-origin render at 125k..250k mm diverged from origin render (MAD={mean_abs_diff:.3} RGB units)"
+        );
+    }
+
+    #[test]
+    fn end_to_end_floating_origin_tessellation_preserves_1_micron_detail_at_1m_mm() {
+        // Real OCCT B-Rep mechanical part (10 mm precision gauge block with a 1 um = 0.001 mm step)
+        // placed at world origin vs. [500,000 mm, 900,000 mm, -750,000 mm] where raw f32 ULP is
+        // 62.5 um (62.5x larger than the 1 um feature — raw f32 completely destroys the step!).
+        let make_micro_step_solid = |ox: f64, oy: f64, oz: f64| {
+            let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+            let step =
+                BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+            base.fuse(&step).expect("fuse 1um step")
+        };
+
+        let solid_origin = make_micro_step_solid(0.0, 0.0, 0.0);
+        let far_origin = [500_000.0_f64, 900_000.0_f64, -750_000.0_f64];
+        let solid_far = make_micro_step_solid(far_origin[0], far_origin[1], far_origin[2]);
+
+        let mesh_origin = solid_origin.tessellate(0.05, 0.25);
+        let mesh_far = solid_far.tessellate(0.05, 0.25);
+        let mp_origin = solid_origin.mass_properties();
+        let mp_far = solid_far.mass_properties();
+
+        assert!(mesh_far.has_floating_origin_local());
+        assert!(mesh_far.has_floating_origin_local_edges());
+
+        // Prove that raw f32 world positions at -750,000 mm DO lose the 1 um step (only 2 distinct Z levels!)
+        let mut raw_far_z: Vec<f32> = Vec::new();
+        for p in &mesh_far.positions {
+            if !raw_far_z.iter().any(|&ez| (ez - p[2]).abs() < 1e-6) {
+                raw_far_z.push(p[2]);
+            }
+        }
+        assert!(
+            raw_far_z.len() <= 2,
+            "Raw f32 world positions at -750,000 mm must lose the 1 um step (got {:?})",
+            raw_far_z
+        );
+
+        // Whereas lossless C++ floating-origin `local_positions` preserve the exact 1 um step!
+        let z_span_local = |m: &RenderMesh| -> f64 {
+            let mut zmin = f64::INFINITY;
+            let mut zmax = f64::NEG_INFINITY;
+            let mut distinct_z: Vec<f64> = Vec::new();
+            for p in &m.local_positions {
+                let z = f64::from(p[2]);
+                zmin = zmin.min(z);
+                zmax = zmax.max(z);
+                if !distinct_z.iter().any(|&ez| (ez - z).abs() < 1e-5) {
+                    distinct_z.push(z);
+                }
+            }
+            distinct_z.sort_by(f64::total_cmp);
+            assert!(
+                distinct_z.len() >= 3,
+                "Expected 3 distinct Z levels (0, 10 mm, 10.001 mm), got {:?}",
+                distinct_z
+            );
+            let step_h = distinct_z[distinct_z.len() - 1] - distinct_z[distinct_z.len() - 2];
+            assert!(
+                (step_h - 0.001).abs() < 1e-5,
+                "1 um precision step must survive at 750k mm within < 0.01 um, got {step_h:.9} mm"
+            );
+            zmax - zmin
+        };
+        let span_o = z_span_local(&mesh_origin);
+        let span_f = z_span_local(&mesh_far);
+        assert!(
+            (span_o - 10.001).abs() < 1e-5 && (span_f - 10.001).abs() < 1e-5,
+            "Total Z height (10.001 mm) must match at origin ({span_o:.9}) and 750k mm ({span_f:.9})"
+        );
+
+        let opts = RenderOptions {
+            ssaa: false,
+            annotate_ids: false,
+        };
+        let png_o = render_part_png_with_options(
+            None,
+            &mesh_origin,
+            &mp_origin,
+            [0.6, 0.65, 0.72],
+            RenderViewPreset::Iso,
+            200,
+            150,
+            opts,
+        );
+        let png_f = render_part_png_with_options(
+            None,
+            &mesh_far,
+            &mp_far,
+            [0.6, 0.65, 0.72],
+            RenderViewPreset::Iso,
+            200,
+            150,
+            opts,
+        );
+        let (_, _, rgb_o) = decode_and_verify_png_rgb(&png_o);
+        let (_, _, rgb_f) = decode_and_verify_png_rgb(&png_f);
+        let mad: f64 = rgb_o
+            .iter()
+            .zip(rgb_f.iter())
+            .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() as f64)
+            .sum::<f64>()
+            / (rgb_o.len() as f64);
+        assert!(
+            mad < 0.5,
+            "Headless floating-origin render of 1 um detail at 100,000,000 mm must match origin render (MAD={mad:.4})"
         );
     }
 }

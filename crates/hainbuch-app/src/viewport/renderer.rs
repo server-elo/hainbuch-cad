@@ -2224,6 +2224,9 @@ pub fn unit_cube_lod_mesh() -> Arc<RenderMesh> {
         edge_segment_ids: Vec::new(),
         faces: Vec::new(),
         edges: Vec::new(),
+        origin_offset_mm: [0.0; 3],
+        local_positions: Vec::new(),
+        local_edge_positions: Vec::new(),
     })
 }
 
@@ -2280,6 +2283,9 @@ pub fn build_instanced_assembly_batches(
         edge_segment_ids: Vec::with_capacity(total_edge_verts),
         faces: Vec::new(),
         edges: Vec::new(),
+        origin_offset_mm: [0.0; 3],
+        local_positions: Vec::new(),
+        local_edge_positions: Vec::new(),
     };
 
     let mut total_instances = 0usize;
@@ -2376,24 +2382,17 @@ fn append_component_world_edges(
     comp: &hainbuch_core::assembly::ComponentRenderData,
     origin_shift_mm: [f64; 3],
 ) {
-    let shift_f32 = [
-        origin_shift_mm[0] as f32,
-        origin_shift_mm[1] as f32,
-        origin_shift_mm[2] as f32,
-    ];
     if !comp.mesh.edge_positions.is_empty() {
         edge_only_mesh
             .edge_positions
             .reserve(comp.mesh.edge_positions.len());
-        for (i, &p) in comp.mesh.edge_positions.iter().enumerate() {
-            edge_only_mesh.edge_positions.push([
-                p[0] - shift_f32[0],
-                p[1] - shift_f32[1],
-                p[2] - shift_f32[2],
-            ]);
-            edge_only_mesh
-                .edge_segment_ids
-                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
+        for i in 0..comp.mesh.edge_positions.len() {
+            if let Some(rel_p) = comp.mesh.edge_position_relative_to_f64(i, origin_shift_mm) {
+                edge_only_mesh.edge_positions.push(rel_p);
+                edge_only_mesh
+                    .edge_segment_ids
+                    .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
+            }
         }
     } else if let Some(ref lm) = comp.local_mesh {
         if !lm.edge_positions.is_empty() {
@@ -2505,11 +2504,12 @@ pub fn build_culled_lod_assembly_batches(
                 }
             }
         } else if !comp.mesh.positions.is_empty() {
-            for p in &comp.mesh.positions {
-                for k in 0..3 {
-                    let v = (f64::from(p[k]) - shift[k]) as f32;
-                    bmin_rel[k] = bmin_rel[k].min(v);
-                    bmax_rel[k] = bmax_rel[k].max(v);
+            for idx in 0..comp.mesh.positions.len() {
+                if let Some(rel_p) = comp.mesh.position_relative_to_f64(idx, shift) {
+                    for k in 0..3 {
+                        bmin_rel[k] = bmin_rel[k].min(rel_p[k]);
+                        bmax_rel[k] = bmax_rel[k].max(rel_p[k]);
+                    }
                 }
             }
         }
@@ -2579,19 +2579,31 @@ pub fn build_culled_lod_assembly_batches(
             total_triangles_rendered += local_mesh.indices.len() / 3;
         } else {
             let key = (comp.id as u64) | (1u64 << 62);
-            let inst = InstanceRaw::from_pose(
-                [-shift[0], -shift[1], -shift[2]],
-                [0.0; 3],
-                col,
-                comp.id,
-                flags,
-            );
+            let (inst_t, batch_mesh) = if comp.mesh.has_floating_origin_local() {
+                // Upload lossless pre-shifted local vertices with f64-subtracted origin delta!
+                let mut m = comp.mesh.clone();
+                m.positions = m.local_positions.clone();
+                (
+                    [
+                        comp.mesh.origin_offset_mm[0] - shift[0],
+                        comp.mesh.origin_offset_mm[1] - shift[1],
+                        comp.mesh.origin_offset_mm[2] - shift[2],
+                    ],
+                    Arc::new(m),
+                )
+            } else {
+                (
+                    [-shift[0], -shift[1], -shift[2]],
+                    Arc::new(comp.mesh.clone()),
+                )
+            };
+            let inst = InstanceRaw::from_pose(inst_t, [0.0; 3], col, comp.id, flags);
             batch_order.push(key);
             batch_map.insert(
                 key,
                 InstancedMeshBatch {
                     geometry_key: key,
-                    local_mesh: Arc::new(comp.mesh.clone()),
+                    local_mesh: batch_mesh,
                     instances: vec![inst],
                 },
             );

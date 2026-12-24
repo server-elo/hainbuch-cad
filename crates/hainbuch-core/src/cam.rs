@@ -3866,6 +3866,7 @@ mod tests {
             edge_positions: Vec::new(),
             edge_segment_ids: Vec::new(),
             vert_face_ids: vec![0; 6],
+            ..Default::default()
         };
         let tip = ball_mill_safe_tip_y(&synth_mesh, 1.5, 0.0, 3.0, 30.0).expect("hit");
         let expected_edge_tip = 20.0 + (3.0_f64 * 3.0 - 1.5 * 1.5).sqrt() - 3.0;

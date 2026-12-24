@@ -323,10 +323,17 @@ impl ContentCacheInner {
         }
     }
 
-    fn peek(&self, key: &str) -> Option<CachedSolidArtifact> {
-        self.index
-            .get(key)
-            .and_then(|&idx| self.nodes[idx].val.clone())
+    fn get_if_present(&mut self, key: &str) -> Option<CachedSolidArtifact> {
+        if let Some(&idx) = self.index.get(key) {
+            self.hits += 1;
+            if self.tail != Some(idx) {
+                self.unlink(idx);
+                self.push_tail(idx);
+            }
+            self.nodes[idx].val.clone()
+        } else {
+            None
+        }
     }
 
     fn insert(&mut self, key: String, val: CachedSolidArtifact) {
@@ -947,12 +954,10 @@ pub fn rebuild_cached(doc: &PartDocument, deflection_mm: f64) -> Option<CachedSo
     // Single-flight coordination: either join an active build for `key` or become the leader.
     let leader_slot = {
         let mut inflight = in_flight_map().lock().ok()?;
-        // Double-check cache after acquiring single-flight lock (avoid racing with a leader finishing)
-        if let Ok(c) = global_cache().lock() {
-            if let Some(hit) = c.peek(&key) {
-                drop(c);
-                drop(inflight);
-                return cache_get(&key).or(Some(hit));
+        // Double-check cache atomically after acquiring single-flight lock (avoid racing with a leader finishing)
+        if let Ok(mut c) = global_cache().lock() {
+            if let Some(hit) = c.get_if_present(&key) {
+                return Some(hit);
             }
         }
         if let Some(existing_slot) = inflight.get(&key).cloned() {

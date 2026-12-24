@@ -1879,6 +1879,9 @@ fn transform_local_mesh_to_world(
         edge_segment_ids: lm.edge_segment_ids.clone(),
         faces,
         edges,
+        origin_offset_mm: [0.0; 3],
+        local_positions: Vec::new(),
+        local_edge_positions: Vec::new(),
     }
 }
 

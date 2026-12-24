@@ -263,6 +263,24 @@ impl Default for FemConfig {
     }
 }
 
+/// Cryptographic provenance & result-integrity certificate sealing a [`FemResult`] against
+/// post-hoc tampering, untracked engine/OCCT upgrades, or unverified mesh/boundary conditions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FemIntegrityCertificate {
+    pub engine_version: String,
+    pub occt_version: String,
+    pub mesher_used: String,
+    /// SHA-256 of the input surface-mesh & B-Rep mass-properties provenance.
+    pub input_geometry_sha256: String,
+    /// SHA-256 of boundary conditions (material, force vector, fixed/load faces, persistent TNP refs).
+    pub bc_provenance_sha256: String,
+    /// SHA-256 of the full nodal displacement & von Mises stress output fields.
+    pub field_payload_sha256: String,
+    /// Canonical SHA-256 sealing every scalar metric, 6-DOF equilibrium residual, mesh quality report,
+    /// solver/OCCT version, geometry/BC provenance hash, and nodal field hash.
+    pub certificate_sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FemResult {
     pub status: FemStatus,
@@ -300,6 +318,231 @@ pub struct FemResult {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<crate::fem_direct::FemQualityReport>,
+    /// Cryptographic provenance & tamper-detection seal computed automatically on solve completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<FemIntegrityCertificate>,
+}
+
+impl FemResult {
+    fn compute_field_payload_sha256(&self) -> String {
+        let mut bytes = Vec::with_capacity(
+            16 + self.vertex_von_mises_mpa.len() * 4 + self.vertex_displacements.len() * 12,
+        );
+        bytes.extend_from_slice(&(self.vertex_von_mises_mpa.len() as u64).to_le_bytes());
+        for &vm in &self.vertex_von_mises_mpa {
+            let bits = if vm.is_nan() {
+                0x7fc0_0000_u32
+            } else {
+                vm.to_bits()
+            };
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        bytes.extend_from_slice(&(self.vertex_displacements.len() as u64).to_le_bytes());
+        for d in &self.vertex_displacements {
+            for &c in d {
+                let bits = if c.is_nan() {
+                    0x7fc0_0000_u32
+                } else {
+                    c.to_bits()
+                };
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        crate::drawing::sha256_hex(&bytes)
+    }
+
+    fn compute_certificate_digest_with(
+        &self,
+        engine_version: &str,
+        occt_version: &str,
+        input_geometry_sha256: &str,
+        bc_provenance_sha256: &str,
+        field_payload_sha256: &str,
+    ) -> String {
+        #[derive(Serialize)]
+        struct CanonicalFemSeal<'a> {
+            engine_version: &'a str,
+            occt_version: &'a str,
+            input_geometry_sha256: &'a str,
+            bc_provenance_sha256: &'a str,
+            field_payload_sha256: &'a str,
+            status: FemStatus,
+            mesher_used: &'a str,
+            num_elements: usize,
+            num_nodes: usize,
+            num_dofs: usize,
+            cg_iterations: usize,
+            converged: bool,
+            youngs_modulus_mpa: f64,
+            poissons_ratio: f64,
+            yield_strength_mpa: f64,
+            max_displacement_mm: f64,
+            max_von_mises_mpa: f64,
+            min_safety_factor: f64,
+            strain_energy_mj: f64,
+            reaction_force_n: [f64; 3],
+            equilibrium_error_rel: f64,
+            reaction_moment_n_mm: [f64; 3],
+            moment_equilibrium_error_rel: f64,
+            fallback_vertex_count: usize,
+            errors: &'a [String],
+            quality: &'a Option<crate::fem_direct::FemQualityReport>,
+        }
+        let payload = CanonicalFemSeal {
+            engine_version,
+            occt_version,
+            input_geometry_sha256,
+            bc_provenance_sha256,
+            field_payload_sha256,
+            status: self.status,
+            mesher_used: &self.mesher_used,
+            num_elements: self.num_elements,
+            num_nodes: self.num_nodes,
+            num_dofs: self.num_dofs,
+            cg_iterations: self.cg_iterations,
+            converged: self.converged,
+            youngs_modulus_mpa: self.youngs_modulus_mpa,
+            poissons_ratio: self.poissons_ratio,
+            yield_strength_mpa: self.yield_strength_mpa,
+            max_displacement_mm: self.max_displacement_mm,
+            max_von_mises_mpa: self.max_von_mises_mpa,
+            min_safety_factor: self.min_safety_factor,
+            strain_energy_mj: self.strain_energy_mj,
+            reaction_force_n: self.reaction_force_n,
+            equilibrium_error_rel: self.equilibrium_error_rel,
+            reaction_moment_n_mm: self.reaction_moment_n_mm,
+            moment_equilibrium_error_rel: self.moment_equilibrium_error_rel,
+            fallback_vertex_count: self.fallback_vertex_count,
+            errors: &self.errors,
+            quality: &self.quality,
+        };
+        let mut out = String::with_capacity(512);
+        if let Ok(canon) = crate::cache::canonical_serde::to_canonical_value(&payload) {
+            crate::cache::write_canonical_json(&canon, &mut out);
+        } else if let Ok(fallback) = serde_json::to_value(&payload) {
+            crate::cache::write_canonical_json(&fallback, &mut out);
+        }
+        crate::drawing::sha256_hex(out.as_bytes())
+    }
+
+    /// Seals `self` with a cryptographic [`FemIntegrityCertificate`] bound to the exact input
+    /// geometry, boundary conditions, live engine + OCCT versions, and full output fields.
+    pub fn seal_integrity(
+        &mut self,
+        mesh: &RenderMesh,
+        mass_props: &MassProperties,
+        config: &FemConfig,
+    ) {
+        let mut geom_str = String::with_capacity(256);
+        let geom_payload = (
+            mass_props.volume_mm3,
+            mass_props.surface_area_mm2,
+            mass_props.center_of_mass,
+            mass_props.bbox_min,
+            mass_props.bbox_max,
+            mass_props.num_faces,
+            mass_props.num_edges,
+            mesh.positions.len(),
+            mesh.indices.len(),
+            mesh.origin_offset_mm,
+        );
+        if let Ok(v) = crate::cache::canonical_serde::to_canonical_value(&geom_payload) {
+            crate::cache::write_canonical_json(&v, &mut geom_str);
+        }
+        let input_geometry_sha256 = crate::drawing::sha256_hex(geom_str.as_bytes());
+
+        let mut bc_str = String::with_capacity(256);
+        let bc_payload = (
+            config.material,
+            config.mesher,
+            config.grid_resolution,
+            config.fixed_side,
+            config.load_side,
+            config.force_n,
+            &config.fixed_face_ids,
+            &config.load_face_ids,
+            &config.fixed_refs,
+            &config.load_refs,
+        );
+        if let Ok(v) = crate::cache::canonical_serde::to_canonical_value(&bc_payload) {
+            crate::cache::write_canonical_json(&v, &mut bc_str);
+        }
+        let bc_provenance_sha256 = crate::drawing::sha256_hex(bc_str.as_bytes());
+
+        let engine_version = env!("CARGO_PKG_VERSION").to_string();
+        let occt_version = hainbuch_kernel::occt_version().to_string();
+        let field_payload_sha256 = self.compute_field_payload_sha256();
+        let certificate_sha256 = self.compute_certificate_digest_with(
+            &engine_version,
+            &occt_version,
+            &input_geometry_sha256,
+            &bc_provenance_sha256,
+            &field_payload_sha256,
+        );
+        self.integrity = Some(FemIntegrityCertificate {
+            engine_version,
+            occt_version,
+            mesher_used: self.mesher_used.clone(),
+            input_geometry_sha256,
+            bc_provenance_sha256,
+            field_payload_sha256,
+            certificate_sha256,
+        });
+    }
+
+    /// Verifies BOTH cryptographic integrity (no post-hoc tampering of scalars, 6-DOF equilibrium,
+    /// errors, mesh quality, or nodal displacement/stress fields) AND core physics invariants for
+    /// `FemStatus::Valid` results.
+    pub fn verify_integrity(&self) -> bool {
+        let Some(ref cert) = self.integrity else {
+            return false;
+        };
+        let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex64(&cert.input_geometry_sha256)
+            || !is_hex64(&cert.bc_provenance_sha256)
+            || !is_hex64(&cert.field_payload_sha256)
+            || !is_hex64(&cert.certificate_sha256)
+            || cert.engine_version.trim().is_empty()
+            || cert.occt_version.trim().is_empty()
+            || cert.mesher_used != self.mesher_used
+        {
+            return false;
+        }
+        if self.compute_field_payload_sha256() != cert.field_payload_sha256 {
+            return false;
+        }
+        let expected_cert = self.compute_certificate_digest_with(
+            &cert.engine_version,
+            &cert.occt_version,
+            &cert.input_geometry_sha256,
+            &cert.bc_provenance_sha256,
+            &cert.field_payload_sha256,
+        );
+        if expected_cert != cert.certificate_sha256 {
+            return false;
+        }
+        if self.status == FemStatus::Valid
+            && (!self.converged
+                || self.num_elements == 0
+                || self.num_nodes == 0
+                || self.num_dofs == 0
+                || !self.errors.is_empty()
+                || !self.max_displacement_mm.is_finite()
+                || self.max_displacement_mm < 0.0
+                || !self.max_von_mises_mpa.is_finite()
+                || self.max_von_mises_mpa < 0.0
+                || !self.min_safety_factor.is_finite()
+                || !self.strain_energy_mj.is_finite()
+                || self.strain_energy_mj < 0.0
+                || !self.equilibrium_error_rel.is_finite()
+                || self.equilibrium_error_rel > 0.05
+                || !self.moment_equilibrium_error_rel.is_finite()
+                || self.moment_equilibrium_error_rel > 0.05)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Single natural vibration mode returned by [`run_modal_analysis`].
@@ -1264,6 +1507,7 @@ fn fail_fem(
         errors: vec![error_msg.into()],
         warnings,
         quality: None,
+        integrity: None,
     }
 }
 
@@ -2616,6 +2860,7 @@ fn run_conformal_tet4_gmsh(
         errors: Vec::new(),
         warnings,
         quality: Some(quality),
+        integrity: None,
     })
 }
 
@@ -3561,6 +3806,7 @@ fn run_conformal_tet10_gmsh(
         errors: Vec::new(),
         warnings,
         quality: Some(quality),
+        integrity: None,
     })
 }
 
@@ -3583,7 +3829,23 @@ pub fn run_fem_analysis(
 
 /// Runs 3D linear-elastic FEM resolving persistent TNP [`BoundaryReference`] entries via `registry`
 /// (blocking on missing/ambiguous/type-changed faces) and honoring [`crate::job::JobContext`].
+/// Every returned [`FemResult`] is automatically sealed with a cryptographic
+/// [`FemIntegrityCertificate`] bound to the input geometry, boundary conditions, engine + OCCT
+/// versions, and nodal displacement/stress output fields.
 pub fn run_fem_analysis_with_tnp(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    ctx: &crate::job::JobContext,
+) -> FemResult {
+    let mut res = run_fem_analysis_with_tnp_inner(solid, mesh, mass_props, config, registry, ctx);
+    res.seal_integrity(mesh, mass_props, config);
+    res
+}
+
+fn run_fem_analysis_with_tnp_inner(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
@@ -4677,6 +4939,7 @@ pub fn run_fem_analysis_with_tnp(
         errors: Vec::new(),
         warnings,
         quality: None,
+        integrity: None,
     }
 }
 

@@ -8559,6 +8559,32 @@ TessellationResult tessellate_shape(
             return out;
         }
 
+        // Compute exact f64 world-space floating-origin anchor (B-Rep bounding-box center) BEFORE
+        // converting any OCCT `gp_Pnt` vertex or edge polyline sample to `f32`, preserving
+        // sub-micron local fidelity even at 100,000,000+ mm world coordinates.
+        double origin_x = 0.0, origin_y = 0.0, origin_z = 0.0;
+        {
+            Bnd_Box sbox;
+            BRepBndLib::AddOptimal(shape.shape, sbox, false, false);
+            if (sbox.IsVoid()) {
+                BRepBndLib::Add(shape.shape, sbox, false);
+            }
+            if (!sbox.IsVoid()) {
+                double x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+                sbox.Get(x0, y0, z0, x1, y1, z1);
+                if (std::isfinite(x0) && std::isfinite(x1) &&
+                    std::isfinite(y0) && std::isfinite(y1) &&
+                    std::isfinite(z0) && std::isfinite(z1)) {
+                    origin_x = 0.5 * (x0 + x1);
+                    origin_y = 0.5 * (y0 + y1);
+                    origin_z = 0.5 * (z0 + z1);
+                }
+            }
+        }
+        out.origin_x = origin_x;
+        out.origin_y = origin_y;
+        out.origin_z = origin_z;
+
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
 
@@ -8738,6 +8764,9 @@ TessellationResult tessellate_shape(
                 out.positions.push_back(static_cast<float>(p.X()));
                 out.positions.push_back(static_cast<float>(p.Y()));
                 out.positions.push_back(static_cast<float>(p.Z()));
+                out.local_positions.push_back(static_cast<float>(p.X() - origin_x));
+                out.local_positions.push_back(static_cast<float>(p.Y() - origin_y));
+                out.local_positions.push_back(static_cast<float>(p.Z() - origin_z));
 
                 gp_Vec norm(0.0, 0.0, 1.0);
                 bool valid_norm = false;
@@ -8992,6 +9021,12 @@ TessellationResult tessellate_shape(
                         out.edge_positions.push_back(static_cast<float>(p1.X()));
                         out.edge_positions.push_back(static_cast<float>(p1.Y()));
                         out.edge_positions.push_back(static_cast<float>(p1.Z()));
+                        out.local_edge_positions.push_back(static_cast<float>(p0.X() - origin_x));
+                        out.local_edge_positions.push_back(static_cast<float>(p0.Y() - origin_y));
+                        out.local_edge_positions.push_back(static_cast<float>(p0.Z() - origin_z));
+                        out.local_edge_positions.push_back(static_cast<float>(p1.X() - origin_x));
+                        out.local_edge_positions.push_back(static_cast<float>(p1.Y() - origin_y));
+                        out.local_edge_positions.push_back(static_cast<float>(p1.Z() - origin_z));
                         out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
                         out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
                     }
