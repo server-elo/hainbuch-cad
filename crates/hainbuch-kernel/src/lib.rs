@@ -973,6 +973,7 @@ mod ffi {
         ) -> bool;
         fn get_occt_mutex_profile() -> OcctMutexProfileFfi;
         fn reset_occt_mutex_profile();
+        fn occt_version_string() -> String;
         fn new_occt_cancel_flag() -> UniquePtr<OcctCancelFlag>;
         fn set_occt_cancel_flag(flag: &OcctCancelFlag);
         fn is_occt_cancel_flag_set(flag: &OcctCancelFlag) -> bool;
@@ -1821,6 +1822,13 @@ pub struct OcctMutexProfile {
     pub contended: u64,
     pub total_wait_ns: u64,
     pub max_wait_ns: u64,
+}
+
+/// Returns the live OpenCASCADE Technology (OCCT) kernel version string linked into this binary
+/// (e.g. `"7.8.1"` or `"7.9.3"`), cached once via `OnceLock` for deterministic cache & evidence keys.
+pub fn occt_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(ffi::occt_version_string).as_str()
 }
 
 /// Returns the cumulative OCCT kernel mutex acquisition & contention profile since process start

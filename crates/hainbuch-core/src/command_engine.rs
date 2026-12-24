@@ -81,6 +81,20 @@ pub enum DomainCommand {
         #[serde(default)]
         provenance: Option<crate::failure::RepairProvenance>,
     },
+    /// Transactionally repairs a broken or ambiguous topological reference (`MissingReference`,
+    /// `AmbiguousReference`, `ReferenceUncertain`) on `feature_id` by validating every replacement
+    /// face/edge ID unambiguously (`ExactOne`) against the pre-feature upstream B-Rep and
+    /// `TnpRegistry`, binding exact geometric signatures + persistent TNP keys, and verifying a
+    /// clean rebuild under staged cache isolation (mandatory rollback on any target/downstream error).
+    RepairTnpReference {
+        feature_id: FeatureId,
+        #[serde(default)]
+        replacement_face_ids: Vec<u32>,
+        #[serde(default)]
+        replacement_edge_ids: Vec<u32>,
+        #[serde(default)]
+        expected_doc_hash: Option<ContentHash>,
+    },
     /// Atomic all-or-nothing batch of commands: if any step fails, the entire batch rolls back.
     Batch {
         commands: Vec<DomainCommand>,
@@ -151,6 +165,8 @@ fn apply_single_command(
     doc: &mut PartDocument,
     cmd: &DomainCommand,
     repair_anchor_hash: Option<&ContentHash>,
+    deflection_mm: f64,
+    bound_tnp_keys_out: &mut Vec<(FeatureId, Vec<String>)>,
 ) -> Result<(String, bool), CommandError> {
     match cmd {
         DomainCommand::SetPartName { name } => {
@@ -285,6 +301,43 @@ fn apply_single_command(
                 .map_err(CommandError::InvalidInput)?;
             Ok((summary, false))
         }
+        DomainCommand::RepairTnpReference {
+            feature_id,
+            replacement_face_ids,
+            replacement_edge_ids,
+            expected_doc_hash,
+        } => {
+            if !doc.features.iter().any(|f| f.id == *feature_id) {
+                return Err(CommandError::FeatureNotFound(*feature_id));
+            }
+            if let Some(expected_hash) = expected_doc_hash.as_ref() {
+                let live_fallback = ContentHash::from_json(doc);
+                let check_hash = repair_anchor_hash.unwrap_or(&live_fallback);
+                if expected_hash != check_hash {
+                    return Err(CommandError::InvalidInput(format!(
+                        "TNP-Reparatur abgelehnt: Dokument-Revision veraltet (erwartet {}, aktuell {})",
+                        expected_hash.0, check_hash.0
+                    )));
+                }
+            }
+            let (summary, bound_keys) = doc
+                .repair_broken_reference_strict(
+                    *feature_id,
+                    replacement_face_ids,
+                    replacement_edge_ids,
+                    deflection_mm,
+                )
+                .map_err(CommandError::InvalidInput)?;
+            if let Some(slot) = bound_tnp_keys_out
+                .iter_mut()
+                .find(|(fid, _)| *fid == *feature_id)
+            {
+                slot.1 = bound_keys;
+            } else {
+                bound_tnp_keys_out.push((*feature_id, bound_keys));
+            }
+            Ok((summary, false))
+        }
         DomainCommand::Batch { commands } => {
             if commands.is_empty() {
                 return Err(CommandError::InvalidInput("Leerer Batch-Befehl".into()));
@@ -297,7 +350,8 @@ fn apply_single_command(
                 } else {
                     repair_anchor_hash
                 };
-                let (sub_summary, sub_non_repair) = apply_single_command(doc, sub, anchor)?;
+                let (sub_summary, sub_non_repair) =
+                    apply_single_command(doc, sub, anchor, deflection_mm, bound_tnp_keys_out)?;
                 if sub_non_repair {
                     non_repair_mutated = true;
                 }
@@ -334,11 +388,19 @@ pub fn execute_domain_command_with_cache(
     // Validate & apply the command to `candidate` FIRST so invalid/rejected commands NEVER touch
     // or warm the caller's `RebuildCache`!
     let mut candidate = doc.clone();
-    let (summary, _) = apply_single_command(&mut candidate, cmd, Some(&before_doc_hash))?;
+    let mut bound_tnp_keys: Vec<(FeatureId, Vec<String>)> = Vec::new();
+    let (summary, _) = apply_single_command(
+        &mut candidate,
+        cmd,
+        Some(&before_doc_hash),
+        opts.deflection_mm,
+        &mut bound_tnp_keys,
+    )?;
 
-    // Collect any feature IDs explicitly targeted by RepairFeatureGeometryFit (incl. inside Batch)
-    // so transactional repair verification guarantees EVERY target feature rebuilds cleanly under
-    // the shared strict GeometryVerificationPolicy and receives an individual certificate!
+    // Collect any feature IDs explicitly targeted by RepairFeatureGeometryFit or RepairTnpReference
+    // (incl. inside Batch) so transactional repair verification guarantees EVERY target feature
+    // rebuilds cleanly under the shared strict GeometryVerificationPolicy and receives an individual
+    // verification certificate!
     fn collect_repair_targets(
         cmd: &DomainCommand,
         out: &mut Vec<(
@@ -346,6 +408,7 @@ pub fn execute_domain_command_with_cache(
             crate::failure::GeometryFit,
             Option<crate::failure::RepairProvenance>,
         )>,
+        tnp_out: &mut Vec<FeatureId>,
     ) {
         match cmd {
             DomainCommand::RepairFeatureGeometryFit {
@@ -355,22 +418,29 @@ pub fn execute_domain_command_with_cache(
             } => {
                 out.push((*feature_id, *fit, provenance.clone()));
             }
+            DomainCommand::RepairTnpReference { feature_id, .. } => {
+                if !tnp_out.contains(feature_id) {
+                    tnp_out.push(*feature_id);
+                }
+            }
             DomainCommand::Batch { commands } => {
                 for sub in commands {
-                    collect_repair_targets(sub, out);
+                    collect_repair_targets(sub, out, tnp_out);
                 }
             }
             _ => {}
         }
     }
     let mut repair_targets = Vec::new();
-    collect_repair_targets(cmd, &mut repair_targets);
+    let mut tnp_repair_targets = Vec::new();
+    collect_repair_targets(cmd, &mut repair_targets, &mut tnp_repair_targets);
+    let has_any_repair = !repair_targets.is_empty() || !tnp_repair_targets.is_empty();
 
     // Measure pre-edit error baseline on the caller's warm cache (O(1) ~10 us lookup on a warm
     // hit, zero redundant cold rebuild!) using structured error identities `(feature_id, code,
     // kernel_code, message)` so even an error-swap inside the SAME feature triggers rollback.
     let (prev_err_count, prev_error_features, prev_error_identities) =
-        if !repair_targets.is_empty() || (opts.auto_rollback_on_error && !opts.dry_run) {
+        if has_any_repair || (opts.auto_rollback_on_error && !opts.dry_run) {
             let err_identities = doc.cached_error_identities(cache, opts.deflection_mm);
             let err_fids: std::collections::HashSet<FeatureId> =
                 err_identities.iter().map(|(fid, _, _, _)| *fid).collect();
@@ -386,17 +456,17 @@ pub fn execute_domain_command_with_cache(
 
     // Transactional cache isolation:
     // - `dry_run`: ALWAYS evaluates on an isolated scratch cache -> ZERO caller cache mutations!
-    // - `auto_rollback_on_error` OR any `RepairFeatureGeometryFit` target: stages EVERY cache
-    //   delta against `cache` with full warm-prefix read speed and commits atomically ONLY AFTER
-    //   passing all rollback & mandatory repair verification gates (on rollback, `staged_commit`
-    //   is dropped -> caller cache stays 100% intact even when `auto_rollback_on_error == false`!).
+    // - `auto_rollback_on_error` OR any repair target (`RepairFeatureGeometryFit` / `RepairTnpReference`):
+    //   stages EVERY cache delta against `cache` with full warm-prefix read speed and commits
+    //   atomically ONLY AFTER passing all rollback & mandatory repair verification gates (on rollback,
+    //   `staged_commit` is dropped -> caller cache stays 100% intact even when `auto_rollback_on_error == false`!).
     let (build, staged_commit) = if opts.dry_run {
         let mut scratch_cache = RebuildCache::default();
         (
             candidate.rebuild_incremental(&mut scratch_cache, opts.deflection_mm),
             None,
         )
-    } else if opts.auto_rollback_on_error || !repair_targets.is_empty() {
+    } else if opts.auto_rollback_on_error || has_any_repair {
         let (out, staged) = candidate.rebuild_staged_against_cache(cache, opts.deflection_mm);
         (out, Some(staged))
     } else {
@@ -515,6 +585,75 @@ pub fn execute_domain_command_with_cache(
                     crate::failure::RepairVerificationStatus::GeometricallyVerified { .. }
                 )
                 .then_some(actual_val),
+                status,
+            });
+        }
+    }
+
+    if !tnp_repair_targets.is_empty() {
+        let policy = crate::failure::GeometryVerificationPolicy::strict();
+        let all_tnp_ids: std::collections::HashSet<FeatureId> =
+            tnp_repair_targets.iter().copied().collect();
+        let baseline_non_target: std::collections::HashSet<FeatureId> = prev_error_features
+            .iter()
+            .copied()
+            .filter(|fid| !all_tnp_ids.contains(fid))
+            .collect();
+        for tfid in tnp_repair_targets {
+            let tnp_keys = bound_tnp_keys
+                .iter()
+                .find(|(fid, _)| *fid == tfid)
+                .map(|(_, ks)| ks.clone())
+                .unwrap_or_default();
+            let tnp_ref_issue = build.diagnostics.iter().find(|d| {
+                d.feature_id == tfid
+                    && matches!(
+                        d.code,
+                        crate::eval::DiagCode::MissingReference
+                            | crate::eval::DiagCode::AmbiguousReference
+                            | crate::eval::DiagCode::ReferenceUncertain
+                    )
+            });
+            let check = if let Some(d) = tnp_ref_issue {
+                Err(format!(
+                    "TNP-Referenzproblem auf Feature #{tfid} nach Reparatur weiterhin aktiv ([{:?}] {})",
+                    d.code, d.message
+                ))
+            } else {
+                policy.verify_rebuild_for_feature_in_document(
+                    &candidate,
+                    &build,
+                    tfid,
+                    &baseline_non_target,
+                )
+            };
+            let key_count = tnp_keys.len() as f64;
+            let status = match check {
+                Ok(rebuilt_volume_mm3) => {
+                    crate::failure::RepairVerificationStatus::GeometricallyVerified {
+                        verified_value: key_count,
+                        rebuilt_volume_mm3,
+                    }
+                }
+                Err(reason) => {
+                    if repair_infeasible_reason.is_none() {
+                        repair_infeasible_reason = Some((key_count, reason.clone()));
+                    }
+                    crate::failure::RepairVerificationStatus::BoundConformingButInfeasible {
+                        attempted_value: key_count,
+                        reason,
+                    }
+                }
+            };
+            repair_verifications.push(crate::failure::RepairVerificationRecord {
+                feature_id: tfid,
+                parameter_name: "tnp_reference".into(),
+                tnp_ref_keys: tnp_keys,
+                verified_value: matches!(
+                    status,
+                    crate::failure::RepairVerificationStatus::GeometricallyVerified { .. }
+                )
+                .then_some(key_count),
                 status,
             });
         }

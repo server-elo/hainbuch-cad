@@ -30,6 +30,7 @@ pub enum EvidencePolicyChoice {
     ConceptDesign,
     IndustrialRelease,
     SafetyCriticalProduction,
+    AccreditedProductionRelease,
     DigitalTwinRelease,
 }
 
@@ -39,6 +40,9 @@ impl EvidencePolicyChoice {
             Self::ConceptDesign => "Konzept (concept_design)",
             Self::IndustrialRelease => "Industrie-Freigabe (industrial_release)",
             Self::SafetyCriticalProduction => "Sicherheitskritisch (safety_critical)",
+            Self::AccreditedProductionRelease => {
+                "Akkreditiert + Kalibriert (accredited_production)"
+            }
             Self::DigitalTwinRelease => "Digital Twin (digital_twin_release)",
         }
     }
@@ -48,6 +52,7 @@ impl EvidencePolicyChoice {
             Self::ConceptDesign => ValidationPolicy::concept_design(),
             Self::IndustrialRelease => ValidationPolicy::industrial_release(),
             Self::SafetyCriticalProduction => ValidationPolicy::safety_critical_production(),
+            Self::AccreditedProductionRelease => ValidationPolicy::accredited_production_release(),
             Self::DigitalTwinRelease => ValidationPolicy::digital_twin_release(),
         }
     }
@@ -783,6 +788,7 @@ pub fn ui_optimize_lab(
                                 EvidencePolicyChoice::ConceptDesign,
                                 EvidencePolicyChoice::IndustrialRelease,
                                 EvidencePolicyChoice::SafetyCriticalProduction,
+                                EvidencePolicyChoice::AccreditedProductionRelease,
                                 EvidencePolicyChoice::DigitalTwinRelease,
                             ] {
                                 ui.selectable_value(&mut state.policy_choice, p, p.label_de());

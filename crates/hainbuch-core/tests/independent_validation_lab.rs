@@ -6259,3 +6259,601 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
     }
 }
+
+/// 27. V19.3 Industrial Traceability, GUM Uncertainty Separation, Kernel/Solver Version Binding,
+///     Transactional TNP Repair (`DomainCommand::RepairTnpReference`), and STEP Unit Depth Cap:
+///     1. Structured `PhysicalCalibrationCertificate` + `PhysicalMeasuredSample` validation
+///        (Type-A + Type-B GUM k=2, expired cert rejection, sample unit mismatch rejection,
+///        `ValidationPolicy::accredited_production_release()` enforcement).
+///     2. Immutable simulation `model_uncertainty` preserved separately from physical
+///        `measurement_uncertainty`, exact GUM RSS `combined_rss_uncertainty == hypot(u_mod, u_meas)`,
+///        and independent `max_model_uncertainty` / `max_measurement_uncertainty` policy gates.
+///     3. Solver & OCCT runtime kernel version binding in Evidence Graph (`SolverIdentity.kernel_version`),
+///        selective recomputation on version change, and `part_content_key` version inclusion.
+///     4. Transactional & unambiguous `DomainCommand::RepairTnpReference`: rejects stale doc hash,
+///        zero/duplicate/non-existent IDs without mutating doc/cache; verifies `dry_run` isolation;
+///        commits verified persistent TNP keys + exact signatures; enforces mandatory rollback on
+///        post-repair breakage even when `auto_rollback_on_error == false`.
+///     5. Pathological 80-deep acyclic STEP unit chain rejected cleanly by
+///        `MAX_STEP_UNIT_RECURSION_DEPTH = 64` (zero stack overflow, fail-closed `Discrepancy`).
+#[test]
+fn val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding() {
+    use hainbuch_core::cache::part_content_key;
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::{
+        EngineeringScenario, ForceN, LengthMm, ManufacturerSpecBinding, Rpm,
+    };
+    use hainbuch_core::eval::{DiagCode, RebuildCache};
+    use hainbuch_core::evidence::{
+        ContentHash, EngineeringEvidenceGraph, PhysicalCalibrationCertificate,
+        PhysicalMeasuredSample, ValidationPolicy, NODE_BALANCING, NODE_CLAMPING, NODE_MONTE_CARLO,
+        NODE_RELEASE_GATE, NODE_WALL_THICKNESS,
+    };
+    use hainbuch_core::failure::RepairVerificationStatus;
+    use hainbuch_core::step_validation::{
+        parse_step_validation_properties_detailed, verify_step_validation_properties,
+        StepValidationStatus, MAX_STEP_UNIT_RECURSION_DEPTH,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    // -------------------------------------------------------------------------
+    // 1. Accredited Calibration Certificates + GUM Model vs. Measurement Separation
+    // -------------------------------------------------------------------------
+    let sym_params = hainbuch_core::workholding::WorkholdingCandidateParams {
+        candidate_id: "VAL27-CHUCK".into(),
+        outer_diameter_mm: 96.0,
+        body_length_mm: 52.0,
+        bore_diameter_mm: 44.0,
+        wedge_angle_deg: 15.0,
+        axial_draw_force_kn: 42.0,
+        overhang_mm: 45.0,
+        bolt_circle_dia_mm: 70.0,
+        bolt_circle_hole_count: 6,
+        bolt_hole_dia_mm: 8.4,
+    };
+    let doc_chuck = hainbuch_core::workholding::build_workholding_part_document(
+        &sym_params,
+        MaterialKind::AlloySteel42CrMo4,
+    );
+    let build_chuck = doc_chuck.rebuild(0.2);
+    let sc = EngineeringScenario {
+        manufacturer_spec: Some(
+            ManufacturerSpecBinding {
+                manufacturer: "HAINBUCH GmbH".into(),
+                product_family: "TOPlus".into(),
+                product_code: "TOPlus-mini-65".into(),
+                product_revision: "Rev.2026".into(),
+                datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                spec_sha256: String::new(),
+                max_rpm: Rpm(8_000.0),
+                max_axial_draw_force_n: ForceN(55_000.0),
+                max_clamping_force_n: Some(ForceN(180_000.0)),
+                min_workpiece_od_mm: Some(LengthMm(4.0)),
+                max_workpiece_od_mm: Some(LengthMm(65.0)),
+            }
+            .with_computed_hash(),
+        ),
+        ..Default::default()
+    };
+    let mut graph = EngineeringEvidenceGraph::build(&doc_chuck, &build_chuck, &sc);
+    assert!(graph.release_allowed);
+
+    // OCCT runtime version MUST be populated on every solver node
+    let occt_ver = hainbuch_kernel::occt_version();
+    assert!(
+        !occt_ver.is_empty() && occt_ver.contains('.'),
+        "Expected real OCCT runtime version string, got '{occt_ver}'"
+    );
+    assert_eq!(
+        graph.nodes[NODE_CLAMPING].solver.kernel_version.as_deref(),
+        Some(occt_ver)
+    );
+    let original_model_u = graph.nodes[NODE_CLAMPING]
+        .uncertainty
+        .model_uncertainty
+        .expect("model_uncertainty must be populated from simulation");
+    assert!(original_model_u > 0.0 && original_model_u.is_finite());
+
+    // 1a. Expired calibration certificate MUST be rejected
+    let expired_cert = PhysicalCalibrationCertificate {
+        instrument_id: "HAINBUCH-TESTIT-01".into(),
+        calibration_certificate_id: "DAKKS-2024-EXPIRED".into(),
+        calibration_valid_until_iso: "2025-12-31".into(),
+        test_date_iso: "2026-06-15".into(),
+        standard_ref: "DIN 6386".into(),
+        ambient_temp_c: Some(20.5),
+        samples: vec![
+            PhysicalMeasuredSample {
+                label: "Run 1".into(),
+                measured_value: 68_420.0,
+                unit: "N".into(),
+                nominal_or_limit: Some(68_000.0),
+            },
+            PhysicalMeasuredSample {
+                label: "Run 2".into(),
+                measured_value: 68_510.0,
+                unit: "N".into(),
+                nominal_or_limit: Some(68_000.0),
+            },
+        ],
+        sample_mean: None,
+        sample_std_dev: None,
+        instrument_uncertainty_k2: 95.0,
+        uncertainty_unit: "N".into(),
+    };
+    assert!(
+        graph
+            .record_calibrated_physical_validation(
+                NODE_CLAMPING,
+                "RIG-EXPIRED-001",
+                expired_cert.clone(),
+                true,
+            )
+            .is_err(),
+        "Expired calibration certificate MUST be rejected"
+    );
+
+    // 1b. Unit-mismatched samples (kN vs N) MUST be rejected by GUM dimension check
+    let mut mismatch_cert = expired_cert.clone();
+    mismatch_cert.calibration_valid_until_iso = "2027-12-31".into();
+    mismatch_cert.samples[0].unit = "kN".into();
+    assert!(
+        graph
+            .record_calibrated_physical_validation(
+                NODE_CLAMPING,
+                "RIG-UNIT-MISMATCH",
+                mismatch_cert,
+                true,
+            )
+            .is_err(),
+        "Sample/uncertainty unit mismatch MUST be rejected"
+    );
+
+    // 1c. Uncalibrated physical sign-off fails `accredited_production_release()` with CALIBRATION_CERTIFICATE_MISSING
+    let mut uncal_graph = graph.clone();
+    uncal_graph
+        .record_physical_validation(NODE_CLAMPING, "UNCAL-01", Some(120.0), Some("N"), true)
+        .expect("uncalibrated clamping");
+    uncal_graph
+        .record_physical_validation(NODE_BALANCING, "UNCAL-02", Some(0.05), Some("mm/s"), true)
+        .expect("uncalibrated balancing");
+    uncal_graph
+        .record_physical_validation(NODE_MONTE_CARLO, "UNCAL-03", Some(0.8), Some("um"), true)
+        .expect("uncalibrated cmm");
+    let accred_pol = ValidationPolicy::accredited_production_release();
+    let uncal_eval = uncal_graph.evaluate_policy(&accred_pol);
+    assert!(!uncal_eval.compliant);
+    assert!(
+        uncal_eval
+            .violations
+            .iter()
+            .any(|v| v.code == "CALIBRATION_CERTIFICATE_MISSING"),
+        "accredited_production_release MUST reject uncalibrated physical reports: {:?}",
+        uncal_eval.violations
+    );
+
+    // 1d. Valid accredited certificates on all 3 rigs pass `accredited_production_release()`
+    //     AND preserve immutable `model_uncertainty` + exact GUM RSS `combined_rss_uncertainty`!
+    let clamp_cert = PhysicalCalibrationCertificate {
+        instrument_id: "HAINBUCH-TESTIT-PRO-09".into(),
+        calibration_certificate_id: "DAKKS-D-K-15001-2026-0142".into(),
+        calibration_valid_until_iso: "2027-12-31".into(),
+        test_date_iso: "2026-12-20".into(),
+        standard_ref: "DIN 6386".into(),
+        ambient_temp_c: Some(20.2),
+        samples: vec![
+            PhysicalMeasuredSample {
+                label: "Jaw-Set 0 deg".into(),
+                measured_value: 68_400.0,
+                unit: "N".into(),
+                nominal_or_limit: Some(65_000.0),
+            },
+            PhysicalMeasuredSample {
+                label: "Jaw-Set 120 deg".into(),
+                measured_value: 68_460.0,
+                unit: "N".into(),
+                nominal_or_limit: Some(65_000.0),
+            },
+            PhysicalMeasuredSample {
+                label: "Jaw-Set 240 deg".into(),
+                measured_value: 68_430.0,
+                unit: "N".into(),
+                nominal_or_limit: Some(65_000.0),
+            },
+        ],
+        sample_mean: None,
+        sample_std_dev: None,
+        instrument_uncertainty_k2: 120.0,
+        uncertainty_unit: "N".into(),
+    };
+    let expected_clamp_meas_u = clamp_cert.combined_measurement_uncertainty_k2();
+    // s = 30.0 N, n = 3 -> u_A = 30/sqrt(3) = 17.3205 N, u_B = 60.0 N -> k=2: 2*hypot(17.3205, 60) = 124.89996 N
+    assert!((expected_clamp_meas_u - 2.0 * (30.0_f64 / 3.0_f64.sqrt()).hypot(60.0)).abs() < 1e-9);
+
+    let bal_cert = PhysicalCalibrationCertificate {
+        instrument_id: "SCHENCK-CAB920-04".into(),
+        calibration_certificate_id: "DAKKS-ISO21940-2026-088".into(),
+        calibration_valid_until_iso: "2027-11-30".into(),
+        test_date_iso: "2026-12-20".into(),
+        standard_ref: "ISO 21940-11".into(),
+        ambient_temp_c: Some(20.0),
+        samples: vec![
+            PhysicalMeasuredSample {
+                label: "Balance Run 1".into(),
+                measured_value: 0.42,
+                unit: "mm/s".into(),
+                nominal_or_limit: Some(2.5),
+            },
+            PhysicalMeasuredSample {
+                label: "Balance Run 2".into(),
+                measured_value: 0.44,
+                unit: "mm/s".into(),
+                nominal_or_limit: Some(2.5),
+            },
+        ],
+        sample_mean: None,
+        sample_std_dev: None,
+        instrument_uncertainty_k2: 0.04,
+        uncertainty_unit: "mm/s".into(),
+    };
+
+    let cmm_cert = PhysicalCalibrationCertificate {
+        instrument_id: "ZEISS-PRISMO-ULTRA-02".into(),
+        calibration_certificate_id: "DAKKS-ISO10360-2026-311".into(),
+        calibration_valid_until_iso: "2027-10-31".into(),
+        test_date_iso: "2026-12-20".into(),
+        standard_ref: "ISO 10360-2".into(),
+        ambient_temp_c: Some(20.0),
+        samples: vec![
+            PhysicalMeasuredSample {
+                label: "TIR Axial 45mm #1".into(),
+                measured_value: 2.1,
+                unit: "um".into(),
+                nominal_or_limit: Some(5.0),
+            },
+            PhysicalMeasuredSample {
+                label: "TIR Axial 45mm #2".into(),
+                measured_value: 2.3,
+                unit: "um".into(),
+                nominal_or_limit: Some(5.0),
+            },
+        ],
+        sample_mean: None,
+        sample_std_dev: None,
+        instrument_uncertainty_k2: 0.6,
+        uncertainty_unit: "um".into(),
+    };
+
+    graph
+        .record_calibrated_physical_validation(
+            NODE_CLAMPING,
+            "DIN6386-ACCRED-2026-01",
+            clamp_cert,
+            true,
+        )
+        .expect("calibrated clamping");
+    graph
+        .record_calibrated_physical_validation(
+            NODE_BALANCING,
+            "ISO21940-ACCRED-2026-01",
+            bal_cert,
+            true,
+        )
+        .expect("calibrated balancing");
+    graph
+        .record_calibrated_physical_validation(
+            NODE_MONTE_CARLO,
+            "ISO10360-ACCRED-2026-01",
+            cmm_cert,
+            true,
+        )
+        .expect("calibrated cmm");
+
+    // Verify strict GUM separation on NODE_CLAMPING:
+    let clamp_ub = &graph.nodes[NODE_CLAMPING].uncertainty;
+    assert_eq!(
+        clamp_ub.model_uncertainty,
+        Some(original_model_u),
+        "Simulation model_uncertainty MUST remain immutable after physical test sign-off"
+    );
+    let meas_u = clamp_ub
+        .measurement_uncertainty
+        .expect("measurement_uncertainty populated");
+    assert!((meas_u - expected_clamp_meas_u).abs() < 1e-9);
+    let rss_u = clamp_ub
+        .combined_rss_uncertainty
+        .expect("combined_rss_uncertainty populated");
+    assert!(
+        (rss_u - original_model_u.hypot(meas_u)).abs() < 1e-9,
+        "GUM combined_rss_uncertainty must equal hypot(u_model, u_meas)"
+    );
+
+    // Sign with QA HMAC key & evaluate `accredited_production_release()` -> PASS!
+    let qa_key = b"hainbuch-accredited-qa-key-2026";
+    graph
+        .sign_certificate_hmac("DAKKS-LAB-DE-01", qa_key)
+        .expect("HMAC sign");
+    let accred_pass = graph.evaluate_policy_with_key(&accred_pol, Some(qa_key));
+    assert!(
+        accred_pass.compliant,
+        "Accredited production release MUST pass with valid certificates + HMAC: {:?}",
+        accred_pass.violations
+    );
+
+    // Tightening `max_model_uncertainty` blocks independently of `max_measurement_uncertainty`
+    let mut strict_mod_pol = accred_pol.clone();
+    strict_mod_pol
+        .max_model_uncertainty
+        .insert(NODE_CLAMPING.into(), 1.0);
+    let mod_fail = graph.evaluate_policy_with_key(&strict_mod_pol, Some(qa_key));
+    assert!(!mod_fail.compliant);
+    assert!(mod_fail
+        .violations
+        .iter()
+        .any(|v| v.code == "MODEL_UNCERTAINTY_EXCEEDED"));
+
+    // -------------------------------------------------------------------------
+    // 2. Solver & OCCT Kernel Version Binding -> Selective Invalidation
+    // -------------------------------------------------------------------------
+    let mut ver_graph = graph.clone();
+    if let Some(wt_node) = ver_graph.nodes.get_mut(NODE_WALL_THICKNESS) {
+        wt_node.solver.kernel_version = Some("7.0.0-simulated-old-occt".into());
+    }
+    let ref_ver = ver_graph.refresh_incremental(&doc_chuck, &build_chuck, &sc);
+    assert!(
+        ref_ver
+            .recomputed_ids
+            .contains(&NODE_WALL_THICKNESS.to_string()),
+        "Changed OCCT kernel_version MUST force recomputation of wall_thickness node"
+    );
+    assert!(
+        ref_ver
+            .recomputed_ids
+            .contains(&NODE_RELEASE_GATE.to_string()),
+        "Release gate must recompute when wall_thickness solver version changed"
+    );
+    assert!(
+        ref_ver.reused_ids.contains(&NODE_BALANCING.to_string()),
+        "Unaffected nodes with matching solver+kernel version must still be reused"
+    );
+    assert_eq!(
+        ver_graph.nodes[NODE_WALL_THICKNESS]
+            .solver
+            .kernel_version
+            .as_deref(),
+        Some(occt_ver)
+    );
+    let ck1 = part_content_key(&doc_chuck, 0.2);
+    let ck2 = part_content_key(&doc_chuck, 0.2);
+    assert_eq!(ck1, ck2);
+    assert_eq!(ck1.len(), 64);
+
+    // -------------------------------------------------------------------------
+    // 3. Transactional & Unambiguous TNP Repair (`DomainCommand::RepairTnpReference`)
+    // -------------------------------------------------------------------------
+    let mut tnp_doc = PartDocument::empty("Val27_TnpTxn");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+    let sk_id = tnp_doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    tnp_doc.push_feature(
+        "BaseBox",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut tnp_cache = RebuildCache::default();
+    let pre_build = tnp_doc.rebuild_incremental(&mut tnp_cache, 0.25);
+    let valid_edge_id = pre_build.mesh.edges[0].id;
+    assert!(valid_edge_id > 0);
+    let fillet_id = tnp_doc.push_feature(
+        "BrokenFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![999_999],
+            edge_signatures: Vec::new(),
+            radius_mm: 2.0,
+            radius_end_mm: None,
+        },
+    );
+    // Attach a stale persistent TnpEdgeKey pointing to a deleted upstream feature so eval hits the
+    // exact real-world TNP `DiagCode::MissingReference` path.
+    let stale_face_a = hainbuch_core::tnp::TnpFaceKey {
+        feature_id: 999,
+        role: hainbuch_core::tnp::TnpRole::Side,
+        local_index: 1,
+        split_index: 0,
+    };
+    let stale_face_b = hainbuch_core::tnp::TnpFaceKey {
+        feature_id: 999,
+        role: hainbuch_core::tnp::TnpRole::CapTop,
+        local_index: 0,
+        split_index: 0,
+    };
+    tnp_doc.tnp_edge_refs.insert(
+        fillet_id,
+        vec![hainbuch_core::tnp::TnpEdgeKey::canonical(
+            stale_face_a,
+            stale_face_b,
+            0,
+        )],
+    );
+    let broken_build = tnp_doc.rebuild_incremental(&mut tnp_cache, 0.25);
+    assert!(
+        broken_build
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == fillet_id && d.code == DiagCode::MissingReference),
+        "Fillet with stale TNP edge key must report MissingReference"
+    );
+    let broken_hash = ContentHash::from_json(&tnp_doc);
+    let warm_opts = CommandExecutionOptions {
+        dry_run: false,
+        auto_rollback_on_error: true,
+        deflection_mm: 0.25,
+    };
+
+    // 3a. Stale expected_doc_hash MUST be rejected with zero mutation
+    let stale_cmd = DomainCommand::RepairTnpReference {
+        feature_id: fillet_id,
+        replacement_face_ids: Vec::new(),
+        replacement_edge_ids: vec![valid_edge_id],
+        expected_doc_hash: Some(ContentHash("0".repeat(64))),
+    };
+    assert!(
+        execute_domain_command_with_cache(&mut tnp_doc, &mut tnp_cache, &stale_cmd, &warm_opts)
+            .is_err(),
+        "Stale expected_doc_hash MUST be rejected"
+    );
+    assert_eq!(ContentHash::from_json(&tnp_doc), broken_hash);
+
+    // 3b. Duplicate / zero / non-existent replacement edge IDs MUST be rejected
+    for bad_edges in [vec![0], vec![valid_edge_id, valid_edge_id], vec![888_888]] {
+        let bad_cmd = DomainCommand::RepairTnpReference {
+            feature_id: fillet_id,
+            replacement_face_ids: Vec::new(),
+            replacement_edge_ids: bad_edges,
+            expected_doc_hash: Some(broken_hash.clone()),
+        };
+        assert!(
+            execute_domain_command_with_cache(&mut tnp_doc, &mut tnp_cache, &bad_cmd, &warm_opts)
+                .is_err(),
+            "Zero, duplicate, or missing upstream edge ID MUST be rejected"
+        );
+        assert_eq!(ContentHash::from_json(&tnp_doc), broken_hash);
+    }
+
+    // 3c. Dry-run evaluates cleanly & verifies persistent TNP binding with ZERO doc/cache mutation
+    let fix_cmd = DomainCommand::RepairTnpReference {
+        feature_id: fillet_id,
+        replacement_face_ids: Vec::new(),
+        replacement_edge_ids: vec![valid_edge_id],
+        expected_doc_hash: Some(broken_hash.clone()),
+    };
+    let (dry_rec, _) = execute_domain_command_with_cache(
+        &mut tnp_doc,
+        &mut tnp_cache,
+        &fix_cmd,
+        &CommandExecutionOptions {
+            dry_run: true,
+            auto_rollback_on_error: true,
+            deflection_mm: 0.25,
+        },
+    )
+    .expect("dry-run TNP repair must succeed");
+    assert!(dry_rec.dry_run && !dry_rec.committed);
+    assert!(matches!(
+        dry_rec.repair_verification,
+        Some(RepairVerificationStatus::GeometricallyVerified { .. })
+    ));
+    assert_eq!(ContentHash::from_json(&tnp_doc), broken_hash);
+
+    // 3d. Mandatory rollback even when auto_rollback_on_error == false if Batch deletes repaired feature!
+    let sabotage_batch = DomainCommand::Batch {
+        commands: vec![
+            fix_cmd.clone(),
+            DomainCommand::DeleteFeature {
+                feature_id: fillet_id,
+            },
+        ],
+    };
+    assert!(
+        execute_domain_command_with_cache(
+            &mut tnp_doc,
+            &mut tnp_cache,
+            &sabotage_batch,
+            &CommandExecutionOptions {
+                dry_run: false,
+                auto_rollback_on_error: false,
+                deflection_mm: 0.25,
+            },
+        )
+        .is_err(),
+        "Infeasible TNP repair batch MUST roll back even when auto_rollback_on_error == false"
+    );
+    assert_eq!(ContentHash::from_json(&tnp_doc), broken_hash);
+    assert_eq!(
+        tnp_doc
+            .rebuild_incremental(&mut tnp_cache, 0.25)
+            .evaluated_features,
+        0,
+        "Warm cache MUST remain untouched after rolled-back TNP repair"
+    );
+
+    // 3e. Live transactional commit binds exact EdgeSignature + persistent TnpEdgeKey & commits staged cache!
+    let (ok_rec, ok_build) =
+        execute_domain_command_with_cache(&mut tnp_doc, &mut tnp_cache, &fix_cmd, &warm_opts)
+            .expect("valid transactional TNP repair must commit");
+    assert!(ok_rec.committed);
+    assert_eq!(ok_rec.error_count, 0);
+    assert!(matches!(
+        ok_rec.repair_verification,
+        Some(RepairVerificationStatus::GeometricallyVerified { .. })
+    ));
+    assert!(
+        tnp_doc
+            .tnp_edge_refs
+            .get(&fillet_id)
+            .is_some_and(|ks| ks.len() == 1),
+        "Transactional TNP repair MUST persist bound TnpEdgeKey on document"
+    );
+    assert!(ok_build.solid.is_some() && ok_build.mass_props.volume_mm3 > 0.0);
+    assert_eq!(
+        tnp_doc
+            .rebuild_incremental(&mut tnp_cache, 0.25)
+            .evaluated_features,
+        0,
+        "Staged cache commit must leave cache warm after TNP repair"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. STEP CAx-IF Unit Recursion Depth Cap (MAX_STEP_UNIT_RECURSION_DEPTH = 64)
+    // -------------------------------------------------------------------------
+    let depth_chain = MAX_STEP_UNIT_RECURSION_DEPTH + 16; // 80 deep acyclic chain (valid syntax, zero cycles!)
+    let mut step = String::from(
+        "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+         #1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+         #3=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#100)) REPRESENTATION_CONTEXT('','3D'));\n",
+    );
+    // Base unit at #(100 + depth_chain * 2) = SI_UNIT(.MILLI., .METRE.)
+    for step_i in 0..depth_chain {
+        let u_id = 100 + step_i * 2;
+        let mwu_id = u_id + 1;
+        let next_u = u_id + 2;
+        step.push_str(&format!(
+            "#{u_id}=(CONVERSION_BASED_UNIT('CHAIN_{step_i}',#{mwu_id}) LENGTH_UNIT() NAMED_UNIT(*));\n\
+             #{mwu_id}=MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0),#{next_u});\n"
+        ));
+    }
+    let leaf_si_id = 100 + depth_chain * 2;
+    step.push_str(&format!(
+        "#{leaf_si_id}=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+         #10=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.0),#100);\n\
+         #13=REPRESENTATION('geometric validation property',(#10),#3);\n\
+         #14=PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+         #15=PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+         ENDSEC;\nEND-ISO-10303-21;\n"
+    ));
+    let (_props, unit_errs) = parse_step_validation_properties_detailed(&step);
+    assert!(
+        unit_errs.iter().any(|e| e.contains("Rekursionstiefe")),
+        "80-deep acyclic STEP unit chain MUST fail closed with recursion depth error, got: {unit_errs:?}"
+    );
+    let step_ver = verify_step_validation_properties(&step, 1000.0, 600.0, [0.0; 3], 1.0, 1e-3);
+    assert_eq!(
+        step_ver.status,
+        StepValidationStatus::Discrepancy,
+        "Over-deep STEP unit chain must never fall back to mm"
+    );
+}

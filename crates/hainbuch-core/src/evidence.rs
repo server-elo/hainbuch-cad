@@ -71,21 +71,327 @@ impl EvidenceId {
     }
 }
 
-/// Identifies the exact solver/engine implementation and version that produced an evidence node.
+/// Identifies the exact solver/engine implementation, crate version, and OCCT kernel version
+/// that produced an evidence node (bound into cache reuse & node `input_hash` provenance).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolverIdentity {
     pub name: String,
     pub engine_version: String,
+    /// OpenCASCADE B-Rep kernel version linked into this binary (e.g. `"7.8.1"` / `"7.9.3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<String>,
     pub method: String,
 }
 
-/// Quantified uncertainty budget attached to an engineering evidence record.
+impl SolverIdentity {
+    pub fn current(name: impl Into<String>, method: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+            kernel_version: Some(hainbuch_kernel::occt_version().to_string()),
+            method: method.into(),
+        }
+    }
+
+    /// Deterministic SHA-256 fingerprint of solver name, engine version, OCCT kernel version, and method.
+    pub fn fingerprint(&self) -> ContentHash {
+        ContentHash::from_json(self)
+    }
+}
+
+/// Quantified uncertainty budget attached to an engineering evidence record, strictly separating
+/// immutable simulation/model uncertainty from calibrated physical test-rig measurement uncertainty
+/// while tracking the GUM (JCGM 100:2008) combined RSS uncertainty.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UncertaintyBudget {
+    /// Active expanded uncertainty (`model_uncertainty` while simulated; calibrated
+    /// `measurement_uncertainty` once physically validated on the real part).
     pub expanded_uncertainty: Option<f64>,
+    /// Immutable analytical/numerical simulation model uncertainty (NEVER overwritten by physical sign-off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_uncertainty: Option<f64>,
+    /// Physical unit of `model_uncertainty`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_unit: Option<String>,
+    /// Calibrated physical test-rig measurement uncertainty ($k = 2$, 95% confidence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_uncertainty: Option<f64>,
+    /// Physical unit of `measurement_uncertainty`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_unit: Option<String>,
+    /// GUM JCGM 100:2008 combined RSS uncertainty $\sqrt{u_{\text{model}}^2 + u_{\text{meas}}^2}$
+    /// when both model and measurement uncertainties share compatible physical units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combined_rss_uncertainty: Option<f64>,
     pub unit: String,
     pub coverage_factor_k: f64,
     pub sources: Vec<String>,
+    /// Model-side uncertainty contributors (preserved separately from physical instrument sources).
+    #[serde(default)]
+    pub model_sources: Vec<String>,
+    /// Physical test-rig & calibration-certificate uncertainty contributors.
+    #[serde(default)]
+    pub measurement_sources: Vec<String>,
+}
+
+impl UncertaintyBudget {
+    pub fn from_model(
+        model_uncertainty: Option<f64>,
+        unit: impl Into<String>,
+        coverage_factor_k: f64,
+        model_sources: Vec<String>,
+    ) -> Self {
+        let unit_s = unit.into();
+        Self {
+            expanded_uncertainty: model_uncertainty,
+            model_uncertainty,
+            model_unit: Some(unit_s.clone()),
+            measurement_uncertainty: None,
+            measurement_unit: None,
+            combined_rss_uncertainty: model_uncertainty,
+            unit: unit_s,
+            coverage_factor_k,
+            sources: model_sources.clone(),
+            model_sources,
+            measurement_sources: Vec::new(),
+        }
+    }
+}
+
+/// One individual physical measurement sample recorded on a calibrated workholding test rig
+/// (e.g., DIN 6386 clamping force gauge, ISO 21940-11 balancing machine, or ISO 10360 CMM).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalMeasuredSample {
+    pub label: String,
+    pub measured_value: f64,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_or_limit: Option<f64>,
+}
+
+/// Traceable calibration certificate & experimental measurement data backing a physical test sign-off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalCalibrationCertificate {
+    pub instrument_id: String,
+    pub calibration_certificate_id: String,
+    /// Calibration expiration date in ISO-8601 `YYYY-MM-DD` format.
+    pub calibration_valid_until_iso: String,
+    /// Measurement execution date in ISO-8601 `YYYY-MM-DD` format.
+    pub test_date_iso: String,
+    /// Normative test standard (e.g. `"DIN 6386"`, `"ISO 21940-11"`, `"ISO 10360-2"`).
+    pub standard_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_temp_c: Option<f64>,
+    #[serde(default)]
+    pub samples: Vec<PhysicalMeasuredSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_std_dev: Option<f64>,
+    /// Type-B instrument calibration expanded uncertainty ($k = 2$, 95% confidence).
+    pub instrument_uncertainty_k2: f64,
+    pub uncertainty_unit: String,
+}
+
+fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        s[0..4].parse::<u32>(),
+        s[5..7].parse::<u32>(),
+        s[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    if !(1990..=2100).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    d <= max_d
+}
+
+impl PhysicalCalibrationCertificate {
+    /// Computes Type-A sample statistics (`mean`, Bessel-corrected `std_dev`) from `self.samples`.
+    pub fn compute_sample_stats(&self) -> Option<(f64, f64)> {
+        if self.samples.is_empty() || !self.samples.iter().all(|s| s.measured_value.is_finite()) {
+            return None;
+        }
+        let n = self.samples.len() as f64;
+        let mean = self.samples.iter().map(|s| s.measured_value).sum::<f64>() / n;
+        if !mean.is_finite() {
+            return None;
+        }
+        let std_dev = if self.samples.len() >= 2 {
+            let var = self
+                .samples
+                .iter()
+                .map(|s| (s.measured_value - mean).powi(2))
+                .sum::<f64>()
+                / (n - 1.0);
+            var.max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        if !std_dev.is_finite() {
+            return None;
+        }
+        Some((mean, std_dev))
+    }
+
+    /// Returns a normalized copy with `sample_mean` and `sample_std_dev` populated from `samples`.
+    pub fn with_computed_stats(mut self) -> Self {
+        if let Some((mean, std_dev)) = self.compute_sample_stats() {
+            self.sample_mean = Some(mean);
+            self.sample_std_dev = Some(std_dev);
+        }
+        self
+    }
+
+    /// Combines Type-A repeatability uncertainty of the mean ($u_A = s / \sqrt{n}$) with Type-B
+    /// instrument calibration uncertainty ($u_B = U_{\text{inst},k=2} / 2$) into expanded $k = 2$
+    /// physical measurement uncertainty $U_{\text{meas},k=2} = 2\sqrt{u_A^2 + u_B^2}$ (JCGM 100:2008).
+    pub fn combined_measurement_uncertainty_k2(&self) -> f64 {
+        let u_b = 0.5 * self.instrument_uncertainty_k2.max(0.0);
+        let u_a = match self.compute_sample_stats() {
+            Some((_, s)) if self.samples.len() >= 2 => s / (self.samples.len() as f64).sqrt(),
+            _ => 0.0,
+        };
+        2.0 * u_a.hypot(u_b)
+    }
+
+    /// Strictly validates calibration traceability, non-expired calibration date, ambient conditions,
+    /// finite measurement samples, and consistent sample statistics.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.instrument_id.trim().is_empty() {
+            return Err("Messgeraete-ID (instrument_id) darf nicht leer sein.".into());
+        }
+        if self.calibration_certificate_id.trim().is_empty() {
+            return Err(
+                "Kalibrierschein-Nummer (calibration_certificate_id) darf nicht leer sein.".into(),
+            );
+        }
+        if self.standard_ref.trim().is_empty() {
+            return Err(
+                "Pruefnorm (standard_ref, z. B. DIN 6386 / ISO 21940-11) darf nicht leer sein."
+                    .into(),
+            );
+        }
+        if !is_valid_iso_date(self.test_date_iso.trim()) {
+            return Err(format!(
+                "Ungueltiges Pruefdatum '{}' (erwartet YYYY-MM-DD).",
+                self.test_date_iso
+            ));
+        }
+        if !is_valid_iso_date(self.calibration_valid_until_iso.trim()) {
+            return Err(format!(
+                "Ungueltiges Kalibrier-Ablaufdatum '{}' (erwartet YYYY-MM-DD).",
+                self.calibration_valid_until_iso
+            ));
+        }
+        if self.test_date_iso.trim() > self.calibration_valid_until_iso.trim() {
+            return Err(format!(
+                "Kalibrierzertifikat '{}' war am Pruefdatum {} bereits abgelaufen (gueltig bis {}).",
+                self.calibration_certificate_id,
+                self.test_date_iso,
+                self.calibration_valid_until_iso
+            ));
+        }
+        if let Some(t) = self.ambient_temp_c {
+            if !t.is_finite() || !(-40.0..=120.0).contains(&t) {
+                return Err(format!(
+                    "Ungueltige Umgebungstemperatur ({t} C) im Kalibrierprotokoll."
+                ));
+            }
+        }
+        if !self.instrument_uncertainty_k2.is_finite() || self.instrument_uncertainty_k2 < 0.0 {
+            return Err("Kalibrierte Geraeteunsicherheit (instrument_uncertainty_k2) muss endlich und >= 0 sein.".into());
+        }
+        if self.uncertainty_unit.trim().is_empty() {
+            return Err("Unsicherheitseinheit (uncertainty_unit) darf nicht leer sein.".into());
+        }
+        if self.samples.is_empty() {
+            return Err(
+                "Kalibrierter Pruefbericht muss mindestens 1 Messstichprobe (samples) enthalten."
+                    .into(),
+            );
+        }
+        fn norm_u(s: &str) -> &str {
+            let t = s.trim();
+            if t == "µm" {
+                "um"
+            } else {
+                t
+            }
+        }
+        let expected_unit = norm_u(&self.uncertainty_unit);
+        for (i, sample) in self.samples.iter().enumerate() {
+            if sample.label.trim().is_empty() || sample.unit.trim().is_empty() {
+                return Err(format!(
+                    "Messstichprobe #{i} hat leeres Label oder leere Einheit."
+                ));
+            }
+            if norm_u(&sample.unit) != expected_unit {
+                return Err(format!(
+                    "Einheitenkonflikt in Messstichprobe #{i} ('{}'): Einheit '{}' weicht von uncertainty_unit '{}' ab (GUM erfordert einheitliche Dimension).",
+                    sample.label, sample.unit, self.uncertainty_unit
+                ));
+            }
+            if !sample.measured_value.is_finite() {
+                return Err(format!(
+                    "Messstichprobe #{i} ('{}') ist nicht endlich.",
+                    sample.label
+                ));
+            }
+            if let Some(lim) = sample.nominal_or_limit {
+                if !lim.is_finite() {
+                    return Err(format!(
+                        "Soll-/Grenzwert in Messstichprobe #{i} ('{}') ist nicht endlich.",
+                        sample.label
+                    ));
+                }
+            }
+        }
+        let Some((calc_mean, calc_std)) = self.compute_sample_stats() else {
+            return Err(
+                "Statistik der physischen Messstichproben konnte nicht endlich berechnet werden."
+                    .into(),
+            );
+        };
+        if let Some(stated_mean) = self.sample_mean {
+            let tol = 1e-6 * calc_mean.abs().max(1.0);
+            if !stated_mean.is_finite() || (stated_mean - calc_mean).abs() > tol {
+                return Err(format!(
+                    "Angegebener Stichproben-Mittelwert ({stated_mean}) weicht vom berechneten Wert ({calc_mean:.6}) ab."
+                ));
+            }
+        }
+        if let Some(stated_std) = self.sample_std_dev {
+            let tol = 1e-6 * calc_std.abs().max(1.0);
+            if !stated_std.is_finite() || (stated_std - calc_std).abs() > tol {
+                return Err(format!(
+                    "Angegebene Stichproben-Standardabweichung ({stated_std}) weicht vom berechneten Wert ({calc_std:.6}) ab."
+                ));
+            }
+        }
+        if !self.combined_measurement_uncertainty_k2().is_finite() {
+            return Err("Kombinierte physische Messunsicherheit ist nicht endlich.".into());
+        }
+        Ok(())
+    }
 }
 
 /// Explicit modeling assumption documented alongside an evidence record.
@@ -154,6 +460,9 @@ pub struct PhysicalValidationRecord {
     pub unit: String,
     /// Upstream `input_hash` bound at test time (any design edit invalidates this sign-off).
     pub bound_input_hash: ContentHash,
+    /// Optional traceable calibration certificate & raw measurement samples from the test rig.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<PhysicalCalibrationCertificate>,
 }
 
 /// Cryptographic manifest entry binding one full stored computation artifact in
@@ -231,12 +540,21 @@ pub struct ValidationPolicy {
     /// Optional per-node maximum allowed expanded uncertainty (in each node's native unit).
     #[serde(default)]
     pub max_node_uncertainty: BTreeMap<String, f64>,
+    /// Optional per-node maximum allowed simulation/model uncertainty (checked independently of physical measurement uncertainty).
+    #[serde(default)]
+    pub max_model_uncertainty: BTreeMap<String, f64>,
+    /// Optional per-node maximum allowed calibrated physical measurement uncertainty.
+    #[serde(default)]
+    pub max_measurement_uncertainty: BTreeMap<String, f64>,
     /// Require an HMAC-SHA256 cryptographic signature (`certificate_hmac_sha256`) on the graph.
     #[serde(default)]
     pub require_signed_certificate: bool,
     /// Require a cryptographically revision-bound [`ManufacturerSpecBinding`] on the graph.
     #[serde(default)]
     pub require_manufacturer_spec: bool,
+    /// Require every `PhysicallyValidated` node to carry a validated, non-expired [`PhysicalCalibrationCertificate`].
+    #[serde(default)]
+    pub require_calibrated_physical_certificates: bool,
 }
 
 impl ValidationPolicy {
@@ -250,8 +568,11 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            max_model_uncertainty: BTreeMap::new(),
+            max_measurement_uncertainty: BTreeMap::new(),
             require_signed_certificate: false,
             require_manufacturer_spec: false,
+            require_calibrated_physical_certificates: false,
         }
     }
 
@@ -265,8 +586,11 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            max_model_uncertainty: BTreeMap::new(),
+            max_measurement_uncertainty: BTreeMap::new(),
             require_signed_certificate: false,
             require_manufacturer_spec: false,
+            require_calibrated_physical_certificates: false,
         }
     }
 
@@ -290,8 +614,40 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            max_model_uncertainty: BTreeMap::new(),
+            max_measurement_uncertainty: BTreeMap::new(),
             require_signed_certificate: false,
             require_manufacturer_spec: false,
+            require_calibrated_physical_certificates: false,
+        }
+    }
+
+    /// Accredited production release: combines `safety_critical_production`, HMAC-SHA256 signing,
+    /// revision-bound `ManufacturerSpecBinding`, AND mandatory non-expired calibration certificates
+    /// (`PhysicalCalibrationCertificate`) with raw sample data on every `PhysicallyValidated` node.
+    pub fn accredited_production_release() -> Self {
+        Self {
+            name: "accredited_production_release".into(),
+            min_validation_level: ValidationLevel::IndependentlyBenchmarked,
+            per_node_min_level: BTreeMap::from([
+                (
+                    NODE_CLAMPING.to_string(),
+                    ValidationLevel::PhysicallyValidated,
+                ),
+                (
+                    NODE_BALANCING.to_string(),
+                    ValidationLevel::PhysicallyValidated,
+                ),
+            ]),
+            require_all_pass: true,
+            forbid_stale: true,
+            require_valid_certificate: true,
+            max_node_uncertainty: BTreeMap::new(),
+            max_model_uncertainty: BTreeMap::new(),
+            max_measurement_uncertainty: BTreeMap::new(),
+            require_signed_certificate: true,
+            require_manufacturer_spec: true,
+            require_calibrated_physical_certificates: true,
         }
     }
 
@@ -306,8 +662,11 @@ impl ValidationPolicy {
             forbid_stale: true,
             require_valid_certificate: true,
             max_node_uncertainty: BTreeMap::new(),
+            max_model_uncertainty: BTreeMap::new(),
+            max_measurement_uncertainty: BTreeMap::new(),
             require_signed_certificate: true,
             require_manufacturer_spec: true,
+            require_calibrated_physical_certificates: false,
         }
     }
 }
@@ -559,18 +918,12 @@ fn make_root_node(
         id: EvidenceId::new(id),
         input_hash: hash.clone(),
         model_hash: model_hash.clone(),
-        solver: SolverIdentity {
-            name: "hainbuch-core::input".into(),
-            engine_version: env!("CARGO_PKG_VERSION").into(),
-            method: "Canonical SHA-256 input fingerprint".into(),
-        },
+        solver: SolverIdentity::current(
+            "hainbuch-core::input",
+            "Canonical SHA-256 input fingerprint",
+        ),
         dependencies: Vec::new(),
-        uncertainty: UncertaintyBudget {
-            expanded_uncertainty: None,
-            unit: "exact".into(),
-            coverage_factor_k: 2.0,
-            sources: Vec::new(),
-        },
+        uncertainty: UncertaintyBudget::from_model(None, "exact", 2.0, Vec::new()),
         assumptions: Vec::new(),
         validation: ValidationLevel::AnalyticalEstimate,
         status: EvidenceStatus::Valid,
@@ -780,10 +1133,17 @@ impl EngineeringEvidenceGraph {
         let mut reused_ids = Vec::new();
         let mut recomputed_ids = Vec::new();
 
-        // Helper: decide whether an analysis node can be reused cleanly without recomputing
-        let can_reuse = |graph: &Self, id: &str, expected_input: &ContentHash| -> bool {
+        // Helper: decide whether an analysis node can be reused cleanly without recomputing.
+        // Requires matching input_hash (which binds solver & kernel versions), matching live
+        // SolverIdentity (engine_version + OCCT kernel_version + method), and fresh dependencies.
+        let can_reuse = |graph: &Self,
+                         id: &str,
+                         expected_input: &ContentHash,
+                         expected_solver: &SolverIdentity|
+         -> bool {
             graph.nodes.get(id).is_some_and(|n| {
                 n.input_hash == *expected_input
+                    && n.solver == *expected_solver
                     && n.status != EvidenceStatus::Stale
                     && n.dependencies.iter().all(|d| {
                         graph
@@ -822,12 +1182,15 @@ impl EngineeringEvidenceGraph {
                 nodes.insert(key.to_string(), rec);
             };
 
-        // 1. Wall thickness node (depends ONLY on geometry + min_wall requirement!)
+        // 1. Wall thickness node (depends ONLY on geometry + min_wall requirement + solver identity!)
+        let wt_solver = wall_thickness_solver_identity();
+        let wt_solver_h = wt_solver.fingerprint();
         let wt_input = combine_hashes(&[
             (NODE_GEOMETRY, &roots.geometry),
             (NODE_REQUIREMENTS, &roots.requirements),
+            ("solver", &wt_solver_h),
         ]);
-        if can_reuse(self, NODE_WALL_THICKNESS, &wt_input)
+        if can_reuse(self, NODE_WALL_THICKNESS, &wt_input, &wt_solver)
             && self.artifacts.wall_thickness.is_some()
         {
             reused_ids.push(NODE_WALL_THICKNESS.to_string());
@@ -839,13 +1202,18 @@ impl EngineeringEvidenceGraph {
             self.artifacts.wall_thickness = art;
         }
 
-        // 2. 2-plane dynamic balancing node (depends ONLY on geometry + material + kinematics!)
+        // 2. 2-plane dynamic balancing node (depends ONLY on geometry + material + kinematics + solver!)
+        let bal_solver = balancing_solver_identity();
+        let bal_solver_h = bal_solver.fingerprint();
         let bal_input = combine_hashes(&[
             (NODE_GEOMETRY, &roots.geometry),
             (NODE_MATERIAL, &roots.material),
             (NODE_KINEMATICS, &roots.kinematics),
+            ("solver", &bal_solver_h),
         ]);
-        if can_reuse(self, NODE_BALANCING, &bal_input) && self.artifacts.balancing.is_some() {
+        if can_reuse(self, NODE_BALANCING, &bal_input, &bal_solver)
+            && self.artifacts.balancing.is_some()
+        {
             reused_ids.push(NODE_BALANCING.to_string());
         } else {
             recomputed_ids.push(NODE_BALANCING.to_string());
@@ -855,13 +1223,16 @@ impl EngineeringEvidenceGraph {
             self.artifacts.balancing = art;
         }
 
-        // 3. 4-DOF gyroscopic rotordynamics node (depends ONLY on geometry + material + kinematics!)
+        // 3. 4-DOF gyroscopic rotordynamics node (depends ONLY on geometry + material + kinematics + solver!)
+        let rotor_solver = rotordynamics_solver_identity();
+        let rotor_solver_h = rotor_solver.fingerprint();
         let rotor_input = combine_hashes(&[
             (NODE_GEOMETRY, &roots.geometry),
             (NODE_MATERIAL, &roots.material),
             (NODE_KINEMATICS, &roots.kinematics),
+            ("solver", &rotor_solver_h),
         ]);
-        if can_reuse(self, NODE_ROTORDYNAMICS, &rotor_input)
+        if can_reuse(self, NODE_ROTORDYNAMICS, &rotor_input, &rotor_solver)
             && self.artifacts.rotordynamics.is_some()
         {
             reused_ids.push(NODE_ROTORDYNAMICS.to_string());
@@ -873,15 +1244,20 @@ impl EngineeringEvidenceGraph {
             self.artifacts.rotordynamics = art;
         }
 
-        // 4. Nonlinear clamping envelope node (depends on geometry + material + thermal + kinematics + loads!)
+        // 4. Nonlinear clamping envelope node (depends on geometry + material + thermal + kinematics + loads + solver!)
+        let clamp_solver = clamping_solver_identity();
+        let clamp_solver_h = clamp_solver.fingerprint();
         let clamp_input = combine_hashes(&[
             (NODE_GEOMETRY, &roots.geometry),
             (NODE_MATERIAL, &roots.material),
             (NODE_THERMAL, &roots.thermal),
             (NODE_KINEMATICS, &roots.kinematics),
             (NODE_CLAMPING_LOADS, &roots.clamping_loads),
+            ("solver", &clamp_solver_h),
         ]);
-        if can_reuse(self, NODE_CLAMPING, &clamp_input) && self.artifacts.clamping.is_some() {
+        if can_reuse(self, NODE_CLAMPING, &clamp_input, &clamp_solver)
+            && self.artifacts.clamping.is_some()
+        {
             reused_ids.push(NODE_CLAMPING.to_string());
         } else {
             recomputed_ids.push(NODE_CLAMPING.to_string());
@@ -891,15 +1267,20 @@ impl EngineeringEvidenceGraph {
             self.artifacts.clamping = art;
         }
 
-        // 5. 3D TIR Monte-Carlo node (depends on material + thermal + kinematics + clamping_loads(workpiece_od) + requirements!)
+        // 5. 3D TIR Monte-Carlo node (depends on material + thermal + kinematics + clamping_loads + requirements + solver!)
+        let mc_solver = monte_carlo_solver_identity();
+        let mc_solver_h = mc_solver.fingerprint();
         let mc_input = combine_hashes(&[
             (NODE_MATERIAL, &roots.material),
             (NODE_THERMAL, &roots.thermal),
             (NODE_KINEMATICS, &roots.kinematics),
             (NODE_CLAMPING_LOADS, &roots.clamping_loads),
             (NODE_REQUIREMENTS, &roots.requirements),
+            ("solver", &mc_solver_h),
         ]);
-        if can_reuse(self, NODE_MONTE_CARLO, &mc_input) && self.artifacts.monte_carlo_3d.is_some() {
+        if can_reuse(self, NODE_MONTE_CARLO, &mc_input, &mc_solver)
+            && self.artifacts.monte_carlo_3d.is_some()
+        {
             reused_ids.push(NODE_MONTE_CARLO.to_string());
         } else {
             recomputed_ids.push(NODE_MONTE_CARLO.to_string());
@@ -909,7 +1290,7 @@ impl EngineeringEvidenceGraph {
             self.artifacts.monte_carlo_3d = Some(art);
         }
 
-        // 6. Release gate node (depends on ALL 5 analysis nodes!)
+        // 6. Release gate node (depends on ALL 5 analysis nodes + release gate solver identity!)
         let analysis_ids = [
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
@@ -917,12 +1298,15 @@ impl EngineeringEvidenceGraph {
             NODE_CLAMPING,
             NODE_MONTE_CARLO,
         ];
-        let mut gate_hash_parts: Vec<(&str, &ContentHash)> = Vec::with_capacity(5);
+        let gate_solver = release_gate_solver_identity();
+        let gate_solver_h = gate_solver.fingerprint();
+        let mut gate_hash_parts: Vec<(&str, &ContentHash)> = Vec::with_capacity(6);
         for aid in &analysis_ids {
             if let Some(n) = self.nodes.get(*aid) {
                 gate_hash_parts.push((*aid, &n.input_hash));
             }
         }
+        gate_hash_parts.push(("solver", &gate_solver_h));
         let gate_input = combine_hashes(&gate_hash_parts);
         let all_roots_fresh = !build.geometry_stale
             && root_specs.iter().all(|(id, _, _)| {
@@ -930,7 +1314,10 @@ impl EngineeringEvidenceGraph {
                     .get(*id)
                     .is_some_and(|n| n.status != EvidenceStatus::Stale)
             });
-        let gate_reusable = all_roots_fresh && can_reuse(self, NODE_RELEASE_GATE, &gate_input);
+        let any_analysis_recomputed = !recomputed_ids.is_empty();
+        let gate_reusable = !any_analysis_recomputed
+            && all_roots_fresh
+            && can_reuse(self, NODE_RELEASE_GATE, &gate_input, &gate_solver);
         if gate_reusable {
             reused_ids.push(NODE_RELEASE_GATE.to_string());
         } else {
@@ -983,23 +1370,19 @@ impl EngineeringEvidenceGraph {
                 id: EvidenceId::new(NODE_RELEASE_GATE),
                 input_hash: gate_input,
                 model_hash: roots.geometry.clone(),
-                solver: SolverIdentity {
-                    name: "hainbuch-core::evidence::release_gate".into(),
-                    engine_version: env!("CARGO_PKG_VERSION").into(),
-                    method: "Deterministic DAG Provenance & Guard-Band Release Gate".into(),
-                },
+                solver: gate_solver,
                 dependencies: analysis_ids.iter().map(|s| EvidenceId::new(*s)).collect(),
-                uncertainty: UncertaintyBudget {
-                    expanded_uncertainty: None,
-                    unit: "composite".into(),
-                    coverage_factor_k: 2.0,
-                    sources: vec![
+                uncertainty: UncertaintyBudget::from_model(
+                    None,
+                    "composite",
+                    2.0,
+                    vec![
                         "B-Rep chordal sag & ray coverage".into(),
                         "DIN 6386 friction uncertainty".into(),
                         "ISO 21940-11 inertia precision".into(),
                         "Monte-Carlo 95% upper defect confidence bound".into(),
                     ],
-                },
+                ),
                 assumptions: vec![ModelAssumption {
                     id: "ASM-RELEASE-PHYSICAL".into(),
                     description: "Freigabe bezieht sich auf digitale Nachweiskette; reale Betriebsdaten muessen innerhalb der Hersteller-Drehzahl- und Kraftgrenzen liegen.".into(),
@@ -1224,6 +1607,51 @@ impl EngineeringEvidenceGraph {
         unit: Option<&str>,
         passed_physical_test: bool,
     ) -> Result<(), String> {
+        self.record_physical_validation_inner(
+            node_id,
+            test_report_ref,
+            measured_uncertainty,
+            unit,
+            None,
+            passed_physical_test,
+        )
+    }
+
+    /// Records a traceable physical test-rig report backed by a validated, non-expired
+    /// [`PhysicalCalibrationCertificate`] and raw experimental measurement samples (DIN 6386,
+    /// ISO 21940-11, ISO 10360-2). Automatically computes Type-A sample statistics and combined
+    /// $k = 2$ GUM measurement uncertainty while preserving the simulation `model_uncertainty`
+    /// untouched in [`UncertaintyBudget`].
+    pub fn record_calibrated_physical_validation(
+        &mut self,
+        node_id: &str,
+        test_report_ref: &str,
+        calibration: PhysicalCalibrationCertificate,
+        passed_physical_test: bool,
+    ) -> Result<(), String> {
+        let normalized_cert = calibration.with_computed_stats();
+        normalized_cert.validate()?;
+        let meas_u = normalized_cert.combined_measurement_uncertainty_k2();
+        let meas_unit = normalized_cert.uncertainty_unit.clone();
+        self.record_physical_validation_inner(
+            node_id,
+            test_report_ref,
+            Some(meas_u),
+            Some(meas_unit.as_str()),
+            Some(normalized_cert),
+            passed_physical_test,
+        )
+    }
+
+    fn record_physical_validation_inner(
+        &mut self,
+        node_id: &str,
+        test_report_ref: &str,
+        measured_uncertainty: Option<f64>,
+        unit: Option<&str>,
+        calibration: Option<PhysicalCalibrationCertificate>,
+        passed_physical_test: bool,
+    ) -> Result<(), String> {
         let report_ref = test_report_ref.trim();
         if report_ref.is_empty() {
             return Err("Pruefberichts-Referenz (test_report_ref) darf nicht leer sein.".into());
@@ -1338,16 +1766,58 @@ impl EngineeringEvidenceGraph {
             measured_uncertainty: normalized_uncertainty,
             unit: eff_unit.clone(),
             bound_input_hash: node.input_hash.clone(),
+            calibration: calibration.clone(),
         };
         node.physical_validation_history.push(record.clone());
         node.physical_validation = Some(record);
-        if let Some(u) = normalized_uncertainty {
-            node.uncertainty.expanded_uncertainty = Some(u);
+
+        // Strictly preserve immutable simulation/model uncertainty separate from physical
+        // measurement uncertainty, and compute GUM combined RSS when units are compatible!
+        if node.uncertainty.model_uncertainty.is_none() {
+            node.uncertainty.model_uncertainty = node.uncertainty.expanded_uncertainty;
+        }
+        if node.uncertainty.model_unit.is_none() {
+            node.uncertainty.model_unit = Some(node.uncertainty.unit.clone());
+        }
+        if node.uncertainty.model_sources.is_empty() && !node.uncertainty.sources.is_empty() {
+            node.uncertainty.model_sources = node.uncertainty.sources.clone();
+        }
+        if let Some(u_meas) = normalized_uncertainty {
+            node.uncertainty.measurement_uncertainty = Some(u_meas);
+            node.uncertainty.measurement_unit = Some(eff_unit.clone());
+            node.uncertainty.expanded_uncertainty = Some(u_meas);
+            let same_unit = node.uncertainty.model_unit.as_deref().is_some_and(|mu| {
+                fn norm(s: &str) -> &str {
+                    if s == "µm" {
+                        "um"
+                    } else {
+                        s
+                    }
+                }
+                norm(mu) == norm(eff_unit.as_str())
+            });
+            node.uncertainty.combined_rss_uncertainty =
+                match (node.uncertainty.model_uncertainty, same_unit) {
+                    (Some(u_mod), true) if u_mod.is_finite() => Some(u_mod.hypot(u_meas)),
+                    _ => Some(u_meas),
+                };
         }
         node.uncertainty.unit = eff_unit;
+        let meas_source = match &calibration {
+            Some(cert) => format!(
+                "Calibrated physical test report: {} (Instrument={}, Cert={}, Standard={}, valid until {})",
+                report_ref,
+                cert.instrument_id,
+                cert.calibration_certificate_id,
+                cert.standard_ref,
+                cert.calibration_valid_until_iso
+            ),
+            None => format!("Physical test report: {report_ref}"),
+        };
         node.uncertainty
-            .sources
-            .push(format!("Physical test report: {report_ref}"));
+            .measurement_sources
+            .push(meas_source.clone());
+        node.uncertainty.sources.push(meas_source);
         node.assumptions.push(ModelAssumption {
             id: format!("PHYS-{}", report_ref.replace(' ', "_")),
             description: format!(
@@ -1687,6 +2157,18 @@ impl EngineeringEvidenceGraph {
                         ),
                     });
                 }
+                if let Some(ref cert) = pv.calibration {
+                    if let Err(err) = cert.validate() {
+                        violations.push(PolicyViolation {
+                            node_id: node.id.0.clone(),
+                            code: "CALIBRATION_CERTIFICATE_INVALID".into(),
+                            message_de: format!(
+                                "Kalibrierzertifikat in Pruefbericht '{}' fuer Knoten '{}' ungueltig: {err}",
+                                pv.test_report_ref, node.id.0
+                            ),
+                        });
+                    }
+                }
             }
             // Verify append-only hash-chain integrity of `physical_validation_history` AND detect
             // BOTH conflicting PASS-after-FAIL AND edit+revert replays of a previously failed revision!
@@ -1775,6 +2257,23 @@ impl EngineeringEvidenceGraph {
                     ),
                 });
             }
+            if policy.require_calibrated_physical_certificates
+                && required_level == ValidationLevel::PhysicallyValidated
+                && node
+                    .physical_validation
+                    .as_ref()
+                    .and_then(|pv| pv.calibration.as_ref())
+                    .is_none()
+            {
+                violations.push(PolicyViolation {
+                    node_id: node.id.0.clone(),
+                    code: "CALIBRATION_CERTIFICATE_MISSING".into(),
+                    message_de: format!(
+                        "Policy '{}' verlangt ein gueltiges Kalibrierzertifikat mit Messdaten (PhysicalCalibrationCertificate) fuer Knoten '{}'.",
+                        policy.name, node.id.0
+                    ),
+                });
+            }
             if let Some(&max_u) = policy.max_node_uncertainty.get(*aid) {
                 match node.uncertainty.expanded_uncertainty {
                     Some(u) if u.is_finite() && u <= max_u => {}
@@ -1791,6 +2290,62 @@ impl EngineeringEvidenceGraph {
                         code: "UNCERTAINTY_MISSING".into(),
                         message_de: format!(
                             "Knoten '{}' weist keine quantifizierte Mess-/Modellunsicherheit aus.",
+                            node.id.0
+                        ),
+                    }),
+                }
+            }
+            if let Some(&max_mod) = policy.max_model_uncertainty.get(*aid) {
+                let u_mod_opt = node
+                    .uncertainty
+                    .model_uncertainty
+                    .or(node.uncertainty.expanded_uncertainty);
+                let unit_lbl = node
+                    .uncertainty
+                    .model_unit
+                    .as_deref()
+                    .unwrap_or(node.uncertainty.unit.as_str());
+                match u_mod_opt {
+                    Some(u) if u.is_finite() && u <= max_mod => {}
+                    Some(u) => violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "MODEL_UNCERTAINTY_EXCEEDED".into(),
+                        message_de: format!(
+                            "Knoten '{}': Modellunsicherheit {:.4} {} ueberschreitet Limit {:.4} {}.",
+                            node.id.0, u, unit_lbl, max_mod, unit_lbl
+                        ),
+                    }),
+                    None => violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "MODEL_UNCERTAINTY_MISSING".into(),
+                        message_de: format!(
+                            "Knoten '{}' weist keine quantifizierte Modellunsicherheit aus.",
+                            node.id.0
+                        ),
+                    }),
+                }
+            }
+            if let Some(&max_meas) = policy.max_measurement_uncertainty.get(*aid) {
+                let unit_lbl = node
+                    .uncertainty
+                    .measurement_unit
+                    .as_deref()
+                    .unwrap_or(node.uncertainty.unit.as_str());
+                match node.uncertainty.measurement_uncertainty {
+                    Some(u) if u.is_finite() && u <= max_meas => {}
+                    Some(u) => violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "MEASUREMENT_UNCERTAINTY_EXCEEDED".into(),
+                        message_de: format!(
+                            "Knoten '{}': Physische Messunsicherheit {:.4} {} ueberschreitet Limit {:.4} {}.",
+                            node.id.0, u, unit_lbl, max_meas, unit_lbl
+                        ),
+                    }),
+                    None => violations.push(PolicyViolation {
+                        node_id: node.id.0.clone(),
+                        code: "MEASUREMENT_UNCERTAINTY_MISSING".into(),
+                        message_de: format!(
+                            "Knoten '{}' besitzt keine physische Messunsicherheit (Pruefstand-Validierung fehlt).",
                             node.id.0
                         ),
                     }),
@@ -1825,6 +2380,48 @@ impl EngineeringEvidenceGraph {
     }
 }
 
+fn wall_thickness_solver_identity() -> SolverIdentity {
+    SolverIdentity::current(
+        "hainbuch-core::wall_thickness::analyze_wall_thickness_with_brep",
+        "2-stage 3D DDA ray-cast + OCCT BRepExtrema/SolidClassifier analytical ligament check",
+    )
+}
+
+fn balancing_solver_identity() -> SolverIdentity {
+    SolverIdentity::current(
+        "hainbuch-core::metrology::compute_balancing_report",
+        "OCCT 3x3 inertia tensor + ISO 21940-11 2-plane static & couple balance",
+    )
+}
+
+fn rotordynamics_solver_identity() -> SolverIdentity {
+    SolverIdentity::current(
+        "hainbuch-core::rotordynamics::compute_campbell_diagram",
+        "4-DOF gyroscopic rigid-rotor eigenvalue quadratic + bidirectional crossing search",
+    )
+}
+
+fn clamping_solver_identity() -> SolverIdentity {
+    SolverIdentity::current(
+        "hainbuch-core::clamping::analyze_clamping_system",
+        "DIN 6386 wedge + centrifugal loss + Lamé thick-wall elasticity + operating envelope",
+    )
+}
+
+fn monte_carlo_solver_identity() -> SolverIdentity {
+    SolverIdentity::current(
+        "hainbuch-core::metrology::run_3d_tolerance_monte_carlo",
+        "Deterministic PRNG 3D TIR vector stack-up + Wilson/one-sided 95% CI + ISO 22514-2 Cpk",
+    )
+}
+
+fn release_gate_solver_identity() -> SolverIdentity {
+    SolverIdentity::current(
+        "hainbuch-core::evidence::release_gate",
+        "Strict worst-case verdict + certificate SHA-256 + policy validation",
+    )
+}
+
 fn compute_wall_thickness_evidence(
     build: &RebuildOutput,
     scenario: &EngineeringScenario,
@@ -1838,13 +2435,7 @@ fn compute_wall_thickness_evidence(
         EvidenceId::new(NODE_GEOMETRY),
         EvidenceId::new(NODE_REQUIREMENTS),
     ];
-    let solver = SolverIdentity {
-        name: "hainbuch-core::wall_thickness::analyze_wall_thickness_with_brep".into(),
-        engine_version: env!("CARGO_PKG_VERSION").into(),
-        method:
-            "2-stage 3D DDA ray-cast + OCCT BRepExtrema/SolidClassifier analytical ligament check"
-                .into(),
-    };
+    let solver = wall_thickness_solver_identity();
     let assumptions = vec![ModelAssumption {
         id: "ASM-WT-COVERAGE".into(),
         description: "Globales PASS nur bei >=99% Stichproben-, >=80% Flaechenabdeckung und positivem Unsicherheits-Guard-Band.".into(),
@@ -1857,12 +2448,12 @@ fn compute_wall_thickness_evidence(
             model_hash: model_hash.clone(),
             solver,
             dependencies: deps,
-            uncertainty: UncertaintyBudget {
-                expanded_uncertainty: None,
-                unit: "mm".into(),
-                coverage_factor_k: 2.0,
-                sources: vec!["Kein aktiver B-Rep-Koerper".into()],
-            },
+            uncertainty: UncertaintyBudget::from_model(
+                None,
+                "mm",
+                2.0,
+                vec!["Kein aktiver B-Rep-Koerper".into()],
+            ),
             assumptions,
             validation: ValidationLevel::IndependentlyBenchmarked,
             status: EvidenceStatus::NotVerified,
@@ -1883,15 +2474,15 @@ fn compute_wall_thickness_evidence(
         WallThicknessStatus::NotVerified => VerificationVerdict::NotVerified,
     };
     let status = verdict_to_status(verdict);
-    let uncertainty = UncertaintyBudget {
-        expanded_uncertainty: Some(wt.uncertainty_mm),
-        unit: "mm".into(),
-        coverage_factor_k: 2.0,
-        sources: vec![
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(wt.uncertainty_mm),
+        "mm",
+        2.0,
+        vec![
             "Measured curved-face chordal sag".into(),
             "OCCT BRepExtrema cylinder-ligament cross-check".into(),
         ],
-    };
+    );
     let metrics = BTreeMap::from([
         ("min_thickness_mm".into(), wt.min_thickness_mm),
         ("uncertainty_mm".into(), wt.uncertainty_mm),
@@ -1948,11 +2539,7 @@ fn compute_balancing_evidence(
         EvidenceId::new(NODE_MATERIAL),
         EvidenceId::new(NODE_KINEMATICS),
     ];
-    let solver = SolverIdentity {
-        name: "hainbuch-core::metrology::compute_balancing_report".into(),
-        engine_version: env!("CARGO_PKG_VERSION").into(),
-        method: "OCCT 3x3 inertia tensor + ISO 21940-11 2-plane static & couple balance".into(),
-    };
+    let solver = balancing_solver_identity();
     let assumptions = vec![ModelAssumption {
         id: "ASM-BAL-RIGID".into(),
         description: "Starrer Rotor nach ISO 21940-11 bei homogener Werkstoffdichte.".into(),
@@ -1965,12 +2552,12 @@ fn compute_balancing_evidence(
             model_hash: model_hash.clone(),
             solver,
             dependencies: deps,
-            uncertainty: UncertaintyBudget {
-                expanded_uncertainty: None,
-                unit: "mm/s".into(),
-                coverage_factor_k: 2.0,
-                sources: vec!["Kein aktiver B-Rep-Koerper".into()],
-            },
+            uncertainty: UncertaintyBudget::from_model(
+                None,
+                "mm/s",
+                2.0,
+                vec!["Kein aktiver B-Rep-Koerper".into()],
+            ),
             assumptions,
             validation: ValidationLevel::IndependentlyBenchmarked,
             status: EvidenceStatus::NotVerified,
@@ -2003,12 +2590,12 @@ fn compute_balancing_evidence(
     };
     let status = verdict_to_status(verdict);
     let g_unc_mm_s = (rep.numerical_uncertainty_um * 1e-3) * rep.omega_rad_s;
-    let uncertainty = UncertaintyBudget {
-        expanded_uncertainty: Some(g_unc_mm_s),
-        unit: "mm/s".into(),
-        coverage_factor_k: 2.0,
-        sources: vec!["OCCT volume/inertia integration numerical tolerance".into()],
-    };
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(g_unc_mm_s),
+        "mm/s",
+        2.0,
+        vec!["OCCT volume/inertia integration numerical tolerance".into()],
+    );
     let metrics = BTreeMap::from([
         ("mass_kg".into(), rep.mass_kg),
         ("dynamic_g_value_mm_s".into(), rep.dynamic_g_value_mm_s),
@@ -2074,12 +2661,7 @@ fn compute_rotordynamics_evidence(
         EvidenceId::new(NODE_MATERIAL),
         EvidenceId::new(NODE_KINEMATICS),
     ];
-    let solver = SolverIdentity {
-        name: "hainbuch-core::rotordynamics::compute_campbell_diagram".into(),
-        engine_version: env!("CARGO_PKG_VERSION").into(),
-        method: "4-DOF gyroscopic rigid-rotor eigenvalue quadratic + bidirectional crossing search"
-            .into(),
-    };
+    let solver = rotordynamics_solver_identity();
     let assumptions = vec![ModelAssumption {
         id: "ASM-ROTOR-4DOF".into(),
         description:
@@ -2094,12 +2676,12 @@ fn compute_rotordynamics_evidence(
             model_hash: model_hash.clone(),
             solver,
             dependencies: deps,
-            uncertainty: UncertaintyBudget {
-                expanded_uncertainty: None,
-                unit: "Hz".into(),
-                coverage_factor_k: 2.0,
-                sources: vec!["Kein aktiver B-Rep-Koerper".into()],
-            },
+            uncertainty: UncertaintyBudget::from_model(
+                None,
+                "Hz",
+                2.0,
+                vec!["Kein aktiver B-Rep-Koerper".into()],
+            ),
             assumptions,
             validation: ValidationLevel::IndependentlyBenchmarked,
             status: EvidenceStatus::NotVerified,
@@ -2138,12 +2720,12 @@ fn compute_rotordynamics_evidence(
         CampbellStatus::NotVerified => VerificationVerdict::NotVerified,
     };
     let status = verdict_to_status(verdict);
-    let uncertainty = UncertaintyBudget {
-        expanded_uncertainty: Some(cb.operating_point.mode1_backward_hz * 0.05),
-        unit: "Hz".into(),
-        coverage_factor_k: 2.0,
-        sources: vec!["Bearing stiffness uncertainty (+/-10% k -> ~5% f_n)".into()],
-    };
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(cb.operating_point.mode1_backward_hz * 0.05),
+        "Hz",
+        2.0,
+        vec!["Bearing stiffness uncertainty (+/-10% k -> ~5% f_n)".into()],
+    );
     let mut metrics = BTreeMap::from([
         ("rotor_mass_kg".into(), cb.rotor_mass_kg),
         ("mode1_bwd_hz".into(), cb.operating_point.mode1_backward_hz),
@@ -2208,13 +2790,7 @@ fn compute_clamping_evidence(
         EvidenceId::new(NODE_KINEMATICS),
         EvidenceId::new(NODE_CLAMPING_LOADS),
     ];
-    let solver = SolverIdentity {
-        name: "hainbuch-core::clamping::analyze_clamping_system".into(),
-        engine_version: env!("CARGO_PKG_VERSION").into(),
-        method:
-            "DIN 6386 wedge + centrifugal loss + Lamé thick-wall elasticity + operating envelope"
-                .into(),
-    };
+    let solver = clamping_solver_identity();
     let assumptions = vec![
         ModelAssumption {
             id: "ASM-CLAMP-FRIC".into(),
@@ -2290,12 +2866,12 @@ fn compute_clamping_evidence(
             let unc_force = (rep.operating_point.effective_radial_force_n
                 * (scenario.friction_uncertainty_pct / 100.0))
                 .abs();
-            let uncertainty = UncertaintyBudget {
-                expanded_uncertainty: Some(unc_force),
-                unit: "N".into(),
-                coverage_factor_k: 2.0,
-                sources: vec!["Wedge & workpiece friction variation".into()],
-            };
+            let uncertainty = UncertaintyBudget::from_model(
+                Some(unc_force),
+                "N",
+                2.0,
+                vec!["Wedge & workpiece friction variation".into()],
+            );
             let mut metrics = BTreeMap::from([
                 (
                     "radial_force_n".into(),
@@ -2370,12 +2946,7 @@ fn compute_clamping_evidence(
                 model_hash: model_hash.clone(),
                 solver,
                 dependencies: deps,
-                uncertainty: UncertaintyBudget {
-                    expanded_uncertainty: None,
-                    unit: "N".into(),
-                    coverage_factor_k: 2.0,
-                    sources: vec![e.clone()],
-                },
+                uncertainty: UncertaintyBudget::from_model(None, "N", 2.0, vec![e.clone()]),
                 assumptions,
                 validation: ValidationLevel::IndependentlyBenchmarked,
                 status: EvidenceStatus::SolverError,
@@ -2404,13 +2975,7 @@ fn compute_monte_carlo_evidence(
         EvidenceId::new(NODE_CLAMPING_LOADS),
         EvidenceId::new(NODE_REQUIREMENTS),
     ];
-    let solver = SolverIdentity {
-        name: "hainbuch-core::metrology::run_3d_tolerance_monte_carlo".into(),
-        engine_version: env!("CARGO_PKG_VERSION").into(),
-        method:
-            "Deterministic PRNG 3D TIR vector stack-up + Wilson/one-sided 95% CI + ISO 22514-2 Cpk"
-                .into(),
-    };
+    let solver = monte_carlo_solver_identity();
     let alpha = doc.material.thermal_expansion_per_k();
     let wp_od_mm = scenario.workpiece_od.0;
     let delta_t = scenario.delta_temp_k.0;
@@ -2451,15 +3016,15 @@ fn compute_monte_carlo_evidence(
         description: "Unabhaengige zentrierte Fertigungsverteilungen; 95%-Ausschuss-Obergrenze dokumentiert Nachweisgrenze bei N Stichproben.".into(),
         conservative: true,
     }];
-    let uncertainty = UncertaintyBudget {
-        expanded_uncertainty: Some(mc.reject_ppm_upper_95),
-        unit: "ppm (95% upper bound)".into(),
-        coverage_factor_k: 1.96,
-        sources: vec![format!(
+    let uncertainty = UncertaintyBudget::from_model(
+        Some(mc.reject_ppm_upper_95),
+        "ppm (95% upper bound)",
+        1.96,
+        vec![format!(
             "Finite Monte-Carlo sample size N={}",
             mc.sample_count
         )],
-    };
+    );
     let metrics = BTreeMap::from([
         ("p9973_tir_um".into(), mc.p9973_tir_um),
         ("cpk_quantile".into(), mc.cpk_quantile),

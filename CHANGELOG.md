@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v19.3.0] - 2026-12-24
+
+### Neu & Gehärtet in v19.3.0 — Akkreditierte Kalibrierzertifikate, GUM-Unsicherheitstrennung, OCCT-/Solver-Versionsbindung, Transaktionale TNP-Reparatur, STEP-Rekursionslimit, Headless-`f64`-Floating-Origin-Renderer & Reproduzierbare CAD-Benchmarks (`val27`, `bench55`, unverändert 36 MCP-Tools)
+- **P0 — Rückführbare Prüfstand-Kalibrierzertifikate & Akkreditierte Produktionsfreigabe** ([evidence.rs](crates/hainbuch-core/src/evidence.rs), [optimize.rs](crates/hainbuch-app/src/workspaces/optimize.rs)):
+  - Neue Datenstrukturen `PhysicalCalibrationCertificate` und `PhysicalMeasuredSample` sowie `EngineeringEvidenceGraph::record_calibrated_physical_validation()` und `ValidationPolicy::accredited_production_release()` (auch im Desktop-Optimize-Studio auswählbar).
+  - Prüft kalendarisch echte ISO-8601-Daten & Gültigkeit (`test_date_iso <= calibration_valid_until_iso`), strikte Einheitenkonsistenz zwischen Messstichproben und `uncertainty_unit`, Bessel-korrigierte Typ-A-Stichprobenstatistik + Typ-B-Geräteunsicherheit ($k = 2$, JCGM 100:2008) sowie `CALIBRATION_CERTIFICATE_MISSING` / `CALIBRATION_CERTIFICATE_INVALID`.
+- **P0 — Strikte Trennung Modell- vs. Messunsicherheit & GUM-RSS-Kombination** ([evidence.rs](crates/hainbuch-core/src/evidence.rs)):
+  - Erweitert `UncertaintyBudget` um unveränderliche `model_uncertainty`/`model_unit`/`model_sources` strikt getrennt von physischer `measurement_uncertainty`/`measurement_unit`/`measurement_sources`, berechnet bei einheitenkompatiblen Budgets exakt die kombinierte GUM-Unsicherheit `combined_rss_uncertainty = hypot(u_model, u_meas)` und ergänzt getrennte Policy-Grenzwerte `max_model_uncertainty` / `max_measurement_uncertainty`.
+- **P0 — Live-OCCT- & Solver-Versionsbindung** ([occt_bridge.h](crates/hainbuch-kernel/cpp/occt_bridge.h), [occt_bridge.cpp](crates/hainbuch-kernel/cpp/occt_bridge.cpp), [lib.rs](crates/hainbuch-kernel/src/lib.rs), [evidence.rs](crates/hainbuch-core/src/evidence.rs), [eval.rs](crates/hainbuch-core/src/eval.rs), [cache.rs](crates/hainbuch-core/src/cache.rs)):
+  - Stellt `hainbuch_kernel::occt_version()` (`OCC_VERSION_COMPLETE`, per `OnceLock` gecacht) über Rust/C++-FFI bereit und bindet Engine- + OCCT-Version in `SolverIdentity.kernel_version`, `EngineeringEvidenceGraph::refresh_incremental()` (inkl. zwingender Neuberechnung von `NODE_RELEASE_GATE` sobald ein Analyseknoten neu berechnet wurde), `RebuildCache`-Ketten-/Branch-Hashes und den SHA-256-`part_content_key` ein.
+- **P0 — Transaktionale & Eindeutige TNP-Referenzreparatur** ([document.rs](crates/hainbuch-core/src/document.rs), [command_engine.rs](crates/hainbuch-core/src/command_engine.rs), [property_manager.rs](crates/hainbuch-app/src/ui/property_manager.rs)):
+  - Führt `PartDocument::repair_broken_reference_strict()` und `DomainCommand::RepairTnpReference` mit `expected_doc_hash`-Revisionsbindung, Ablehnung von `0`- & doppelten IDs, Upstream-`ExactOne`-Bijektionsprüfung auf dem Pre-Feature-B-Rep & `TnpRegistry`, atomarer `FaceSignature`/`EdgeSignature`- + persistenter TNP-Schlüsselbindung und verpflichtendem `StagedCacheCommit`-Rollback (auch bei `auto_rollback_on_error: false`) ein.
+  - Verdrahtet den Desktop-TNP-Reparatur-Assistenten über die reine Lese-Zuordnung `map_selection_to_pre_fid()` (mit Abstands-/Eindeutigkeitsschranke) vollständig auf `ctrl.apply_domain_command(&DomainCommand::RepairTnpReference)` inkl. nicht-mutierender Dry-Run-Vorschau.
+- **P1 — STEP-Einheiten-Rekursionslimit, Headless-`f64`-Floating-Origin-Renderer & Performance-Benchmark-Suite** ([step_validation.rs](crates/hainbuch-core/src/step_validation.rs), [render.rs](crates/hainbuch-agent/src/render.rs), [independent_validation_lab.rs](crates/hainbuch-core/tests/independent_validation_lab.rs), [engineering_benchmarks.rs](crates/hainbuch-core/tests/engineering_benchmarks.rs), [build-windows.yml](.github/workflows/build-windows.yml)):
+  - Begrenzt STEP-CAx-IF-Einheitenketten fail-closed auf `MAX_STEP_UNIT_RECURSION_DEPTH = 64` (verhindert Stack-Overflows bei pathologischen azyklischen Ketten).
+  - Rüstet `render_pane_geometry()` in `hainbuch-agent/src/render.rs` auf kamerarelative `f64`-Floating-Origin-Projektion für jitterfreies Headless-Rendering bei `100.000+ mm` Weltkoordinaten auf.
+  - Ergänzt `val27_v19_3_calibration_gum_tnp_transaction_step_depth_and_version_binding` und `bench55_v19_3_industrial_validation_tnp_transaction_and_perf_report` (im Release-Gate verdrahtet) inkl. reproduzierbarem 7-Subsystem-CAD-Performance-Report.
+
+---
+
 ## [v19.2.1] - 2026-12-24
 
 ### Behoben & Gehärtet in v19.2.1 — Evidence-HMAC-/Stale-Geometry-/History-Härtung, CommandEngine-/STEP-/Job-Fail-Closed-Schranken, deterministisches Gmsh/CalculiX & ToleranceScan-Sicherheit sowie Floating-Origin-Kamera-Präzision (`val26`, `bench54`, unverändert 36 MCP-Tools)

@@ -2387,6 +2387,30 @@ impl PartDocument {
         replacement_face_ids: &[u32],
         replacement_edge_ids: &[u32],
     ) -> Result<String, String> {
+        {
+            let mut seen_f = HashSet::new();
+            for &id in replacement_face_ids {
+                if id == 0 {
+                    return Err("Ungueltige Ersatz-Flaechen-ID #0 abgelehnt".into());
+                }
+                if !seen_f.insert(id) {
+                    return Err(format!(
+                        "Doppelte Ersatz-Flaechen-ID #{id} abgelehnt (eindeutige Auswahl erforderlich)"
+                    ));
+                }
+            }
+            let mut seen_e = HashSet::new();
+            for &id in replacement_edge_ids {
+                if id == 0 {
+                    return Err("Ungueltige Ersatz-Kanten-ID #0 abgelehnt".into());
+                }
+                if !seen_e.insert(id) {
+                    return Err(format!(
+                        "Doppelte Ersatz-Kanten-ID #{id} abgelehnt (eindeutige Auswahl erforderlich)"
+                    ));
+                }
+            }
+        }
         let Some(node) = self.features.iter_mut().find(|f| f.id == feature_id) else {
             return Err(format!("Feature #{feature_id} nicht gefunden"));
         };
@@ -2566,6 +2590,398 @@ impl PartDocument {
             replacement_face_ids.len(),
             replacement_edge_ids.len()
         ))
+    }
+
+    /// Strict transactional TNP reference repair used by
+    /// [`crate::command_engine::DomainCommand::RepairTnpReference`].
+    ///
+    /// Guarantees:
+    /// 1. Rejects zero (`0`), duplicate, missing, or count-mismatched replacement IDs.
+    /// 2. Rebuilds the exact upstream pre-`feature_id` solid (`rollback_count = Some(idx)`).
+    /// 3. Verifies EVERY replacement face/edge ID exists unambiguously (`ExactOne` 1-to-1 bijection)
+    ///    in BOTH `pre_out.mesh` AND `pre_out.tnp_registry`.
+    /// 4. Atomically binds exact upstream [`FaceSignature`]/[`EdgeSignature`] AND persistent
+    ///    [`crate::tnp::TnpFaceKey`]/[`crate::tnp::TnpEdgeKey`] descriptors (returning bound key labels).
+    pub fn repair_broken_reference_strict(
+        &mut self,
+        feature_id: FeatureId,
+        replacement_face_ids: &[u32],
+        replacement_edge_ids: &[u32],
+        deflection_mm: f64,
+    ) -> Result<(String, Vec<String>), String> {
+        if !deflection_mm.is_finite() || deflection_mm <= 0.0 {
+            return Err("deflection_mm muss endlich und > 0 sein".into());
+        }
+        let mut seen_f = HashSet::new();
+        for &id in replacement_face_ids {
+            if id == 0 {
+                return Err("Ungueltige Ersatz-Flaechen-ID #0 abgelehnt".into());
+            }
+            if !seen_f.insert(id) {
+                return Err(format!(
+                    "Doppelte Ersatz-Flaechen-ID #{id} abgelehnt (eindeutige Auswahl erforderlich)"
+                ));
+            }
+        }
+        let mut seen_e = HashSet::new();
+        for &id in replacement_edge_ids {
+            if id == 0 {
+                return Err("Ungueltige Ersatz-Kanten-ID #0 abgelehnt".into());
+            }
+            if !seen_e.insert(id) {
+                return Err(format!(
+                    "Doppelte Ersatz-Kanten-ID #{id} abgelehnt (eindeutige Auswahl erforderlich)"
+                ));
+            }
+        }
+        let Some(idx_of_fid) = self.features.iter().position(|f| f.id == feature_id) else {
+            return Err(format!("Feature #{feature_id} nicht gefunden"));
+        };
+        if self.features[idx_of_fid].suppressed {
+            return Err(format!(
+                "TNP-Reparatur abgelehnt: Feature #{feature_id} ist unterdrueckt"
+            ));
+        }
+        if self.rollback_count.is_some_and(|rc| idx_of_fid >= rc) {
+            return Err(format!(
+                "TNP-Reparatur abgelehnt: Feature #{feature_id} liegt hinter der Rollback-Leiste"
+            ));
+        }
+
+        let mut pre_doc = self.clone();
+        pre_doc.rollback_count = Some(idx_of_fid);
+        let pre_out = pre_doc.rebuild(deflection_mm);
+        if pre_out.solid.is_none() {
+            return Err(format!(
+                "TNP-Reparatur abgelehnt: Kein gueltiger Upstream-B-Rep-Koerper vor Feature #{feature_id} vorhanden"
+            ));
+        }
+
+        let verify_upstream_face = |fid: u32| -> Result<(FaceSignature, String), String> {
+            let Some(mf) = pre_out.mesh.faces.iter().find(|f| f.id == fid) else {
+                return Err(format!(
+                    "Ersatz-Flaeche #{fid} existiert nicht im Upstream-Koerper vor Feature #{feature_id}"
+                ));
+            };
+            let Some(key) = pre_out.tnp_registry.face_id_to_key.get(&fid) else {
+                return Err(format!(
+                    "Ersatz-Flaeche #{fid} besitzt keinen persistenten TNP-Schluessel im Upstream-Koerper"
+                ));
+            };
+            let exact_one = pre_out
+                .tnp_registry
+                .key_to_face_ids
+                .get(key)
+                .is_some_and(|ids| ids.len() == 1 && ids[0] == fid);
+            if !exact_one {
+                return Err(format!(
+                    "Ersatz-Flaeche #{fid} ist im Upstream-TNP-Register mehrdeutig (kein ExactOne-Schluessel)"
+                ));
+            }
+            let key_lbl = format!(
+                "F:{}:{:?}:{}:{}",
+                key.feature_id, key.role, key.local_index, key.split_index
+            );
+            Ok((FaceSignature::from(mf), key_lbl))
+        };
+
+        let verify_upstream_edge = |eid: u32| -> Result<(EdgeSignature, String), String> {
+            let Some(me) = pre_out.mesh.edges.iter().find(|e| e.id == eid) else {
+                return Err(format!(
+                    "Ersatz-Kante #{eid} existiert nicht im Upstream-Koerper vor Feature #{feature_id}"
+                ));
+            };
+            let Some(key) = pre_out.tnp_registry.edge_id_to_key.get(&eid) else {
+                return Err(format!(
+                    "Ersatz-Kante #{eid} besitzt keinen persistenten TNP-Schluessel im Upstream-Koerper"
+                ));
+            };
+            let exact_one = pre_out
+                .tnp_registry
+                .key_to_edge_ids
+                .get(key)
+                .is_some_and(|ids| ids.len() == 1 && ids[0] == eid);
+            if !exact_one {
+                return Err(format!(
+                    "Ersatz-Kante #{eid} ist im Upstream-TNP-Register mehrdeutig (kein ExactOne-Schluessel)"
+                ));
+            }
+            let key_lbl = format!(
+                "E:({}:{:?}:{}:{})-({}:{:?}:{}:{}):{}",
+                key.face_a.feature_id,
+                key.face_a.role,
+                key.face_a.local_index,
+                key.face_a.split_index,
+                key.face_b.feature_id,
+                key.face_b.role,
+                key.face_b.local_index,
+                key.face_b.split_index,
+                key.intersection_index
+            );
+            Ok((EdgeSignature::from(me), key_lbl))
+        };
+
+        let mut bound_key_labels: Vec<String> = Vec::new();
+        let mut expected_face_keys = 0usize;
+        let mut expected_edge_keys = 0usize;
+        let label = self.features[idx_of_fid].name.clone();
+
+        match &mut self.features[idx_of_fid].kind {
+            FeatureKind::Fillet {
+                edge_ids,
+                edge_signatures,
+                ..
+            }
+            | FeatureKind::Chamfer {
+                edge_ids,
+                edge_signatures,
+                ..
+            }
+            | FeatureKind::AsymmetricChamfer {
+                edge_ids,
+                edge_signatures,
+                ..
+            } => {
+                if replacement_edge_ids.is_empty() {
+                    return Err(
+                        "Bitte mindestens 1 Ersatz-Kante im Upstream-Koerper waehlen".into(),
+                    );
+                }
+                let mut sigs = Vec::with_capacity(replacement_edge_ids.len());
+                for &eid in replacement_edge_ids {
+                    let (sig, klbl) = verify_upstream_edge(eid)?;
+                    sigs.push(sig);
+                    bound_key_labels.push(klbl);
+                }
+                *edge_ids = replacement_edge_ids.to_vec();
+                *edge_signatures = sigs;
+                expected_edge_keys = replacement_edge_ids.len();
+            }
+            FeatureKind::Shell {
+                remove_face_ids,
+                face_signatures,
+                ..
+            } => {
+                if replacement_face_ids.is_empty() {
+                    return Err(
+                        "Bitte mindestens 1 Ersatz-Oeffnungsflaeche im Upstream-Koerper waehlen"
+                            .into(),
+                    );
+                }
+                let mut sigs = Vec::with_capacity(replacement_face_ids.len());
+                for &fid in replacement_face_ids {
+                    let (sig, klbl) = verify_upstream_face(fid)?;
+                    sigs.push(sig);
+                    bound_key_labels.push(klbl);
+                }
+                *remove_face_ids = replacement_face_ids.to_vec();
+                *face_signatures = sigs;
+                expected_face_keys = replacement_face_ids.len();
+            }
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            } => {
+                if replacement_face_ids.is_empty() {
+                    return Err(
+                        "Bitte mindestens 1 Ersatz-Flaeche im Upstream-Koerper waehlen".into(),
+                    );
+                }
+                let mut sigs = Vec::with_capacity(replacement_face_ids.len());
+                for &fid in replacement_face_ids {
+                    let (sig, klbl) = verify_upstream_face(fid)?;
+                    sigs.push(sig);
+                    bound_key_labels.push(klbl);
+                }
+                *face_ids = replacement_face_ids.to_vec();
+                *face_signatures = sigs;
+                expected_face_keys = replacement_face_ids.len();
+            }
+            FeatureKind::SketchOnFace {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if replacement_face_ids.len() != 1 {
+                    return Err(
+                        "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer SketchOnFace waehlen".into(),
+                    );
+                }
+                let fid = replacement_face_ids[0];
+                let (sig, klbl) = verify_upstream_face(fid)?;
+                *face_id = fid;
+                *face_signature = sig;
+                bound_key_labels.push(klbl);
+                expected_face_keys = 1;
+            }
+            FeatureKind::TextEngrave {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if replacement_face_ids.len() != 1 {
+                    return Err(
+                        "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer TextEngrave waehlen".into(),
+                    );
+                }
+                let fid = replacement_face_ids[0];
+                let (sig, klbl) = verify_upstream_face(fid)?;
+                *face_id = Some(fid);
+                *face_signature = Some(sig);
+                bound_key_labels.push(klbl);
+                expected_face_keys = 1;
+            }
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id, ..
+            } => {
+                if replacement_face_ids.len() != 1 {
+                    return Err(
+                        "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer BoundaryPatchG2 waehlen"
+                            .into(),
+                    );
+                }
+                let fid = replacement_face_ids[0];
+                let (_, klbl) = verify_upstream_face(fid)?;
+                *support_face_id = Some(fid);
+                bound_key_labels.push(klbl);
+                expected_face_keys = 1;
+            }
+            FeatureKind::RefPlane {
+                definition: Some(def),
+                ..
+            } => match def {
+                RefPlaneDef::ParallelToFace {
+                    face_id,
+                    face_signature,
+                    ..
+                }
+                | RefPlaneDef::TangentToCylinder {
+                    face_id,
+                    face_signature,
+                    ..
+                } => {
+                    if replacement_face_ids.len() != 1 {
+                        return Err(
+                            "Bitte exakt 1 eindeutige Ersatz-Flaeche fuer Bezugsebene waehlen"
+                                .into(),
+                        );
+                    }
+                    let fid = replacement_face_ids[0];
+                    let (sig, klbl) = verify_upstream_face(fid)?;
+                    *face_id = fid;
+                    *face_signature = sig;
+                    bound_key_labels.push(klbl);
+                    expected_face_keys = 1;
+                }
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id,
+                    face1_signature,
+                    face2_id,
+                    face2_signature,
+                } => {
+                    if replacement_face_ids.len() != 2 {
+                        return Err(
+                            "Bitte exakt 2 eindeutige Ersatz-Flaechen fuer Mittelebene waehlen"
+                                .into(),
+                        );
+                    }
+                    let (sig1, klbl1) = verify_upstream_face(replacement_face_ids[0])?;
+                    let (sig2, klbl2) = verify_upstream_face(replacement_face_ids[1])?;
+                    *face1_id = replacement_face_ids[0];
+                    *face2_id = replacement_face_ids[1];
+                    *face1_signature = sig1;
+                    *face2_signature = sig2;
+                    bound_key_labels.push(klbl1);
+                    bound_key_labels.push(klbl2);
+                    expected_face_keys = 2;
+                }
+                _ => {
+                    return Err(format!(
+                        "Bezugsebene '{}' besitzt keine reparierbare Flaechenreferenz",
+                        label
+                    ));
+                }
+            },
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Knurl {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Groove {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if replacement_face_ids.len() != 1 {
+                    return Err("Bitte exakt 1 eindeutige Ersatz-Flaeche waehlen".into());
+                }
+                let fid = replacement_face_ids[0];
+                let (sig, klbl) = verify_upstream_face(fid)?;
+                *face_id = fid;
+                *face_signature = Some(sig);
+                bound_key_labels.push(klbl);
+                expected_face_keys = 1;
+            }
+            _ => {
+                return Err(format!(
+                    "Feature '{}' besitzt keine reparierbare Flaechen-/Kantenreferenz",
+                    label
+                ));
+            }
+        }
+
+        self.tnp_face_refs.remove(&feature_id);
+        self.tnp_edge_refs.remove(&feature_id);
+        self.auto_bind_tnp_for_feature(feature_id, &pre_out.tnp_registry);
+
+        let bound_faces_actual = self.tnp_face_refs.get(&feature_id).map_or(0, |v| v.len());
+        let bound_edges_actual = self.tnp_edge_refs.get(&feature_id).map_or(0, |v| v.len());
+        if expected_face_keys > 0 && bound_faces_actual < expected_face_keys {
+            return Err(format!(
+                "TNP-Bindung unvollstaendig fuer '{}': {bound_faces_actual}/{expected_face_keys} Flaechen-Schluessel gebunden",
+                label
+            ));
+        }
+        if expected_edge_keys > 0 && bound_edges_actual < expected_edge_keys {
+            return Err(format!(
+                "TNP-Bindung unvollstaendig fuer '{}': {bound_edges_actual}/{expected_edge_keys} Kanten-Schluessel gebunden",
+                label
+            ));
+        }
+
+        let summary = format!(
+            "TNP-Referenz fuer '{}' strikt & eindeutig neu gebunden ({} Flaechen, {} Kanten, {} TNP-Schluessel)",
+            label,
+            expected_face_keys,
+            expected_edge_keys,
+            bound_key_labels.len()
+        );
+        Ok((summary, bound_key_labels))
     }
 
     pub fn rebuild(&self, linear_deflection: f64) -> RebuildOutput {

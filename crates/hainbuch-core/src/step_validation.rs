@@ -528,6 +528,11 @@ fn resolve_conversion_based_unit_scale(
 
     let args = split_p21_args(raw);
     if let Some(mwu_id) = args.get(1).and_then(|a| parse_p21_ref(a)) {
+        if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+            return Err(format!(
+                "STEP-Einheiten-Rekursionstiefe ueberschritten (max {MAX_STEP_UNIT_RECURSION_DEPTH}) bei MEASURE_WITH_UNIT #{mwu_id}"
+            ));
+        }
         if !visited.insert(mwu_id) {
             return Err(format!(
                 "Zyklische STEP-Einheitenreferenz bei MEASURE_WITH_UNIT #{mwu_id}"
@@ -615,14 +620,24 @@ fn is_non_length_unit_entity(text_up: &str) -> bool {
         || text_up.contains(".CUBIC_METRE.")
 }
 
+/// Hard upper bound on STEP Part-21 unit reference chain nesting to guarantee O(1) stack usage
+/// and fail-closed rejection on pathological acyclic `CONVERSION_BASED_UNIT` / `DERIVED_UNIT` chains.
+pub const MAX_STEP_UNIT_RECURSION_DEPTH: usize = 64;
+
 /// Resolves length unit factor (in mm per file unit) from a STEP unit or representation context
-/// with explicit cycle detection (`visited`) and fail-closed rejection of unknown/missing units
-/// (NEVER silently substitutes `1.0` mm on cyclic or unrecognized STEP units).
+/// with explicit cycle detection (`visited`), bounded recursion depth
+/// ([`MAX_STEP_UNIT_RECURSION_DEPTH`]), and fail-closed rejection of unknown/missing units
+/// (NEVER silently substitutes `1.0` mm on cyclic, overly deep, or unrecognized STEP units).
 fn resolve_length_scale_mm_checked(
     entities: &BTreeMap<u64, P21Entity>,
     ctx_or_unit_id: u64,
     visited: &mut BTreeSet<u64>,
 ) -> Result<f64, String> {
+    if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+        return Err(format!(
+            "STEP-Einheiten-Rekursionstiefe ueberschritten (max {MAX_STEP_UNIT_RECURSION_DEPTH}) bei #{ctx_or_unit_id}"
+        ));
+    }
     if !visited.insert(ctx_or_unit_id) {
         return Err(format!(
             "Zyklische STEP-Einheitenreferenz erkannt bei #{ctx_or_unit_id}"
@@ -668,7 +683,7 @@ fn resolve_length_scale_mm_checked(
                             Some(format!("Ungueltiger Laengenfaktor in STEP-Einheit #{uid}"));
                     }
                     Err(e) => {
-                        if e.contains("Zyklische") {
+                        if e.contains("Zyklische") || e.contains("Rekursionstiefe") {
                             return Err(e);
                         }
                         last_err = Some(e);
@@ -691,13 +706,19 @@ fn resolve_length_scale_mm_checked(
 }
 
 /// Resolves an explicit unit scale (length_mm, area_mm2, vol_mm3) attached to a
-/// `MEASURE_REPRESENTATION_ITEM` with strict cycle detection and zero silent fallback to mm.
+/// `MEASURE_REPRESENTATION_ITEM` with strict cycle detection, bounded recursion depth,
+/// and zero silent fallback to mm.
 fn resolve_measure_unit_scale_checked(
     entities: &BTreeMap<u64, P21Entity>,
     unit_ref_id: u64,
     power: i32,
     visited: &mut BTreeSet<u64>,
 ) -> Result<f64, String> {
+    if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+        return Err(format!(
+            "STEP-Masseinheiten-Rekursionstiefe ueberschritten (max {MAX_STEP_UNIT_RECURSION_DEPTH}) bei #{unit_ref_id}"
+        ));
+    }
     if !visited.insert(unit_ref_id) {
         return Err(format!(
             "Zyklische STEP-Masseinheitenreferenz erkannt bei #{unit_ref_id}"
@@ -769,6 +790,11 @@ fn resolve_measure_unit_scale_checked(
             let mut total_scale = 1.0_f64;
             let mut total_exp = 0_i32;
             for elem_id in elem_ids {
+                if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH {
+                    return Err(format!(
+                        "STEP-DERIVED_UNIT-Rekursionstiefe ueberschritten (max {MAX_STEP_UNIT_RECURSION_DEPTH}) bei #{elem_id}"
+                    ));
+                }
                 if !visited.insert(elem_id) {
                     return Err(format!(
                         "Zyklische STEP-DERIVED_UNIT_ELEMENT-Referenz bei #{elem_id}"

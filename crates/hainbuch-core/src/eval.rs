@@ -948,6 +948,8 @@ pub(crate) fn compute_feature_chain_hash(
         serde_json::to_vec(&(feat.id, feat.suppressed, &feat.kind, tnp_faces, tnp_edges)).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     CACHE_FORMAT.hash(&mut hasher);
+    env!("CARGO_PKG_VERSION").hash(&mut hasher);
+    hainbuch_kernel::occt_version().hash(&mut hasher);
     prev_hash.hash(&mut hasher);
     is_blocked.hash(&mut hasher);
     bytes.hash(&mut hasher);
@@ -1023,6 +1025,8 @@ pub(crate) fn compute_dag_branch_hashes(
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         CACHE_FORMAT.hash(&mut hasher);
+        env!("CARGO_PKG_VERSION").hash(&mut hasher);
+        hainbuch_kernel::occt_version().hash(&mut hasher);
         0xD46B_A4C4_u64.hash(&mut hasher);
         parent_h.hash(&mut hasher);
         bytes.hash(&mut hasher);

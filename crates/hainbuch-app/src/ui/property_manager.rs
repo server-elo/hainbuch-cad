@@ -840,35 +840,128 @@ pub fn draw_property_manager_contents(
                     }
                     let can_repair = !selection.selected_faces.is_empty()
                         || !selection.selected_edges.is_empty();
-                    if ui
-                        .add_enabled(
-                            can_repair,
-                            egui::Button::new("3D-Auswahl uebernehmen & TNP reparieren"),
-                        )
-                        .on_disabled_hover_text(
-                            "Bitte Ersatz-Flaeche(n) oder Ersatz-Kante(n) im 3D-Viewport anklicken",
-                        )
-                        .clicked()
-                    {
-                        match ctrl.doc.repair_broken_reference(
-                            fid,
-                            &selection.selected_faces,
-                            &selection.selected_edges,
-                        ) {
-                            Ok(summary) => {
-                                rebind_feature_topo_refs_pre_fid(&mut ctrl.doc, fid, &mesh_arc);
-                                mutated = true;
-                                action = PropertyAction::Toast(format!(
-                                    "TNP-Referenz repariert (#{fid}): {summary}"
-                                ));
-                            }
-                            Err(err) => {
-                                action = PropertyAction::Toast(format!(
-                                    "TNP-Reparatur fehlgeschlagen: {err}"
-                                ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                can_repair,
+                                egui::Button::new("3D-Auswahl uebernehmen & TNP reparieren"),
+                            )
+                            .on_disabled_hover_text(
+                                "Bitte Ersatz-Flaeche(n) oder Ersatz-Kante(n) im 3D-Viewport anklicken",
+                            )
+                            .clicked()
+                        {
+                            let defl = ctrl.mesh_quality_preset.deflection_mm();
+                            match map_selection_to_pre_fid(
+                                &ctrl.doc,
+                                fid,
+                                &mesh_arc,
+                                &selection.selected_faces,
+                                &selection.selected_edges,
+                                defl,
+                            ) {
+                                Ok((mapped_faces, mapped_edges)) => {
+                                    let tnp_cmd =
+                                        hainbuch_core::command_engine::DomainCommand::RepairTnpReference {
+                                            feature_id: fid,
+                                            replacement_face_ids: mapped_faces,
+                                            replacement_edge_ids: mapped_edges,
+                                            expected_doc_hash: Some(
+                                                hainbuch_core::evidence::ContentHash::from_json(
+                                                    &ctrl.doc,
+                                                ),
+                                            ),
+                                        };
+                                    let apply_opts =
+                                        hainbuch_core::command_engine::CommandExecutionOptions {
+                                            deflection_mm: defl,
+                                            ..Default::default()
+                                        };
+                                    match ctrl.apply_domain_command(&tnp_cmd, &apply_opts) {
+                                        Ok(receipt) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "TNP-Referenz transaktional verifiziert & repariert (#{fid}): {}",
+                                                receipt.command_summary
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "TNP-Reparatur abgelehnt (Rollback): {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    action = PropertyAction::Toast(format!(
+                                        "TNP-Zuordnung fehlgeschlagen: {err}"
+                                    ));
+                                }
                             }
                         }
-                    }
+                        if ui
+                            .add_enabled(
+                                can_repair,
+                                egui::Button::new(RichText::new("Vorschau (Dry-Run)").small()),
+                            )
+                            .on_hover_text(
+                                "Prueft die TNP-Neubindung im Upstream-Koerper ohne das Bauteil zu aendern",
+                            )
+                            .on_disabled_hover_text(
+                                "Bitte Ersatz-Flaeche(n) oder Ersatz-Kante(n) im 3D-Viewport anklicken",
+                            )
+                            .clicked()
+                        {
+                            let defl = ctrl.mesh_quality_preset.deflection_mm();
+                            match map_selection_to_pre_fid(
+                                &ctrl.doc,
+                                fid,
+                                &mesh_arc,
+                                &selection.selected_faces,
+                                &selection.selected_edges,
+                                defl,
+                            ) {
+                                Ok((mapped_faces, mapped_edges)) => {
+                                    let tnp_cmd =
+                                        hainbuch_core::command_engine::DomainCommand::RepairTnpReference {
+                                            feature_id: fid,
+                                            replacement_face_ids: mapped_faces,
+                                            replacement_edge_ids: mapped_edges,
+                                            expected_doc_hash: Some(
+                                                hainbuch_core::evidence::ContentHash::from_json(
+                                                    &ctrl.doc,
+                                                ),
+                                            ),
+                                        };
+                                    let dry_opts =
+                                        hainbuch_core::command_engine::CommandExecutionOptions {
+                                            dry_run: true,
+                                            deflection_mm: defl,
+                                            ..Default::default()
+                                        };
+                                    match ctrl.apply_domain_command(&tnp_cmd, &dry_opts) {
+                                        Ok(receipt) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "TNP Dry-Run ({} Fehler / {} Warnungen): {}",
+                                                receipt.error_count,
+                                                receipt.warning_count,
+                                                receipt.command_summary
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            action = PropertyAction::Toast(format!(
+                                                "TNP Dry-Run abgelehnt: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    action = PropertyAction::Toast(format!(
+                                        "TNP-Zuordnung fehlgeschlagen: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    });
                 });
             ui.add_space(4.0);
         }
@@ -4658,6 +4751,164 @@ fn draw_edge_selection_box(
 /// to map 3D viewport face/edge IDs (from `current_mesh`) onto exact pre-`fid` topological IDs
 /// and `FaceSignature`/`EdgeSignature`s, then calls `auto_bind_tnp_for_feature(fid, &pre_out.tnp_registry)`
 /// so edited features retain full OCCT `BRepTools_History` TNP resilience!
+/// Pure, read-only mapping of 3D viewport selection IDs (from `current_mesh`) into unambiguous
+/// pre-`fid` upstream B-Rep face/edge IDs for transactional `DomainCommand::RepairTnpReference`.
+/// Rejects unmapped or duplicate upstream entities instead of silently falling back to stale IDs.
+pub fn map_selection_to_pre_fid(
+    doc: &hainbuch_core::PartDocument,
+    fid: FeatureId,
+    current_mesh: &RenderMesh,
+    selected_faces: &[u32],
+    selected_edges: &[u32],
+    deflection_mm: f64,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let Some(idx_of_fid) = doc.features.iter().position(|f| f.id == fid) else {
+        return Err(format!("Feature #{fid} nicht gefunden"));
+    };
+    let mut pre_doc = doc.clone();
+    pre_doc.rollback_count = Some(idx_of_fid);
+    let pre_out = pre_doc.rebuild(deflection_mm);
+    if pre_out.solid.is_none() {
+        return Err(format!(
+            "Kein gueltiger Upstream-B-Rep-Koerper vor Feature #{fid} vorhanden"
+        ));
+    }
+
+    let dist3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
+        let dx = (a[0] - b[0]) as f64;
+        let dy = (a[1] - b[1]) as f64;
+        let dz = (a[2] - b[2]) as f64;
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let dot3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
+        (a[0] as f64) * (b[0] as f64)
+            + (a[1] as f64) * (b[1] as f64)
+            + (a[2] as f64) * (b[2] as f64)
+    };
+
+    let mut mapped_faces = Vec::with_capacity(selected_faces.len());
+    for &cur_fid in selected_faces {
+        if cur_fid == 0 {
+            return Err("Ungueltige Flaechen-ID #0 in 3D-Auswahl".into());
+        }
+        let mut resolved = crate::viewport::section_view::map_section_face_to_base(
+            current_mesh,
+            &pre_out.mesh,
+            &[],
+            cur_fid,
+            None,
+        );
+        if resolved.is_none() {
+            if let Some(cf) = current_mesh.faces.iter().find(|f| f.id == cur_fid) {
+                let mut best: Option<(f64, u32)> = None;
+                let mut second_best = f64::INFINITY;
+                for pf in &pre_out.mesh.faces {
+                    if pf.surface_type != cf.surface_type
+                        || pf.is_planar != cf.is_planar
+                        || pf.is_cylindrical != cf.is_cylindrical
+                    {
+                        continue;
+                    }
+                    if cf.is_cylindrical && pf.is_internal != cf.is_internal {
+                        continue;
+                    }
+                    let ndot = dot3(pf.normal, cf.normal);
+                    if cf.is_planar && ndot < 0.90 {
+                        continue;
+                    }
+                    if cf.is_cylindrical && ndot.abs() < 0.90 {
+                        continue;
+                    }
+                    let score =
+                        dist3(pf.centroid, cf.centroid) + 0.5 * (pf.radius_mm - cf.radius_mm).abs();
+                    if best.map(|b| score < b.0).unwrap_or(true) {
+                        if let Some((prev_s, _)) = best {
+                            second_best = second_best.min(prev_s);
+                        }
+                        best = Some((score, pf.id));
+                    } else {
+                        second_best = second_best.min(score);
+                    }
+                }
+                if let Some((s, id)) = best {
+                    if s <= 5.0 && (second_best - s) > 1e-3 {
+                        resolved = Some(id);
+                    }
+                }
+            }
+        }
+        let Some(pfid) = resolved else {
+            return Err(format!(
+                "Gewaehlte Flaeche #{cur_fid} existiert im Upstream-Koerper vor Feature #{fid} nicht eindeutig"
+            ));
+        };
+        if mapped_faces.contains(&pfid) {
+            return Err(format!(
+                "Mehrdeutige 3D-Auswahl: mehrere gewaehlte Flaechen verweisen auf dieselbe Upstream-Flaeche #{pfid}"
+            ));
+        }
+        mapped_faces.push(pfid);
+    }
+
+    let empty_fmap = std::collections::HashMap::new();
+    let mut mapped_edges = Vec::with_capacity(selected_edges.len());
+    for &cur_eid in selected_edges {
+        if cur_eid == 0 {
+            return Err("Ungueltige Kanten-ID #0 in 3D-Auswahl".into());
+        }
+        let mut resolved = crate::viewport::section_view::map_section_edge_to_base(
+            current_mesh,
+            &pre_out.mesh,
+            &[],
+            &empty_fmap,
+            cur_eid,
+            None,
+        );
+        if resolved.is_none() {
+            if let Some(ce) = current_mesh.edges.iter().find(|e| e.id == cur_eid) {
+                let mut best: Option<(f64, u32)> = None;
+                let mut second_best = f64::INFINITY;
+                for pe in &pre_out.mesh.edges {
+                    if pe.curve_type != ce.curve_type && pe.is_circular != ce.is_circular {
+                        continue;
+                    }
+                    let score = dist3(pe.midpoint, ce.midpoint)
+                        + 0.2 * (pe.length_mm - ce.length_mm).abs()
+                        + 0.5 * (pe.radius_mm - ce.radius_mm).abs();
+                    if best.map(|b| score < b.0).unwrap_or(true) {
+                        if let Some((prev_s, _)) = best {
+                            second_best = second_best.min(prev_s);
+                        }
+                        best = Some((score, pe.id));
+                    } else {
+                        second_best = second_best.min(score);
+                    }
+                }
+                if let Some((s, id)) = best {
+                    if s <= 5.0 && (second_best - s) > 1e-3 {
+                        resolved = Some(id);
+                    }
+                }
+            }
+        }
+        let Some(peid) = resolved else {
+            return Err(format!(
+                "Gewaehlte Kante #{cur_eid} existiert im Upstream-Koerper vor Feature #{fid} nicht eindeutig"
+            ));
+        };
+        if mapped_edges.contains(&peid) {
+            return Err(format!(
+                "Mehrdeutige 3D-Auswahl: mehrere gewaehlte Kanten verweisen auf dieselbe Upstream-Kante #{peid}"
+            ));
+        }
+        mapped_edges.push(peid);
+    }
+
+    Ok((mapped_faces, mapped_edges))
+}
+
+/// Maps newly picked face/edge IDs on `fid` from `current_mesh` back to the pre-`fid` upstream solid,
+/// computes matching geometric signatures, and binds persistent TNP keys.
 pub fn rebind_feature_topo_refs_pre_fid(
     doc: &mut hainbuch_core::PartDocument,
     fid: FeatureId,

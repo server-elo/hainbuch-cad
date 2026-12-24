@@ -13221,4 +13221,8 @@ void reset_occt_mutex_profile() {
     g_occt_mutex_max_wait_ns.store(0, std::memory_order_relaxed);
 }
 
+rust::String occt_version_string() {
+    return rust::String(OCC_VERSION_COMPLETE);
+}
+
 } // namespace hainbuch

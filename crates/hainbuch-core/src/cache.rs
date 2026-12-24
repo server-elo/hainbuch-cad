@@ -852,7 +852,11 @@ pub fn part_content_key(doc: &PartDocument, deflection_mm: f64) -> String {
     } else {
         "-inf".to_string()
     };
-    payload.push_str(&format!("|defl:{defl_bits}"));
+    payload.push_str(&format!(
+        "|defl:{defl_bits}|eng:{}|occt:{}",
+        env!("CARGO_PKG_VERSION"),
+        hainbuch_kernel::occt_version()
+    ));
     for f in &doc.features {
         if let crate::FeatureKind::ImportedStep { path } = &f.kind {
             if let Ok(meta) = std::fs::metadata(path) {

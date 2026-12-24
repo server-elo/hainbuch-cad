@@ -673,23 +673,66 @@ fn render_pane_geometry(
         };
     }
 
-    let bmin = Vec3::new(
-        mass_props.bbox_min[0] as f32,
-        mass_props.bbox_min[1] as f32,
-        mass_props.bbox_min[2] as f32,
-    );
-    let bmax = Vec3::new(
-        mass_props.bbox_max[0] as f32,
-        mass_props.bbox_max[1] as f32,
-        mass_props.bbox_max[2] as f32,
-    );
-    let center = (bmin + bmax) * 0.5;
-    let diag = (bmax - bmin).length().max(1.0);
-    let dist = diag * 2.2;
-    let eye = center + eye_dir.normalize() * dist;
-    let view = Mat4::look_at_rh(eye, center, up_hint);
+    // Compute floating-origin anchor & bounding diagonal in f64 (matching Desktop FloatingOriginFrame)
+    // so meshes located far from world origin (e.g. 100,000+ mm in plant/machine coordinates) suffer
+    // zero f32 vertex/matrix jitter during headless orthographic rasterization.
+    let (bmin_f64, bmax_f64) = {
+        let mp_ok = mass_props.bbox_min.iter().all(|v| v.is_finite())
+            && mass_props.bbox_max.iter().all(|v| v.is_finite())
+            && mass_props.bbox_max[0] >= mass_props.bbox_min[0]
+            && mass_props.bbox_max[1] >= mass_props.bbox_min[1]
+            && mass_props.bbox_max[2] >= mass_props.bbox_min[2];
+        if mp_ok {
+            (mass_props.bbox_min, mass_props.bbox_max)
+        } else {
+            let mut mn = [f64::INFINITY; 3];
+            let mut mx = [f64::NEG_INFINITY; 3];
+            for p in &mesh.positions {
+                if p.iter().all(|v| v.is_finite()) {
+                    for k in 0..3 {
+                        let v = f64::from(p[k]);
+                        mn[k] = mn[k].min(v);
+                        mx[k] = mx[k].max(v);
+                    }
+                }
+            }
+            if mn[0].is_finite() {
+                (mn, mx)
+            } else {
+                ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])
+            }
+        }
+    };
+    let origin_shift_f64 = [
+        0.5 * (bmin_f64[0] + bmax_f64[0]),
+        0.5 * (bmin_f64[1] + bmax_f64[1]),
+        0.5 * (bmin_f64[2] + bmax_f64[2]),
+    ];
+    let diag_f64 = ((bmax_f64[0] - bmin_f64[0]).powi(2)
+        + (bmax_f64[1] - bmin_f64[1]).powi(2)
+        + (bmax_f64[2] - bmin_f64[2]).powi(2))
+    .sqrt()
+    .max(1.0);
+    let diag = diag_f64 as f32;
+    let dist = (diag_f64 * 2.2) as f32;
+    let eye_dir_norm = eye_dir.normalize_or_zero();
+    let eye_dir_safe = if eye_dir_norm.length_squared() > 1e-8 {
+        eye_dir_norm
+    } else {
+        Vec3::new(1.0, 1.0, 1.0).normalize()
+    };
+    // Camera-relative view matrix centered at Vec3::ZERO (zero world-origin subtraction loss!)
+    let eye_rel = eye_dir_safe * dist;
+    let view = Mat4::look_at_rh(eye_rel, Vec3::ZERO, up_hint);
+    let to_rel = |p: [f32; 3]| -> Vec3 {
+        Vec3::new(
+            (f64::from(p[0]) - origin_shift_f64[0]) as f32,
+            (f64::from(p[1]) - origin_shift_f64[1]) as f32,
+            (f64::from(p[2]) - origin_shift_f64[2]) as f32,
+        )
+    };
 
-    // Compute tight orthographic bounds from all mesh vertices in camera space
+    // Compute tight orthographic bounds from all finite mesh vertices in floating-origin camera space
     let mut min_cx = f32::INFINITY;
     let mut max_cx = f32::NEG_INFINITY;
     let mut min_cy = f32::INFINITY;
@@ -697,13 +740,27 @@ fn render_pane_geometry(
     let mut min_cz = f32::INFINITY;
     let mut max_cz = f32::NEG_INFINITY;
     for &p in &mesh.positions {
-        let q = view.transform_point3(Vec3::from_array(p));
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let q = view.transform_point3(to_rel(p));
+        if !q.is_finite() {
+            continue;
+        }
         min_cx = min_cx.min(q.x);
         max_cx = max_cx.max(q.x);
         min_cy = min_cy.min(q.y);
         max_cy = max_cy.max(q.y);
         min_cz = min_cz.min(q.z);
         max_cz = max_cz.max(q.z);
+    }
+    if !min_cx.is_finite() || !max_cx.is_finite() {
+        min_cx = -diag * 0.5;
+        max_cx = diag * 0.5;
+        min_cy = -diag * 0.5;
+        max_cy = diag * 0.5;
+        min_cz = -dist - diag;
+        max_cz = -dist + diag;
     }
 
     let span_x = (max_cx - min_cx).max(1.0) * 1.24;
@@ -728,8 +785,8 @@ fn render_pane_geometry(
     );
     let vp = proj * view;
 
-    let project = |p: Vec3| -> Vec3 {
-        let c = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+    let project = |p_rel: Vec3| -> Vec3 {
+        let c = vp * Vec4::new(p_rel.x, p_rel.y, p_rel.z, 1.0);
         let inv_w = if c.w.abs() > 1e-6 { 1.0 / c.w } else { 1.0 };
         let ndc = c.truncate() * inv_w;
         Vec3::new(
@@ -742,7 +799,7 @@ fn render_pane_geometry(
     let key_dir = Vec3::new(0.55, 0.78, 0.45).normalize();
     let fill_dir = Vec3::new(-0.65, 0.35, -0.50).normalize();
     let rim_dir = Vec3::new(0.10, -0.50, -0.85).normalize();
-    let view_dir = eye_dir.normalize();
+    let view_dir = eye_dir_safe;
     let half_key = (key_dir + view_dir).normalize();
 
     let min_px = vx as i32;
@@ -762,9 +819,9 @@ fn render_pane_geometry(
         {
             continue;
         }
-        let p0 = Vec3::from_array(mesh.positions[i0]);
-        let p1 = Vec3::from_array(mesh.positions[i1]);
-        let p2 = Vec3::from_array(mesh.positions[i2]);
+        let p0 = to_rel(mesh.positions[i0]);
+        let p1 = to_rel(mesh.positions[i1]);
+        let p2 = to_rel(mesh.positions[i2]);
         let n0 = Vec3::from_array(mesh.normals[i0]).normalize_or_zero();
         let n1 = Vec3::from_array(mesh.normals[i1]).normalize_or_zero();
         let n2 = Vec3::from_array(mesh.normals[i2]).normalize_or_zero();
@@ -852,8 +909,8 @@ fn render_pane_geometry(
     let edge_col = [22, 28, 38];
     let max_edge_steps = ((vw + vh) as i32).max(1).saturating_mul(2);
     for seg in mesh.edge_positions.as_chunks::<2>().0 {
-        let a = project(Vec3::from_array(seg[0]));
-        let b = project(Vec3::from_array(seg[1]));
+        let a = project(to_rel(seg[0]));
+        let b = project(to_rel(seg[1]));
         let Some((ca, cb)) = clip_segment_2d(
             a,
             b,
@@ -917,7 +974,7 @@ fn render_pane_geometry(
             }
             // Prefer exact projected 3D face centroid if it lands directly on that visible face;
             // otherwise fall back to the visible-pixel screen centroid (handles rings, bores & concave faces).
-            let proj_c = project(Vec3::from_array(f.centroid));
+            let proj_c = project(to_rel(f.centroid));
             let px_c = proj_c.x.round() as i32;
             let py_c = proj_c.y.round() as i32;
             let centroid_on_face = px_c >= min_px
@@ -1894,5 +1951,75 @@ mod tests {
         );
         let (dw, dh, _) = decode_and_verify_png_rgb(&res.png_bytes);
         assert_eq!((dw, dh), (240, 180));
+    }
+
+    #[test]
+    fn headless_floating_origin_renders_large_coordinate_part_without_jitter() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let shift = [125_000.0_f64, 250_000.0_f64, -175_000.0_f64];
+
+        let mut shifted_mesh = out.mesh.clone();
+        for p in &mut shifted_mesh.positions {
+            p[0] = (f64::from(p[0]) + shift[0]) as f32;
+            p[1] = (f64::from(p[1]) + shift[1]) as f32;
+            p[2] = (f64::from(p[2]) + shift[2]) as f32;
+        }
+        for ep in &mut shifted_mesh.edge_positions {
+            ep[0] = (f64::from(ep[0]) + shift[0]) as f32;
+            ep[1] = (f64::from(ep[1]) + shift[1]) as f32;
+            ep[2] = (f64::from(ep[2]) + shift[2]) as f32;
+        }
+        for f in &mut shifted_mesh.faces {
+            f.centroid[0] = (f64::from(f.centroid[0]) + shift[0]) as f32;
+            f.centroid[1] = (f64::from(f.centroid[1]) + shift[1]) as f32;
+            f.centroid[2] = (f64::from(f.centroid[2]) + shift[2]) as f32;
+        }
+        let mut shifted_mp = out.mass_props;
+        for k in 0..3 {
+            shifted_mp.bbox_min[k] += shift[k];
+            shifted_mp.bbox_max[k] += shift[k];
+            shifted_mp.center_of_mass[k] += shift[k];
+        }
+
+        let opts = RenderOptions {
+            ssaa: false,
+            annotate_ids: false,
+        };
+        let origin_png = render_part_png_with_options(
+            None,
+            &out.mesh,
+            &out.mass_props,
+            doc.material.base_color(),
+            RenderViewPreset::Iso,
+            240,
+            180,
+            opts,
+        );
+        let shifted_png = render_part_png_with_options(
+            None,
+            &shifted_mesh,
+            &shifted_mp,
+            doc.material.base_color(),
+            RenderViewPreset::Iso,
+            240,
+            180,
+            opts,
+        );
+        let (w1, h1, rgb1) = decode_and_verify_png_rgb(&origin_png);
+        let (w2, h2, rgb2) = decode_and_verify_png_rgb(&shifted_png);
+        assert_eq!((w1, h1), (240, 180));
+        assert_eq!((w2, h2), (240, 180));
+        assert_eq!(rgb1.len(), rgb2.len());
+        let mean_abs_diff: f64 = rgb1
+            .iter()
+            .zip(rgb2.iter())
+            .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() as f64)
+            .sum::<f64>()
+            / (rgb1.len() as f64);
+        assert!(
+            mean_abs_diff < 2.5,
+            "Floating-origin render at 125k..250k mm diverged from origin render (MAD={mean_abs_diff:.3} RGB units)"
+        );
     }
 }

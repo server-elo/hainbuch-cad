@@ -9281,3 +9281,399 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         TrafficLight::RedKeepTight
     );
 }
+
+/// Benchmark 55 (V19.3.0): Industrial Calibration Traceability + GUM Uncertainty Separation +
+/// Transactional TNP Repair + Reproducible CAD Performance Benchmark Report across all major
+/// kernel/solver subsystems (Boolean, Fillet, STEP Roundtrip, 1k-Part Assembly, 1k-Constraint
+/// Sketch, Warm-Cache Zero-Copy Rebuild, Tet10 FEM).
+#[test]
+fn bench55_v19_3_industrial_validation_tnp_transaction_and_perf_report() {
+    use hainbuch_core::assembly::{ComponentId, MateAxis, MateKind};
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::engineering::{
+        EngineeringScenario, ForceN, LengthMm, ManufacturerSpecBinding, Rpm,
+    };
+    use hainbuch_core::eval::RebuildCache;
+    use hainbuch_core::evidence::{
+        ContentHash, EngineeringEvidenceGraph, PhysicalCalibrationCertificate,
+        PhysicalMeasuredSample, ValidationPolicy, NODE_BALANCING, NODE_CLAMPING, NODE_MONTE_CARLO,
+    };
+    use hainbuch_core::fem::{run_fem_analysis, FemMesherKind};
+    use hainbuch_core::step_validation::{
+        verify_step_validation_properties, StepValidationStatus, MAX_STEP_UNIT_RECURSION_DEPTH,
+    };
+    use hainbuch_sketch::{BranchPolicy, SketchConstraint, SolveStatus};
+    use std::time::Instant;
+
+    // 1. Accredited physical calibration + GUM RSS separation release gate
+    let sym_params = hainbuch_core::workholding::WorkholdingCandidateParams {
+        candidate_id: "BENCH55-TOPLUS".into(),
+        outer_diameter_mm: 96.0,
+        body_length_mm: 52.0,
+        bore_diameter_mm: 44.0,
+        wedge_angle_deg: 15.0,
+        axial_draw_force_kn: 42.0,
+        overhang_mm: 45.0,
+        bolt_circle_dia_mm: 70.0,
+        bolt_circle_hole_count: 6,
+        bolt_hole_dia_mm: 8.4,
+    };
+    let chuck_doc = hainbuch_core::workholding::build_workholding_part_document(
+        &sym_params,
+        MaterialKind::AlloySteel42CrMo4,
+    );
+    let chuck_build = chuck_doc.rebuild(0.2);
+    let sc = EngineeringScenario {
+        manufacturer_spec: Some(
+            ManufacturerSpecBinding {
+                manufacturer: "HAINBUCH GmbH".into(),
+                product_family: "TOPlus".into(),
+                product_code: "TOPlus-mini-65".into(),
+                product_revision: "Rev.2026".into(),
+                datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                spec_sha256: String::new(),
+                max_rpm: Rpm(8_000.0),
+                max_axial_draw_force_n: ForceN(55_000.0),
+                max_clamping_force_n: Some(ForceN(180_000.0)),
+                min_workpiece_od_mm: Some(LengthMm(4.0)),
+                max_workpiece_od_mm: Some(LengthMm(65.0)),
+            }
+            .with_computed_hash(),
+        ),
+        ..Default::default()
+    };
+    let mut eg = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &sc);
+    let mk_cert = |inst: &str, std_ref: &str, val: f64, u_k2: f64, unit: &str| {
+        PhysicalCalibrationCertificate {
+            instrument_id: inst.into(),
+            calibration_certificate_id: format!("DAKKS-{inst}-2026"),
+            calibration_valid_until_iso: "2027-12-31".into(),
+            test_date_iso: "2026-12-24".into(),
+            standard_ref: std_ref.into(),
+            ambient_temp_c: Some(20.0),
+            samples: vec![
+                PhysicalMeasuredSample {
+                    label: "M1".into(),
+                    measured_value: val,
+                    unit: unit.into(),
+                    nominal_or_limit: None,
+                },
+                PhysicalMeasuredSample {
+                    label: "M2".into(),
+                    measured_value: val,
+                    unit: unit.into(),
+                    nominal_or_limit: None,
+                },
+            ],
+            sample_mean: None,
+            sample_std_dev: None,
+            instrument_uncertainty_k2: u_k2,
+            uncertainty_unit: unit.into(),
+        }
+    };
+    eg.record_calibrated_physical_validation(
+        NODE_CLAMPING,
+        "BENCH55-CLAMP",
+        mk_cert("TESTIT-PRO", "DIN 6386", 68_400.0, 120.0, "N"),
+        true,
+    )
+    .expect("clamping cert");
+    eg.record_calibrated_physical_validation(
+        NODE_BALANCING,
+        "BENCH55-BAL",
+        mk_cert("SCHENCK-CAB", "ISO 21940-11", 0.40, 0.04, "mm/s"),
+        true,
+    )
+    .expect("balancing cert");
+    eg.record_calibrated_physical_validation(
+        NODE_MONTE_CARLO,
+        "BENCH55-CMM",
+        mk_cert("ZEISS-PRISMO", "ISO 10360-2", 2.2, 0.6, "um"),
+        true,
+    )
+    .expect("cmm cert");
+    let key = b"hainbuch-bench55-qa-signing-key!";
+    eg.sign_certificate_hmac("BENCH55-QA", key).expect("sign");
+    let accred = eg.evaluate_policy_with_key(
+        &ValidationPolicy::accredited_production_release(),
+        Some(key),
+    );
+    assert!(accred.compliant, "{:?}", accred.violations);
+    assert!(eg.nodes[NODE_CLAMPING]
+        .uncertainty
+        .model_uncertainty
+        .is_some());
+    assert!(eg.nodes[NODE_CLAMPING]
+        .uncertainty
+        .measurement_uncertainty
+        .is_some());
+    assert!(eg.nodes[NODE_CLAMPING]
+        .uncertainty
+        .combined_rss_uncertainty
+        .is_some());
+
+    // 2. Transactional TNP repair smoke check + STEP depth cap check
+    let mut tnp_doc = PartDocument::empty("Bench55_Tnp");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+    let sk_id = tnp_doc.push_feature(
+        "Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    tnp_doc.push_feature(
+        "Box",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut cache = RebuildCache::default();
+    let base_b = tnp_doc.rebuild_incremental(&mut cache, 0.25);
+    let good_edge = base_b.mesh.edges[0].id;
+    let f_id = tnp_doc.push_feature(
+        "Fillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![777_777],
+            edge_signatures: Vec::new(),
+            radius_mm: 2.0,
+            radius_end_mm: None,
+        },
+    );
+    let _ = tnp_doc.rebuild_incremental(&mut cache, 0.25);
+    let expected_tnp_hash = ContentHash::from_json(&tnp_doc);
+    let (rec, _) = execute_domain_command_with_cache(
+        &mut tnp_doc,
+        &mut cache,
+        &DomainCommand::RepairTnpReference {
+            feature_id: f_id,
+            replacement_face_ids: Vec::new(),
+            replacement_edge_ids: vec![good_edge],
+            expected_doc_hash: Some(expected_tnp_hash),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("bench55 transactional TNP repair");
+    assert!(rec.committed && rec.error_count == 0);
+
+    let depth = MAX_STEP_UNIT_RECURSION_DEPTH + 8;
+    let mut deep_step = String::from(
+        "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+         #1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+         #3=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#100)) REPRESENTATION_CONTEXT('','3D'));\n",
+    );
+    for i in 0..depth {
+        let u = 100 + i * 2;
+        deep_step.push_str(&format!(
+            "#{u}=(CONVERSION_BASED_UNIT('D{i}',#{}) LENGTH_UNIT() NAMED_UNIT(*));\n\
+             #{}=MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0),#{});\n",
+            u + 1,
+            u + 1,
+            u + 2
+        ));
+    }
+    let leaf = 100 + depth * 2;
+    deep_step.push_str(&format!(
+        "#{leaf}=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+         #10=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(100.0),#100);\n\
+         #13=REPRESENTATION('geometric validation property',(#10),#3);\n\
+         #14=PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+         #15=PROPERTY_DEFINITION_REPRESENTATION(#14,#13);\n\
+         ENDSEC;\nEND-ISO-10303-21;\n"
+    ));
+    assert_eq!(
+        verify_step_validation_properties(&deep_step, 100.0, 60.0, [0.0; 3], 1.0, 1e-3).status,
+        StepValidationStatus::Discrepancy
+    );
+
+    // 3. Reproducible CAD Performance Benchmark Suite (Boolean, Fillet, STEP Roundtrip,
+    //    1k-Part Sparse Assembly, 1k-Constraint Sketch, Warm-Cache Rebuild, Tet10 FEM)
+    let t_bool = Instant::now();
+    let b_a = BrepSolid::make_box([80.0, 80.0, 40.0], [0.0, 0.0, 0.0]).expect("box");
+    let b_b =
+        BrepSolid::make_cylinder(22.0, 60.0, [40.0, 40.0, -10.0], [0.0, 0.0, 1.0]).expect("cyl");
+    let bool_res = b_a.cut(&b_b).expect("boolean cut");
+    let bool_ms = t_bool.elapsed().as_secs_f64() * 1000.0;
+    assert!(bool_res.mass_properties().volume_mm3 > 100_000.0);
+
+    let bool_mesh = bool_res.tessellate(0.25, 0.5);
+    let fil_edge_ids: Vec<u32> = bool_mesh.edges.iter().take(4).map(|e| e.id).collect();
+    assert!(!fil_edge_ids.is_empty());
+    let t_fil = Instant::now();
+    let fil_solid = bool_res.fillet(&fil_edge_ids, 2.0).expect("fillet edges");
+    let fillet_ms = t_fil.elapsed().as_secs_f64() * 1000.0;
+    assert!(fil_solid.validate_geometry_report().is_valid);
+
+    let step_path = temp_bench_file("step");
+    let t_step = Instant::now();
+    fil_solid.export_step(&step_path).expect("export step");
+    let reimp = BrepSolid::import_step(&step_path).expect("import step");
+    let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_file(&step_path);
+    assert!(reimp.validate_geometry_report().is_valid);
+
+    // 1,000-part sparse assembly solve
+    let mut asm = AssemblyDocument::empty("Bench55_1kAsm");
+    let dummy = PartDocument::empty("D");
+    let mut cids: Vec<ComponentId> = Vec::with_capacity(1000);
+    for i in 0..1000usize {
+        let fixed = i == 0 || (i >= 60 && (i - 60) % 4 == 0);
+        cids.push(asm.add_part_component(
+            format!("P{i:04}"),
+            "P",
+            dummy.clone(),
+            [(i % 50) as f64 * 12.0, (i / 50) as f64 * 12.0, 0.0],
+            [0.0; 3],
+            fixed,
+            [0.6, 0.65, 0.72],
+        ));
+    }
+    for i in 0..59usize {
+        asm.add_mate(
+            format!("R{i}"),
+            cids[i],
+            cids[i + 1],
+            MateKind::Rigid {
+                offset_mm: [10.0, 0.0, 0.0],
+            },
+        );
+    }
+    for c in 0..235usize {
+        let base = 60 + c * 4;
+        for j in 0..3usize {
+            asm.add_mate(
+                format!("C{c}_{j}"),
+                cids[base + j],
+                cids[base + j + 1],
+                MateKind::Distance {
+                    axis: MateAxis::X,
+                    distance_mm: 15.0,
+                },
+            );
+        }
+    }
+    let t_asm = Instant::now();
+    let asm_sum = asm.solve_kinematics_summary();
+    let asm_1k_ms = t_asm.elapsed().as_secs_f64() * 1000.0;
+    assert!(asm_sum.used_sparse_ldlt && asm_sum.used_sparse_qr);
+
+    // 1,000-constraint coupled 2D sketch solve
+    let mut sk1k = Sketch2D::new();
+    let mut pts = Vec::with_capacity(501);
+    pts.push(sk1k.add_point(0.0, 0.0, true));
+    for i in 1..=500 {
+        pts.push(sk1k.add_point((i as f64) * 9.9, ((i as f64) * 0.13).sin() * 0.35, false));
+    }
+    for i in 0..500 {
+        sk1k.add_line(pts[i], pts[i + 1], false);
+        sk1k.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: pts[i],
+            b: pts[i + 1],
+        });
+        sk1k.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: pts[i],
+            b: pts[i + 1],
+            value: 10.0,
+        });
+    }
+    let t_sk = Instant::now();
+    let sk_rep = sk1k
+        .solve_with_policy(BranchPolicy::Preserve)
+        .expect("1k sketch solve");
+    let sketch_1k_ms = t_sk.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(sk_rep.status, SolveStatus::FullyDefined);
+
+    // Warm-cache zero-copy rebuild (10 samples mean via Arc<RenderMesh>)
+    let flange = PartDocument::sample_hainbuch_flange();
+    let mut wcache = RebuildCache::default();
+    let _ = flange.rebuild_shared_mesh(&mut wcache, 0.2);
+    let t_warm = Instant::now();
+    for _ in 0..10 {
+        let wb = flange
+            .rebuild_shared_mesh(&mut wcache, 0.2)
+            .expect("warm shared mesh");
+        assert!(!wb.positions.is_empty());
+    }
+    let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+    // Conformal Tet10 Gmsh Structural FEM on cantilever bar
+    let bar = BrepSolid::make_box([20.0, 100.0, 20.0], [0.0, 0.0, 0.0]).expect("bar");
+    let bar_mesh = bar.tessellate(0.25, 0.5);
+    let bar_mp = bar.mass_properties();
+    let fem_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -500.0],
+        ..Default::default()
+    };
+    let t_fem = Instant::now();
+    let fem_res = run_fem_analysis(&bar, &bar_mesh, &bar_mp, &fem_cfg);
+    let fem_ms = t_fem.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(fem_res.status, FemStatus::Valid);
+
+    // Print reproducible structured benchmark report (visible with `--nocapture`)
+    eprintln!(
+        "\n=== HAINBUCH CAD v{} (OCCT {}) Reproducible Performance Benchmark Report ===\n\
+         | Benchmark                     | Measured Latency |\n\
+         |-------------------------------|------------------|\n\
+         | Boolean Cut (Box - Cyl)       | {:>11.2} ms   |\n\
+         | Fillet 4 Edges (R=2 mm)       | {:>11.2} ms   |\n\
+         | STEP AP214/242 Roundtrip      | {:>11.2} ms   |\n\
+         | 1,000-Part Sparse Assembly    | {:>11.2} ms   |\n\
+         | 1,000-Constraint 2D Sketch    | {:>11.2} ms   |\n\
+         | Warm-Cache Zero-Copy Rebuild  | {:>11.1} us   |\n\
+         | Tet10 Conformal FEM (Gmsh)    | {:>11.2} ms   |\n",
+        env!("CARGO_PKG_VERSION"),
+        hainbuch_kernel::occt_version(),
+        bool_ms,
+        fillet_ms,
+        step_ms,
+        asm_1k_ms,
+        sketch_1k_ms,
+        warm_us,
+        fem_ms
+    );
+
+    // Sanity latency ceilings (generous in debug, strict in release)
+    let scale = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
+    assert!(
+        bool_ms < 2_500.0 * scale,
+        "Boolean too slow: {bool_ms:.1} ms"
+    );
+    assert!(
+        fillet_ms < 4_000.0 * scale,
+        "Fillet too slow: {fillet_ms:.1} ms"
+    );
+    assert!(
+        step_ms < 3_000.0 * scale,
+        "STEP roundtrip too slow: {step_ms:.1} ms"
+    );
+    assert!(
+        asm_1k_ms < 1_500.0 * scale,
+        "1k assembly too slow: {asm_1k_ms:.1} ms"
+    );
+    assert!(
+        sketch_1k_ms < 300.0 * scale,
+        "1k sketch too slow: {sketch_1k_ms:.1} ms"
+    );
+    assert!(
+        warm_us < 25_000.0 * scale,
+        "Warm rebuild too slow: {warm_us:.1} us"
+    );
+    assert!(
+        fem_ms < 10_000.0 * scale,
+        "Tet10 FEM too slow: {fem_ms:.1} ms"
+    );
+}
