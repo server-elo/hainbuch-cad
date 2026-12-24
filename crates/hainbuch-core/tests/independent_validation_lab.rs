@@ -4823,10 +4823,15 @@ fn val23_v19_1_strict_fuel_invariants_transactional_repair_and_end_to_end_cancel
     // 3. P1 End-to-End Cooperative Cancellation into OCCT C++ (`Message_ProgressIndicator`)
     let tok = CancellationToken::new();
     tok.cancel();
+    let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box1");
+    let b2 = BrepSolid::make_box([10.0, 10.0, 30.0], [5.0, 5.0, -5.0]).expect("box2");
     {
         let _guard = ScopedOcctCancelGuard::bind(tok.kernel_flag());
-        let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box1");
-        let b2 = BrepSolid::make_box([10.0, 10.0, 30.0], [5.0, 5.0, -5.0]).expect("box2");
+        // Both primitive creation AND boolean operations abort immediately when cancelled
+        let box_err = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0])
+            .err()
+            .expect("cancelled MakeBox must abort with KernelErrorCode::Cancelled");
+        assert_eq!(box_err.code, KernelErrorCode::Cancelled);
         let err = b1
             .cut(&b2)
             .err()
@@ -4852,4 +4857,393 @@ fn val23_v19_1_strict_fuel_invariants_transactional_repair_and_end_to_end_cancel
     let recovered = doc.rebuild_incremental_cancellable(&mut fresh_cache, 0.25, None);
     assert!(!recovered.cancelled && recovered.solid.is_some());
     assert!(recovered.mass_props.volume_mm3 > 500.0);
+}
+
+/// Validation Lab 24 (v19.1.1): Memory-Safe Owning TLS Cancellation & True Mid-Flight OCCT Queue
+/// Cancellation, 3-Level Hierarchical Fuel & Immutable Limits, Strict GeometryVerificationPolicy,
+/// Atomic Cache Commit, Per-Feature Batch Repair Certificates, and Fail-Closed Cyclic STEP Units.
+#[test]
+fn val24_v19_1_1_memory_safe_cancel_midflight_hierarchical_fuel_strict_verify_and_step_units() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::evidence::ContentHash;
+    use hainbuch_core::failure::{GeometryVerificationPolicy, RepairVerificationStatus};
+    use hainbuch_core::job::{CancellationToken, JobContext, JobError};
+    use hainbuch_core::step_validation::{
+        inject_step_validation_properties, verify_step_validation_properties, StepValidationStatus,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_kernel::{
+        with_occt_cancellation, BrepSolid, KernelCancelFlag, KernelErrorCode, ScopedOcctCancelGuard,
+    };
+    use hainbuch_sketch::Sketch2D;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    // 1. P0 Owning TLS stack out-of-order guard drop & lexically scoped `with_occt_cancellation`
+    {
+        let fa = KernelCancelFlag::new();
+        let fb = KernelCancelFlag::new();
+        let ga = ScopedOcctCancelGuard::bind(&fa);
+        let gb = ScopedOcctCancelGuard::bind(&fb);
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 2);
+        drop(ga); // Out-of-order drop MUST NOT leave dangling TLS pointer!
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 1);
+        fb.cancel();
+        assert!(ScopedOcctCancelGuard::current_thread_is_cancelled());
+        drop(gb);
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 0);
+        assert!(!ScopedOcctCancelGuard::current_thread_is_cancelled());
+    }
+
+    // 2. P1/P2 True Mid-Flight OCCT Queue Cancellation + Real Latency Distribution (P50/P95/P99)
+    {
+        let heavy_box =
+            BrepSolid::make_box([60.0, 60.0, 60.0], [0.0, 0.0, 0.0]).expect("heavy box");
+        let heavy_cyl = BrepSolid::make_cylinder(22.0, 80.0, [30.0, 30.0, -10.0], [0.0, 0.0, 1.0])
+            .expect("cyl");
+        let heavy_solid = heavy_box.cut(&heavy_cyl).expect("heavy cut");
+
+        let mut cancel_latencies_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start_barrier = Arc::new(Barrier::new(3));
+            let s_hold = heavy_solid.deep_copy().expect("copy for holder");
+            let b_hold = Arc::clone(&start_barrier);
+            // Thread A occupies OCCT kernel lock with a real fine-deflection tessellation
+            let holder = std::thread::spawn(move || {
+                b_hold.wait();
+                let _m = s_hold.tessellate(0.015, 0.08);
+            });
+
+            let tok_waiter = CancellationToken::new();
+            let tok_for_waiter = tok_waiter.clone();
+            let b_wait = Arc::clone(&start_barrier);
+            let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("b1");
+            let b2 = BrepSolid::make_box([10.0, 10.0, 30.0], [5.0, 5.0, -5.0]).expect("b2");
+            // Thread B enters OCCT cut concurrently and must abort cleanly when cancelled mid-flight!
+            let waiter = std::thread::spawn(move || {
+                b_wait.wait();
+                std::thread::sleep(Duration::from_millis(2));
+                with_occt_cancellation(tok_for_waiter.kernel_flag(), || {
+                    let res = b1.cut(&b2);
+                    (res.err().map(|e| e.code), Instant::now())
+                })
+            });
+
+            start_barrier.wait();
+            std::thread::sleep(Duration::from_millis(6));
+            let t_cancel = Instant::now();
+            tok_waiter.cancel();
+            let (err_code, t_done) = waiter.join().expect("waiter thread");
+            holder.join().expect("holder thread");
+
+            if let Some(code) = err_code {
+                assert_eq!(code, KernelErrorCode::Cancelled);
+                let dt_ms = t_done.saturating_duration_since(t_cancel).as_secs_f64() * 1000.0;
+                cancel_latencies_ms.push(dt_ms);
+            }
+        }
+        assert!(
+            !cancel_latencies_ms.is_empty(),
+            "at least one mid-flight/queued OCCT operation must abort via cancellation"
+        );
+        cancel_latencies_ms.sort_by(f64::total_cmp);
+        let p95 = cancel_latencies_ms[(cancel_latencies_ms.len() * 95) / 100];
+        assert!(
+            p95 < 250.0,
+            "Mid-flight OCCT queue cancellation P95 latency must be < 250 ms, got {p95:.2} ms (samples={cancel_latencies_ms:?})"
+        );
+    }
+
+    // 3. P1 3-Level Hierarchical Fuel Reverse Settlement + Immutable Global Limit
+    {
+        let root = JobContext::with_fuel_limit(100);
+        // Attempting to widen/remove limit via `with_fuel(None)` or `with_fuel(Some(500))` MUST fail!
+        let weakened = root.with_fuel(None);
+        let raised = root.with_fuel(Some(500));
+        assert_eq!(weakened.fuel_limit, Some(100));
+        assert_eq!(raised.fuel_limit, Some(100));
+        assert_eq!(weakened.consume_fuel(101), Err(JobError::OutOfFuel));
+
+        let child = root.reserve_subtask_budget(60).expect("child 60");
+        child.context().consume_fuel(10).expect("child 10");
+        let gc = child.context().reserve_subtask_budget(40).expect("gc 40");
+        // Reverse order: settle child BEFORE grandchild!
+        assert_eq!(child.settle(), 10);
+        assert_eq!(root.fuel_spent(), 10);
+        assert_eq!(
+            root.fuel_reserved(),
+            40,
+            "unsettled grandchild reservation must remain pinned in root"
+        );
+        assert_eq!(
+            root.reserve_subtask_budget(51).err(),
+            Some(JobError::OutOfFuel)
+        );
+
+        gc.context().consume_fuel(27).expect("gc 27");
+        assert_eq!(gc.settle(), 27);
+        assert_eq!(root.fuel_spent(), 37);
+        assert_eq!(root.fuel_reserved(), 0);
+    }
+
+    // 4. P1 Strict GeometryVerificationPolicy (rejects NaN volume & geometry_stale) + Atomic Cache
+    //    Commit + P2 Per-Feature Batch Repair Verification Records
+    {
+        let mut doc = PartDocument::empty("Val24_BatchRepair");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(-12.0, -12.0, 24.0, 24.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Cube24",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 24.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut cache = RebuildCache::default();
+        let base = doc.rebuild_incremental(&mut cache, 0.25);
+
+        // Policy explicitly rejects NaN volume AND geometry_stale == true
+        let policy = GeometryVerificationPolicy::strict();
+        let mut nan_out = doc.rebuild(0.25);
+        nan_out.mass_props.volume_mm3 = f64::NAN;
+        assert!(
+            policy
+                .verify_rebuild_for_feature(&nan_out, sk_id, &HashSet::new())
+                .is_err(),
+            "NaN volume must NEVER pass strict GeometryVerificationPolicy"
+        );
+        let mut stale_out = doc.rebuild(0.25);
+        stale_out.geometry_stale = true;
+        assert!(
+            policy
+                .verify_rebuild_for_feature(&stale_out, sk_id, &HashSet::new())
+                .is_err(),
+            "geometry_stale == true must NEVER pass strict GeometryVerificationPolicy"
+        );
+
+        // 4a. Interacting-conflict Batch on a 24mm cube (R<=23.4 + D<=23.4 > 24mm):
+        //     each individual bound fits alone, but combined they collide -> MUST roll back!
+        let e1_info = &base.mesh.edges[0];
+        let e2_info = base
+            .mesh
+            .edges
+            .iter()
+            .find(|e| {
+                let d0 = e1_info.midpoint;
+                let dx = e.midpoint[0] - d0[0];
+                let dy = e.midpoint[1] - d0[1];
+                let dz = e.midpoint[2] - d0[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() > 20.0
+            })
+            .unwrap_or(&base.mesh.edges[base.mesh.edges.len() - 1]);
+        let e1 = e1_info.id;
+        let e2 = e2_info.id;
+        let fid_fillet = doc.push_feature(
+            "BadFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![e1],
+                edge_signatures: vec![hainbuch_core::naming::EdgeSignature::from(e1_info)],
+                radius_mm: 40.0,
+                radius_end_mm: None,
+            },
+        );
+        let fid_chamfer = doc.push_feature(
+            "BadChamfer",
+            FeatureKind::Chamfer {
+                edge_ids: vec![e2],
+                edge_signatures: vec![hainbuch_core::naming::EdgeSignature::from(e2_info)],
+                distance_mm: 40.0,
+            },
+        );
+        let failed = doc.rebuild_incremental(&mut cache, 0.25);
+        let rep_f = failed
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == fid_fillet)
+            .and_then(|d| d.failure_report.as_ref())
+            .expect("fillet report");
+        let rep_c = failed
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == fid_chamfer)
+            .and_then(|d| d.failure_report.as_ref())
+            .expect("chamfer report");
+
+        // 4a. Batch where step 1 repairs Fillet cleanly, but step 2 applies a bound-conforming yet
+        //     geometrically infeasible Chamfer (D <= 50 mm on 24 mm cube) -> MUST roll back ENTIRE batch!
+        let pre_conflict_hash = ContentHash::from_json(&doc);
+        let infeasible_chamfer_fit = hainbuch_core::failure::GeometryFit::closed(
+            50.0,
+            hainbuch_core::failure::FitMeasure::ChamferDistance,
+            hainbuch_core::failure::FitBound::AtMost,
+            Some(e2),
+        );
+        let conflict_batch = DomainCommand::Batch {
+            commands: vec![
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: fid_fillet,
+                    fit: rep_f.fit.expect("fillet fit"),
+                    provenance: rep_f.provenance.clone(),
+                },
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: fid_chamfer,
+                    fit: infeasible_chamfer_fit,
+                    provenance: rep_c.provenance.clone(),
+                },
+            ],
+        };
+        assert!(
+            execute_domain_command_with_cache(
+                &mut doc,
+                &mut cache,
+                &conflict_batch,
+                &CommandExecutionOptions::default(),
+            )
+            .is_err(),
+            "Batch with an infeasible second repair MUST roll back atomically"
+        );
+        assert_eq!(
+            ContentHash::from_json(&doc),
+            pre_conflict_hash,
+            "rolled-back batch must leave document untouched"
+        );
+
+        // 4b. Real 2-feature Batch repairing BOTH oversized Fillet AND oversized Chamfer using
+        //     their exact binary-searched certified fits -> commits atomically and emits 2 distinct
+        //     GeometricallyVerified RepairVerificationRecords!
+        let batch_cmd = DomainCommand::Batch {
+            commands: vec![
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: fid_fillet,
+                    fit: rep_f.fit.expect("fillet fit"),
+                    provenance: rep_f.provenance.clone(),
+                },
+                DomainCommand::RepairFeatureGeometryFit {
+                    feature_id: fid_chamfer,
+                    fit: rep_c.fit.expect("chamfer fit"),
+                    provenance: rep_c.provenance.clone(),
+                },
+            ],
+        };
+        let (rec, fixed) = execute_domain_command_with_cache(
+            &mut doc,
+            &mut cache,
+            &batch_cmd,
+            &CommandExecutionOptions::default(),
+        )
+        .expect("atomic 2-feature batch repair must commit");
+        assert!(rec.committed && fixed.diagnostics.is_empty());
+        assert_eq!(
+            rec.repair_verifications.len(),
+            2,
+            "Batch repairing 2 features must emit 2 distinct RepairVerificationRecords"
+        );
+        assert_eq!(rec.repair_verifications[0].feature_id, fid_fillet);
+        assert_eq!(rec.repair_verifications[1].feature_id, fid_chamfer);
+        assert!(rec.repair_verifications.iter().all(|r| matches!(
+            r.status,
+            RepairVerificationStatus::GeometricallyVerified { .. }
+        )));
+
+        // Direct atomic transactional repair also commits verified cache cleanly (0 extra cold rebuild!)
+        let mut doc2 = PartDocument::empty("Val24_AtomicCache");
+        let mut sk2 = Sketch2D::new();
+        sk2.add_rectangle(-8.0, -8.0, 16.0, 16.0, false);
+        let sk2_id = doc2.push_feature(
+            "Sk2",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk2,
+            },
+        );
+        doc2.push_feature(
+            "Box16",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk2_id,
+                depth_mm: 16.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut c2 = RebuildCache::default();
+        let b2 = doc2.rebuild_incremental(&mut c2, 0.25);
+        let f2 = doc2.push_feature(
+            "BigF2",
+            FeatureKind::Fillet {
+                edge_ids: vec![b2.mesh.edges[0].id],
+                edge_signatures: Vec::new(),
+                radius_mm: 30.0,
+                radius_end_mm: None,
+            },
+        );
+        let fail2 = doc2.rebuild_incremental(&mut c2, 0.25);
+        let r2 = fail2
+            .diagnostics
+            .iter()
+            .find(|d| d.feature_id == f2)
+            .and_then(|d| d.failure_report.as_ref())
+            .expect("r2");
+        let (outcome, _rebuilt) = doc2
+            .apply_transactional_geometry_fit_repair(
+                f2,
+                &r2.fit.expect("fit2"),
+                r2.provenance.as_ref().expect("prov2"),
+                &mut c2,
+                0.25,
+            )
+            .expect("atomic transactional repair");
+        assert_eq!(outcome.record.feature_id, f2);
+        // Immediate subsequent rebuild on committed `c2` must be a 100% cache hit (0 evaluated features!)
+        let warm = doc2.rebuild_incremental(&mut c2, 0.25);
+        assert_eq!(
+            warm.evaluated_features, 0,
+            "atomically committed cache must serve immediate follow-up rebuild with 0 re-evaluated features"
+        );
+        let _ = ContentHash::from_json(&doc2);
+    }
+
+    // 5. P1 Fail-Closed Cyclic & Unrecognized STEP Unit Validation
+    {
+        let cyclic = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#11)) REPRESENTATION_CONTEXT('','3D') );\n\
+#11 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#10)) REPRESENTATION_CONTEXT('','3D') );\n\
+#20 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.0),#10);\n\
+#22 = REPRESENTATION('geometric validation property',(#20),#10);\n\
+#23 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#24 = PROPERTY_DEFINITION_REPRESENTATION(#23,#22);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let cyc_rep =
+            verify_step_validation_properties(cyclic, 1000.0, 600.0, [0.0; 3], 10.0, 1e-3);
+        assert_eq!(cyc_rep.status, StepValidationStatus::Discrepancy);
+        assert!(inject_step_validation_properties(cyclic, 1000.0, 600.0, [0.0; 3]).is_err());
+
+        let unknown = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#11)) REPRESENTATION_CONTEXT('','3D') );\n\
+#11 = CONVERSION_BASED_UNIT('PARSEC',$);\n\
+#20 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.0),#11);\n\
+#22 = REPRESENTATION('geometric validation property',(#20),#10);\n\
+#23 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#24 = PROPERTY_DEFINITION_REPRESENTATION(#23,#22);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let unk_rep =
+            verify_step_validation_properties(unknown, 1000.0, 600.0, [0.0; 3], 10.0, 1e-3);
+        assert_eq!(unk_rep.status, StepValidationStatus::Discrepancy);
+        assert!(inject_step_validation_properties(unknown, 1000.0, 600.0, [0.0; 3]).is_err());
+    }
 }

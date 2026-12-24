@@ -1874,7 +1874,7 @@ impl PartDocument {
     /// Extracts the repair parameter name, original numeric value, and sorted persistent TNP keys
     /// for `(feature_id, measure)` so a [`crate::failure::RepairProvenance`] stamp can bind a
     /// failure report to the exact document revision and topology references that produced it.
-    fn extract_repair_binding(
+    pub(crate) fn extract_repair_binding(
         &self,
         feature_id: FeatureId,
         measure: crate::failure::FitMeasure,
@@ -2095,14 +2095,29 @@ impl PartDocument {
         fit: &crate::failure::GeometryFit,
         expected_provenance: &crate::failure::RepairProvenance,
     ) -> Result<String, String> {
+        let live_hash = crate::evidence::ContentHash::from_json(self);
+        self.apply_verified_geometry_fit_repair_for_revision(
+            feature_id,
+            fit,
+            expected_provenance,
+            &live_hash,
+        )
+    }
+
+    pub(crate) fn apply_verified_geometry_fit_repair_for_revision(
+        &mut self,
+        feature_id: FeatureId,
+        fit: &crate::failure::GeometryFit,
+        expected_provenance: &crate::failure::RepairProvenance,
+        live_hash: &crate::evidence::ContentHash,
+    ) -> Result<String, String> {
         if expected_provenance.feature_id != feature_id {
             return Err(format!(
                 "Reparaturvorschlag gehoert zu Feature #{}, nicht zu Feature #{feature_id}",
                 expected_provenance.feature_id
             ));
         }
-        let live_hash = crate::evidence::ContentHash::from_json(self);
-        if live_hash != expected_provenance.doc_hash {
+        if *live_hash != expected_provenance.doc_hash {
             return Err(
                 "Reparaturvorschlag veraltet: Das Modell wurde seit der Diagnose geaendert (Dokument-Hash weicht ab) — bitte neu berechnen."
                     .into(),
@@ -2165,12 +2180,11 @@ impl PartDocument {
     }
 
     /// Transactionally applies a provenance-verified [`crate::failure::GeometryFit`] repair AND
-    /// verifies geometric feasibility via a live speculative OpenCASCADE B-Rep rebuild BEFORE
-    /// committing any mutation to `self` or `cache`.
+    /// verifies full geometric feasibility via [`crate::failure::GeometryVerificationPolicy::strict`]
+    /// on a live speculative OpenCASCADE B-Rep rebuild BEFORE committing any mutation.
     ///
-    /// Strictly separates numerical bound conformance from certified geometric feasibility: if the
-    /// bound-conforming candidate value still fails to build in OCCT, `self` and `cache` remain
-    /// 100% untouched and an explicit infeasibility error is returned.
+    /// On verification pass, commits BOTH the verified candidate document AND the exact verified
+    /// `RebuildCache` + `RebuildOutput` atomically (zero redundant second unverified rebuild).
     pub fn apply_transactional_geometry_fit_repair(
         &mut self,
         feature_id: FeatureId,
@@ -2179,50 +2193,69 @@ impl PartDocument {
         cache: &mut RebuildCache,
         linear_deflection: f64,
     ) -> Result<(crate::failure::TransactionalRepairOutcome, RebuildOutput), String> {
+        // Capture pre-repair non-target error features on a warm baseline so we detect any newly
+        // introduced downstream breakage while still allowing repairs on models with pre-existing errors.
+        let baseline = self.rebuild_incremental(cache, linear_deflection);
+        let baseline_non_target_errors: HashSet<FeatureId> = baseline
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::eval::Severity::Error && d.feature_id != feature_id)
+            .map(|d| d.feature_id)
+            .collect();
+
         let mut candidate = self.clone();
         let summary_de =
             candidate.apply_verified_geometry_fit_repair(feature_id, fit, expected_provenance)?;
-        let attempted_val = candidate
+        let (param_name, attempted_val, tnp_ref_keys) = candidate
             .extract_repair_binding(feature_id, fit.measure)
-            .map(|(_, v, _)| v)
-            .or_else(|| fit.suggested_repair_value())
-            .unwrap_or(fit.size);
+            .unwrap_or_else(|| {
+                (
+                    expected_provenance.parameter_name.clone(),
+                    fit.suggested_repair_value().unwrap_or(fit.size),
+                    expected_provenance.tnp_ref_keys.clone(),
+                )
+            });
 
         // Speculative rebuild on isolated cache so a geometrically infeasible candidate NEVER
         // mutates `self` or pollutes the caller's `RebuildCache`.
         let mut scratch_cache = RebuildCache::default();
         let build = candidate.rebuild_incremental(&mut scratch_cache, linear_deflection);
-        let feature_errors: Vec<String> = build
-            .diagnostics
-            .iter()
-            .filter(|d| d.feature_id == feature_id && d.severity == crate::eval::Severity::Error)
-            .map(|d| d.message.clone())
-            .collect();
-        if !feature_errors.is_empty() || build.solid.is_none() || build.mass_props.volume_mm3 <= 0.0
-        {
-            let reason = if feature_errors.is_empty() {
-                "Speculative OCCT-Neuberechnung ergab keinen gueltigen Volumenkoerper".to_string()
-            } else {
-                feature_errors.join("; ")
-            };
-            return Err(format!(
-                "Geometrie-Reparatur abgebrochen (BoundConformingButInfeasible bei {} {}): {reason} — Originalmodell unveraendert.",
-                crate::failure::GeometryFit::format_size_value(attempted_val),
-                fit.measure.unit()
-            ));
-        }
+        let policy = crate::failure::GeometryVerificationPolicy::strict();
+        let verified_vol = match policy.verify_rebuild_for_feature(
+            &build,
+            feature_id,
+            &baseline_non_target_errors,
+        ) {
+            Ok(vol) => vol,
+            Err(reason) => {
+                return Err(format!(
+                    "Geometrie-Reparatur abgebrochen (BoundConformingButInfeasible bei {} {}): {reason} — Originalmodell unveraendert.",
+                    crate::failure::GeometryFit::format_size_value(attempted_val),
+                    fit.measure.unit()
+                ));
+            }
+        };
 
-        // Geometrically verified: commit candidate & refresh caller cache cleanly
+        // Atomically commit BOTH verified document AND verified cache artifacts — zero second rebuild!
         *self = candidate;
-        let committed_build = self.rebuild_incremental(cache, linear_deflection);
+        *cache = scratch_cache;
+        let verification = crate::failure::RepairVerificationStatus::GeometricallyVerified {
+            verified_value: attempted_val,
+            rebuilt_volume_mm3: verified_vol,
+        };
+        let record = crate::failure::RepairVerificationRecord {
+            feature_id,
+            parameter_name: param_name,
+            tnp_ref_keys,
+            verified_value: Some(attempted_val),
+            status: verification.clone(),
+        };
         let outcome = crate::failure::TransactionalRepairOutcome {
             summary_de,
-            verification: crate::failure::RepairVerificationStatus::GeometricallyVerified {
-                verified_value: attempted_val,
-                rebuilt_volume_mm3: committed_build.mass_props.volume_mm3,
-            },
+            verification,
+            record,
         };
-        Ok((outcome, committed_build))
+        Ok((outcome, build))
     }
 
     /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.

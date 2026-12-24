@@ -69,78 +69,137 @@ impl fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
-/// Jointly synchronized fuel accounting state `(spent, reserved, closed)` guaranteeing strict
-/// linearizability across concurrent `consume_fuel`, `reserve_subtask_budget`, and `settle` calls:
-/// - **Check-before-write**: `consume_checked` NEVER mutates `spent` when the request would exceed
-///   `limit`, preserving the global invariant `spent + reserved <= limit` at every instant.
-/// - **Non-reusable settled child budgets**: `close()` atomically seals a child `FuelState` on
-///   settlement/drop so any retained clone of the child `JobContext` fails with `OutOfFuel`.
 #[derive(Debug, Default)]
+struct FuelInner {
+    spent: u64,
+    reserved: u64,
+    closed: bool,
+    /// True once this child state's own reservation has been settled into `parent`.
+    /// Any still-outstanding grandchildren later forward their settlements recursively up
+    /// through `parent` so zero fuel is ever lost or oversubscribed under arbitrary settlement order.
+    propagated_to_parent: bool,
+}
+
+/// Jointly synchronized hierarchical fuel accounting state guaranteeing strict linearizability
+/// across concurrent `consume_fuel`, `reserve_subtask_budget`, and multi-level `settle` calls:
+/// - **Immutable global limit**: `limit` is stored directly in `FuelState` so cloning a context
+///   with `with_fuel(None)` or `with_fuel(Some(larger))` can NEVER widen or remove the hard ceiling.
+/// - **Check-before-write**: `consume_checked` NEVER mutates `spent` when the request would exceed
+///   the effective ceiling, preserving `spent + reserved <= limit` at every instant.
+/// - **Hierarchical multi-level settlement**: closing a child before its grandchildren keeps
+///   outstanding grandchild reservations pinned in the parent and forwards late grandchild
+///   settlements recursively up the ancestor chain (strict child-before-parent lock order -> deadlock-free).
+#[derive(Debug)]
 pub struct FuelState {
-    inner: Mutex<(u64, u64, bool)>,
+    limit: Option<u64>,
+    parent: Option<Arc<FuelState>>,
+    inner: Mutex<FuelInner>,
+}
+
+impl Default for FuelState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FuelState {
     pub fn new() -> Self {
+        Self::with_limit(None, None)
+    }
+
+    pub fn with_limit(limit: Option<u64>, parent: Option<Arc<FuelState>>) -> Self {
         Self {
-            inner: Mutex::new((0, 0, false)),
+            limit,
+            parent,
+            inner: Mutex::new(FuelInner::default()),
         }
+    }
+
+    /// Returns the immutable hard ceiling owned by this `FuelState`.
+    #[inline]
+    pub fn limit(&self) -> Option<u64> {
+        self.limit
     }
 
     /// Sets `spent` directly (useful in saturation/overflow regression tests).
     pub fn store(&self, spent: u64, _order: Ordering) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.0 = spent;
+        g.spent = spent;
     }
 
     pub fn load_spent(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).0
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).spent
     }
 
     pub fn load_reserved(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).1
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).2
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     pub fn load_committed(&self) -> u64 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.0.saturating_add(g.1)
+        g.spent.saturating_add(g.reserved)
     }
 
-    fn consume_checked(&self, units: u64, limit: Option<u64>) -> Result<u64, JobError> {
+    #[inline]
+    fn effective_limit(&self, caller_tighter_limit: Option<u64>) -> Option<u64> {
+        match (self.limit, caller_tighter_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    }
+
+    fn consume_checked(
+        &self,
+        units: u64,
+        caller_tighter_limit: Option<u64>,
+    ) -> Result<u64, JobError> {
+        let eff_limit = self.effective_limit(caller_tighter_limit);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.2 {
+        if g.closed {
             return Err(JobError::OutOfFuel);
         }
-        if let Some(lim) = limit {
-            let Some(next_spent) = g.0.checked_add(units) else {
+        if let Some(lim) = eff_limit {
+            let Some(next_spent) = g.spent.checked_add(units) else {
                 return Err(JobError::OutOfFuel);
             };
-            let Some(committed) = next_spent.checked_add(g.1) else {
+            let Some(committed) = next_spent.checked_add(g.reserved) else {
                 return Err(JobError::OutOfFuel);
             };
             if committed > lim {
                 return Err(JobError::OutOfFuel);
             }
-            g.0 = next_spent;
+            g.spent = next_spent;
             Ok(next_spent)
         } else {
-            let next_spent = g.0.saturating_add(units);
-            g.0 = next_spent;
+            let next_spent = g.spent.saturating_add(units);
+            g.spent = next_spent;
             Ok(next_spent)
         }
     }
 
-    fn reserve_checked(&self, requested: u64, limit: Option<u64>) -> Result<(), JobError> {
+    fn reserve_checked(
+        &self,
+        requested: u64,
+        caller_tighter_limit: Option<u64>,
+    ) -> Result<(), JobError> {
+        let eff_limit = self.effective_limit(caller_tighter_limit);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.2 {
+        if g.closed {
             return Err(JobError::OutOfFuel);
         }
-        if let Some(lim) = limit {
-            let Some(committed) = g.0.checked_add(g.1).and_then(|v| v.checked_add(requested))
+        if let Some(lim) = eff_limit {
+            let Some(committed) = g
+                .spent
+                .checked_add(g.reserved)
+                .and_then(|v| v.checked_add(requested))
             else {
                 return Err(JobError::OutOfFuel);
             };
@@ -148,24 +207,39 @@ impl FuelState {
                 return Err(JobError::OutOfFuel);
             }
         }
-        g.1 = g.1.saturating_add(requested);
+        g.reserved = g.reserved.saturating_add(requested);
         Ok(())
     }
 
-    /// Atomically seals this fuel state so no further consumption or reservation can occur
-    /// after settlement, returning the exact final `spent` total.
-    fn close_and_load_spent(&self) -> u64 {
+    /// Atomically closes this child fuel state and marks it as propagated to `parent`, returning
+    /// `(own_spent, release_from_parent)` where `release_from_parent = reserved_units - still_reserved`.
+    /// Any still-outstanding grandchild reservations remain pinned in `parent` until each grandchild
+    /// settles, guaranteeing zero leaked fuel and zero oversubscription at any depth.
+    fn close_for_settlement(&self, reserved_units: u64) -> (u64, u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.2 = true;
-        g.0
+        g.closed = true;
+        g.propagated_to_parent = true;
+        let own_spent = g.spent.min(reserved_units);
+        let still_reserved = g.reserved.min(reserved_units.saturating_sub(own_spent));
+        let release_from_parent = reserved_units.saturating_sub(still_reserved);
+        (own_spent, release_from_parent)
     }
 
-    fn settle_reservation(&self, actual_spent: u64, reserved_units: u64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Single atomic transition: release reservation & record actual spent simultaneously
-        // (zero transient double-counting spike `spent + reserved > limit`!).
-        g.1 = g.1.saturating_sub(reserved_units);
-        g.0 = g.0.saturating_add(actual_spent);
+    /// Receives a child's `(actual_spent, released_reserved)` transition in a single atomic step,
+    /// recursively forwarding to `self.parent` if `self` had already settled before this descendant
+    /// completed (child-before-parent lock order -> strictly deadlock-free).
+    fn receive_settlement(&self, actual_spent: u64, released_reserved: u64) {
+        let forward_to_parent = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.reserved = g.reserved.saturating_sub(released_reserved);
+            g.spent = g.spent.saturating_add(actual_spent);
+            g.propagated_to_parent
+        };
+        if forward_to_parent {
+            if let Some(ref p) = self.parent {
+                p.receive_settlement(actual_spent, released_reserved);
+            }
+        }
     }
 }
 
@@ -217,7 +291,7 @@ impl JobContext {
         }
     }
 
-    /// Creates a new [`JobContext`] with a deterministic step/work budget (`fuel_limit`).
+    /// Creates a new [`JobContext`] with an immutable deterministic step/work budget (`fuel_limit`).
     pub fn with_fuel_limit(fuel_limit: u64) -> Self {
         Self {
             cancellation: CancellationToken::new(),
@@ -226,20 +300,28 @@ impl JobContext {
             max_dofs: None,
             memory_budget_bytes: None,
             fuel_limit: Some(fuel_limit),
-            fuel_spent: Arc::new(FuelState::new()),
+            fuel_spent: Arc::new(FuelState::with_limit(Some(fuel_limit), None)),
         }
     }
 
     /// Returns a cloned context sharing cancellation, deadline, progress, and fuel accounting
-    /// with an explicit deterministic `fuel_limit`.
+    /// with a monotonic (tighten-only) deterministic `fuel_limit`.
+    ///
+    /// Security invariant: `with_fuel(None)` or `with_fuel(Some(larger))` can NEVER weaken or
+    /// remove an existing tighter limit stored in the shared [`FuelState`].
     pub fn with_fuel(&self, fuel_limit: Option<u64>) -> Self {
+        let effective = match (self.fuel_spent.effective_limit(self.fuel_limit), fuel_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
         Self {
             cancellation: self.cancellation.clone(),
             deadline: self.deadline,
             progress: Arc::clone(&self.progress),
             max_dofs: self.max_dofs,
             memory_budget_bytes: self.memory_budget_bytes,
-            fuel_limit,
+            fuel_limit: effective,
             fuel_spent: Arc::clone(&self.fuel_spent),
         }
     }
@@ -312,7 +394,7 @@ impl JobContext {
         if self.fuel_spent.is_closed() {
             return Err(JobError::OutOfFuel);
         }
-        if let Some(limit) = self.fuel_limit {
+        if let Some(limit) = self.fuel_spent.effective_limit(self.fuel_limit) {
             if self.fuel_spent.load_committed() > limit {
                 return Err(JobError::OutOfFuel);
             }
@@ -351,7 +433,7 @@ impl JobContext {
             max_dofs: self.max_dofs,
             memory_budget_bytes: self.memory_budget_bytes,
             fuel_limit: Some(subtask_fuel_limit),
-            fuel_spent: Arc::new(FuelState::new()),
+            fuel_spent: Arc::new(FuelState::with_limit(Some(subtask_fuel_limit), None)),
         }
     }
 
@@ -359,7 +441,8 @@ impl JobContext {
     /// BEFORE launching a parallel subtask.
     ///
     /// Guarantees the strictly linearizable global invariant `fuel_spent + fuel_reserved <= fuel_limit`
-    /// at every instant with zero double-counting spikes on settlement or concurrent ARM64 access.
+    /// across arbitrary multi-level nesting (`Parent -> Child -> Grandchild -> ...`) and arbitrary
+    /// (including reversed or concurrent) settlement orders.
     pub fn reserve_subtask_budget(
         &self,
         requested_limit: u64,
@@ -367,9 +450,21 @@ impl JobContext {
         self.check()?;
         self.fuel_spent
             .reserve_checked(requested_limit, self.fuel_limit)?;
+        let child = Self {
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            progress: Arc::new(AtomicU32::new(0)),
+            max_dofs: self.max_dofs,
+            memory_budget_bytes: self.memory_budget_bytes,
+            fuel_limit: Some(requested_limit),
+            fuel_spent: Arc::new(FuelState::with_limit(
+                Some(requested_limit),
+                Some(Arc::clone(&self.fuel_spent)),
+            )),
+        };
         Ok(ReservedSubtaskBudget {
             parent: self.clone(),
-            child: self.subtask_budget(requested_limit),
+            child,
             reserved_units: requested_limit,
             settled: false,
         })
@@ -448,17 +543,16 @@ impl ReservedSubtaskBudget {
             return 0;
         }
         self.settled = true;
-        // Atomically seal child fuel state FIRST so no retained clone can continue consuming
-        // fuel after settlement (strictly non-reusable settled child context).
-        let actual_spent = self
+        // Atomically close child fuel state and pin any still-active grandchild reservations in
+        // `parent` so late/out-of-order grandchild settlements propagate recursively up the tree.
+        let (own_spent, release_from_parent) = self
             .child
             .fuel_spent
-            .close_and_load_spent()
-            .min(self.reserved_units);
+            .close_for_settlement(self.reserved_units);
         self.parent
             .fuel_spent
-            .settle_reservation(actual_spent, self.reserved_units);
-        actual_spent
+            .receive_settlement(own_spent, release_from_parent);
+        own_spent
     }
 
     /// Settles this subtask's actual consumed fuel into the parent, refunds any unused reserved
@@ -594,5 +688,87 @@ mod tests {
             assert!(parent.merge_subtask_fuel(sub).is_ok());
         }
         assert_eq!(parent.fuel_spent(), 200);
+    }
+
+    #[test]
+    fn hierarchical_three_level_reverse_and_concurrent_settlement_and_immutable_limits() {
+        // 1. Immutable global limit: `with_fuel(None)` and `with_fuel(Some(999))` CANNOT weaken 100!
+        let root = JobContext::with_fuel_limit(100);
+        let bypass_none = root.with_fuel(None);
+        let bypass_high = root.with_fuel(Some(999));
+        let tighter = root.with_fuel(Some(40));
+        assert_eq!(bypass_none.fuel_limit, Some(100));
+        assert_eq!(bypass_high.fuel_limit, Some(100));
+        assert_eq!(tighter.fuel_limit, Some(40));
+        assert_eq!(tighter.consume_fuel(41), Err(JobError::OutOfFuel));
+        assert!(bypass_none.consume_fuel(60).is_ok());
+        assert_eq!(bypass_none.consume_fuel(41), Err(JobError::OutOfFuel));
+        assert_eq!(bypass_high.consume_fuel(41), Err(JobError::OutOfFuel));
+        assert_eq!(root.fuel_spent(), 60);
+
+        // 2. Three-level hierarchy with REVERSE settlement order (Child settles BEFORE Grandchild!)
+        let parent = JobContext::with_fuel_limit(100);
+        let child = parent.reserve_subtask_budget(60).expect("child 60");
+        child.context().consume_fuel(10).expect("child own 10");
+        let grandchild = child
+            .context()
+            .reserve_subtask_budget(40)
+            .expect("grandchild 40");
+        let great_grandchild = grandchild
+            .context()
+            .reserve_subtask_budget(25)
+            .expect("great_grandchild 25");
+
+        // Settle child BEFORE grandchild and great_grandchild!
+        assert_eq!(child.settle(), 10);
+        assert_eq!(parent.fuel_spent(), 10);
+        assert_eq!(
+            parent.fuel_reserved(),
+            40,
+            "grandchild's 40 reservation MUST stay pinned in parent!"
+        );
+        // Parent cannot oversubscribe the pinned 40 units (10 + 40 = 50 committed -> max 50 more)
+        assert_eq!(
+            parent.reserve_subtask_budget(51).err(),
+            Some(JobError::OutOfFuel)
+        );
+
+        // Now settle grandchild BEFORE great_grandchild!
+        grandchild.context().consume_fuel(5).expect("gc own 5");
+        assert_eq!(grandchild.settle(), 5);
+        assert_eq!(parent.fuel_spent(), 15);
+        assert_eq!(
+            parent.fuel_reserved(),
+            25,
+            "great_grandchild's 25 reservation MUST stay pinned in parent!"
+        );
+
+        // Finally great_grandchild spends 18 and settles -> propagates all the way to parent!
+        great_grandchild.context().consume_fuel(18).expect("ggc 18");
+        assert_eq!(great_grandchild.settle(), 18);
+        assert_eq!(parent.fuel_spent(), 33);
+        assert_eq!(parent.fuel_reserved(), 0);
+        assert_eq!(parent.fuel_committed(), 33);
+
+        // 3. Concurrent racing settlement of child + two grandchildren across threads
+        let race_root = Arc::new(JobContext::with_fuel_limit(100));
+        let c = race_root.reserve_subtask_budget(60).expect("race child 60");
+        c.context().consume_fuel(6).expect("c 6");
+        let g1 = c.context().reserve_subtask_budget(25).expect("g1 25");
+        let g2 = c.context().reserve_subtask_budget(25).expect("g2 25");
+        let t1 = std::thread::spawn(move || {
+            g1.context().consume_fuel(11).expect("g1 11");
+            g1.settle()
+        });
+        let t2 = std::thread::spawn(move || {
+            g2.context().consume_fuel(13).expect("g2 13");
+            g2.settle()
+        });
+        let t3 = std::thread::spawn(move || c.settle());
+        let _ = t1.join().expect("t1");
+        let _ = t2.join().expect("t2");
+        let _ = t3.join().expect("t3");
+        assert_eq!(race_root.fuel_spent(), 30);
+        assert_eq!(race_root.fuel_reserved(), 0);
     }
 }

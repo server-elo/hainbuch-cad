@@ -49,6 +49,14 @@ jobs:
       - name: Verify Documentation, Version & 36-Tool MCP Consistency
         run: cargo test -p hainbuch-agent --test docs_consistency
 
+      - name: Run Native C++17 ASan + UBSan Cancellation Safety Harness
+        run: |
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+            crates/hainbuch-kernel/cpp/test_cancel_safety_asan.cpp \
+            -o /tmp/test_cancel_safety_asan
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/test_cancel_safety_asan
+
   build:
     strategy:
       fail-fast: false

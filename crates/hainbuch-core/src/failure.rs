@@ -249,11 +249,160 @@ pub enum RepairVerificationStatus {
     },
 }
 
+/// Per-feature transactional repair verification record emitted for single repairs AND every
+/// repaired feature inside a multi-step `DomainCommand::Batch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepairVerificationRecord {
+    pub feature_id: crate::FeatureId,
+    pub parameter_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tnp_ref_keys: Vec<String>,
+    pub verified_value: Option<f64>,
+    pub status: RepairVerificationStatus,
+}
+
+/// Shared industrial geometric verification policy applied uniformly across BOTH
+/// `PartDocument::apply_transactional_geometry_fit_repair` and `command_engine` commits.
+///
+/// Explicitly requires ALL 7 criteria:
+/// 1. Non-cancelled rebuild (`!cancelled`)
+/// 2. Non-stale geometry (`!geometry_stale`)
+/// 3. Valid B-Rep solid present (`solid.is_some()`)
+/// 4. Strictly finite positive volume (`volume_mm3.is_finite() && volume_mm3 > 0.0`, catching `NaN`/`Inf`)
+/// 5. Passed B-Rep topology & watertightness audit (`is_valid && solid_count > 0 && open_shell_count == 0`)
+/// 6. Zero `Severity::Error` diagnostics and zero broken TNP references on repaired target feature(s)
+/// 7. Zero newly introduced downstream `Severity::Error` diagnostics
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeometryVerificationPolicy {
+    pub require_brep_audit: bool,
+    pub forbid_new_downstream_errors: bool,
+    pub forbid_stale_geometry: bool,
+    pub forbid_tnp_reference_errors: bool,
+}
+
+impl Default for GeometryVerificationPolicy {
+    fn default() -> Self {
+        Self::strict()
+    }
+}
+
+impl GeometryVerificationPolicy {
+    pub const fn strict() -> Self {
+        Self {
+            require_brep_audit: true,
+            forbid_new_downstream_errors: true,
+            forbid_stale_geometry: true,
+            forbid_tnp_reference_errors: true,
+        }
+    }
+
+    /// Evaluates `build` against all policy criteria for `target_feature_id`, returning `Ok(volume_mm3)`
+    /// or a concrete failure reason describing which verification criterion failed.
+    pub fn verify_rebuild_for_feature(
+        &self,
+        build: &crate::eval::RebuildOutput,
+        target_feature_id: crate::FeatureId,
+        baseline_non_target_error_features: &std::collections::HashSet<crate::FeatureId>,
+    ) -> Result<f64, String> {
+        if build.cancelled {
+            return Err("Rebuild wurde abgebrochen (cancelled == true)".into());
+        }
+        if self.forbid_stale_geometry && build.geometry_stale {
+            return Err(
+                "Geometrie ist veraltet (geometry_stale == true wegen DAG-Zyklus oder ungueltiger Parameterbindung)"
+                    .into(),
+            );
+        }
+        if build.solid.is_none() {
+            return Err("Neuberechnung ergab keinen B-Rep-Volumenkoerper (solid == None)".into());
+        }
+        let vol = build.mass_props.volume_mm3;
+        if !vol.is_finite() || vol <= 0.0 {
+            return Err(format!(
+                "Ungueltiges oder nicht-endliches Volumen nach Reparatur ({vol} mm^3)"
+            ));
+        }
+
+        let target_errors: Vec<String> = build
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.feature_id == target_feature_id && d.severity == crate::eval::Severity::Error
+            })
+            .map(|d| d.message.clone())
+            .collect();
+        if !target_errors.is_empty() {
+            return Err(target_errors.join("; "));
+        }
+
+        if self.forbid_tnp_reference_errors {
+            let tnp_issues: Vec<String> = build
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.feature_id == target_feature_id
+                        && matches!(
+                            d.code,
+                            crate::eval::DiagCode::MissingReference
+                                | crate::eval::DiagCode::AmbiguousReference
+                                | crate::eval::DiagCode::ReferenceUncertain
+                        )
+                })
+                .map(|d| format!("[{:?}] {}", d.code, d.message))
+                .collect();
+            if !tnp_issues.is_empty() {
+                return Err(format!(
+                    "TNP-Referenzidentitaet von Feature #{target_feature_id} nicht verifiziert: {}",
+                    tnp_issues.join("; ")
+                ));
+            }
+        }
+
+        if self.require_brep_audit {
+            match build.geometry_audit.as_ref() {
+                None => {
+                    return Err("B-Rep-Geometrie-Audit fehlt nach Reparatur".into());
+                }
+                Some(audit) => {
+                    if !audit.is_valid || audit.solid_count == 0 || audit.open_shell_count > 0 {
+                        return Err(format!(
+                            "B-Rep-Audit nicht bestanden (is_valid={}, solids={}, open_shells={})",
+                            audit.is_valid, audit.solid_count, audit.open_shell_count
+                        ));
+                    }
+                }
+            }
+        }
+
+        if self.forbid_new_downstream_errors {
+            let new_downstream: Vec<String> = build
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.severity == crate::eval::Severity::Error
+                        && d.feature_id != target_feature_id
+                        && !baseline_non_target_error_features.contains(&d.feature_id)
+                })
+                .map(|d| format!("Feature #{}: {}", d.feature_id, d.message))
+                .collect();
+            if !new_downstream.is_empty() {
+                return Err(format!(
+                    "Reparatur fuehrte neue Downstream-Fehler ein: {}",
+                    new_downstream.join("; ")
+                ));
+            }
+        }
+
+        Ok(vol)
+    }
+}
+
 /// Result of a transactional, provenance-verified geometry repair commit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransactionalRepairOutcome {
     pub summary_de: String,
     pub verification: RepairVerificationStatus,
+    pub record: RepairVerificationRecord,
 }
 
 /// Actionable remedy derived deterministically from an operation failure and optional [`GeometryFit`].

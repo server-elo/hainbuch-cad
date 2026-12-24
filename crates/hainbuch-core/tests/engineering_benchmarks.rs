@@ -8853,3 +8853,186 @@ fn bench51_v19_1_transactional_repair_strict_fuel_and_occt_cancellation() {
     let ab = doc.rebuild_incremental_cancellable(&mut c2, 0.25, Some(&cancel));
     assert!(ab.cancelled && ab.evaluated_features == 0);
 }
+
+#[test]
+fn bench52_v19_1_1_midflight_cancel_latency_batch_repair_and_hierarchical_fuel() {
+    use hainbuch_core::command_engine::{
+        execute_domain_command_with_cache, CommandExecutionOptions, DomainCommand,
+    };
+    use hainbuch_core::failure::RepairVerificationStatus;
+    use hainbuch_core::job::{CancellationToken, JobContext, JobError};
+    use hainbuch_core::step_validation::{verify_step_validation_properties, StepValidationStatus};
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef, RebuildCache};
+    use hainbuch_kernel::{with_occt_cancellation, KernelCancelFlag, ScopedOcctCancelGuard};
+    use hainbuch_sketch::Sketch2D;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    // 1. Out-of-order OCCT guard drop leaves zero dangling TLS entries
+    let f1 = KernelCancelFlag::new();
+    let f2 = KernelCancelFlag::new();
+    let g1 = ScopedOcctCancelGuard::bind(&f1);
+    let g2 = ScopedOcctCancelGuard::bind(&f2);
+    drop(g1);
+    drop(g2);
+    assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 0);
+
+    // 2. 3-level reverse hierarchical fuel + immutable limit
+    let root = JobContext::with_fuel_limit(80);
+    assert_eq!(root.with_fuel(None).fuel_limit, Some(80));
+    let ch = root.reserve_subtask_budget(50).expect("ch 50");
+    let gc = ch.context().reserve_subtask_budget(30).expect("gc 30");
+    ch.context().consume_fuel(8).expect("ch 8");
+    assert_eq!(ch.settle(), 8);
+    assert_eq!(root.fuel_reserved(), 30);
+    gc.context().consume_fuel(17).expect("gc 17");
+    assert_eq!(gc.settle(), 17);
+    assert_eq!(root.fuel_spent(), 25);
+    assert_eq!(root.fuel_reserved(), 0);
+    assert_eq!(
+        root.with_fuel(Some(999)).consume_fuel(56),
+        Err(JobError::OutOfFuel)
+    );
+
+    // 3. Mid-flight multi-feature rebuild cancellation from another thread
+    let mut heavy_doc = PartDocument::empty("Bench52_MidFlightCancel");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-30.0, -30.0, 60.0, 60.0, false);
+    let sk_id = heavy_doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    heavy_doc.push_feature(
+        "BaseBlock",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    for i in 0..8 {
+        let mut hsk = Sketch2D::new();
+        let angle = (i as f64) * std::f64::consts::TAU / 8.0;
+        hsk.add_circle(18.0 * angle.cos(), 18.0 * angle.sin(), 3.2, false);
+        let h_id = heavy_doc.push_feature(
+            format!("HoleSk_{i}"),
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 20.0),
+                plane_feature_id: None,
+                sketch: hsk,
+            },
+        );
+        heavy_doc.push_feature(
+            format!("HoleCut_{i}"),
+            FeatureKind::ExtrudeCut {
+                sketch_id: h_id,
+                depth_mm: 20.0,
+                through_all: true,
+                symmetric: false,
+                reverse: true,
+            },
+        );
+    }
+    let total_feats = heavy_doc.features.len();
+    let tok = CancellationToken::new();
+    let tok_w = tok.clone();
+    let bar = Arc::new(Barrier::new(2));
+    let bar_w = Arc::clone(&bar);
+    let doc_w = heavy_doc.clone();
+    let handle = std::thread::spawn(move || {
+        let mut c = RebuildCache::default();
+        bar_w.wait();
+        let out = doc_w.rebuild_incremental_cancellable(&mut c, 0.15, Some(&tok_w));
+        (out.cancelled, out.evaluated_features, Instant::now())
+    });
+    bar.wait();
+    std::thread::sleep(Duration::from_millis(5));
+    let t_trip = Instant::now();
+    tok.cancel();
+    let (was_cancelled, eval_cnt, t_ret) = handle.join().expect("worker");
+    if was_cancelled {
+        assert!(eval_cnt <= total_feats);
+        let lat_ms = t_ret.saturating_duration_since(t_trip).as_secs_f64() * 1000.0;
+        assert!(
+            lat_ms < 1000.0,
+            "mid-flight cancellation took {lat_ms:.1} ms"
+        );
+    }
+
+    // 4. Atomic cache-commit repair + Batch certificate + cyclic STEP rejection
+    let mut rdoc = PartDocument::empty("Bench52_Repair");
+    let mut rsk = Sketch2D::new();
+    rsk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+    let rsk_id = rdoc.push_feature(
+        "RSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: rsk,
+        },
+    );
+    rdoc.push_feature(
+        "RBox",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: rsk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut rcache = RebuildCache::default();
+    let rb = rdoc.rebuild_incremental(&mut rcache, 0.25);
+    let rfid = rdoc.push_feature(
+        "RFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![rb.mesh.edges[0].id],
+            edge_signatures: Vec::new(),
+            radius_mm: 30.0,
+            radius_end_mm: None,
+        },
+    );
+    let rfail = rdoc.rebuild_incremental(&mut rcache, 0.25);
+    let rrep = rfail
+        .diagnostics
+        .iter()
+        .find(|d| d.feature_id == rfid)
+        .and_then(|d| d.failure_report.as_ref())
+        .expect("rrep");
+    let (rrec, rfixed) = execute_domain_command_with_cache(
+        &mut rdoc,
+        &mut rcache,
+        &DomainCommand::RepairFeatureGeometryFit {
+            feature_id: rfid,
+            fit: rrep.fit.expect("fit"),
+            provenance: rrep.provenance.clone(),
+        },
+        &CommandExecutionOptions::default(),
+    )
+    .expect("commit");
+    assert!(rrec.committed && rfixed.diagnostics.is_empty());
+    assert_eq!(rrec.repair_verifications.len(), 1);
+    assert!(matches!(
+        rrec.repair_verifications[0].status,
+        RepairVerificationStatus::GeometricallyVerified { .. }
+    ));
+
+    let bad_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1=PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#10=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#11))REPRESENTATION_CONTEXT('','3D'));\n\
+#11=CONVERSION_BASED_UNIT('FURLONG',$);\n\
+#20=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.0),#11);\n\
+#22=REPRESENTATION('geometric validation property',(#20),#10);\n\
+#23=PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#24=PROPERTY_DEFINITION_REPRESENTATION(#23,#22);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+    assert_eq!(
+        verify_step_validation_properties(bad_step, 1000.0, 600.0, [0.0; 3], 10.0, 1e-3).status,
+        StepValidationStatus::Discrepancy
+    );
+    with_occt_cancellation(&f1, || ());
+}

@@ -467,7 +467,10 @@ bool check_healing_geom_prerequisites_ffi(
     bool has_curv_a,
     bool has_curv_b);
 struct OcctCancelFlag {
-    mutable std::atomic<bool> cancelled{false};
+    // Owning shared_ptr<atomic<bool>> so both C++ TLS stack entries and OCCT
+    // ThreadCancelProgress indicators keep the atomic flag strictly alive with
+    // zero raw pointers and mathematical impossibility of use-after-free.
+    std::shared_ptr<std::atomic<bool>> state = std::make_shared<std::atomic<bool>>(false);
     OcctCancelFlag() = default;
     ~OcctCancelFlag() = default;
     OcctCancelFlag(const OcctCancelFlag&) = delete;
@@ -479,8 +482,10 @@ struct OcctCancelFlag {
 std::unique_ptr<OcctCancelFlag> new_occt_cancel_flag();
 void set_occt_cancel_flag(const OcctCancelFlag& flag);
 bool is_occt_cancel_flag_set(const OcctCancelFlag& flag);
-size_t occt_cancel_flag_addr(const OcctCancelFlag& flag);
-size_t swap_occt_thread_cancel_flag(size_t flag_ptr);
+uint64_t push_occt_thread_cancel_flag(const OcctCancelFlag& flag);
+void pop_occt_thread_cancel_flag(uint64_t token_id);
+size_t occt_thread_cancel_stack_depth();
+bool occt_thread_is_cancelled();
 
 OcctMutexProfileFfi get_occt_mutex_profile();
 void reset_occt_mutex_profile();

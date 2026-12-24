@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v19.1.1] - 2026-12-24
+
+### Behoben & Gehärtet in v19.1.1 — Memory-Safe Owning TLS Cancellation, Hierarchische Fuel-Abrechnung, Strikte Geometrie-Verifikationspolitik, Fail-Closed STEP-Einheiten & Native ASan/UBSan-CI (`val24`, `bench52`, unverändert 36 MCP-Tools)
+- **P0 — Speichersicherer OCCT-Cancellation-Guard (`!Send + !Sync`, Owning `shared_ptr`-TLS-Stack & `with_occt_cancellation`)** ([occt_bridge.h](crates/hainbuch-kernel/cpp/occt_bridge.h), [occt_bridge.cpp](crates/hainbuch-kernel/cpp/occt_bridge.cpp), [lib.rs](crates/hainbuch-kernel/src/lib.rs)):
+  - Entfernt rohe Zeiger (`prev_ptr` / `occt_cancel_flag_addr`) aus TLS und `ThreadCancelProgress` vollständig; C++ hält nun einen besitzenden `std::shared_ptr<std::atomic<bool>>`-TLS-Stack mit monotonen `token_id`-Einträgen, wodurch Use-after-free selbst bei beliebiger Out-of-Order-Freigabe oder parallelen OCCT-TBB-Threads ausgeschlossen ist.
+  - `ScopedOcctCancelGuard` ist über `PhantomData<std::rc::Rc<()>>` compile-time-geprüft `!Send` und `!Sync`; neue lexikalisch gekapselte API `with_occt_cancellation()` garantiert strukturierte Lebensdauern inkl. Unwind-Cleanup.
+- **P2 — Abbrechbare OCCT-Kernel-Warteschlange & echte Mid-Flight-Cancellation-Tests** ([occt_bridge.cpp](crates/hainbuch-kernel/cpp/occt_bridge.cpp), [independent_validation_lab.rs](crates/hainbuch-core/tests/independent_validation_lab.rs), [engineering_benchmarks.rs](crates/hainbuch-core/tests/engineering_benchmarks.rs)):
+  - Rüstet `g_occt_kernel_mutex` auf `std::recursive_timed_mutex` um, sodass wartende abbrechbare OCCT-Operationen innerhalb von `<= 1 ms` mit `KernelErrorCode::Cancelled` aus der Mutex-Warteschlange ausbrechen (Destruktoren bleiben nicht-werfend).
+  - Neue synchronisierte Mid-Flight- & Queue-Abbruchtests mit P95-Latenzprüfung (`val24`, `bench52`) sowie nativer C++17-ASan+UBSan-Harness (`crates/hainbuch-kernel/cpp/test_cancel_safety_asan.cpp`), fest integriert in `.github/workflows/ci.yml`.
+- **P1 — Hierarchische Mehrstufen-Fuel-Abrechnung & unveränderliches globales Limit** ([job.rs](crates/hainbuch-core/src/job.rs)):
+  - Verschiebt `limit: Option<u64>` unveränderlich in `FuelState`, sodass `with_fuel(None)` oder `with_fuel(Some(larger))` bestehende Obergrenzen niemals aufweichen können (monoton verschärfend).
+  - Rekursive `parent: Option<Arc<FuelState>>`-Abrechnung (`close_for_settlement` + `receive_settlement`) pinnt offene Grandchild-Reservierungen im Parent und propagiert verspätete oder parallele Abrechnungen über beliebige Ebenen (`Parent -> Child -> Grandchild -> ...`) deadlock-frei (Child-vor-Parent-Lock-Ordnung) ohne Fuel-Verlust.
+- **P1/P2 — Gemeinsame strenge `GeometryVerificationPolicy`, atomare Cache-Übernahme & individuelle Batch-Reparaturzertifikate** ([failure.rs](crates/hainbuch-core/src/failure.rs), [document.rs](crates/hainbuch-core/src/document.rs), [command_engine.rs](crates/hainbuch-core/src/command_engine.rs)):
+  - Einheitliches 7-Kriterien-Gate (`!cancelled`, `!geometry_stale`, `solid.is_some()`, `volume_mm3.is_finite() && > 0.0` gegen `NaN`/`Inf`, bestandenes B-Rep-Audit `is_valid && solid_count > 0 && open_shell_count == 0`, 0 Ziel-Fehler & 0 TNP-Referenzfehler, 0 neue Downstream-Fehler).
+  - `PartDocument::apply_transactional_geometry_fit_repair()` übernimmt geprüfte Dokument- und `RebuildCache`-Artefakte atomar ohne ungesicherten zweiten Rebuild.
+  - `CommandReceipt::repair_verifications: Vec<RepairVerificationRecord>` liefert individuelle Zertifikate je repariertem Feature inkl. Post-Batch-Parameterprüfung und konsistenter Transaktions-Hash-Provenance in `DomainCommand::Batch`.
+- **P1 — Zyklische & unbekannte STEP-Einheiten fail-closed abgesichert** ([step_validation.rs](crates/hainbuch-core/src/step_validation.rs)):
+  - Zyklenschutz (`visited: BTreeSet<u64>`) bei der STEP-Einheitenauflösung, Auflösung expliziter `LENGTH_MEASURE_WITH_UNIT`-Referenzen und striktes Fail-Closed (`StepValidationStatus::Discrepancy` bzw. `Err`) statt stillschweigender `1,0 mm`-Ersetzung bei zyklischen, fehlenden oder unbekannten STEP-Einheiten.
+
+---
+
 ## [v19.1.0] - 2026-12-24
 
 ### Behoben & Gehärtet in v19.1.0 — Strict Fuel Invariants, Transaktionale Geometrie-Reparatur-Verifikation & End-to-End OpenCASCADE Cooperative Cancellation (`val23`, `bench51`, unverändert 36 MCP-Tools)

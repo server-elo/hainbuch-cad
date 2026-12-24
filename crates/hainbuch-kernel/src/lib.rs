@@ -976,8 +976,10 @@ mod ffi {
         fn new_occt_cancel_flag() -> UniquePtr<OcctCancelFlag>;
         fn set_occt_cancel_flag(flag: &OcctCancelFlag);
         fn is_occt_cancel_flag_set(flag: &OcctCancelFlag) -> bool;
-        fn occt_cancel_flag_addr(flag: &OcctCancelFlag) -> usize;
-        fn swap_occt_thread_cancel_flag(flag_ptr: usize) -> usize;
+        fn push_occt_thread_cancel_flag(flag: &OcctCancelFlag) -> u64;
+        fn pop_occt_thread_cancel_flag(token_id: u64);
+        fn occt_thread_cancel_stack_depth() -> usize;
+        fn occt_thread_is_cancelled() -> bool;
     }
 }
 
@@ -1095,12 +1097,13 @@ struct KernelCancelFlagInner {
     raw: cxx::UniquePtr<ffi::OcctCancelFlag>,
 }
 
-// SAFETY: `OcctCancelFlag` contains only a `mutable std::atomic<bool>` accessed with
-// release/acquire ordering across threads and is kept alive by `Arc` until all guards drop.
+// SAFETY: `OcctCancelFlag` owns a `std::shared_ptr<std::atomic<bool>>` whose underlying
+// atomic flag is accessed with release/acquire ordering across threads and ref-counted
+// identically on both C++ TLS stack entries and OCCT `ThreadCancelProgress` instances.
 unsafe impl Send for KernelCancelFlagInner {}
 unsafe impl Sync for KernelCancelFlagInner {}
 
-/// Thread-safe cooperative cancellation handle backed by a genuine C++ `std::atomic<bool>`
+/// Thread-safe cooperative cancellation handle backed by a C++ `std::shared_ptr<std::atomic<bool>>`
 /// that can be bound to the current worker thread for OpenCASCADE `Message_ProgressIndicator`.
 #[derive(Clone)]
 pub struct KernelCancelFlag {
@@ -1143,39 +1146,63 @@ impl KernelCancelFlag {
             .as_ref()
             .is_some_and(ffi::is_occt_cancel_flag_set)
     }
-
-    #[inline]
-    fn raw_addr(&self) -> usize {
-        self.inner
-            .raw
-            .as_ref()
-            .map_or(0, ffi::occt_cancel_flag_addr)
-    }
 }
 
-/// RAII thread-local guard binding a [`KernelCancelFlag`] to OpenCASCADE's
-/// `ThreadCancelProgress` on the current worker thread. Supports nesting and restores
-/// the prior flag pointer unconditionally on drop (including stack unwinding).
+/// Strictly thread-bound (`!Send` and `!Sync`) RAII guard binding a [`KernelCancelFlag`]
+/// onto the current thread's owning C++ `std::shared_ptr` cancellation stack.
+///
+/// Memory-safety guarantees:
+/// - **Cannot cross threads** (`PhantomData<std::rc::Rc<()>>` enforces `!Send + !Sync` at compile time).
+/// - **Zero raw pointers in TLS**: C++ stores an owning `std::shared_ptr<std::atomic<bool>>` keyed
+///   by a monotonic `token_id`, so arbitrary out-of-order drops or panics can NEVER produce a
+///   dangling pointer or use-after-free.
 pub struct ScopedOcctCancelGuard {
     _flag: KernelCancelFlag,
-    prev_ptr: usize,
+    token_id: u64,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl ScopedOcctCancelGuard {
     pub fn bind(flag: &KernelCancelFlag) -> Self {
         let owned = flag.clone();
-        let prev_ptr = ffi::swap_occt_thread_cancel_flag(owned.raw_addr());
+        let token_id = owned
+            .inner
+            .raw
+            .as_ref()
+            .map_or(0, ffi::push_occt_thread_cancel_flag);
         Self {
             _flag: owned,
-            prev_ptr,
+            token_id,
+            _thread_bound: std::marker::PhantomData,
         }
+    }
+
+    /// Returns the active cancellation stack depth on the current OS thread (for diagnostics/tests).
+    #[inline]
+    pub fn current_thread_stack_depth() -> usize {
+        ffi::occt_thread_cancel_stack_depth()
+    }
+
+    /// Returns `true` if any active cancellation scope on the current OS thread has tripped.
+    #[inline]
+    pub fn current_thread_is_cancelled() -> bool {
+        ffi::occt_thread_is_cancelled()
     }
 }
 
 impl Drop for ScopedOcctCancelGuard {
     fn drop(&mut self) {
-        let _ = ffi::swap_occt_thread_cancel_flag(self.prev_ptr);
+        if self.token_id != 0 {
+            ffi::pop_occt_thread_cancel_flag(self.token_id);
+        }
     }
+}
+
+/// Preferred lexically scoped API binding `flag` to OpenCASCADE on the current thread for the
+/// exact duration of `f` (enforces structured LIFO lifetime and guarantees cleanup on panic).
+pub fn with_occt_cancellation<R>(flag: &KernelCancelFlag, f: impl FnOnce() -> R) -> R {
+    let _guard = ScopedOcctCancelGuard::bind(flag);
+    f()
 }
 
 #[derive(Debug, Clone, Error)]
@@ -9808,5 +9835,59 @@ mod tests {
             "Coplanar split seam must be classified as G2 curvature-continuous, got {rep_split:?}"
         );
         assert!(rep_split.max_g1_angle_deg < 1e-3);
+    }
+
+    #[test]
+    fn v19_1_1_occt_cancel_guard_is_not_send_not_sync_and_safe_under_out_of_order_drop() {
+        // Compile-time negative trait assertions: if `ScopedOcctCancelGuard` ever becomes `Send`
+        // or `Sync`, these calls fail to compile with E0283 ambiguity!
+        trait AssertNotSend<Marker = ()> {
+            fn assert_not_send() {}
+        }
+        impl<T: ?Sized> AssertNotSend<()> for T {}
+        struct IsSend;
+        impl<T: ?Sized + Send> AssertNotSend<IsSend> for T {}
+
+        trait AssertNotSync<Marker = ()> {
+            fn assert_not_sync() {}
+        }
+        impl<T: ?Sized> AssertNotSync<()> for T {}
+        struct IsSync;
+        impl<T: ?Sized + Sync> AssertNotSync<IsSync> for T {}
+
+        <ScopedOcctCancelGuard as AssertNotSend<_>>::assert_not_send();
+        <ScopedOcctCancelGuard as AssertNotSync<_>>::assert_not_sync();
+
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 0);
+        assert!(!ScopedOcctCancelGuard::current_thread_is_cancelled());
+
+        // Out-of-order nested guard drop: drop `ga` BEFORE `gb`, then drop `gb`
+        let fa = KernelCancelFlag::new();
+        let fb = KernelCancelFlag::new();
+        let ga = ScopedOcctCancelGuard::bind(&fa);
+        let gb = ScopedOcctCancelGuard::bind(&fb);
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 2);
+        drop(ga);
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 1);
+        assert!(!ScopedOcctCancelGuard::current_thread_is_cancelled());
+        fb.cancel();
+        assert!(ScopedOcctCancelGuard::current_thread_is_cancelled());
+        drop(gb);
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 0);
+        assert!(!ScopedOcctCancelGuard::current_thread_is_cancelled());
+
+        // Lexically scoped closure API `with_occt_cancellation` cleans up cleanly even on unwind
+        let fc = KernelCancelFlag::new();
+        fc.cancel();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_occt_cancellation(&fc, || {
+                assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 1);
+                assert!(ScopedOcctCancelGuard::current_thread_is_cancelled());
+                panic!("simulated unwind");
+            })
+        }));
+        assert!(res.is_err());
+        assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 0);
+        assert!(!ScopedOcctCancelGuard::current_thread_is_cancelled());
     }
 }

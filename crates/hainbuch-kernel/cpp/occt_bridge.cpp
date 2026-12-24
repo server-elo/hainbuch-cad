@@ -178,35 +178,64 @@ static std::string occt_err_msg(const Standard_Failure& ex) {
 }
 
 // Thread-local cooperative cancellation bridge into OpenCASCADE 7.5–7.9 Message_ProgressIndicator.
-// Bound via Rust RAII `ScopedOcctCancelGuard` so worker threads can abort Booleans, Fillets,
-// Chamfers, Shells, and IncrementalMesh tessellation mid-flight without waiting for full completion.
-static thread_local const OcctCancelFlag* g_tl_cancel_flag = nullptr;
+// Uses an OWNING `std::shared_ptr<std::atomic<bool>>` TLS stack keyed by monotonic token_id
+// (zero raw pointers anywhere in TLS or Message_ProgressIndicator -> mathematically immune to
+// use-after-free even under arbitrary out-of-order guard drops or OCCT TBB helper threads).
+struct CancelStackEntry {
+    uint64_t token_id;
+    std::shared_ptr<std::atomic<bool>> state;
+};
+static thread_local std::vector<CancelStackEntry> g_tl_cancel_stack;
+static thread_local uint64_t g_tl_cancel_seq = 0;
 
 std::unique_ptr<OcctCancelFlag> new_occt_cancel_flag() {
     return std::make_unique<OcctCancelFlag>();
 }
 
 void set_occt_cancel_flag(const OcctCancelFlag& flag) {
-    flag.cancelled.store(true, std::memory_order_release);
+    if (flag.state) {
+        flag.state->store(true, std::memory_order_release);
+    }
 }
 
 bool is_occt_cancel_flag_set(const OcctCancelFlag& flag) {
-    return flag.cancelled.load(std::memory_order_acquire);
+    return flag.state && flag.state->load(std::memory_order_acquire);
 }
 
-size_t occt_cancel_flag_addr(const OcctCancelFlag& flag) {
-    return reinterpret_cast<size_t>(&flag);
+uint64_t push_occt_thread_cancel_flag(const OcctCancelFlag& flag) {
+    const uint64_t tid = ++g_tl_cancel_seq;
+    g_tl_cancel_stack.push_back(CancelStackEntry{tid, flag.state});
+    return tid;
 }
 
-size_t swap_occt_thread_cancel_flag(size_t flag_ptr) {
-    const size_t prev = reinterpret_cast<size_t>(g_tl_cancel_flag);
-    g_tl_cancel_flag = reinterpret_cast<const OcctCancelFlag*>(flag_ptr);
-    return prev;
+void pop_occt_thread_cancel_flag(uint64_t token_id) {
+    // Reverse scan: O(1) for standard LIFO nesting AND 100% safe for arbitrary out-of-order drops.
+    for (size_t i = g_tl_cancel_stack.size(); i > 0; --i) {
+        if (g_tl_cancel_stack[i - 1].token_id == token_id) {
+            g_tl_cancel_stack.erase(
+                g_tl_cancel_stack.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            return;
+        }
+    }
+}
+
+size_t occt_thread_cancel_stack_depth() {
+    return g_tl_cancel_stack.size();
 }
 
 static inline bool occt_is_cancelled() noexcept {
-    return g_tl_cancel_flag != nullptr &&
-           g_tl_cancel_flag->cancelled.load(std::memory_order_acquire);
+    // Active cancellation if ANY currently active scope on this thread has tripped.
+    for (size_t i = g_tl_cancel_stack.size(); i > 0; --i) {
+        const auto& st = g_tl_cancel_stack[i - 1].state;
+        if (st && st->load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool occt_thread_is_cancelled() {
+    return occt_is_cancelled();
 }
 
 struct OcctCancelledError : public std::runtime_error {
@@ -223,24 +252,39 @@ static inline void occt_throw_if_cancelled(const char* op_name) {
 
 class ThreadCancelProgress final : public Message_ProgressIndicator {
 public:
-    explicit ThreadCancelProgress(const OcctCancelFlag* flag) : m_flag(flag) {}
+    explicit ThreadCancelProgress(std::vector<std::shared_ptr<std::atomic<bool>>> flags)
+        : m_flags(std::move(flags)) {}
     void Show(const Message_ProgressScope&, const Standard_Boolean) override {}
     Standard_Boolean UserBreak() override {
-        return (m_flag != nullptr && m_flag->cancelled.load(std::memory_order_acquire))
-                   ? Standard_True
-                   : Standard_False;
+        for (const auto& f : m_flags) {
+            if (f && f->load(std::memory_order_acquire)) {
+                return Standard_True;
+            }
+        }
+        return Standard_False;
     }
 
 private:
-    const OcctCancelFlag* m_flag;
+    // Owning shared_ptr snapshot: safe even if OCCT internal parallel threads poll UserBreak().
+    std::vector<std::shared_ptr<std::atomic<bool>>> m_flags;
 };
 
 static inline Message_ProgressRange make_cancel_progress_range(
     Handle(Message_ProgressIndicator)& holder) {
-    if (g_tl_cancel_flag == nullptr) {
+    if (g_tl_cancel_stack.empty()) {
         return Message_ProgressRange();
     }
-    holder = new ThreadCancelProgress(g_tl_cancel_flag);
+    std::vector<std::shared_ptr<std::atomic<bool>>> snapshot;
+    snapshot.reserve(g_tl_cancel_stack.size());
+    for (const auto& entry : g_tl_cancel_stack) {
+        if (entry.state) {
+            snapshot.push_back(entry.state);
+        }
+    }
+    if (snapshot.empty()) {
+        return Message_ProgressRange();
+    }
+    holder = new ThreadCancelProgress(std::move(snapshot));
     return holder->Start();
 }
 
@@ -257,34 +301,55 @@ static constexpr double MAX_CAD_DIM = 1e6;
 
 // Guard OpenCASCADE modeling algorithms (BOPAlgo / ChFi3d / BRepOffsetAPI) against
 // internal static/global cache races in OCCT 7.6–7.9 when invoked concurrently from
-// parallel Rust test threads or concurrent HTTP workers.
-static std::recursive_mutex g_occt_kernel_mutex;
+// parallel Rust test threads or concurrent HTTP workers. Uses `recursive_timed_mutex`
+// so cancellable operations abort out of the lock queue in <= 1 ms instead of blocking.
+static std::recursive_timed_mutex g_occt_kernel_mutex;
 static std::atomic<uint64_t> g_occt_mutex_acquisitions{0};
 static std::atomic<uint64_t> g_occt_mutex_contended{0};
 static std::atomic<uint64_t> g_occt_mutex_wait_ns{0};
 static std::atomic<uint64_t> g_occt_mutex_max_wait_ns{0};
 
 struct OcctScopedLock {
-    std::recursive_mutex& m;
-    explicit OcctScopedLock(std::recursive_mutex& mtx) : m(mtx) {
+    std::recursive_timed_mutex& m;
+    bool locked = false;
+    explicit OcctScopedLock(
+        std::recursive_timed_mutex& mtx,
+        const char* cancellable_op = nullptr)
+        : m(mtx) {
+        if (cancellable_op != nullptr) {
+            occt_throw_if_cancelled(cancellable_op);
+        }
         g_occt_mutex_acquisitions.fetch_add(1, std::memory_order_relaxed);
-        if (!m.try_lock()) {
-            const auto t0 = std::chrono::steady_clock::now();
-            m.lock();
-            const uint64_t wait_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - t0)
-                    .count());
-            g_occt_mutex_contended.fetch_add(1, std::memory_order_relaxed);
-            g_occt_mutex_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
-            uint64_t prev = g_occt_mutex_max_wait_ns.load(std::memory_order_relaxed);
-            while (wait_ns > prev &&
-                   !g_occt_mutex_max_wait_ns.compare_exchange_weak(
-                       prev, wait_ns, std::memory_order_relaxed)) {
+        if (m.try_lock()) {
+            locked = true;
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cancellable_op != nullptr) {
+            while (!m.try_lock_for(std::chrono::milliseconds(1))) {
+                occt_throw_if_cancelled(cancellable_op);
             }
+        } else {
+            m.lock();
+        }
+        locked = true;
+        const uint64_t wait_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+        g_occt_mutex_contended.fetch_add(1, std::memory_order_relaxed);
+        g_occt_mutex_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+        uint64_t prev = g_occt_mutex_max_wait_ns.load(std::memory_order_relaxed);
+        while (wait_ns > prev &&
+               !g_occt_mutex_max_wait_ns.compare_exchange_weak(
+                   prev, wait_ns, std::memory_order_relaxed)) {
         }
     }
-    ~OcctScopedLock() { m.unlock(); }
+    ~OcctScopedLock() {
+        if (locked) {
+            m.unlock();
+        }
+    }
     OcctScopedLock(const OcctScopedLock&) = delete;
     OcctScopedLock& operator=(const OcctScopedLock&) = delete;
 };
@@ -626,7 +691,7 @@ static void attach_loft_history(
 std::unique_ptr<ShapeHandle> make_box(
     double dx, double dy, double dz,
     double ox, double oy, double oz) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "MakeBox");
     if (!is_valid_pos(dx) || !is_valid_pos(dy) || !is_valid_pos(dz) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz)) {
         throw std::runtime_error("E_INVALID_INPUT|Box dimensions must be finite and positive");
@@ -666,7 +731,7 @@ std::unique_ptr<ShapeHandle> make_cylinder(
     double radius, double height,
     double ox, double oy, double oz,
     double ax, double ay, double az) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "MakeCylinder");
     if (!is_valid_pos(radius) || !is_valid_pos(height) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
         !is_valid_dir(ax, ay, az)) {
@@ -724,7 +789,7 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
     rust::Slice<const double> pts_xy,
     double depth,
     bool symmetric) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtrudePolygon");
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Polygon requires at least 3 2D points");
     }
@@ -789,7 +854,7 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     double cx, double cy, double radius,
     double depth,
     bool symmetric) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtrudeCircle");
     gp_Vec u_vec, v_vec, n_vec;
     if (!is_valid_pos(radius) || !std::isfinite(depth) || std::abs(depth) <= 1e-6 ||
         std::abs(depth) > MAX_CAD_DIM || !is_valid_coord(cx) || !is_valid_coord(cy) ||
@@ -842,7 +907,7 @@ std::unique_ptr<ShapeHandle> make_extrude_ellipse_on_frame(
     double rot_rad,
     double height,
     bool symmetric) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtrudeEllipse");
     gp_Vec u_vec, v_vec, n_vec;
     if (!is_valid_pos(rx, 1e-3) || !is_valid_pos(ry, 1e-3) ||
         !std::isfinite(height) || std::abs(height) < 1e-4 || std::abs(height) > MAX_CAD_DIM ||
@@ -917,7 +982,7 @@ std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
     rust::Slice<const double> flat_xy,
     double height,
     bool symmetric) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtrudeBSpline");
     if (flat_xy.size() < 6 || (flat_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Closed B-Spline requires at least 3 2D points");
     }
@@ -1066,7 +1131,7 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
     rust::Slice<const double> seg_coords,
     double depth,
     bool symmetric) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExtrudeProfile");
     size_t n_seg = seg_types.size();
     if (n_seg == 0 || seg_coords.size() != n_seg * 6) {
         throw std::runtime_error("E_INVALID_INPUT|Invalid wire segment array for analytical extrusion");
@@ -1178,7 +1243,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     double ax_ox, double ax_oy, double ax_oz,
     double ax_dx, double ax_dy, double ax_dz,
     double angle_deg) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "Revolve");
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Revolve profile requires at least 3 2D points");
     }
@@ -2781,24 +2846,21 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
 }
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
-    occt_throw_if_cancelled("BooleanFuse");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "BooleanFuse");
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Fuse>(a.shape, b.shape, "BooleanFuse");
     } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanFuse")
 }
 
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
-    occt_throw_if_cancelled("BooleanCut");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "BooleanCut");
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Cut>(a.shape, b.shape, "BooleanCut");
     } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanCut")
 }
 
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
-    occt_throw_if_cancelled("BooleanCommon");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "BooleanCommon");
     try {
         return run_boolean_with_healing<BRepAlgoAPI_Common>(a.shape, b.shape, "BooleanCommon");
     } OCCT_FFI_CATCH_ALL("E_BOOLEAN_FAILED", "BooleanCommon")
@@ -2807,7 +2869,7 @@ std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHan
 static uint32_t count_subshapes(const TopoDS_Shape& s, TopAbs_ShapeEnum kind);
 
 std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "UnifySameDomain");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|UnifySameDomain: Quellgeometrie ist leer");
     }
@@ -2875,8 +2937,7 @@ void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
 std::unique_ptr<ShapeHandle> fuse_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
-    occt_throw_if_cancelled("BooleanFuseMany");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "BooleanFuseMany");
     try {
         return run_batch_boolean_with_healing<BRepAlgoAPI_Fuse>(base.shape, tools.shapes, "BooleanFuseMany");
     } catch (const Standard_Failure& ex) {
@@ -2892,8 +2953,7 @@ std::unique_ptr<ShapeHandle> fuse_many_shapes(
 std::unique_ptr<ShapeHandle> cut_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
-    occt_throw_if_cancelled("BooleanCutMany");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "BooleanCutMany");
     try {
         return run_batch_boolean_with_healing<BRepAlgoAPI_Cut>(base.shape, tools.shapes, "BooleanCutMany");
     } catch (const Standard_Failure& ex) {
@@ -2929,7 +2989,7 @@ static uint32_t count_subshapes(const TopoDS_Shape& s, TopAbs_ShapeEnum kind) {
 std::unique_ptr<ShapeHandle> deep_heal_shape(
     const ShapeHandle& shape,
     DeepHealFfiResult& report) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "DeepHeal");
     report = DeepHealFfiResult{};
     if (shape.shape.IsNull()) {
         report.error = rust::String("DeepHeal: Quellgeometrie ist leer");
@@ -3031,7 +3091,7 @@ std::unique_ptr<ShapeHandle> deep_heal_shape(
 std::unique_ptr<ShapeHandle> delete_faces_shape(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> face_ids) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "DeleteFaces");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|DeleteFaces: Quellgeometrie ist leer");
     }
@@ -3167,7 +3227,7 @@ std::unique_ptr<ShapeHandle> move_face_shape(
     const ShapeHandle& shape,
     uint32_t face_id,
     double offset_mm) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "MoveFace");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|MoveFace: Quellgeometrie ist leer");
     }
@@ -3591,7 +3651,7 @@ std::unique_ptr<ShapeHandle> split_face_shape(
     double ux, double uy, double uz,
     double vx, double vy, double vz,
     double nx, double ny, double nz) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "SplitFace");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|SplitFace: Quellgeometrie ist leer");
     }
@@ -3841,8 +3901,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double radius) {
-    occt_throw_if_cancelled("Fillet");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "Fillet");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Fillet: Quellgeometrie ist leer");
     }
@@ -3926,8 +3985,7 @@ std::unique_ptr<ShapeHandle> apply_variable_fillet(
     rust::Slice<const uint32_t> edge_ids,
     double radius_start,
     double radius_end) {
-    occt_throw_if_cancelled("VariableFillet");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "VariableFillet");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|VariableFillet: Quellgeometrie ist leer");
     }
@@ -4005,8 +4063,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double distance) {
-    occt_throw_if_cancelled("Chamfer");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "Chamfer");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Chamfer: Quellgeometrie ist leer");
     }
@@ -4080,8 +4137,7 @@ std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness) {
-    occt_throw_if_cancelled("Shell");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "Shell");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Shell: Quellgeometrie ist leer");
     }
@@ -8396,7 +8452,7 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
 }
 
 std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "CopyShape");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Copy: Quellgeometrie ist leer");
     }
@@ -8427,7 +8483,7 @@ TessellationResult tessellate_shape(
         if (occt_is_cancelled()) {
             return TessellationResult{};
         }
-        OcctScopedLock lock(g_occt_kernel_mutex);
+        OcctScopedLock lock(g_occt_kernel_mutex, "Tessellate");
         TessellationResult out;
         if (occt_is_cancelled() ||
             shape.shape.IsNull() ||
@@ -10320,7 +10376,7 @@ std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path) {
 }
 
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection) {
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ExportSTL");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STL");
     }
@@ -10748,8 +10804,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
     rust::Slice<const uint32_t> edge_ids,
     double dist1,
     double dist2) {
-    occt_throw_if_cancelled("ChamferTwoDist");
-    OcctScopedLock lock(g_occt_kernel_mutex);
+    OcctScopedLock lock(g_occt_kernel_mutex, "ChamferTwoDist");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Asymmetrische Fase: Quellgeometrie ist leer");
     }

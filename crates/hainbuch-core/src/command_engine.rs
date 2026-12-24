@@ -122,6 +122,10 @@ pub struct CommandReceipt {
     /// cleanly separating numerical bound conformance from live OCCT B-Rep rebuild proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_verification: Option<crate::failure::RepairVerificationStatus>,
+    /// Individual per-feature repair verification certificates (covers every repaired feature
+    /// inside both single commands and multi-feature `DomainCommand::Batch` executions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_verifications: Vec<crate::failure::RepairVerificationRecord>,
 }
 
 fn validate_identifier(name: &str, label: &str) -> Result<(), CommandError> {
@@ -142,6 +146,7 @@ fn validate_identifier(name: &str, label: &str) -> Result<(), CommandError> {
 fn apply_single_command(
     doc: &mut PartDocument,
     cmd: &DomainCommand,
+    tx_base_doc_hash: &ContentHash,
 ) -> Result<String, CommandError> {
     match cmd {
         DomainCommand::SetPartName { name } => {
@@ -292,8 +297,13 @@ fn apply_single_command(
                         .into(),
                 ));
             };
-            doc.apply_verified_geometry_fit_repair(*feature_id, fit, prov)
-                .map_err(CommandError::InvalidInput)
+            doc.apply_verified_geometry_fit_repair_for_revision(
+                *feature_id,
+                fit,
+                prov,
+                tx_base_doc_hash,
+            )
+            .map_err(CommandError::InvalidInput)
         }
         DomainCommand::Batch { commands } => {
             if commands.is_empty() {
@@ -301,7 +311,7 @@ fn apply_single_command(
             }
             let mut summaries = Vec::with_capacity(commands.len());
             for sub in commands {
-                summaries.push(apply_single_command(doc, sub)?);
+                summaries.push(apply_single_command(doc, sub, tx_base_doc_hash)?);
             }
             Ok(format!(
                 "Batch ({} Schritte): {}",
@@ -338,7 +348,7 @@ pub fn execute_domain_command_with_cache(
     };
     let mut candidate = doc.clone();
 
-    let summary = apply_single_command(&mut candidate, cmd)?;
+    let summary = apply_single_command(&mut candidate, cmd, &before_doc_hash)?;
 
     // FIX-11 Transactional cache isolation:
     // - `dry_run`: ALWAYS evaluates on an isolated scratch cache -> ZERO caller cache mutations!
@@ -376,16 +386,23 @@ pub fn execute_domain_command_with_cache(
         .collect();
 
     // Collect any feature IDs explicitly targeted by RepairFeatureGeometryFit (incl. inside Batch)
-    // so transactional repair verification guarantees target features actually rebuild cleanly!
+    // so transactional repair verification guarantees EVERY target feature rebuilds cleanly under
+    // the shared strict GeometryVerificationPolicy and receives an individual certificate!
     fn collect_repair_targets(
         cmd: &DomainCommand,
-        out: &mut Vec<(FeatureId, crate::failure::GeometryFit)>,
+        out: &mut Vec<(
+            FeatureId,
+            crate::failure::GeometryFit,
+            Option<crate::failure::RepairProvenance>,
+        )>,
     ) {
         match cmd {
             DomainCommand::RepairFeatureGeometryFit {
-                feature_id, fit, ..
+                feature_id,
+                fit,
+                provenance,
             } => {
-                out.push((*feature_id, *fit));
+                out.push((*feature_id, *fit, provenance.clone()));
             }
             DomainCommand::Batch { commands } => {
                 for sub in commands {
@@ -398,33 +415,108 @@ pub fn execute_domain_command_with_cache(
     let mut repair_targets = Vec::new();
     collect_repair_targets(cmd, &mut repair_targets);
 
-    let repair_infeasible_reason: Option<(f64, String)> = if repair_targets.is_empty() {
-        None
+    // Baseline non-target error features for strict downstream regression checks when repairing
+    let baseline_error_features: std::collections::HashSet<FeatureId> = if repair_targets.is_empty()
+    {
+        std::collections::HashSet::new()
     } else {
-        let mut failed: Option<(f64, String)> = None;
-        for (rfid, rfit) in &repair_targets {
-            let feat_errs: Vec<String> = build
-                .diagnostics
-                .iter()
-                .filter(|d| d.feature_id == *rfid && d.severity == Severity::Error)
-                .map(|d| d.message.clone())
-                .collect();
-            if !feat_errs.is_empty() || build.solid.is_none() || build.mass_props.volume_mm3 <= 0.0
-            {
-                let attempted = rfit.suggested_repair_value().unwrap_or(rfit.size);
-                let reason = if feat_errs.is_empty() {
-                    format!("Feature #{rfid} lieferte keinen gueltigen Volumenkoerper")
-                } else {
-                    feat_errs.join("; ")
-                };
-                failed = Some((attempted, reason));
-                break;
-            }
-        }
-        failed
+        let mut scratch = RebuildCache::default();
+        let pre_build = doc.rebuild_incremental(&mut scratch, opts.deflection_mm);
+        pre_build
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.feature_id)
+            .collect()
     };
 
-    let repair_verification = if repair_targets.is_empty() {
+    let mut repair_verifications: Vec<crate::failure::RepairVerificationRecord> = Vec::new();
+    let mut repair_infeasible_reason: Option<(f64, String)> = None;
+    if !repair_targets.is_empty() {
+        let policy = crate::failure::GeometryVerificationPolicy::strict();
+        let all_target_ids: std::collections::HashSet<FeatureId> =
+            repair_targets.iter().map(|(fid, _, _)| *fid).collect();
+        let baseline_non_target: std::collections::HashSet<FeatureId> = baseline_error_features
+            .into_iter()
+            .filter(|fid| !all_target_ids.contains(fid))
+            .collect();
+
+        // Deduplicate by feature_id keeping the latest fit/provenance in batch order so post-batch
+        // edits to the same feature are reflected accurately in the final verification record.
+        let mut ordered_targets: Vec<(
+            FeatureId,
+            crate::failure::GeometryFit,
+            Option<crate::failure::RepairProvenance>,
+        )> = Vec::new();
+        for (rfid, rfit, rprov) in repair_targets {
+            if let Some(slot) = ordered_targets.iter_mut().find(|(id, _, _)| *id == rfid) {
+                *slot = (rfid, rfit, rprov);
+            } else {
+                ordered_targets.push((rfid, rfit, rprov));
+            }
+        }
+
+        for (rfid, rfit, rprov) in ordered_targets {
+            let (param_name, actual_val, tnp_keys) = candidate
+                .extract_repair_binding(rfid, rfit.measure)
+                .unwrap_or_else(|| {
+                    (
+                        rprov
+                            .as_ref()
+                            .map(|p| p.parameter_name.clone())
+                            .unwrap_or_else(|| format!("{:?}", rfit.measure)),
+                        rfit.suggested_repair_value().unwrap_or(rfit.size),
+                        rprov
+                            .as_ref()
+                            .map(|p| p.tnp_ref_keys.clone())
+                            .unwrap_or_default(),
+                    )
+                });
+            // Also verify the final post-batch parameter STILL satisfies the certified fit bound!
+            let post_batch_check = if !rfit.is_satisfied_by(actual_val) {
+                Err(format!(
+                    "Nachgelagerter Batch-Schritt setzte {} auf {} {} ausserhalb der Grenze {}",
+                    param_name,
+                    crate::failure::GeometryFit::format_size_value(actual_val),
+                    rfit.measure.unit(),
+                    rfit.format_bound_de()
+                ))
+            } else {
+                policy.verify_rebuild_for_feature(&build, rfid, &baseline_non_target)
+            };
+
+            let status = match post_batch_check {
+                Ok(rebuilt_volume_mm3) => {
+                    crate::failure::RepairVerificationStatus::GeometricallyVerified {
+                        verified_value: actual_val,
+                        rebuilt_volume_mm3,
+                    }
+                }
+                Err(reason) => {
+                    if repair_infeasible_reason.is_none() {
+                        repair_infeasible_reason = Some((actual_val, reason.clone()));
+                    }
+                    crate::failure::RepairVerificationStatus::BoundConformingButInfeasible {
+                        attempted_value: actual_val,
+                        reason,
+                    }
+                }
+            };
+            repair_verifications.push(crate::failure::RepairVerificationRecord {
+                feature_id: rfid,
+                parameter_name: param_name,
+                tnp_ref_keys: tnp_keys,
+                verified_value: matches!(
+                    status,
+                    crate::failure::RepairVerificationStatus::GeometricallyVerified { .. }
+                )
+                .then_some(actual_val),
+                status,
+            });
+        }
+    }
+
+    let repair_verification = if repair_verifications.is_empty() {
         None
     } else if let Some((attempted_value, ref reason)) = repair_infeasible_reason {
         Some(
@@ -434,14 +526,7 @@ pub fn execute_domain_command_with_cache(
             },
         )
     } else {
-        let (_, rfit) = repair_targets[0];
-        let verified_value = rfit.suggested_repair_value().unwrap_or(rfit.size);
-        Some(
-            crate::failure::RepairVerificationStatus::GeometricallyVerified {
-                verified_value,
-                rebuilt_volume_mm3: build.mass_props.volume_mm3,
-            },
-        )
+        repair_verifications.first().map(|rec| rec.status.clone())
     };
 
     // Roll back on non-dry-run edits that introduce NEW errors OR leave a repaired feature broken!
@@ -485,6 +570,7 @@ pub fn execute_domain_command_with_cache(
         warning_count,
         diagnostics,
         repair_verification,
+        repair_verifications,
     };
     Ok((receipt, build))
 }

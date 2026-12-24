@@ -382,97 +382,286 @@ fn extract_global_unit_refs(ent: &P21Entity) -> Vec<u64> {
     parse_p21_ref_list(raw)
 }
 
-/// Resolves length unit factor (in mm per file unit) from a STEP unit or representation context entity.
-fn resolve_length_scale_mm(entities: &BTreeMap<u64, P21Entity>, ctx_or_unit_id: u64) -> f64 {
-    let Some(ent) = entities.get(&ctx_or_unit_id) else {
-        return 1.0;
+/// Resolves a `CONVERSION_BASED_UNIT` conversion factor to mm, following its referenced
+/// `LENGTH_MEASURE_WITH_UNIT` / `MEASURE_WITH_UNIT` entity with strict cycle detection.
+fn resolve_conversion_based_unit_mm(
+    entities: &BTreeMap<u64, P21Entity>,
+    ent: &P21Entity,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    let raw = if ent.kind == "CONVERSION_BASED_UNIT" {
+        ent.args_raw.as_str()
+    } else if ent.kind == "__COMPLEX__" {
+        let up = ent.args_raw.to_ascii_uppercase();
+        if let Some(pos) = up.find("CONVERSION_BASED_UNIT") {
+            let after = &ent.args_raw[pos + "CONVERSION_BASED_UNIT".len()..];
+            if let (Some(o), Some(c)) = (after.find('('), after.find(')')) {
+                if c > o {
+                    &after[o + 1..c]
+                } else {
+                    ent.args_raw.as_str()
+                }
+            } else {
+                ent.args_raw.as_str()
+            }
+        } else {
+            ent.args_raw.as_str()
+        }
+    } else {
+        ent.args_raw.as_str()
     };
-    let text_up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
-    if let Some((prefix_mult, unit_name)) = parse_si_unit_args(&text_up) {
-        if unit_name == ".METRE." {
-            return 1000.0 * prefix_mult;
+    let args = split_p21_args(raw);
+    if let Some(mwu_id) = args.get(1).and_then(|a| parse_p21_ref(a)) {
+        if !visited.insert(mwu_id) {
+            return Err(format!(
+                "Zyklische STEP-Einheitenreferenz bei MEASURE_WITH_UNIT #{mwu_id}"
+            ));
         }
+        let Some(mwu) = entities.get(&mwu_id) else {
+            visited.remove(&mwu_id);
+            return Err(format!(
+                "Fehlende STEP-MEASURE_WITH_UNIT-Entitaet #{mwu_id} fuer CONVERSION_BASED_UNIT #{}",
+                ent.id
+            ));
+        };
+        let margs = split_p21_args(&mwu.args_raw);
+        let factor = margs.first().and_then(|a| parse_p21_f64(a));
+        let base_ref = margs.get(1).and_then(|a| parse_p21_ref(a));
+        let res = match (factor, base_ref) {
+            (Some(f), Some(bu_id)) if f > 0.0 => {
+                resolve_length_scale_mm_checked(entities, bu_id, visited).map(|base| f * base)
+            }
+            _ => Err(format!(
+                "Ungueltige STEP-MEASURE_WITH_UNIT-Definition in #{mwu_id}"
+            )),
+        };
+        visited.remove(&mwu_id);
+        return res;
     }
-    if text_up.contains("CONVERSION_BASED_UNIT") {
-        if text_up.contains("'INCH'") {
-            return 25.4;
-        }
-        if text_up.contains("'FOOT'") {
-            return 304.8;
-        }
+
+    let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+    if up.contains("'INCH'") {
+        return Ok(25.4);
     }
-    for uid in extract_global_unit_refs(ent) {
-        if uid == ctx_or_unit_id {
-            continue;
-        }
-        let s = resolve_length_scale_mm(entities, uid);
-        if (s - 1.0).abs() > 1e-9 {
-            return s;
-        }
+    if up.contains("'FOOT'") {
+        return Ok(304.8);
     }
-    1.0
+    Err(format!(
+        "Unbekannte STEP-CONVERSION_BASED_UNIT ohne aufloesbare MEASURE_WITH_UNIT in #{}",
+        ent.id
+    ))
 }
 
-/// Resolves an explicit unit scale (length_mm, area_mm2, vol_mm3) attached to a `MEASURE_REPRESENTATION_ITEM`.
-fn resolve_measure_unit_scale(
+fn is_non_length_unit_entity(text_up: &str) -> bool {
+    let mentions_length = text_up.contains("LENGTH_UNIT") || text_up.contains(".METRE.");
+    if mentions_length {
+        return false;
+    }
+    text_up.contains("PLANE_ANGLE_UNIT")
+        || text_up.contains("SOLID_ANGLE_UNIT")
+        || text_up.contains("AREA_UNIT")
+        || text_up.contains("VOLUME_UNIT")
+        || text_up.contains(".RADIAN.")
+        || text_up.contains(".STERADIAN.")
+        || text_up.contains(".SQUARE_METRE.")
+        || text_up.contains(".CUBIC_METRE.")
+}
+
+/// Resolves length unit factor (in mm per file unit) from a STEP unit or representation context
+/// with explicit cycle detection (`visited`) and fail-closed rejection of unknown/missing units
+/// (NEVER silently substitutes `1.0` mm on cyclic or unrecognized STEP units).
+fn resolve_length_scale_mm_checked(
     entities: &BTreeMap<u64, P21Entity>,
-    unit_ref_id: u64,
-    default_len_mm: f64,
-    power: i32,
-) -> f64 {
-    let Some(ent) = entities.get(&unit_ref_id) else {
-        return default_len_mm.powi(power);
-    };
-    let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
-    if let Some((prefix_mult, unit_name)) = parse_si_unit_args(&up) {
-        if unit_name == ".CUBIC_METRE." {
-            // 1 m^3 = 1e9 mm^3; SI prefix applies directly to cubic metre (e.g. .MILLI. = 1e-3 m^3 = 1e6 mm^3)
-            return 1e9 * prefix_mult;
-        }
-        if unit_name == ".SQUARE_METRE." {
-            // 1 m^2 = 1e6 mm^2; SI prefix applies directly to square metre (e.g. .MILLI. = 1e-3 m^2 = 1e3 mm^2)
-            return 1e6 * prefix_mult;
-        }
-        if unit_name == ".METRE." {
-            return (1000.0 * prefix_mult).powi(power);
-        }
+    ctx_or_unit_id: u64,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    if !visited.insert(ctx_or_unit_id) {
+        return Err(format!(
+            "Zyklische STEP-Einheitenreferenz erkannt bei #{ctx_or_unit_id}"
+        ));
     }
-    if up.contains("CONVERSION_BASED_UNIT") {
-        if up.contains("'INCH'") {
-            return 25.4_f64.powi(power);
+    let result = (|| {
+        let Some(ent) = entities.get(&ctx_or_unit_id) else {
+            return Err(format!(
+                "Fehlende STEP-Einheiten-Entitaet #{ctx_or_unit_id}"
+            ));
+        };
+        let text_up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+        if text_up.contains("SI_UNIT") {
+            let Some((prefix_mult, unit_name)) = parse_si_unit_args(&text_up) else {
+                return Err(format!(
+                    "Unbekanntes oder ungueltiges STEP-SI_UNIT-Praefix in #{ctx_or_unit_id}"
+                ));
+            };
+            if unit_name == ".METRE." {
+                return Ok(1000.0 * prefix_mult);
+            }
+            return Err(format!(
+                "STEP-SI_UNIT #{ctx_or_unit_id} ist keine Laengeneinheit ({unit_name})"
+            ));
         }
-        if up.contains("'FOOT'") {
-            return 304.8_f64.powi(power);
+        if text_up.contains("CONVERSION_BASED_UNIT") {
+            return resolve_conversion_based_unit_mm(entities, ent, visited);
         }
-    }
-    if ent.kind == "DERIVED_UNIT" {
-        let args = split_p21_args(&ent.args_raw);
-        if let Some(elems_raw) = args.first() {
-            for elem_id in parse_p21_ref_list(elems_raw) {
-                if let Some(elem) = entities.get(&elem_id) {
-                    if elem.kind == "DERIVED_UNIT_ELEMENT" {
-                        let eargs = split_p21_args(&elem.args_raw);
-                        if let Some(u_id) = eargs.first().and_then(|s| parse_p21_ref(s)) {
-                            let exp = eargs
-                                .get(1)
-                                .and_then(|s| parse_p21_f64(s))
-                                .unwrap_or(power as f64)
-                                .round() as i32;
-                            let base_len = resolve_length_scale_mm(entities, u_id);
-                            return base_len.powi(exp.max(1));
+        let unit_refs = extract_global_unit_refs(ent);
+        if !unit_refs.is_empty() {
+            let mut last_err: Option<String> = None;
+            for uid in unit_refs {
+                if let Some(u_ent) = entities.get(&uid) {
+                    let u_up = format!("{}({})", u_ent.kind, u_ent.args_raw).to_ascii_uppercase();
+                    if is_non_length_unit_entity(&u_up) {
+                        continue;
+                    }
+                }
+                match resolve_length_scale_mm_checked(entities, uid, visited) {
+                    Ok(scale) if scale.is_finite() && scale > 0.0 => return Ok(scale),
+                    Ok(_) => {
+                        last_err =
+                            Some(format!("Ungueltiger Laengenfaktor in STEP-Einheit #{uid}"));
+                    }
+                    Err(e) => {
+                        if e.contains("Zyklische") {
+                            return Err(e);
                         }
+                        last_err = Some(e);
                     }
                 }
             }
+            return Err(last_err.unwrap_or_else(|| {
+                format!(
+                    "Keine gueltige STEP-Laengeneinheit in GLOBAL_UNIT_ASSIGNED_CONTEXT #{ctx_or_unit_id}"
+                )
+            }));
         }
-    }
-    default_len_mm.powi(power)
+        Err(format!(
+            "Unbekannte oder fehlende STEP-Laengeneinheit bei #{ctx_or_unit_id} ({})",
+            ent.kind
+        ))
+    })();
+    visited.remove(&ctx_or_unit_id);
+    result
 }
 
-/// Parses all CAx-IF geometric validation properties declared in a STEP Part-21 text.
-pub fn parse_step_validation_properties(step_text: &str) -> Vec<StatedValidationProperty> {
+/// Resolves an explicit unit scale (length_mm, area_mm2, vol_mm3) attached to a
+/// `MEASURE_REPRESENTATION_ITEM` with strict cycle detection and zero silent fallback to mm.
+fn resolve_measure_unit_scale_checked(
+    entities: &BTreeMap<u64, P21Entity>,
+    unit_ref_id: u64,
+    power: i32,
+    visited: &mut BTreeSet<u64>,
+) -> Result<f64, String> {
+    if !visited.insert(unit_ref_id) {
+        return Err(format!(
+            "Zyklische STEP-Masseinheitenreferenz erkannt bei #{unit_ref_id}"
+        ));
+    }
+    let result = (|| {
+        let Some(ent) = entities.get(&unit_ref_id) else {
+            return Err(format!(
+                "Fehlende STEP-Masseinheit #{unit_ref_id} fuer MEASURE_REPRESENTATION_ITEM"
+            ));
+        };
+        let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+        if up.contains("SI_UNIT") {
+            let Some((prefix_mult, unit_name)) = parse_si_unit_args(&up) else {
+                return Err(format!(
+                    "Unbekanntes STEP-SI_UNIT-Praefix in #{unit_ref_id}"
+                ));
+            };
+            if unit_name == ".CUBIC_METRE." && power == 3 {
+                return Ok(1e9 * prefix_mult);
+            }
+            if unit_name == ".SQUARE_METRE." && power == 2 {
+                return Ok(1e6 * prefix_mult);
+            }
+            if unit_name == ".METRE." {
+                return Ok((1000.0 * prefix_mult).powi(power));
+            }
+            return Err(format!(
+                "Inkompatible STEP-SI_UNIT ({unit_name}) in #{unit_ref_id} fuer Dimension ^{power}"
+            ));
+        }
+        if up.contains("CONVERSION_BASED_UNIT") {
+            let len_mm = resolve_conversion_based_unit_mm(entities, ent, visited)?;
+            return Ok(len_mm.powi(power));
+        }
+        if ent.kind == "DERIVED_UNIT" {
+            let args = split_p21_args(&ent.args_raw);
+            let Some(elems_raw) = args.first() else {
+                return Err(format!("Leere STEP-DERIVED_UNIT in #{unit_ref_id}"));
+            };
+            let elem_ids = parse_p21_ref_list(elems_raw);
+            if elem_ids.is_empty() {
+                return Err(format!("STEP-DERIVED_UNIT #{unit_ref_id} ohne Elemente"));
+            }
+            let mut total_scale = 1.0_f64;
+            let mut total_exp = 0_i32;
+            for elem_id in elem_ids {
+                if !visited.insert(elem_id) {
+                    return Err(format!(
+                        "Zyklische STEP-DERIVED_UNIT_ELEMENT-Referenz bei #{elem_id}"
+                    ));
+                }
+                let elem_res = (|| {
+                    let Some(elem) = entities.get(&elem_id) else {
+                        return Err(format!("Fehlendes STEP-DERIVED_UNIT_ELEMENT #{elem_id}"));
+                    };
+                    if elem.kind != "DERIVED_UNIT_ELEMENT" {
+                        return Err(format!(
+                            "Ungueltiger Typ '{}' fuer DERIVED_UNIT_ELEMENT #{elem_id}",
+                            elem.kind
+                        ));
+                    }
+                    let eargs = split_p21_args(&elem.args_raw);
+                    let Some(u_id) = eargs.first().and_then(|s| parse_p21_ref(s)) else {
+                        return Err(format!(
+                            "Fehlende Basiseinheitsreferenz in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    };
+                    let Some(exp_f) = eargs.get(1).and_then(|s| parse_p21_f64(s)) else {
+                        return Err(format!(
+                            "Fehlender Exponent in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    };
+                    let exp = exp_f.round() as i32;
+                    if (exp_f - f64::from(exp)).abs() > 1e-6 || exp <= 0 {
+                        return Err(format!(
+                            "Ungueltiger Exponent {exp_f} in DERIVED_UNIT_ELEMENT #{elem_id}"
+                        ));
+                    }
+                    let base_len = resolve_length_scale_mm_checked(entities, u_id, visited)?;
+                    Ok((base_len.powi(exp), exp))
+                })();
+                visited.remove(&elem_id);
+                let (s, e) = elem_res?;
+                total_scale *= s;
+                total_exp += e;
+            }
+            if total_exp != power || !total_scale.is_finite() || total_scale <= 0.0 {
+                return Err(format!(
+                    "STEP-DERIVED_UNIT #{unit_ref_id} Dimension ^{total_exp} stimmt nicht mit ^{power} ueberein"
+                ));
+            }
+            return Ok(total_scale);
+        }
+        Err(format!(
+            "Unbekannte STEP-Masseinheit #{unit_ref_id} ({})",
+            ent.kind
+        ))
+    })();
+    visited.remove(&unit_ref_id);
+    result
+}
+
+/// Parses all CAx-IF geometric validation properties AND returns any explicit unit-resolution
+/// errors (cyclic references, dangling unit `#id`s, unrecognized units) so callers fail closed
+/// instead of silently assuming millimetres.
+pub fn parse_step_validation_properties_detailed(
+    step_text: &str,
+) -> (Vec<StatedValidationProperty>, Vec<String>) {
     let entities = parse_p21_entities(step_text);
     let mut out = Vec::new();
+    let mut unit_errors = Vec::new();
     let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
 
     for ent in entities.values() {
@@ -515,10 +704,12 @@ pub fn parse_step_validation_properties(step_text: &str) -> Vec<StatedValidation
             .get(1)
             .map(|a| parse_p21_ref_list(a))
             .unwrap_or_default();
-        let ctx_len_mm = rargs
-            .get(2)
-            .and_then(|a| parse_p21_ref(a))
-            .map_or(1.0, |cid| resolve_length_scale_mm(&entities, cid));
+        let ctx_len_res: Result<f64, String> = match rargs.get(2).and_then(|a| parse_p21_ref(a)) {
+            Some(cid) => resolve_length_scale_mm_checked(&entities, cid, &mut BTreeSet::new()),
+            None => Err(format!(
+                "CAx-IF REPRESENTATION #{rep_id} besitzt keinen REPRESENTATION_CONTEXT fuer Einheiten"
+            )),
+        };
 
         for item_id in item_ids {
             if !seen.insert((shape_id, item_id)) {
@@ -538,31 +729,51 @@ pub fn parse_step_validation_properties(step_text: &str) -> Vec<StatedValidation
                         .to_ascii_lowercase();
                     let val = iargs.get(1).and_then(|a| parse_p21_f64(a));
                     let unit_id = iargs.get(2).and_then(|a| parse_p21_ref(a));
+                    let resolve_scale = |power: i32| -> Result<f64, String> {
+                        if let Some(u) = unit_id {
+                            resolve_measure_unit_scale_checked(
+                                &entities,
+                                u,
+                                power,
+                                &mut BTreeSet::new(),
+                            )
+                        } else {
+                            ctx_len_res.clone().map(|l| l.powi(power))
+                        }
+                    };
                     match (name.as_str(), val) {
-                        ("volume measure", Some(v)) => {
-                            let scale = unit_id.map_or(ctx_len_mm.powi(3), |u| {
-                                resolve_measure_unit_scale(&entities, u, ctx_len_mm, 3)
-                            });
-                            Some(StepValidationQuantity::VolumeMm3(v * scale))
-                        }
-                        ("surface area measure", Some(v)) => {
-                            let scale = unit_id.map_or(ctx_len_mm.powi(2), |u| {
-                                resolve_measure_unit_scale(&entities, u, ctx_len_mm, 2)
-                            });
-                            Some(StepValidationQuantity::SurfaceAreaMm2(v * scale))
-                        }
-                        ("wetted area measure", Some(v)) => {
-                            let scale = unit_id.map_or(ctx_len_mm.powi(2), |u| {
-                                resolve_measure_unit_scale(&entities, u, ctx_len_mm, 2)
-                            });
-                            Some(StepValidationQuantity::WettedAreaMm2(v * scale))
-                        }
-                        ("independent surface area measure", Some(v)) => {
-                            let scale = unit_id.map_or(ctx_len_mm.powi(2), |u| {
-                                resolve_measure_unit_scale(&entities, u, ctx_len_mm, 2)
-                            });
-                            Some(StepValidationQuantity::SheetAreaMm2(v * scale))
-                        }
+                        ("volume measure", Some(v)) => match resolve_scale(3) {
+                            Ok(scale) => Some(StepValidationQuantity::VolumeMm3(v * scale)),
+                            Err(e) => {
+                                unit_errors.push(format!("Item #{item_id} (volume measure): {e}"));
+                                None
+                            }
+                        },
+                        ("surface area measure", Some(v)) => match resolve_scale(2) {
+                            Ok(scale) => Some(StepValidationQuantity::SurfaceAreaMm2(v * scale)),
+                            Err(e) => {
+                                unit_errors
+                                    .push(format!("Item #{item_id} (surface area measure): {e}"));
+                                None
+                            }
+                        },
+                        ("wetted area measure", Some(v)) => match resolve_scale(2) {
+                            Ok(scale) => Some(StepValidationQuantity::WettedAreaMm2(v * scale)),
+                            Err(e) => {
+                                unit_errors
+                                    .push(format!("Item #{item_id} (wetted area measure): {e}"));
+                                None
+                            }
+                        },
+                        ("independent surface area measure", Some(v)) => match resolve_scale(2) {
+                            Ok(scale) => Some(StepValidationQuantity::SheetAreaMm2(v * scale)),
+                            Err(e) => {
+                                unit_errors.push(format!(
+                                    "Item #{item_id} (independent surface area measure): {e}"
+                                ));
+                                None
+                            }
+                        },
                         _ => None,
                     }
                 }
@@ -585,18 +796,32 @@ pub fn parse_step_validation_properties(step_text: &str) -> Vec<StatedValidation
                         .filter_map(|x| parse_p21_f64(&x))
                         .collect();
                     if nums.len() == 3 {
-                        let p = [
-                            nums[0] * ctx_len_mm,
-                            nums[1] * ctx_len_mm,
-                            nums[2] * ctx_len_mm,
-                        ];
                         match name.as_str() {
-                            "centre point" | "center point" => {
-                                Some(StepValidationQuantity::CentroidMm(p))
-                            }
-                            "surface centre point" | "surface center point" => {
-                                Some(StepValidationQuantity::SheetCentroidMm(p))
-                            }
+                            "centre point" | "center point" => match &ctx_len_res {
+                                Ok(ctx_len_mm) => Some(StepValidationQuantity::CentroidMm([
+                                    nums[0] * ctx_len_mm,
+                                    nums[1] * ctx_len_mm,
+                                    nums[2] * ctx_len_mm,
+                                ])),
+                                Err(e) => {
+                                    unit_errors
+                                        .push(format!("Item #{item_id} (centre point): {e}"));
+                                    None
+                                }
+                            },
+                            "surface centre point" | "surface center point" => match &ctx_len_res {
+                                Ok(ctx_len_mm) => Some(StepValidationQuantity::SheetCentroidMm([
+                                    nums[0] * ctx_len_mm,
+                                    nums[1] * ctx_len_mm,
+                                    nums[2] * ctx_len_mm,
+                                ])),
+                                Err(e) => {
+                                    unit_errors.push(format!(
+                                        "Item #{item_id} (surface centre point): {e}"
+                                    ));
+                                    None
+                                }
+                            },
                             _ => None,
                         }
                     } else {
@@ -615,7 +840,12 @@ pub fn parse_step_validation_properties(step_text: &str) -> Vec<StatedValidation
         }
     }
 
-    out
+    (out, unit_errors)
+}
+
+/// Parses all CAx-IF geometric validation properties declared in a STEP Part-21 text.
+pub fn parse_step_validation_properties(step_text: &str) -> Vec<StatedValidationProperty> {
+    parse_step_validation_properties_detailed(step_text).0
 }
 
 /// Verifies STEP-declared CAx-IF geometric validation properties against measured OpenCASCADE solid properties.
@@ -627,8 +857,8 @@ pub fn verify_step_validation_properties(
     char_len_mm: f64,
     rel_tol: f64,
 ) -> StepValidationReport {
-    let stated = parse_step_validation_properties(step_text);
-    if stated.is_empty() {
+    let (stated, unit_errors) = parse_step_validation_properties_detailed(step_text);
+    if stated.is_empty() && unit_errors.is_empty() {
         return StepValidationReport {
             status: StepValidationStatus::NotPresent,
             stated_properties: Vec::new(),
@@ -652,7 +882,7 @@ pub fn verify_step_validation_properties(
         1.0
     };
 
-    let mut warnings = Vec::new();
+    let mut warnings = unit_errors;
     let mut checked_count = 0usize;
     let mut vol_err_opt: Option<f64> = None;
     let mut area_err_opt: Option<f64> = None;
@@ -733,12 +963,12 @@ pub fn verify_step_validation_properties(
         }
     }
 
-    let status = if checked_count == 0 {
-        StepValidationStatus::NotPresent
-    } else if warnings.is_empty() {
-        StepValidationStatus::Verified
-    } else {
+    let status = if !warnings.is_empty() {
         StepValidationStatus::Discrepancy
+    } else if checked_count == 0 {
+        StepValidationStatus::NotPresent
+    } else {
+        StepValidationStatus::Verified
     };
 
     let summary_de = match status {
@@ -806,14 +1036,26 @@ pub fn inject_step_validation_properties(
         .find(|e| e.kind == "PRODUCT_DEFINITION_SHAPE")
         .map(|e| e.id)
         .ok_or_else(|| "Keine PRODUCT_DEFINITION_SHAPE in STEP-Datei gefunden".to_string())?;
+    // Prefer the 3D GEOMETRIC_REPRESENTATION_CONTEXT that carries GLOBAL_UNIT_ASSIGNED_CONTEXT
+    // (OpenCASCADE STEP exports also emit a 2D PARAMETRIC_REPRESENTATION_CONTEXT for pcurves first!).
     let ctx_id = entities
         .values()
         .find(|e| {
-            e.kind == "GEOMETRIC_REPRESENTATION_CONTEXT"
-                || (e.kind == "__COMPLEX__"
-                    && e.args_raw
-                        .to_ascii_uppercase()
-                        .contains("GEOMETRIC_REPRESENTATION_CONTEXT"))
+            if e.kind != "__COMPLEX__" {
+                return false;
+            }
+            let up = e.args_raw.to_ascii_uppercase();
+            up.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                && up.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        })
+        .or_else(|| {
+            entities.values().find(|e| {
+                e.kind == "GEOMETRIC_REPRESENTATION_CONTEXT"
+                    || (e.kind == "__COMPLEX__"
+                        && e.args_raw
+                            .to_ascii_uppercase()
+                            .contains("GEOMETRIC_REPRESENTATION_CONTEXT"))
+            })
         })
         .map(|e| e.id)
         .ok_or_else(|| {
@@ -826,13 +1068,16 @@ pub fn inject_step_validation_properties(
     let insert_at = find_p21_keyword_outside_strings(step_text, "ENDSEC;", data_pos + 5)
         .ok_or_else(|| "ENDSEC; in DATA-Abschnitt der STEP-Datei fehlt".to_string())?;
 
-    // Convert centroid from mm into the file's representation context length unit (e.g. mm, m, inch)
-    let ctx_len_scale_mm = resolve_length_scale_mm(&entities, ctx_id);
-    let inv_ctx_scale = if ctx_len_scale_mm.is_finite() && ctx_len_scale_mm > 1e-12 {
-        1.0 / ctx_len_scale_mm
-    } else {
-        1.0
-    };
+    // Convert centroid from mm into the file's representation context length unit (fail-closed on
+    // cyclic or unrecognized context units — NEVER silently assume millimetres!)
+    let ctx_len_scale_mm =
+        resolve_length_scale_mm_checked(&entities, ctx_id, &mut BTreeSet::new())?;
+    if !ctx_len_scale_mm.is_finite() || ctx_len_scale_mm <= 1e-12 {
+        return Err(format!(
+            "Ungueltiger Laengeneinheits-Skalierungsfaktor ({ctx_len_scale_mm}) fuer STEP-Kontext #{ctx_id}"
+        ));
+    }
+    let inv_ctx_scale = 1.0 / ctx_len_scale_mm;
     let cog_ctx = [
         cog_mm[0] * inv_ctx_scale,
         cog_mm[1] * inv_ctx_scale,
@@ -911,5 +1156,86 @@ mod tests {
         assert_eq!(bad_rep.status, StepValidationStatus::Discrepancy);
         assert!(bad_rep.volume_rel_error.unwrap() > 0.04);
         assert!(!bad_rep.warnings.is_empty());
+    }
+
+    #[test]
+    fn cyclic_and_unrecognized_step_units_fail_closed_without_stack_overflow_or_mm_substitution() {
+        // 1. Cyclic 2-node unit reference (#10 <-> #11) must NEVER recurse infinitely or assume mm!
+        let cyclic_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#11)) REPRESENTATION_CONTEXT('','3D') );\n\
+#11 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#10)) REPRESENTATION_CONTEXT('','3D') );\n\
+#20 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.0),#10);\n\
+#21 = CARTESIAN_POINT('centre point',(0.0,0.0,0.0));\n\
+#22 = REPRESENTATION('geometric validation property',(#20,#21),#10);\n\
+#23 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#24 = PROPERTY_DEFINITION_REPRESENTATION(#23,#22);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let cyc_rep =
+            verify_step_validation_properties(cyclic_step, 1000.0, 600.0, [0.0; 3], 10.0, 1e-3);
+        assert_eq!(
+            cyc_rep.status,
+            StepValidationStatus::Discrepancy,
+            "cyclic STEP units must fail closed as Discrepancy, got {cyc_rep:?}"
+        );
+        assert!(cyc_rep.warnings.iter().any(|w| w.contains("Zyklische")));
+        assert!(
+            inject_step_validation_properties(cyclic_step, 1000.0, 600.0, [0.0; 3]).is_err(),
+            "inject must reject cyclic context unit"
+        );
+
+        // 2. Unrecognized unit ('CUBIT') without MEASURE_WITH_UNIT must NOT silently substitute 1.0 mm!
+        let unknown_unit_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#11)) REPRESENTATION_CONTEXT('','3D') );\n\
+#11 = CONVERSION_BASED_UNIT('CUBIT',$);\n\
+#20 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.0),#11);\n\
+#22 = REPRESENTATION('geometric validation property',(#20),#10);\n\
+#23 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#24 = PROPERTY_DEFINITION_REPRESENTATION(#23,#22);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let unk_rep = verify_step_validation_properties(
+            unknown_unit_step,
+            1000.0,
+            600.0,
+            [0.0; 3],
+            10.0,
+            1e-3,
+        );
+        assert_eq!(
+            unk_rep.status,
+            StepValidationStatus::Discrepancy,
+            "unknown STEP unit must fail closed as Discrepancy instead of assuming mm"
+        );
+        assert!(
+            inject_step_validation_properties(unknown_unit_step, 1000.0, 600.0, [0.0; 3]).is_err()
+        );
+
+        // 3. Explicit LENGTH_MEASURE_WITH_UNIT (custom unit = 10 mm = 1 cm) resolves accurately!
+        let cm_step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1 = PRODUCT_DEFINITION_SHAPE('','',#2);\n\
+#4 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#5 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(10.0),#4);\n\
+#6 = ( CONVERSION_BASED_UNIT('CM_CUSTOM',#5) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#6)) REPRESENTATION_CONTEXT('','3D') );\n\
+#20 = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.0),#6);\n\
+#21 = CARTESIAN_POINT('centre point',(2.0,3.0,4.0));\n\
+#22 = REPRESENTATION('geometric validation property',(#20,#21),#10);\n\
+#23 = PROPERTY_DEFINITION('geometric validation property','',#1);\n\
+#24 = PROPERTY_DEFINITION_REPRESENTATION(#23,#22);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let cm_rep = verify_step_validation_properties(
+            cm_step,
+            1000.0,
+            600.0,
+            [20.0, 30.0, 40.0],
+            10.0,
+            1e-3,
+        );
+        assert_eq!(
+            cm_rep.status,
+            StepValidationStatus::Verified,
+            "custom LENGTH_MEASURE_WITH_UNIT must scale accurately: {cm_rep:?}"
+        );
     }
 }
