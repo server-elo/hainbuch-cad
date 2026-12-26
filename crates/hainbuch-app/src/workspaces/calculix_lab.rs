@@ -742,7 +742,7 @@ fn draw_calculix_solver_tab(
                 };
                 ui.add_enabled(
                     has_asm,
-                    egui::SelectableLabel::new(
+                    egui::Button::selectable(
                         state.export_mode == CalculixExportMode::MultiBodyAssembly,
                         asm_lbl,
                     ),
@@ -1443,12 +1443,13 @@ mod tests {
             CalculixSubTab::ClampingForceCurve,
         ] {
             state.active_tab = tab;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let act = ui_calculix_lab(&mut state, ui, &doc, true, None, &mut toast);
                     assert_eq!(act, CalculixLabAction::None);
                 });
             });
+            full_out.textures_delta.clear();
         }
     }
 }

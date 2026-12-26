@@ -1125,9 +1125,9 @@ mod tests {
         let mut show_rec = false;
         let mut show_close = false;
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = draw_dialogs(
-                ctx,
+                ui.ctx(),
                 &mut ctrl,
                 &mut cam,
                 &mut view_name,
@@ -1146,6 +1146,7 @@ mod tests {
                 &mut show_close,
             );
         });
+        full_out.textures_delta.clear();
         assert!(show_mass);
     }
 }

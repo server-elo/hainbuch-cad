@@ -175,7 +175,7 @@ pub fn draw_selection_breadcrumbs(
     let mut action = BreadcrumbAction::None;
     let anchor = viewport_rect.left_top() + egui::vec2(12.0, 10.0);
 
-    egui::Area::new(egui::Id::new("sw_selection_breadcrumbs"))
+    egui::Area::new(egui::Id::unique("sw_selection_breadcrumbs"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .constrain_to(viewport_rect)

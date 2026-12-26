@@ -288,7 +288,7 @@ pub fn task_tab_icon(tab: TaskPaneTab) -> CadIcon {
 /// Renders the permanent 28px right-edge Hainbuch CAD Task Pane icon rail and, when expanded,
 /// the docked 265px Task Pane drawer.
 pub fn draw_task_pane(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     panels: &mut PanelVisibility,
     state: &mut TaskPaneState,
 ) -> TaskPaneAction {
@@ -301,11 +301,11 @@ pub fn draw_task_pane(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(2, 6));
 
-    egui::SidePanel::right("sw_task_pane_rail")
+    egui::Panel::right("sw_task_pane_rail")
         .resizable(false)
-        .exact_width(28.0)
+        .exact_size(28.0)
         .frame(rail_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 for (tab, tip) in [
                     (
@@ -375,13 +375,13 @@ pub fn draw_task_pane(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
-    egui::SidePanel::right("sw_task_pane_drawer")
+    egui::Panel::right("sw_task_pane_drawer")
         .resizable(true)
-        .default_width(265.0)
-        .min_width(225.0)
-        .max_width(380.0)
+        .default_size(265.0)
+        .min_size(225.0)
+        .max_size(380.0)
         .frame(drawer_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             // Drawer title bar with vector icon + close button
             ui.horizontal(|ui| {
                 draw_inline_icon(ui, task_tab_icon(panels.active_task_tab), 15.0, None);
@@ -1131,10 +1131,11 @@ mod tests {
 
         // Collapsed (rail only)
         panels.show_task_pane = false;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            let act = draw_task_pane(ctx, &mut panels, &mut state);
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let act = draw_task_pane(ui, &mut panels, &mut state);
             assert_eq!(act, TaskPaneAction::None);
         });
+        full_out.textures_delta.clear();
 
         // Expanded across all 5 tabs including DIN/ISO Toolbox & Git-PDM
         for tab in [
@@ -1146,10 +1147,11 @@ mod tests {
         ] {
             panels.show_task_pane = true;
             panels.active_task_tab = tab;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                let act = draw_task_pane(ctx, &mut panels, &mut state);
+            let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let act = draw_task_pane(ui, &mut panels, &mut state);
                 assert_eq!(act, TaskPaneAction::None);
             });
+            full_out.textures_delta.clear();
         }
     }
 }

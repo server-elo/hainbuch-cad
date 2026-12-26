@@ -126,7 +126,7 @@ pub fn try_move_feature_with_undo(
 }
 
 pub fn draw_feature_manager(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     ctrl: &mut DocumentController,
     state: &mut FeatureManagerState,
     panel_visible: &mut bool,
@@ -143,11 +143,11 @@ pub fn draw_feature_manager(
             .fill(tk.panel_bg)
             .stroke(Stroke::new(1.0_f32, tk.border))
             .inner_margin(Margin::symmetric(2, 6));
-        egui::SidePanel::left("feature_manager_collapsed")
+        egui::Panel::left("feature_manager_collapsed")
             .resizable(false)
-            .exact_width(26.0)
+            .exact_size(26.0)
             .frame(rail_frame)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     if ui
                         .small_button(">>")
@@ -180,13 +180,13 @@ pub fn draw_feature_manager(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
-    egui::SidePanel::left("feature_manager")
+    egui::Panel::left("feature_manager")
         .resizable(true)
-        .default_width(268.0)
-        .min_width(215.0)
-        .max_width(420.0)
+        .default_size(268.0)
+        .min_size(215.0)
+        .max_size(420.0)
         .frame(panel_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             // Panel Title Header + Collapse `<<` button
             ui.horizontal(|ui| {
                 draw_inline_icon(ui, CadIcon::PartRoot, 15.0, None);
@@ -262,7 +262,7 @@ pub fn draw_feature_manager_contents(
                 if ui.button("Bauteil umbenennen").clicked() {
                     state.renaming_part = true;
                     state.part_rename_buffer = ctrl.doc.name.clone();
-                    ui.close_menu();
+                    ui.close();
                 }
             });
         }
@@ -1332,31 +1332,31 @@ fn draw_feature_row(
                     if ui.button("Skizze interaktiv bearbeiten").clicked() {
                         state.selected_feature = Some(feat_id);
                         action = FeatureTreeAction::OpenSketchEditor(feat_id);
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.horizontal(|ui| {
                         draw_inline_icon(ui, CadIcon::EditPlane, 14.0, None);
                         if ui.button("Skizzenebene aendern...").clicked() {
                             state.selected_feature = Some(feat_id);
                             action = FeatureTreeAction::EditSketchPlane(feat_id);
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }
                 if is_ref_plane && !suppressed && !rolled_back {
                     if ui.button("Neue Skizze auf dieser Ebene").clicked() {
                         action = FeatureTreeAction::NewSketchOnRefPlane(feat_id);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Abhaengige Versatz-Ebene...").clicked() {
                         action = FeatureTreeAction::NewOffsetPlaneFromFeature(feat_id);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Ansicht normal zur Ebene").clicked() {
                         action = FeatureTreeAction::AlignCameraNormalToPlane(
                             PlaneTarget::Feature(feat_id),
                         );
-                        ui.close_menu();
+                        ui.close();
                     }
                     let vis_lbl = if ref_plane_visible {
                         "Ebene im 3D ausblenden"
@@ -1378,18 +1378,18 @@ fn draw_feature_row(
                             rp.visible = !ref_plane_visible;
                         }
                         ctrl.dirty = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                 }
                 if ui.button("Parameter bearbeiten").clicked() {
                     state.selected_feature = Some(feat_id);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Umbenennen").clicked() {
                     state.renaming_feature = Some(feat_id);
                     state.rename_buffer = name.clone();
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(if suppressed {
@@ -1400,31 +1400,31 @@ fn draw_feature_row(
                     .clicked()
                 {
                     *suppress_op = Some((feat_id, !suppressed));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Rollback bis hier").clicked() {
                     *new_rollback_limit = Some(idx + 1);
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if idx > 0 && ui.button("Nach oben").clicked() {
                     *move_op = Some((feat_id, idx - 1));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
                     *move_op = Some((feat_id, idx + 1));
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.menu_button("Ordner zuweisen", |ui| {
                     for preset in ["Grundkoerper", "Bohrungen", "Verrundungen", "Referenzen"] {
                         if ui.button(preset).clicked() {
                             *assign_folder_op = Some((feat_id, Some(preset.to_string())));
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                     if ui.button("(Kein Ordner)").clicked() {
                         *assign_folder_op = Some((feat_id, None));
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 ui.separator();
@@ -1433,7 +1433,7 @@ fn draw_feature_row(
                     .clicked()
                 {
                     *delete_id = Some(feat_id);
-                    ui.close_menu();
+                    ui.close();
                 }
             });
         })

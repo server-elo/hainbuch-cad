@@ -827,12 +827,13 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut toast = String::new();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let act = ui_openfoam_lab(&mut state, ui, &doc, true, Some(4.2), &mut toast);
                 assert_eq!(act, OpenFoamLabAction::None);
             });
         });
+        full_out.textures_delta.clear();
         assert!((state.cfg.joint_gap_um - 4.2).abs() < 1e-6);
     }
 }

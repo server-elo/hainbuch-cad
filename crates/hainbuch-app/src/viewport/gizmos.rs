@@ -141,11 +141,11 @@ pub fn screen_drag_to_plane_delta_mm(
 /// pending feature command is cancelled, committed, or invalidated by Undo/Redo.
 pub fn clear_drag_gizmo_inline_state(ctx: &egui::Context, id_salt: &str) {
     ctx.data_mut(|d| {
-        d.remove::<f64>(Id::new((id_salt, "direct_drag_raw_mm")));
-        d.remove::<bool>(Id::new((id_salt, "on_canvas_edit_open")));
-        d.remove::<bool>(Id::new((id_salt, "on_canvas_edit_just_opened")));
-        d.remove::<String>(Id::new((id_salt, "on_canvas_edit_buf")));
-        d.remove::<crate::ui::UnitSystem>(Id::new((id_salt, "on_canvas_edit_unit")));
+        d.remove::<f64>(Id::unique((id_salt, "direct_drag_raw_mm")));
+        d.remove::<bool>(Id::unique((id_salt, "on_canvas_edit_open")));
+        d.remove::<bool>(Id::unique((id_salt, "on_canvas_edit_just_opened")));
+        d.remove::<String>(Id::unique((id_salt, "on_canvas_edit_buf")));
+        d.remove::<crate::ui::UnitSystem>(Id::unique((id_salt, "on_canvas_edit_unit")));
     });
 }
 
@@ -331,7 +331,7 @@ pub fn draw_drag_gizmo(
     }
 
     // Allocate foreground hit target over the arrow knob so dragging the gizmo NEVER orbits the camera
-    let resp = egui::Area::new(Id::new(id_salt))
+    let resp = egui::Area::new(Id::unique(id_salt))
         .order(egui::Order::Middle)
         .fixed_pos(handle_px - Vec2::splat(15.0))
         .constrain_to(viewport_rect)
@@ -378,11 +378,11 @@ pub fn draw_drag_gizmo(
     painter.circle_filled(handle_px, knob_r, shaft_col);
     painter.circle_stroke(handle_px, knob_r, Stroke::new(1.6_f32, Color32::WHITE));
 
-    let raw_state_id = Id::new((id_salt, "direct_drag_raw_mm"));
-    let edit_open_id = Id::new((id_salt, "on_canvas_edit_open"));
-    let edit_just_opened_id = Id::new((id_salt, "on_canvas_edit_just_opened"));
-    let edit_buf_id = Id::new((id_salt, "on_canvas_edit_buf"));
-    let edit_unit_id = Id::new((id_salt, "on_canvas_edit_unit"));
+    let raw_state_id = Id::unique((id_salt, "direct_drag_raw_mm"));
+    let edit_open_id = Id::unique((id_salt, "on_canvas_edit_open"));
+    let edit_just_opened_id = Id::unique((id_salt, "on_canvas_edit_just_opened"));
+    let edit_buf_id = Id::unique((id_salt, "on_canvas_edit_buf"));
+    let edit_unit_id = Id::unique((id_salt, "on_canvas_edit_unit"));
     let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -491,7 +491,7 @@ pub fn draw_drag_gizmo(
             .unwrap_or_else(|| format_on_canvas_initial_buf(spec.value_mm, unit));
         let mut committed: Option<DragGizmoEdit> = None;
 
-        egui::Area::new(Id::new((id_salt, "on_canvas_inline_area")))
+        egui::Area::new(Id::unique((id_salt, "on_canvas_inline_area")))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(lx, ly - 3.0))
             .constrain_to(viewport_rect)
@@ -552,7 +552,7 @@ pub fn draw_drag_gizmo(
     }
 
     let pill = Rect::from_min_size(Pos2::new(lx, ly), sz);
-    let pill_resp = egui::Area::new(Id::new((id_salt, "on_canvas_pill_hit")))
+    let pill_resp = egui::Area::new(Id::unique((id_salt, "on_canvas_pill_hit")))
         .order(egui::Order::Middle)
         .fixed_pos(pill.min)
         .constrain_to(viewport_rect)
@@ -672,7 +672,7 @@ pub fn draw_viewport_error_callout(
     );
 
     let mut repair_clicked = false;
-    egui::Area::new(Id::new(id_salt))
+    egui::Area::new(Id::unique(id_salt))
         .order(egui::Order::Foreground)
         .fixed_pos(card_pos)
         .constrain_to(viewport_rect)
@@ -900,7 +900,7 @@ pub fn draw_triad_gizmo(
         }
         let mid_pt = arc_pts[segs / 2];
 
-        let plane_resp = egui::Area::new(Id::new((id_salt, suffix)))
+        let plane_resp = egui::Area::new(Id::unique((id_salt, suffix)))
             .order(egui::Order::Middle)
             .fixed_pos(mid_pt - Vec2::splat(9.0))
             .constrain_to(viewport_rect)
@@ -922,7 +922,7 @@ pub fn draw_triad_gizmo(
         ));
         painter.circle_filled(mid_pt, if plane_hot { 4.2 } else { 3.0 }, arc_col);
 
-        let accum_id = Id::new((id_salt, suffix, "accum"));
+        let accum_id = Id::unique((id_salt, suffix, "accum"));
         if plane_resp.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(accum_id, (0.0_f64, 0.0_f64)));
@@ -978,7 +978,7 @@ pub fn draw_triad_gizmo(
         let Some(tip_px) = tip_opt else {
             continue;
         };
-        let resp = egui::Area::new(Id::new((id_salt, suffix)))
+        let resp = egui::Area::new(Id::unique((id_salt, suffix)))
             .order(egui::Order::Middle)
             .fixed_pos(tip_px - Vec2::splat(13.0))
             .constrain_to(viewport_rect)
@@ -1020,7 +1020,7 @@ pub fn draw_triad_gizmo(
             col,
         );
 
-        let accum_id = Id::new((id_salt, suffix, "accum"));
+        let accum_id = Id::unique((id_salt, suffix, "accum"));
         if resp.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().data_mut(|d| d.insert_temp(accum_id, 0.0_f64));
         }

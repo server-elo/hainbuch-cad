@@ -724,7 +724,7 @@ fn render_pane_geometry(
     };
     // Camera-relative view matrix centered at Vec3::ZERO (zero world-origin subtraction loss!)
     let eye_rel = eye_dir_safe * dist;
-    let view = Mat4::look_at_rh(eye_rel, Vec3::ZERO, up_hint);
+    let view = glam::camera::rh::view::look_at_mat4(eye_rel, Vec3::ZERO, up_hint);
     let to_rel_f64 = |p: [f64; 3]| -> Vec3 {
         Vec3::new(
             (p[0] - origin_shift_f64[0]) as f32,
@@ -787,7 +787,7 @@ fn render_pane_geometry(
     let mid_cy = (min_cy + max_cy) * 0.5;
     let near = (-max_cz - diag).max(0.01);
     let far = (-min_cz + diag).max(near + 10.0);
-    let proj = Mat4::orthographic_rh(
+    let proj = glam::camera::rh::proj::directx::orthographic(
         mid_cx - half_w,
         mid_cx + half_w,
         mid_cy - half_h,
@@ -2219,8 +2219,9 @@ mod tests {
             .sqrt()
             .max(1.0) as f32;
             let eye = Vec3::new(1.0, 0.85, 1.0).normalize() * (diag * 2.2);
-            let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-            let proj = Mat4::orthographic_rh(-10.0, 10.0, -10.0, 10.0, 0.1, 200.0);
+            let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+            let proj =
+                glam::camera::rh::proj::directx::orthographic(-10.0, 10.0, -10.0, 10.0, 0.1, 200.0);
             let vp = proj * view;
             let project_rel = |p: Vec3| -> [f32; 2] {
                 let c = vp * Vec4::new(p.x, p.y, p.z, 1.0);

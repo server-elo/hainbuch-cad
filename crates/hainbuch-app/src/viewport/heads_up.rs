@@ -127,7 +127,7 @@ pub fn draw_heads_up_toolbar(
     let mut action = HeadsUpAction::None;
     let anchor = viewport_rect.center_top() + egui::vec2(0.0, 8.0);
 
-    egui::Area::new(egui::Id::new("sw_heads_up_toolbar"))
+    egui::Area::new(egui::Id::unique("sw_heads_up_toolbar"))
         .order(egui::Order::Foreground)
         .pivot(Align2::CENTER_TOP)
         .fixed_pos(anchor)
@@ -238,7 +238,7 @@ pub fn draw_heads_up_toolbar(
                             for &(view, label) in STANDARD_VIEW_MENU {
                                 if ui.button(label).clicked() {
                                     action = HeadsUpAction::SetStandardView(view);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                         },
@@ -260,7 +260,7 @@ pub fn draw_heads_up_toolbar(
                                 let selected = state.display_mode == mode;
                                 if ui.selectable_label(selected, label).clicked() {
                                     action = HeadsUpAction::SetDisplayMode(mode);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                         },
@@ -347,7 +347,7 @@ pub fn draw_heads_up_toolbar(
                                 let selected = state.mesh_quality == preset;
                                 if ui.selectable_label(selected, preset.label_de()).clicked() {
                                     action = HeadsUpAction::SetMeshQuality(preset);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                         },

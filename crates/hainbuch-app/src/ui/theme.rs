@@ -256,7 +256,7 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     set_active_theme_mode(mode);
     let tk = ThemeTokens::for_mode(mode);
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
     style.spacing.button_padding = Vec2::new(7.0, 3.5);
     style.spacing.window_margin = Margin::same(8);
@@ -322,7 +322,7 @@ pub fn apply_hainbuch_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 #[cfg(test)]

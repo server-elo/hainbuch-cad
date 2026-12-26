@@ -486,7 +486,7 @@ pub fn next_duplicate_config_name(base: &str, existing: &[PartConfiguration]) ->
 /// Renders the unified Hainbuch CAD left 4-tab Manager (`Baum`, `Eigensch.`, `Konfig.`, `DimXpert`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_left_manager_panel(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     ctrl: &mut DocumentController,
     panels: &mut PanelVisibility,
     tree_state: &mut FeatureManagerState,
@@ -515,11 +515,11 @@ pub fn draw_left_manager_panel(
             .fill(tk.panel_bg)
             .stroke(Stroke::new(1.0_f32, tk.border))
             .inner_margin(Margin::symmetric(2, 6));
-        egui::SidePanel::left("sw_left_manager_collapsed")
+        egui::Panel::left("sw_left_manager_collapsed")
             .resizable(false)
-            .exact_width(28.0)
+            .exact_size(28.0)
             .frame(rail_frame)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     if ui
                         .small_button(">>")
@@ -561,13 +561,13 @@ pub fn draw_left_manager_panel(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
-    egui::SidePanel::left("sw_left_manager_unified")
+    egui::Panel::left("sw_left_manager_unified")
         .resizable(true)
-        .default_width(286.0)
-        .min_width(245.0)
-        .max_width(440.0)
+        .default_size(286.0)
+        .min_size(245.0)
+        .max_size(440.0)
         .frame(panel_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             // 4-tab Hainbuch CAD top strip with vector icons + collapse `<<` button
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -2193,9 +2193,9 @@ mod tests {
             LeftManagerTab::DimXpertManager,
         ] {
             panels.select_left_tab(tab);
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let out = draw_left_manager_panel(
-                    ctx,
+                    ui,
                     &mut ctrl,
                     &mut panels,
                     &mut tree_state,
@@ -2208,13 +2208,14 @@ mod tests {
                 assert!(matches!(out.config_action, ConfigManagerAction::None));
                 assert!(matches!(out.dimxpert_action, DimXpertAction::None));
             });
+            full_out.textures_delta.clear();
         }
 
         // Collapsed rail render
         panels.show_feature_manager = false;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = draw_left_manager_panel(
-                ctx,
+                ui,
                 &mut ctrl,
                 &mut panels,
                 &mut tree_state,
@@ -2225,6 +2226,7 @@ mod tests {
                 &mut dimxpert,
             );
         });
+        full_out.textures_delta.clear();
     }
 
     #[test]
@@ -2268,9 +2270,9 @@ mod tests {
         let mut section = SectionViewManager::default();
         let mut cfg_state = ConfigManagerState::default();
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = draw_left_manager_panel(
-                ctx,
+                ui,
                 &mut ctrl,
                 &mut panels,
                 &mut tree_state,
@@ -2281,5 +2283,6 @@ mod tests {
                 &mut dimxpert,
             );
         });
+        full_out.textures_delta.clear();
     }
 }

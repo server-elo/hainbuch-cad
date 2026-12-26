@@ -211,14 +211,14 @@ impl OrbitCamera {
             ProjectionMode::Perspective => {
                 let near = (dist * 0.002).max(0.1);
                 let far = (dist * 40.0).max(5000.0);
-                Mat4::perspective_rh(fov, aspect, near, far)
+                glam::camera::rh::proj::directx::perspective(fov, aspect, near, far)
             }
             ProjectionMode::Orthographic => {
                 let hh = self.ortho_half_height();
                 let hw = hh * aspect;
                 // Wide depth range centered around target so zoomed ortho views never clip geometry
                 let span = (dist * 12.0).max(4000.0);
-                Mat4::orthographic_rh(-hw, hw, -hh, hh, -span * 0.5, span)
+                glam::camera::rh::proj::directx::orthographic(-hw, hw, -hh, hh, -span * 0.5, span)
             }
         }
     }
@@ -288,7 +288,7 @@ impl OrbitCamera {
             self.eye()
         };
         let target_rel = if active { Vec3::ZERO } else { self.target };
-        let view_rel = Mat4::look_at_rh(eye_rel, target_rel, Vec3::Y);
+        let view_rel = glam::camera::rh::view::look_at_mat4(eye_rel, target_rel, Vec3::Y);
         let view_proj_rel = self.proj_matrix(aspect) * view_rel;
         FloatingOriginFrame {
             origin_shift_mm,
