@@ -3218,8 +3218,8 @@ mod tests {
         );
 
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 // Paint every icon in full color and tinted/disabled modes
                 for &icon in ALL_CAD_ICONS {
                     draw_inline_icon(ui, icon, 16.0, None);
@@ -3252,6 +3252,7 @@ mod tests {
                 let _ = draw_hainbuch_brand_icon(ui, 40.0);
             });
         });
+        full_out.textures_delta.clear();
 
         let win_icon = app_window_icon();
         assert_eq!(win_icon.width, 64);

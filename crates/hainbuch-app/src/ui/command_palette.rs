@@ -134,7 +134,7 @@ pub fn draw_command_palette(
         .min_width(520.0)
         .max_width(520.0)
         .frame(
-            Frame::window(&ctx.style())
+            Frame::window(&ctx.global_style())
                 .fill(tk.surface_bg)
                 .stroke(Stroke::new(1.5_f32, tk.accent_primary))
                 .corner_radius(CornerRadius::same(8))

@@ -200,7 +200,7 @@ pub fn draw_mouse_gesture_wheel(ui: &egui::Ui, state: &MouseGestureState) {
 
     let painter = ui.ctx().layer_painter(LayerId::new(
         Order::Foreground,
-        Id::new("sw_mouse_gesture_wheel"),
+        Id::unique("sw_mouse_gesture_wheel"),
     ));
     let center = state.origin;
     let n = state.mode.sector_count();

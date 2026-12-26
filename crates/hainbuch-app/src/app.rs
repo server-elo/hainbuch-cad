@@ -2181,15 +2181,18 @@ impl HainbuchCadApp {
         }
     }
 
-    pub(crate) fn handle_dropped_files(&mut self, dropped_files: &[egui::DroppedFile]) -> bool {
+    pub(crate) fn handle_dropped_files(
+        &mut self,
+        dropped_files: &[egui::DroppedFileHandle],
+    ) -> bool {
         if dropped_files.is_empty() {
             return false;
         }
         let chosen = dropped_files
             .iter()
-            .filter_map(|df| df.path.as_deref())
+            .map(|df| df.path())
             .find(|p| StartupFileKind::from_path(p) != StartupFileKind::Unsupported)
-            .or_else(|| dropped_files.iter().find_map(|df| df.path.as_deref()));
+            .or_else(|| dropped_files.first().map(|df| df.path()));
         if let Some(path) = chosen {
             let p = path.to_path_buf();
             self.open_part_or_project_path(&p);
@@ -3161,7 +3164,9 @@ impl HainbuchCadApp {
         self.camera.target.to_array()
     }
 
-    fn draw_viewport(&mut self, ctx: &egui::Context) {
+    fn draw_viewport(&mut self, ui: &mut egui::Ui) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx = &ctx_owned;
         // Resolve active mesh (full part OR true watertight OpenCASCADE section solid with cap faces)
         let (display_mesh, display_rev, cap_faces) = self.section.resolve_display_mesh(
             self.ctrl.solid.as_ref(),
@@ -3189,7 +3194,7 @@ impl HainbuchCadApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let rect = ui.max_rect();
 
                 // Theme-aware studio vertical gradient backdrop (Light / Dark / High Contrast)
@@ -3300,16 +3305,13 @@ impl HainbuchCadApp {
                     .map(|p| rect.contains(p))
                     .unwrap_or(false);
                 if pointer_in_viewport || response.hovered() {
-                    let (smooth_s, raw_s, pinch_zoom) = ui.input(|i| {
-                        (i.smooth_scroll_delta, i.raw_scroll_delta, i.zoom_delta())
-                    });
+                    let (smooth_s, pinch_zoom) =
+                        ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
                     if (pinch_zoom - 1.0).abs() > 0.001 {
                         self.camera.zoom_by_factor(pinch_zoom);
                     }
                     let scroll_y = if smooth_s.y.abs() > 0.01 {
                         smooth_s.y
-                    } else if raw_s.y.abs() > 0.01 {
-                        raw_s.y * 24.0
                     } else {
                         0.0
                     };
@@ -3384,7 +3386,7 @@ impl HainbuchCadApp {
 
                 let plane_half_size = self.ctrl.auto_plane_half_size();
                 let planes_only = self.selection.filter == SelectionFilter::PlanesOnly;
-                let tab_cycle = ui.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input();
+                let tab_cycle = ui.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.egui_wants_keyboard_input();
 
                 // Effective visible planes for this frame (temporary triad + RefPlanes in sketch-plane mode,
                 // plus FeatureManager / banner hover preview even for hidden planes)
@@ -4039,16 +4041,16 @@ impl HainbuchCadApp {
                             ui.separator();
                             if ui.button("Verrunden (Fillet)...").clicked() {
                                 ctx_start_edge_cmd = Some((eid, PendingFeatureType::Fillet));
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Fasen (Chamfer)...").clicked() {
                                 ctx_start_edge_cmd = Some((eid, PendingFeatureType::Chamfer));
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Asymmetrische Fase...").clicked() {
                                 ctx_start_edge_cmd =
                                     Some((eid, PendingFeatureType::AsymmetricChamfer));
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                         }
@@ -4064,42 +4066,42 @@ impl HainbuchCadApp {
                                 ui.separator();
                                 if ui.button("Skizze auf dieser Flaeche").clicked() {
                                     ctx_sketch_on_face = Some(fm.id);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Bohrung hier").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::HoleWizard));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Schale (Flaeche oeffnen)").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Shell));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Parallele Ebene...").clicked() {
                                     ctx_parallel_plane_face = Some(fm.id);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Normal auf Flaeche").clicked() {
                                     ctx_align_face = Some(fm.id);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Geometrie pruefen & Feature-Erkennung").clicked() {
                                     ctx_open_featureworks = true;
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                                 if ui.button("Flaeche verschieben...").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::MoveFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Flaeche loeschen & schliessen").clicked() {
                                     ctx_start_face_cmd =
                                         Some((fm.id, PendingFeatureType::DeleteFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Flaeche teilen...").clicked() {
                                     ctx_start_face_cmd =
                                         Some((fm.id, PendingFeatureType::SplitFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                             } else if fm.is_cylindrical {
@@ -4116,34 +4118,34 @@ impl HainbuchCadApp {
                                 ui.separator();
                                 if ui.button("Gewinde (ISO Innen/Aussen)...").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Thread));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Raendeln (DIN 82)...").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Knurl));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Einstich / Freistich...").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Groove));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Tangentialebene...").clicked() {
                                     ctx_tangent_plane_face = Some(fm.id);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                                 if ui.button("Flaeche verschieben...").clicked() {
                                     ctx_start_face_cmd = Some((fm.id, PendingFeatureType::MoveFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Flaeche loeschen & schliessen").clicked() {
                                     ctx_start_face_cmd =
                                         Some((fm.id, PendingFeatureType::DeleteFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Flaeche teilen...").clicked() {
                                     ctx_start_face_cmd =
                                         Some((fm.id, PendingFeatureType::SplitFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                             } else {
@@ -4156,12 +4158,12 @@ impl HainbuchCadApp {
                                 if ui.button("Flaeche loeschen & schliessen").clicked() {
                                     ctx_start_face_cmd =
                                         Some((fm.id, PendingFeatureType::DeleteFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Flaeche teilen...").clicked() {
                                     ctx_start_face_cmd =
                                         Some((fm.id, PendingFeatureType::SplitFace));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                             }
@@ -4177,32 +4179,32 @@ impl HainbuchCadApp {
                                     PlaneTarget::Standard(bp) => ctx_new_sketch_std = Some(bp),
                                     PlaneTarget::Feature(fid) => ctx_new_sketch_ref = Some(fid),
                                 }
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Versatz-Ebene erstellen...").clicked() {
                                 ctx_offset_target = Some(pt);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Ansicht normal zur Ebene").clicked() {
                                 ctx_align_plane = Some(pt);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Ebene ausblenden").clicked() {
                                 ctx_hide_plane = Some(pt);
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                         }
                         if ui.button("Drehpunkt auf Auswahl setzen (P)").clicked() {
                             ctx_pivot_sel = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Auf Modell einpassen (F)").clicked() {
                             self.camera.fit_bbox(
                                 self.ctrl.mass_props.bbox_min,
                                 self.ctrl.mass_props.bbox_max,
                             );
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }
@@ -4488,7 +4490,7 @@ impl HainbuchCadApp {
                 // Floating Visual 3D Revision Diff HUD (Added=Green, Removed=Red, Unchanged=Gray)
                 let mut close_visual_diff = false;
                 if let Some(ref mut diff) = self.visual_diff {
-                    egui::Area::new(egui::Id::new("visual_3d_diff_hud_v10"))
+                    egui::Area::new(egui::Id::unique("visual_3d_diff_hud_v10"))
                         .fixed_pos(Pos2::new(rect.left() + 12.0, rect.bottom() - 88.0))
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
@@ -5117,7 +5119,7 @@ impl HainbuchCadApp {
                     .is_some_and(PendingFeatureCmd::is_preview_computing);
                 if preview_busy {
                     let mut cancel_preview_clicked = false;
-                    egui::Area::new(egui::Id::new("async_preview_busy_pill"))
+                    egui::Area::new(egui::Id::unique("async_preview_busy_pill"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(egui::pos2(rect.center().x - 115.0, rect.top() + 44.0))
                         .constrain_to(rect)
@@ -5934,12 +5936,12 @@ impl HainbuchCadApp {
                             .collect()
                     };
                     let banner_max_w = (rect.width() - 28.0).clamp(280.0, 740.0);
-                    egui::Area::new(egui::Id::new("sketch_plane_select_banner_v3"))
+                    egui::Area::new(egui::Id::unique("sketch_plane_select_banner_v3"))
                         .anchor(
                             egui::Align2::CENTER_TOP,
                             Vec2::new(
-                                rect.center().x - ctx.screen_rect().center().x,
-                                rect.top() + 46.0 - ctx.screen_rect().top(),
+                                rect.center().x - ctx.content_rect().center().x,
+                                rect.top() + 46.0 - ctx.content_rect().top(),
                             ),
                         )
                         .constrain_to(rect)
@@ -6116,12 +6118,12 @@ impl HainbuchCadApp {
                                 }
                             };
                             let banner_max_w = (rect.width() - 28.0).clamp(280.0, 740.0);
-                            egui::Area::new(egui::Id::new("hole_wizard_two_step_banner_v11"))
+                            egui::Area::new(egui::Id::unique("hole_wizard_two_step_banner_v11"))
                                 .anchor(
                                     egui::Align2::CENTER_TOP,
                                     Vec2::new(
-                                        rect.center().x - ctx.screen_rect().center().x,
-                                        rect.top() + 46.0 - ctx.screen_rect().top(),
+                                        rect.center().x - ctx.content_rect().center().x,
+                                        rect.top() + 46.0 - ctx.content_rect().top(),
                                     ),
                                 )
                                 .constrain_to(rect)
@@ -6198,12 +6200,12 @@ impl HainbuchCadApp {
                         let pname = self.plane_display_name(sel_pt);
                         let is_vis = self.is_plane_persistently_visible(sel_pt);
                         let mini_max_w = (rect.width() - 28.0).clamp(240.0, 560.0);
-                        egui::Area::new(egui::Id::new("plane_mini_toolbar_v3"))
+                        egui::Area::new(egui::Id::unique("plane_mini_toolbar_v3"))
                             .anchor(
                                 egui::Align2::CENTER_TOP,
                                 Vec2::new(
-                                    rect.center().x - ctx.screen_rect().center().x,
-                                    rect.top() + 46.0 - ctx.screen_rect().top(),
+                                    rect.center().x - ctx.content_rect().center().x,
+                                    rect.top() + 46.0 - ctx.content_rect().top(),
                                 ),
                             )
                             .constrain_to(rect)
@@ -6316,12 +6318,12 @@ impl HainbuchCadApp {
 
                 // Unified 3D Overlays Legend / Quick-Close Chips (bottom-right of 3D viewport)
                 if fem_legend_max.is_some() || cam_overlay_active {
-                    egui::Area::new(egui::Id::new("viewport_3d_overlays_legend_v3"))
+                    egui::Area::new(egui::Id::unique("viewport_3d_overlays_legend_v3"))
                         .anchor(
                             egui::Align2::RIGHT_BOTTOM,
                             Vec2::new(
-                                rect.right() - 10.0 - ctx.screen_rect().right(),
-                                rect.bottom() - 10.0 - ctx.screen_rect().bottom(),
+                                rect.right() - 10.0 - ctx.content_rect().right(),
+                                rect.bottom() - 10.0 - ctx.content_rect().bottom(),
                             ),
                         )
                         .constrain_to(rect)
@@ -6666,7 +6668,7 @@ impl HainbuchCadApp {
             self.command_palette.toggle();
             return;
         }
-        if self.command_palette.open || ctx.wants_keyboard_input() {
+        if self.command_palette.open || ctx.egui_wants_keyboard_input() {
             return;
         }
         let mut do_undo = false;
@@ -6896,7 +6898,9 @@ impl HainbuchCadApp {
 }
 
 impl eframe::App for HainbuchCadApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx = &ctx_owned;
         // Synchronize active unit system (MMGS / IPS Inch) & language (DE / EN) for all panels & DragValues
         crate::ui::i18n::set_active_unit_system(self.panels.unit_system);
         crate::ui::i18n::set_active_language(self.panels.ui_lang);
@@ -7192,7 +7196,7 @@ impl eframe::App for HainbuchCadApp {
         // 1. Top Hainbuch CAD Menu Bar + CommandManager Ribbon
         let was_in_sketch2d = self.center_mode == CenterMode::Sketch2D;
         let rib_act = draw_command_ribbon(
-            ctx,
+            ui,
             &mut self.ctrl,
             &mut self.ribbon_tab,
             &mut self.center_mode,
@@ -7242,7 +7246,7 @@ impl eframe::App for HainbuchCadApp {
             None => None,
         };
         draw_status_bar(
-            ctx,
+            ui,
             &self.ctrl,
             &mut self.panels,
             self.pending_cmd.as_ref(),
@@ -7273,7 +7277,7 @@ impl eframe::App for HainbuchCadApp {
         // 3 & 4. Left Manager & Right Panels (Unified Hainbuch CAD 4-Tab Mode vs Classic Split Mode)
         if self.panels.unified_left_tabs {
             let mgr_out = draw_left_manager_panel(
-                ctx,
+                ui,
                 &mut self.ctrl,
                 &mut self.panels,
                 &mut self.tree_state,
@@ -7326,7 +7330,7 @@ impl eframe::App for HainbuchCadApp {
         } else {
             // Classic split left FeatureManager + right PropertyManager
             let tree_act = draw_feature_manager(
-                ctx,
+                ui,
                 &mut self.ctrl,
                 &mut self.tree_state,
                 &mut self.panels.show_feature_manager,
@@ -7350,7 +7354,7 @@ impl eframe::App for HainbuchCadApp {
 
         // Right-Edge Hainbuch CAD Collapsible Task Pane (permanent 28px rail + docked drawer)
         self.task_pane.has_saved_file = self.ctrl.current_file.is_some();
-        match draw_task_pane(ctx, &mut self.panels, &mut self.task_pane) {
+        match draw_task_pane(ui, &mut self.panels, &mut self.task_pane) {
             TaskPaneAction::None => {}
             TaskPaneAction::InsertLibraryItem(item_id) => {
                 self.insert_library_item_by_id(&item_id);
@@ -7537,7 +7541,7 @@ impl eframe::App for HainbuchCadApp {
             )
         {
             let prop_act = draw_property_manager_panel(
-                ctx,
+                ui,
                 &mut self.ctrl,
                 &mut self.pending_cmd,
                 self.tree_state.selected_feature,
@@ -7550,10 +7554,10 @@ impl eframe::App for HainbuchCadApp {
 
         // 5. Center Workspace / 3D Viewport
         match self.center_mode {
-            CenterMode::Viewport3D => self.draw_viewport(ctx),
+            CenterMode::Viewport3D => self.draw_viewport(ui),
             CenterMode::Sketch2D => {
                 let mut changed = false;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     changed = crate::workspaces::sketch_2d::ui_sketch_canvas(
                         &mut self.workspaces.sketch,
                         ui,
@@ -7579,7 +7583,7 @@ impl eframe::App for HainbuchCadApp {
                 // Capture pre-mutation snapshot BEFORE ui_parameters mutates ctrl.doc (fixes undo bug!)
                 let pre_edit_snapshot = self.ctrl.doc.clone();
                 let mut changed = false;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         changed = crate::workspaces::parameters::ui_parameters(
                             &mut self.workspaces.parameters,
@@ -7597,7 +7601,7 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Assembly => {
                 let mut asm_act = AssemblyUiAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         asm_act = crate::workspaces::assembly::ui_assembly(
                             &mut self.workspaces.assembly,
@@ -7626,7 +7630,7 @@ impl eframe::App for HainbuchCadApp {
                 let pre_pmi_snap = self.ctrl.doc.clone();
                 self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
                 self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -7695,7 +7699,7 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Fem => {
                 let mut fem_act = FemAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         fem_act = crate::workspaces::fem::ui_fem(
                             &mut self.workspaces.fem,
@@ -7946,7 +7950,7 @@ impl eframe::App for HainbuchCadApp {
                     .find(|d| d.label.eq_ignore_ascii_case("A"))
                     .and_then(|d| d.face_id);
                 let mut met_act = MetrologyAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         met_act = crate::workspaces::metrology::ui_metrology_lab(
                             &mut self.workspaces.metrology,
@@ -8005,7 +8009,7 @@ impl eframe::App for HainbuchCadApp {
                         self.workspaces.assembly.assembly_out.as_ref(),
                     ));
                 let mut ccx_act = CalculixLabAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ccx_act = crate::workspaces::calculix_lab::ui_calculix_lab(
                             &mut self.workspaces.calculix_lab,
@@ -8038,7 +8042,7 @@ impl eframe::App for HainbuchCadApp {
             CenterMode::OpenFoamLab => {
                 let linked_gap = self.workspaces.calculix_lab.latest_joint_gap_um();
                 let mut of_act = OpenFoamLabAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         of_act = crate::workspaces::openfoam_lab::ui_openfoam_lab(
                             &mut self.workspaces.openfoam_lab,
@@ -8087,7 +8091,7 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Optimize => {
                 let mut opt_act = OptimizeAction::None;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         opt_act = crate::workspaces::optimize::ui_optimize_lab(
                             &mut self.workspaces.optimize,
@@ -8101,7 +8105,7 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Cam => {
                 let mut open_3d_cam = false;
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         open_3d_cam = crate::workspaces::cam::ui_cam(
                             &mut self.workspaces.cam,
@@ -9187,10 +9191,17 @@ mod tests {
         };
         drw_file.save_to_file(&hcdrw_path).expect("save .hcdrw");
 
-        let dropped = egui::DroppedFile {
-            path: Some(hcdrw_path),
-            ..Default::default()
-        };
+        #[derive(Debug)]
+        struct TestDroppedFile(std::path::PathBuf);
+        impl egui::DroppedFile for TestDroppedFile {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+        let dropped: egui::DroppedFileHandle = std::sync::Arc::new(TestDroppedFile(hcdrw_path));
         assert!(app.handle_dropped_files(&[dropped]));
         assert_eq!(app.center_mode, CenterMode::Drawing);
         assert_eq!(
@@ -9219,9 +9230,9 @@ mod tests {
             CenterMode::Optimize,
         ] {
             app.center_mode = mode;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let _ = draw_command_ribbon(
-                    ctx,
+                    ui,
                     &mut app.ctrl,
                     &mut app.ribbon_tab,
                     &mut app.center_mode,
@@ -9244,7 +9255,7 @@ mod tests {
                     app.workspaces.sketch.can_undo(),
                     app.workspaces.sketch.can_redo(),
                 );
-                egui::CentralPanel::default().show(ctx, |ui| match mode {
+                egui::CentralPanel::default().show(ui, |ui| match mode {
                     CenterMode::Metrology => {
                         let _ = crate::workspaces::metrology::ui_metrology_lab(
                             &mut app.workspaces.metrology,
@@ -9286,6 +9297,7 @@ mod tests {
                     _ => {}
                 });
             });
+            full_out.textures_delta.clear();
         }
 
         // 2. Closed-loop Optimize: RefreshSnapshot -> ApplyTolerances -> Material change -> UndoLast

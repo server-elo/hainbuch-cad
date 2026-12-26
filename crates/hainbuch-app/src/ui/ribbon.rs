@@ -223,7 +223,7 @@ pub enum RibbonAction {
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_command_ribbon(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     ctrl: &mut DocumentController,
     ribbon_tab: &mut RibbonTab,
     center_mode: &mut CenterMode,
@@ -290,11 +290,11 @@ pub fn draw_command_ribbon(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 2));
 
-    egui::TopBottomPanel::top("sw_menu_bar_v4")
-        .exact_height(29.0)
+    egui::Panel::top("sw_menu_bar_v4")
+        .exact_size(29.0)
         .frame(menubar_frame)
-        .show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+        .show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 crate::ui::icons::draw_hainbuch_brand_icon(ui, 19.0);
                 ui.add_space(3.0);
                 ui.label(
@@ -310,24 +310,24 @@ pub fn draw_command_ribbon(
                 ui.menu_button(tr(lang, "Datei", "File"), |ui| {
                     if ui.button("Neu (Leeres Teil mit Ebenen)").clicked() {
                         action = RibbonAction::NewEmptyPart;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Neu aus Vorlage: HAINBUCH Spannflansch").clicked() {
                         action = RibbonAction::LoadSampleFlange;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("Oeffnen (.hcad)...").clicked() {
                         action = RibbonAction::OpenHcad;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Speichern (.hcad)   Ctrl+S").clicked() {
                         action = RibbonAction::SaveHcad;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Speichern unter...").clicked() {
                         action = RibbonAction::SaveAsHcad;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui
@@ -335,7 +335,7 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::OpenProjectPackage;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .button(
@@ -344,12 +344,12 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::SaveProjectPackage;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("CAD importieren (STEP/IGES/BREP/STL)...").clicked() {
                         action = RibbonAction::ImportStep;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.menu_button("Exportieren", |ui| {
                         if ui
@@ -357,62 +357,62 @@ pub fn draw_command_ribbon(
                             .clicked()
                         {
                             action = RibbonAction::ExportStep;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("IGES (.igs)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportIges;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("STL Mesh (.stl)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportStl;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("BREP (.brep)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportBrep;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("OBJ Mesh (.obj)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportObj;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("glTF 2.0 (.gltf)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportGltf;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("3MF 3D-Druck (.3mf)..."))
                             .clicked()
                         {
                             action = RibbonAction::Export3mf;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(ctrl.solid.is_some(), egui::Button::new("STEP AP242 + PMI (.step)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportStepAp242;
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.separator();
                     if ui.button("Autosave wiederherstellen").clicked() {
                         action = RibbonAction::RestoreAutosave;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui
@@ -420,7 +420,7 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::QuitApp;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
 
@@ -434,7 +434,7 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::Undo;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .add_enabled(
@@ -444,7 +444,7 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::Redo;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.menu_button(
                         format!("Undo-Verlauf ({})", ctrl.undo_labels.len()),
@@ -463,7 +463,7 @@ pub fn draw_command_ribbon(
                                         .clicked()
                                     {
                                         action = RibbonAction::UndoSteps(steps);
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 }
                             }
@@ -472,11 +472,11 @@ pub fn draw_command_ribbon(
                     ui.separator();
                     if ui.button("Neu aufbauen   Ctrl+B").clicked() {
                         action = RibbonAction::Rebuild;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Auswahl aufheben   Esc").clicked() {
                         action = RibbonAction::ClearSelection;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
 
@@ -494,17 +494,17 @@ pub fn draw_command_ribbon(
                         ] {
                             if ui.button(lbl).clicked() {
                                 action = RibbonAction::SetStandardView(view);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });
                     if ui.button("Auf Modell einpassen   F").clicked() {
                         action = RibbonAction::FitView;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Ausrichtung & Ansichten...   Leertaste").clicked() {
                         action = RibbonAction::OpenViewPopup;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     let proj_lbl = match camera.projection {
@@ -513,7 +513,7 @@ pub fn draw_command_ribbon(
                     };
                     if ui.button(proj_lbl).clicked() {
                         action = RibbonAction::ToggleProjection;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.checkbox(&mut section.enabled, "Schnittansicht (OCCT)");
                     ui.separator();
@@ -528,7 +528,7 @@ pub fn draw_command_ribbon(
                     ] {
                         if ui.selectable_label(*display_mode == mode, lbl).clicked() {
                             action = RibbonAction::SetDisplayMode(mode);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                     ui.separator();
@@ -561,7 +561,7 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::NewSketchSmart;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .button(RichText::new("3D-Skizze (Helix / B-Spline / Linienzug)").color(CAD_BLUE))
@@ -569,23 +569,23 @@ pub fn draw_command_ribbon(
                     {
                         *center_mode = CenterMode::Viewport3D;
                         action = RibbonAction::StartFeatureCmd(PendingFeatureType::Sketch3D);
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.menu_button("Skizze auf Ebene", |ui| {
                         for plane in BasePlane::ALL_SIX {
                             if ui.button(plane.label()).clicked() {
                                 action = RibbonAction::NewSketchOnPlane(plane);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         ui.separator();
                         if ui.button("Auf gewaehlter Ref-Ebene").clicked() {
                             action = RibbonAction::NewSketchOnSelectedRefPlane;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Auf 3D-Planflaeche").clicked() {
                             action = RibbonAction::NewSketchOnFace;
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.separator();
@@ -627,7 +627,7 @@ pub fn draw_command_ribbon(
                             if ui.button(lbl).clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(cmd);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         ui.separator();
@@ -635,20 +635,20 @@ pub fn draw_command_ribbon(
                             if ui.button("Lochkreis-Muster").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(PendingFeatureType::BoltCircle);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Lineares Muster").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action =
                                     RibbonAction::StartFeatureCmd(PendingFeatureType::LinearPattern);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Kreismuster (Koerper)").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(
                                     PendingFeatureType::CircularBodyPattern,
                                 );
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                         if ui
@@ -663,17 +663,17 @@ pub fn draw_command_ribbon(
                         if ui.button("Ebene (Ref-Ebene)").clicked() {
                             *center_mode = CenterMode::Viewport3D;
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Achse (Ref-Achse)").clicked() {
                             *center_mode = CenterMode::Viewport3D;
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefAxis);
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Punkt (Ref-Punkt)").clicked() {
                             *center_mode = CenterMode::Viewport3D;
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPoint);
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Direktbearbeitung", |ui| {
@@ -689,7 +689,7 @@ pub fn draw_command_ribbon(
                             {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(cmd);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });
@@ -703,7 +703,7 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::ToggleLibraryModal;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
 
@@ -712,24 +712,24 @@ pub fn draw_command_ribbon(
                     let measuring = tool == ViewportTool::Measure;
                     if ui.selectable_label(measuring, "Messen (MMGS)").clicked() {
                         action = RibbonAction::ToggleMeasure;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Masseneigenschaften...").clicked() {
                         action = RibbonAction::ToggleMassModal;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Leistungsbewertung (Profiler)...").clicked() {
                         action = RibbonAction::ToggleProfilerModal;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Geometriepruefung & Feature-Erkennung...").clicked() {
                         action = RibbonAction::ToggleFeatureWorksModal;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.button("Globale Parameter & Gleichungen").clicked() {
                         action = RibbonAction::OpenParameters;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.menu_button("Konfigurationen", |ui| {
                         let cfg_names: Vec<String> = ctrl
@@ -749,22 +749,22 @@ pub fn draw_command_ribbon(
                                 let is_cur = ctrl.doc.active_configuration.as_deref() == Some(&name);
                                 if ui.selectable_label(is_cur, &name).clicked() {
                                     action = RibbonAction::ActivateConfiguration(name);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                         }
                         ui.separator();
                         if ui.button("+ Aktuellen Stand als Konfiguration speichern").clicked() {
                             action = RibbonAction::SaveNewConfiguration;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("CSV exportieren (Konfigurationstabelle)...").clicked() {
                             action = RibbonAction::ExportConfigCsv;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("CSV importieren (Konfigurationstabelle)...").clicked() {
                             action = RibbonAction::ImportConfigCsv;
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 });
@@ -801,7 +801,7 @@ pub fn draw_command_ribbon(
                     ui.separator();
                     if ui.button("Alle Panels einblenden").clicked() {
                         panels.show_all();
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
 
@@ -809,15 +809,15 @@ pub fn draw_command_ribbon(
                 ui.menu_button(tr(lang, "Hilfe", "Help"), |ui| {
                     if ui.button("Befehlspalette oeffnen (Ctrl+K)...").clicked() {
                         action = RibbonAction::OpenCommandPalette;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Tastenkuerzel & Maussteuerung...").clicked() {
                         action = RibbonAction::OpenShortcutsDialog;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Ueber Hainbuch CAD...").clicked() {
                         action = RibbonAction::OpenAboutDialog;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
 
@@ -909,7 +909,7 @@ pub fn draw_command_ribbon(
                                     let steps = rev_idx + 1;
                                     if ui.button(format!("-{steps}: {lbl}")).clicked() {
                                         action = RibbonAction::UndoSteps(steps);
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 }
                             },
@@ -936,10 +936,10 @@ pub fn draw_command_ribbon(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 4));
 
-    egui::TopBottomPanel::top("command_manager_v4")
-        .exact_height(72.0)
+    egui::Panel::top("command_manager_v4")
+        .exact_size(72.0)
         .frame(ribbon_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             // Tab strip row
             let lang = panels.ui_lang;
             ui.horizontal(|ui| {
@@ -1251,7 +1251,7 @@ pub fn draw_command_ribbon(
                                 *center_mode = CenterMode::Viewport3D;
                                 action =
                                     RibbonAction::StartFeatureCmd(PendingFeatureType::BoltCircle);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .add_enabled(
@@ -1265,7 +1265,7 @@ pub fn draw_command_ribbon(
                                 action = RibbonAction::StartFeatureCmd(
                                     PendingFeatureType::LinearPattern,
                                 );
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .add_enabled(
@@ -1279,7 +1279,7 @@ pub fn draw_command_ribbon(
                                 action = RibbonAction::StartFeatureCmd(
                                     PendingFeatureType::CircularBodyPattern,
                                 );
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                         ui.separator();
@@ -1455,17 +1455,17 @@ pub fn draw_command_ribbon(
                             if ui.button("Ref-Ebene").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Ref-Achse").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefAxis);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Ref-Punkt").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
                                 action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPoint);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                         let weitere_lbl = if ctx_info.has_solid && ctx_info.highlight_thread_knurl()
@@ -1518,7 +1518,7 @@ pub fn draw_command_ribbon(
                                 {
                                     *center_mode = CenterMode::Viewport3D;
                                     action = RibbonAction::StartFeatureCmd(cmd);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                         });
@@ -1689,17 +1689,17 @@ pub fn draw_command_ribbon(
                                 for plane in BasePlane::ALL_SIX {
                                     if ui.button(plane.label()).clicked() {
                                         action = RibbonAction::NewSketchOnPlane(plane);
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 }
                                 ui.separator();
                                 if ui.button("Auf Ref-Ebene").clicked() {
                                     action = RibbonAction::NewSketchOnSelectedRefPlane;
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("Auf 3D-Planflaeche").clicked() {
                                     action = RibbonAction::NewSketchOnFace;
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             });
                             if draw_icon_button(

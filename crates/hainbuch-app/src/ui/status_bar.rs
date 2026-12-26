@@ -101,7 +101,7 @@ pub fn format_cursor_coords(cursor_world_pos: Option<[f32; 3]>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_status_bar(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     ctrl: &DocumentController,
     panels: &mut PanelVisibility,
     pending_cmd: Option<&PendingFeatureCmd>,
@@ -123,10 +123,10 @@ pub fn draw_status_bar(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 3));
 
-    egui::TopBottomPanel::bottom("status_bar_v4")
-        .exact_height(26.0)
+    egui::Panel::bottom("status_bar_v4")
+        .exact_size(26.0)
         .frame(status_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
                 // 1. Background job indicator OR active mode/command
                 if let Some(job_lbl) = worker_busy_label {

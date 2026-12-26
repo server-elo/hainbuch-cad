@@ -1184,13 +1184,14 @@ mod tests {
         let ctx = egui::Context::default();
         let tnp = TnpRegistry::default();
         let mut toast = String::new();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let act = ui_fem(
                     &mut state, ui, &doc, true, &mesh, &tnp, &sel, false, None, 0.0, &mut toast,
                 );
                 assert_eq!(act, FemAction::None);
             });
         });
+        full_out.textures_delta.clear();
     }
 }

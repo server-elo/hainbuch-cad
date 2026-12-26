@@ -56,7 +56,7 @@ pub enum PropertyAction {
 }
 
 pub fn draw_property_manager_panel(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     ctrl: &mut DocumentController,
     pending_cmd: &mut Option<PendingFeatureCmd>,
     selected_feature: Option<FeatureId>,
@@ -72,11 +72,11 @@ pub fn draw_property_manager_panel(
             .fill(tk.panel_bg)
             .stroke(Stroke::new(1.0_f32, tk.border))
             .inner_margin(Margin::symmetric(2, 6));
-        egui::SidePanel::right("property_manager_collapsed")
+        egui::Panel::right("property_manager_collapsed")
             .resizable(false)
-            .exact_width(26.0)
+            .exact_size(26.0)
             .frame(rail_frame)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     if ui
                         .small_button("<<")
@@ -109,13 +109,13 @@ pub fn draw_property_manager_panel(
         .stroke(Stroke::new(1.0_f32, tk.border))
         .inner_margin(Margin::symmetric(8, 6));
 
-    egui::SidePanel::right("property_manager_panel")
+    egui::Panel::right("property_manager_panel")
         .resizable(true)
-        .default_width(265.0)
-        .min_width(220.0)
-        .max_width(400.0)
+        .default_size(265.0)
+        .min_size(220.0)
+        .max_size(400.0)
         .frame(panel_frame)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             if pending_cmd.is_none() {
                 ui.horizontal(|ui| {
                     draw_inline_icon(ui, CadIcon::Properties, 15.0, None);

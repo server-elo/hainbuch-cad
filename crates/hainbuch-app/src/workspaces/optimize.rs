@@ -1099,12 +1099,13 @@ mod tests {
         });
 
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let act = ui_optimize_lab(&mut state, ui, &ctrl, None);
                 assert_eq!(act, OptimizeAction::None);
             });
         });
+        full_out.textures_delta.clear();
     }
 
     #[test]

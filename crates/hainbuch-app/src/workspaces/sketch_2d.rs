@@ -860,7 +860,7 @@ pub fn ui_sketch_canvas(
         state.cancel_draft();
     }
     if state.dim_prompt.is_none()
-        && !ui.ctx().wants_keyboard_input()
+        && !ui.ctx().egui_wants_keyboard_input()
         && !state.selected_entities.is_empty()
         && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
     {
@@ -2171,8 +2171,8 @@ mod tests {
         };
         let mesh = RenderMesh::default();
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut full_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let _ = ui_sketch_canvas(
                     &mut state,
                     ui,
@@ -2186,6 +2186,7 @@ mod tests {
                 );
             });
         });
+        full_out.textures_delta.clear();
     }
 
     #[test]
