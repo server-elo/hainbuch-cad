@@ -19,7 +19,7 @@ use hainbuch_core::{
     drawing::{
         export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
     },
-    fem::{capture_fem_model_binding, run_fem_analysis_with_tnp_and_binding, FemConfig},
+    fem::{run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp, FemConfig, FemSolveSnapshot},
     import_cad_file, BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId,
     FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
 };
@@ -2818,26 +2818,48 @@ fn handle_client_with_timeout_and_token(
                 );
                 return;
             }
-            let (solid_opt, mesh, mp, tnp_reg, binding_opt) = {
+            enum WebFemInput {
+                Bound(FemSolveSnapshot),
+                Exploratory {
+                    solid: BrepSolid,
+                    mesh: RenderMesh,
+                    mp: hainbuch_kernel::MassProperties,
+                    tnp_reg: hainbuch_core::tnp::TnpRegistry,
+                },
+            }
+            let input_opt = {
                 let guard = lock_state(&state);
-                let binding = if cfg.material == guard.doc.material {
-                    capture_fem_model_binding(&guard.doc, &guard.last_build).ok()
+                if cfg.material == guard.doc.material {
+                    if let Ok(snap) = FemSolveSnapshot::capture(&guard.doc, &guard.last_build) {
+                        Some(WebFemInput::Bound(snap))
+                    } else {
+                        guard
+                            .last_build
+                            .solid
+                            .as_ref()
+                            .and_then(|s| s.deep_copy().ok())
+                            .map(|solid| WebFemInput::Exploratory {
+                                solid,
+                                mesh: guard.last_build.mesh.clone(),
+                                mp: guard.last_build.mass_props,
+                                tnp_reg: guard.last_build.tnp_registry.clone(),
+                            })
+                    }
                 } else {
-                    None
-                };
-                (
                     guard
                         .last_build
                         .solid
                         .as_ref()
-                        .and_then(|s| s.deep_copy().ok()),
-                    guard.last_build.mesh.clone(),
-                    guard.last_build.mass_props,
-                    guard.last_build.tnp_registry.clone(),
-                    binding,
-                )
+                        .and_then(|s| s.deep_copy().ok())
+                        .map(|solid| WebFemInput::Exploratory {
+                            solid,
+                            mesh: guard.last_build.mesh.clone(),
+                            mp: guard.last_build.mass_props,
+                            tnp_reg: guard.last_build.tnp_registry.clone(),
+                        })
+                }
             };
-            let Some(solid) = solid_opt else {
+            let Some(fem_input) = input_opt else {
                 json_error(
                     &mut stream,
                     co,
@@ -2848,15 +2870,29 @@ fn handle_client_with_timeout_and_token(
                 return;
             };
             let job_ctx = hainbuch_core::job::JobContext::new();
-            let res = run_fem_analysis_with_tnp_and_binding(
-                &solid,
-                &mesh,
-                &mp,
-                &cfg,
-                Some(&tnp_reg),
-                binding_opt.as_ref(),
-                &job_ctx,
-            );
+            let res = match fem_input {
+                WebFemInput::Bound(snap) => {
+                    match run_fem_analysis_on_snapshot(&snap, &cfg, &job_ctx) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            json_error(
+                                &mut stream,
+                                co,
+                                "400 Bad Request",
+                                "fem_binding_error",
+                                &msg,
+                            );
+                            return;
+                        }
+                    }
+                }
+                WebFemInput::Exploratory {
+                    solid,
+                    mesh,
+                    mp,
+                    tnp_reg,
+                } => run_fem_analysis_with_tnp(&solid, &mesh, &mp, &cfg, Some(&tnp_reg), &job_ctx),
+            };
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }

@@ -7159,7 +7159,7 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
     assert!(foreign_fem.verify_integrity());
     assert!(
         graph
-            .attach_fem_evidence(&chuck_doc, &chuck_build, &foreign_fem, None, 1.5)
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &foreign_fem, &foreign_cfg, 1.5)
             .is_err(),
         "Foreign-model / unbound bar FEM MUST be rejected fail-closed on chuck EvidenceGraph"
     );
@@ -7207,7 +7207,7 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
             &chuck_doc,
             &chuck_build,
             &tampered_scalar,
-            Some(&chuck_fem_cfg),
+            &chuck_fem_cfg,
             1.5
         )
         .is_err());
@@ -7222,20 +7222,14 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
             &chuck_doc,
             &chuck_build,
             &tampered_field,
-            Some(&chuck_fem_cfg),
+            &chuck_fem_cfg,
             1.5
         )
         .is_err());
 
     // Attach valid model-bound FEM result, require_verified_fem = true -> PASS!
     graph
-        .attach_fem_evidence(
-            &chuck_doc,
-            &chuck_build,
-            &fem_res,
-            Some(&chuck_fem_cfg),
-            1.5,
-        )
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_res, &chuck_fem_cfg, 1.5)
         .expect("attach verified model-bound FEM evidence");
     graph
         .sign_certificate_hmac("QA-RELEASE-01", qa_key)

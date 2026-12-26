@@ -2,10 +2,12 @@ use crate::MaterialKind;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static GMSH_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -267,11 +269,15 @@ impl Default for FemConfig {
 ///
 /// - Schema `0`/`1` (legacy): hashed only scalar mass properties and vertex/index counts without
 ///   actual vertex coordinates, triangle indices, face/edge topology, material properties, TNP
-///   registry, or pre-solve document revision binding -> rejected fail-closed by v2 verification.
-/// - Schema `2`: deterministic full floating-origin `f64` vertex coordinates, triangle indices,
-///   vertex-face assignments, B-Rep face/edge topology, material specification, TNP registry,
-///   resolved boundary provenance, and optional pre-solve `PartDocument` revision hash.
-pub const FEM_INTEGRITY_SCHEMA_VERSION: u32 = 2;
+///   registry, or pre-solve document revision binding -> rejected fail-closed.
+/// - Schema `2` (superseded): bound `RenderMesh`, `MassProperties`, material, TNP, and BC config,
+///   but did not bind the actual solved OCCT `BrepSolid`, discretized 3D volume mesh, or resolved
+///   discrete fixed-DOF / load vectors -> rejected fail-closed by Schema v3.
+/// - Schema `3`: binds EVERY Schema v2 datum PLUS deterministic OCCT B-Rep solid fingerprint
+///   (`brep_solid_sha256`), actual discretized 3D volume mesh coordinates & connectivity
+///   (`volume_mesh_sha256`), and actual resolved discrete fixed-DOF mask & assembled load vector
+///   (`discrete_bc_sha256`), coupled pre-solve via immutable [`FemSolveSnapshot`].
+pub const FEM_INTEGRITY_SCHEMA_VERSION: u32 = 3;
 
 #[inline]
 fn is_hex64(s: &str) -> bool {
@@ -693,50 +699,278 @@ pub fn compute_fem_bc_provenance_fingerprint_v2(
     Ok(crate::drawing::sha256_hex(out.as_bytes()))
 }
 
-/// Pre-solve cryptographic model binding snapshot captured directly from an authoritative
-/// [`crate::document::PartDocument`] and [`crate::eval::RebuildOutput`] BEFORE running FEM.
-///
-/// Prevents post-hoc relabeling: the binding digests are frozen before the mesher/solver runs and
-/// verified against the actual mesh, material, and TNP registry passed into the solver.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FemModelBindingContext {
-    pub part_name: String,
-    /// Authoritative document/model revision hash matching [`crate::evidence::EngineeringEvidenceGraph::model_hash`].
-    pub model_hash: String,
-    /// Deterministic v2 full mesh coordinates/indices/topology SHA-256.
-    pub geometry_sha256: String,
-    /// Deterministic v2 material specification SHA-256.
-    pub material_sha256: String,
-    /// Deterministic v2 TNP registry SHA-256.
-    pub tnp_registry_sha256: String,
+fn compute_brep_solid_fingerprint_v3_with_mp(
+    solid: &BrepSolid,
+    mp: &MassProperties,
+) -> Result<String, String> {
+    let brep_text = solid
+        .brep_ascii()
+        .map_err(|e| format!("OCCT B-Rep-Export fuer Solid-Fingerprint fehlgeschlagen: {e}"))?;
+    if brep_text.trim().is_empty() {
+        return Err(
+            "OCCT B-Rep-Export ist leer — kein gueltiger Solid-Fingerprint moeglich.".into(),
+        );
+    }
+    let mut buf = Vec::with_capacity(brep_text.len() + 192);
+    buf.extend_from_slice(b"hainbuch-fem-brep-solid-v3\0");
+    push_len_prefixed_bytes(&mut buf, brep_text.as_bytes());
+    push_f64_canonical(&mut buf, mp.volume_mm3, "solid.mass_props.volume_mm3")?;
+    push_f64_canonical(
+        &mut buf,
+        mp.surface_area_mm2,
+        "solid.mass_props.surface_area_mm2",
+    )?;
+    for (k, &c) in mp.center_of_mass.iter().enumerate() {
+        push_f64_canonical(
+            &mut buf,
+            c,
+            &format!("solid.mass_props.center_of_mass[{k}]"),
+        )?;
+    }
+    for (k, &c) in mp.bbox_min.iter().enumerate() {
+        push_f64_canonical(&mut buf, c, &format!("solid.mass_props.bbox_min[{k}]"))?;
+    }
+    for (k, &c) in mp.bbox_max.iter().enumerate() {
+        push_f64_canonical(&mut buf, c, &format!("solid.mass_props.bbox_max[{k}]"))?;
+    }
+    buf.extend_from_slice(&mp.num_faces.to_le_bytes());
+    buf.extend_from_slice(&mp.num_edges.to_le_bytes());
+    buf.extend_from_slice(&mp.num_solids.to_le_bytes());
+    Ok(crate::drawing::sha256_hex(&buf))
 }
 
-/// Captures an authoritative pre-solve [`FemModelBindingContext`] from `(doc, rebuild)`.
+/// Computes a deterministic Schema v3 cryptographic SHA-256 fingerprint of the actual OCCT
+/// [`BrepSolid`] geometry and topology via canonical triangulation-stripped ASCII B-Rep export
+/// (`BrepSolid::brep_ascii`) combined with exact OCCT mass/topological invariants.
 ///
-/// Fails closed if `rebuild.geometry_stale` is true, if no 3D B-Rep solid exists, or if any
-/// geometry/material/TNP datum is non-finite.
+/// Fails closed if serialization fails, the B-Rep payload is empty, or any mass invariant is
+/// non-finite. Immune to display-mesh tessellation settings and identical across `deep_copy()`.
+pub fn compute_brep_solid_fingerprint_v3(solid: &BrepSolid) -> Result<String, String> {
+    let mp = solid.mass_properties();
+    compute_brep_solid_fingerprint_v3_with_mp(solid, &mp)
+}
+
+/// Verifies pre-solve that the actual [`BrepSolid`] passed to the mesher/solver is physically and
+/// topologically consistent with the companion [`MassProperties`]. Fails closed immediately when
+/// a foreign solid is paired with mismatched metadata (even in unbound exploratory runs).
+/// Returns the freshly evaluated OCCT [`MassProperties`] so callers avoid a second OCCT pass.
+fn verify_solid_matches_mass_props(
+    solid: &BrepSolid,
+    mass_props: &MassProperties,
+) -> Result<MassProperties, String> {
+    let actual = solid.mass_properties();
+    let all_finite = actual.volume_mm3.is_finite()
+        && actual.surface_area_mm2.is_finite()
+        && actual.center_of_mass.iter().all(|v| v.is_finite())
+        && actual.bbox_min.iter().all(|v| v.is_finite())
+        && actual.bbox_max.iter().all(|v| v.is_finite())
+        && mass_props.volume_mm3.is_finite()
+        && mass_props.surface_area_mm2.is_finite()
+        && mass_props.center_of_mass.iter().all(|v| v.is_finite())
+        && mass_props.bbox_min.iter().all(|v| v.is_finite())
+        && mass_props.bbox_max.iter().all(|v| v.is_finite());
+    if !all_finite {
+        return Err(
+            "Pre-Solve-Konsistenzfehler: Nicht-endliche Masseneigenschaften bei B-Rep-Solid oder MassProperties."
+                .into(),
+        );
+    }
+    if actual.num_faces != mass_props.num_faces
+        || actual.num_edges != mass_props.num_edges
+        || actual.num_solids != mass_props.num_solids
+    {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: Uebergebener BrepSolid ({} Faces/{} Edges/{} Solids) stimmt nicht mit MassProperties ({} Faces/{} Edges/{} Solids) ueberein.",
+            actual.num_faces,
+            actual.num_edges,
+            actual.num_solids,
+            mass_props.num_faces,
+            mass_props.num_edges,
+            mass_props.num_solids
+        ));
+    }
+    let vol_scale = actual
+        .volume_mm3
+        .abs()
+        .max(mass_props.volume_mm3.abs())
+        .max(1e-6);
+    let vol_rel = (actual.volume_mm3 - mass_props.volume_mm3).abs() / vol_scale;
+    if vol_rel > 1e-4 {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: BrepSolid-Volumen ({:.3} mm^3) weicht von MassProperties ({:.3} mm^3) ab.",
+            actual.volume_mm3, mass_props.volume_mm3
+        ));
+    }
+    let area_scale = actual
+        .surface_area_mm2
+        .abs()
+        .max(mass_props.surface_area_mm2.abs())
+        .max(1e-6);
+    let area_rel = (actual.surface_area_mm2 - mass_props.surface_area_mm2).abs() / area_scale;
+    if area_rel > 1e-4 {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: BrepSolid-Oberflaeche ({:.3} mm^2) weicht von MassProperties ({:.3} mm^2) ab.",
+            actual.surface_area_mm2, mass_props.surface_area_mm2
+        ));
+    }
+    let diag = ((actual.bbox_max[0] - actual.bbox_min[0]).powi(2)
+        + (actual.bbox_max[1] - actual.bbox_min[1]).powi(2)
+        + (actual.bbox_max[2] - actual.bbox_min[2]).powi(2))
+    .sqrt()
+    .max(1.0);
+    let coord_tol = 1e-3 * diag;
+    for k in 0..3 {
+        if (actual.center_of_mass[k] - mass_props.center_of_mass[k]).abs() > coord_tol
+            || (actual.bbox_min[k] - mass_props.bbox_min[k]).abs() > coord_tol
+            || (actual.bbox_max[k] - mass_props.bbox_max[k]).abs() > coord_tol
+        {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: BrepSolid-Schwerpunkt/BoundingBox (Achse {k}) stimmt nicht mit MassProperties ueberein."
+            ));
+        }
+    }
+    Ok(actual)
+}
+
+/// Computes a deterministic Schema v3 SHA-256 fingerprint of the actual discretized 3D volume
+/// mesh (element kind tag, exact `f64` node coordinates, and exact element connectivity indices)
+/// right before stiffness assembly and linear solve.
+pub fn compute_volume_mesh_fingerprint_v3<const N: usize>(
+    elem_tag: &str,
+    node_coords: &[[f64; 3]],
+    elements: &[[usize; N]],
+) -> Result<String, String> {
+    let est_cap = 64
+        + elem_tag.len()
+        + node_coords.len().saturating_mul(24)
+        + elements.len().saturating_mul(N * 8);
+    let mut buf = Vec::with_capacity(est_cap.min(16 * 1024 * 1024));
+    buf.extend_from_slice(b"hainbuch-fem-volume-mesh-v3\0");
+    push_len_prefixed_bytes(&mut buf, elem_tag.as_bytes());
+    buf.extend_from_slice(&(N as u64).to_le_bytes());
+    buf.extend_from_slice(&(node_coords.len() as u64).to_le_bytes());
+    for p in node_coords {
+        push_f64_canonical(&mut buf, p[0], "volume_mesh.node.x")?;
+        push_f64_canonical(&mut buf, p[1], "volume_mesh.node.y")?;
+        push_f64_canonical(&mut buf, p[2], "volume_mesh.node.z")?;
+    }
+    buf.extend_from_slice(&(elements.len() as u64).to_le_bytes());
+    for el in elements {
+        for &nid in el {
+            buf.extend_from_slice(&(nid as u64).to_le_bytes());
+        }
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes a deterministic Schema v3 SHA-256 fingerprint of the actual resolved discrete
+/// boundary conditions right before stiffness assembly/solve: the complete `fixed_dof` Dirichlet
+/// mask and the complete assembled nodal load vector `rhs` in Newtons.
+pub fn compute_discrete_bc_fingerprint_v3(
+    fixed_dof: &[bool],
+    rhs: &[f64],
+) -> Result<String, String> {
+    if fixed_dof.len() != rhs.len() {
+        return Err(format!(
+            "Inkonsistente diskrete BC-Laenge: fixed_dof={} vs rhs={}.",
+            fixed_dof.len(),
+            rhs.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity((64 + fixed_dof.len() * 9).min(16 * 1024 * 1024));
+    buf.extend_from_slice(b"hainbuch-fem-discrete-bc-v3\0");
+    buf.extend_from_slice(&(fixed_dof.len() as u64).to_le_bytes());
+    for &is_fix in fixed_dof {
+        buf.push(u8::from(is_fix));
+    }
+    for &f in rhs {
+        push_f64_canonical(&mut buf, f, "discrete_bc.rhs")?;
+    }
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Immutable pre-solve cryptographic model binding snapshot captured directly from an authoritative
+/// [`crate::document::PartDocument`] and [`crate::eval::RebuildOutput`] BEFORE running FEM.
+///
+/// All fields are module-private and `Deserialize` is intentionally NOT derived so external code
+/// cannot construct, mutate, or forge a binding context with an arbitrary `model_hash` or
+/// `brep_solid_sha256`. Use [`capture_fem_model_binding`] or [`FemSolveSnapshot::capture`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FemModelBindingContext {
+    part_name: String,
+    /// Authoritative document/model revision hash matching [`crate::evidence::EngineeringEvidenceGraph::model_hash`].
+    model_hash: String,
+    /// Deterministic v3 canonical OCCT B-Rep solid SHA-256.
+    brep_solid_sha256: String,
+    /// Deterministic v2 full mesh coordinates/indices/topology SHA-256.
+    geometry_sha256: String,
+    /// Deterministic v2 material specification SHA-256.
+    material_sha256: String,
+    /// Deterministic v2 TNP registry SHA-256.
+    tnp_registry_sha256: String,
+}
+
+impl FemModelBindingContext {
+    pub fn part_name(&self) -> &str {
+        &self.part_name
+    }
+
+    pub fn model_hash(&self) -> &str {
+        &self.model_hash
+    }
+
+    pub fn brep_solid_sha256(&self) -> &str {
+        &self.brep_solid_sha256
+    }
+
+    pub fn geometry_sha256(&self) -> &str {
+        &self.geometry_sha256
+    }
+
+    pub fn material_sha256(&self) -> &str {
+        &self.material_sha256
+    }
+
+    pub fn tnp_registry_sha256(&self) -> &str {
+        &self.tnp_registry_sha256
+    }
+}
+
+/// Captures an authoritative immutable pre-solve [`FemModelBindingContext`] from `(doc, rebuild)`.
+///
+/// Fails closed if `rebuild.geometry_stale` is true, if no 3D B-Rep solid exists, if `solid`
+/// disagrees with `mass_props`, or if any geometry/material/TNP datum is non-finite.
 pub fn capture_fem_model_binding(
     doc: &crate::document::PartDocument,
     rebuild: &crate::eval::RebuildOutput,
 ) -> Result<FemModelBindingContext, String> {
+    let Some(ref solid) = rebuild.solid else {
+        return Err(
+            "Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden — keine FEM-Modellbindung moeglich."
+                .into(),
+        );
+    };
     capture_fem_model_binding_from_parts(
         doc,
         rebuild.geometry_stale,
         &rebuild.blocked_feature_ids,
-        rebuild.solid.is_some(),
+        solid,
         &rebuild.mesh,
         &rebuild.mass_props,
         &rebuild.tnp_registry,
     )
 }
 
-/// Captures an authoritative pre-solve [`FemModelBindingContext`] directly from unpacked live
-/// document/rebuild state (e.g. Desktop UI `DocumentController`).
+/// Captures an authoritative immutable pre-solve [`FemModelBindingContext`] directly from unpacked
+/// live document/rebuild state (e.g. Desktop UI `DocumentController`).
+///
+/// Requires the actual [`BrepSolid`] so `brep_solid_sha256` and `model_hash` cryptographically bind
+/// the true B-Rep kernel geometry and verify consistency with `mass_props`.
 pub fn capture_fem_model_binding_from_parts(
     doc: &crate::document::PartDocument,
     geometry_stale: bool,
     blocked_feature_ids: &[crate::FeatureId],
-    has_solid: bool,
+    solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     tnp_registry: &crate::tnp::TnpRegistry,
@@ -747,12 +981,8 @@ pub fn capture_fem_model_binding_from_parts(
                 .into(),
         );
     }
-    if !has_solid {
-        return Err(
-            "Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden — keine FEM-Modellbindung moeglich."
-                .into(),
-        );
-    }
+    let actual_mp = verify_solid_matches_mass_props(solid, mass_props)?;
+    let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
     let geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
     let material_sha256 = compute_fem_material_fingerprint_v2(doc.material)?;
     let tnp_registry_sha256 = compute_fem_tnp_registry_fingerprint_v2(Some(tnp_registry))?;
@@ -760,7 +990,7 @@ pub fn capture_fem_model_binding_from_parts(
         doc,
         geometry_stale,
         blocked_feature_ids,
-        has_solid,
+        Some(solid),
         mesh,
         mass_props,
         tnp_registry,
@@ -769,29 +999,128 @@ pub fn capture_fem_model_binding_from_parts(
     Ok(FemModelBindingContext {
         part_name: doc.name.clone(),
         model_hash,
+        brep_solid_sha256,
         geometry_sha256,
         material_sha256,
         tnp_registry_sha256,
     })
 }
 
+/// Coupled immutable pre-solve FEM snapshot owning a deep-copied [`BrepSolid`], [`RenderMesh`],
+/// [`MassProperties`], [`crate::tnp::TnpRegistry`], [`MaterialKind`], and their verified
+/// [`FemModelBindingContext`].
+///
+/// Guarantees by construction (Rust module privacy + deep copy + B-Rep/mesh/TNP cross-checks) that
+/// background/async workers and API callers CANNOT pair a foreign `BrepSolid` with another document's
+/// `RenderMesh`, `MassProperties`, `TnpRegistry`, or `FemModelBindingContext`.
+pub struct FemSolveSnapshot {
+    solid: BrepSolid,
+    mesh: Arc<RenderMesh>,
+    mass_props: MassProperties,
+    tnp_registry: crate::tnp::TnpRegistry,
+    material: MaterialKind,
+    binding: FemModelBindingContext,
+}
+
+impl FemSolveSnapshot {
+    /// Captures an immutable coupled snapshot directly from `(doc, rebuild)` BEFORE solving.
+    pub fn capture(
+        doc: &crate::document::PartDocument,
+        rebuild: &crate::eval::RebuildOutput,
+    ) -> Result<Self, String> {
+        let Some(ref solid) = rebuild.solid else {
+            return Err(
+                "Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden — kein FEM-Snapshot moeglich."
+                    .into(),
+            );
+        };
+        Self::capture_from_parts(
+            doc,
+            rebuild.geometry_stale,
+            &rebuild.blocked_feature_ids,
+            solid,
+            Arc::new(rebuild.mesh.clone()),
+            rebuild.mass_props,
+            rebuild.tnp_registry.clone(),
+        )
+    }
+
+    /// Captures an immutable coupled snapshot from unpacked controller state (Desktop UI / Web CAD).
+    pub fn capture_from_parts(
+        doc: &crate::document::PartDocument,
+        geometry_stale: bool,
+        blocked_feature_ids: &[crate::FeatureId],
+        solid: &BrepSolid,
+        mesh: Arc<RenderMesh>,
+        mass_props: MassProperties,
+        tnp_registry: crate::tnp::TnpRegistry,
+    ) -> Result<Self, String> {
+        let binding = capture_fem_model_binding_from_parts(
+            doc,
+            geometry_stale,
+            blocked_feature_ids,
+            solid,
+            &mesh,
+            &mass_props,
+            &tnp_registry,
+        )?;
+        let solid_copy = solid
+            .deep_copy()
+            .map_err(|e| format!("B-Rep-Snapshot Deep-Copy fehlgeschlagen: {e}"))?;
+        let copy_hash = compute_brep_solid_fingerprint_v3(&solid_copy)?;
+        if copy_hash != binding.brep_solid_sha256 {
+            return Err(
+                "B-Rep-Snapshot Integritaetsfehler: Deep-Copy B-Rep-Fingerprint weicht vom Original ab."
+                    .into(),
+            );
+        }
+        Ok(Self {
+            solid: solid_copy,
+            mesh,
+            mass_props,
+            tnp_registry,
+            material: doc.material,
+            binding,
+        })
+    }
+
+    pub fn binding(&self) -> &FemModelBindingContext {
+        &self.binding
+    }
+
+    pub fn material(&self) -> MaterialKind {
+        self.material
+    }
+}
+
 /// Internal pre-solve proof captured exclusively inside `fem.rs` BEFORE invoking any solver,
 /// ensuring certificates cannot be relabeled or forged post-hoc via public APIs.
 struct PreSolveFemProof {
     model_revision_sha256: Option<String>,
+    brep_solid_sha256: String,
     input_geometry_sha256: String,
     material_sha256: String,
     tnp_registry_sha256: String,
     bc_provenance_sha256: String,
 }
 
+/// Internal discretized volume-mesh & discrete-BC digests captured immediately before stiffness
+/// assembly and linear solve (bound directly into Schema v3 [`FemIntegrityCertificate`]).
+struct DiscreteSolveProof {
+    volume_mesh_sha256: String,
+    discrete_bc_sha256: String,
+}
+
 fn capture_presolve_fem_proof(
+    solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     config: &FemConfig,
     registry: Option<&crate::tnp::TnpRegistry>,
     binding: Option<&FemModelBindingContext>,
 ) -> Result<PreSolveFemProof, String> {
+    let actual_mp = verify_solid_matches_mass_props(solid, mass_props)?;
+    let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
     let input_geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
     let material_sha256 = compute_fem_material_fingerprint_v2(config.material)?;
     let tnp_registry_sha256 = compute_fem_tnp_registry_fingerprint_v2(registry)?;
@@ -801,6 +1130,12 @@ fn capture_presolve_fem_proof(
         if !is_hex64(&b.model_hash) {
             return Err(
                 "FemModelBindingContext enthaelt keinen gueltigen 64-Hex model_hash.".into(),
+            );
+        }
+        if b.brep_solid_sha256 != brep_solid_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.brep_solid_sha256 stimmt nicht mit dem tatsaechlich uebergebenen BrepSolid ueberein."
+                    .into(),
             );
         }
         if b.geometry_sha256 != input_geometry_sha256 {
@@ -828,6 +1163,7 @@ fn capture_presolve_fem_proof(
 
     Ok(PreSolveFemProof {
         model_revision_sha256,
+        brep_solid_sha256,
         input_geometry_sha256,
         material_sha256,
         tnp_registry_sha256,
@@ -836,20 +1172,23 @@ fn capture_presolve_fem_proof(
 }
 
 /// Cryptographic provenance & result-integrity certificate sealing a [`FemResult`] against
-/// post-hoc tampering, foreign-model substitution, untracked engine/OCCT upgrades, or unverified
-/// mesh/material/TNP/boundary conditions (Schema v2).
+/// post-hoc tampering, foreign-solid/foreign-model substitution, untracked engine/OCCT upgrades,
+/// or unverified volume mesh / discrete DOF / load / material / TNP conditions (Schema v3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FemIntegrityCertificate {
-    /// Certificate schema version (`0`/`1` legacy certificates are rejected fail-closed; requires `>= 2`).
+    /// Certificate schema version (`0`/`1`/`2` legacy certificates are rejected fail-closed; requires `>= 3`).
     #[serde(default)]
     pub schema_version: u32,
     pub engine_version: String,
     pub occt_version: String,
     pub mesher_used: String,
     /// Pre-solve authoritative `PartDocument` + `RebuildOutput` revision hash (`None` for standalone
-    /// solid-only runs; mandatory `Some(...)` for Evidence Graph attachment & release gates).
+    /// exploratory solid-only runs; mandatory `Some(...)` for Evidence Graph attachment & release gates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_revision_sha256: Option<String>,
+    /// Deterministic v3 SHA-256 of the actual solved OCCT `BrepSolid` (canonical ASCII B-Rep + mass invariants).
+    #[serde(default)]
+    pub brep_solid_sha256: String,
     /// Deterministic v2 SHA-256 of full `f64` floating-origin vertex coordinates, triangle indices,
     /// vertex-face IDs, B-Rep face/edge topology, and mass properties.
     pub input_geometry_sha256: String,
@@ -861,10 +1200,18 @@ pub struct FemIntegrityCertificate {
     pub tnp_registry_sha256: String,
     /// Deterministic v2 SHA-256 of boundary conditions (material, mesher, force, fixed/load faces, TNP refs).
     pub bc_provenance_sha256: String,
+    /// Deterministic v3 SHA-256 of the actual solved 3D volume mesh node coordinates & connectivity
+    /// captured right before stiffness assembly (`Some(...)` mandatory for `FemStatus::Valid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mesh_sha256: Option<String>,
+    /// Deterministic v3 SHA-256 of the actual resolved discrete `fixed_dof` mask and assembled nodal
+    /// load vector `rhs` captured right before stiffness assembly (`Some(...)` mandatory for `FemStatus::Valid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrete_bc_sha256: Option<String>,
     /// Deterministic SHA-256 of the full nodal displacement & von Mises stress output fields.
     pub field_payload_sha256: String,
-    /// Canonical SHA-256 sealing every schema v2 provenance hash, scalar metric, 6-DOF equilibrium
-    /// residual, mesh quality report, solver/OCCT version, and nodal field hash.
+    /// Canonical SHA-256 sealing every schema v3 provenance hash, discrete mesh/BC digest, scalar
+    /// metric, 6-DOF equilibrium residual, mesh quality report, solver/OCCT version, and nodal field hash.
     pub certificate_sha256: String,
 }
 
@@ -1005,28 +1352,34 @@ impl FemResult {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute_certificate_digest_v2(
+    fn compute_certificate_digest_v3(
         &self,
         schema_version: u32,
         engine_version: &str,
         occt_version: &str,
         model_revision_sha256: Option<&str>,
+        brep_solid_sha256: &str,
         input_geometry_sha256: &str,
         material_sha256: &str,
         tnp_registry_sha256: &str,
         bc_provenance_sha256: &str,
+        volume_mesh_sha256: Option<&str>,
+        discrete_bc_sha256: Option<&str>,
         field_payload_sha256: &str,
     ) -> Result<String, String> {
         #[derive(Serialize)]
-        struct CanonicalFemSealV2<'a> {
+        struct CanonicalFemSealV3<'a> {
             schema_version: u32,
             engine_version: &'a str,
             occt_version: &'a str,
             model_revision_sha256: Option<&'a str>,
+            brep_solid_sha256: &'a str,
             input_geometry_sha256: &'a str,
             material_sha256: &'a str,
             tnp_registry_sha256: &'a str,
             bc_provenance_sha256: &'a str,
+            volume_mesh_sha256: Option<&'a str>,
+            discrete_bc_sha256: Option<&'a str>,
             field_payload_sha256: &'a str,
             status: FemStatus,
             mesher_used: &'a str,
@@ -1050,15 +1403,18 @@ impl FemResult {
             errors: &'a [String],
             quality: &'a Option<crate::fem_direct::FemQualityReport>,
         }
-        let payload = CanonicalFemSealV2 {
+        let payload = CanonicalFemSealV3 {
             schema_version,
             engine_version,
             occt_version,
             model_revision_sha256,
+            brep_solid_sha256,
             input_geometry_sha256,
             material_sha256,
             tnp_registry_sha256,
             bc_provenance_sha256,
+            volume_mesh_sha256,
+            discrete_bc_sha256,
             field_payload_sha256,
             status: self.status,
             mesher_used: &self.mesher_used,
@@ -1082,7 +1438,7 @@ impl FemResult {
             errors: &self.errors,
             quality: &self.quality,
         };
-        let mut out = String::with_capacity(768);
+        let mut out = String::with_capacity(896);
         let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
             .map_err(|e| format!("FEM-Zertifikats-Serialisierung fehlgeschlagen: {e}"))?;
         crate::cache::write_canonical_json(&canon, &mut out);
@@ -1090,8 +1446,12 @@ impl FemResult {
     }
 
     /// Module-private pre-solve sealing helper. Prevents external post-hoc relabeling or
-    /// re-sealing of a [`FemResult`] onto a different mesh, material, or document revision.
-    fn seal_integrity_from_presolve(&mut self, proof: PreSolveFemProof) {
+    /// re-sealing of a [`FemResult`] onto a different solid, mesh, material, or document revision.
+    fn seal_integrity_from_presolve(
+        &mut self,
+        proof: PreSolveFemProof,
+        discrete: Option<DiscreteSolveProof>,
+    ) {
         let field_payload_sha256 = match self.compute_field_payload_sha256_checked() {
             Ok(h) => h,
             Err(err) => {
@@ -1101,17 +1461,24 @@ impl FemResult {
                 return;
             }
         };
+        let (volume_mesh_sha256, discrete_bc_sha256) = match discrete {
+            Some(d) => (Some(d.volume_mesh_sha256), Some(d.discrete_bc_sha256)),
+            None => (None, None),
+        };
         let engine_version = env!("CARGO_PKG_VERSION").to_string();
         let occt_version = hainbuch_kernel::occt_version().to_string();
-        let certificate_sha256 = match self.compute_certificate_digest_v2(
+        let certificate_sha256 = match self.compute_certificate_digest_v3(
             FEM_INTEGRITY_SCHEMA_VERSION,
             &engine_version,
             &occt_version,
             proof.model_revision_sha256.as_deref(),
+            &proof.brep_solid_sha256,
             &proof.input_geometry_sha256,
             &proof.material_sha256,
             &proof.tnp_registry_sha256,
             &proof.bc_provenance_sha256,
+            volume_mesh_sha256.as_deref(),
+            discrete_bc_sha256.as_deref(),
             &field_payload_sha256,
         ) {
             Ok(h) => h,
@@ -1128,18 +1495,22 @@ impl FemResult {
             occt_version,
             mesher_used: self.mesher_used.clone(),
             model_revision_sha256: proof.model_revision_sha256,
+            brep_solid_sha256: proof.brep_solid_sha256,
             input_geometry_sha256: proof.input_geometry_sha256,
             material_sha256: proof.material_sha256,
             tnp_registry_sha256: proof.tnp_registry_sha256,
             bc_provenance_sha256: proof.bc_provenance_sha256,
+            volume_mesh_sha256,
+            discrete_bc_sha256,
             field_payload_sha256,
             certificate_sha256,
         });
     }
 
-    /// Pillar 1 verification: checks schema version (`>= 2`, fail-closed on legacy v0/v1),
-    /// canonical cryptographic hashes, absence of `NaN`/infinite/corrupted scalar & nodal fields,
-    /// and tamper-proof seal consistency.
+    /// Pillar 1 verification: checks schema version (`>= 3`, fail-closed on legacy v0/v1/v2),
+    /// canonical cryptographic hashes (including `brep_solid_sha256`, `volume_mesh_sha256`, and
+    /// `discrete_bc_sha256`), absence of `NaN`/infinite/corrupted scalar & nodal fields, and
+    /// tamper-proof seal consistency.
     ///
     /// Does NOT conflate cryptographic integrity with 6-DOF equilibrium or external physical
     /// validation — call [`Self::verify_numerical_invariants`] for Pillar 2 and check calibrated
@@ -1171,6 +1542,9 @@ impl FemResult {
         if cert.mesher_used != self.mesher_used {
             errors.push("FemIntegrityCertificate.mesher_used stimmt nicht mit FemResult.mesher_used ueberein.".into());
         }
+        if !is_hex64(&cert.brep_solid_sha256) {
+            errors.push("Ungueltiger brep_solid_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
         if !is_hex64(&cert.input_geometry_sha256) {
             errors.push("Ungueltiger input_geometry_sha256 (erwartet 64 Hex-Zeichen).".into());
         }
@@ -1182,6 +1556,26 @@ impl FemResult {
         }
         if !is_hex64(&cert.bc_provenance_sha256) {
             errors.push("Ungueltiger bc_provenance_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if let Some(ref vmh) = cert.volume_mesh_sha256 {
+            if !is_hex64(vmh) {
+                errors.push("Ungueltiger volume_mesh_sha256 (erwartet 64 Hex-Zeichen).".into());
+            }
+        } else if self.status == FemStatus::Valid {
+            errors.push(
+                "Fehlender volume_mesh_sha256 bei gueltigem FEM-Solve (Schema v3 erfordert Volumennetz-Bindung)."
+                    .into(),
+            );
+        }
+        if let Some(ref dbch) = cert.discrete_bc_sha256 {
+            if !is_hex64(dbch) {
+                errors.push("Ungueltiger discrete_bc_sha256 (erwartet 64 Hex-Zeichen).".into());
+            }
+        } else if self.status == FemStatus::Valid {
+            errors.push(
+                "Fehlender discrete_bc_sha256 bei gueltigem FEM-Solve (Schema v3 erfordert diskrete DOF-/Last-Bindung)."
+                    .into(),
+            );
         }
         if !is_hex64(&cert.field_payload_sha256) {
             errors.push("Ungueltiger field_payload_sha256 (erwartet 64 Hex-Zeichen).".into());
@@ -1295,17 +1689,20 @@ impl FemResult {
             Err(err) => errors.push(err),
         }
 
-        // Canonical v2 seal digest check (catches tampering of any sealed metadata, scalar, or hash)
+        // Canonical v3 seal digest check (catches tampering of any sealed metadata, scalar, or hash)
         if cert.schema_version >= FEM_INTEGRITY_SCHEMA_VERSION {
-            match self.compute_certificate_digest_v2(
+            match self.compute_certificate_digest_v3(
                 cert.schema_version,
                 &cert.engine_version,
                 &cert.occt_version,
                 cert.model_revision_sha256.as_deref(),
+                &cert.brep_solid_sha256,
                 &cert.input_geometry_sha256,
                 &cert.material_sha256,
                 &cert.tnp_registry_sha256,
                 &cert.bc_provenance_sha256,
+                cert.volume_mesh_sha256.as_deref(),
+                cert.discrete_bc_sha256.as_deref(),
                 &cert.field_payload_sha256,
             ) {
                 Ok(expected_cert) => {
@@ -1390,16 +1787,20 @@ impl FemResult {
         }
     }
 
-    /// Strictly verifies that `self` is integrity-intact (Schema v2) AND was solved pre-solve
-    /// against the exact `expected_binding` (`model_hash`, full mesh/topology `geometry_sha256`,
-    /// `material_sha256`, `tnp_registry_sha256`) and optional `expected_config`.
+    /// Strictly verifies that `self` is integrity-intact (Schema v3) AND was solved pre-solve
+    /// against the exact `expected_binding` (`model_hash`, `brep_solid_sha256`, full mesh/topology
+    /// `geometry_sha256`, `material_sha256`, `tnp_registry_sha256`) AND the mandatory
+    /// `expected_config` boundary/load specification.
     ///
-    /// Fails closed on any mismatch, legacy v0/v1 certificate, unbound solve (`model_revision_sha256 == None`),
-    /// foreign model, stale revision, or BC/material drift.
+    /// Fails closed on any mismatch, legacy v0/v1/v2 certificate, unbound solve
+    /// (`model_revision_sha256 == None`), missing volume-mesh / discrete-BC digests on `Valid`,
+    /// foreign solid/model, stale revision, or BC/material drift.
     pub fn verify_model_binding(
         &self,
         expected_binding: &FemModelBindingContext,
-        expected_config: Option<(&FemConfig, &RenderMesh, Option<&crate::tnp::TnpRegistry>)>,
+        expected_config: &FemConfig,
+        expected_mesh: &RenderMesh,
+        expected_registry: Option<&crate::tnp::TnpRegistry>,
     ) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
         let integrity = self.verify_integrity_detailed();
@@ -1430,6 +1831,12 @@ impl FemResult {
             )),
             Some(_) => {}
         }
+        if cert.brep_solid_sha256 != expected_binding.brep_solid_sha256 {
+            errs.push(
+                "B-Rep-Solid-Bindungs-Mismatch: Tatsaechlich geloester OCCT-BrepSolid stimmt nicht mit dem aktuellen Modell-Solid ueberein."
+                    .into(),
+            );
+        }
         if cert.input_geometry_sha256 != expected_binding.geometry_sha256 {
             errs.push(
                 "Geometrie-/Mesh-Bindungs-Mismatch: Geloeste Vertex-Koordinaten, Indizes oder Topologie stimmen nicht mit dem aktuellen Modell ueberein."
@@ -1448,19 +1855,30 @@ impl FemResult {
                     .into(),
             );
         }
-        if let Some((cfg, mesh, reg)) = expected_config {
-            match compute_fem_bc_provenance_fingerprint_v2(cfg, mesh, reg) {
-                Ok(expected_bc) => {
-                    if cert.bc_provenance_sha256 != expected_bc {
-                        errs.push(
-                            "Randbedingungs-/Solver-Mismatch: bc_provenance_sha256 stimmt nicht mit der erwarteten FemConfig ueberein."
-                                .into(),
-                        );
-                    }
+        match compute_fem_bc_provenance_fingerprint_v2(
+            expected_config,
+            expected_mesh,
+            expected_registry,
+        ) {
+            Ok(expected_bc) => {
+                if cert.bc_provenance_sha256 != expected_bc {
+                    errs.push(
+                        "Randbedingungs-/Lastfall-Mismatch: bc_provenance_sha256 stimmt nicht mit dem erwarteten Lastfall (FemConfig) ueberein."
+                            .into(),
+                    );
                 }
-                Err(e) => errs.push(format!(
-                    "Erwartete FemConfig konnte nicht gehasht werden: {e}"
-                )),
+            }
+            Err(e) => errs.push(format!(
+                "Erwartete FemConfig konnte nicht gehasht werden: {e}"
+            )),
+        }
+        if self.status == FemStatus::Valid
+            && (cert.volume_mesh_sha256.is_none() || cert.discrete_bc_sha256.is_none())
+        {
+            let msg = "Fehlende diskrete Volumennetz-/DOF-Bindung (volume_mesh_sha256 oder discrete_bc_sha256 fehlt)."
+                .to_string();
+            if !errs.contains(&msg) {
+                errs.push(msg);
             }
         }
         if errs.is_empty() {
@@ -1475,8 +1893,12 @@ impl FemResult {
     /// and external physical validation (always `false` from software solver output alone).
     pub fn verification_pillars(
         &self,
-        expected_binding: Option<&FemModelBindingContext>,
-        expected_config: Option<(&FemConfig, &RenderMesh, Option<&crate::tnp::TnpRegistry>)>,
+        expected_binding: Option<(
+            &FemModelBindingContext,
+            &FemConfig,
+            &RenderMesh,
+            Option<&crate::tnp::TnpRegistry>,
+        )>,
         gci: Option<&DiscretizationEstimate>,
     ) -> FemVerificationPillars {
         let mut diagnostics = Vec::new();
@@ -1485,7 +1907,7 @@ impl FemResult {
         diagnostics.extend(integ.errors);
 
         let model_binding_verified = match expected_binding {
-            Some(b) => match self.verify_model_binding(b, expected_config) {
+            Some((b, cfg, mesh, reg)) => match self.verify_model_binding(b, cfg, mesh, reg) {
                 Ok(()) => true,
                 Err(errs) => {
                     for e in errs {
@@ -3260,6 +3682,7 @@ pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: usize) -> [us
     dims
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_conformal_tet4_gmsh(
     gmsh_bin: &Path,
     solid: &BrepSolid,
@@ -3268,6 +3691,7 @@ fn run_conformal_tet4_gmsh(
     config: &FemConfig,
     t0: Instant,
     ctx: &crate::job::JobContext,
+    discrete_out: &mut Option<DiscreteSolveProof>,
 ) -> Result<FemResult, String> {
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
@@ -3564,6 +3988,17 @@ fn run_conformal_tet4_gmsh(
             rhs[3 * nid + 2] += config.force_n[2] * s;
         }
     }
+    for i in 0..ndof {
+        if fixed_dof[i] {
+            rhs[i] = 0.0;
+        }
+    }
+    let volume_mesh_sha256 = compute_volume_mesh_fingerprint_v3("tet4", &node_coords, &tets)?;
+    let discrete_bc_sha256 = compute_discrete_bc_fingerprint_v3(&fixed_dof, &rhs)?;
+    *discrete_out = Some(DiscreteSolveProof {
+        volume_mesh_sha256,
+        discrete_bc_sha256,
+    });
 
     let t_solve = Instant::now();
     let dmat = elasticity_matrix(e_mpa, nu);
@@ -4124,23 +4559,69 @@ fn tet10_stiffness_and_gp(
     Some((ke, gp_out))
 }
 
-fn run_conformal_tet10_gmsh(
+/// Single-pass discretized quadratic 10-node tetrahedral (Tet10) problem ready for BOTH the
+/// built-in Hainbuch Tet10 solver AND exact same-mesh export to external solvers (e.g. CalculiX `C3D10`).
+///
+/// Guarantees apples-to-apples solver comparisons over the EXACT same volume nodes, element
+/// connectivity, Dirichlet `fixed_dof` mask, and assembled consistent nodal load vector `rhs`
+/// without invoking Gmsh twice.
+#[derive(Debug, Clone)]
+pub struct DiscreteTet10Problem {
+    pub node_coords: Vec<[f64; 3]>,
+    /// Gmsh MSH2 type-11 connectivity: corners `[0..4]`, mid-edges `[4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3)]`.
+    pub tets: Vec<[usize; 10]>,
+    /// Length `node_coords.len() * 3`.
+    pub fixed_dof: Vec<bool>,
+    /// Length `node_coords.len() * 3`, zeroed at fixed DOFs, consistent quadratic Tri6 nodal loads in Newtons.
+    pub rhs: Vec<f64>,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+    pub applied_force_n: [f64; 3],
+    pub effective_clmax_mm: f64,
+    pub strategy_label: String,
+    pub meshing_ms: f64,
+    pub warnings: Vec<String>,
+    pub volume_mesh_sha256: String,
+    pub discrete_bc_sha256: String,
+}
+
+/// Solution returned by [`solve_discrete_tet10_problem`], exposing both the full [`FemResult`]
+/// and the raw 3D volume nodal displacements `[ux, uy, uz]` in mm for exact node-level probes.
+#[derive(Debug, Clone)]
+pub struct DiscreteTet10Solution {
+    pub result: FemResult,
+    pub nodal_displacements_mm: Vec<[f64; 3]>,
+    pub volume_mesh_sha256: String,
+    pub discrete_bc_sha256: String,
+}
+
+enum Tet10BuildOutcome {
+    Ready(Box<DiscreteTet10Problem>),
+    FailedResult(Box<FemResult>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_discrete_tet10_problem_internal(
     gmsh_bin: &Path,
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     config: &FemConfig,
+    clmax_override_mm: Option<f64>,
     t0: Instant,
     ctx: &crate::job::JobContext,
-) -> Result<FemResult, String> {
+) -> Result<Tet10BuildOutcome, String> {
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
     let sy_mpa = config.material.yield_strength_mpa();
 
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
-    // Slightly coarser linear edge size for Tet10 since each edge already carries a quadratic mid-node
-    let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
+    let base_clmax = match clmax_override_mm {
+        Some(c) if c.is_finite() && c > 0.0 => c,
+        _ => compute_gmsh_clmax(bmin, bmax, config.grid_resolution),
+    };
 
     ctx.set_progress(0.1);
     let t_mesh = Instant::now();
@@ -4221,7 +4702,7 @@ fn run_conformal_tet10_gmsh(
     }
 
     if tets.is_empty() || node_coords.len() < 10 {
-        return Ok(fail_fem(
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidEmptyMesh,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
@@ -4231,7 +4712,7 @@ fn run_conformal_tet10_gmsh(
             t0,
             "Gmsh erzeugte kein gueltiges 3D-Tet10-Netz.",
             warnings,
-        ));
+        ))));
     }
     let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
 
@@ -4239,7 +4720,7 @@ fn run_conformal_tet10_gmsh(
     let ndof = num_nodes * 3;
     let actual_bytes = estimate_actual_fem_solver_bytes(ndof, tets.len(), 10);
     if let Err(msg) = ctx.check_mesh_budget(ndof, actual_bytes) {
-        return Ok(fail_fem(
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::ResourceBudgetExceeded,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
@@ -4249,7 +4730,7 @@ fn run_conformal_tet10_gmsh(
             t0,
             msg,
             warnings,
-        ));
+        ))));
     }
     let mut amin = [f64::INFINITY; 3];
     let mut amax = [f64::NEG_INFINITY; 3];
@@ -4278,7 +4759,7 @@ fn run_conformal_tet10_gmsh(
         }
     }
     if fixed_node_count == 0 {
-        return Ok(fail_fem(
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidNoFixedNodes,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
@@ -4288,7 +4769,7 @@ fn run_conformal_tet10_gmsh(
             t0,
             "Abbruch: Keine Lagerknoten auf gewaehlter Fixierflaeche gefunden.",
             warnings,
-        ));
+        ))));
     }
     let bbox_diag =
         ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
@@ -4299,7 +4780,7 @@ fn run_conformal_tet10_gmsh(
         } else {
             "Abbruch: Kollineare Lagerknoten — Rotation um die Lagerachse nicht gesperrt (Starrkoerpermodus).".to_string()
         };
-        return Ok(fail_fem(
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidInsufficientSupports,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
@@ -4309,7 +4790,7 @@ fn run_conformal_tet10_gmsh(
             t0,
             msg,
             warnings,
-        ));
+        ))));
     }
 
     // BFS filter: retain only Tet10 components anchored to fixed supports
@@ -4359,7 +4840,7 @@ fn run_conformal_tet10_gmsh(
         } else {
             FemStatus::InvalidNoFixedNodes
         };
-        return Ok(fail_fem(
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             status,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
@@ -4369,7 +4850,7 @@ fn run_conformal_tet10_gmsh(
             t0,
             "Abbruch: Kein zusammenhaengendes Tet10-Netz mit Lagerkontakt.",
             warnings,
-        ));
+        ))));
     }
 
     if tets.len() < orig_tet_count {
@@ -4470,7 +4951,7 @@ fn run_conformal_tet10_gmsh(
         }
     }
     if total_weight <= 1e-12 {
-        return Ok(fail_fem(
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
             FemStatus::InvalidNoLoadNodes,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
@@ -4480,7 +4961,7 @@ fn run_conformal_tet10_gmsh(
             t0,
             "Abbruch: Keine freien Lastknoten auf der gewaehlten Lastflaeche.",
             warnings,
-        ));
+        ))));
     }
 
     let mut rhs = vec![0.0_f64; ndof];
@@ -4493,17 +4974,70 @@ fn run_conformal_tet10_gmsh(
             rhs[3 * nid + 2] += config.force_n[2] * s;
         }
     }
+    for i in 0..ndof {
+        if fixed_dof[i] {
+            rhs[i] = 0.0;
+        }
+    }
+    let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
+        return Ok(Tet10BuildOutcome::FailedResult(Box::new(fail_fem(
+            FemStatus::InvalidZeroForce,
+            "Conformal Tet10 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            "Abbruch: Effektiver Lastvektor ist Null.",
+            warnings,
+        ))));
+    }
+
+    let volume_mesh_sha256 = compute_volume_mesh_fingerprint_v3("tet10", &node_coords, &tets)?;
+    let discrete_bc_sha256 = compute_discrete_bc_fingerprint_v3(&fixed_dof, &rhs)?;
+    Ok(Tet10BuildOutcome::Ready(Box::new(DiscreteTet10Problem {
+        node_coords,
+        tets,
+        fixed_dof,
+        rhs,
+        youngs_modulus_mpa: e_mpa,
+        poissons_ratio: nu,
+        yield_strength_mpa: sy_mpa,
+        applied_force_n: config.force_n,
+        effective_clmax_mm: clmax,
+        strategy_label: strategy_used.label().to_string(),
+        meshing_ms,
+        warnings,
+        volume_mesh_sha256,
+        discrete_bc_sha256,
+    })))
+}
+
+fn solve_discrete_tet10_problem_internal(
+    problem: &DiscreteTet10Problem,
+    mesh: &RenderMesh,
+    t0: Instant,
+    ctx: &crate::job::JobContext,
+) -> (FemResult, Vec<[f64; 3]>) {
+    let e_mpa = problem.youngs_modulus_mpa;
+    let nu = problem.poissons_ratio;
+    let sy_mpa = problem.yield_strength_mpa;
+    let clmax = problem.effective_clmax_mm;
+    let mut warnings = problem.warnings.clone();
+    let num_nodes = problem.node_coords.len();
+    let ndof = num_nodes * 3;
 
     let t_solve = Instant::now();
     let dmat = elasticity_matrix(e_mpa, nu);
     let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
-    let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(tets.len());
+    let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(problem.tets.len());
     let mut valid_tets = 0usize;
 
-    for tet in &tets {
+    for tet in &problem.tets {
         let mut pts = [[0.0_f64; 3]; 10];
         for a in 0..10 {
-            pts[a] = node_coords[tet[a]];
+            pts[a] = problem.node_coords[tet[a]];
         }
         if let Some((ke, gp_data)) = tet10_stiffness_and_gp(&pts, &dmat) {
             valid_tets += 1;
@@ -4516,12 +5050,12 @@ fn run_conformal_tet10_gmsh(
             }
             for i in 0..30 {
                 let ri = dofs[i];
-                if fixed_dof[ri] {
+                if problem.fixed_dof[ri] {
                     continue;
                 }
                 for j in 0..30 {
                     let cj = dofs[j];
-                    if fixed_dof[cj] {
+                    if problem.fixed_dof[cj] {
                         continue;
                     }
                     let v = ke[i][j];
@@ -4535,45 +5069,52 @@ fn run_conformal_tet10_gmsh(
         }
     }
 
-    if valid_tets < tets.len() {
-        return Ok(fail_fem(
-            FemStatus::NotConverged,
-            "Conformal Tet10 (Gmsh)",
-            e_mpa,
-            nu,
-            sy_mpa,
-            mesh.positions.len(),
-            t0,
-            format!(
-                "Abbruch: {} von {} Tet10-Elementen sind lokal invertiert oder degeneriert.",
-                tets.len() - valid_tets,
-                tets.len()
+    if valid_tets < problem.tets.len() {
+        return (
+            fail_fem(
+                FemStatus::NotConverged,
+                "Conformal Tet10 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!(
+                    "Abbruch: {} von {} Tet10-Elementen sind lokal invertiert oder degeneriert.",
+                    problem.tets.len() - valid_tets,
+                    problem.tets.len()
+                ),
+                warnings,
             ),
-            warnings,
-        ));
+            Vec::new(),
+        );
     }
 
+    let mut rhs = problem.rhs.clone();
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     for i in 0..ndof {
-        if fixed_dof[i] || rows[i].is_empty() {
+        if problem.fixed_dof[i] || rows[i].is_empty() {
             csr_cols.push(vec![(i, 1.0)]);
             rhs[i] = 0.0;
             inv_diag[i] = 1.0;
         } else {
             let diag = rows[i].get(&i).copied().unwrap_or(0.0);
             if !diag.is_finite() || diag <= 0.0 {
-                return Ok(fail_fem(
-                    FemStatus::NotConverged,
-                    "Conformal Tet10 (Gmsh)",
-                    e_mpa,
-                    nu,
-                    sy_mpa,
-                    mesh.positions.len(),
-                    t0,
-                    format!("Ungültige Tet10-Steifigkeitsdiagonale (diag={diag:.3e}) an Freiheitsgrad {i}."),
-                    warnings,
-                ));
+                return (
+                    fail_fem(
+                        FemStatus::NotConverged,
+                        "Conformal Tet10 (Gmsh)",
+                        e_mpa,
+                        nu,
+                        sy_mpa,
+                        mesh.positions.len(),
+                        t0,
+                        format!("Ungültige Tet10-Steifigkeitsdiagonale (diag={diag:.3e}) an Freiheitsgrad {i}."),
+                        warnings,
+                    ),
+                    Vec::new(),
+                );
             }
             inv_diag[i] = 1.0 / diag;
             let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
@@ -4584,47 +5125,56 @@ fn run_conformal_tet10_gmsh(
 
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
-        return Ok(fail_fem(
-            FemStatus::InvalidZeroForce,
-            "Conformal Tet10 (Gmsh)",
-            e_mpa,
-            nu,
-            sy_mpa,
-            mesh.positions.len(),
-            t0,
-            "Abbruch: Effektiver Lastvektor ist Null.",
-            warnings,
-        ));
+        return (
+            fail_fem(
+                FemStatus::InvalidZeroForce,
+                "Conformal Tet10 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                "Abbruch: Effektiver Lastvektor ist Null.",
+                warnings,
+            ),
+            Vec::new(),
+        );
     }
 
     let max_iters = ndof.clamp(3000, 12000);
     let (u, iters) = match solve_pcg_linear_ctx(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters, ctx) {
         Ok(sol) => sol,
         Err(PcgError::Cancelled(je)) => {
-            return Ok(fail_fem(
-                FemStatus::Cancelled,
-                "Conformal Tet10 (Gmsh)",
-                e_mpa,
-                nu,
-                sy_mpa,
-                mesh.positions.len(),
-                t0,
-                je.to_string(),
-                warnings,
-            ));
+            return (
+                fail_fem(
+                    FemStatus::Cancelled,
+                    "Conformal Tet10 (Gmsh)",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    je.to_string(),
+                    warnings,
+                ),
+                Vec::new(),
+            );
         }
         Err(PcgError::NotConverged(iters)) => {
-            return Ok(fail_fem(
-                FemStatus::NotConverged,
-                "Conformal Tet10 (Gmsh)",
-                e_mpa,
-                nu,
-                sy_mpa,
-                mesh.positions.len(),
-                t0,
-                format!("Tet10 PCG-Solver nach {iters} Iterationen nicht konvergiert."),
-                warnings,
-            ));
+            return (
+                fail_fem(
+                    FemStatus::NotConverged,
+                    "Conformal Tet10 (Gmsh)",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    format!("Tet10 PCG-Solver nach {iters} Iterationen nicht konvergiert."),
+                    warnings,
+                ),
+                Vec::new(),
+            );
         }
     };
     let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
@@ -4641,9 +5191,9 @@ fn run_conformal_tet10_gmsh(
     let mut node_sig_w = vec![0.0_f64; num_nodes];
     let mut reaction_force_n = [0.0_f64; 3];
     let mut reaction_moment_n_mm = [0.0_f64; 3];
-    let (pivot_r0, l_char_mm) = compute_mesh_pivot_and_lchar(&node_coords);
+    let (pivot_r0, l_char_mm) = compute_mesh_pivot_and_lchar(&problem.node_coords);
 
-    for (ti, tet) in tets.iter().enumerate() {
+    for (ti, tet) in problem.tets.iter().enumerate() {
         let Some(ref gp_data) = elem_gp[ti] else {
             continue;
         };
@@ -4678,7 +5228,7 @@ fn run_conformal_tet10_gmsh(
 
             // Internal nodal reactions + moments at fixed DOFs: f_int = sum_gp (w_vol * B^T * sigma)
             for (a, &nid) in tet.iter().enumerate() {
-                if fixed_dof[3 * nid] {
+                if problem.fixed_dof[3 * nid] {
                     let mut fnod = [0.0_f64; 3];
                     for (d, fd) in fnod.iter_mut().enumerate() {
                         let col = 3 * a + d;
@@ -4690,9 +5240,9 @@ fn run_conformal_tet10_gmsh(
                         reaction_force_n[d] += *fd;
                     }
                     let arm = [
-                        node_coords[nid][0] - pivot_r0[0],
-                        node_coords[nid][1] - pivot_r0[1],
-                        node_coords[nid][2] - pivot_r0[2],
+                        problem.node_coords[nid][0] - pivot_r0[0],
+                        problem.node_coords[nid][1] - pivot_r0[1],
+                        problem.node_coords[nid][2] - pivot_r0[2],
                     ];
                     let dm = cross3_fem(arm, fnod);
                     reaction_moment_n_mm[0] += dm[0];
@@ -4729,17 +5279,18 @@ fn run_conformal_tet10_gmsh(
         }
     }
 
-    let f_app_norm =
-        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2))
-            .sqrt()
-            .max(1e-12);
-    let eq_err_abs = ((reaction_force_n[0] + config.force_n[0]).powi(2)
-        + (reaction_force_n[1] + config.force_n[1]).powi(2)
-        + (reaction_force_n[2] + config.force_n[2]).powi(2))
+    let f_app_norm = (problem.applied_force_n[0].powi(2)
+        + problem.applied_force_n[1].powi(2)
+        + problem.applied_force_n[2].powi(2))
+    .sqrt()
+    .max(1e-12);
+    let eq_err_abs = ((reaction_force_n[0] + problem.applied_force_n[0]).powi(2)
+        + (reaction_force_n[1] + problem.applied_force_n[1]).powi(2)
+        + (reaction_force_n[2] + problem.applied_force_n[2]).powi(2))
     .sqrt();
     let equilibrium_error_rel = eq_err_abs / f_app_norm;
     let moment_equilibrium_error_rel = compute_moment_equilibrium_error_rel(
-        &node_coords,
+        &problem.node_coords,
         &rhs,
         pivot_r0,
         l_char_mm,
@@ -4768,15 +5319,18 @@ fn run_conformal_tet10_gmsh(
     let max_vm = node_vm.iter().copied().fold(0.0_f64, f64::max);
 
     let mut max_disp = 0.0_f64;
+    let mut nodal_displacements_mm = Vec::with_capacity(num_nodes);
     for nid in 0..num_nodes {
-        let d = (u[3 * nid].powi(2) + u[3 * nid + 1].powi(2) + u[3 * nid + 2].powi(2)).sqrt();
+        let disp = [u[3 * nid], u[3 * nid + 1], u[3 * nid + 2]];
+        nodal_displacements_mm.push(disp);
+        let d = (disp[0].powi(2) + disp[1].powi(2) + disp[2].powi(2)).sqrt();
         if d > max_disp {
             max_disp = d;
         }
     }
 
     let (vertex_von_mises_mpa, vertex_displacements, fallback_vertex_count) =
-        map_nodes_to_render_mesh(&node_coords, &node_vm, &u, mesh, clmax * 0.6);
+        map_nodes_to_render_mesh(&problem.node_coords, &node_vm, &u, mesh, clmax * 0.6);
     if fallback_vertex_count > 0 {
         warnings.push(format!(
             "{fallback_vertex_count} CAD-Vertices per globaler Nearest-Node-Suche zugeordnet."
@@ -4790,38 +5344,48 @@ fn run_conformal_tet10_gmsh(
             0.0
         };
 
-    let corner_tets: Vec<[usize; 4]> = tets.iter().map(|t| [t[0], t[1], t[2], t[3]]).collect();
-    let quality =
-        crate::fem_direct::compute_tet4_quality_and_zz_error(&node_coords, &corner_tets, &[]);
+    let corner_tets: Vec<[usize; 4]> = problem
+        .tets
+        .iter()
+        .map(|t| [t[0], t[1], t[2], t[3]])
+        .collect();
+    let quality = crate::fem_direct::compute_tet4_quality_and_zz_error(
+        &problem.node_coords,
+        &corner_tets,
+        &[],
+    );
     warnings.extend(quality.warnings.iter().cloned());
     if !equilibrium_error_rel.is_finite()
         || equilibrium_error_rel > 0.05
         || !moment_equilibrium_error_rel.is_finite()
         || moment_equilibrium_error_rel > 0.05
     {
-        return Ok(fail_fem(
-            FemStatus::NotConverged,
-            "Conformal Tet10 (Gmsh)",
-            e_mpa,
-            nu,
-            sy_mpa,
-            mesh.positions.len(),
-            t0,
-            format!(
-                "Abbruch: 6-DOF statisches Gleichgewicht (Tet10) verletzt (Kraft {:.2}%, Moment {:.2}% > 5%).",
-                equilibrium_error_rel * 100.0,
-                moment_equilibrium_error_rel * 100.0
+        return (
+            fail_fem(
+                FemStatus::NotConverged,
+                "Conformal Tet10 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!(
+                    "Abbruch: 6-DOF statisches Gleichgewicht (Tet10) verletzt (Kraft {:.2}%, Moment {:.2}% > 5%).",
+                    equilibrium_error_rel * 100.0,
+                    moment_equilibrium_error_rel * 100.0
+                ),
+                warnings,
             ),
-            warnings,
-        ));
+            Vec::new(),
+        );
     }
 
     let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
-    Ok(FemResult {
+    let res = FemResult {
         status: FemStatus::Valid,
         mesher_used: format!(
             "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
-            strategy_used.label()
+            problem.strategy_label
         ),
         num_elements: valid_tets,
         num_nodes,
@@ -4843,26 +5407,271 @@ fn run_conformal_tet10_gmsh(
         vertex_von_mises_mpa,
         vertex_displacements,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        meshing_ms,
+        meshing_ms: problem.meshing_ms,
         solve_ms,
         errors: Vec::new(),
         warnings,
         quality: Some(quality),
         integrity: None,
+    };
+    (res, nodal_displacements_mm)
+}
+
+/// Builds a single-pass [`DiscreteTet10Problem`] by running Gmsh ONCE on `solid` and assembling
+/// the exact Tet10 volume nodes, connectivity, fixed DOFs, consistent quadratic Tri6 load vector
+/// `rhs`, and their SHA-256 digests (`volume_mesh_sha256`, `discrete_bc_sha256`).
+pub fn build_discrete_tet10_problem(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    clmax_override_mm: Option<f64>,
+    ctx: &crate::job::JobContext,
+) -> Result<DiscreteTet10Problem, String> {
+    verify_solid_matches_mass_props(solid, mass_props)?;
+    let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
+    let gmsh_bin = find_gmsh_binary().ok_or_else(|| {
+        "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — Tet10-Netz nicht verfuegbar."
+            .to_string()
+    })?;
+    let t0 = Instant::now();
+    match build_discrete_tet10_problem_internal(
+        &gmsh_bin,
+        solid,
+        mesh,
+        mass_props,
+        &resolved_cfg,
+        clmax_override_mm,
+        t0,
+        ctx,
+    )? {
+        Tet10BuildOutcome::Ready(prob) => Ok(*prob),
+        Tet10BuildOutcome::FailedResult(fr) => Err(format!(
+            "Tet10-Diskretisierung fehlgeschlagen ({:?}): {}",
+            fr.status,
+            fr.errors.join(" | ")
+        )),
+    }
+}
+
+/// Solves a pre-built [`DiscreteTet10Problem`] with Hainbuch's built-in Tet10 PCG solver without
+/// re-invoking Gmsh, returning both the [`FemResult`] and raw 3D volume nodal displacements.
+pub fn solve_discrete_tet10_problem(
+    problem: &DiscreteTet10Problem,
+    mesh: &RenderMesh,
+    ctx: &crate::job::JobContext,
+) -> Result<DiscreteTet10Solution, String> {
+    let t0 = Instant::now();
+    let (result, nodal_displacements_mm) =
+        solve_discrete_tet10_problem_internal(problem, mesh, t0, ctx);
+    if result.status != FemStatus::Valid {
+        return Err(format!(
+            "Tet10-Solve fehlgeschlagen ({:?}): {}",
+            result.status,
+            result.errors.join(" | ")
+        ));
+    }
+    Ok(DiscreteTet10Solution {
+        result,
+        nodal_displacements_mm,
+        volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
+        discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
     })
 }
 
-/// Runs a fail-safe 3D linear-elastic FEM simulation (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8).
-/// Produces a schema v2 integrity-sealed standalone result (`model_revision_sha256 = None`).
-/// For Evidence Graph attachment, use [`run_fem_analysis_for_document`] or
-/// [`run_fem_analysis_with_tnp_and_binding`] so pre-solve document binding is captured.
+/// Exports a [`DiscreteTet10Problem`] directly to a CalculiX `C3D10` `.inp` deck with the
+/// BIT-IDENTICAL volume nodes, element connectivity (mapped from Gmsh MSH2 type-11 to positively
+/// oriented CalculiX `C3D10`), exact per-DOF `*BOUNDARY` constraints from `problem.fixed_dof`,
+/// exact per-DOF `*CLOAD` forces from `problem.rhs`, and `*NODE FILE` / `*NODE PRINT` (`U`, `RF`).
+pub fn export_discrete_tet10_to_calculix_inp(
+    problem: &DiscreteTet10Problem,
+) -> Result<String, String> {
+    let num_nodes = problem.node_coords.len();
+    let ndof = num_nodes * 3;
+    if problem.fixed_dof.len() != ndof || problem.rhs.len() != ndof {
+        return Err("Inkonsistente DiscreteTet10Problem-Vektorlaengen.".into());
+    }
+    if problem.tets.is_empty() || num_nodes < 10 {
+        return Err(
+            "Leeres DiscreteTet10Problem kann nicht nach CalculiX exportiert werden.".into(),
+        );
+    }
+
+    let mut out = String::with_capacity(num_nodes * 56 + problem.tets.len() * 72 + 1024);
+    let _ = writeln!(out, "** HAINBUCH CAD exact same-mesh C3D10 export");
+    let _ = writeln!(
+        out,
+        "** volume_mesh_sha256 = {}",
+        problem.volume_mesh_sha256
+    );
+    let _ = writeln!(
+        out,
+        "** discrete_bc_sha256 = {}",
+        problem.discrete_bc_sha256
+    );
+    let _ = writeln!(out, "*NODE, NSET=NALL");
+    for (idx, p) in problem.node_coords.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{}, {:.11e}, {:.11e}, {:.11e}",
+            idx + 1,
+            p[0],
+            p[1],
+            p[2]
+        );
+    }
+
+    let _ = writeln!(out, "*ELEMENT, TYPE=C3D10, ELSET=EALL");
+    for (ei, tet) in problem.tets.iter().enumerate() {
+        let p0 = problem.node_coords[tet[0]];
+        let p1 = problem.node_coords[tet[1]];
+        let p2 = problem.node_coords[tet[2]];
+        let p3 = problem.node_coords[tet[3]];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+        let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1]) - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0])
+            + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+        // Gmsh MSH2 type-11 mid-edges: 4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3).
+        // CalculiX C3D10 requires positive volume and mid-edges: 5=(1,2), 6=(2,3), 7=(1,3), 8=(1,4), 9=(2,4), 10=(3,4).
+        let ccx = if det >= 0.0 {
+            [
+                tet[0] + 1,
+                tet[1] + 1,
+                tet[2] + 1,
+                tet[3] + 1,
+                tet[4] + 1,
+                tet[5] + 1,
+                tet[6] + 1,
+                tet[7] + 1,
+                tet[9] + 1,
+                tet[8] + 1,
+            ]
+        } else {
+            // Swap corners 1 <-> 2 to flip orientation to positive Jacobian
+            [
+                tet[0] + 1,
+                tet[2] + 1,
+                tet[1] + 1,
+                tet[3] + 1,
+                tet[6] + 1,
+                tet[5] + 1,
+                tet[4] + 1,
+                tet[7] + 1,
+                tet[8] + 1,
+                tet[9] + 1,
+            ]
+        };
+        let _ = writeln!(
+            out,
+            "{}, {}, {}, {}, {}, {}, {}, {}, {},\n {}, {}",
+            ei + 1,
+            ccx[0],
+            ccx[1],
+            ccx[2],
+            ccx[3],
+            ccx[4],
+            ccx[5],
+            ccx[6],
+            ccx[7],
+            ccx[8],
+            ccx[9]
+        );
+    }
+
+    let _ = writeln!(out, "*MATERIAL, NAME=MAT1");
+    let _ = writeln!(out, "*ELASTIC");
+    let _ = writeln!(
+        out,
+        "{:.11e}, {:.11e}",
+        problem.youngs_modulus_mpa, problem.poissons_ratio
+    );
+    let _ = writeln!(out, "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT1");
+
+    let mut fixed_nodes: Vec<usize> = Vec::new();
+    for nid in 0..num_nodes {
+        if problem.fixed_dof[3 * nid]
+            || problem.fixed_dof[3 * nid + 1]
+            || problem.fixed_dof[3 * nid + 2]
+        {
+            fixed_nodes.push(nid + 1);
+        }
+    }
+    let _ = writeln!(out, "*NSET, NSET=N_FIX");
+    for chunk in fixed_nodes.chunks(12) {
+        let line: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+        let _ = writeln!(out, "{}", line.join(", "));
+    }
+
+    let _ = writeln!(out, "*BOUNDARY");
+    for nid in 0..num_nodes {
+        for d in 0..3 {
+            if problem.fixed_dof[3 * nid + d] {
+                let _ = writeln!(out, "{}, {}, {}, 0.0", nid + 1, d + 1, d + 1);
+            }
+        }
+    }
+
+    let _ = writeln!(out, "*STEP");
+    let _ = writeln!(out, "*STATIC");
+    let _ = writeln!(out, "*CLOAD");
+    for nid in 0..num_nodes {
+        for d in 0..3 {
+            let f = problem.rhs[3 * nid + d];
+            if f != 0.0 {
+                let _ = writeln!(out, "{}, {}, {:.11e}", nid + 1, d + 1, f);
+            }
+        }
+    }
+    let _ = writeln!(out, "*NODE FILE, NSET=NALL");
+    let _ = writeln!(out, "U");
+    let _ = writeln!(out, "*EL FILE");
+    let _ = writeln!(out, "S");
+    let _ = writeln!(out, "*NODE PRINT, NSET=N_FIX, TOTALS=ONLY");
+    let _ = writeln!(out, "RF");
+    let _ = writeln!(out, "*END STEP");
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_conformal_tet10_gmsh(
+    gmsh_bin: &Path,
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    t0: Instant,
+    ctx: &crate::job::JobContext,
+    discrete_out: &mut Option<DiscreteSolveProof>,
+) -> Result<FemResult, String> {
+    let problem = match build_discrete_tet10_problem_internal(
+        gmsh_bin, solid, mesh, mass_props, config, None, t0, ctx,
+    )? {
+        Tet10BuildOutcome::Ready(p) => *p,
+        Tet10BuildOutcome::FailedResult(fr) => return Ok(*fr),
+    };
+    *discrete_out = Some(DiscreteSolveProof {
+        volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
+        discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
+    });
+    let (res, _nodal_disp) = solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx);
+    Ok(res)
+}
+
+/// Runs a fail-safe standalone exploratory 3D linear-elastic FEM simulation (Conformal Tet4/Tet10
+/// via Gmsh or Voxel Hex8). Produces a Schema v3 integrity-sealed result (`model_revision_sha256 = None`)
+/// that is strictly exploratory and NEVER eligible for Evidence Graph attachment or release.
+///
+/// For release-eligible document-bound FEM, use [`run_fem_analysis_for_document`] or
+/// [`run_fem_analysis_on_snapshot`].
 pub fn run_fem_analysis(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     config: &FemConfig,
 ) -> FemResult {
-    run_fem_analysis_with_tnp_and_binding(
+    run_fem_analysis_internal_bound(
         solid,
         mesh,
         mass_props,
@@ -4873,10 +5682,12 @@ pub fn run_fem_analysis(
     )
 }
 
-/// Runs 3D linear-elastic FEM resolving persistent TNP [`BoundaryReference`] entries via `registry`
-/// (blocking on missing/ambiguous/type-changed faces) and honoring [`crate::job::JobContext`].
-/// Every returned [`FemResult`] is sealed from pre-solve deterministic v2 fingerprints of the
-/// complete mesh coordinates, indices, topology, material, TNP registry, and boundary conditions.
+/// Runs standalone exploratory 3D linear-elastic FEM resolving persistent TNP [`BoundaryReference`]
+/// entries via `registry` and honoring [`crate::job::JobContext`].
+///
+/// Produces a Schema v3 integrity-sealed exploratory result (`model_revision_sha256 = None`) that
+/// verifies `solid` against `mass_props` pre-solve and binds `brep_solid_sha256`, `volume_mesh_sha256`,
+/// and `discrete_bc_sha256`, but is NEVER release-eligible in `EngineeringEvidenceGraph`.
 pub fn run_fem_analysis_with_tnp(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -4885,14 +5696,14 @@ pub fn run_fem_analysis_with_tnp(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> FemResult {
-    run_fem_analysis_with_tnp_and_binding(solid, mesh, mass_props, config, registry, None, ctx)
+    run_fem_analysis_internal_bound(solid, mesh, mass_props, config, registry, None, ctx)
 }
 
-/// Runs 3D linear-elastic FEM with an optional pre-solve [`FemModelBindingContext`] captured from
-/// the active `PartDocument` + `RebuildOutput`. Verifies BEFORE solving that `binding` matches the
-/// exact `(mesh, mass_props, config.material, registry)` passed to the solver and seals the
-/// returned [`FemResult`] exclusively from the pre-solve proof (no post-hoc relabeling).
-pub fn run_fem_analysis_with_tnp_and_binding(
+/// Module-private bound solver implementation. External callers MUST pass a coupled immutable
+/// [`FemSolveSnapshot`] via [`run_fem_analysis_on_snapshot`] or `(doc, rebuild)` via
+/// [`run_fem_analysis_for_document`] so a foreign `BrepSolid` can never be paired with another
+/// document's `FemModelBindingContext`.
+fn run_fem_analysis_internal_bound(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
@@ -4902,8 +5713,21 @@ pub fn run_fem_analysis_with_tnp_and_binding(
     ctx: &crate::job::JobContext,
 ) -> FemResult {
     let t0 = Instant::now();
+    if let Err(je) = ctx.check() {
+        return fail_fem(
+            FemStatus::Cancelled,
+            "Pre-Check",
+            config.material.youngs_modulus_mpa(),
+            config.material.poissons_ratio(),
+            config.material.yield_strength_mpa(),
+            mesh.positions.len(),
+            t0,
+            je.to_string(),
+            Vec::new(),
+        );
+    }
     let presolve_proof =
-        match capture_presolve_fem_proof(mesh, mass_props, config, registry, binding) {
+        match capture_presolve_fem_proof(solid, mesh, mass_props, config, registry, binding) {
             Ok(p) => p,
             Err(msg) => {
                 return fail_fem(
@@ -4919,15 +5743,49 @@ pub fn run_fem_analysis_with_tnp_and_binding(
                 );
             }
         };
-    let mut res = run_fem_analysis_with_tnp_inner(solid, mesh, mass_props, config, registry, ctx);
-    res.seal_integrity_from_presolve(presolve_proof);
+    let mut discrete_proof = None;
+    let mut res = run_fem_analysis_with_tnp_inner(
+        solid,
+        mesh,
+        mass_props,
+        config,
+        registry,
+        ctx,
+        &mut discrete_proof,
+    );
+    res.seal_integrity_from_presolve(presolve_proof, discrete_proof);
     res
 }
 
-/// Authoritative document-bound FEM entry point: captures [`FemModelBindingContext`] directly from
-/// `(doc, rebuild)` BEFORE solving, enforces `config.material == doc.material` and
-/// `!rebuild.geometry_stale`, runs the solver, and seals the Schema v2 [`FemIntegrityCertificate`]
-/// with the pre-solve document revision hash required for Evidence Graph attachment.
+/// Authoritative snapshot-bound FEM entry point for background workers, Web CAD, and MCP sessions:
+/// solves ONLY the coupled deep-copied `BrepSolid`, `RenderMesh`, `MassProperties`, and
+/// `TnpRegistry` frozen inside `snapshot`, enforcing `config.material == snapshot.material()`.
+pub fn run_fem_analysis_on_snapshot(
+    snapshot: &FemSolveSnapshot,
+    config: &FemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<FemResult, String> {
+    if config.material != snapshot.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor FEM-Solve: FemConfig.material={:?} stimmt nicht mit Snapshot.material={:?} ueberein.",
+            config.material, snapshot.material
+        ));
+    }
+    Ok(run_fem_analysis_internal_bound(
+        &snapshot.solid,
+        &snapshot.mesh,
+        &snapshot.mass_props,
+        config,
+        Some(&snapshot.tnp_registry),
+        Some(&snapshot.binding),
+        ctx,
+    ))
+}
+
+/// Authoritative document-bound FEM entry point: captures an immutable [`FemSolveSnapshot`]
+/// directly from `(doc, rebuild)` BEFORE solving, enforces `config.material == doc.material` and
+/// `!rebuild.geometry_stale`, runs the solver on the coupled snapshot, and seals the Schema v3
+/// [`FemIntegrityCertificate`] required for Evidence Graph attachment and release gates.
 pub fn run_fem_analysis_for_document(
     doc: &crate::document::PartDocument,
     rebuild: &crate::eval::RebuildOutput,
@@ -4940,19 +5798,8 @@ pub fn run_fem_analysis_for_document(
             config.material, doc.material
         ));
     }
-    let binding = capture_fem_model_binding(doc, rebuild)?;
-    let Some(ref solid) = rebuild.solid else {
-        return Err("Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden.".into());
-    };
-    Ok(run_fem_analysis_with_tnp_and_binding(
-        solid,
-        &rebuild.mesh,
-        &rebuild.mass_props,
-        config,
-        Some(&rebuild.tnp_registry),
-        Some(&binding),
-        ctx,
-    ))
+    let snapshot = FemSolveSnapshot::capture(doc, rebuild)?;
+    run_fem_analysis_on_snapshot(&snapshot, config, ctx)
 }
 
 fn run_fem_analysis_with_tnp_inner(
@@ -4962,6 +5809,7 @@ fn run_fem_analysis_with_tnp_inner(
     config: &FemConfig,
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
+    discrete_out: &mut Option<DiscreteSolveProof>,
 ) -> FemResult {
     let t0 = Instant::now();
     let e_mpa = config.material.youngs_modulus_mpa();
@@ -5036,7 +5884,16 @@ fn run_fem_analysis_with_tnp_inner(
     match config.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
             Some(bin) => {
-                match run_conformal_tet10_gmsh(&bin, solid, mesh, mass_props, config, t0, ctx) {
+                match run_conformal_tet10_gmsh(
+                    &bin,
+                    solid,
+                    mesh,
+                    mass_props,
+                    config,
+                    t0,
+                    ctx,
+                    discrete_out,
+                ) {
                     Ok(res) => {
                         ctx.set_progress(1.0);
                         return res;
@@ -5085,7 +5942,16 @@ fn run_fem_analysis_with_tnp_inner(
         },
         FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
             Some(bin) => {
-                match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0, ctx) {
+                match run_conformal_tet4_gmsh(
+                    &bin,
+                    solid,
+                    mesh,
+                    mass_props,
+                    config,
+                    t0,
+                    ctx,
+                    discrete_out,
+                ) {
                     Ok(res) => {
                         ctx.set_progress(1.0);
                         return res;
@@ -5134,7 +6000,16 @@ fn run_fem_analysis_with_tnp_inner(
         },
         FemMesherKind::AutoConformalTet4 => {
             if let Some(bin) = find_gmsh_binary() {
-                match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0, ctx) {
+                match run_conformal_tet4_gmsh(
+                    &bin,
+                    solid,
+                    mesh,
+                    mass_props,
+                    config,
+                    t0,
+                    ctx,
+                    discrete_out,
+                ) {
                     Ok(res) => {
                         ctx.set_progress(1.0);
                         return res;
@@ -5612,6 +6487,20 @@ fn run_fem_analysis_with_tnp_inner(
             rhs[3 * nid + 1] += config.force_n[1] * s;
             rhs[3 * nid + 2] += config.force_n[2] * s;
         }
+    }
+    for i in 0..ndof {
+        if fixed_dof[i] {
+            rhs[i] = 0.0;
+        }
+    }
+    if let (Ok(volume_mesh_sha256), Ok(discrete_bc_sha256)) = (
+        compute_volume_mesh_fingerprint_v3("hex8", &node_coords, &elem_nodes),
+        compute_discrete_bc_fingerprint_v3(&fixed_dof, &rhs),
+    ) {
+        *discrete_out = Some(DiscreteSolveProof {
+            volume_mesh_sha256,
+            discrete_bc_sha256,
+        });
     }
 
     let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
@@ -7304,8 +8193,9 @@ pub fn run_adaptive_mesh_convergence(
         cfg.grid_resolution = cur_res;
         let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
         let presolve_proof =
-            capture_presolve_fem_proof(mesh, mass_props, &cfg, registry, None).ok();
+            capture_presolve_fem_proof(solid, mesh, mass_props, &cfg, registry, None).ok();
         let eval_mesh_ref = eval_mesh_opt.as_ref().unwrap_or(mesh);
+        let mut discrete_proof = None;
         let mut res = run_fem_analysis_with_tnp_inner(
             solid,
             eval_mesh_ref,
@@ -7313,6 +8203,7 @@ pub fn run_adaptive_mesh_convergence(
             &cfg,
             registry,
             &step_ctx,
+            &mut discrete_proof,
         );
         if res.status == FemStatus::Cancelled {
             if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
@@ -7320,7 +8211,7 @@ pub fn run_adaptive_mesh_convergence(
                 res.vertex_displacements.truncate(base_mesh_vert_count);
             }
             if let Some(proof) = presolve_proof {
-                res.seal_integrity_from_presolve(proof);
+                res.seal_integrity_from_presolve(proof, discrete_proof);
             }
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
@@ -7343,7 +8234,7 @@ pub fn run_adaptive_mesh_convergence(
                 res.vertex_displacements.truncate(base_mesh_vert_count);
             }
             if let Some(proof) = presolve_proof {
-                res.seal_integrity_from_presolve(proof);
+                res.seal_integrity_from_presolve(proof, discrete_proof);
             }
             warnings.extend(res.errors.clone());
             return AdaptiveConvergenceReport {
@@ -7376,7 +8267,7 @@ pub fn run_adaptive_mesh_convergence(
             res.vertex_displacements.truncate(base_mesh_vert_count);
         }
         if let Some(proof) = presolve_proof {
-            res.seal_integrity_from_presolve(proof);
+            res.seal_integrity_from_presolve(proof, discrete_proof);
         }
 
         let (disp_delta, energy_delta, stress_delta) = if let Some(prev) = steps.last() {

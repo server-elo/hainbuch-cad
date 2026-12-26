@@ -324,6 +324,12 @@ pub struct EngineeringScenario {
     pub overhang: LengthMm,
     pub bearing_stiffness_n_mm: f64,
     pub spin_axis: BalancingAxis,
+    /// Optional authoritative 3D structural FEM load case bound into `EngineeringEvidenceGraph`.
+    /// When set, `attach_fem_evidence` and `evaluate_release` enforce that the attached FEM result
+    /// matches this exact load case, and any change to forces, supports, faces, or mesher
+    /// invalidates `NODE_STRUCTURAL_FEM` automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_fem_load_case: Option<crate::fem::FemConfig>,
 }
 
 fn default_scenario_friction_uncertainty_pct() -> f64 {
@@ -371,6 +377,7 @@ impl Default for EngineeringScenario {
             overhang: LengthMm(55.0),
             bearing_stiffness_n_mm: 220_000.0,
             spin_axis: BalancingAxis::Y,
+            structural_fem_load_case: None,
         }
     }
 }

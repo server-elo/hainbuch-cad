@@ -691,6 +691,7 @@ pub(super) fn compute_monte_carlo_evidence(
 pub(super) fn build_structural_fem_evidence(
     fem_res: &crate::fem::FemResult,
     binding: &crate::fem::FemModelBindingContext,
+    expected_bc_sha256: &str,
     model_hash: &ContentHash,
     min_required_sf: f64,
 ) -> Result<
@@ -721,13 +722,23 @@ pub(super) fn build_structural_fem_evidence(
         ));
     }
     if cert.model_revision_sha256.as_deref() != Some(model_hash.as_str())
-        || cert.model_revision_sha256.as_deref() != Some(binding.model_hash.as_str())
-        || cert.input_geometry_sha256 != binding.geometry_sha256
-        || cert.material_sha256 != binding.material_sha256
-        || cert.tnp_registry_sha256 != binding.tnp_registry_sha256
+        || cert.model_revision_sha256.as_deref() != Some(binding.model_hash())
+        || cert.brep_solid_sha256 != binding.brep_solid_sha256()
+        || cert.input_geometry_sha256 != binding.geometry_sha256()
+        || cert.material_sha256 != binding.material_sha256()
+        || cert.tnp_registry_sha256 != binding.tnp_registry_sha256()
+        || cert.bc_provenance_sha256 != expected_bc_sha256
     {
         return Err(
-            "FEM-Modellbindung (Pillar 1b) verletzt: Zertifikatshashes stimmen nicht mit der aktuellen Dokument-/Geometrie-/Werkstoff-/TNP-Revision ueberein."
+            "FEM-Modellbindung (Pillar 1b) verletzt: Zertifikatshashes stimmen nicht mit der aktuellen Dokument-/B-Rep-/Geometrie-/Werkstoff-/TNP-/Lastfall-Revision ueberein."
+                .into(),
+        );
+    }
+    if fem_res.status == crate::fem::FemStatus::Valid
+        && (cert.volume_mesh_sha256.is_none() || cert.discrete_bc_sha256.is_none())
+    {
+        return Err(
+            "FEM-Modellbindung (Pillar 1b) verletzt: Diskrete Volumennetz-/DOF-Hashes fehlen bei gueltigem Solve."
                 .into(),
         );
     }
@@ -749,19 +760,22 @@ pub(super) fn build_structural_fem_evidence(
         engine_version: cert.engine_version.clone(),
         kernel_version: Some(cert.occt_version.clone()),
         method: format!(
-            "{} + Schema-v{} Pre-Solve Model Binding + 6-DOF Equilibrium (no external physical validation)",
+            "{} + Schema-v{} Pre-Solve Model/BRep/Volume/BC Binding + 6-DOF Equilibrium (no external physical validation)",
             fem_res.mesher_used, cert.schema_version
         ),
     };
     let input_hash = ContentHash::from_bytes(
         format!(
-            "schema=v{};model={};fem_geom={};fem_mat={};fem_tnp={};fem_bc={};solver={}",
+            "schema=v{};model={};brep={};fem_geom={};fem_mat={};fem_tnp={};fem_bc={};vol_mesh={};disc_bc={};solver={}",
             cert.schema_version,
-            binding.model_hash,
+            binding.model_hash(),
+            cert.brep_solid_sha256,
             cert.input_geometry_sha256,
             cert.material_sha256,
             cert.tnp_registry_sha256,
             cert.bc_provenance_sha256,
+            cert.volume_mesh_sha256.as_deref().unwrap_or(""),
+            cert.discrete_bc_sha256.as_deref().unwrap_or(""),
             solver.fingerprint().as_str()
         )
         .as_bytes(),
@@ -811,7 +825,7 @@ pub(super) fn build_structural_fem_evidence(
     let assumptions = vec![
         ModelAssumption {
             id: "ASM-FEM-LIN-ELASTIC".into(),
-            description: "Linear-elastische 3D-FEM mit Pre-Solve-Modellbindung (Schema v2: Geometrie/Koordinaten/Indizes/Topologie/Werkstoff/TNP/BC) und 6-DOF-Kraft-/Momentengleichgewicht.".into(),
+            description: "Linear-elastische 3D-FEM mit Pre-Solve-Modellbindung (Schema v3: B-Rep-Solid/Volumennetz/DOF-Lastvektor/Geometrie/Werkstoff/TNP/BC) und 6-DOF-Kraft-/Momentengleichgewicht.".into(),
             conservative: false,
         },
         ModelAssumption {

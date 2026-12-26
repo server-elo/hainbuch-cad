@@ -317,6 +317,9 @@ pub struct EngineeringEvidenceGraph {
     /// Optional revision-bound manufacturer catalog/datasheet specification sealed into the graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manufacturer_spec: Option<ManufacturerSpecBinding>,
+    /// Deterministic v3 canonical OCCT B-Rep solid SHA-256 of the active model revision.
+    #[serde(default)]
+    pub fem_brep_solid_sha256: String,
     /// Deterministic v2 full mesh coordinates/indices/topology SHA-256 of the active model revision.
     #[serde(default)]
     pub fem_geometry_sha256: String,
@@ -326,6 +329,17 @@ pub struct EngineeringEvidenceGraph {
     /// Deterministic v2 TNP registry SHA-256 of the active model revision.
     #[serde(default)]
     pub fem_tnp_registry_sha256: String,
+    /// Authoritative expected structural FEM load case & boundary configuration for this graph
+    /// (populated from `EngineeringScenario.structural_fem_load_case`, `set_expected_fem_load_case`,
+    /// or `attach_fem_evidence` and sealed into the cryptographic graph certificate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_fem_config: Option<crate::fem::FemConfig>,
+    /// Deterministic v2 SHA-256 of `expected_fem_config` resolved against the active `(mesh, tnp_registry)`.
+    #[serde(default)]
+    pub expected_fem_bc_sha256: String,
+    /// Tracks whether `expected_fem_config` is governed by `EngineeringScenario.structural_fem_load_case`.
+    #[serde(default)]
+    pub expected_fem_bc_from_scenario: bool,
     pub artifacts: EvidenceArtifactStore,
 }
 
@@ -372,7 +386,7 @@ pub fn compute_document_model_hash(doc: &PartDocument, build: &RebuildOutput) ->
         doc,
         build.geometry_stale,
         &build.blocked_feature_ids,
-        build.solid.is_some(),
+        build.solid.as_ref(),
         &build.mesh,
         &build.mass_props,
         &build.tnp_registry,
@@ -385,7 +399,7 @@ pub fn compute_document_model_hash_from_parts(
     doc: &PartDocument,
     geometry_stale: bool,
     blocked_feature_ids: &[crate::FeatureId],
-    has_solid: bool,
+    solid: Option<&hainbuch_kernel::BrepSolid>,
     mesh: &hainbuch_kernel::RenderMesh,
     mass_props: &hainbuch_kernel::MassProperties,
     tnp_registry: &crate::tnp::TnpRegistry,
@@ -405,9 +419,14 @@ pub fn compute_document_model_hash_from_parts(
         bbox_max: [f64; 3],
         face_count: usize,
         edge_count: usize,
+        fem_brep_solid_sha256: String,
         fem_geometry_sha256: String,
         fem_tnp_registry_sha256: String,
     }
+    let has_solid = solid.is_some();
+    let fem_brep_solid_sha256 = solid
+        .and_then(|s| crate::fem::compute_brep_solid_fingerprint_v3(s).ok())
+        .unwrap_or_default();
     let fem_geometry_sha256 =
         crate::fem::compute_fem_geometry_fingerprint_v2(mesh, mass_props).unwrap_or_default();
     let fem_tnp_registry_sha256 =
@@ -426,6 +445,7 @@ pub fn compute_document_model_hash_from_parts(
         bbox_max: mass_props.bbox_max.map(quantize_for_hash),
         face_count: mesh.faces.len(),
         edge_count: mesh.edges.len(),
+        fem_brep_solid_sha256,
         fem_geometry_sha256,
         fem_tnp_registry_sha256,
     };
@@ -637,9 +657,13 @@ impl EngineeringEvidenceGraph {
             signature_key_id: None,
             artifact_manifest: BTreeMap::new(),
             manufacturer_spec: scenario.manufacturer_spec.clone(),
+            fem_brep_solid_sha256: String::new(),
             fem_geometry_sha256: String::new(),
             fem_material_sha256: String::new(),
             fem_tnp_registry_sha256: String::new(),
+            expected_fem_config: None,
+            expected_fem_bc_sha256: String::new(),
+            expected_fem_bc_from_scenario: false,
             artifacts: EvidenceArtifactStore::default(),
         };
         let _ = graph.refresh_incremental(doc, build, scenario);
@@ -702,6 +726,11 @@ impl EngineeringEvidenceGraph {
         self.manufacturer_spec = scenario.manufacturer_spec.clone();
         let roots = compute_root_hashes(doc, build, scenario);
         self.model_hash = roots.geometry.clone();
+        self.fem_brep_solid_sha256 = build
+            .solid
+            .as_ref()
+            .and_then(|s| crate::fem::compute_brep_solid_fingerprint_v3(s).ok())
+            .unwrap_or_default();
         self.fem_geometry_sha256 =
             crate::fem::compute_fem_geometry_fingerprint_v2(&build.mesh, &build.mass_props)
                 .unwrap_or_default();
@@ -710,6 +739,35 @@ impl EngineeringEvidenceGraph {
         self.fem_tnp_registry_sha256 =
             crate::fem::compute_fem_tnp_registry_fingerprint_v2(Some(&build.tnp_registry))
                 .unwrap_or_default();
+        if let Some(ref scfg) = scenario.structural_fem_load_case {
+            self.expected_fem_config = Some(scfg.clone());
+            self.expected_fem_bc_from_scenario = true;
+            if scfg.material == doc.material {
+                self.expected_fem_bc_sha256 = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+                    scfg,
+                    &build.mesh,
+                    Some(&build.tnp_registry),
+                )
+                .unwrap_or_default();
+            } else {
+                self.expected_fem_bc_sha256.clear();
+            }
+        } else if self.expected_fem_bc_from_scenario {
+            self.expected_fem_config = None;
+            self.expected_fem_bc_sha256.clear();
+            self.expected_fem_bc_from_scenario = false;
+        } else if let Some(ref cfg) = self.expected_fem_config {
+            if cfg.material == doc.material {
+                self.expected_fem_bc_sha256 = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+                    cfg,
+                    &build.mesh,
+                    Some(&build.tnp_registry),
+                )
+                .unwrap_or_default();
+            } else {
+                self.expected_fem_bc_sha256.clear();
+            }
+        }
 
         let root_specs: [(&str, &ContentHash, &str); 6] = [
             (
@@ -957,21 +1015,30 @@ impl EngineeringEvidenceGraph {
                     .get(*id)
                     .is_some_and(|n| n.status != EvidenceStatus::Stale)
             });
-        // Explicitly mark any attached NODE_STRUCTURAL_FEM Stale if its stored v2 binding hashes
-        // no longer match the refreshed document revision, full mesh geometry, material, or TNP.
+        // Explicitly mark any attached NODE_STRUCTURAL_FEM Stale if its stored v3 binding hashes
+        // no longer match the refreshed document revision, B-Rep solid, mesh geometry, material,
+        // TNP registry, authoritative expected BC load case, or discrete volume-mesh/DOF proofs.
         let fem_binding_stale = self.artifacts.structural_fem.as_ref().is_some_and(|art| {
             let Some(ref cert) = art.result.integrity else {
                 return true;
             };
+            let discrete_missing = art.result.status == crate::fem::FemStatus::Valid
+                && (cert.volume_mesh_sha256.is_none() || cert.discrete_bc_sha256.is_none());
             build.geometry_stale
                 || cert.schema_version < crate::fem::FEM_INTEGRITY_SCHEMA_VERSION
                 || cert.model_revision_sha256.as_deref() != Some(self.model_hash.as_str())
+                || cert.brep_solid_sha256 != self.fem_brep_solid_sha256
                 || cert.input_geometry_sha256 != self.fem_geometry_sha256
                 || cert.material_sha256 != self.fem_material_sha256
                 || cert.tnp_registry_sha256 != self.fem_tnp_registry_sha256
+                || cert.bc_provenance_sha256 != self.expected_fem_bc_sha256
+                || discrete_missing
+                || self.fem_brep_solid_sha256.is_empty()
                 || self.fem_geometry_sha256.is_empty()
                 || self.fem_material_sha256.is_empty()
                 || self.fem_tnp_registry_sha256.is_empty()
+                || self.expected_fem_bc_sha256.is_empty()
+                || self.expected_fem_config.is_none()
         });
         if fem_binding_stale {
             if let Some(fem_node) = self.nodes.get_mut(NODE_STRUCTURAL_FEM) {
@@ -979,9 +1046,12 @@ impl EngineeringEvidenceGraph {
             }
         }
 
-        let fem_blocks_gate = self.nodes.get(NODE_STRUCTURAL_FEM).is_some_and(|n| {
-            n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass
-        });
+        let fem_expected_missing =
+            self.expected_fem_config.is_some() && !self.nodes.contains_key(NODE_STRUCTURAL_FEM);
+        let fem_blocks_gate = fem_expected_missing
+            || self.nodes.get(NODE_STRUCTURAL_FEM).is_some_and(|n| {
+                n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass
+            });
         let any_analysis_recomputed = !recomputed_ids.is_empty();
         let gate_reusable = !any_analysis_recomputed
             && !fem_blocks_gate
@@ -1019,7 +1089,7 @@ impl EngineeringEvidenceGraph {
                 if fem_node.status == EvidenceStatus::Stale {
                     verdicts.push(VerificationVerdict::NotVerified);
                     limiting.push(format!(
-                        "{NODE_STRUCTURAL_FEM}: FEM-Evidenz veraltet (Stale nach Geometrie-/Werkstoffaenderung)"
+                        "{NODE_STRUCTURAL_FEM}: FEM-Evidenz veraltet (Stale nach Geometrie-, Werkstoff- oder Lastfallaenderung)"
                     ));
                 } else {
                     verdicts.push(fem_node.verdict);
@@ -1029,6 +1099,11 @@ impl EngineeringEvidenceGraph {
                         limiting.push(format!("{NODE_STRUCTURAL_FEM}: {}", fem_node.summary_de));
                     }
                 }
+            } else if self.expected_fem_config.is_some() {
+                verdicts.push(VerificationVerdict::NotVerified);
+                limiting.push(format!(
+                    "{NODE_STRUCTURAL_FEM}: Erwarteter FEM-Lastfall im EngineeringScenario konfiguriert, aber noch kein gueltiger FEM-Nachweis angehaengt."
+                ));
             }
             let overall_verdict = if verdicts.contains(&VerificationVerdict::SolverError) {
                 VerificationVerdict::SolverError
@@ -1152,9 +1227,13 @@ impl EngineeringEvidenceGraph {
             documented_limitations: &'a [String],
             artifact_manifest: &'a BTreeMap<String, ArtifactManifestEntry>,
             manufacturer_spec: &'a Option<ManufacturerSpecBinding>,
+            fem_brep_solid_sha256: &'a str,
             fem_geometry_sha256: &'a str,
             fem_material_sha256: &'a str,
             fem_tnp_registry_sha256: &'a str,
+            expected_fem_config: &'a Option<crate::fem::FemConfig>,
+            expected_fem_bc_sha256: &'a str,
+            expected_fem_bc_from_scenario: bool,
             nodes: Vec<CanonicalNodePayload<'a>>,
         }
 
@@ -1191,9 +1270,13 @@ impl EngineeringEvidenceGraph {
             documented_limitations: &self.documented_limitations,
             artifact_manifest: &live_manifest,
             manufacturer_spec: &self.manufacturer_spec,
+            fem_brep_solid_sha256: &self.fem_brep_solid_sha256,
             fem_geometry_sha256: &self.fem_geometry_sha256,
             fem_material_sha256: &self.fem_material_sha256,
             fem_tnp_registry_sha256: &self.fem_tnp_registry_sha256,
+            expected_fem_config: &self.expected_fem_config,
+            expected_fem_bc_sha256: &self.expected_fem_bc_sha256,
+            expected_fem_bc_from_scenario: self.expected_fem_bc_from_scenario,
             nodes,
         };
         let mut out = String::with_capacity(2048);
@@ -1624,30 +1707,25 @@ impl EngineeringEvidenceGraph {
         Ok(())
     }
 
-    /// Attaches an integrity-sealed, pre-solve model-bound [`crate::fem::FemResult`] (Schema v2
-    /// `FemIntegrityCertificate`) into this Evidence Graph as [`NODE_STRUCTURAL_FEM`], updating
-    /// `NODE_RELEASE_GATE` and the cryptographic SHA-256 certificate.
+    /// Sets or updates the authoritative expected structural FEM load case & boundary conditions
+    /// on this Evidence Graph, sealing `expected_fem_config` and `expected_fem_bc_sha256` into
+    /// the cryptographic graph certificate.
     ///
-    /// Fails closed (`Err`) without mutating the graph if:
-    /// - `(doc, build)` is stale (`geometry_stale`), missing a solid, or out of sync with this graph,
-    /// - `fem_res` fails v2 cryptographic integrity, has a legacy v0/v1 certificate, or contains NaN/corrupted fields,
-    /// - `fem_res` was not pre-solve bound to `(doc, build)` (unbound solve, foreign model, stale revision,
-    ///   changed vertex coordinates/indices/topology, changed material, or changed TNP registry),
-    /// - `expected_config` is supplied and mismatches `doc.material` or `bc_provenance_sha256`,
-    /// - `fem_res.status == FemStatus::Valid` but Pillar 2 6-DOF static equilibrium verification fails.
-    pub fn attach_fem_evidence(
+    /// If a structural FEM result is already attached whose `bc_provenance_sha256` no longer matches
+    /// the updated load case, `NODE_STRUCTURAL_FEM` is immediately marked [`EvidenceStatus::Stale`]
+    /// and `release_allowed` is set to `false` until a freshly solved matching FEM result is attached.
+    pub fn set_expected_fem_load_case(
         &mut self,
         doc: &PartDocument,
         build: &RebuildOutput,
-        fem_res: &crate::fem::FemResult,
-        expected_config: Option<&crate::fem::FemConfig>,
-        min_required_sf: f64,
+        config: &crate::fem::FemConfig,
     ) -> Result<(), String> {
         let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
-        if self.model_hash.as_str() != live_binding.model_hash
-            || self.fem_geometry_sha256 != live_binding.geometry_sha256
-            || self.fem_material_sha256 != live_binding.material_sha256
-            || self.fem_tnp_registry_sha256 != live_binding.tnp_registry_sha256
+        if self.model_hash.as_str() != live_binding.model_hash()
+            || self.fem_brep_solid_sha256 != live_binding.brep_solid_sha256()
+            || self.fem_geometry_sha256 != live_binding.geometry_sha256()
+            || self.fem_material_sha256 != live_binding.material_sha256()
+            || self.fem_tnp_registry_sha256 != live_binding.tnp_registry_sha256()
             || self
                 .nodes
                 .get(NODE_GEOMETRY)
@@ -1658,17 +1736,118 @@ impl EngineeringEvidenceGraph {
                     .into(),
             );
         }
-        if let Some(cfg) = expected_config {
-            if cfg.material != doc.material {
-                return Err(format!(
-                    "Erwartete FemConfig-Werkstoffspezifikation ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
-                    cfg.material, doc.material
-                ));
+        if config.material != doc.material {
+            return Err(format!(
+                "Erwartete FemConfig-Werkstoffspezifikation ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                config.material, doc.material
+            ));
+        }
+        let new_bc_sha256 = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+            config,
+            &build.mesh,
+            Some(&build.tnp_registry),
+        )?;
+        self.expected_fem_config = Some(config.clone());
+        self.expected_fem_bc_sha256 = new_bc_sha256;
+        self.expected_fem_bc_from_scenario = false;
+
+        let fem_mismatch_or_missing = match self.artifacts.structural_fem.as_ref() {
+            Some(art) => art
+                .result
+                .integrity
+                .as_ref()
+                .is_none_or(|c| c.bc_provenance_sha256 != self.expected_fem_bc_sha256),
+            None => true,
+        };
+        if fem_mismatch_or_missing {
+            if let Some(fem_node) = self.nodes.get_mut(NODE_STRUCTURAL_FEM) {
+                fem_node.status = EvidenceStatus::Stale;
             }
+            self.release_allowed = false;
+            self.overall_verdict = VerificationVerdict::NotVerified;
+            let msg = format!(
+                "{NODE_STRUCTURAL_FEM}: Erwarteter FEM-Lastfall geaendert — bestehender FEM-Nachweis ist veraltet (Stale) oder fehlt."
+            );
+            if !self.limiting_factors.contains(&msg) {
+                self.limiting_factors.push(msg);
+            }
+            if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
+                gate.verdict = VerificationVerdict::NotVerified;
+                gate.solver_verdict = VerificationVerdict::NotVerified;
+                gate.status = EvidenceStatus::NotVerified;
+                gate.key_metrics.insert(
+                    "limiting_factor_count".into(),
+                    self.limiting_factors.len() as f64,
+                );
+            }
+        }
+        self.recompute_certificate();
+        Ok(())
+    }
+
+    /// Attaches an integrity-sealed, pre-solve model-bound [`crate::fem::FemResult`] (Schema v3
+    /// `FemIntegrityCertificate`) into this Evidence Graph as [`NODE_STRUCTURAL_FEM`], updating
+    /// `NODE_RELEASE_GATE` and the cryptographic SHA-256 certificate.
+    ///
+    /// Requires a mandatory non-Optional `expected_config: &FemConfig` (cannot be bypassed with
+    /// `None`) and binds it as authoritative expected BC evidence enforced at BOTH attach AND release.
+    ///
+    /// Fails closed (`Err`) without mutating the graph if:
+    /// - `(doc, build)` is stale (`geometry_stale`), missing a solid, or out of sync with this graph,
+    /// - `fem_res` fails v3 cryptographic integrity, has a legacy v0/v1/v2 certificate, lacks
+    ///   `volume_mesh_sha256`/`discrete_bc_sha256` on `Valid`, or contains NaN/corrupted fields,
+    /// - `fem_res` was not pre-solve bound to `(doc, build)` (unbound exploratory solve, foreign
+    ///   B-Rep solid/model, stale revision, changed mesh/topology, changed material, or changed TNP),
+    /// - `expected_config` disagrees with `doc.material`, with an already-configured authoritative
+    ///   load case (`EngineeringScenario.structural_fem_load_case` / `set_expected_fem_load_case`),
+    ///   or with `fem_res`'s `bc_provenance_sha256`,
+    /// - `fem_res.status == FemStatus::Valid` but Pillar 2 6-DOF static equilibrium verification fails.
+    pub fn attach_fem_evidence(
+        &mut self,
+        doc: &PartDocument,
+        build: &RebuildOutput,
+        fem_res: &crate::fem::FemResult,
+        expected_config: &crate::fem::FemConfig,
+        min_required_sf: f64,
+    ) -> Result<(), String> {
+        let live_binding = crate::fem::capture_fem_model_binding(doc, build)?;
+        if self.model_hash.as_str() != live_binding.model_hash()
+            || self.fem_brep_solid_sha256 != live_binding.brep_solid_sha256()
+            || self.fem_geometry_sha256 != live_binding.geometry_sha256()
+            || self.fem_material_sha256 != live_binding.material_sha256()
+            || self.fem_tnp_registry_sha256 != live_binding.tnp_registry_sha256()
+            || self
+                .nodes
+                .get(NODE_GEOMETRY)
+                .is_some_and(|n| n.status == EvidenceStatus::Stale)
+        {
+            return Err(
+                "Evidence Graph ist nicht synchron mit dem uebergebenen (PartDocument, RebuildOutput) — zuerst refresh_incremental() ausfuehren."
+                    .into(),
+            );
+        }
+        if expected_config.material != doc.material {
+            return Err(format!(
+                "Erwartete FemConfig-Werkstoffspezifikation ({:?}) stimmt nicht mit PartDocument.material ({:?}) ueberein.",
+                expected_config.material, doc.material
+            ));
+        }
+        let expected_bc_sha256 = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+            expected_config,
+            &build.mesh,
+            Some(&build.tnp_registry),
+        )?;
+        if self.expected_fem_config.is_some() && self.expected_fem_bc_sha256 != expected_bc_sha256 {
+            return Err(
+                "Uebergebene FemConfig stimmt nicht mit dem autoritativen erwarteten Lastfall des Evidence Graph / EngineeringScenario ueberein (zuerst EngineeringScenario.structural_fem_load_case oder set_expected_fem_load_case() aktualisieren)."
+                    .into(),
+            );
         }
         if let Err(errs) = fem_res.verify_model_binding(
             &live_binding,
-            expected_config.map(|c| (c, &build.mesh, Some(&build.tnp_registry))),
+            expected_config,
+            &build.mesh,
+            Some(&build.tnp_registry),
         ) {
             return Err(format!(
                 "FEM-Modellbindung/Integritaet abgelehnt (fail-closed): {}",
@@ -1679,9 +1858,12 @@ impl EngineeringEvidenceGraph {
         let (rec, art) = build_structural_fem_evidence(
             fem_res,
             &live_binding,
+            &expected_bc_sha256,
             &self.model_hash,
             min_required_sf,
         )?;
+        self.expected_fem_config = Some(expected_config.clone());
+        self.expected_fem_bc_sha256 = expected_bc_sha256;
         self.nodes.insert(NODE_STRUCTURAL_FEM.to_string(), rec);
         self.artifacts.structural_fem = Some(art);
 
@@ -2278,18 +2460,20 @@ impl EngineeringEvidenceGraph {
         }
 
         // Verify optional/required structural FEM evidence strictly separating:
-        //   Pillar 1a: Cryptographic Integrity & Schema v2 (fail-closed on legacy v0/v1 or tampering)
-        //   Pillar 1b: Pre-Solve Model/Geometry/Material/TNP Binding against this graph's active revision
+        //   Pillar 1a: Cryptographic Integrity & Schema v3 (fail-closed on legacy v0/v1/v2 or tampering)
+        //   Pillar 1b: Pre-Solve Model/B-Rep-Solid/Geometry/Material/TNP/Authoritative-BC/Volume-Mesh Binding
         //   Pillar 2:  Internal Numerical Verification (6-DOF force/moment equilibrium)
         //   Pillar 3:  External Physical Validation (if policy.per_node_min_level requires PhysicallyValidated)
         let has_fem_node = self.nodes.contains_key(NODE_STRUCTURAL_FEM);
         let has_fem_art = self.artifacts.structural_fem.is_some();
-        if policy.require_verified_fem && (!has_fem_node || !has_fem_art) {
+        if (policy.require_verified_fem || self.expected_fem_config.is_some())
+            && (!has_fem_node || !has_fem_art)
+        {
             violations.push(PolicyViolation {
                 node_id: NODE_STRUCTURAL_FEM.into(),
                 code: "FEM_EVIDENCE_MISSING".into(),
                 message_de: format!(
-                    "Policy '{}' verlangt einen modellgebundenen, integritaetsgeprueften 3D-FEM-Evidenzknoten ({NODE_STRUCTURAL_FEM}).",
+                    "Policy '{}' bzw. konfigurierter FEM-Lastfall verlangt einen modellgebundenen, integritaetsgeprueften 3D-FEM-Evidenzknoten ({NODE_STRUCTURAL_FEM}).",
                     policy.name
                 ),
             });
@@ -2337,7 +2521,8 @@ impl EngineeringEvidenceGraph {
                                     ),
                                 });
                             }
-                            if self.fem_geometry_sha256.is_empty()
+                            if self.fem_brep_solid_sha256.is_empty()
+                                || self.fem_geometry_sha256.is_empty()
                                 || self.fem_material_sha256.is_empty()
                                 || self.fem_tnp_registry_sha256.is_empty()
                                 || cert.model_revision_sha256.is_none()
@@ -2362,6 +2547,13 @@ impl EngineeringEvidenceGraph {
                                         message_de: "FEM-Zertifikat gehoert zu einer anderen Dokument-/Modellrevision als der aktive Evidence Graph.".into(),
                                     });
                                 }
+                                if cert.brep_solid_sha256 != self.fem_brep_solid_sha256 {
+                                    violations.push(PolicyViolation {
+                                        node_id: NODE_STRUCTURAL_FEM.into(),
+                                        code: "FEM_BREP_SOLID_BINDING_MISMATCH".into(),
+                                        message_de: "FEM-B-Rep-Solid-Fingerprint stimmt nicht mit dem aktiven OCCT-Solid ueberein.".into(),
+                                    });
+                                }
                                 if cert.input_geometry_sha256 != self.fem_geometry_sha256 {
                                     violations.push(PolicyViolation {
                                         node_id: NODE_STRUCTURAL_FEM.into(),
@@ -2383,6 +2575,31 @@ impl EngineeringEvidenceGraph {
                                         message_de: "FEM-TNP-Provenienz-Fingerprint stimmt nicht mit der aktiven Topologie-Registry ueberein.".into(),
                                     });
                                 }
+                            }
+                            if self.expected_fem_bc_sha256.is_empty()
+                                || self.expected_fem_config.is_none()
+                            {
+                                violations.push(PolicyViolation {
+                                    node_id: NODE_STRUCTURAL_FEM.into(),
+                                    code: "FEM_BC_BINDING_MISSING".into(),
+                                    message_de: "Autoritativer erwarteter FEM-Lastfall (expected_fem_config / expected_fem_bc_sha256) fehlt im Evidence Graph — Freigabe fail-closed blockiert.".into(),
+                                });
+                            } else if cert.bc_provenance_sha256 != self.expected_fem_bc_sha256 {
+                                violations.push(PolicyViolation {
+                                    node_id: NODE_STRUCTURAL_FEM.into(),
+                                    code: "FEM_BC_BINDING_MISMATCH".into(),
+                                    message_de: "FEM-Lastfall/Randbedingungen (bc_provenance_sha256) stimmen nicht mit dem autoritativen erwarteten Lastfall des Evidence Graph ueberein.".into(),
+                                });
+                            }
+                            if fem_art.result.status == crate::fem::FemStatus::Valid
+                                && (cert.volume_mesh_sha256.is_none()
+                                    || cert.discrete_bc_sha256.is_none())
+                            {
+                                violations.push(PolicyViolation {
+                                    node_id: NODE_STRUCTURAL_FEM.into(),
+                                    code: "FEM_VOLUME_BINDING_MISSING".into(),
+                                    message_de: "Fehlende diskrete Volumennetz- oder DOF-/Last-Bindung (volume_mesh_sha256 / discrete_bc_sha256) im FEM-Zertifikat.".into(),
+                                });
                             }
                         }
                     }

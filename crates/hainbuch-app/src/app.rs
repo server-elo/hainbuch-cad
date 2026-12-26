@@ -6997,10 +6997,12 @@ impl eframe::App for HainbuchCadApp {
                     if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
                         let binding_mismatch =
                             if let Some(live_binding) = self.ctrl.capture_fem_binding() {
-                                res.integrity
-                                    .as_ref()
-                                    .and_then(|c| c.model_revision_sha256.as_deref())
-                                    .is_some_and(|rev| rev != live_binding.model_hash)
+                                res.integrity.as_ref().is_some_and(|c| {
+                                    c.model_revision_sha256
+                                        .as_deref()
+                                        .is_some_and(|rev| rev != live_binding.model_hash())
+                                        || c.brep_solid_sha256 != live_binding.brep_solid_sha256()
+                                })
                             } else {
                                 false
                             };
@@ -7010,9 +7012,9 @@ impl eframe::App for HainbuchCadApp {
                                     .into();
                         } else {
                             let ok = res.status == hainbuch_core::fem::FemStatus::Valid;
-                            self.workspaces.fem.apply_result(res);
+                            self.workspaces.fem.apply_result(*res);
                             self.status_toast = if ok {
-                                "3D-FEM-Analyse abgeschlossen (v2 modellgebunden, 3D-Heatmap verfuegbar)".into()
+                                "3D-FEM-Analyse abgeschlossen (v3 modellgebunden, 3D-Heatmap verfuegbar)".into()
                             } else {
                                 "3D-FEM-Analyse mit Fehler/Warnung beendet".into()
                             };
@@ -7777,9 +7779,9 @@ impl eframe::App for HainbuchCadApp {
                     FemAction::None => {}
                     FemAction::RunAnalysis => {
                         if let Some(ref solid) = self.ctrl.solid {
-                            let pre_binding =
+                            let bound_snapshot =
                                 if self.workspaces.fem.fem_cfg.material == self.ctrl.doc.material {
-                                    self.ctrl.capture_fem_binding()
+                                    self.ctrl.capture_fem_snapshot()
                                 } else {
                                     None
                                 };
@@ -7791,7 +7793,7 @@ impl eframe::App for HainbuchCadApp {
                                 self.ctrl.mass_props,
                                 self.workspaces.fem.fem_cfg.clone(),
                                 Some(self.ctrl.tnp_registry.clone()),
-                                pre_binding,
+                                bound_snapshot,
                             ) {
                                 Ok(()) => {
                                     self.status_toast =

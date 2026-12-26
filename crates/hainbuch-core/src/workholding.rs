@@ -530,6 +530,7 @@ pub fn optimize_workholding_system(
             bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
             target_max_tir_um: req.max_runout_um,
             spin_axis: BalancingAxis::Y, // Y-axis matches ExtrudeBoss on BasePlane::Top
+            structural_fem_load_case: None,
         };
         let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &scenario);
 

@@ -4946,6 +4946,94 @@ pub fn parse_calculix_frd(frd_text: &str) -> CalculixFrdSummary {
     }
 }
 
+/// Extracts exact 1-based nodal displacement vectors `[ux, uy, uz]` (mm) from the final `DISP`
+/// block of a CalculiX ASCII `.frd` result file for exact apples-to-apples node-by-node
+/// comparison (identical tip probes, identical Clapeyron strain energy `0.5 * f^T * u`).
+pub fn parse_calculix_frd_nodal_displacements(frd_text: &str) -> HashMap<usize, [f64; 3]> {
+    let mut in_disp = false;
+    let mut current: HashMap<usize, [f64; 3]> = HashMap::new();
+    let mut latest: HashMap<usize, [f64; 3]> = HashMap::new();
+    for line in frd_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("-3") {
+            if in_disp && !current.is_empty() {
+                latest = std::mem::take(&mut current);
+            }
+            in_disp = false;
+            continue;
+        }
+        if trimmed.starts_with("-4") {
+            if in_disp && !current.is_empty() {
+                latest = std::mem::take(&mut current);
+            }
+            in_disp = trimmed.to_ascii_uppercase().contains("DISP");
+            continue;
+        }
+        if in_disp && trimmed.starts_with("-1") {
+            if let Some((nid, vals)) = parse_frd_data_line(line) {
+                if vals.len() >= 3
+                    && vals[0].is_finite()
+                    && vals[1].is_finite()
+                    && vals[2].is_finite()
+                {
+                    current.insert(nid, [vals[0], vals[1], vals[2]]);
+                }
+            }
+        }
+    }
+    if in_disp && !current.is_empty() {
+        latest = current;
+    }
+    latest
+}
+
+/// Extracts the total support reaction force vector `[RFx, RFy, RFz]` (N) from a CalculiX `.dat`
+/// file generated with `*NODE PRINT, NSET=..., TOTALS=ONLY / RF`.
+pub fn parse_calculix_dat_total_reaction_force(dat_text: &str) -> Option<[f64; 3]> {
+    let mut expect_total_row = false;
+    let mut latest: Option<[f64; 3]> = None;
+    for line in dat_text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("total force (fx,fy,fz)") {
+            expect_total_row = true;
+            continue;
+        }
+        if expect_total_row {
+            let nums: Vec<f64> = line
+                .split_whitespace()
+                .filter_map(|tok| tok.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .collect();
+            if nums.len() >= 3 {
+                latest = Some([nums[0], nums[1], nums[2]]);
+                expect_total_row = false;
+            }
+        }
+    }
+    latest
+}
+
+/// Parses CalculiX's own reported `Total CalculiX Time: <seconds>` from stdout (if emitted).
+pub fn parse_calculix_stdout_total_time_s(stdout_text: &str) -> Option<f64> {
+    for line in stdout_text.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("total calculix time:") {
+            let tail = &line[pos + "total calculix time:".len()..];
+            if let Some(tok) = tail.split_whitespace().next() {
+                if let Ok(sec) = tok.parse::<f64>() {
+                    if sec.is_finite() && sec >= 0.0 {
+                        return Some(sec);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Extracts `(node_id, values)` from a CalculiX `.frd` ` -1` data line, supporting both packed
 /// fixed-width FORTRAN scientific numbers (no whitespace before `-`) and whitespace-delimited lines.
 fn parse_frd_data_line(line: &str) -> Option<(usize, Vec<f64>)> {

@@ -4684,27 +4684,35 @@ impl AgentSession {
             }
         }
 
-        let pre_binding = if cfg.material == self.doc.material {
-            hainbuch_core::fem::capture_fem_model_binding(&self.doc, &self.last_build).ok()
+        let bound_snapshot = if cfg.material == self.doc.material {
+            hainbuch_core::fem::FemSolveSnapshot::capture(&self.doc, &self.last_build).ok()
         } else {
             None
         };
-        let res = hainbuch_core::fem::run_fem_analysis_with_tnp_and_binding(
-            solid,
-            &self.last_build.mesh,
-            &self.last_build.mass_props,
-            &cfg,
-            Some(&self.last_build.tnp_registry),
-            pre_binding.as_ref(),
-            &job_ctx,
-        );
-        let pillars = res.verification_pillars(
-            pre_binding.as_ref(),
-            Some((
-                &cfg,
+        let res = if let Some(ref snap) = bound_snapshot {
+            match hainbuch_core::fem::run_fem_analysis_on_snapshot(snap, &cfg, &job_ctx) {
+                Ok(r) => r,
+                Err(e) => return ToolResult::err(e, json!({ "analysis_type": "static" })),
+            }
+        } else {
+            hainbuch_core::fem::run_fem_analysis_with_tnp(
+                solid,
                 &self.last_build.mesh,
+                &self.last_build.mass_props,
+                &cfg,
                 Some(&self.last_build.tnp_registry),
-            )),
+                &job_ctx,
+            )
+        };
+        let pillars = res.verification_pillars(
+            bound_snapshot.as_ref().map(|s| {
+                (
+                    s.binding(),
+                    &cfg,
+                    &self.last_build.mesh,
+                    Some(&self.last_build.tnp_registry),
+                )
+            }),
             None,
         );
         ToolResult::ok(json!({

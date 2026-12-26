@@ -6,11 +6,11 @@ use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
     run_adaptive_mesh_convergence, run_buckling_analysis_with_context,
-    run_elastoplastic_analysis_with_context, run_fem_analysis_with_tnp_and_binding,
-    run_mesh_convergence_with_context, run_modal_analysis_with_context,
+    run_elastoplastic_analysis_with_context, run_fem_analysis_on_snapshot,
+    run_fem_analysis_with_tnp, run_mesh_convergence_with_context, run_modal_analysis_with_context,
     run_nlgeom_analysis_with_context, run_thermal_analysis_with_context,
     run_thermomechanical_analysis_with_context, AdaptiveConvergenceConfig,
-    AdaptiveConvergenceReport, FemConfig, FemModelBindingContext, FemResult, MeshConvergenceReport,
+    AdaptiveConvergenceReport, FemConfig, FemResult, FemSolveSnapshot, MeshConvergenceReport,
     MeshConvergenceTolerance, ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
@@ -53,7 +53,7 @@ pub enum BackgroundResult {
     FemAnalysis {
         doc_name: String,
         mesh_revision: u64,
-        result: FemResult,
+        result: Box<FemResult>,
     },
     FemConvergence {
         doc_name: String,
@@ -186,34 +186,75 @@ impl BackgroundWorker {
         mass_props: MassProperties,
         cfg: FemConfig,
         tnp_registry: Option<TnpRegistry>,
-        binding: Option<FemModelBindingContext>,
+        bound_snapshot: Option<FemSolveSnapshot>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
         }
-        let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
+        enum WorkerFemInput {
+            Bound(FemSolveSnapshot),
+            Exploratory {
+                solid: BrepSolid,
+                mesh: Arc<RenderMesh>,
+                mass_props: MassProperties,
+                tnp_registry: Option<TnpRegistry>,
+            },
+        }
+        let worker_input = match bound_snapshot {
+            Some(snap) => {
+                if cfg.material != snap.material() {
+                    return Err(format!(
+                        "Werkstoff-Mismatch vor FEM-Solve: FemConfig.material={:?} vs. Snapshot.material={:?}",
+                        cfg.material,
+                        snap.material()
+                    ));
+                }
+                WorkerFemInput::Bound(snap)
+            }
+            None => WorkerFemInput::Exploratory {
+                solid: solid.deep_copy().map_err(|e| e.to_string())?,
+                mesh,
+                mass_props,
+                tnp_registry,
+            },
+        };
         let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
         let (tx, rx) = mpsc::channel();
         self.active_label = Some("FEM-Analyse".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let _guard = WorkerThreadGuard::enter(&threads_arc);
-            let result = run_fem_analysis_with_tnp_and_binding(
-                &solid_copy,
-                &mesh,
-                &mass_props,
-                &cfg,
-                tnp_registry.as_ref(),
-                binding.as_ref(),
-                &job_ctx,
-            );
+            if job_ctx.is_cancelled() || gen_arc.load(Ordering::Acquire) != job_gen {
+                return;
+            }
+            let result = match worker_input {
+                WorkerFemInput::Bound(snap) => {
+                    match run_fem_analysis_on_snapshot(&snap, &cfg, &job_ctx) {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    }
+                }
+                WorkerFemInput::Exploratory {
+                    solid,
+                    mesh,
+                    mass_props,
+                    tnp_registry,
+                } => run_fem_analysis_with_tnp(
+                    &solid,
+                    &mesh,
+                    &mass_props,
+                    &cfg,
+                    tnp_registry.as_ref(),
+                    &job_ctx,
+                ),
+            };
             if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemAnalysis {
                         doc_name,
                         mesh_revision,
-                        result,
+                        result: Box::new(result),
                     },
                 ));
             }

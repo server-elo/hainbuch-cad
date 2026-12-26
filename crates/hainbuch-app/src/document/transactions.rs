@@ -636,17 +636,35 @@ impl DocumentController {
         self.rebuild_ms = out.elapsed_ms;
     }
 
-    /// Captures the live pre-solve cryptographic FEM model binding for the current active document,
-    /// mesh, mass properties, and TNP registry.
+    /// Captures the live immutable pre-solve cryptographic FEM model binding for the current
+    /// active document, B-Rep solid, mesh, mass properties, and TNP registry.
     pub fn capture_fem_binding(&self) -> Option<hainbuch_core::fem::FemModelBindingContext> {
+        let solid = self.solid.as_ref()?;
         hainbuch_core::fem::capture_fem_model_binding_from_parts(
             &self.doc,
             self.geometry_stale,
             &self.blocked_feature_ids,
-            self.solid.is_some(),
+            solid,
             &self.mesh,
             &self.mass_props,
             &self.tnp_registry,
+        )
+        .ok()
+    }
+
+    /// Captures an immutable coupled [`hainbuch_core::fem::FemSolveSnapshot`] owning a verified
+    /// deep copy of the active `BrepSolid`, `RenderMesh`, `MassProperties`, `TnpRegistry`, and
+    /// pre-solve binding context for safe execution on the background FEM worker.
+    pub fn capture_fem_snapshot(&self) -> Option<hainbuch_core::fem::FemSolveSnapshot> {
+        let solid = self.solid.as_ref()?;
+        hainbuch_core::fem::FemSolveSnapshot::capture_from_parts(
+            &self.doc,
+            self.geometry_stale,
+            &self.blocked_feature_ids,
+            solid,
+            Arc::clone(&self.mesh),
+            self.mass_props,
+            self.tnp_registry.clone(),
         )
         .ok()
     }

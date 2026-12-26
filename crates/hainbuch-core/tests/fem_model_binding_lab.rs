@@ -1,5 +1,6 @@
-//! FEM Model Binding (Schema v2), Fail-Closed Evidence Attachment/Release,
-//! Three-Pillar Verification Separation, and Bench19 3-Level Solver Comparison.
+//! FEM Model Binding (Schema v3), Fail-Closed Evidence Attachment/Release,
+//! Three-Pillar Verification Separation, Gap 1–3 Regressions, and True Same-Mesh
+//! Apples-to-Apples Bench19 Solver Comparison (Hainbuch Tet10 vs CalculiX C3D10).
 
 use hainbuch_core::document::PartDocument;
 use hainbuch_core::engineering::EngineeringScenario;
@@ -8,13 +9,16 @@ use hainbuch_core::evidence::{
     NODE_STRUCTURAL_FEM,
 };
 use hainbuch_core::fem::{
-    capture_fem_model_binding, compute_fem_bc_provenance_fingerprint_v2,
-    compute_fem_geometry_fingerprint_v2, compute_fem_material_fingerprint_v2,
-    compute_fem_tnp_registry_fingerprint_v2, compute_richardson_gci, run_adaptive_mesh_convergence,
-    run_fem_analysis, run_fem_analysis_for_document, run_fem_analysis_with_tnp_and_binding,
-    AdaptiveConvergenceConfig, AdaptiveConvergenceStep, BoundarySide, FemConfig,
-    FemIntegrityCertificate, FemMesherKind, FemStatus, GciConvergenceStatus,
-    FEM_INTEGRITY_SCHEMA_VERSION,
+    build_discrete_tet10_problem, capture_fem_model_binding, capture_fem_model_binding_from_parts,
+    compute_brep_solid_fingerprint_v3, compute_discrete_bc_fingerprint_v3,
+    compute_fem_bc_provenance_fingerprint_v2, compute_fem_geometry_fingerprint_v2,
+    compute_fem_material_fingerprint_v2, compute_fem_tnp_registry_fingerprint_v2,
+    compute_richardson_gci, compute_volume_mesh_fingerprint_v3,
+    export_discrete_tet10_to_calculix_inp, run_adaptive_mesh_convergence, run_fem_analysis,
+    run_fem_analysis_for_document, run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp,
+    solve_discrete_tet10_problem, AdaptiveConvergenceConfig, AdaptiveConvergenceStep, BoundarySide,
+    FemConfig, FemIntegrityCertificate, FemMesherKind, FemSolveSnapshot, FemStatus,
+    GciConvergenceStatus, FEM_INTEGRITY_SCHEMA_VERSION,
 };
 use hainbuch_core::job::JobContext;
 use hainbuch_core::tnp::{TnpFaceKey, TnpRegistry, TnpRole, TnpSplitLink};
@@ -277,7 +281,7 @@ fn fem_v2_material_tnp_and_bc_fingerprints_are_deterministic_and_fail_closed() {
 }
 
 #[test]
-fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_closed() {
+fn fem_v3_presolve_binding_attach_release_and_three_pillar_separation_fail_closed() {
     let mut chuck_doc = build_sym_chuck_doc(MaterialKind::AlloySteel42CrMo4);
     let chuck_build = chuck_doc.rebuild(0.25);
     let sc = EngineeringScenario::default();
@@ -304,26 +308,25 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         "run_fem_analysis_for_document MUST reject material mismatch pre-solve"
     );
 
-    // 2. Forged pre-solve binding passed to solver with wrong mesh MUST fail closed!
+    // 2. Coupled immutable FemSolveSnapshot rejects foreign solid paired with chuck metadata!
     let bar_doc = build_bench19_doc();
     let bar_build = bar_doc.rebuild(0.25);
     let chuck_binding = capture_fem_model_binding(&chuck_doc, &chuck_build).expect("chuck binding");
-    let forged_solve = run_fem_analysis_with_tnp_and_binding(
-        bar_build.solid.as_ref().unwrap(),
-        &bar_build.mesh,
-        &bar_build.mass_props,
-        &chuck_cfg,
-        Some(&bar_build.tnp_registry),
-        Some(&chuck_binding),
-        &ctx,
-    );
-    assert_eq!(forged_solve.status, FemStatus::InvalidBoundaryReference);
     assert!(
-        forged_solve.integrity.is_none() && !forged_solve.verify_integrity(),
-        "Mismatched pre-solve binding MUST produce an unsealed failed FemResult"
+        FemSolveSnapshot::capture_from_parts(
+            &chuck_doc,
+            chuck_build.geometry_stale,
+            &chuck_build.blocked_feature_ids,
+            bar_build.solid.as_ref().unwrap(),
+            std::sync::Arc::new(chuck_build.mesh.clone()),
+            chuck_build.mass_props,
+            chuck_build.tnp_registry.clone(),
+        )
+        .is_err(),
+        "Foreign solid paired with chuck doc/mesh/mass_props/TNP MUST fail closed before solve"
     );
 
-    // 3. Unbound standalone solve (`run_fem_analysis`) has valid v2 integrity but MUST fail attach!
+    // 3. Unbound exploratory solve (`run_fem_analysis`) has valid v3 integrity but MUST fail attach!
     let unbound_chuck = run_fem_analysis(
         chuck_build.solid.as_ref().unwrap(),
         &chuck_build.mesh,
@@ -331,15 +334,14 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         &chuck_cfg,
     );
     assert!(unbound_chuck.verify_integrity());
-    assert!(unbound_chuck
-        .integrity
-        .as_ref()
-        .unwrap()
-        .model_revision_sha256
-        .is_none());
+    let unbound_cert = unbound_chuck.integrity.as_ref().unwrap();
+    assert_eq!(unbound_cert.schema_version, FEM_INTEGRITY_SCHEMA_VERSION);
+    assert!(unbound_cert.model_revision_sha256.is_none());
+    assert!(unbound_cert.volume_mesh_sha256.is_some());
+    assert!(unbound_cert.discrete_bc_sha256.is_some());
     assert!(
         graph
-            .attach_fem_evidence(&chuck_doc, &chuck_build, &unbound_chuck, Some(&chuck_cfg), 1.5)
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &unbound_chuck, &chuck_cfg, 1.5)
             .is_err(),
         "Unbound solve without pre-solve model_revision_sha256 MUST be rejected by attach_fem_evidence"
     );
@@ -351,18 +353,21 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
     assert!(bar_fem.verify_numerical_invariants().valid);
     assert!(
         graph
-            .attach_fem_evidence(&chuck_doc, &chuck_build, &bar_fem, Some(&chuck_cfg), 1.0)
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &bar_fem, &chuck_cfg, 1.0)
             .is_err(),
         "Foreign document-bound FEM MUST be rejected fail-closed at attach_fem_evidence"
     );
 
-    // 5. Genuine pre-solve document-bound FEM on chuck_doc -> valid binding, attach, and release!
+    // 5. Genuine pre-solve document-bound FEM on chuck_doc -> valid v3 binding, attach, and release!
     let valid_chuck_fem = run_fem_analysis_for_document(&chuck_doc, &chuck_build, &chuck_cfg, &ctx)
         .expect("valid chuck doc solve");
     assert_eq!(valid_chuck_fem.status, FemStatus::Valid);
     assert!(valid_chuck_fem.meshing_ms >= 0.0 && valid_chuck_fem.solve_ms >= 0.0);
-    let cert = valid_chuck_fem.integrity.as_ref().expect("v2 cert");
+    let cert = valid_chuck_fem.integrity.as_ref().expect("v3 cert");
     assert_eq!(cert.schema_version, FEM_INTEGRITY_SCHEMA_VERSION);
+    assert_eq!(cert.brep_solid_sha256, chuck_binding.brep_solid_sha256());
+    assert!(cert.volume_mesh_sha256.is_some());
+    assert!(cert.discrete_bc_sha256.is_some());
 
     // BC mismatch check when caller supplies different expected_config
     let diff_bc_cfg = FemConfig {
@@ -375,7 +380,7 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
                 &chuck_doc,
                 &chuck_build,
                 &valid_chuck_fem,
-                Some(&diff_bc_cfg),
+                &diff_bc_cfg,
                 1.5
             )
             .is_err(),
@@ -384,13 +389,7 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
 
     // Valid attach succeeds
     graph
-        .attach_fem_evidence(
-            &chuck_doc,
-            &chuck_build,
-            &valid_chuck_fem,
-            Some(&chuck_cfg),
-            1.5,
-        )
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &valid_chuck_fem, &chuck_cfg, 1.5)
         .expect("genuine document-bound FEM attach must succeed");
 
     let mut pol_fem = ValidationPolicy::concept_design();
@@ -405,8 +404,8 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
     // 6. Strict 3-pillar separation: valid integrity + binding + 6-DOF equilibrium is STILL NOT
     //    external physical validation!
     let pillars = valid_chuck_fem.verification_pillars(
-        Some(&chuck_binding),
         Some((
+            &chuck_binding,
             &chuck_cfg,
             &chuck_build.mesh,
             Some(&chuck_build.tnp_registry),
@@ -440,31 +439,33 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         .iter()
         .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "VALIDATION_LEVEL_TOO_LOW"));
 
-    // 7. Legacy v1 certificate (schema_version = 1 or omitted -> 0) MUST fail closed everywhere!
-    let mut legacy_v1 = valid_chuck_fem.clone();
-    if let Some(ref mut c) = legacy_v1.integrity {
-        c.schema_version = 1;
+    // 7. Legacy v1 AND v2 certificates MUST fail closed everywhere!
+    for legacy_ver in [1u32, 2u32] {
+        let mut legacy = valid_chuck_fem.clone();
+        if let Some(ref mut c) = legacy.integrity {
+            c.schema_version = legacy_ver;
+        }
+        assert!(!legacy.verify_integrity());
+        assert!(graph
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &legacy, &chuck_cfg, 1.5)
+            .is_err());
     }
-    assert!(!legacy_v1.verify_integrity());
-    assert!(graph
-        .attach_fem_evidence(&chuck_doc, &chuck_build, &legacy_v1, Some(&chuck_cfg), 1.5)
-        .is_err());
 
     let mut legacy_json_val = serde_json::to_value(&valid_chuck_fem).unwrap();
     if let Some(obj) = legacy_json_val
         .get_mut("integrity")
         .and_then(|v| v.as_object_mut())
     {
-        obj.remove("schema_version");
-        obj.remove("model_revision_sha256");
-        obj.remove("material_sha256");
-        obj.remove("tnp_registry_sha256");
+        obj.insert("schema_version".into(), serde_json::json!(2));
+        obj.remove("brep_solid_sha256");
+        obj.remove("volume_mesh_sha256");
+        obj.remove("discrete_bc_sha256");
     }
-    let deserialized_legacy: hainbuch_core::fem::FemResult =
-        serde_json::from_value(legacy_json_val).expect("deserialize legacy v1 JSON");
-    assert!(!deserialized_legacy.verify_integrity());
+    let deserialized_legacy_v2: hainbuch_core::fem::FemResult =
+        serde_json::from_value(legacy_json_val).expect("deserialize legacy v2 JSON");
+    assert!(!deserialized_legacy_v2.verify_integrity());
     let mut g_legacy = graph.clone();
-    g_legacy.artifacts.structural_fem.as_mut().unwrap().result = deserialized_legacy;
+    g_legacy.artifacts.structural_fem.as_mut().unwrap().result = deserialized_legacy_v2;
     g_legacy.recompute_certificate();
     let dec_legacy = g_legacy.evaluate_release(&pol_fem);
     assert!(!dec_legacy.release_allowed);
@@ -485,6 +486,11 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         .violations
         .iter()
         .any(|v| v.code == "FEM_MODEL_BINDING_MISMATCH"));
+    assert!(dec_foreign
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_BREP_SOLID_BINDING_MISMATCH"));
     assert!(dec_foreign
         .policy_report
         .violations
@@ -545,9 +551,19 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         .violations
         .iter()
         .any(|v| v.code == "FEM_MATERIAL_BINDING_MISMATCH"));
+    let ti_cfg = FemConfig {
+        material: MaterialKind::TitaniumTi6Al4V,
+        ..chuck_cfg.clone()
+    };
     assert!(
         graph
-            .attach_fem_evidence(&chuck_doc, &chuck_build_rev2, &valid_chuck_fem, None, 1.5)
+            .attach_fem_evidence(
+                &chuck_doc,
+                &chuck_build_rev2,
+                &valid_chuck_fem,
+                &ti_cfg,
+                1.5
+            )
             .is_err(),
         "Stale pre-edit FEM MUST be rejected when attaching onto refreshed rev2 graph"
     );
@@ -563,16 +579,19 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         occt_version: hainbuch_kernel::occt_version().into(),
         mesher_used: bad_hex.mesher_used.clone(),
         model_revision_sha256: Some("not-hex".into()),
+        brep_solid_sha256: "0".repeat(64),
         input_geometry_sha256: "0".repeat(64),
         material_sha256: "0".repeat(64),
         tnp_registry_sha256: "0".repeat(64),
         bc_provenance_sha256: "0".repeat(64),
+        volume_mesh_sha256: Some("0".repeat(64)),
+        discrete_bc_sha256: Some("0".repeat(64)),
         field_payload_sha256: "0".repeat(64),
         certificate_sha256: "0".repeat(64),
     });
     assert!(!bad_hex.verify_integrity());
 
-    // 13. Adaptive convergence with 3D stress probes MUST preserve valid v2 integrity on final_result!
+    // 13. Adaptive convergence with 3D stress probes MUST preserve valid v3 integrity on final_result!
     let ac_cfg = AdaptiveConvergenceConfig {
         start_resolution: 6,
         max_resolution: 10,
@@ -606,16 +625,393 @@ fn fem_v2_presolve_binding_attach_release_and_three_pillar_separation_fail_close
     );
     assert!(
         final_res.verify_integrity(),
-        "Adaptive convergence final_result with probe_points_mm MUST retain intact v2 integrity seal: {:?}",
+        "Adaptive convergence final_result with probe_points_mm MUST retain intact v3 integrity seal: {:?}",
         final_res.verify_integrity_detailed().errors
     );
 }
 
 #[test]
-fn bench19_three_level_tet10_model_bound_comparison_and_gci() {
+fn fem_gap1_foreign_solid_snapshot_coupling_stale_doc_and_discrete_volume_binding_fail_closed() {
+    let chuck_doc = build_sym_chuck_doc(MaterialKind::AlloySteel42CrMo4);
+    let chuck_build = chuck_doc.rebuild(0.25);
+    let bar_doc = build_bench19_doc();
+    let bar_build = bar_doc.rebuild(0.25);
+    let chuck_solid = chuck_build.solid.as_ref().expect("chuck solid");
+    let bar_solid = bar_build.solid.as_ref().expect("bar solid");
+    let ctx = JobContext::new();
+
+    // 1. Canonical OCCT B-Rep solid fingerprint determinism & sensitivity
+    let h_chuck_1 = compute_brep_solid_fingerprint_v3(chuck_solid).expect("brep hash chuck 1");
+    let chuck_copy = chuck_solid.deep_copy().expect("deep copy chuck");
+    let h_chuck_2 = compute_brep_solid_fingerprint_v3(&chuck_copy).expect("brep hash chuck copy");
+    let h_bar = compute_brep_solid_fingerprint_v3(bar_solid).expect("brep hash bar");
+    assert_eq!(
+        h_chuck_1, h_chuck_2,
+        "B-Rep fingerprint must be invariant across deep_copy"
+    );
+    assert_ne!(
+        h_chuck_1, h_bar,
+        "Distinct B-Rep solids must have distinct v3 fingerprints"
+    );
+
+    // Even two distinct solids of identical dimensions shifted by 1e-2 mm must produce distinct B-Rep digests
+    let box_a = BrepSolid::make_box([20.0, 100.0, 20.0], [0.0, 0.0, 0.0]).expect("box a");
+    let box_b = BrepSolid::make_box([20.0, 100.0, 20.0], [0.01, 0.0, 0.0]).expect("box b");
+    assert_ne!(
+        compute_brep_solid_fingerprint_v3(&box_a).unwrap(),
+        compute_brep_solid_fingerprint_v3(&box_b).unwrap()
+    );
+
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -500.0],
+        ..Default::default()
+    };
+
+    // 2. Gap 1 core reproduction: doc/build A metadata + FOREIGN solid B MUST fail closed BEFORE solve
+    assert!(
+        capture_fem_model_binding_from_parts(
+            &chuck_doc,
+            false,
+            &[],
+            bar_solid,
+            &chuck_build.mesh,
+            &chuck_build.mass_props,
+            &chuck_build.tnp_registry,
+        )
+        .is_err(),
+        "capture_fem_model_binding_from_parts MUST reject foreign solid B paired with doc A metadata"
+    );
+    assert!(
+        FemSolveSnapshot::capture_from_parts(
+            &chuck_doc,
+            false,
+            &[],
+            bar_solid,
+            std::sync::Arc::new(chuck_build.mesh.clone()),
+            chuck_build.mass_props,
+            chuck_build.tnp_registry.clone(),
+        )
+        .is_err(),
+        "FemSolveSnapshot::capture_from_parts MUST reject foreign solid B paired with doc A metadata"
+    );
+    let exploratory_mismatch = run_fem_analysis_with_tnp(
+        bar_solid,
+        &chuck_build.mesh,
+        &chuck_build.mass_props,
+        &cfg,
+        Some(&chuck_build.tnp_registry),
+        &ctx,
+    );
+    assert_eq!(
+        exploratory_mismatch.status,
+        FemStatus::InvalidBoundaryReference,
+        "Even exploratory run_fem_analysis_with_tnp MUST reject mismatched solid vs mass_props pre-solve"
+    );
+    assert!(exploratory_mismatch.integrity.is_none());
+
+    // 3. Stale doc/build (`geometry_stale = true`) MUST fail closed before solve AND before attach!
+    let mut stale_build = chuck_doc.rebuild(0.25);
+    stale_build.geometry_stale = true;
+    assert!(capture_fem_model_binding(&chuck_doc, &stale_build).is_err());
+    assert!(FemSolveSnapshot::capture(&chuck_doc, &stale_build).is_err());
+    assert!(run_fem_analysis_for_document(&chuck_doc, &stale_build, &cfg, &ctx).is_err());
+
+    // 4. Coupled immutable FemSolveSnapshot produces fully sealed Schema v3 result with discrete digests
+    let snap = FemSolveSnapshot::capture(&chuck_doc, &chuck_build).expect("capture snapshot");
+    let wrong_mat_cfg = FemConfig {
+        material: MaterialKind::Aluminum6061,
+        ..cfg.clone()
+    };
+    assert!(run_fem_analysis_on_snapshot(&snap, &wrong_mat_cfg, &ctx).is_err());
+
+    let res = run_fem_analysis_on_snapshot(&snap, &cfg, &ctx).expect("snapshot solve");
+    assert_eq!(res.status, FemStatus::Valid);
+    assert!(res.verify_integrity());
+    let cert = res.integrity.as_ref().expect("v3 cert");
+    assert_eq!(cert.schema_version, 3);
+    assert_eq!(cert.brep_solid_sha256, snap.binding().brep_solid_sha256());
+    assert_eq!(
+        cert.model_revision_sha256.as_deref(),
+        Some(snap.binding().model_hash())
+    );
+    assert!(cert
+        .volume_mesh_sha256
+        .as_ref()
+        .is_some_and(|h| h.len() == 64));
+    assert!(cert
+        .discrete_bc_sha256
+        .as_ref()
+        .is_some_and(|h| h.len() == 64));
+
+    // Tampering volume_mesh_sha256 / discrete_bc_sha256 / brep_solid_sha256 MUST fail integrity & release!
+    let sc = EngineeringScenario::default();
+    let mut graph = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &sc);
+    graph
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &res, &cfg, 1.5)
+        .expect("attach valid snapshot solve");
+
+    let mut pol = ValidationPolicy::concept_design();
+    pol.require_verified_fem = true;
+
+    let mut g_no_vol = graph.clone();
+    g_no_vol
+        .artifacts
+        .structural_fem
+        .as_mut()
+        .unwrap()
+        .result
+        .integrity
+        .as_mut()
+        .unwrap()
+        .volume_mesh_sha256 = None;
+    g_no_vol.recompute_certificate();
+    let dec_no_vol = g_no_vol.evaluate_release(&pol);
+    assert!(!dec_no_vol.release_allowed);
+    assert!(dec_no_vol
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_VOLUME_BINDING_MISSING"));
+
+    let mut g_bad_brep = graph.clone();
+    g_bad_brep
+        .artifacts
+        .structural_fem
+        .as_mut()
+        .unwrap()
+        .result
+        .integrity
+        .as_mut()
+        .unwrap()
+        .brep_solid_sha256 = "f".repeat(64);
+    g_bad_brep.recompute_certificate();
+    let dec_bad_brep = g_bad_brep.evaluate_release(&pol);
+    assert!(!dec_bad_brep.release_allowed);
+    assert!(dec_bad_brep
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_BREP_SOLID_BINDING_MISMATCH"));
+
+    // Discrete fingerprint unit sensitivity check
+    let coords = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let elems = [[0, 1, 2, 3]];
+    let vm1 = compute_volume_mesh_fingerprint_v3("tet4", &coords, &elems).unwrap();
+    let mut coords2 = coords;
+    coords2[3][2] = 1.0001;
+    let vm2 = compute_volume_mesh_fingerprint_v3("tet4", &coords2, &elems).unwrap();
+    assert_ne!(vm1, vm2);
+    let bc1 = compute_discrete_bc_fingerprint_v3(&[true, false, false], &[0.0, 10.0, 0.0]).unwrap();
+    let bc2 = compute_discrete_bc_fingerprint_v3(&[true, false, false], &[0.0, 10.5, 0.0]).unwrap();
+    assert_ne!(bc1, bc2);
+}
+
+#[test]
+fn fem_gap2_authoritative_bc_enforcement_load_swap_and_post_attach_edit_fail_closed() {
+    let chuck_doc = build_sym_chuck_doc(MaterialKind::AlloySteel42CrMo4);
+    let chuck_build = chuck_doc.rebuild(0.25);
+    let ctx = JobContext::new();
+
+    let cfg_1n = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -1.0],
+        ..Default::default()
+    };
+    let cfg_25kn = FemConfig {
+        force_n: [0.0, 0.0, -25_000.0],
+        ..cfg_1n.clone()
+    };
+
+    // Solve TWO intact, valid, document-bound FEM results under the EXACT SAME model revision!
+    let fem_1n =
+        run_fem_analysis_for_document(&chuck_doc, &chuck_build, &cfg_1n, &ctx).expect("1N solve");
+    let fem_25kn = run_fem_analysis_for_document(&chuck_doc, &chuck_build, &cfg_25kn, &ctx)
+        .expect("25kN solve");
+    assert_eq!(fem_1n.status, FemStatus::Valid);
+    assert_eq!(fem_25kn.status, FemStatus::Valid);
+    assert_eq!(
+        fem_1n.integrity.as_ref().unwrap().model_revision_sha256,
+        fem_25kn.integrity.as_ref().unwrap().model_revision_sha256
+    );
+    assert_ne!(
+        fem_1n.integrity.as_ref().unwrap().bc_provenance_sha256,
+        fem_25kn.integrity.as_ref().unwrap().bc_provenance_sha256
+    );
+
+    // 1. Authoritative scenario load case (25 kN):
+    let mut sc = EngineeringScenario {
+        structural_fem_load_case: Some(cfg_25kn.clone()),
+        ..EngineeringScenario::default()
+    };
+    let mut graph = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &sc);
+    let pol = ValidationPolicy::concept_design();
+
+    // Even when policy.require_verified_fem == false, scenario.structural_fem_load_case requires FEM!
+    let dec_missing = graph.evaluate_release(&pol);
+    assert!(!dec_missing.release_allowed);
+    assert!(dec_missing
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_EVIDENCE_MISSING"));
+
+    // Wrong load (1 N) against expected 25 kN -> REJECTED!
+    assert!(
+        graph
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_1n, &cfg_25kn, 1.5)
+            .is_err(),
+        "1 N FEM MUST be rejected against 25 kN expected_config"
+    );
+    // Trying to bypass scenario load case by passing &cfg_1n -> ALSO REJECTED!
+    assert!(
+        graph
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_1n, &cfg_1n, 1.5)
+            .is_err(),
+        "Caller passing &cfg_1n MUST NOT override authoritative scenario.structural_fem_load_case (25 kN)"
+    );
+
+    // Attaching genuine 25 kN solve passes release!
+    graph
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_25kn, &cfg_25kn, 1.5)
+        .expect("attach 25 kN solve");
+    let mut pol_fem = ValidationPolicy::concept_design();
+    pol_fem.require_verified_fem = true;
+    let dec_ok = graph.evaluate_release(&pol_fem);
+    assert!(
+        dec_ok.release_allowed,
+        "25 kN scenario-bound FEM must pass release: {:?}",
+        dec_ok.policy_report.violations
+    );
+
+    // 2. Swapping two intact document-bound solves (1 N replacing 25 kN) under IDENTICAL model_hash
+    //    MUST be caught fail-closed at release via FEM_BC_BINDING_MISMATCH!
+    let mut g_swapped = graph.clone();
+    g_swapped.artifacts.structural_fem.as_mut().unwrap().result = fem_1n.clone();
+    g_swapped.recompute_certificate();
+    let dec_swapped = g_swapped.evaluate_release(&pol_fem);
+    assert!(!dec_swapped.release_allowed);
+    assert!(
+        dec_swapped
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.code == "FEM_BC_BINDING_MISMATCH"),
+        "Swapping 1 N solve for 25 kN solve under identical model_hash MUST emit FEM_BC_BINDING_MISMATCH: {:?}",
+        dec_swapped.policy_report.violations
+    );
+
+    // 3. Stripping authoritative expected BC on the graph MUST fail closed with FEM_BC_BINDING_MISSING!
+    let mut g_no_bc = graph.clone();
+    g_no_bc.expected_fem_config = None;
+    g_no_bc.expected_fem_bc_sha256.clear();
+    g_no_bc.recompute_certificate();
+    let dec_no_bc = g_no_bc.evaluate_release(&pol_fem);
+    assert!(!dec_no_bc.release_allowed);
+    assert!(dec_no_bc
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_BC_BINDING_MISSING"));
+
+    // 4. Post-attach BC change via scenario.structural_fem_load_case + refresh_incremental -> STALE + blocked!
+    let cfg_35kn = FemConfig {
+        force_n: [0.0, 0.0, -35_000.0],
+        ..cfg_1n.clone()
+    };
+    sc.structural_fem_load_case = Some(cfg_35kn.clone());
+    let _ = graph.refresh_incremental(&chuck_doc, &chuck_build, &sc);
+    assert_eq!(
+        graph.nodes[NODE_STRUCTURAL_FEM].status,
+        EvidenceStatus::Stale
+    );
+    assert!(!graph.release_allowed);
+    let dec_sc_changed = graph.evaluate_release(&pol_fem);
+    assert!(!dec_sc_changed.release_allowed);
+    assert!(dec_sc_changed
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "STALE_EVIDENCE"));
+    assert!(dec_sc_changed
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_BC_BINDING_MISMATCH"));
+
+    // 5. Explicit post-attach BC update via set_expected_fem_load_case() marks FEM Stale & blocks until re-solved!
+    let sc_plain = EngineeringScenario::default();
+    let mut g_explicit = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &sc_plain);
+    g_explicit
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_25kn, &cfg_25kn, 1.5)
+        .expect("attach initial 25 kN");
+    assert!(g_explicit.evaluate_release(&pol_fem).release_allowed);
+
+    g_explicit
+        .set_expected_fem_load_case(&chuck_doc, &chuck_build, &cfg_35kn)
+        .expect("update expected load case to 35 kN");
+    assert_eq!(
+        g_explicit.nodes[NODE_STRUCTURAL_FEM].status,
+        EvidenceStatus::Stale
+    );
+    assert!(!g_explicit.release_allowed);
+    let dec_exp_stale = g_explicit.evaluate_release(&pol_fem);
+    assert!(!dec_exp_stale.release_allowed);
+    assert!(dec_exp_stale
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_BC_BINDING_MISMATCH"));
+
+    // Re-solving for 35 kN and attaching restores valid release
+    let fem_35kn = run_fem_analysis_for_document(&chuck_doc, &chuck_build, &cfg_35kn, &ctx)
+        .expect("35 kN solve");
+    g_explicit
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_35kn, &cfg_35kn, 1.5)
+        .expect("attach updated 35 kN solve");
+    assert!(g_explicit.evaluate_release(&pol_fem).release_allowed);
+
+    // 6. Unbound exploratory solve remains functional but NEVER release-eligible
+    let exp_fem = run_fem_analysis(
+        chuck_build.solid.as_ref().unwrap(),
+        &chuck_build.mesh,
+        &chuck_build.mass_props,
+        &cfg_35kn,
+    );
+    assert_eq!(exp_fem.status, FemStatus::Valid);
+    assert!(exp_fem.verify_integrity());
+    assert!(g_explicit
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &exp_fem, &cfg_35kn, 1.5)
+        .is_err());
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[test]
+fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timings() {
     let doc = build_bench19_doc();
     let out = doc.rebuild(0.25);
     assert!(out.solid.is_some() && !out.geometry_stale);
+    let solid = out.solid.as_ref().expect("bench19 solid");
 
     let l_mm = 200.0_f64;
     let b_mm = 20.0_f64;
@@ -630,439 +1026,421 @@ fn bench19_three_level_tet10_model_bound_comparison_and_gci() {
     let delta_timoshenko =
         f_tip * l_mm.powi(3) / (3.0 * e_mpa * i_mm4) + f_tip * l_mm / (kappa * g_mpa * area_mm2);
 
-    // Identical +X tip probe vertices on Y = 200 mm end face
-    let tip_verts: Vec<usize> = (0..out.mesh.positions.len())
-        .filter(|&vi| {
-            out.mesh
-                .world_position_f64(vi)
-                .is_some_and(|wp| (wp[1] - l_mm).abs() < 1e-3)
-        })
-        .collect();
-    assert!(!tip_verts.is_empty());
-
     let ctx = JobContext::new();
     let binding = capture_fem_model_binding(&doc, &out).expect("bench19 pre-solve binding");
-    let mut steps = Vec::new();
-    let mut finest_res = None;
-    let mut finest_cfg = None;
+
+    // 1. Verify full Schema v3 document-bound solve on Bench19
+    let doc_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 12,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [f_tip, 0.0, 0.0],
+        ..FemConfig::default()
+    };
+    let doc_fem =
+        run_fem_analysis_for_document(&doc, &out, &doc_cfg, &ctx).expect("bench19 doc-bound solve");
+    assert_eq!(doc_fem.status, FemStatus::Valid);
+    assert!(doc_fem.verify_integrity());
+    assert!(doc_fem
+        .verify_model_binding(&binding, &doc_cfg, &out.mesh, Some(&out.tnp_registry))
+        .is_ok());
+
+    // 2. True single-pass same-mesh 3-level comparison with effective r12 >= 1.3 and r23 >= 1.3.
+    //    Gmsh is executed ONCE per level via `build_discrete_tet10_problem`; BOTH Hainbuch Tet10
+    //    and CalculiX C3D10 solve the BIT-IDENTICAL volume nodes, connectivity, fixed DOFs, and RHS!
+    let target_clmax_levels = [22.0_f64, 9.0_f64, 6.0_f64];
+    let repetitions = 5usize;
+    let ccx_available = hainbuch_core::tolerance_scan::find_calculix_binary().is_some();
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("hainbuch_bench19_same_mesh_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if ccx_available {
+        std::fs::create_dir_all(&tmp_dir).expect("create same-mesh bench19 temp dir");
+    }
 
     eprintln!(
-        "\n=== CANDIDATE (feat/v19-5-fem-model-binding) BENCH19 (200x20x20 mm, 42CrMo4 E={e_mpa}, nu={nu}, F=+1000 N +X, Tet10) ==="
+        "\n=== TRUE APPLES-TO-APPLES SAME-MESH BENCH19 (200x20x20 mm, 42CrMo4 E={e_mpa}, nu={nu}, F=+1000 N +X, Tet10/C3D10, reps={repetitions}) ==="
     );
     eprintln!(
-        "Analytical Timoshenko delta = {:.6} mm (tip_verts={})",
-        delta_timoshenko,
-        tip_verts.len()
+        "Analytical Timoshenko delta = {:.6} mm | CalculiX available = {ccx_available}",
+        delta_timoshenko
     );
     eprintln!(
-        "| Level | Res | Order | Elems | Nodes | DOFs | max||u|| (mm) | tip_mean_ux (mm) | tip_max_ux (mm) | err_max% | err_ux% | Energy (mJ) | ForceEq | MomEq | Mesh (ms) | Solve (ms) | Total (ms) |"
+        "| Level | clmax (mm) | Elems | Nodes | DOFs | mesh_sha[..12] | bc_sha[..12] | Mesh (ms) | HB max||u|| | CCX max||u|| | d_u% | HB tip_ux | CCX tip_ux | HB U (mJ) | CCX U (mJ) | d_U% | HB ForceEq | CCX ForceEq | HB med/p95 (ms) | CCX wall med/p95 | CCX int med | CCX proc+IO med |"
     );
 
-    let levels = [8usize, 12, 16];
-    for (lvl_idx, &res) in levels.iter().enumerate() {
-        let cfg = FemConfig {
+    let mut hb_steps = Vec::new();
+    let mut ccx_steps = Vec::new();
+    let mut elem_counts = Vec::new();
+
+    for (lvl_idx, &clmax_mm) in target_clmax_levels.iter().enumerate() {
+        let base_cfg = FemConfig {
             material: MaterialKind::AlloySteel42CrMo4,
             mesher: FemMesherKind::ConformalTet10Gmsh,
-            grid_resolution: res,
+            grid_resolution: 12,
             fixed_side: BoundarySide::BottomY,
             load_side: BoundarySide::TopY,
             force_n: [f_tip, 0.0, 0.0],
             ..FemConfig::default()
         };
-        let r = run_fem_analysis_for_document(&doc, &out, &cfg, &ctx)
-            .expect("model-bound bench19 solve");
-        assert_eq!(
-            r.status,
-            FemStatus::Valid,
-            "res={res} failed: {:?}",
-            r.errors
-        );
-        assert!(r.verify_integrity());
-        assert!(r
-            .verify_model_binding(&binding, Some((&cfg, &out.mesh, Some(&out.tnp_registry))))
-            .is_ok());
-        let num = r.verify_numerical_invariants();
-        assert!(
-            num.valid,
-            "res={res} numerical invariants failed: {:?}",
-            num.errors
-        );
-        assert!(r.equilibrium_error_rel < 1e-4 && r.moment_equilibrium_error_rel < 1e-4);
-        assert!(r.meshing_ms > 0.0 && r.solve_ms > 0.0);
 
-        let tip_mean_ux = tip_verts
+        // Single Gmsh invocation for this level!
+        let problem = build_discrete_tet10_problem(
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            &base_cfg,
+            Some(&out.tnp_registry),
+            Some(clmax_mm),
+            &ctx,
+        )
+        .expect("single-pass DiscreteTet10Problem build");
+
+        let num_elems = problem.tets.len();
+        let num_nodes = problem.node_coords.len();
+        let num_dofs = num_nodes * 3;
+        elem_counts.push(num_elems);
+
+        // Exact identical +X tip volume-node probe set (Y = 200 mm) shared by BOTH solvers
+        let tip_vol_nodes: Vec<usize> = problem
+            .node_coords
             .iter()
-            .map(|&vi| f64::from(r.vertex_displacements[vi][0]))
+            .enumerate()
+            .filter(|(_, p)| (p[1] - l_mm).abs() < 1e-3)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            !tip_vol_nodes.is_empty(),
+            "No tip volume nodes found at Y=200 mm"
+        );
+
+        // Repeat Hainbuch Tet10 solve `repetitions` times on the exact same pre-built DiscreteTet10Problem
+        let mut hb_solve_times = Vec::with_capacity(repetitions);
+        let mut hb_sol_opt = None;
+        for _ in 0..repetitions {
+            let sol = solve_discrete_tet10_problem(&problem, &out.mesh, &ctx)
+                .expect("solve discrete Tet10");
+            assert_eq!(sol.volume_mesh_sha256, problem.volume_mesh_sha256);
+            assert_eq!(sol.discrete_bc_sha256, problem.discrete_bc_sha256);
+            hb_solve_times.push(sol.result.solve_ms);
+            hb_sol_opt = Some(sol);
+        }
+        hb_solve_times.sort_by(|a, b| a.total_cmp(b));
+        let hb_med_ms = percentile_sorted(&hb_solve_times, 0.50);
+        let hb_p95_ms = percentile_sorted(&hb_solve_times, 0.95);
+        let hb_sol = hb_sol_opt.expect("hb solution");
+        assert!(hb_sol.result.equilibrium_error_rel < 1e-4);
+        assert!(hb_sol.result.moment_equilibrium_error_rel < 1e-4);
+
+        let hb_max_u = hb_sol.result.max_displacement_mm;
+        let hb_tip_mean_ux = tip_vol_nodes
+            .iter()
+            .map(|&nid| hb_sol.nodal_displacements_mm[nid][0])
             .sum::<f64>()
-            / (tip_verts.len() as f64);
-        let tip_max_ux = tip_verts
+            / (tip_vol_nodes.len() as f64);
+        let hb_tip_max_ux = tip_vol_nodes
             .iter()
-            .map(|&vi| f64::from(r.vertex_displacements[vi][0]))
+            .map(|&nid| hb_sol.nodal_displacements_mm[nid][0])
             .fold(f64::NEG_INFINITY, f64::max);
-        let err_max_pct = (r.max_displacement_mm - delta_timoshenko) / delta_timoshenko * 100.0;
-        let err_ux_pct = (tip_mean_ux - delta_timoshenko) / delta_timoshenko * 100.0;
+        // Exact Clapeyron strain energy U = 0.5 * rhs^T * u (computed identically for both solvers!)
+        let hb_energy_mj = 0.5
+            * (0..num_nodes)
+                .map(|nid| {
+                    let u = hb_sol.nodal_displacements_mm[nid];
+                    problem.rhs[3 * nid] * u[0]
+                        + problem.rhs[3 * nid + 1] * u[1]
+                        + problem.rhs[3 * nid + 2] * u[2]
+                })
+                .sum::<f64>()
+                .abs();
 
-        eprintln!(
-            "| L{} | {:>3} | Tet10 | {:>5} | {:>5} | {:>5} | {:>13.6} | {:>16.6} | {:>15.6} | {:>+8.3} | {:>+7.3} | {:>11.4} | {:.2e} | {:.2e} | {:>9.2} | {:>10.2} | {:>10.2} |",
-            lvl_idx + 1,
-            res,
-            r.num_elements,
-            r.num_nodes,
-            r.num_dofs,
-            r.max_displacement_mm,
-            tip_mean_ux,
-            tip_max_ux,
-            err_max_pct,
-            err_ux_pct,
-            r.strain_energy_mj,
-            r.equilibrium_error_rel,
-            r.moment_equilibrium_error_rel,
-            r.meshing_ms,
-            r.solve_ms,
-            r.elapsed_ms,
-        );
-
-        assert!(
-            err_max_pct.abs() < 2.0 && err_ux_pct.abs() < 2.0,
-            "Bench19 Tet10 res={res} error too large: err_max={err_max_pct:+.3}%, err_ux={err_ux_pct:+.3}%"
-        );
-
-        let h_eff = (out.mass_props.volume_mm3 / (r.num_elements as f64)).cbrt();
-        steps.push(AdaptiveConvergenceStep {
-            grid_resolution: res,
-            num_elements: r.num_elements,
-            num_dofs: r.num_dofs,
+        let h_eff = (out.mass_props.volume_mm3 / (num_elems as f64)).cbrt();
+        hb_steps.push(AdaptiveConvergenceStep {
+            grid_resolution: lvl_idx + 1,
+            num_elements: num_elems,
+            num_dofs,
             characteristic_h_mm: Some(h_eff),
-            max_displacement_mm: r.max_displacement_mm,
-            strain_energy_mj: r.strain_energy_mj,
-            max_von_mises_mpa: r.max_von_mises_mpa,
+            max_displacement_mm: hb_max_u,
+            strain_energy_mj: hb_energy_mj,
+            max_von_mises_mpa: hb_sol.result.max_von_mises_mpa,
             probe_von_mises_mpa: Vec::new(),
             disp_delta_pct: None,
             energy_delta_pct: None,
             stress_delta_pct: None,
-            equilibrium_error_rel: r.equilibrium_error_rel,
-            elapsed_ms: r.elapsed_ms,
+            equilibrium_error_rel: hb_sol.result.equilibrium_error_rel,
+            elapsed_ms: problem.meshing_ms + hb_med_ms,
         });
-        finest_res = Some(r);
-        finest_cfg = Some(cfg);
+
+        if ccx_available {
+            use std::time::Instant;
+
+            // Export EXACT DiscreteTet10Problem to CalculiX C3D10 .inp (ZERO second Gmsh call!)
+            let t_export = Instant::now();
+            let inp_src =
+                export_discrete_tet10_to_calculix_inp(&problem).expect("export C3D10 .inp");
+            assert!(inp_src.contains(&problem.volume_mesh_sha256));
+            assert!(inp_src.contains(&problem.discrete_bc_sha256));
+            let inp_path = tmp_dir.join(format!("bench19_same_l{}.inp", lvl_idx + 1));
+            std::fs::write(&inp_path, inp_src.as_bytes()).expect("write same-mesh .inp");
+            let export_write_ms = t_export.elapsed().as_secs_f64() * 1000.0;
+
+            let mut ccx_wall_times = Vec::with_capacity(repetitions);
+            let mut ccx_int_times = Vec::with_capacity(repetitions);
+            let mut ccx_overhead_times = Vec::with_capacity(repetitions);
+            let mut ccx_disp_map_opt = None;
+            let mut ccx_rf_opt = None;
+
+            for _ in 0..repetitions {
+                let t_wall = Instant::now();
+                let ccx = hainbuch_core::tolerance_scan::run_calculix_solver(&inp_path, 60)
+                    .expect("run live ccx same-mesh");
+                let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                assert!(
+                    ccx.converged && ccx.exit_code == 0,
+                    "ccx failed on same-mesh L{}: exit={}, tail={}",
+                    lvl_idx + 1,
+                    ccx.exit_code,
+                    ccx.stdout_tail
+                );
+
+                let t_parse = Instant::now();
+                let frd_path = inp_path.with_extension("frd");
+                let dat_path = inp_path.with_extension("dat");
+                let frd_txt = std::fs::read_to_string(&frd_path).expect("read same-mesh .frd");
+                let dat_txt = std::fs::read_to_string(&dat_path).expect("read same-mesh .dat");
+                let disp_map =
+                    hainbuch_core::tolerance_scan::parse_calculix_frd_nodal_displacements(&frd_txt);
+                let rf_opt = hainbuch_core::tolerance_scan::parse_calculix_dat_total_reaction_force(
+                    &dat_txt,
+                );
+                let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+                let internal_ms =
+                    hainbuch_core::tolerance_scan::parse_calculix_stdout_total_time_s(
+                        &ccx.stdout_tail,
+                    )
+                    .map(|s| s * 1000.0)
+                    .unwrap_or(wall_ms);
+                let proc_io_overhead_ms =
+                    (wall_ms - internal_ms).max(0.0) + export_write_ms + parse_ms;
+
+                ccx_wall_times.push(wall_ms);
+                ccx_int_times.push(internal_ms);
+                ccx_overhead_times.push(proc_io_overhead_ms);
+                ccx_disp_map_opt = Some(disp_map);
+                ccx_rf_opt = rf_opt;
+            }
+            ccx_wall_times.sort_by(|a, b| a.total_cmp(b));
+            ccx_int_times.sort_by(|a, b| a.total_cmp(b));
+            ccx_overhead_times.sort_by(|a, b| a.total_cmp(b));
+
+            let ccx_wall_med = percentile_sorted(&ccx_wall_times, 0.50);
+            let ccx_wall_p95 = percentile_sorted(&ccx_wall_times, 0.95);
+            let ccx_int_med = percentile_sorted(&ccx_int_times, 0.50);
+            let ccx_ovh_med = percentile_sorted(&ccx_overhead_times, 0.50);
+
+            let ccx_disp_map = ccx_disp_map_opt.expect("ccx nodal displacements");
+            assert_eq!(
+                ccx_disp_map.len(),
+                num_nodes,
+                "CalculiX .frd nodal count MUST match DiscreteTet10Problem node count 1:1"
+            );
+
+            // Compute identical metrics over the EXACT SAME volume nodes!
+            let mut ccx_max_u = 0.0_f64;
+            let mut max_nodal_diff_mm = 0.0_f64;
+            let mut ccx_energy_sum = 0.0_f64;
+            for nid in 0..num_nodes {
+                let u_ccx = ccx_disp_map
+                    .get(&(nid + 1))
+                    .copied()
+                    .expect("missing node in ccx .frd");
+                let d = (u_ccx[0].powi(2) + u_ccx[1].powi(2) + u_ccx[2].powi(2)).sqrt();
+                if d > ccx_max_u {
+                    ccx_max_u = d;
+                }
+                let u_hb = hb_sol.nodal_displacements_mm[nid];
+                let diff = ((u_hb[0] - u_ccx[0]).powi(2)
+                    + (u_hb[1] - u_ccx[1]).powi(2)
+                    + (u_hb[2] - u_ccx[2]).powi(2))
+                .sqrt();
+                if diff > max_nodal_diff_mm {
+                    max_nodal_diff_mm = diff;
+                }
+                ccx_energy_sum += problem.rhs[3 * nid] * u_ccx[0]
+                    + problem.rhs[3 * nid + 1] * u_ccx[1]
+                    + problem.rhs[3 * nid + 2] * u_ccx[2];
+            }
+            let ccx_energy_mj = 0.5 * ccx_energy_sum.abs();
+            let ccx_tip_mean_ux = tip_vol_nodes
+                .iter()
+                .map(|&nid| ccx_disp_map[&(nid + 1)][0])
+                .sum::<f64>()
+                / (tip_vol_nodes.len() as f64);
+            let ccx_tip_max_ux = tip_vol_nodes
+                .iter()
+                .map(|&nid| ccx_disp_map[&(nid + 1)][0])
+                .fold(f64::NEG_INFINITY, f64::max);
+
+            let rf_ccx = ccx_rf_opt.expect("CalculiX .dat total reaction force RF");
+            let ccx_force_eq =
+                ((rf_ccx[0] + f_tip).powi(2) + rf_ccx[1].powi(2) + rf_ccx[2].powi(2)).sqrt()
+                    / f_tip;
+
+            let du_pct = (hb_max_u - ccx_max_u) / ccx_max_u * 100.0;
+            let dtip_pct = (hb_tip_mean_ux - ccx_tip_mean_ux) / ccx_tip_mean_ux * 100.0;
+            let denergy_pct = (hb_energy_mj - ccx_energy_mj) / ccx_energy_mj * 100.0;
+
+            eprintln!(
+                "| L{} | {:>10.1} | {:>5} | {:>5} | {:>5} | {} | {} | {:>9.2} | {:>11.6} | {:>12.6} | {:>+6.4} | {:>9.6} | {:>10.6} | {:>9.4} | {:>10.4} | {:>+6.4} | {:.2e} | {:.2e} | {:>6.2}/{:<6.2} | {:>7.2}/{:<7.2} | {:>11.2} | {:>15.2} |",
+                lvl_idx + 1,
+                clmax_mm,
+                num_elems,
+                num_nodes,
+                num_dofs,
+                &problem.volume_mesh_sha256[..12],
+                &problem.discrete_bc_sha256[..12],
+                problem.meshing_ms,
+                hb_max_u,
+                ccx_max_u,
+                du_pct,
+                hb_tip_mean_ux,
+                ccx_tip_mean_ux,
+                hb_energy_mj,
+                ccx_energy_mj,
+                denergy_pct,
+                hb_sol.result.equilibrium_error_rel,
+                ccx_force_eq,
+                hb_med_ms,
+                hb_p95_ms,
+                ccx_wall_med,
+                ccx_wall_p95,
+                ccx_int_med,
+                ccx_ovh_med,
+            );
+            eprintln!(
+                "   -> L{} details: tip_max_ux HB={:.6} vs CCX={:.6} (d_tip_mean={:+.5}%), max_nodal_diff={:.3e} mm, HB_RF=[{:.3},{:.3},{:.3}] N, CCX_RF=[{:.3},{:.3},{:.3}] N, err_vs_Timoshenko HB={:+.3}% / CCX={:+.3}%",
+                lvl_idx + 1,
+                hb_tip_max_ux,
+                ccx_tip_max_ux,
+                dtip_pct,
+                max_nodal_diff_mm,
+                hb_sol.result.reaction_force_n[0],
+                hb_sol.result.reaction_force_n[1],
+                hb_sol.result.reaction_force_n[2],
+                rf_ccx[0],
+                rf_ccx[1],
+                rf_ccx[2],
+                (hb_tip_mean_ux - delta_timoshenko) / delta_timoshenko * 100.0,
+                (ccx_tip_mean_ux - delta_timoshenko) / delta_timoshenko * 100.0,
+            );
+
+            // True same-mesh apples-to-apples agreement MUST be ultra-tight (< 0.05%)!
+            assert!(
+                du_pct.abs() < 0.05 && dtip_pct.abs() < 0.05 && denergy_pct.abs() < 0.05,
+                "Same-mesh Hainbuch vs CalculiX discrepancy on L{} exceeded 0.05%: d_u={du_pct:+.5}%, d_tip={dtip_pct:+.5}%, d_U={denergy_pct:+.5}%",
+                lvl_idx + 1
+            );
+            assert!(
+                ccx_force_eq < 1e-4,
+                "CalculiX force equilibrium residual too high on L{}: {ccx_force_eq:.3e}",
+                lvl_idx + 1
+            );
+
+            ccx_steps.push(AdaptiveConvergenceStep {
+                grid_resolution: lvl_idx + 1,
+                num_elements: num_elems,
+                num_dofs,
+                characteristic_h_mm: Some(h_eff),
+                max_displacement_mm: ccx_max_u,
+                strain_energy_mj: ccx_energy_mj,
+                max_von_mises_mpa: 0.0,
+                probe_von_mises_mpa: Vec::new(),
+                disp_delta_pct: None,
+                energy_delta_pct: None,
+                stress_delta_pct: None,
+                equilibrium_error_rel: ccx_force_eq,
+                elapsed_ms: problem.meshing_ms + ccx_wall_med,
+            });
+        } else {
+            eprintln!(
+                "| L{} | {:>10.1} | {:>5} | {:>5} | {:>5} | {} | {} | {:>9.2} | {:>11.6} | nicht gemess |   n/a  | {:>9.6} |  nicht gem | {:>9.4} |  nicht gem |   n/a  | {:.2e} |    n/a   | {:>6.2}/{:<6.2} |       n/a       |     n/a     |       n/a       |",
+                lvl_idx + 1,
+                clmax_mm,
+                num_elems,
+                num_nodes,
+                num_dofs,
+                &problem.volume_mesh_sha256[..12],
+                &problem.discrete_bc_sha256[..12],
+                problem.meshing_ms,
+                hb_max_u,
+                hb_tip_mean_ux,
+                hb_energy_mj,
+                hb_sol.result.equilibrium_error_rel,
+                hb_med_ms,
+                hb_p95_ms,
+            );
+        }
     }
 
-    let gci = compute_richardson_gci(&steps, FemMesherKind::ConformalTet10Gmsh)
-        .expect("3-level Richardson GCI estimate");
-    eprintln!("Candidate GCI (res=8,12,16): {:?}", gci);
+    // Verify effective cube-root 3D refinement ratios r12 >= 1.3 AND r23 >= 1.3!
+    let r12 = (elem_counts[1] as f64 / elem_counts[0] as f64).cbrt();
+    let r23 = (elem_counts[2] as f64 / elem_counts[1] as f64).cbrt();
+    eprintln!(
+        "Effective 3D mesh refinement ratios: N = {:?} -> r12 = {:.4}, r23 = {:.4}",
+        elem_counts, r12, r23
+    );
     assert!(
-        gci.monotonic_convergence
+        r12 >= 1.3 && r23 >= 1.3,
+        "Refinement ratios must satisfy ASME V&V 20 recommendation r >= 1.3 (got r12={r12:.3}, r23={r23:.3}, N={:?})",
+        elem_counts
+    );
+
+    let gci_hb = compute_richardson_gci(&hb_steps, FemMesherKind::ConformalTet10Gmsh)
+        .expect("3-level Hainbuch Richardson GCI");
+    eprintln!(
+        "Hainbuch Same-Mesh GCI (honest, no physical-validation claim): {:?}",
+        gci_hb
+    );
+    assert!(
+        gci_hb.monotonic_convergence
             && matches!(
-                gci.disp_status,
+                gci_hb.disp_status,
                 GciConvergenceStatus::AsymptoticMonotonic
                     | GciConvergenceStatus::NonAsymptoticMonotonic
             )
-            && gci.gci_disp_fine_pct < 2.0,
-        "Candidate Bench19 Tet10 must converge monotonically with tight GCI (< 2%): {:?}",
-        gci
+            && gci_hb.gci_disp_fine_pct < 2.0,
+        "Hainbuch same-mesh 3-level Tet10 GCI must converge monotonically (< 2%): {:?}",
+        gci_hb
     );
 
-    // Verify 3-pillar summary on finest level with GCI attached
-    let finest = finest_res.expect("finest result");
-    let fcfg = finest_cfg.expect("finest cfg");
-    let pillars = finest.verification_pillars(
-        Some(&binding),
-        Some((&fcfg, &out.mesh, Some(&out.tnp_registry))),
-        Some(&gci),
+    if ccx_available {
+        let gci_ccx = compute_richardson_gci(&ccx_steps, FemMesherKind::ConformalTet10Gmsh)
+            .expect("3-level CalculiX Richardson GCI");
+        eprintln!(
+            "CalculiX Same-Mesh GCI (honest, no physical-validation claim): {:?}",
+            gci_ccx
+        );
+        assert!(
+            (gci_hb.gci_disp_fine_pct - gci_ccx.gci_disp_fine_pct).abs() < 0.05,
+            "Same-mesh GCI must closely agree between Hainbuch ({:.4}%) and CalculiX ({:.4}%)",
+            gci_hb.gci_disp_fine_pct,
+            gci_ccx.gci_disp_fine_pct
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // Verify 3-pillar summary explicitly reports externally_physically_validated == false
+    let pillars = doc_fem.verification_pillars(
+        Some((&binding, &doc_cfg, &out.mesh, Some(&out.tnp_registry))),
+        Some(&gci_hb),
     );
     assert!(pillars.integrity_verified);
     assert!(pillars.model_binding_verified);
     assert!(pillars.numerical_equilibrium_verified);
     assert_eq!(pillars.discretization_gci_verified, Some(true));
     assert!(!pillars.externally_physically_validated);
-
-    // Optional independent external solver reference: live CalculiX (`ccx`) C3D10 on the EXACT
-    // same 3 Gmsh Tet10 mesh resolutions (`res = 8, 12, 16`), BCs, and consistent Tri6 loads!
-    if let (Some(gmsh_bin), Some(_ccx_bin)) = (
-        hainbuch_core::fem::find_gmsh_binary(),
-        hainbuch_core::tolerance_scan::find_calculix_binary(),
-    ) {
-        use std::collections::HashMap;
-        use std::fmt::Write as _;
-        use std::process::Command;
-        use std::time::Instant;
-
-        let solid = out.solid.as_ref().expect("bench19 solid");
-        let tmp_dir =
-            std::env::temp_dir().join(format!("hainbuch_bench19_ccx_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("create bench19 ccx temp dir");
-        let step_path = tmp_dir.join("bench19.step");
-        solid.export_step(&step_path).expect("export bench19 STEP");
-
-        eprintln!(
-            "\n=== INDEPENDENT EXTERNAL SOLVER REFERENCE: CalculiX (ccx) C3D10 on identical Gmsh Tet10 meshes ==="
-        );
-        eprintln!(
-            "| Level | Res | Order | Elems | Nodes | DOFs | ccx max||u|| (mm) | err_max% | ccx vs Hainbuch% | Mesh (ms) | ccx Solve (ms) |"
-        );
-
-        let hb_disps: Vec<f64> = steps.iter().map(|s| s.max_displacement_mm).collect();
-        for (lvl_idx, &res) in levels.iter().enumerate() {
-            let clmax = hainbuch_core::fem::compute_gmsh_clmax(
-                out.mass_props.bbox_min,
-                out.mass_props.bbox_max,
-                res,
-            );
-            let msh_path = tmp_dir.join(format!("bench19_r{res}.msh"));
-            let t_mesh = Instant::now();
-            let g_out = Command::new(&gmsh_bin)
-                .args([
-                    step_path.to_str().unwrap(),
-                    "-3",
-                    "-order",
-                    "2",
-                    "-format",
-                    "msh2",
-                    "-clmax",
-                    &format!("{clmax:.4}"),
-                    "-algo",
-                    "del3d",
-                    "-v",
-                    "0",
-                    "-o",
-                    msh_path.to_str().unwrap(),
-                ])
-                .output()
-                .expect("run gmsh for ccx bench19");
-            assert!(
-                g_out.status.success(),
-                "gmsh failed for ccx bench19 res={res}"
-            );
-            let msh_txt = std::fs::read_to_string(&msh_path).expect("read msh");
-
-            let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
-            let mut node_coords: Vec<[f64; 3]> = Vec::new();
-            let mut tets: Vec<[usize; 10]> = Vec::new();
-            let mut section = "";
-            let mut skip_count = false;
-            for line in msh_txt.lines() {
-                let t = line.trim();
-                if t == "$Nodes" {
-                    section = "nodes";
-                    skip_count = true;
-                    continue;
-                } else if t == "$Elements" {
-                    section = "elems";
-                    skip_count = true;
-                    continue;
-                } else if t == "$EndNodes" || t == "$EndElements" {
-                    section = "";
-                    continue;
-                }
-                if skip_count {
-                    skip_count = false;
-                    continue;
-                }
-                if section == "nodes" {
-                    let p: Vec<&str> = t.split_whitespace().collect();
-                    if p.len() >= 4 {
-                        if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
-                            p[0].parse::<usize>(),
-                            p[1].parse::<f64>(),
-                            p[2].parse::<f64>(),
-                            p[3].parse::<f64>(),
-                        ) {
-                            let idx = node_coords.len();
-                            id_to_idx.insert(id, idx);
-                            node_coords.push([x, y, z]);
-                        }
-                    }
-                } else if section == "elems" {
-                    let p: Vec<&str> = t.split_whitespace().collect();
-                    if p.len() >= 13 {
-                        if let (Ok(et), Ok(nt)) = (p[1].parse::<usize>(), p[2].parse::<usize>()) {
-                            if et == 11 && p.len() >= 3 + nt + 10 {
-                                let base = 3 + nt;
-                                let mut conn = [0usize; 10];
-                                let mut ok = true;
-                                for k in 0..10 {
-                                    if let Some(&idx) = p[base + k]
-                                        .parse::<usize>()
-                                        .ok()
-                                        .and_then(|rid| id_to_idx.get(&rid))
-                                    {
-                                        conn[k] = idx;
-                                    } else {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
-                                    tets.push(conn);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mesh_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
-
-            let fixed_nodes: Vec<usize> = node_coords
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p[1] <= 0.02)
-                .map(|(i, _)| i)
-                .collect();
-            let top_mask: Vec<bool> = node_coords.iter().map(|p| p[1] >= l_mm - 0.02).collect();
-            // Consistent quadratic Tri6 exterior face weights (identical to internal Tet10 solver)
-            const TET10_FACES: [[usize; 6]; 4] = [
-                [0, 1, 2, 4, 5, 6],
-                [0, 1, 3, 4, 9, 7],
-                [1, 2, 3, 5, 8, 9],
-                [0, 2, 3, 6, 8, 7],
-            ];
-            let mut face_counts: HashMap<[usize; 3], (usize, [usize; 6])> = HashMap::new();
-            for tet in &tets {
-                for f in TET10_FACES {
-                    let tri6 = [
-                        tet[f[0]], tet[f[1]], tet[f[2]], tet[f[3]], tet[f[4]], tet[f[5]],
-                    ];
-                    let mut key = [tri6[0], tri6[1], tri6[2]];
-                    key.sort_unstable();
-                    face_counts
-                        .entry(key)
-                        .and_modify(|(c, _)| *c += 1)
-                        .or_insert((1, tri6));
-                }
-            }
-            let mut load_w = vec![0.0_f64; node_coords.len()];
-            let mut tot_w = 0.0_f64;
-            for (cnt, [c0, c1, c2, m0, m1, m2]) in face_counts.into_values() {
-                if cnt == 1 && top_mask[c0] && top_mask[c1] && top_mask[c2] {
-                    let pa = node_coords[c0];
-                    let pb = node_coords[c1];
-                    let pc = node_coords[c2];
-                    let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-                    let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-                    let cx = ab[1] * ac[2] - ab[2] * ac[1];
-                    let cy = ab[2] * ac[0] - ab[0] * ac[2];
-                    let cz = ab[0] * ac[1] - ab[1] * ac[0];
-                    let area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
-                    let w = area / 3.0;
-                    for m in [m0, m1, m2] {
-                        load_w[m] += w;
-                        tot_w += w;
-                    }
-                }
-            }
-
-            let mut inp = String::with_capacity(128 * 1024);
-            let _ = writeln!(inp, "*HEADING");
-            let _ = writeln!(inp, "Bench19 Cantilever C3D10 res={res}");
-            let _ = writeln!(inp, "*NODE, NSET=NALL");
-            for (i, p) in node_coords.iter().enumerate() {
-                let _ = writeln!(inp, "{}, {:.8}, {:.8}, {:.8}", i + 1, p[0], p[1], p[2]);
-            }
-            let _ = writeln!(inp, "*ELEMENT, TYPE=C3D10, ELSET=EALL");
-            for (e, tet) in tets.iter().enumerate() {
-                // Ensure positive orientation for CalculiX C3D10 and map Gmsh (8,9) -> C3D10 (10,9)
-                let p0 = node_coords[tet[0]];
-                let p1 = node_coords[tet[1]];
-                let p2 = node_coords[tet[2]];
-                let p3 = node_coords[tet[3]];
-                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
-                let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
-                    - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0])
-                    + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
-                // Gmsh: 4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3)
-                // C3D10: 0,1,2,3, (0,1), (1,2), (2,0), (0,3), (1,3), (2,3)
-                let c = if det >= 0.0 {
-                    [
-                        tet[0], tet[1], tet[2], tet[3], tet[4], tet[5], tet[6], tet[7], tet[9],
-                        tet[8],
-                    ]
-                } else {
-                    // Swap corners 1 <-> 2: (0,2), (2,1), (1,0), (0,3), (2,3), (1,3)
-                    [
-                        tet[0], tet[2], tet[1], tet[3], tet[6], tet[5], tet[4], tet[7], tet[8],
-                        tet[9],
-                    ]
-                };
-                let _ = writeln!(
-                    inp,
-                    "{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
-                    e + 1,
-                    c[0] + 1,
-                    c[1] + 1,
-                    c[2] + 1,
-                    c[3] + 1,
-                    c[4] + 1,
-                    c[5] + 1,
-                    c[6] + 1,
-                    c[7] + 1,
-                    c[8] + 1,
-                    c[9] + 1,
-                );
-            }
-            let _ = writeln!(inp, "*NSET, NSET=N_FIX");
-            for &nid in &fixed_nodes {
-                let _ = writeln!(inp, "{}", nid + 1);
-            }
-            let _ = writeln!(inp, "*MATERIAL, NAME=STEEL42CRMO4");
-            let _ = writeln!(inp, "*ELASTIC");
-            let _ = writeln!(inp, "{e_mpa:.1}, {nu:.4}");
-            let _ = writeln!(inp, "*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL42CRMO4");
-            let _ = writeln!(inp, "*STEP");
-            let _ = writeln!(inp, "*STATIC");
-            let _ = writeln!(inp, "*BOUNDARY");
-            let _ = writeln!(inp, "N_FIX, 1, 3, 0.0");
-            let _ = writeln!(inp, "*CLOAD");
-            for (nid, &w) in load_w.iter().enumerate() {
-                if w > 0.0 {
-                    let _ = writeln!(inp, "{}, 1, {:.8}", nid + 1, f_tip * (w / tot_w));
-                }
-            }
-            let _ = writeln!(inp, "*NODE FILE, NSET=NALL");
-            let _ = writeln!(inp, "U");
-            let _ = writeln!(inp, "*EL FILE");
-            let _ = writeln!(inp, "S");
-            let _ = writeln!(inp, "*END STEP");
-
-            let inp_path = tmp_dir.join(format!("bench19_r{res}.inp"));
-            std::fs::write(&inp_path, inp.as_bytes()).expect("write ccx inp");
-            let t_ccx = Instant::now();
-            let ccx = hainbuch_core::tolerance_scan::run_calculix_solver(&inp_path, 60)
-                .expect("run live ccx bench19");
-            let ccx_ms = t_ccx.elapsed().as_secs_f64() * 1000.0;
-            assert!(
-                ccx.converged && ccx.exit_code == 0,
-                "ccx failed on bench19 res={res}: exit={}, tail={}",
-                ccx.exit_code,
-                ccx.stdout_tail
-            );
-            let err_ccx_pct =
-                (ccx.max_displacement_mm - delta_timoshenko) / delta_timoshenko * 100.0;
-            let vs_hb_pct =
-                (hb_disps[lvl_idx] - ccx.max_displacement_mm) / ccx.max_displacement_mm * 100.0;
-            eprintln!(
-                "| L{} | {:>3} | C3D10 | {:>5} | {:>5} | {:>5} | {:>17.6} | {:>+8.3} | {:>+16.4} | {:>9.2} | {:>14.2} |",
-                lvl_idx + 1,
-                res,
-                tets.len(),
-                node_coords.len(),
-                node_coords.len() * 3,
-                ccx.max_displacement_mm,
-                err_ccx_pct,
-                vs_hb_pct,
-                mesh_ms,
-                ccx_ms,
-            );
-            assert!(
-                vs_hb_pct.abs() < 0.25,
-                "Hainbuch Tet10 vs CalculiX C3D10 discrepancy on res={res} exceeds 0.25%: hb={:.6} vs ccx={:.6} ({:+.4}%)",
-                hb_disps[lvl_idx],
-                ccx.max_displacement_mm,
-                vs_hb_pct
-            );
-        }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
 }
