@@ -533,6 +533,68 @@ impl EvalState {
         }
     }
 
+    fn format_tnp_face_key_label(&self, feat_id: FeatureId, idx: usize) -> String {
+        self.tnp_face_refs
+            .get(&feat_id)
+            .and_then(|keys| keys.get(idx))
+            .map(|k| format!(" [TNP {k}]"))
+            .unwrap_or_default()
+    }
+
+    fn format_tnp_edge_key_label(&self, feat_id: FeatureId, idx: usize) -> String {
+        self.tnp_edge_refs
+            .get(&feat_id)
+            .and_then(|keys| keys.get(idx))
+            .map(|k| format!(" [TNP {k}]"))
+            .unwrap_or_default()
+    }
+
+    /// Resolves a TNP edge key with optional TNP 3.0 dimensionless geometric fingerprint
+    /// tie-breaking when `ExactOne` encounters an asymmetric `AmbiguousSplit`.
+    /// Strictly fail-closed on `Missing` keys and symmetric splits.
+    fn resolve_tnp_edge_with_hint(
+        &mut self,
+        key: &crate::tnp::TnpEdgeKey,
+        sig: Option<&EdgeSignature>,
+        policy: crate::tnp::TnpResolutionPolicy,
+    ) -> crate::tnp::TnpResolutionOutcome {
+        let base = self.tnp_registry.resolve_edge_with_policy(key, policy);
+        if !matches!(base, crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_))
+            || policy != crate::tnp::TnpResolutionPolicy::ExactOne
+        {
+            return base;
+        }
+        let Some(s) = sig else {
+            return base;
+        };
+        let (Some(curve_kind), Some(tangent), Some(bmin), Some(bmax)) =
+            (s.curve_type, s.tangent, s.bbox_min, s.bbox_max)
+        else {
+            return base;
+        };
+        self.ensure_tnp_fingerprints();
+        let hint = crate::tnp::TnpEdgeFingerprint {
+            curve_kind,
+            length_mm: s.length_mm,
+            midpoint_mm: [
+                f64::from(s.midpoint[0]),
+                f64::from(s.midpoint[1]),
+                f64::from(s.midpoint[2]),
+            ],
+            tangent: [
+                f64::from(tangent[0]),
+                f64::from(tangent[1]),
+                f64::from(tangent[2]),
+            ],
+            bbox_min_mm: [f64::from(bmin[0]), f64::from(bmin[1]), f64::from(bmin[2])],
+            bbox_max_mm: [f64::from(bmax[0]), f64::from(bmax[1]), f64::from(bmax[2])],
+            is_circular: s.is_circular,
+            radius_mm: s.radius_mm,
+        };
+        self.tnp_registry
+            .resolve_edge_with_fingerprint_hint(key, &hint, policy)
+    }
+
     fn resolve_faces_for_feature(
         &mut self,
         feat_id: FeatureId,
@@ -541,17 +603,17 @@ impl EvalState {
     ) -> Resolution {
         if let Some(keys) = self.tnp_face_refs.get(&feat_id).cloned() {
             if !keys.is_empty() {
-                let policy = if keys.len() == 1 && raw_ids.len() == 1 {
-                    crate::tnp::TnpResolutionPolicy::ExactOne
-                } else {
-                    crate::tnp::TnpResolutionPolicy::AllDescendants
-                };
+                // Fail-closed TNP resolution: when persistent TNP keys are bound on this feature,
+                // ALWAYS resolve strictly via TNP (ExactOne per key with optional TNP 3.0
+                // fingerprint tie-breaking on asymmetric splits) and NEVER silently fall back to
+                // geometric FaceSignature matching or raw numeric face IDs on Missing/Ambiguous!
+                let policy = crate::tnp::TnpResolutionPolicy::ExactOne;
                 let mut ids = Vec::new();
                 let mut ambiguous = Vec::new();
                 let mut missing = Vec::new();
                 for (idx, k) in keys.iter().enumerate() {
                     match self.resolve_tnp_face_with_hint(k, sigs.get(idx), policy) {
-                        crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
+                        crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
                             for h in hits {
                                 if !ids.contains(&h) {
                                     ids.push(h);
@@ -561,24 +623,21 @@ impl EvalState {
                         crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
                             ambiguous.push(idx);
                         }
-                        crate::tnp::TnpResolutionOutcome::Missing => {
+                        crate::tnp::TnpResolutionOutcome::Missing
+                        | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
                             missing.push(idx);
                         }
                     }
                 }
-                if !ambiguous.is_empty()
-                    || (!ids.is_empty() && missing.is_empty())
-                    || sigs.is_empty()
-                {
-                    return Resolution {
-                        ids,
-                        uncertain: Vec::new(),
-                        ambiguous,
-                        missing,
-                    };
-                }
+                return Resolution {
+                    ids,
+                    uncertain: Vec::new(),
+                    ambiguous,
+                    missing,
+                };
             }
         }
+        // Genuine legacy path (no persistent TNP face keys bound on this feature):
         let Some(mesh) = self.get_or_build_resolve_mesh() else {
             return Resolution {
                 ids: Vec::new(),
@@ -655,19 +714,21 @@ impl EvalState {
             .and_then(|v| v.first())
             .cloned();
         if let Some(k) = key_opt {
+            // Strict fail-closed TNP invariant: when a persistent TNP key is bound, NEVER fall
+            // back to geometric FaceSignature matching or raw numeric face IDs on Missing/Ambiguous!
             let outcome = self.resolve_tnp_face_with_hint(
                 &k,
                 sigs.first(),
                 crate::tnp::TnpResolutionPolicy::ExactOne,
             );
-            match outcome {
+            return match outcome {
                 crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
                     let frame = self
                         .current_solid
                         .as_ref()
                         .and_then(|s| s.planar_face_frame(hits[0]))
                         .ok_or(DiagCode::MissingReference)?;
-                    return Ok((frame, Vec::new()));
+                    Ok((frame, Vec::new()))
                 }
                 crate::tnp::TnpResolutionOutcome::AmbiguousSplit(candidates) => {
                     if let Some(solid) = self.current_solid.as_ref() {
@@ -675,14 +736,13 @@ impl EvalState {
                             return Ok((frame, Vec::new()));
                         }
                     }
-                    return Err(DiagCode::AmbiguousReference);
+                    Err(DiagCode::AmbiguousReference)
                 }
-                crate::tnp::TnpResolutionOutcome::Missing if sigs.is_empty() => {
-                    return Err(DiagCode::MissingReference);
-                }
-                _ => {}
-            }
+                crate::tnp::TnpResolutionOutcome::Missing
+                | crate::tnp::TnpResolutionOutcome::Resolved(_) => Err(DiagCode::MissingReference),
+            };
         }
+        // Genuine legacy path (no persistent TNP face key bound on this feature):
         let mesh = self
             .get_or_build_resolve_mesh()
             .ok_or(DiagCode::MissingReference)?;
@@ -711,17 +771,21 @@ impl EvalState {
         raw_ids: &[u32],
         sigs: &[EdgeSignature],
     ) -> Resolution {
-        if let Some(keys) = self.tnp_edge_refs.get(&feat_id) {
+        if let Some(keys) = self.tnp_edge_refs.get(&feat_id).cloned() {
             if !keys.is_empty() {
+                // Fail-closed TNP resolution: when persistent TNP edge keys are bound on this
+                // feature, NEVER silently fall back to geometric EdgeSignature matching or raw
+                // numeric edge IDs on Missing/Ambiguous!
                 let mut ids = Vec::new();
                 let mut ambiguous = Vec::new();
                 let mut missing = Vec::new();
                 for (idx, k) in keys.iter().enumerate() {
-                    match self
-                        .tnp_registry
-                        .resolve_edge_with_policy(k, crate::tnp::TnpResolutionPolicy::ExactOne)
-                    {
-                        crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
+                    match self.resolve_tnp_edge_with_hint(
+                        k,
+                        sigs.get(idx),
+                        crate::tnp::TnpResolutionPolicy::ExactOne,
+                    ) {
+                        crate::tnp::TnpResolutionOutcome::Resolved(hits) if !hits.is_empty() => {
                             for h in hits {
                                 if !ids.contains(&h) {
                                     ids.push(h);
@@ -731,24 +795,21 @@ impl EvalState {
                         crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
                             ambiguous.push(idx);
                         }
-                        crate::tnp::TnpResolutionOutcome::Missing => {
+                        crate::tnp::TnpResolutionOutcome::Missing
+                        | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
                             missing.push(idx);
                         }
                     }
                 }
-                if !ambiguous.is_empty()
-                    || (!ids.is_empty() && missing.is_empty())
-                    || sigs.is_empty()
-                {
-                    return Resolution {
-                        ids,
-                        uncertain: Vec::new(),
-                        ambiguous,
-                        missing,
-                    };
-                }
+                return Resolution {
+                    ids,
+                    uncertain: Vec::new(),
+                    ambiguous,
+                    missing,
+                };
             }
         }
+        // Genuine legacy path (no persistent TNP edge keys bound on this feature):
         let Some(mesh) = self.get_or_build_resolve_mesh() else {
             return Resolution {
                 ids: Vec::new(),
@@ -2089,18 +2150,22 @@ impl EvalState {
                         let res =
                             self.resolve_edges_for_feature(feat.id, edge_ids, edge_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
+                            let key_lbl = self.format_tnp_edge_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                format!("Kantenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                                format!(
+                                    "Kantenreferenz #{idx}{key_lbl} mehrdeutig – bitte neu auswählen"
+                                ),
                             ));
                             return;
                         }
                         if let Some(&idx) = res.missing.first() {
+                            let key_lbl = self.format_tnp_edge_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                format!("Kantenreferenz #{idx} nicht mehr gefunden"),
+                                format!("Kantenreferenz #{idx}{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -2231,18 +2296,22 @@ impl EvalState {
                         let res =
                             self.resolve_edges_for_feature(feat.id, edge_ids, edge_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
+                            let key_lbl = self.format_tnp_edge_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                format!("Kantenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                                format!(
+                                    "Kantenreferenz #{idx}{key_lbl} mehrdeutig – bitte neu auswählen"
+                                ),
                             ));
                             return;
                         }
                         if let Some(&idx) = res.missing.first() {
+                            let key_lbl = self.format_tnp_edge_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                format!("Kantenreferenz #{idx} nicht mehr gefunden"),
+                                format!("Kantenreferenz #{idx}{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -2369,17 +2438,19 @@ impl EvalState {
                             return;
                         };
                         let rem_keys = &tnp_keys[..remove_face_ids.len()];
-                        let policy = if rem_keys.len() == 1 && remove_face_ids.len() == 1 {
-                            crate::tnp::TnpResolutionPolicy::ExactOne
-                        } else {
-                            crate::tnp::TnpResolutionPolicy::AllDescendants
-                        };
+                        let policy = crate::tnp::TnpResolutionPolicy::ExactOne;
                         let mut ids = Vec::new();
-                        let mut missing_idx = None;
-                        let mut ambig_idx = None;
+                        let mut missing_hit: Option<(usize, &crate::tnp::TnpFaceKey)> = None;
+                        let mut ambig_hit: Option<(usize, &crate::tnp::TnpFaceKey)> = None;
                         for (idx, k) in rem_keys.iter().enumerate() {
-                            match self.tnp_registry.resolve_face_with_policy(k, policy) {
-                                crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
+                            match self.resolve_tnp_face_with_hint(
+                                k,
+                                face_signatures.get(idx),
+                                policy,
+                            ) {
+                                crate::tnp::TnpResolutionOutcome::Resolved(hits)
+                                    if !hits.is_empty() =>
+                                {
                                     for h in hits {
                                         if !ids.contains(&h) {
                                             ids.push(h);
@@ -2387,28 +2458,31 @@ impl EvalState {
                                     }
                                 }
                                 crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
-                                    ambig_idx = Some(idx);
+                                    ambig_hit = Some((idx, k));
                                     break;
                                 }
-                                crate::tnp::TnpResolutionOutcome::Missing => {
-                                    missing_idx = Some(idx);
+                                crate::tnp::TnpResolutionOutcome::Missing
+                                | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                                    missing_hit = Some((idx, k));
                                     break;
                                 }
                             }
                         }
-                        if let Some(idx) = ambig_idx {
+                        if let Some((idx, k)) = ambig_hit {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                format!("Flächenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                                format!(
+                                    "Flächenreferenz #{idx} [TNP {k}] mehrdeutig – bitte neu auswählen"
+                                ),
                             ));
                             return;
                         }
-                        if let Some(idx) = missing_idx {
+                        if let Some((idx, k)) = missing_hit {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                format!("Flächenreferenz #{idx} nicht mehr gefunden"),
+                                format!("Flächenreferenz #{idx} [TNP {k}] nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -2426,18 +2500,22 @@ impl EvalState {
                         let res =
                             self.resolve_faces_for_feature(feat.id, remove_face_ids, rem_sigs);
                         if let Some(&idx) = res.ambiguous.first() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                format!("Flächenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                                format!(
+                                    "Flächenreferenz #{idx}{key_lbl} mehrdeutig – bitte neu auswählen"
+                                ),
                             ));
                             return;
                         }
                         if let Some(&idx) = res.missing.first() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                format!("Flächenreferenz #{idx} nicht mehr gefunden"),
+                                format!("Flächenreferenz #{idx}{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -2460,49 +2538,163 @@ impl EvalState {
                         };
                         let ov_keys = &tnp_keys[remove_face_ids.len()..];
                         let mut out_ov = Vec::with_capacity(face_thickness_overrides.len());
-                        for (k, &(raw_fid, ov_t)) in
-                            ov_keys.iter().zip(face_thickness_overrides.iter())
+                        let mut used_ov_fids: HashSet<u32> =
+                            HashSet::with_capacity(face_thickness_overrides.len());
+                        for (ov_idx, (k, &(_raw_fid, ov_t))) in ov_keys
+                            .iter()
+                            .zip(face_thickness_overrides.iter())
+                            .enumerate()
                         {
+                            // Fail-closed TNP override resolution: NEVER fall back to stale raw_fid
+                            // on Missing or AmbiguousSplit! Any deleted or split override face MUST
+                            // block the shell with an explicit diagnostic naming the TNP key.
                             match self.tnp_registry.resolve_face_with_policy(
                                 k,
-                                crate::tnp::TnpResolutionPolicy::AllDescendants,
+                                crate::tnp::TnpResolutionPolicy::ExactOne,
                             ) {
                                 crate::tnp::TnpResolutionOutcome::Resolved(hits)
-                                    if !hits.is_empty() =>
+                                    if hits.len() == 1 =>
                                 {
-                                    for h in hits {
-                                        if !target_ids.contains(&h)
-                                            && !out_ov.iter().any(|&(ef, _)| ef == h)
-                                        {
-                                            out_ov.push((h, ov_t));
-                                        }
+                                    let h = hits[0];
+                                    if !used_ov_fids.insert(h) {
+                                        self.diagnostics.push(FeatureDiagnostic::error(
+                                            feat.id,
+                                            DiagCode::AmbiguousReference,
+                                            format!(
+                                                "Shell-Wandstärken-Override #{ov_idx} [TNP {k}] kollidiert mit bereits zugewiesener Fläche #{h} – bitte neu auswählen"
+                                            ),
+                                        ));
+                                        return;
+                                    }
+                                    if !target_ids.contains(&h) {
+                                        out_ov.push((h, ov_t));
                                     }
                                 }
-                                _ => {
-                                    if !target_ids.contains(&raw_fid) {
-                                        out_ov.push((raw_fid, ov_t));
-                                    }
+                                crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
+                                    self.diagnostics.push(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::AmbiguousReference,
+                                        format!(
+                                            "Shell-Wandstärken-Override #{ov_idx} [TNP {k}] mehrdeutig aufgespalten – bitte Fläche neu auswählen"
+                                        ),
+                                    ));
+                                    return;
+                                }
+                                crate::tnp::TnpResolutionOutcome::Missing
+                                | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                                    self.diagnostics.push(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::MissingReference,
+                                        format!(
+                                            "Shell-Wandstärken-Override #{ov_idx} [TNP {k}] nicht mehr gefunden"
+                                        ),
+                                    ));
+                                    return;
                                 }
                             }
                         }
                         out_ov
+                    } else if has_tnp
+                        && tnp_keys_opt
+                            .as_ref()
+                            .is_some_and(|k| k.len() != remove_face_ids.len())
+                    {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            "Unvollständige TNP-Bindung für Shell-Wandstärken-Overrides – bitte Flächen neu auswählen",
+                        ));
+                        return;
                     } else if face_signatures.len()
                         == remove_face_ids.len() + face_thickness_overrides.len()
                     {
+                        // Genuine legacy signature path (no TNP override keys): resolve EVERY
+                        // override individually and fail closed on missing/ambiguous/collision so
+                        // thicknesses can NEVER shift off-by-one onto an unrelated face!
                         let ov_sigs = &face_signatures[remove_face_ids.len()..];
-                        let raw_ov_ids: Vec<u32> =
-                            face_thickness_overrides.iter().map(|&(id, _)| id).collect();
-                        let mesh_opt = self.get_or_build_resolve_mesh();
-                        if let Some(m) = mesh_opt {
-                            let res = resolve_faces(m, &raw_ov_ids, ov_sigs);
-                            res.ids
-                                .into_iter()
-                                .zip(face_thickness_overrides.iter())
-                                .map(|(rid, &(_, t))| (rid, t))
-                                .collect()
-                        } else {
-                            face_thickness_overrides.clone()
+                        if self.get_or_build_resolve_mesh().is_none() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Shell-Wandstärken-Overrides konnten ohne B-Rep-Netz nicht aufgelöst werden",
+                            ));
+                            return;
                         }
+                        let mut out_ov = Vec::with_capacity(face_thickness_overrides.len());
+                        let mut used_ov_fids: HashSet<u32> =
+                            HashSet::with_capacity(face_thickness_overrides.len());
+                        let mut pending_uncertain: Vec<(usize, f64)> = Vec::new();
+                        for (ov_idx, (&(raw_fid, ov_t), sig)) in face_thickness_overrides
+                            .iter()
+                            .zip(ov_sigs.iter())
+                            .enumerate()
+                        {
+                            let Some(m) = self.cached_mesh.as_ref() else {
+                                return;
+                            };
+                            let rid = if sig.is_cleared() {
+                                if raw_fid == 0 || !m.faces.iter().any(|f| f.id == raw_fid) {
+                                    self.diagnostics.push(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::MissingReference,
+                                        format!(
+                                            "Shell-Wandstärken-Override #{ov_idx} (Fläche #{raw_fid}) nicht mehr gefunden"
+                                        ),
+                                    ));
+                                    return;
+                                }
+                                raw_fid
+                            } else {
+                                let res = resolve_faces(m, &[raw_fid], std::slice::from_ref(sig));
+                                if !res.ambiguous.is_empty() {
+                                    self.diagnostics.push(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::AmbiguousReference,
+                                        format!(
+                                            "Shell-Wandstärken-Override #{ov_idx} mehrdeutig – bitte neu auswählen"
+                                        ),
+                                    ));
+                                    return;
+                                }
+                                if !res.missing.is_empty() || res.ids.is_empty() {
+                                    self.diagnostics.push(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::MissingReference,
+                                        format!(
+                                            "Shell-Wandstärken-Override #{ov_idx} nicht mehr gefunden"
+                                        ),
+                                    ));
+                                    return;
+                                }
+                                for (_, diff) in res.uncertain {
+                                    pending_uncertain.push((ov_idx, diff));
+                                }
+                                res.ids[0]
+                            };
+                            if !used_ov_fids.insert(rid) {
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::AmbiguousReference,
+                                    format!(
+                                        "Shell-Wandstärken-Override #{ov_idx} kollidiert auf Fläche #{rid} – bitte neu auswählen"
+                                    ),
+                                ));
+                                return;
+                            }
+                            if !target_ids.contains(&rid) {
+                                out_ov.push((rid, ov_t));
+                            }
+                        }
+                        for (ov_idx, diff) in pending_uncertain {
+                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::ReferenceUncertain,
+                                format!(
+                                    "Shell-Wandstärken-Override #{ov_idx} unsicher (Abweichung {diff:.1})"
+                                ),
+                            ));
+                        }
+                        out_ov
                     } else {
                         face_thickness_overrides.clone()
                     };
@@ -2557,7 +2749,7 @@ impl EvalState {
                                 || !q.volume_after_mm3.is_finite()
                                 || q.volume_after_mm3 <= 0.0
                                 || (base_mp.volume_mm3 > 0.0
-                                    && q.volume_after_mm3 >= base_mp.volume_mm3 * 1.05);
+                                    && q.volume_after_mm3 >= base_mp.volume_mm3);
                             if invalid_shell {
                                 let probe_max_t = resolved_overrides.iter().fold(
                                     *thickness_mm,
@@ -3211,16 +3403,26 @@ impl EvalState {
                                     }
                                     Ok((face_frame.offset(*offset_mm), 0.0))
                                 }
-                                Err(DiagCode::AmbiguousReference) => Err(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::AmbiguousReference,
-                                    "Flächenreferenz #0 mehrdeutig – Bezugsebene abgebrochen",
-                                )),
-                                Err(_) => Err(FeatureDiagnostic::error(
-                                    feat.id,
-                                    DiagCode::MissingReference,
-                                    "Referenzierte Fläche für Bezugsebene nicht mehr vorhanden oder nicht planar",
-                                )),
+                                Err(DiagCode::AmbiguousReference) => {
+                                    let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
+                                    Err(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::AmbiguousReference,
+                                        format!(
+                                            "Flächenreferenz #0{key_lbl} mehrdeutig – Bezugsebene abgebrochen"
+                                        ),
+                                    ))
+                                }
+                                Err(_) => {
+                                    let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
+                                    Err(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::MissingReference,
+                                        format!(
+                                            "Referenzierte Fläche{key_lbl} für Bezugsebene nicht mehr vorhanden oder nicht planar"
+                                        ),
+                                    ))
+                                }
                             }
                         } else {
                             Err(FeatureDiagnostic::error(
@@ -3247,142 +3449,180 @@ impl EvalState {
                             } else {
                                 std::slice::from_ref(face2_signature)
                             };
-                            let keys_opt = self
-                                .tnp_face_refs
-                                .get(&feat.id)
-                                .filter(|v| v.len() >= 2)
-                                .cloned();
-                            type MidplaneEndResult = (Option<u32>, PlaneFrame, Vec<(usize, f64)>);
-                            let resolve_midplane_frame = |st: &mut Self,
-                                                          key_opt: Option<
-                                &crate::tnp::TnpFaceKey,
-                            >,
-                                                          raw_id: u32,
-                                                          sigs: &[FaceSignature]|
-                             -> Result<
-                                MidplaneEndResult,
-                                DiagCode,
-                            > {
-                                if let Some(k) = key_opt {
-                                    match st.resolve_tnp_face_with_hint(
-                                        k,
-                                        sigs.first(),
-                                        crate::tnp::TnpResolutionPolicy::ExactOne,
-                                    ) {
-                                        crate::tnp::TnpResolutionOutcome::Resolved(hits)
-                                            if !hits.is_empty() =>
-                                        {
-                                            let fid = hits[0];
-                                            let frame = st
-                                                .current_solid
-                                                .as_ref()
-                                                .and_then(|s| s.planar_face_frame(fid))
-                                                .ok_or(DiagCode::MissingReference)?;
-                                            return Ok((Some(fid), frame, Vec::new()));
-                                        }
-                                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(cands) => {
-                                            if let Some(solid) = st.current_solid.as_ref() {
-                                                if let Some(frame) =
-                                                    Self::coplanar_split_plane_frame(solid, &cands)
-                                                {
-                                                    return Ok((None, frame, Vec::new()));
-                                                }
-                                            }
-                                            return Err(DiagCode::AmbiguousReference);
-                                        }
-                                        crate::tnp::TnpResolutionOutcome::Missing => {
-                                            // Strict TNP invariant: when an explicit TNP key exists AND TNP history
-                                            // is active, a deleted face MUST fail closed with MissingReference rather
-                                            // than silently jumping to an unrelated planar face via FaceSignature.
-                                            if !st.tnp_registry.face_id_to_key.is_empty()
-                                                || sigs.is_empty()
-                                            {
-                                                return Err(DiagCode::MissingReference);
-                                            }
-                                        }
-                                        crate::tnp::TnpResolutionOutcome::Resolved(_) => {
-                                            return Err(DiagCode::MissingReference);
-                                        }
-                                    }
-                                }
-                                let mesh = st
-                                    .get_or_build_resolve_mesh()
-                                    .ok_or(DiagCode::MissingReference)?;
-                                let res = resolve_faces(mesh, &[raw_id], sigs);
-                                if !res.ambiguous.is_empty() {
-                                    return Err(DiagCode::AmbiguousReference);
-                                }
-                                if !res.missing.is_empty() || res.ids.is_empty() {
-                                    return Err(DiagCode::MissingReference);
-                                }
-                                let fid = res.ids[0];
-                                let frame = st
-                                    .current_solid
-                                    .as_ref()
-                                    .and_then(|s| s.planar_face_frame(fid))
-                                    .ok_or(DiagCode::MissingReference)?;
-                                Ok((Some(fid), frame, res.uncertain))
-                            };
-                            let r1 = resolve_midplane_frame(
-                                self,
-                                keys_opt.as_ref().map(|k| &k[0]),
-                                *face1_id,
-                                sig1,
-                            );
-                            let r2 = resolve_midplane_frame(
-                                self,
-                                keys_opt.as_ref().map(|k| &k[1]),
-                                *face2_id,
-                                sig2,
-                            );
-                            match (r1, r2) {
-                                (Err(DiagCode::AmbiguousReference), _)
-                                | (_, Err(DiagCode::AmbiguousReference)) => {
-                                    Err(FeatureDiagnostic::error(
-                                        feat.id,
-                                        DiagCode::AmbiguousReference,
-                                        "Flächenreferenz für Mittelebene mehrdeutig – bitte Flächen neu wählen",
-                                    ))
-                                }
-                                (Err(_), _) | (_, Err(_)) => Err(FeatureDiagnostic::error(
+                            let raw_keys_opt = self.tnp_face_refs.get(&feat.id).cloned();
+                            if raw_keys_opt
+                                .as_ref()
+                                .is_some_and(|v| !v.is_empty() && v.len() < 2)
+                            {
+                                let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
+                                Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::MissingReference,
-                                    "Mindestens eine der beiden Flächen für die Mittelebene nicht mehr gefunden oder nicht planar",
-                                )),
-                                (Ok((id1, f1, u1)), Ok((id2, f2, u2))) => {
-                                    let same_plane = {
-                                        let dn = f1.normal[0] * f2.normal[0]
-                                            + f1.normal[1] * f2.normal[1]
-                                            + f1.normal[2] * f2.normal[2];
-                                        let gap = ((f1.origin[0] - f2.origin[0]) * f1.normal[0]
-                                            + (f1.origin[1] - f2.origin[1]) * f1.normal[1]
-                                            + (f1.origin[2] - f2.origin[2]) * f1.normal[2])
-                                            .abs();
-                                        dn.abs() > 0.9999 && gap < 1e-4
-                                    };
-                                    if (id1.is_some() && id1 == id2) || same_plane {
+                                    format!(
+                                        "Unvollständige TNP-Flächenreferenz{key_lbl} für Mittelebene"
+                                    ),
+                                ))
+                            } else {
+                                let keys_opt = raw_keys_opt.filter(|v| v.len() >= 2);
+                                type MidplaneEndResult =
+                                    (Option<u32>, PlaneFrame, Vec<(usize, f64)>);
+                                let resolve_midplane_frame = |st: &mut Self,
+                                                              key_opt: Option<
+                                    &crate::tnp::TnpFaceKey,
+                                >,
+                                                              raw_id: u32,
+                                                              sigs: &[FaceSignature]|
+                                 -> Result<
+                                    MidplaneEndResult,
+                                    DiagCode,
+                                > {
+                                    if let Some(k) = key_opt {
+                                        return match st.resolve_tnp_face_with_hint(
+                                            k,
+                                            sigs.first(),
+                                            crate::tnp::TnpResolutionPolicy::ExactOne,
+                                        ) {
+                                            crate::tnp::TnpResolutionOutcome::Resolved(hits)
+                                                if !hits.is_empty() =>
+                                            {
+                                                let fid = hits[0];
+                                                let frame = st
+                                                    .current_solid
+                                                    .as_ref()
+                                                    .and_then(|s| s.planar_face_frame(fid))
+                                                    .ok_or(DiagCode::MissingReference)?;
+                                                Ok((Some(fid), frame, Vec::new()))
+                                            }
+                                            crate::tnp::TnpResolutionOutcome::AmbiguousSplit(
+                                                cands,
+                                            ) => {
+                                                if let Some(solid) = st.current_solid.as_ref() {
+                                                    if let Some(frame) =
+                                                        Self::coplanar_split_plane_frame(
+                                                            solid, &cands,
+                                                        )
+                                                    {
+                                                        return Ok((None, frame, Vec::new()));
+                                                    }
+                                                }
+                                                Err(DiagCode::AmbiguousReference)
+                                            }
+                                            crate::tnp::TnpResolutionOutcome::Missing
+                                            | crate::tnp::TnpResolutionOutcome::Resolved(_) => {
+                                                // Strict TNP invariant: when an explicit TNP key exists,
+                                                // a deleted face MUST fail closed with MissingReference
+                                                // rather than silently jumping to an unrelated planar face!
+                                                Err(DiagCode::MissingReference)
+                                            }
+                                        };
+                                    }
+                                    let mesh = st
+                                        .get_or_build_resolve_mesh()
+                                        .ok_or(DiagCode::MissingReference)?;
+                                    let res = resolve_faces(mesh, &[raw_id], sigs);
+                                    if !res.ambiguous.is_empty() {
+                                        return Err(DiagCode::AmbiguousReference);
+                                    }
+                                    if !res.missing.is_empty() || res.ids.is_empty() {
+                                        return Err(DiagCode::MissingReference);
+                                    }
+                                    let fid = res.ids[0];
+                                    let frame = st
+                                        .current_solid
+                                        .as_ref()
+                                        .and_then(|s| s.planar_face_frame(fid))
+                                        .ok_or(DiagCode::MissingReference)?;
+                                    Ok((Some(fid), frame, res.uncertain))
+                                };
+                                let r1 = resolve_midplane_frame(
+                                    self,
+                                    keys_opt.as_ref().map(|k| &k[0]),
+                                    *face1_id,
+                                    sig1,
+                                );
+                                let r2 = resolve_midplane_frame(
+                                    self,
+                                    keys_opt.as_ref().map(|k| &k[1]),
+                                    *face2_id,
+                                    sig2,
+                                );
+                                match (r1, r2) {
+                                    (Err(DiagCode::AmbiguousReference), _) => {
+                                        let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                                         Err(FeatureDiagnostic::error(
                                             feat.id,
-                                            DiagCode::InvalidParameter,
-                                            "Mittelebene benötigt zwei unterschiedliche Planflächen",
+                                            DiagCode::AmbiguousReference,
+                                            format!(
+                                                "Flächenreferenz #0{key_lbl} für Mittelebene mehrdeutig – bitte Flächen neu wählen"
+                                            ),
                                         ))
-                                    } else {
-                                        for (idx, diff) in u1.into_iter().chain(u2) {
-                                            self.diagnostics.push(FeatureDiagnostic::warning(
-                                                feat.id,
-                                                DiagCode::ReferenceUncertain,
-                                                format!(
-                                                    "Mittelebene-Flächenreferenz #{idx} mit Abweichung ({diff:.1} mm) aufgelöst"
-                                                ),
-                                            ));
-                                        }
-                                        match PlaneFrame::midplane(&f1, &f2) {
-                                            Some(mid) => Ok((mid, 0.0)),
-                                            None => Err(FeatureDiagnostic::error(
+                                    }
+                                    (_, Err(DiagCode::AmbiguousReference)) => {
+                                        let key_lbl = self.format_tnp_face_key_label(feat.id, 1);
+                                        Err(FeatureDiagnostic::error(
+                                            feat.id,
+                                            DiagCode::AmbiguousReference,
+                                            format!(
+                                                "Flächenreferenz #1{key_lbl} für Mittelebene mehrdeutig – bitte Flächen neu wählen"
+                                            ),
+                                        ))
+                                    }
+                                    (Err(_), _) => {
+                                        let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
+                                        Err(FeatureDiagnostic::error(
+                                            feat.id,
+                                            DiagCode::MissingReference,
+                                            format!(
+                                                "Flächenreferenz #0{key_lbl} für die Mittelebene nicht mehr gefunden oder nicht planar"
+                                            ),
+                                        ))
+                                    }
+                                    (_, Err(_)) => {
+                                        let key_lbl = self.format_tnp_face_key_label(feat.id, 1);
+                                        Err(FeatureDiagnostic::error(
+                                            feat.id,
+                                            DiagCode::MissingReference,
+                                            format!(
+                                                "Flächenreferenz #1{key_lbl} für die Mittelebene nicht mehr gefunden oder nicht planar"
+                                            ),
+                                        ))
+                                    }
+                                    (Ok((id1, f1, u1)), Ok((id2, f2, u2))) => {
+                                        let same_plane = {
+                                            let dn = f1.normal[0] * f2.normal[0]
+                                                + f1.normal[1] * f2.normal[1]
+                                                + f1.normal[2] * f2.normal[2];
+                                            let gap = ((f1.origin[0] - f2.origin[0])
+                                                * f1.normal[0]
+                                                + (f1.origin[1] - f2.origin[1]) * f1.normal[1]
+                                                + (f1.origin[2] - f2.origin[2]) * f1.normal[2])
+                                                .abs();
+                                            dn.abs() > 0.9999 && gap < 1e-4
+                                        };
+                                        if (id1.is_some() && id1 == id2) || same_plane {
+                                            Err(FeatureDiagnostic::error(
                                                 feat.id,
                                                 DiagCode::InvalidParameter,
-                                                "Mittelebene konnte nicht berechnet werden",
-                                            )),
+                                                "Mittelebene benötigt zwei unterschiedliche Planflächen",
+                                            ))
+                                        } else {
+                                            for (idx, diff) in u1.into_iter().chain(u2) {
+                                                self.diagnostics.push(FeatureDiagnostic::warning(
+                                                    feat.id,
+                                                    DiagCode::ReferenceUncertain,
+                                                    format!(
+                                                        "Mittelebene-Flächenreferenz #{idx} mit Abweichung ({diff:.1} mm) aufgelöst"
+                                                    ),
+                                                ));
+                                            }
+                                            match PlaneFrame::midplane(&f1, &f2) {
+                                                Some(mid) => Ok((mid, 0.0)),
+                                                None => Err(FeatureDiagnostic::error(
+                                                    feat.id,
+                                                    DiagCode::InvalidParameter,
+                                                    "Mittelebene konnte nicht berechnet werden",
+                                                )),
+                                            }
                                         }
                                     }
                                 }
@@ -3414,16 +3654,22 @@ impl EvalState {
                             };
                             let res = self.resolve_faces_for_feature(feat.id, &[*face_id], sigs);
                             if !res.ambiguous.is_empty() {
+                                let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                                 Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::AmbiguousReference,
-                                    "Zylinderfläche für Tangentialebene mehrdeutig",
+                                    format!(
+                                        "Zylinderfläche{key_lbl} für Tangentialebene mehrdeutig"
+                                    ),
                                 ))
                             } else if !res.missing.is_empty() || res.ids.is_empty() {
+                                let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                                 Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::MissingReference,
-                                    "Referenzierte Zylinderfläche nicht mehr vorhanden",
+                                    format!(
+                                        "Referenzierte Zylinderfläche{key_lbl} nicht mehr vorhanden"
+                                    ),
                                 ))
                             } else if let Some(tf) = self
                                 .current_solid
@@ -3718,20 +3964,26 @@ impl EvalState {
                 {
                     Ok(res) => res,
                     Err(DiagCode::AmbiguousReference) => {
+                        let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                         self.diagnostics.push(FeatureDiagnostic::error(
-                                feat.id,
-                                DiagCode::AmbiguousReference,
-                                "Flächenreferenz #0 mehrdeutig (nicht koplanare Teilflächen) – Skizze auf Fläche abgebrochen (bitte Fläche neu wählen)",
-                            ));
+                            feat.id,
+                            DiagCode::AmbiguousReference,
+                            format!(
+                                "Flächenreferenz #0{key_lbl} mehrdeutig (nicht koplanare Teilflächen) – Skizze auf Fläche abgebrochen (bitte Fläche neu wählen)"
+                            ),
+                        ));
                         self.failed_sketches.insert(feat.id);
                         return;
                     }
                     Err(_) => {
+                        let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                         self.diagnostics.push(FeatureDiagnostic::error(
-                                feat.id,
-                                DiagCode::MissingReference,
-                                "Referenzierte Fläche nicht mehr vorhanden oder nicht planar – Skizze auf Fläche abgebrochen (letzter gültiger Körper bleibt erhalten)",
-                            ));
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!(
+                                "Referenzierte Fläche{key_lbl} nicht mehr vorhanden oder nicht planar – Skizze auf Fläche abgebrochen (letzter gültiger Körper bleibt erhalten)"
+                            ),
+                        ));
                         self.failed_sketches.insert(feat.id);
                         return;
                     }
@@ -3854,18 +4106,22 @@ impl EvalState {
                         let res =
                             self.resolve_edges_for_feature(feat.id, edge_ids, edge_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
+                            let key_lbl = self.format_tnp_edge_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                format!("Kantenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                                format!(
+                                    "Kantenreferenz #{idx}{key_lbl} mehrdeutig – bitte neu auswählen"
+                                ),
                             ));
                             return;
                         }
                         if let Some(&idx) = res.missing.first() {
+                            let key_lbl = self.format_tnp_edge_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                format!("Kantenreferenz #{idx} nicht mehr gefunden"),
+                                format!("Kantenreferenz #{idx}{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -4606,20 +4862,22 @@ impl EvalState {
                         let res =
                             self.resolve_faces_for_feature(feat.id, face_ids, face_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
                                 format!(
-                                    "Flaechenreferenz #{idx} mehrdeutig – bitte neu auswaehlen"
+                                    "Flaechenreferenz #{idx}{key_lbl} mehrdeutig – bitte neu auswaehlen"
                                 ),
                             ));
                             return;
                         }
                         if let Some(&idx) = res.missing.first() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, idx);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                format!("Flaechenreferenz #{idx} nicht mehr gefunden"),
+                                format!("Flaechenreferenz #{idx}{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -4695,18 +4953,22 @@ impl EvalState {
                         let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
                         let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                "Flaechenreferenz mehrdeutig – bitte neu auswaehlen",
+                                format!(
+                                    "Flaechenreferenz{key_lbl} mehrdeutig – bitte neu auswaehlen"
+                                ),
                             ));
                             return;
                         }
                         if !res.missing.is_empty() || res.ids.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                "Referenzierte Flaeche nicht mehr gefunden",
+                                format!("Referenzierte Flaeche{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -4791,18 +5053,22 @@ impl EvalState {
                         let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
                         let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                "Flaechenreferenz mehrdeutig – bitte neu auswaehlen",
+                                format!(
+                                    "Flaechenreferenz{key_lbl} mehrdeutig – bitte neu auswaehlen"
+                                ),
                             ));
                             return;
                         }
                         if !res.missing.is_empty() || res.ids.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                "Referenzierte Flaeche nicht mehr gefunden",
+                                format!("Referenzierte Flaeche{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -4928,18 +5194,24 @@ impl EvalState {
                         let res =
                             self.resolve_faces_for_feature(feat.id, &[face_id.unwrap_or(0)], &sigs);
                         if !res.ambiguous.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                "Flaechenreferenz fuer 3D-Gravur mehrdeutig – bitte neu auswaehlen",
+                                format!(
+                                    "Flaechenreferenz{key_lbl} fuer 3D-Gravur mehrdeutig – bitte neu auswaehlen"
+                                ),
                             ));
                             return;
                         }
                         if !res.missing.is_empty() || res.ids.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                "Referenzierte Flaeche fuer 3D-Gravur nicht mehr gefunden",
+                                format!(
+                                    "Referenzierte Flaeche{key_lbl} fuer 3D-Gravur nicht mehr gefunden"
+                                ),
                             ));
                             return;
                         }
@@ -5050,18 +5322,22 @@ impl EvalState {
                         let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
                         let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                "Flaechenreferenz mehrdeutig – bitte neu auswaehlen",
+                                format!(
+                                    "Flaechenreferenz{key_lbl} mehrdeutig – bitte neu auswaehlen"
+                                ),
                             ));
                             return;
                         }
                         if !res.missing.is_empty() || res.ids.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                "Referenzierte Flaeche nicht mehr gefunden",
+                                format!("Referenzierte Flaeche{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -5182,18 +5458,22 @@ impl EvalState {
                         let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
                         let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                "Flaechenreferenz mehrdeutig - bitte neu auswaehlen",
+                                format!(
+                                    "Flaechenreferenz{key_lbl} mehrdeutig - bitte neu auswaehlen"
+                                ),
                             ));
                             return;
                         }
                         if !res.missing.is_empty() || res.ids.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                "Referenzierte Flaeche nicht mehr gefunden",
+                                format!("Referenzierte Flaeche{key_lbl} nicht mehr gefunden"),
                             ));
                             return;
                         }
@@ -5238,18 +5518,24 @@ impl EvalState {
                     let target_sfid = if has_tnp {
                         let res = self.resolve_faces_for_feature(feat.id, &[sfid], &[]);
                         if !res.ambiguous.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                "Stuetzflaechen-Referenz fuer BoundaryPatchG2 mehrdeutig",
+                                format!(
+                                    "Stuetzflaechen-Referenz{key_lbl} fuer BoundaryPatchG2 mehrdeutig"
+                                ),
                             ));
                             return;
                         }
                         if !res.missing.is_empty() || res.ids.is_empty() {
+                            let key_lbl = self.format_tnp_face_key_label(feat.id, 0);
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::MissingReference,
-                                "Referenzierte Stuetzflaeche fuer BoundaryPatchG2 nicht mehr gefunden",
+                                format!(
+                                    "Referenzierte Stuetzflaeche{key_lbl} fuer BoundaryPatchG2 nicht mehr gefunden"
+                                ),
                             ));
                             return;
                         }
@@ -5569,18 +5855,20 @@ impl EvalState {
             let sigs: Vec<FaceSignature> = clean_sig.cloned().into_iter().collect();
             let res = self.resolve_faces_for_feature(feat_id, &[face_id], &sigs);
             if !res.ambiguous.is_empty() {
+                let key_lbl = self.format_tnp_face_key_label(feat_id, 0);
                 self.diagnostics.push(FeatureDiagnostic::error(
                     feat_id,
                     DiagCode::AmbiguousReference,
-                    "Mehrdeutige Zylinderflächen-Referenz",
+                    format!("Mehrdeutige Zylinderflächen-Referenz{key_lbl}"),
                 ));
                 return Err(());
             }
             if !res.missing.is_empty() || res.ids.is_empty() {
+                let key_lbl = self.format_tnp_face_key_label(feat_id, 0);
                 self.diagnostics.push(FeatureDiagnostic::error(
                     feat_id,
                     DiagCode::MissingReference,
-                    "Referenzierte Zylinderfläche nicht mehr vorhanden",
+                    format!("Referenzierte Zylinderfläche{key_lbl} nicht mehr vorhanden"),
                 ));
                 return Err(());
             }
@@ -5953,6 +6241,18 @@ pub fn collect_resolved_explicit_threads_and_knurls(
     part_doc: &PartDocument,
     mesh: &RenderMesh,
 ) -> (Vec<DetectedThread>, Vec<DetectedKnurl>) {
+    collect_resolved_explicit_threads_and_knurls_with_tnp(part_doc, mesh, None)
+}
+
+/// TNP-aware variant of [`collect_resolved_explicit_threads_and_knurls`]: resolves face-bound
+/// threads and knurls strictly via persistent `tnp_face_refs` when `tnp_registry` is provided,
+/// and strictly fails closed (omitting vanished/ambiguous face-bound annotations rather than
+/// falling back to stale numeric `face_id`s or inventing ghost plane annotations).
+pub fn collect_resolved_explicit_threads_and_knurls_with_tnp(
+    part_doc: &PartDocument,
+    mesh: &RenderMesh,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+) -> (Vec<DetectedThread>, Vec<DetectedKnurl>) {
     let mut threads = Vec::new();
     let mut knurls = Vec::new();
     let mut ref_axes: HashMap<FeatureId, ([f64; 3], [f64; 3])> = HashMap::new();
@@ -5960,6 +6260,49 @@ pub fn collect_resolved_explicit_threads_and_knurls(
         .rollback_count
         .unwrap_or(part_doc.features.len())
         .min(part_doc.features.len());
+
+    // Helper returning:
+    // - `Ok(None)`: purely plane-positioned feature (no face/TNP/signature reference).
+    // - `Ok(Some(face))`: face-bound feature cleanly resolved to a live cylindrical face.
+    // - `Err(())`: face-bound feature whose target face vanished or became ambiguous (fail closed!).
+    let resolve_cyl_ref = |feat_id: FeatureId,
+                           raw_fid: u32,
+                           face_signature: Option<&FaceSignature>|
+     -> Result<Option<&hainbuch_kernel::FaceInfo>, ()> {
+        let tnp_key = part_doc.tnp_face_refs.get(&feat_id).and_then(|v| v.first());
+        let clean_sig = face_signature.filter(|s| !s.is_cleared());
+        let has_face_ref = tnp_key.is_some() || clean_sig.is_some() || raw_fid > 0;
+        if !has_face_ref {
+            return Ok(None);
+        }
+        let resolved_fid = if let (Some(reg), Some(k)) = (tnp_registry, tnp_key) {
+            match reg.resolve_face_with_policy(k, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                crate::tnp::TnpResolutionOutcome::Resolved(hits) if hits.len() == 1 => {
+                    Some(hits[0])
+                }
+                _ => return Err(()),
+            }
+        } else if let Some(sig) = clean_sig {
+            let res = resolve_faces(mesh, &[raw_fid], std::slice::from_ref(sig));
+            if !res.ambiguous.is_empty() || !res.missing.is_empty() || res.ids.is_empty() {
+                return Err(());
+            }
+            Some(res.ids[0])
+        } else if tnp_key.is_none() && raw_fid > 0 {
+            Some(raw_fid)
+        } else {
+            return Err(());
+        };
+        let face = resolved_fid.and_then(|fid| {
+            mesh.faces.iter().find(|f| {
+                f.id == fid && (f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder)
+            })
+        });
+        match face {
+            Some(f) => Ok(Some(f)),
+            None => Err(()),
+        }
+    };
 
     // Apply active parameter_bindings using resolved document parameters so parametric
     // diameter/depth/pitch/position bindings are reflected identically in 2D drawings & CAM.
@@ -6014,21 +6357,9 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 modeled_3d,
                 ..
             } => {
-                let resolved_fid =
-                    if let Some(sig) = face_signature.as_ref().filter(|s| !s.is_cleared()) {
-                        let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig));
-                        res.ids
-                            .first()
-                            .copied()
-                            .or_else(|| (*face_id > 0).then_some(*face_id))
-                    } else {
-                        (*face_id > 0).then_some(*face_id)
-                    };
-                let face = resolved_fid.and_then(|fid| {
-                    mesh.faces.iter().find(|f| {
-                        f.id == fid && (f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder)
-                    })
-                });
+                let Ok(face) = resolve_cyl_ref(feat.id, *face_id, face_signature.as_ref()) else {
+                    continue;
+                };
                 let eff_face_id = face.map(|f| f.id).unwrap_or(*face_id);
                 // Emit thread midpoint (center of threaded axial interval) so CAM's
                 // entry = axis_origin + 0.5 * depth * u matches the actual entry face!
@@ -6213,21 +6544,9 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 offset_mm,
                 ..
             } => {
-                let resolved_fid =
-                    if let Some(sig) = face_signature.as_ref().filter(|s| !s.is_cleared()) {
-                        let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig));
-                        res.ids
-                            .first()
-                            .copied()
-                            .or_else(|| (*face_id > 0).then_some(*face_id))
-                    } else {
-                        (*face_id > 0).then_some(*face_id)
-                    };
-                let face = resolved_fid.and_then(|fid| {
-                    mesh.faces.iter().find(|f| {
-                        f.id == fid && (f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder)
-                    })
-                });
+                let Ok(face) = resolve_cyl_ref(feat.id, *face_id, face_signature.as_ref()) else {
+                    continue;
+                };
                 let eff_face_id = face.map(|f| f.id).unwrap_or(*face_id);
                 let (origin, dir, diameter, eff_len) = if let Some(f) = face {
                     let dia = (f.radius_mm * 2.0).max(3.0);

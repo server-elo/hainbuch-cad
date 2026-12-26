@@ -1352,14 +1352,14 @@
       {
         "face_a": {
           "feature_id": 6,
-          "role": "Imported",
-          "local_index": 3,
+          "role": "CapTop",
+          "local_index": 0,
           "split_index": 0
         },
         "face_b": {
           "feature_id": 8,
-          "role": "Imported",
-          "local_index": 1,
+          "role": "Side",
+          "local_index": 0,
           "split_index": 0
         },
         "intersection_index": 0
@@ -1369,32 +1369,32 @@
       {
         "face_a": {
           "feature_id": 8,
-          "role": "Imported",
-          "local_index": 1,
+          "role": "Side",
+          "local_index": 0,
           "split_index": 0
         },
         "face_b": {
           "feature_id": 23,
-          "role": "Imported",
-          "local_index": 1,
-          "split_index": 1
+          "role": "Side",
+          "local_index": 0,
+          "split_index": 2
         },
         "intersection_index": 2
       },
       {
         "face_a": {
           "feature_id": 2,
-          "role": "Imported",
-          "local_index": 3,
+          "role": "CapTop",
+          "local_index": 0,
           "split_index": 0
         },
         "face_b": {
           "feature_id": 21,
           "role": "Side",
           "local_index": 1,
-          "split_index": 0
+          "split_index": 5
         },
-        "intersection_index": 5
+        "intersection_index": 0
       }
     ]
   },

@@ -3756,13 +3756,6 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
         },
     );
     let base_out = doc.rebuild(0.35);
-    let top_fid = base_out
-        .mesh
-        .faces
-        .iter()
-        .find(|f| f.is_planar && f.normal[1] > 0.9)
-        .expect("top face")
-        .id;
     let vert_eid = base_out
         .mesh
         .edges
@@ -3795,9 +3788,18 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
     let broken_out = doc.rebuild(0.35);
     assert!(broken_out.has_errors(), "Invalid IDs must produce errors");
 
-    // Repair both via TNP repair wizard API
+    // Repair Fillet first, rebuild to obtain post-fillet CapTop face ID (normal[1] > 0.9),
+    // then repair Shell with that post-fillet top face ID and verify genuine shelling.
     doc.repair_broken_reference(fil_id, &[], &[vert_eid])
         .expect("repair fillet");
+    let filleted_out = doc.rebuild(0.35);
+    let top_fid = filleted_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.9)
+        .expect("post-fillet top face")
+        .id;
     doc.repair_broken_reference(sh_id, &[top_fid], &[])
         .expect("repair shell");
     let fixed_out = doc.rebuild(0.35);
@@ -3806,5 +3808,11 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
         "Repaired features must rebuild cleanly: {:?}",
         fixed_out.diagnostics
     );
-    assert!(fixed_out.mass_props.volume_mm3 > 1000.0);
+    assert!(
+        1000.0 < fixed_out.mass_props.volume_mm3
+            && fixed_out.mass_props.volume_mm3 < filleted_out.mass_props.volume_mm3 * 0.85,
+        "Repaired shell must genuinely reduce volume: fixed={:.2} mm^3 vs filleted={:.2} mm^3",
+        fixed_out.mass_props.volume_mm3,
+        filleted_out.mass_props.volume_mm3
+    );
 }

@@ -56,12 +56,40 @@ pub struct TnpFaceKey {
     pub split_index: u32,
 }
 
+impl std::fmt::Display for TnpFaceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.split_index == 0 {
+            write!(
+                f,
+                "F{}:{:?}[{}]",
+                self.feature_id, self.role, self.local_index
+            )
+        } else {
+            write!(
+                f,
+                "F{}:{:?}[{}#{}]",
+                self.feature_id, self.role, self.local_index, self.split_index
+            )
+        }
+    }
+}
+
 /// Stable topological provenance key identifying a B-Rep edge as the intersection of two named faces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TnpEdgeKey {
     pub face_a: TnpFaceKey,
     pub face_b: TnpFaceKey,
     pub intersection_index: u32,
+}
+
+impl std::fmt::Display for TnpEdgeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "E({}∩{}#{})",
+            self.face_a, self.face_b, self.intersection_index
+        )
+    }
 }
 
 impl TnpEdgeKey {
@@ -112,6 +140,16 @@ pub struct TnpSplitLink {
     pub children: Vec<TnpFaceKey>,
 }
 
+/// Persistent merge-ancestry edge recording that two or more input faces (`parents`) coalesced
+/// into one surviving canonical output face (`merged`) — e.g. via OCCT `UnifySameDomain` —
+/// so every merged parent key remains tracked and deterministically resolvable with full
+/// provenance instead of silently dropping secondary parents to `Missing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TnpMergeLink {
+    pub merged: TnpFaceKey,
+    pub parents: Vec<TnpFaceKey>,
+}
+
 /// Multi-factor geometric fingerprint captured per named B-Rep face for TNP 3.0 deterministic
 /// tie-breaking across complex multi-splits (strictly supplemental to OCCT BRepTools_History;
 /// NEVER overrides deleted `Missing` keys).
@@ -153,6 +191,10 @@ pub struct TnpRegistry {
     /// parent ancestry and resolution policy.
     #[serde(default)]
     pub split_ancestry: Vec<TnpSplitLink>,
+    /// Append-only merge-ancestry DAG mapping every merged surviving canonical face key to all
+    /// distinct parent face keys that coalesced into it (e.g. coplanar/coaxial `UnifySameDomain`).
+    #[serde(default)]
+    pub merge_ancestry: Vec<TnpMergeLink>,
     /// TNP 3.0 multi-factor geometric face fingerprints keyed by persistent [`TnpFaceKey`].
     #[serde(default)]
     pub face_fingerprints: HashMap<TnpFaceKey, TnpGeometryFingerprint>,
@@ -187,47 +229,73 @@ impl TnpRegistry {
     pub fn from_generated_solid(feature_id: u32, solid: &BrepSolid) -> Self {
         let mut reg = Self::new();
         let hist = solid.operation_history();
-        let mut unique_entries = Vec::with_capacity(hist.entries.len());
-        let mut seen_out = std::collections::HashSet::new();
+        let mut seen_pair: std::collections::HashSet<(u32, TnpRole, u32)> =
+            std::collections::HashSet::with_capacity(hist.entries.len());
+        let mut grouped_out: Vec<(u32, Vec<(TnpRole, u32)>)> = Vec::new();
+        let mut out_idx_map: HashMap<u32, usize> = HashMap::new();
         let mut group_counts: HashMap<(TnpRole, u32), usize> = HashMap::new();
         for entry in &hist.entries {
-            if entry.out_face_id == 0 || !seen_out.insert(entry.out_face_id) {
+            if entry.out_face_id == 0 {
                 continue;
             }
             let role = TnpRole::from_kernel(entry.role);
+            if !seen_pair.insert((entry.out_face_id, role, entry.source_id)) {
+                continue;
+            }
             *group_counts.entry((role, entry.source_id)).or_insert(0) += 1;
-            unique_entries.push((entry.out_face_id, role, entry.source_id));
+            if let Some(&slot) = out_idx_map.get(&entry.out_face_id) {
+                grouped_out[slot].1.push((role, entry.source_id));
+            } else {
+                let slot = grouped_out.len();
+                out_idx_map.insert(entry.out_face_id, slot);
+                grouped_out.push((entry.out_face_id, vec![(role, entry.source_id)]));
+            }
         }
         let mut next_split_for_group: HashMap<(TnpRole, u32), u32> = HashMap::new();
         let mut new_splits: HashMap<TnpFaceKey, Vec<TnpFaceKey>> = HashMap::new();
-        for (out_face_id, role, source_id) in unique_entries {
-            let count = group_counts.get(&(role, source_id)).copied().unwrap_or(1);
-            let split_index = if count <= 1 {
-                0
-            } else {
-                let s = next_split_for_group.entry((role, source_id)).or_insert(0);
-                *s = s.saturating_add(1).max(1);
-                *s
-            };
-            let key = TnpFaceKey {
-                feature_id,
-                role,
-                local_index: source_id,
-                split_index,
-            };
-            if count >= 2 {
-                let parent = TnpFaceKey {
+        let mut new_merges: Vec<(TnpFaceKey, Vec<TnpFaceKey>)> = Vec::new();
+        for (out_face_id, sources) in grouped_out {
+            let mut cand_keys: Vec<TnpFaceKey> = Vec::with_capacity(sources.len());
+            for (role, source_id) in sources {
+                let count = group_counts.get(&(role, source_id)).copied().unwrap_or(1);
+                let split_index = if count <= 1 {
+                    0
+                } else {
+                    let s = next_split_for_group.entry((role, source_id)).or_insert(0);
+                    *s = s.saturating_add(1).max(1);
+                    *s
+                };
+                let key = TnpFaceKey {
                     feature_id,
                     role,
                     local_index: source_id,
-                    split_index: 0,
+                    split_index,
                 };
-                new_splits.entry(parent).or_default().push(key.clone());
+                if count >= 2 {
+                    let parent = TnpFaceKey {
+                        feature_id,
+                        role,
+                        local_index: source_id,
+                        split_index: 0,
+                    };
+                    new_splits.entry(parent).or_default().push(key.clone());
+                }
+                cand_keys.push(key);
             }
-            reg.face_id_to_key.insert(out_face_id, key);
+            cand_keys.sort();
+            cand_keys.dedup();
+            if let Some(primary) = cand_keys.first().cloned() {
+                if cand_keys.len() >= 2 {
+                    new_merges.push((primary.clone(), cand_keys));
+                }
+                reg.face_id_to_key.insert(out_face_id, primary);
+            }
         }
         for (parent, children) in new_splits {
             reg.record_split_link(parent, children);
+        }
+        for (merged, parents) in new_merges {
+            reg.record_merge_link(merged, parents);
         }
         // Any faces without explicit role (e.g. primitive box/cylinder/imported STEP) get deterministic fallback keys
         let adj = solid.edge_face_adjacency();
@@ -267,15 +335,50 @@ impl TnpRegistry {
         }
     }
 
+    fn record_merge_link(&mut self, merged: TnpFaceKey, mut parents: Vec<TnpFaceKey>) {
+        parents.sort();
+        parents.dedup();
+        if parents.len() < 2 {
+            return;
+        }
+        if let Some(existing) = self
+            .merge_ancestry
+            .iter_mut()
+            .find(|link| link.merged == merged)
+        {
+            for p in parents {
+                if !existing.parents.contains(&p) {
+                    existing.parents.push(p);
+                }
+            }
+            existing.parents.sort();
+            existing.parents.dedup();
+        } else {
+            self.merge_ancestry.push(TnpMergeLink { merged, parents });
+        }
+    }
+
+    /// Returns all merged parent keys recorded for canonical surviving key `merged` (empty if unmerged).
+    pub fn merged_parents_of(&self, merged: &TnpFaceKey) -> Vec<TnpFaceKey> {
+        self.merge_ancestry
+            .iter()
+            .find(|link| &link.merged == merged)
+            .map(|link| link.parents.clone())
+            .unwrap_or_default()
+    }
+
     /// Propagates stable face keys across a Boolean (`Fuse`/`Cut`/`Common`), `Fillet`, `Chamfer`,
     /// or `Shell` operation using the exact OCCT `BRepTools_History` recorded on `result_solid`!
     ///
-    /// Persistent identity invariant:
+    /// Persistent identity invariants:
     /// - A 1-to-1 surviving face retains its exact `base_key` (`split_index` unchanged).
     /// - A face that splits into `>= 2` descendants NEVER reuses the parent's `split_index`:
     ///   EVERY split child receives a strictly unique, non-zero `split_index >= 1`, and the
     ///   `parent -> [children]` edge is recorded in `split_ancestry` so both individual split
     ///   children and original unsplit parent references resolve unambiguously under policy.
+    /// - When 2+ input faces merge into one output face (e.g. via `UnifySameDomain`), EVERY
+    ///   parent key is preserved via `merge_ancestry` (`merged <- [parent_1, parent_2, ...]`)
+    ///   while `face_id_to_key` keeps a strict 1-to-1 bijection on live output faces.
     pub fn propagate_operation(
         feature_id: u32,
         prev_a: &TnpRegistry,
@@ -285,7 +388,7 @@ impl TnpRegistry {
         let mut next = Self::new();
         let hist = result_solid.operation_history();
 
-        // Inherit full persistent split-ancestry DAG from both input registries.
+        // Inherit full persistent split-ancestry and merge-ancestry DAGs from both input registries.
         for link in prev_a
             .split_ancestry
             .iter()
@@ -293,9 +396,16 @@ impl TnpRegistry {
         {
             next.record_split_link(link.parent.clone(), link.children.clone());
         }
+        for link in prev_a
+            .merge_ancestry
+            .iter()
+            .chain(prev_b.into_iter().flat_map(|b| b.merge_ancestry.iter()))
+        {
+            next.record_merge_link(link.merged.clone(), link.parents.clone());
+        }
 
         // Track maximum allocated split_index per (feature_id, role, local_index) AND occupied
-        // (feature_id, role, local_index) slots across all live input keys & split ancestry so:
+        // (feature_id, role, local_index) slots across all live input keys & split/merge ancestry so:
         // - Sequential splits never collide even if an earlier sibling was removed.
         // - Multi-op features calling `propagate_operation` repeatedly with the same `feature_id`
         //   (e.g. `CircularHolePattern` 6x holes, `LinearPattern`, multi-profile extrudes) allocate
@@ -328,16 +438,28 @@ impl TnpRegistry {
                 track_key(ch);
             }
         }
+        for link in &next.merge_ancestry {
+            track_key(&link.merged);
+            for p in &link.parents {
+                track_key(p);
+            }
+        }
 
-        // Pass 1: Deduplicate output face IDs and count surviving descendants per source face so
-        // 1-to-1 survival vs >=2-way splitting is known exactly before assigning child keys.
-        let mut unique_entries = Vec::with_capacity(hist.entries.len());
-        let mut seen_out: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        // Pass 1: Group ALL distinct `(out_face_id, role, source_id)` provenance entries per output
+        // face (NEVER dropping secondary merged parents!) and count surviving output faces per
+        // source face so 1-to-1 survival vs >=2-way splitting is known exactly beforehand.
+        let mut seen_pair: std::collections::HashSet<(u32, FaceHistoryRole, u32)> =
+            std::collections::HashSet::with_capacity(hist.entries.len());
+        let mut grouped_out: Vec<(u32, Vec<hainbuch_kernel::FaceHistoryEntry>)> = Vec::new();
+        let mut out_idx_map: HashMap<u32, usize> = HashMap::new();
         let mut count_a: HashMap<u32, usize> = HashMap::new();
         let mut count_b: HashMap<u32, usize> = HashMap::new();
         let mut count_gen: HashMap<(TnpRole, u32), usize> = HashMap::new();
         for entry in &hist.entries {
-            if entry.out_face_id == 0 || !seen_out.insert(entry.out_face_id) {
+            if entry.out_face_id == 0 {
+                continue;
+            }
+            if !seen_pair.insert((entry.out_face_id, entry.role, entry.source_id)) {
                 continue;
             }
             match entry.role {
@@ -353,10 +475,17 @@ impl TnpRegistry {
                         .or_insert(0) += 1;
                 }
             }
-            unique_entries.push(entry.clone());
+            if let Some(&slot) = out_idx_map.get(&entry.out_face_id) {
+                grouped_out[slot].1.push(entry.clone());
+            } else {
+                let slot = grouped_out.len();
+                out_idx_map.insert(entry.out_face_id, slot);
+                grouped_out.push((entry.out_face_id, vec![entry.clone()]));
+            }
         }
 
         let mut new_splits: HashMap<TnpFaceKey, Vec<TnpFaceKey>> = HashMap::new();
+        let mut new_merges: Vec<(TnpFaceKey, Vec<TnpFaceKey>)> = Vec::new();
         let mut gen_next_split: HashMap<(TnpRole, u32), u32> = HashMap::new();
         let mut op_fresh_local: HashMap<(u8, TnpRole, u32), u32> = HashMap::new();
         let mut alloc_fresh_local = |tag: u8, role: TnpRole, source_id: u32| -> u32 {
@@ -377,85 +506,123 @@ impl TnpRegistry {
             chosen
         };
         let mut assigned_live_keys: std::collections::HashSet<TnpFaceKey> =
-            std::collections::HashSet::with_capacity(unique_entries.len());
+            std::collections::HashSet::with_capacity(grouped_out.len());
 
-        // Pass 2: Assign strictly unique persistent keys and record exact parent -> children links.
-        for entry in &unique_entries {
-            let mut key = match entry.role {
-                FaceHistoryRole::FromInputA => {
-                    if let Some(base_key) = prev_a.face_id_to_key.get(&entry.source_id) {
-                        let n_out = count_a.get(&entry.source_id).copied().unwrap_or(1);
-                        if n_out <= 1 {
-                            base_key.clone()
-                        } else {
-                            let m = max_split
-                                .entry((base_key.feature_id, base_key.role, base_key.local_index))
-                                .or_insert(base_key.split_index);
-                            *m = m.saturating_add(1).max(1);
-                            let child_key = TnpFaceKey {
-                                feature_id: base_key.feature_id,
-                                role: base_key.role,
-                                local_index: base_key.local_index,
-                                split_index: *m,
-                            };
-                            new_splits
-                                .entry(base_key.clone())
-                                .or_default()
-                                .push(child_key.clone());
-                            child_key
-                        }
-                    } else {
-                        let n_out = count_a.get(&entry.source_id).copied().unwrap_or(1);
-                        let loc = alloc_fresh_local(1, TnpRole::Imported, entry.source_id);
-                        let split_index = if n_out <= 1 {
-                            0
-                        } else {
-                            let m = max_split
-                                .entry((feature_id, TnpRole::Imported, loc))
-                                .or_insert(0);
-                            *m = m.saturating_add(1).max(1);
-                            *m
-                        };
-                        let k = TnpFaceKey {
-                            feature_id,
-                            role: TnpRole::Imported,
-                            local_index: loc,
-                            split_index,
-                        };
-                        if n_out >= 2 {
-                            let parent = TnpFaceKey {
-                                feature_id,
-                                role: TnpRole::Imported,
-                                local_index: loc,
-                                split_index: 0,
-                            };
-                            new_splits.entry(parent).or_default().push(k.clone());
-                        }
-                        k
-                    }
-                }
-                FaceHistoryRole::FromInputB => {
-                    if let Some(b_reg) = prev_b {
-                        if let Some(b_key) = b_reg.face_id_to_key.get(&entry.source_id) {
-                            let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
+        // Pass 2: Assign strictly unique persistent canonical keys per live output face, recording
+        // exact parent -> children split links AND full merged <- [parents] merge provenance!
+        for (out_face_id, entries) in &grouped_out {
+            let mut candidates: Vec<(u8, TnpFaceKey)> = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let (priority, key) = match entry.role {
+                    FaceHistoryRole::FromInputA => {
+                        let k = if let Some(base_key) = prev_a.face_id_to_key.get(&entry.source_id)
+                        {
+                            let n_out = count_a.get(&entry.source_id).copied().unwrap_or(1);
                             if n_out <= 1 {
-                                b_key.clone()
+                                base_key.clone()
                             } else {
                                 let m = max_split
-                                    .entry((b_key.feature_id, b_key.role, b_key.local_index))
-                                    .or_insert(b_key.split_index);
+                                    .entry((
+                                        base_key.feature_id,
+                                        base_key.role,
+                                        base_key.local_index,
+                                    ))
+                                    .or_insert(base_key.split_index);
                                 *m = m.saturating_add(1).max(1);
                                 let child_key = TnpFaceKey {
-                                    feature_id: b_key.feature_id,
-                                    role: b_key.role,
-                                    local_index: b_key.local_index,
+                                    feature_id: base_key.feature_id,
+                                    role: base_key.role,
+                                    local_index: base_key.local_index,
                                     split_index: *m,
                                 };
                                 new_splits
-                                    .entry(b_key.clone())
+                                    .entry(base_key.clone())
                                     .or_default()
                                     .push(child_key.clone());
                                 child_key
+                            }
+                        } else {
+                            let n_out = count_a.get(&entry.source_id).copied().unwrap_or(1);
+                            let loc = alloc_fresh_local(1, TnpRole::Imported, entry.source_id);
+                            let split_index = if n_out <= 1 {
+                                0
+                            } else {
+                                let m = max_split
+                                    .entry((feature_id, TnpRole::Imported, loc))
+                                    .or_insert(0);
+                                *m = m.saturating_add(1).max(1);
+                                *m
+                            };
+                            let k = TnpFaceKey {
+                                feature_id,
+                                role: TnpRole::Imported,
+                                local_index: loc,
+                                split_index,
+                            };
+                            if n_out >= 2 {
+                                let parent = TnpFaceKey {
+                                    feature_id,
+                                    role: TnpRole::Imported,
+                                    local_index: loc,
+                                    split_index: 0,
+                                };
+                                new_splits.entry(parent).or_default().push(k.clone());
+                            }
+                            k
+                        };
+                        (0_u8, k)
+                    }
+                    FaceHistoryRole::FromInputB => {
+                        let k = if let Some(b_reg) = prev_b {
+                            if let Some(b_key) = b_reg.face_id_to_key.get(&entry.source_id) {
+                                let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
+                                if n_out <= 1 {
+                                    b_key.clone()
+                                } else {
+                                    let m = max_split
+                                        .entry((b_key.feature_id, b_key.role, b_key.local_index))
+                                        .or_insert(b_key.split_index);
+                                    *m = m.saturating_add(1).max(1);
+                                    let child_key = TnpFaceKey {
+                                        feature_id: b_key.feature_id,
+                                        role: b_key.role,
+                                        local_index: b_key.local_index,
+                                        split_index: *m,
+                                    };
+                                    new_splits
+                                        .entry(b_key.clone())
+                                        .or_default()
+                                        .push(child_key.clone());
+                                    child_key
+                                }
+                            } else {
+                                let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
+                                let loc = alloc_fresh_local(2, TnpRole::Side, entry.source_id);
+                                let split_index = if n_out <= 1 {
+                                    0
+                                } else {
+                                    let m = max_split
+                                        .entry((feature_id, TnpRole::Side, loc))
+                                        .or_insert(0);
+                                    *m = m.saturating_add(1).max(1);
+                                    *m
+                                };
+                                let k = TnpFaceKey {
+                                    feature_id,
+                                    role: TnpRole::Side,
+                                    local_index: loc,
+                                    split_index,
+                                };
+                                if n_out >= 2 {
+                                    let parent = TnpFaceKey {
+                                        feature_id,
+                                        role: TnpRole::Side,
+                                        local_index: loc,
+                                        split_index: 0,
+                                    };
+                                    new_splits.entry(parent).or_default().push(k.clone());
+                                }
+                                k
                             }
                         } else {
                             let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
@@ -485,83 +652,80 @@ impl TnpRegistry {
                                 new_splits.entry(parent).or_default().push(k.clone());
                             }
                             k
-                        }
-                    } else {
-                        let n_out = count_b.get(&entry.source_id).copied().unwrap_or(1);
-                        let loc = alloc_fresh_local(2, TnpRole::Side, entry.source_id);
+                        };
+                        (1_u8, k)
+                    }
+                    other => {
+                        let role = TnpRole::from_kernel(other);
+                        let n_out = count_gen
+                            .get(&(role, entry.source_id))
+                            .copied()
+                            .unwrap_or(1);
+                        let loc = alloc_fresh_local(3, role, entry.source_id);
                         let split_index = if n_out <= 1 {
                             0
                         } else {
-                            let m = max_split
-                                .entry((feature_id, TnpRole::Side, loc))
-                                .or_insert(0);
-                            *m = m.saturating_add(1).max(1);
-                            *m
+                            let s = gen_next_split.entry((role, loc)).or_insert(0);
+                            *s = s.saturating_add(1).max(1);
+                            *s
                         };
-                        let k = TnpFaceKey {
+                        let gen_key = TnpFaceKey {
                             feature_id,
-                            role: TnpRole::Side,
+                            role,
                             local_index: loc,
                             split_index,
                         };
                         if n_out >= 2 {
                             let parent = TnpFaceKey {
                                 feature_id,
-                                role: TnpRole::Side,
+                                role,
                                 local_index: loc,
                                 split_index: 0,
                             };
-                            new_splits.entry(parent).or_default().push(k.clone());
+                            new_splits.entry(parent).or_default().push(gen_key.clone());
                         }
-                        k
+                        (2_u8, gen_key)
                     }
+                };
+                candidates.push((priority, key));
+            }
+            // Deterministic canonical primary key selection: prefer FromInputA over FromInputB
+            // over newly generated, and break ties lexicographically by TnpFaceKey (independent
+            // of OCCT internal TopTools_IndexedMapOfShape traversal order).
+            candidates.sort();
+            let mut distinct_parents: Vec<TnpFaceKey> = Vec::with_capacity(candidates.len());
+            for (_, k) in candidates {
+                if !distinct_parents.contains(&k) {
+                    distinct_parents.push(k);
                 }
-                other => {
-                    let role = TnpRole::from_kernel(other);
-                    let n_out = count_gen
-                        .get(&(role, entry.source_id))
-                        .copied()
-                        .unwrap_or(1);
-                    let loc = alloc_fresh_local(3, role, entry.source_id);
-                    let split_index = if n_out <= 1 {
-                        0
-                    } else {
-                        let s = gen_next_split.entry((role, loc)).or_insert(0);
-                        *s = s.saturating_add(1).max(1);
-                        *s
-                    };
-                    let gen_key = TnpFaceKey {
-                        feature_id,
-                        role,
-                        local_index: loc,
-                        split_index,
-                    };
-                    if n_out >= 2 {
-                        let parent = TnpFaceKey {
-                            feature_id,
-                            role,
-                            local_index: loc,
-                            split_index: 0,
-                        };
-                        new_splits.entry(parent).or_default().push(gen_key.clone());
-                    }
-                    gen_key
-                }
+            }
+            let Some(mut primary_key) = distinct_parents.first().cloned() else {
+                continue;
             };
             // Hard bijective invariant guard: if two distinct output faces ever map to the same
             // live key (e.g. fusing a cloned body with overlapping prev_b keys), disambiguate cleanly.
-            if !assigned_live_keys.insert(key.clone()) {
+            if !assigned_live_keys.insert(primary_key.clone()) {
                 let m = max_split
-                    .entry((key.feature_id, key.role, key.local_index))
-                    .or_insert(key.split_index);
+                    .entry((
+                        primary_key.feature_id,
+                        primary_key.role,
+                        primary_key.local_index,
+                    ))
+                    .or_insert(primary_key.split_index);
                 *m = m.saturating_add(1).max(1);
-                key.split_index = *m;
-                assigned_live_keys.insert(key.clone());
+                primary_key.split_index = *m;
+                assigned_live_keys.insert(primary_key.clone());
             }
-            next.face_id_to_key.insert(entry.out_face_id, key);
+            if distinct_parents.len() >= 2 {
+                new_merges.push((primary_key.clone(), distinct_parents));
+            }
+            next.face_id_to_key.insert(*out_face_id, primary_key);
         }
         for (parent, children) in new_splits {
             next.record_split_link(parent, children);
+        }
+        for (merged, parents) in new_merges {
+            next.record_merge_link(merged, parents);
         }
 
         // Populate deterministic fallback keys for any remaining faces + derive canonical edge keys
@@ -624,8 +788,9 @@ impl TnpRegistry {
         }
     }
 
-    /// Traverses `self.split_ancestry` transitively from `key`, returning all strictly descendant
-    /// [`TnpFaceKey`]s created by one or more sequential splits of `key`.
+    /// Traverses `self.split_ancestry` and `self.merge_ancestry` transitively forward from `key`,
+    /// returning all strictly descendant/merged [`TnpFaceKey`]s created by one or more sequential
+    /// splits or coplanar/coaxial face merges starting from `key`.
     fn collect_descendant_face_keys(&self, key: &TnpFaceKey) -> Vec<TnpFaceKey> {
         let mut visited: std::collections::HashSet<TnpFaceKey> = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<TnpFaceKey> = std::collections::VecDeque::new();
@@ -641,6 +806,12 @@ impl TnpRegistry {
                             queue.push_back(ch.clone());
                         }
                     }
+                }
+            }
+            for link in &self.merge_ancestry {
+                if link.parents.contains(&cur) && visited.insert(link.merged.clone()) {
+                    out.push(link.merged.clone());
+                    queue.push_back(link.merged.clone());
                 }
             }
         }
@@ -893,6 +1064,32 @@ impl TnpRegistry {
                     ));
                 }
                 _ => {}
+            }
+        }
+        for (mi, link) in self.merge_ancestry.iter().enumerate() {
+            if link.merged.role == TnpRole::Unknown {
+                issues.push(format!(
+                    "merge_ancestry[{mi}] has TnpRole::Unknown merged key ({:?})",
+                    link.merged
+                ));
+            }
+            if link.parents.len() < 2 {
+                issues.push(format!(
+                    "merge_ancestry[{mi}] ({}) has fewer than 2 parents ({})",
+                    link.merged,
+                    link.parents.len()
+                ));
+            }
+            let mut seen_p = std::collections::HashSet::with_capacity(link.parents.len());
+            for p in &link.parents {
+                if p.role == TnpRole::Unknown {
+                    issues.push(format!(
+                        "merge_ancestry[{mi}] has TnpRole::Unknown parent ({p:?})"
+                    ));
+                }
+                if !seen_p.insert(p) {
+                    issues.push(format!("merge_ancestry[{mi}] has duplicate parent ({p:?})"));
+                }
             }
         }
         if let Some(m) = mesh {
@@ -1552,6 +1749,112 @@ mod tests {
             reg_deleted_edge
                 .resolve_edge_with_policy(&e1_deleted, TnpResolutionPolicy::AllDescendants),
             TnpResolutionOutcome::Missing
+        );
+    }
+
+    #[test]
+    fn tnp_face_merge_preserves_both_parents_across_merge_split_delete_and_bijection() {
+        // 1. Live OCCT coplanar fuse (A + B): two adjacent boxes of equal height Y=[0..20] touching
+        //    at X=0 -> UnifySameDomain merges CapTop, CapBottom, Front, and Back faces!
+        let poly_a = vec![[-25.0, -15.0], [0.0, -15.0], [0.0, 15.0], [-25.0, 15.0]];
+        let poly_b = vec![[0.0, -15.0], [25.0, -15.0], [25.0, 15.0], [0.0, 15.0]];
+        let box_a = BrepSolid::extrude_polygon(PlaneFrame::top(), &poly_a, 20.0, false).unwrap();
+        let box_b = BrepSolid::extrude_polygon(PlaneFrame::top(), &poly_b, 20.0, false).unwrap();
+        let reg_a = TnpRegistry::from_generated_solid(1, &box_a);
+        let reg_b = TnpRegistry::from_generated_solid(2, &box_b);
+
+        let top_a = reg_a
+            .face_id_to_key
+            .values()
+            .find(|k| k.feature_id == 1 && k.role == TnpRole::CapTop)
+            .cloned()
+            .expect("box A CapTop");
+        let top_b = reg_b
+            .face_id_to_key
+            .values()
+            .find(|k| k.feature_id == 2 && k.role == TnpRole::CapTop)
+            .cloned()
+            .expect("box B CapTop");
+
+        let fused = box_a.fuse(&box_b).unwrap();
+        let mut reg_merged = TnpRegistry::propagate_operation(2, &reg_a, Some(&reg_b), &fused);
+        let fused_mesh = fused.tessellate(0.25, 0.5);
+        reg_merged.populate_fingerprints_from_mesh(&fused_mesh, &fused);
+
+        let res_a = reg_merged.resolve_face_with_policy(&top_a, TnpResolutionPolicy::ExactOne);
+        let res_b = reg_merged.resolve_face_with_policy(&top_b, TnpResolutionPolicy::ExactOne);
+        assert_eq!(
+            res_a, res_b,
+            "Both merged CapTop parents must resolve to the exact same face"
+        );
+        let TnpResolutionOutcome::Resolved(merged_ids) = res_a else {
+            panic!("Expected Resolved for merged CapTop, got {res_a:?}");
+        };
+        assert_eq!(merged_ids.len(), 1);
+        let merged_key = reg_merged.face_id_to_key[&merged_ids[0]].clone();
+        let parents = reg_merged.merged_parents_of(&merged_key);
+        assert!(
+            parents.contains(&top_a) && parents.contains(&top_b),
+            "merge_ancestry must record BOTH parents ({top_a}, {top_b}), got {parents:?}"
+        );
+        assert!(
+            reg_merged
+                .completeness_issues(
+                    fused.mass_properties().num_faces as usize,
+                    Some(&fused_mesh)
+                )
+                .is_empty(),
+            "Merged TnpRegistry must remain 100% bijective and geometrically complete"
+        );
+
+        // 2. Subsequent SPLIT of the merged face: cutting a through-slot splits the unified CapTop
+        //    into 2 faces -> BOTH original parents (top_a and top_b) must transitively follow
+        //    merge_ancestry -> split_ancestry and return AmbiguousSplit under ExactOne!
+        let slot = BrepSolid::make_box([8.0, 12.0, 40.0], [-4.0, 12.0, -20.0]).unwrap();
+        let reg_slot = TnpRegistry::from_generated_solid(3, &slot);
+        let slotted = fused.cut(&slot).unwrap();
+        let reg_split = TnpRegistry::propagate_operation(3, &reg_merged, Some(&reg_slot), &slotted);
+        for parent in [&top_a, &top_b] {
+            match reg_split.resolve_face_with_policy(parent, TnpResolutionPolicy::ExactOne) {
+                TnpResolutionOutcome::AmbiguousSplit(ids) => assert_eq!(ids.len(), 2),
+                other => panic!(
+                    "Merged-then-split parent {parent} must report AmbiguousSplit(2), got {other:?}"
+                ),
+            }
+            match reg_split.resolve_face_with_policy(parent, TnpResolutionPolicy::AllDescendants) {
+                TnpResolutionOutcome::Resolved(ids) => assert_eq!(ids.len(), 2),
+                other => panic!(
+                    "Merged-then-split parent {parent} must resolve both children under AllDescendants, got {other:?}"
+                ),
+            }
+        }
+
+        // 3. Subsequent DELETION of the merged face: shaving off the entire top Y=[15..25] deletes
+        //    both split halves -> BOTH original parents MUST fail closed with Missing!
+        let shave = BrepSolid::make_box([80.0, 10.0, 50.0], [-40.0, 15.0, -25.0]).unwrap();
+        let reg_shave = TnpRegistry::from_generated_solid(4, &shave);
+        let shaved = slotted.cut(&shave).unwrap();
+        let reg_del = TnpRegistry::propagate_operation(4, &reg_split, Some(&reg_shave), &shaved);
+        assert_eq!(
+            reg_del.resolve_face_with_policy(&top_a, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Missing
+        );
+        assert_eq!(
+            reg_del.resolve_face_with_policy(&top_b, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::Missing
+        );
+
+        // 4. Honest bijection check rejects corrupt merge_ancestry links (<2 parents / duplicate).
+        let mut corrupt = reg_merged.clone();
+        corrupt.merge_ancestry.push(TnpMergeLink {
+            merged: top_a.clone(),
+            parents: vec![top_a],
+        });
+        assert!(
+            !corrupt
+                .completeness_issues(fused.mass_properties().num_faces as usize, None)
+                .is_empty(),
+            "completeness_issues must reject malformed merge_ancestry link with <2 parents"
         );
     }
 }

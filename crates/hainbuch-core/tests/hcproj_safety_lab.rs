@@ -1,0 +1,1403 @@
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
+use hainbuch_core::assembly::AssemblyDocument;
+use hainbuch_core::drawing::{sha256_hex, DrawingDocument};
+use hainbuch_core::project::{
+    ProjectManifest, ProjectPackage, ProjectRecoverySource, PROJECT_PACKAGE_VERSION,
+};
+use hainbuch_core::{FeatureKind, PartDocument};
+use hainbuch_kernel::BrepSolid;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static LAB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_lab_dir(tag: &str) -> PathBuf {
+    let n = LAB_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hainbuch_hcproj_safety_lab_{tag}_{}_{}",
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create lab dir");
+    dir
+}
+
+struct CleanupDir(PathBuf);
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+#[derive(Clone)]
+struct CustomZipEntry {
+    name: String,
+    data: Vec<u8>,
+    method: u16,
+    version_made_by: u16,
+    external_attr: u32,
+    override_crc: Option<u32>,
+    local_name_override: Option<String>,
+}
+
+impl CustomZipEntry {
+    fn store(name: impl Into<String>, data: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            data,
+            method: 0,
+            version_made_by: 20,
+            external_attr: 0,
+            override_crc: None,
+            local_name_override: None,
+        }
+    }
+
+    fn deflate(name: impl Into<String>, data: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            data,
+            method: 8,
+            version_made_by: 20,
+            external_attr: 0,
+            override_crc: None,
+            local_name_override: None,
+        }
+    }
+
+    fn with_unix_mode(mut self, mode: u16) -> Self {
+        self.version_made_by = (3u16 << 8) | 20u16; // Unix host OS = 3
+        self.external_attr = (mode as u32) << 16;
+        self
+    }
+
+    fn with_windows_attr(mut self, win_attr: u32) -> Self {
+        self.version_made_by = (10u16 << 8) | 20u16; // NTFS host OS = 10
+        self.external_attr = win_attr;
+        self
+    }
+
+    fn with_bad_crc(mut self, crc: u32) -> Self {
+        self.override_crc = Some(crc);
+        self
+    }
+
+    fn with_local_name(mut self, local_name: impl Into<String>) -> Self {
+        self.local_name_override = Some(local_name.into());
+        self
+    }
+}
+
+fn build_custom_zip(entries: &[CustomZipEntry]) -> Vec<u8> {
+    let count = entries.len() as u16;
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for entry in entries {
+        let payload = if entry.method == 8 {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&entry.data).expect("deflate write");
+            enc.finish().expect("deflate finish")
+        } else {
+            entry.data.clone()
+        };
+
+        let name_b = entry.name.as_bytes();
+        let local_name_b = entry
+            .local_name_override
+            .as_deref()
+            .map(str::as_bytes)
+            .unwrap_or(name_b);
+        let crc = entry
+            .override_crc
+            .unwrap_or_else(|| crc32_ieee(&entry.data));
+        let comp_size = payload.len() as u32;
+        let uncomp_size = entry.data.len() as u32;
+        let local_offset = out.len() as u32;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&entry.method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x5421u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(local_name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(local_name_b);
+        out.extend_from_slice(&payload);
+
+        // Central directory header (PK\x01\x02)
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&entry.version_made_by.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&entry.method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x5421u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&comp_size.to_le_bytes());
+        central.extend_from_slice(&uncomp_size.to_le_bytes());
+        central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&entry.external_attr.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_b);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // EOCD (PK\x05\x06)
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_manifest_zip(
+    part_entry: &str,
+    part_bytes: Vec<u8>,
+    schema_version: u32,
+    extra_verified: Vec<CustomZipEntry>,
+    extra_unverified: Vec<CustomZipEntry>,
+    drawing_entry: Option<(&str, Vec<u8>)>,
+    assembly_entry: Option<(&str, Vec<u8>)>,
+    revisions_bytes: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut inv = BTreeMap::new();
+    inv.insert(part_entry.to_string(), sha256_hex(&part_bytes));
+
+    let mut entries = Vec::new();
+    entries.push(CustomZipEntry::store(part_entry, part_bytes));
+
+    let drw_name = drawing_entry.map(|(name, bytes)| {
+        inv.insert(name.to_string(), sha256_hex(&bytes));
+        entries.push(CustomZipEntry::store(name, bytes));
+        name.to_string()
+    });
+    let asm_name = assembly_entry.map(|(name, bytes)| {
+        inv.insert(name.to_string(), sha256_hex(&bytes));
+        entries.push(CustomZipEntry::store(name, bytes));
+        name.to_string()
+    });
+    if let Some(rev) = revisions_bytes {
+        inv.insert("history/revisions.json".to_string(), sha256_hex(&rev));
+        entries.push(CustomZipEntry::store("history/revisions.json", rev));
+    }
+
+    for e in extra_verified {
+        inv.insert(e.name.clone(), sha256_hex(&e.data));
+        entries.push(e);
+    }
+    for e in extra_unverified {
+        entries.push(e);
+    }
+
+    let manifest = ProjectManifest {
+        schema_version,
+        project_name: "Hainbuch_Spannflansch_DN110".to_string(),
+        created_utc_epoch_s: 1_700_000_000,
+        active_part_entry: part_entry.to_string(),
+        drawing_entry: drw_name,
+        assembly_entry: asm_name,
+        sha256_inventory: inv,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+
+    let mut all = Vec::with_capacity(entries.len() + 1);
+    all.push(CustomZipEntry::store("manifest.json", manifest_bytes));
+    all.extend(entries);
+    build_custom_zip(&all)
+}
+
+fn export_sample_step(path: &Path, dims: [f64; 3]) -> (Vec<u8>, f64) {
+    let solid = BrepSolid::make_box(dims, [0.0, 0.0, 0.0]).expect("make box");
+    let vol = solid.mass_properties().volume_mm3;
+    solid.export_step(path).expect("export step");
+    let bytes = std::fs::read(path).expect("read step");
+    (bytes, vol)
+}
+
+fn assert_dir_untouched(dir: &Path, existed_before: bool) {
+    if !existed_before {
+        assert!(
+            !dir.exists() && std::fs::symlink_metadata(dir).is_err(),
+            "extract_dir {} must NOT be created when validation fails",
+            dir.display()
+        );
+    } else {
+        let count = std::fs::read_dir(dir)
+            .expect("read pre-existing empty extract_dir")
+            .count();
+        assert_eq!(
+            count,
+            0,
+            "pre-existing extract_dir {} must remain completely empty on failed open",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn backwards_compat_hainbuch_flange_store_deflate_and_unicode_roundtrip() {
+    let root = CleanupDir(fresh_lab_dir("compat"));
+    let step_path = root.0.join("Spannhuelse_SK65.step");
+    let (step_bytes, _step_vol) = export_sample_step(&step_path, [35.0, 22.0, 35.0]);
+
+    // 1. Standard save_hcproj + open_hcproj with Hainbuch_Spannflansch_DN110 + drawing + assembly STEP
+    let flange = PartDocument::sample_hainbuch_flange();
+    let base_out = flange.rebuild(0.5);
+    assert!(
+        base_out.diagnostics.is_empty(),
+        "sample flange diags: {:?}",
+        base_out.diagnostics
+    );
+    let flange_vol = base_out.mass_props.volume_mm3;
+
+    let drw = DrawingDocument::for_part(&flange);
+    let mut asm = AssemblyDocument::empty("Hainbuch_Spannflansch_Baugruppe");
+    asm.add_step_component(
+        "Spannhuelse_SK65",
+        "HB-SK65",
+        step_path.clone(),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.5, 0.5, 0.55],
+    );
+
+    let pkg = ProjectPackage::from_part(flange.clone(), Some(drw.clone()), Some(asm));
+    let hcproj_path = root.0.join("Hainbuch_Spannflansch_DN110.hcproj");
+    let manifest = pkg.save_hcproj(&hcproj_path).expect("save hcproj");
+    assert_eq!(manifest.schema_version, PROJECT_PACKAGE_VERSION);
+    assert!(manifest
+        .sha256_inventory
+        .contains_key("imports/Spannhuelse_SK65.step"));
+
+    std::fs::remove_file(&step_path).expect("delete original step");
+
+    let extract_dir = root.0.join("extract_deflate");
+    let opened =
+        ProjectPackage::open_hcproj(&hcproj_path, &extract_dir).expect("open saved hcproj");
+    assert_eq!(opened.project_name, "Hainbuch_Spannflansch_DN110");
+    assert!(opened.drawing.is_some());
+    assert!(opened.assembly.is_some());
+    let reb = opened.part.rebuild(0.5);
+    assert!(reb.diagnostics.is_empty());
+    assert!((reb.mass_props.volume_mm3 - flange_vol).abs() < 2.0);
+
+    // 2. Pure v1 STORE archive with OS directory records and single valid Unicode German umlaut filename
+    let mut uni_part = PartDocument::empty("Hainbuch_Spannhuelse");
+    uni_part.push_feature(
+        "Spannhülse",
+        FeatureKind::ImportedStep {
+            path: PathBuf::from("imports/Spannh\u{00FC}lse.step"),
+        },
+    );
+    let part_bytes = serde_json::to_vec_pretty(&uni_part).expect("serialize part");
+    let drw_bytes = serde_json::to_vec_pretty(&drw).expect("serialize drawing");
+    let part_entry = "parts/Hainbuch_Spannhuelse.hcad";
+    let drw_entry = "drawings/drawing.hcdrw";
+    let import_entry = "imports/Spannh\u{00FC}lse.step";
+
+    let mut inv = BTreeMap::new();
+    inv.insert(part_entry.to_string(), sha256_hex(&part_bytes));
+    inv.insert(drw_entry.to_string(), sha256_hex(&drw_bytes));
+    inv.insert(import_entry.to_string(), sha256_hex(&step_bytes));
+    let uni_manifest = ProjectManifest {
+        schema_version: 1,
+        project_name: "Hainbuch_Spannhuelse".to_string(),
+        created_utc_epoch_s: 1_700_000_000,
+        active_part_entry: part_entry.to_string(),
+        drawing_entry: Some(drw_entry.to_string()),
+        assembly_entry: None,
+        sha256_inventory: inv,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&uni_manifest).expect("manifest json");
+    let store_zip = build_custom_zip(&[
+        CustomZipEntry::store("parts/", Vec::new()).with_unix_mode(0o040755),
+        CustomZipEntry::store("imports/", Vec::new()).with_unix_mode(0o040755),
+        CustomZipEntry::store("manifest.json", manifest_bytes).with_unix_mode(0o100644),
+        CustomZipEntry::store(part_entry, part_bytes).with_unix_mode(0o100644),
+        CustomZipEntry::deflate(drw_entry, drw_bytes).with_unix_mode(0o100644),
+        CustomZipEntry::deflate(import_entry, step_bytes).with_unix_mode(0o100644),
+    ]);
+    let store_hcproj = root.0.join("v1_store_unicode.hcproj");
+    std::fs::write(&store_hcproj, &store_zip).expect("write store zip");
+
+    let extract_uni = root.0.join("extract_unicode");
+    let loaded_uni =
+        ProjectPackage::open_hcproj(&store_hcproj, &extract_uni).expect("open valid unicode zip");
+    assert_eq!(loaded_uni.project_name, "Hainbuch_Spannhuelse");
+    assert!(extract_uni
+        .join("imports")
+        .join("Spannh\u{00FC}lse.step")
+        .exists());
+}
+
+#[test]
+fn rejects_case_folding_collision_even_with_valid_sha256() {
+    let root = CleanupDir(fresh_lab_dir("case_collision"));
+    let mut part = PartDocument::sample_hainbuch_flange();
+    part.push_feature(
+        "ChuckImport",
+        FeatureKind::ImportedStep {
+            path: PathBuf::from("imports/CHUCK.STEP"),
+        },
+    );
+    let part_bytes = serde_json::to_vec_pretty(&part).expect("part json");
+
+    let zip = build_manifest_zip(
+        "parts/Hainbuch_Spannflansch_DN110.hcad",
+        part_bytes,
+        PROJECT_PACKAGE_VERSION,
+        vec![
+            CustomZipEntry::store("imports/CHUCK.STEP", b"ISO-10303-21;LEGIT_UPPER;".to_vec()),
+            CustomZipEntry::store(
+                "imports/chuck.step",
+                b"ISO-10303-21;HOSTILE_LOWER;".to_vec(),
+            ),
+        ],
+        vec![],
+        None,
+        None,
+        None,
+    );
+    let archive = root.0.join("case_collision.hcproj");
+    std::fs::write(&archive, &zip).expect("write archive");
+
+    let extract_dir = root.0.join("extract_none");
+    let res = ProjectPackage::open_hcproj(&archive, &extract_dir);
+    assert!(
+        res.is_err(),
+        "must reject case-folding collision imports/CHUCK.STEP vs imports/chuck.step"
+    );
+    assert_dir_untouched(&extract_dir, false);
+}
+
+#[test]
+fn rejects_unicode_nfc_vs_nfd_and_combined_case_collisions() {
+    let root = CleanupDir(fresh_lab_dir("unicode_collision"));
+    let part = PartDocument::empty("UnicodeCollisionPart");
+    let part_bytes = serde_json::to_vec_pretty(&part).expect("part json");
+
+    let collision_pairs: &[(&str, &str, &str)] = &[
+        (
+            "nfc_vs_nfd",
+            "imports/Spannh\u{00FC}lse.step",
+            "imports/Spannhu\u{0308}lse.step",
+        ),
+        (
+            "case_plus_unicode",
+            "imports/SPANNH\u{00DC}LSE.STEP",
+            "imports/Spannhu\u{0308}lse.step",
+        ),
+        (
+            "combining_mark_order",
+            "imports/e\u{0301}\u{0323}.step",
+            "imports/e\u{0323}\u{0301}.step",
+        ),
+        (
+            "non_import_case_collision",
+            "parts/Secondary.hcad",
+            "parts/secondary.hcad",
+        ),
+    ];
+
+    for (label, entry_a, entry_b) in collision_pairs {
+        let zip = build_manifest_zip(
+            "parts/UnicodeCollisionPart.hcad",
+            part_bytes.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![
+                CustomZipEntry::store(*entry_a, b"PAYLOAD_A".to_vec()),
+                CustomZipEntry::store(*entry_b, b"PAYLOAD_B".to_vec()),
+            ],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write archive");
+
+        let extract_dir = root.0.join(format!("extract_{label}"));
+        let res = ProjectPackage::open_hcproj(&archive, &extract_dir);
+        assert!(
+            res.is_err(),
+            "case '{label}' must reject canonical collision '{entry_a}' vs '{entry_b}'"
+        );
+        assert_dir_untouched(&extract_dir, false);
+    }
+}
+
+#[test]
+fn rejects_windows_reserved_names_trailing_dots_spaces_and_control_bidi_chars() {
+    let root = CleanupDir(fresh_lab_dir("hostile_names"));
+    let part = PartDocument::empty("HostileNamePart");
+    let part_bytes = serde_json::to_vec_pretty(&part).expect("part json");
+
+    let hostile_entries: &[(&str, &str)] = &[
+        ("win_con", "imports/CON"),
+        ("win_nul_ext", "imports/NUL.step"),
+        ("win_com1", "imports/COM1.STEP"),
+        ("win_lpt9", "imports/lpt9.stp"),
+        ("win_aux_multi_ext", "imports/aux.tar.step"),
+        ("win_prn_dir_seg", "PRN/flange.step"),
+        ("trailing_dot", "imports/flange.step."),
+        ("trailing_space", "imports/flange.step "),
+        ("dir_trailing_dot", "imports./flange.step"),
+        ("bidi_rlo", "imports/flange\u{202E}pets.step"),
+        ("zwsp", "imports/flange\u{200B}.step"),
+        ("ascii_ctrl", "imports/flange\u{0007}.step"),
+        ("nul_char", "imports/flange\0.step"),
+        ("backslash", "imports\\flange.step"),
+        ("drive_prefix", "C:/Windows/flange.step"),
+        ("leading_slash", "/imports/flange.step"),
+        ("dotdot_non_import", "parts/../evil.hcad"),
+    ];
+
+    for (label, bad_name) in hostile_entries {
+        let zip = build_manifest_zip(
+            "parts/HostileNamePart.hcad",
+            part_bytes.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![
+                CustomZipEntry::store("imports/valid_neighbor.step", b"VALID".to_vec()),
+                CustomZipEntry::store(*bad_name, b"HOSTILE".to_vec()),
+            ],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write archive");
+
+        let extract_dir = root.0.join(format!("extract_{label}"));
+        let res = ProjectPackage::open_hcproj(&archive, &extract_dir);
+        assert!(
+            res.is_err(),
+            "case '{label}' must reject hostile ZIP entry '{bad_name}'"
+        );
+        assert_dir_untouched(&extract_dir, false);
+    }
+}
+
+#[test]
+fn rejects_zip_symlink_and_special_file_modes_before_extraction() {
+    let root = CleanupDir(fresh_lab_dir("zip_special_modes"));
+    let part = PartDocument::empty("SpecialModePart");
+    let part_bytes = serde_json::to_vec_pretty(&part).expect("part json");
+
+    let cases: &[(&str, CustomZipEntry)] = &[
+        (
+            "unix_symlink",
+            CustomZipEntry::store("imports/link.step", b"/etc/passwd".to_vec())
+                .with_unix_mode(0o120777),
+        ),
+        (
+            "unix_fifo",
+            CustomZipEntry::store("imports/pipe.step", Vec::new()).with_unix_mode(0o010644),
+        ),
+        (
+            "unix_chr",
+            CustomZipEntry::store("imports/chr.step", Vec::new()).with_unix_mode(0o020600),
+        ),
+        (
+            "unix_blk",
+            CustomZipEntry::store("imports/blk.step", Vec::new()).with_unix_mode(0o060600),
+        ),
+        (
+            "unix_sock",
+            CustomZipEntry::store("imports/sock.step", Vec::new()).with_unix_mode(0o140755),
+        ),
+        (
+            "windows_reparse_point",
+            CustomZipEntry::store("imports/ntfs_link.step", b"target".to_vec())
+                .with_windows_attr(0x0400),
+        ),
+    ];
+
+    for (label, evil_entry) in cases {
+        let zip = build_manifest_zip(
+            "parts/SpecialModePart.hcad",
+            part_bytes.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![
+                CustomZipEntry::store("imports/good_before.step", b"GOOD".to_vec()),
+                evil_entry.clone(),
+            ],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write archive");
+
+        let extract_dir = root.0.join(format!("extract_{label}"));
+        let res = ProjectPackage::open_hcproj(&archive, &extract_dir);
+        assert!(
+            res.is_err(),
+            "case '{label}' must reject special ZIP file mode before extraction"
+        );
+        assert_dir_untouched(&extract_dir, false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_preexisting_host_symlinks_in_extract_dir_without_overwriting_targets() {
+    use std::os::unix::fs::symlink;
+
+    let root = CleanupDir(fresh_lab_dir("host_symlinks"));
+    let step_path = root.0.join("spannhuelse.step");
+    let _ = export_sample_step(&step_path, [20.0, 20.0, 20.0]);
+
+    let mut part = PartDocument::sample_hainbuch_flange();
+    part.push_feature(
+        "Imported",
+        FeatureKind::ImportedStep {
+            path: step_path.clone(),
+        },
+    );
+    let pkg = ProjectPackage::from_part(part, None, None);
+    let archive = root.0.join("valid_flange.hcproj");
+    pkg.save_hcproj(&archive).expect("save valid archive");
+
+    // Case A: extract_dir/imports is a symlink to victim_dir
+    let victim_dir_a = root.0.join("victim_dir_a");
+    std::fs::create_dir_all(&victim_dir_a).expect("mkdir victim_dir_a");
+    let extract_a = root.0.join("extract_a");
+    std::fs::create_dir_all(&extract_a).expect("mkdir extract_a");
+    symlink(&victim_dir_a, extract_a.join("imports")).expect("symlink imports");
+
+    assert!(
+        ProjectPackage::open_hcproj(&archive, &extract_a).is_err(),
+        "must reject pre-existing symlink at extract_dir/imports"
+    );
+    assert_eq!(
+        std::fs::read_dir(&victim_dir_a)
+            .expect("read victim_dir_a")
+            .count(),
+        0,
+        "victim_dir_a must remain untouched"
+    );
+
+    // Case B: extract_dir/imports/spannhuelse.step is a symlink to victim_file
+    let victim_file = root.0.join("victim_file.txt");
+    std::fs::write(&victim_file, b"VICTIM_ORIGINAL_BYTES").expect("write victim_file");
+    let extract_b = root.0.join("extract_b");
+    std::fs::create_dir_all(extract_b.join("imports")).expect("mkdir extract_b/imports");
+    symlink(
+        &victim_file,
+        extract_b.join("imports").join("spannhuelse.step"),
+    )
+    .expect("symlink import file");
+
+    assert!(
+        ProjectPackage::open_hcproj(&archive, &extract_b).is_err(),
+        "must reject pre-existing symlink at extract_dir/imports/<file>"
+    );
+    assert_eq!(
+        std::fs::read(&victim_file).expect("read victim_file"),
+        b"VICTIM_ORIGINAL_BYTES",
+        "symlink target file must NOT be overwritten"
+    );
+
+    // Case C: extract_dir itself is a symlink to victim_dir_c
+    let victim_dir_c = root.0.join("victim_dir_c");
+    std::fs::create_dir_all(&victim_dir_c).expect("mkdir victim_dir_c");
+    let extract_c = root.0.join("extract_c_link");
+    symlink(&victim_dir_c, &extract_c).expect("symlink extract_dir");
+
+    assert!(
+        ProjectPackage::open_hcproj(&archive, &extract_c).is_err(),
+        "must reject symlink extract_dir"
+    );
+    assert_eq!(
+        std::fs::read_dir(&victim_dir_c)
+            .expect("read victim_dir_c")
+            .count(),
+        0,
+        "victim_dir_c must remain untouched"
+    );
+}
+
+#[test]
+fn pre_extraction_validation_leaves_extract_dir_100_percent_untouched_on_any_failure() {
+    let root = CleanupDir(fresh_lab_dir("pre_extract_atomicity"));
+    let valid_part = PartDocument::sample_hainbuch_flange();
+    let valid_part_bytes = serde_json::to_vec_pretty(&valid_part).expect("part json");
+
+    let valid_import =
+        || CustomZipEntry::store("imports/flange_bushing.step", b"ISO-10303-21;".to_vec());
+
+    let mut bad_step_ref_part = PartDocument::empty("BadRefPart");
+    bad_step_ref_part.push_feature(
+        "MissingImport",
+        FeatureKind::ImportedStep {
+            path: PathBuf::from("imports/not_in_inventory.step"),
+        },
+    );
+    let bad_step_ref_bytes = serde_json::to_vec_pretty(&bad_step_ref_part).expect("bad ref json");
+
+    let full_valid_zip = build_manifest_zip(
+        "parts/Hainbuch_Spannflansch_DN110.hcad",
+        valid_part_bytes.clone(),
+        PROJECT_PACKAGE_VERSION,
+        vec![valid_import()],
+        vec![],
+        None,
+        None,
+        Some(b"[]".to_vec()),
+    );
+    let truncated_zip = full_valid_zip[..full_valid_zip.len() / 2].to_vec();
+
+    // Local vs Central Directory filename differential
+    let local_mismatch_zip =
+        build_custom_zip(&[
+            CustomZipEntry::store("manifest.json", b"{}".to_vec()).with_local_name("other.json")
+        ]);
+
+    let failure_archives: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "corrupt_part_json",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                b"{not valid part json".to_vec(),
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import()],
+                vec![],
+                None,
+                None,
+                None,
+            ),
+        ),
+        (
+            "corrupt_drawing_json",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import()],
+                vec![],
+                Some(("drawings/drawing.hcdrw", b"{bad drawing".to_vec())),
+                None,
+                None,
+            ),
+        ),
+        (
+            "corrupt_assembly_json",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import()],
+                vec![],
+                None,
+                Some(("assembly/assembly.hcasm", b"{bad assembly".to_vec())),
+                None,
+            ),
+        ),
+        (
+            "corrupt_revisions_json",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import()],
+                vec![],
+                None,
+                None,
+                Some(b"{bad revisions".to_vec()),
+            ),
+        ),
+        (
+            "schema_version_zero",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                0,
+                vec![valid_import()],
+                vec![],
+                None,
+                None,
+                None,
+            ),
+        ),
+        (
+            "schema_version_future",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                PROJECT_PACKAGE_VERSION + 10,
+                vec![valid_import()],
+                vec![],
+                None,
+                None,
+                None,
+            ),
+        ),
+        (
+            "bad_crc_on_import",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import().with_bad_crc(0xDEAD_BEEF)],
+                vec![],
+                None,
+                None,
+                None,
+            ),
+        ),
+        ("truncated_zip", truncated_zip),
+        (
+            "unverified_extra_zip_entry",
+            build_manifest_zip(
+                "parts/Hainbuch_Spannflansch_DN110.hcad",
+                valid_part_bytes.clone(),
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import()],
+                vec![CustomZipEntry::store(
+                    "extra/unverified.bin",
+                    b"SNEAKY".to_vec(),
+                )],
+                None,
+                None,
+                None,
+            ),
+        ),
+        (
+            "part_missing_import_ref",
+            build_manifest_zip(
+                "parts/BadRefPart.hcad",
+                bad_step_ref_bytes,
+                PROJECT_PACKAGE_VERSION,
+                vec![valid_import()],
+                vec![],
+                None,
+                None,
+                None,
+            ),
+        ),
+        ("local_vs_cd_name_mismatch", local_mismatch_zip),
+    ];
+
+    for (label, bytes) in failure_archives {
+        let archive = root.0.join(format!("{label}.hcproj"));
+        std::fs::write(&archive, &bytes).expect("write archive");
+
+        // 1. Non-existent extract_dir must remain non-existent
+        let fresh_extract = root.0.join(format!("fresh_{label}"));
+        assert!(
+            ProjectPackage::open_hcproj(&archive, &fresh_extract).is_err(),
+            "case '{label}' must fail open_hcproj"
+        );
+        assert_dir_untouched(&fresh_extract, false);
+
+        // 2. Pre-existing empty extract_dir must remain completely empty
+        let empty_extract = root.0.join(format!("empty_{label}"));
+        std::fs::create_dir_all(&empty_extract).expect("mkdir empty_extract");
+        assert!(
+            ProjectPackage::open_hcproj(&archive, &empty_extract).is_err(),
+            "case '{label}' must fail open_hcproj (pre-existing empty dir)"
+        );
+        assert_dir_untouched(&empty_extract, true);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinks_and_fifos_on_open_and_embed_step_without_blocking() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = CleanupDir(fresh_lab_dir("toctou_fifo"));
+    let real_step = root.0.join("real.step");
+    let _ = export_sample_step(&real_step, [10.0, 10.0, 10.0]);
+
+    let valid_pkg = ProjectPackage::from_part(PartDocument::sample_hainbuch_flange(), None, None);
+    let real_hcproj = root.0.join("real.hcproj");
+    valid_pkg.save_hcproj(&real_hcproj).expect("save real");
+
+    // 1. Symlink .hcproj rejected
+    let link_hcproj = root.0.join("link.hcproj");
+    symlink(&real_hcproj, &link_hcproj).expect("symlink hcproj");
+    let ext_link = root.0.join("ext_link");
+    assert!(
+        ProjectPackage::open_hcproj(&link_hcproj, &ext_link).is_err(),
+        "open_hcproj must reject symlink archive path"
+    );
+    assert_dir_untouched(&ext_link, false);
+
+    // 2. Symlink STEP file rejected during save_hcproj
+    let link_step = root.0.join("link.step");
+    symlink(&real_step, &link_step).expect("symlink step");
+    let mut part_with_link = PartDocument::empty("SymlinkStepPart");
+    part_with_link.push_feature(
+        "LinkStep",
+        FeatureKind::ImportedStep {
+            path: link_step.clone(),
+        },
+    );
+    let pkg_link = ProjectPackage::from_part(part_with_link, None, None);
+    assert!(
+        pkg_link
+            .save_hcproj(&root.0.join("from_link.hcproj"))
+            .is_err(),
+        "save_hcproj must reject symlink STEP source"
+    );
+
+    // 3. FIFO at .hcproj path must fail immediately without blocking
+    let fifo_hcproj = root.0.join("evil_fifo.hcproj");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_hcproj)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let fifo_clone = fifo_hcproj.clone();
+    let ext_fifo = root.0.join("ext_fifo");
+    let ext_fifo_clone = ext_fifo.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = ProjectPackage::open_hcproj(&fifo_clone, &ext_fifo_clone);
+        let _ = tx.send(res.is_err());
+    });
+
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(is_err) => {
+            let _ = handle.join();
+            assert!(is_err, "open_hcproj must reject FIFO");
+            assert_dir_untouched(&ext_fifo, false);
+        }
+        Err(_) => {
+            // Unblock the hung open() on the FIFO so test runner exits cleanly
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo_hcproj);
+            let _ = handle.join();
+            panic!(
+                "open_hcproj hung/blocked on FIFO instead of failing closed via regular-file check"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_save_resists_preplanted_tmp_symlinks_and_preserves_existing_archive_on_error() {
+    use std::os::unix::fs::symlink;
+
+    let root = CleanupDir(fresh_lab_dir("atomic_save"));
+    let hcproj_path = root.0.join("Hainbuch_Spannflansch_DN110.hcproj");
+
+    // Save initial v1 archive
+    let part_v1 = PartDocument::sample_hainbuch_flange();
+    let pkg_v1 = ProjectPackage::from_part(part_v1, None, None);
+    pkg_v1.save_hcproj(&hcproj_path).expect("save v1");
+    let v1_bytes = std::fs::read(&hcproj_path).expect("read v1");
+
+    // Plant predictable .tmp symlinks targeting a victim sentinel file
+    let victim = root.0.join("victim_sentinel.txt");
+    std::fs::write(&victim, b"UNTOUCHED_SENTINEL").expect("write victim");
+    let pid = std::process::id();
+    let stem = "Hainbuch_Spannflansch_DN110.hcproj";
+    symlink(&victim, root.0.join(format!(".{stem}.tmp"))).expect("symlink generic tmp");
+    for seq in 0..64u64 {
+        let planted = root.0.join(format!(".{stem}.{pid}.{seq}.tmp"));
+        let _ = symlink(&victim, &planted);
+    }
+
+    // Save updated v2 archive over existing target
+    let mut part_v2 = PartDocument::sample_hainbuch_flange();
+    part_v2.name = "Hainbuch_Spannflansch_DN110_Rev2".to_string();
+    let pkg_v2 = ProjectPackage::from_part(part_v2, None, None);
+    pkg_v2.save_hcproj(&hcproj_path).expect("save v2");
+
+    assert_eq!(
+        std::fs::read(&victim).expect("read victim"),
+        b"UNTOUCHED_SENTINEL",
+        "save_hcproj MUST NEVER follow or overwrite pre-planted .tmp symlinks"
+    );
+    let target_meta = std::fs::symlink_metadata(&hcproj_path).expect("lstat target");
+    assert!(
+        !target_meta.file_type().is_symlink() && target_meta.file_type().is_file(),
+        "saved .hcproj target must be a regular non-symlink file"
+    );
+    let opened_v2 =
+        ProjectPackage::open_hcproj(&hcproj_path, &root.0.join("ext_v2")).expect("open v2");
+    assert_eq!(opened_v2.project_name, "Hainbuch_Spannflansch_DN110_Rev2");
+    let v2_bytes = std::fs::read(&hcproj_path).expect("read v2");
+    assert_ne!(v1_bytes, v2_bytes);
+
+    // Failed save (missing external STEP) must leave v2 archive 100% intact
+    let mut bad_v3 = PartDocument::empty("Broken_Rev3");
+    bad_v3.push_feature(
+        "MissingStep",
+        FeatureKind::ImportedStep {
+            path: root.0.join("does_not_exist.step"),
+        },
+    );
+    let pkg_v3 = ProjectPackage::from_part(bad_v3, None, None);
+    assert!(
+        pkg_v3.save_hcproj(&hcproj_path).is_err(),
+        "failed save must return Err"
+    );
+    assert_eq!(
+        std::fs::read(&hcproj_path).expect("read v2 after failed v3"),
+        v2_bytes,
+        "failed save MUST preserve existing valid .hcproj byte-for-byte"
+    );
+}
+
+#[test]
+fn crash_recovery_restores_valid_backup_and_cleans_orphaned_temps_without_masking_tampering() {
+    let root = CleanupDir(fresh_lab_dir("crash_recovery"));
+    let step_path = root.0.join("Spannzange_SK65.step");
+    let (_, _) = export_sample_step(&step_path, [28.0, 16.0, 28.0]);
+
+    let mut flange = PartDocument::sample_hainbuch_flange();
+    let expected_vol = flange.rebuild(0.5).mass_props.volume_mm3;
+    flange.push_feature(
+        "Spannzange",
+        FeatureKind::ImportedStep {
+            path: step_path.clone(),
+        },
+    );
+    let drw = DrawingDocument::for_part(&flange);
+    let pkg = ProjectPackage::from_part(flange, Some(drw), None);
+
+    let hcproj_path = root.0.join("Hainbuch_Spannflansch_DN110.hcproj");
+    pkg.save_hcproj(&hcproj_path).expect("save primary");
+    let valid_bytes = std::fs::read(&hcproj_path).expect("read valid primary");
+    std::fs::remove_file(&step_path).expect("remove source step");
+
+    // 1. Mid-write crash left orphaned incomplete .tmp sibling alongside valid primary
+    let orphan_tmp = root
+        .0
+        .join(".Hainbuch_Spannflansch_DN110.hcproj.99999.deadbeef.tmp");
+    std::fs::write(&orphan_tmp, &valid_bytes[..32]).expect("write orphan tmp");
+    let ext_1 = root.0.join("ext_primary_cleanup");
+    let (opened_1, report_1) =
+        ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_1).expect("recover primary");
+    assert_eq!(report_1.source, ProjectRecoverySource::Primary);
+    assert!(report_1.recovered_from.is_none());
+    assert!(
+        report_1.cleaned_temp_files.contains(&orphan_tmp),
+        "expected orphaned tmp cleanup, got: {:?}",
+        report_1.cleaned_temp_files
+    );
+    assert!(!orphan_tmp.exists(), "orphaned tmp file must be deleted");
+    assert_eq!(opened_1.project_name, "Hainbuch_Spannflansch_DN110");
+
+    // 2. Simulated mid-replace crash: primary missing, valid sibling .bak + incomplete .tmp present
+    let backup_path = ProjectPackage::backup_path_for(&hcproj_path);
+    std::fs::write(&backup_path, &valid_bytes).expect("plant valid backup");
+    std::fs::remove_file(&hcproj_path).expect("simulate missing primary");
+    let orphan_tmp_2 = root
+        .0
+        .join(".Hainbuch_Spannflansch_DN110.hcproj.99999.cafebabe.tmp");
+    std::fs::write(&orphan_tmp_2, b"PK\x03\x04partial").expect("write partial tmp");
+
+    // Strict open_hcproj MUST NOT silently hide missing primary
+    let ext_strict_missing = root.0.join("ext_strict_missing");
+    assert!(ProjectPackage::open_hcproj(&hcproj_path, &ext_strict_missing).is_err());
+    assert_dir_untouched(&ext_strict_missing, false);
+
+    // Explicit crash recovery restores .bak -> primary atomically and cleans up .bak & .tmp
+    let ext_2 = root.0.join("ext_restored_missing");
+    let (opened_2, report_2) = ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_2)
+        .expect("recover missing primary from backup");
+    assert_eq!(report_2.source, ProjectRecoverySource::RestoredFromBackup);
+    assert_eq!(
+        report_2.recovered_from.as_deref(),
+        Some(backup_path.as_path())
+    );
+    assert!(report_2.removed_stale_backup);
+    assert!(!backup_path.exists(), "backup removed after atomic restore");
+    assert!(!orphan_tmp_2.exists(), "orphan tmp removed after restore");
+    assert_eq!(
+        std::fs::read(&hcproj_path).expect("read restored primary"),
+        valid_bytes
+    );
+    assert!(opened_2.drawing.is_some());
+    assert!(ext_2.join("imports").join("Spannzange_SK65.step").exists());
+
+    // Re-opening restored primary via strict open_hcproj succeeds and rebuilds cleanly
+    let ext_reopen = root.0.join("ext_reopen_after_restore");
+    let reopened =
+        ProjectPackage::open_hcproj(&hcproj_path, &ext_reopen).expect("open restored primary");
+    assert_eq!(reopened.project_name, "Hainbuch_Spannflansch_DN110");
+    assert!(expected_vol > 0.0);
+
+    // 3. Simulated crash leaving 0-byte primary + valid .bak -> restores from .bak
+    std::fs::write(&backup_path, &valid_bytes).expect("plant backup for 0-byte");
+    std::fs::write(&hcproj_path, b"").expect("truncate primary to 0 bytes");
+    assert!(ProjectPackage::open_hcproj(&hcproj_path, &root.0.join("ext_0b_strict")).is_err());
+    let ext_3 = root.0.join("ext_restored_0b");
+    let (_, report_3) = ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_3)
+        .expect("recover 0-byte primary");
+    assert_eq!(report_3.source, ProjectRecoverySource::RestoredFromBackup);
+    assert_eq!(std::fs::read(&hcproj_path).expect("restored"), valid_bytes);
+
+    // 4. Simulated crash leaving mid-ZIP truncated primary (PK\x03\x04 prefix, cut in half) + valid .bak
+    std::fs::write(&backup_path, &valid_bytes).expect("plant backup for truncated zip");
+    std::fs::write(&hcproj_path, &valid_bytes[..valid_bytes.len() / 2])
+        .expect("write half-written zip");
+    assert!(ProjectPackage::open_hcproj(&hcproj_path, &root.0.join("ext_trunc_strict")).is_err());
+    let ext_4 = root.0.join("ext_restored_trunc");
+    let (_, report_4) = ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_4)
+        .expect("recover mid-write truncated zip");
+    assert_eq!(report_4.source, ProjectRecoverySource::RestoredFromBackup);
+    assert_eq!(std::fs::read(&hcproj_path).expect("restored"), valid_bytes);
+
+    // 5. CRITICAL: Tampered complete ZIP (SHA-256 mismatch) alongside valid .bak MUST FAIL CLOSED!
+    let mut tampered_inv = BTreeMap::new();
+    let p_bytes = serde_json::to_vec_pretty(&PartDocument::empty("Tampered")).expect("json");
+    tampered_inv.insert(
+        "parts/Tampered.hcad".to_string(),
+        "0".repeat(64), // wrong SHA-256!
+    );
+    let tampered_manifest = ProjectManifest {
+        schema_version: PROJECT_PACKAGE_VERSION,
+        project_name: "Tampered".to_string(),
+        created_utc_epoch_s: 1_700_000_000,
+        active_part_entry: "parts/Tampered.hcad".to_string(),
+        drawing_entry: None,
+        assembly_entry: None,
+        sha256_inventory: tampered_inv,
+    };
+    let tampered_zip = build_custom_zip(&[
+        CustomZipEntry::store(
+            "manifest.json",
+            serde_json::to_vec_pretty(&tampered_manifest).expect("manifest"),
+        ),
+        CustomZipEntry::store("parts/Tampered.hcad", p_bytes),
+    ]);
+    std::fs::write(&backup_path, &valid_bytes).expect("plant valid backup alongside tampered");
+    std::fs::write(&hcproj_path, &tampered_zip).expect("write tampered primary");
+    let ext_tampered = root.0.join("ext_tampered");
+    assert!(
+        ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_tampered).is_err(),
+        "recover_and_open_hcproj MUST NEVER silently mask a SHA-256 tampered primary using .bak"
+    );
+    assert_dir_untouched(&ext_tampered, false);
+    assert_eq!(
+        std::fs::read(&hcproj_path).expect("tampered primary unchanged"),
+        tampered_zip,
+        "failed recovery on tampered archive must not overwrite primary"
+    );
+
+    // 6. Non-ZIP garbage overwrite alongside valid .bak MUST FAIL CLOSED!
+    std::fs::write(&hcproj_path, b"MALICIOUS_NON_ZIP_OVERWRITE").expect("write non-zip");
+    let ext_garbage = root.0.join("ext_garbage");
+    assert!(
+        ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_garbage).is_err(),
+        "recover_and_open_hcproj MUST reject non-ZIP overwrite even when .bak exists"
+    );
+    assert_dir_untouched(&ext_garbage, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_and_save_reject_symlinked_backup_and_target_paths_and_fifo_step() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = CleanupDir(fresh_lab_dir("recovery_symlink_fifo"));
+    let hcproj_path = root.0.join("flange.hcproj");
+    let pkg = ProjectPackage::from_part(PartDocument::sample_hainbuch_flange(), None, None);
+    pkg.save_hcproj(&hcproj_path).expect("save baseline");
+    let valid_bytes = std::fs::read(&hcproj_path).expect("read baseline");
+
+    // 1. Pre-planted symlink at .bak rejected by save_hcproj without overwriting victim
+    let victim = root.0.join("bak_victim.txt");
+    std::fs::write(&victim, b"BAK_VICTIM_INTACT").expect("write victim");
+    let backup_path = ProjectPackage::backup_path_for(&hcproj_path);
+    symlink(&victim, &backup_path).expect("symlink .bak");
+    assert!(
+        pkg.save_hcproj(&hcproj_path).is_err(),
+        "save_hcproj must reject pre-existing symlink at .bak path"
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read victim"),
+        b"BAK_VICTIM_INTACT"
+    );
+
+    // 2. Symlinked .bak rejected by recover_and_open_hcproj when primary is missing
+    std::fs::remove_file(&hcproj_path).expect("remove primary");
+    let real_bak = root.0.join("outside_real.hcproj");
+    std::fs::write(&real_bak, &valid_bytes).expect("write outside");
+    std::fs::remove_file(&backup_path).expect("remove old bak link");
+    symlink(&real_bak, &backup_path).expect("symlink .bak to outside");
+    let ext_bak_link = root.0.join("ext_bak_link");
+    assert!(
+        ProjectPackage::recover_and_open_hcproj(&hcproj_path, &ext_bak_link).is_err(),
+        "recover_and_open_hcproj must reject symlinked .bak file"
+    );
+    assert_dir_untouched(&ext_bak_link, false);
+
+    // 3. save_hcproj rejects pre-existing symlink at target .hcproj path
+    let target_victim = root.0.join("target_victim.txt");
+    std::fs::write(&target_victim, b"TARGET_VICTIM_INTACT").expect("write target victim");
+    let symlink_target = root.0.join("symlink_target.hcproj");
+    symlink(&target_victim, &symlink_target).expect("symlink target");
+    assert!(
+        pkg.save_hcproj(&symlink_target).is_err(),
+        "save_hcproj must reject pre-existing symlink target"
+    );
+    assert_eq!(
+        std::fs::read(&target_victim).expect("read target victim"),
+        b"TARGET_VICTIM_INTACT"
+    );
+
+    // 4. save_hcproj rejects FIFO STEP source immediately without blocking
+    let fifo_step = root.0.join("evil_step.step");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_step)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let mut part_fifo = PartDocument::empty("FifoStepPart");
+    part_fifo.push_feature(
+        "FifoImport",
+        FeatureKind::ImportedStep {
+            path: fifo_step.clone(),
+        },
+    );
+    let pkg_fifo = ProjectPackage::from_part(part_fifo, None, None);
+    let out_fifo = root.0.join("from_fifo.hcproj");
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = pkg_fifo.save_hcproj(&out_fifo);
+        let _ = tx.send(res.is_err());
+    });
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(is_err) => {
+            let _ = handle.join();
+            assert!(is_err, "save_hcproj must reject FIFO STEP input");
+        }
+        Err(_) => {
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo_step);
+            let _ = handle.join();
+            panic!("save_hcproj hung/blocked on FIFO STEP input");
+        }
+    }
+}
+
+#[test]
+fn rejects_extended_unicode_collisions_and_structural_zip_anomalies() {
+    let root = CleanupDir(fresh_lab_dir("unicode_and_zip_struct"));
+    let part = PartDocument::empty("ExtendedChecks");
+    let part_bytes = serde_json::to_vec_pretty(&part).expect("part json");
+
+    // 1. Extended Unicode NFC/NFD & full case-folding collisions
+    let extra_collisions: &[(&str, &str, &str)] = &[
+        (
+            "hangul_nfc_nfd",
+            "imports/\u{AC00}.step",
+            "imports/\u{1100}\u{1161}.step",
+        ),
+        (
+            "kana_dakuten",
+            "imports/\u{304C}.step",
+            "imports/\u{304B}\u{3099}.step",
+        ),
+        (
+            "german_eszett",
+            "imports/Ma\u{00DF}.step",
+            "imports/MASS.step",
+        ),
+        (
+            "angstrom_ring",
+            "imports/\u{212B}.step",
+            "imports/a\u{030A}.step",
+        ),
+        (
+            "parent_dir_vs_file",
+            "imports/sub",
+            "imports/SUB/nested.step",
+        ),
+    ];
+    for (label, a, b) in extra_collisions {
+        let zip = build_manifest_zip(
+            "parts/ExtendedChecks.hcad",
+            part_bytes.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![
+                CustomZipEntry::store(*a, b"A".to_vec()),
+                CustomZipEntry::store(*b, b"B".to_vec()),
+            ],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write archive");
+        let ext = root.0.join(format!("ext_{label}"));
+        assert!(
+            ProjectPackage::open_hcproj(&archive, &ext).is_err(),
+            "must reject extended collision '{label}' ({a} vs {b})"
+        );
+        assert_dir_untouched(&ext, false);
+    }
+
+    // 2. Entry count exceeding MAX_ZIP_ENTRIES (16385 declared in EOCD)
+    let mut eocd_many = Vec::new();
+    eocd_many.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    eocd_many.extend_from_slice(&0u16.to_le_bytes());
+    eocd_many.extend_from_slice(&0u16.to_le_bytes());
+    eocd_many.extend_from_slice(&16_385u16.to_le_bytes());
+    eocd_many.extend_from_slice(&16_385u16.to_le_bytes());
+    eocd_many.extend_from_slice(&0u32.to_le_bytes());
+    eocd_many.extend_from_slice(&0u32.to_le_bytes());
+    eocd_many.extend_from_slice(&0u16.to_le_bytes());
+    let many_path = root.0.join("too_many_entries.hcproj");
+    std::fs::write(&many_path, &eocd_many).expect("write many entries");
+    let ext_many = root.0.join("ext_many");
+    assert!(ProjectPackage::open_hcproj(&many_path, &ext_many).is_err());
+    assert_dir_untouched(&ext_many, false);
+
+    // 3. Multi-disk EOCD rejected
+    let mut multidisk = build_manifest_zip(
+        "parts/ExtendedChecks.hcad",
+        part_bytes.clone(),
+        PROJECT_PACKAGE_VERSION,
+        vec![],
+        vec![],
+        None,
+        None,
+        None,
+    );
+    let eocd_pos = multidisk.len() - 22;
+    multidisk[eocd_pos + 4..eocd_pos + 6].copy_from_slice(&1u16.to_le_bytes());
+    let md_path = root.0.join("multidisk.hcproj");
+    std::fs::write(&md_path, &multidisk).expect("write multidisk");
+    let ext_md = root.0.join("ext_md");
+    assert!(ProjectPackage::open_hcproj(&md_path, &ext_md).is_err());
+    assert_dir_untouched(&ext_md, false);
+
+    // 4. Encrypted ZIP entry (gp_flags bit 0) rejected
+    let mut encrypted = build_manifest_zip(
+        "parts/ExtendedChecks.hcad",
+        part_bytes.clone(),
+        PROJECT_PACKAGE_VERSION,
+        vec![],
+        vec![],
+        None,
+        None,
+        None,
+    );
+    let cd_pos = encrypted
+        .windows(4)
+        .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
+        .expect("find CD");
+    encrypted[cd_pos + 8] |= 0x01;
+    let enc_path = root.0.join("encrypted.hcproj");
+    std::fs::write(&enc_path, &encrypted).expect("write encrypted");
+    let ext_enc = root.0.join("ext_enc");
+    assert!(ProjectPackage::open_hcproj(&enc_path, &ext_enc).is_err());
+    assert_dir_untouched(&ext_enc, false);
+
+    // 5. Non-empty directory record ("imports/" carrying bytes) rejected
+    let non_empty_dir = build_custom_zip(&[CustomZipEntry::store(
+        "imports/",
+        b"SMUGGLED_DIR_PAYLOAD".to_vec(),
+    )]);
+    let ned_path = root.0.join("non_empty_dir.hcproj");
+    std::fs::write(&ned_path, &non_empty_dir).expect("write non-empty dir");
+    let ext_ned = root.0.join("ext_ned");
+    assert!(ProjectPackage::open_hcproj(&ned_path, &ext_ned).is_err());
+    assert_dir_untouched(&ext_ned, false);
+
+    // 6. Directory vs File case collision ("imports/foo/" vs "imports/FOO") rejected
+    let dir_file_col = build_custom_zip(&[
+        CustomZipEntry::store("imports/foo/", Vec::new()),
+        CustomZipEntry::store("imports/FOO", b"FILE".to_vec()),
+    ]);
+    let dfc_path = root.0.join("dir_file_col.hcproj");
+    std::fs::write(&dfc_path, &dir_file_col).expect("write dir_file_col");
+    let ext_dfc = root.0.join("ext_dfc");
+    assert!(ProjectPackage::open_hcproj(&dfc_path, &ext_dfc).is_err());
+    assert_dir_untouched(&ext_dfc, false);
+}
+
+#[test]
+fn save_hcproj_sanitizes_windows_reserved_project_and_step_names_cleanly() {
+    let root = CleanupDir(fresh_lab_dir("sanitize_reserved"));
+    let mut part = PartDocument::empty("CON");
+
+    #[cfg(unix)]
+    {
+        let reserved_step = root.0.join("NUL.step");
+        let _ = export_sample_step(&reserved_step, [15.0, 15.0, 15.0]);
+        part.push_feature(
+            "ReservedImport",
+            FeatureKind::ImportedStep {
+                path: reserved_step,
+            },
+        );
+    }
+
+    let pkg = ProjectPackage::from_part(part, None, None);
+    let archive = root.0.join("reserved_safe.hcproj");
+    let manifest = pkg
+        .save_hcproj(&archive)
+        .expect("save project with reserved project/step name");
+    assert_eq!(manifest.active_part_entry, "parts/Part_CON.hcad");
+    #[cfg(unix)]
+    assert!(
+        manifest
+            .sha256_inventory
+            .contains_key("imports/imp_NUL.step"),
+        "expected sanitized reserved step name, got: {:?}",
+        manifest.sha256_inventory.keys().collect::<Vec<_>>()
+    );
+
+    let ext = root.0.join("ext_reserved_safe");
+    let opened = ProjectPackage::open_hcproj(&archive, &ext)
+        .expect("reopen sanitized reserved project archive");
+    assert_eq!(opened.project_name, "CON");
+}

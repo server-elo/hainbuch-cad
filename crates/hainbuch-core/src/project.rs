@@ -18,12 +18,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_PACKAGE_VERSION: u32 = 1;
 /// Maximum total uncompressed payload allowed across all entries in a `.hcproj` ZIP archive (128 MiB).
 pub const MAX_TOTAL_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum uncompressed size allowed for a single entry in a `.hcproj` ZIP archive (128 MiB).
 pub const MAX_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum on-disk `.hcproj` archive file size accepted when opening (144 MiB).
+const MAX_ARCHIVE_FILE_BYTES: usize = MAX_TOTAL_UNCOMPRESSED_BYTES + 16 * 1024 * 1024;
+/// Maximum number of entries allowed inside a `.hcproj` ZIP archive.
+const MAX_ZIP_ENTRIES: usize = 16_384;
+/// Maximum recursion depth for nested subassemblies inside `.hcproj`.
+const MAX_SUBASSEMBLY_DEPTH: usize = 64;
+/// Maximum byte length of a single archive path segment.
+const MAX_PATH_SEGMENT_BYTES: usize = 255;
+/// Maximum byte length of a full archive path.
+const MAX_ARCHIVE_PATH_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -37,6 +48,25 @@ pub struct ProjectManifest {
     pub sha256_inventory: BTreeMap<String, String>,
 }
 
+/// Indicates how [`ProjectPackage::recover_and_open_hcproj`] obtained the opened archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectRecoverySource {
+    /// Opened directly from the primary `.hcproj` file.
+    Primary,
+    /// Primary `.hcproj` was missing, empty, or physically truncated mid-write and was atomically
+    /// restored from its verified sibling backup archive.
+    RestoredFromBackup,
+}
+
+/// Audit summary produced by [`ProjectPackage::recover_and_open_hcproj`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRecoveryReport {
+    pub source: ProjectRecoverySource,
+    pub recovered_from: Option<PathBuf>,
+    pub cleaned_temp_files: Vec<PathBuf>,
+    pub removed_stale_backup: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectPackage {
     pub project_name: String,
@@ -46,6 +76,15 @@ pub struct ProjectPackage {
     pub revisions: Vec<DrawingRevisionEntry>,
     /// Workspace directory where embedded external imports were extracted (if opened from `.hcproj`).
     pub extracted_dir: Option<PathBuf>,
+}
+
+struct ValidatedProjectArchive {
+    project_name: String,
+    part: PartDocument,
+    drawing: Option<DrawingDocument>,
+    assembly: Option<AssemblyDocument>,
+    revisions: Vec<DrawingRevisionEntry>,
+    imports_to_extract: Vec<(String, Vec<u8>)>,
 }
 
 impl ProjectPackage {
@@ -68,10 +107,56 @@ impl ProjectPackage {
         }
     }
 
+    /// Returns the deterministic sibling backup path used during crash-safe replacement of `path`.
+    pub fn backup_path_for(path: &Path) -> PathBuf {
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("project");
+        path.with_file_name(format!(".{stem}.bak"))
+    }
+
     /// Saves a self-contained portable `.hcproj` ZIP archive, embedding raw bytes of every
     /// referenced `ImportedStep` file under `imports/` so moving/deleting source files or opening
     /// on another Windows/macOS/Linux PC never breaks external geometry references.
+    ///
+    /// Uses exclusive `create_new` sibling staging, full `sync_all()` durability barriers,
+    /// durable pre-replacement backup preservation, and parent directory sync so pre-planted
+    /// `.tmp` symlinks cannot redirect writes and mid-write failures never corrupt an existing
+    /// `.hcproj` archive.
     pub fn save_hcproj(&self, path: &Path) -> Result<ProjectManifest, CoreError> {
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| {
+                CoreError::InvalidDocument(format!(
+                    "Ungueltiger .hcproj Zielpfad ohne Dateinamen: '{}'",
+                    path.display()
+                ))
+            })?;
+
+        // Refuse to write over a pre-existing symlink or non-regular target (directory/FIFO).
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist ein Symlink und wird abgelehnt: '{}'",
+                        path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Speicherziel ist keine regulaere Datei: '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         let mut inventory: BTreeMap<String, String> = BTreeMap::new();
 
@@ -85,25 +170,8 @@ impl ProjectPackage {
             &mut entries,
         )?;
 
-        let safe_part_name: String = self
-            .project_name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let part_entry = format!(
-            "parts/{}.hcad",
-            if safe_part_name.is_empty() {
-                "Part1"
-            } else {
-                &safe_part_name
-            }
-        );
+        let safe_part_name = sanitize_part_entry_stem(&self.project_name);
+        let part_entry = format!("parts/{safe_part_name}.hcad");
         let part_bytes = serde_json::to_vec_pretty(&portable_part)?;
         inventory.insert(part_entry.clone(), sha256_hex(&part_bytes));
         entries.push((part_entry.clone(), part_bytes));
@@ -125,6 +193,7 @@ impl ProjectPackage {
                 &mut used_import_names,
                 &mut inventory,
                 &mut entries,
+                0,
             )?;
             let e = "assembly/assembly.hcasm".to_string();
             let bytes = serde_json::to_vec_pretty(&portable_asm)?;
@@ -178,177 +247,879 @@ impl ProjectPackage {
         }
 
         let zip_bytes = write_zip_deflate(&all_entries)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("project");
-        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, &zip_bytes)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
+        atomic_write_hcproj_with_backup(path, stem, &zip_bytes)?;
         Ok(manifest)
     }
 
-    /// Opens a `.hcproj` archive, verifies every file's SHA-256 digest against `manifest.json`,
-    /// extracts embedded STEP imports into `extract_dir`, and remaps `ImportedStep` paths so the
-    /// project rebuilds cleanly with zero dependency on the original author's filesystem.
+    /// Opens a `.hcproj` archive strictly fail-closed:
+    /// 1. Reads the archive through a bounded regular-file reader (rejecting symlinks/FIFOs/size races).
+    /// 2. Validates the entire ZIP structure, entry modes, cross-platform case/Unicode canonical
+    ///    uniqueness, Windows/POSIX path safety, `manifest.json`, complete SHA-256 inventory, AND
+    ///    all JSON payloads (`part.hcad`, `drawing.hcdrw`, `assembly.hcasm`, `revisions.json`)
+    ///    strictly in memory BEFORE creating any directory or writing a single byte to `extract_dir`.
+    /// 3. Verifies `extract_dir` and target subpaths via `symlink_metadata` (never following host
+    ///    symlinks) and extracts embedded STEP imports atomically.
     pub fn open_hcproj(path: &Path, extract_dir: &Path) -> Result<Self, CoreError> {
-        let meta = std::fs::metadata(path)?;
-        if meta.len() > (MAX_TOTAL_UNCOMPRESSED_BYTES as u64).saturating_add(16 * 1024 * 1024) {
-            return Err(CoreError::InvalidDocument(format!(
-                ".hcproj Archiv ueberschreitet die zulaessige Dateigroesse ({} Bytes)",
-                meta.len()
-            )));
-        }
-        let raw = std::fs::read(path)?;
-        let files = read_zip_archive(&raw).map_err(CoreError::InvalidDocument)?;
-
-        let manifest_bytes = files.get("manifest.json").ok_or_else(|| {
-            CoreError::InvalidDocument("manifest.json fehlt im .hcproj Paket".into())
-        })?;
-        let manifest: ProjectManifest = serde_json::from_slice(manifest_bytes)?;
-        if manifest.schema_version > PROJECT_PACKAGE_VERSION {
-            return Err(CoreError::UnsupportedVersion {
-                found: manifest.schema_version,
-                supported: PROJECT_PACKAGE_VERSION,
-            });
-        }
-
-        // Require primary manifest entries to be covered by the SHA-256 inventory
-        if !manifest
-            .sha256_inventory
-            .contains_key(&manifest.active_part_entry)
-        {
-            return Err(CoreError::InvalidDocument(format!(
-                "Aktives Teil '{}' fehlt im SHA-256-Inventar",
-                manifest.active_part_entry
-            )));
-        }
-        if let Some(ref d_entry) = manifest.drawing_entry {
-            if !manifest.sha256_inventory.contains_key(d_entry) {
-                return Err(CoreError::InvalidDocument(format!(
-                    "Zeichnung '{d_entry}' fehlt im SHA-256-Inventar"
-                )));
-            }
-        }
-        if let Some(ref a_entry) = manifest.assembly_entry {
-            if !manifest.sha256_inventory.contains_key(a_entry) {
-                return Err(CoreError::InvalidDocument(format!(
-                    "Baugruppe '{a_entry}' fehlt im SHA-256-Inventar"
-                )));
-            }
-        }
-        if files.contains_key("history/revisions.json")
-            && !manifest
-                .sha256_inventory
-                .contains_key("history/revisions.json")
-        {
-            return Err(CoreError::InvalidDocument(
-                "Unverifizierter Revisionsverlauf 'history/revisions.json' fehlt im SHA-256-Inventar"
-                    .into(),
-            ));
-        }
-
-        // Verify SHA-256 integrity of every archived asset
-        for (entry_name, expected_sha) in &manifest.sha256_inventory {
-            let bytes = files.get(entry_name).ok_or_else(|| {
-                CoreError::InvalidDocument(format!("Fehlender Paket-Eintrag: {entry_name}"))
-            })?;
-            let actual_sha = sha256_hex(bytes);
-            if actual_sha != *expected_sha {
-                return Err(CoreError::InvalidDocument(format!(
-                    "SHA-256 Pruefsummenfehler fuer '{entry_name}' (erwartet {expected_sha}, erhalten {actual_sha})"
-                )));
-            }
-        }
-
-        // Extract ONLY verified embedded imports safely (preventing path traversal & unverified drops)
-        std::fs::create_dir_all(extract_dir)?;
-        for (entry_name, bytes) in &files {
-            if let Some(fname) = entry_name.strip_prefix("imports/") {
-                if !manifest.sha256_inventory.contains_key(entry_name) {
-                    return Err(CoreError::InvalidDocument(format!(
-                        "Unverifizierter Import-Eintrag nicht im SHA-256-Inventar: {entry_name}"
-                    )));
-                }
-                if !is_safe_import_filename(fname) {
-                    return Err(CoreError::InvalidDocument(format!(
-                        "Ungueltiger Import-Pfad im Paket: {entry_name}"
-                    )));
-                }
-                let imp_dir = extract_dir.join("imports");
-                std::fs::create_dir_all(&imp_dir)?;
-                std::fs::write(imp_dir.join(fname), bytes)?;
-            }
-        }
-
-        let part_bytes = files.get(&manifest.active_part_entry).ok_or_else(|| {
-            CoreError::InvalidDocument(format!(
-                "Aktives Teil '{}' fehlt im Paket",
-                manifest.active_part_entry
-            ))
-        })?;
-        let mut part = PartDocument::from_json_str(
-            std::str::from_utf8(part_bytes)
-                .map_err(|e| CoreError::InvalidDocument(format!("Ungueltiges UTF-8: {e}")))?,
-        )?;
-
-        // Remap portable `imports/<file>` references to extracted local paths (rejecting traversal/host paths)
-        remap_part_steps(&mut part, extract_dir, &manifest.sha256_inventory)?;
-
-        let drawing = if let Some(ref d_entry) = manifest.drawing_entry {
-            if let Some(b) = files.get(d_entry) {
-                let s = std::str::from_utf8(b)
-                    .map_err(|e| CoreError::InvalidDocument(format!("Drawing UTF-8: {e}")))?;
-                Some(DrawingDocument::from_json_str(s)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let assembly = if let Some(ref a_entry) = manifest.assembly_entry {
-            if let Some(b) = files.get(a_entry) {
-                let s = std::str::from_utf8(b)
-                    .map_err(|e| CoreError::InvalidDocument(format!("Assembly UTF-8: {e}")))?;
-                let mut asm = AssemblyDocument::from_json_str(s)?;
-                remap_assembly_steps(&mut asm, extract_dir, &manifest.sha256_inventory)?;
-                Some(asm)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let revisions = if let Some(b) = files.get("history/revisions.json") {
-            serde_json::from_slice::<Vec<DrawingRevisionEntry>>(b).map_err(|e| {
-                CoreError::InvalidDocument(format!(
-                    "Ungueltiger Revisionsverlauf 'history/revisions.json': {e}"
-                ))
-            })?
-        } else {
-            Vec::new()
-        };
-
+        let raw = read_regular_file_bounded(path, MAX_ARCHIVE_FILE_BYTES, ".hcproj Archiv")?;
+        let validated = validate_hcproj_bytes_in_memory(&raw, extract_dir)?;
+        extract_verified_imports_safely(extract_dir, &validated.imports_to_extract)?;
         Ok(Self {
-            project_name: manifest.project_name,
-            part,
-            drawing,
-            assembly,
-            revisions,
+            project_name: validated.project_name,
+            part: validated.part,
+            drawing: validated.drawing,
+            assembly: validated.assembly,
+            revisions: validated.revisions,
             extracted_dir: Some(extract_dir.to_path_buf()),
         })
+    }
+
+    /// Crash-recovery aware `.hcproj` opener.
+    ///
+    /// - If the primary archive at `path` is valid, opens it cleanly, removes orphaned incomplete
+    ///   staging `.tmp` files and any leftover `.bak` file, and reports
+    ///   [`ProjectRecoverySource::Primary`].
+    /// - If the primary archive is missing, empty (0 bytes), or physically truncated mid-write
+    ///   (`PK\x03\x04` prefix without complete ZIP structure) AND a valid, non-symlink sibling
+    ///   backup exists at [`Self::backup_path_for`], validates the backup strictly in memory,
+    ///   extracts safely, atomically restores the backup to `path`, cleans up stale artifacts, and
+    ///   reports [`ProjectRecoverySource::RestoredFromBackup`].
+    /// - If the primary archive is a complete ZIP that fails integrity/security checks (e.g.
+    ///   SHA-256 mismatch, bad CRC, hostile path/symlink/collision, invalid manifest/JSON) or is
+    ///   a symlink/non-regular file, **fails closed** without ever masking tampering via `.bak`.
+    pub fn recover_and_open_hcproj(
+        path: &Path,
+        extract_dir: &Path,
+    ) -> Result<(Self, ProjectRecoveryReport), CoreError> {
+        let primary_err = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(CoreError::Io(e)),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Archiv: Symlink abgelehnt ('{}')",
+                        path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Archiv: Keine regulaere Datei ('{}')",
+                        path.display()
+                    )));
+                }
+                let raw =
+                    read_regular_file_bounded(path, MAX_ARCHIVE_FILE_BYTES, ".hcproj Archiv")?;
+                if raw.is_empty() {
+                    Some(CoreError::InvalidDocument(
+                        "Datei ist leer (0 Bytes, moeglicher Schreibabbruch)".into(),
+                    ))
+                } else {
+                    match validate_hcproj_bytes_in_memory(&raw, extract_dir) {
+                        Ok(validated) => {
+                            extract_verified_imports_safely(
+                                extract_dir,
+                                &validated.imports_to_extract,
+                            )?;
+                            let cleaned_temp_files = cleanup_stale_sibling_temps(path);
+                            let removed_stale_backup = remove_stale_backup_if_regular(path);
+                            let pkg = Self {
+                                project_name: validated.project_name,
+                                part: validated.part,
+                                drawing: validated.drawing,
+                                assembly: validated.assembly,
+                                revisions: validated.revisions,
+                                extracted_dir: Some(extract_dir.to_path_buf()),
+                            };
+                            return Ok((
+                                pkg,
+                                ProjectRecoveryReport {
+                                    source: ProjectRecoverySource::Primary,
+                                    recovered_from: None,
+                                    cleaned_temp_files,
+                                    removed_stale_backup,
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            // Only treat physically truncated ZIP writes as crash-recoverable;
+                            // never silently mask tampered/hostile archives via `.bak`.
+                            if is_physically_truncated_zip(&raw) {
+                                Some(err)
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let original_err = primary_err.unwrap_or_else(|| {
+            CoreError::InvalidDocument("Unbekannter Fehler beim Oeffnen von .hcproj".into())
+        });
+        let backup_path = Self::backup_path_for(path);
+        match std::fs::symlink_metadata(&backup_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(original_err),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(CoreError::InvalidDocument(format!(
+                        ".hcproj Backup ist keine regulaere Datei (Symlink/Spezialdatei abgelehnt): '{}'",
+                        backup_path.display()
+                    )));
+                }
+            }
+        }
+
+        let backup_raw = read_regular_file_bounded(
+            &backup_path,
+            MAX_ARCHIVE_FILE_BYTES,
+            ".hcproj Backup-Archiv",
+        )?;
+        let validated = validate_hcproj_bytes_in_memory(&backup_raw, extract_dir)?;
+        // Validate and extract into extract_dir before mutating primary path on disk.
+        extract_verified_imports_safely(extract_dir, &validated.imports_to_extract)?;
+
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| {
+                CoreError::InvalidDocument(format!(
+                    "Ungueltiger .hcproj Zielpfad fuer Wiederherstellung: '{}'",
+                    path.display()
+                ))
+            })?;
+        atomic_write_file_durable(path, stem, &backup_raw)?;
+        let removed_stale_backup = remove_stale_backup_if_regular(path);
+        let cleaned_temp_files = cleanup_stale_sibling_temps(path);
+
+        let pkg = Self {
+            project_name: validated.project_name,
+            part: validated.part,
+            drawing: validated.drawing,
+            assembly: validated.assembly,
+            revisions: validated.revisions,
+            extracted_dir: Some(extract_dir.to_path_buf()),
+        };
+        Ok((
+            pkg,
+            ProjectRecoveryReport {
+                source: ProjectRecoverySource::RestoredFromBackup,
+                recovered_from: Some(backup_path),
+                cleaned_temp_files,
+                removed_stale_backup,
+            },
+        ))
+    }
+}
+
+fn next_unique_nonce() -> u64 {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // SplitMix64 mix of pid, timestamp nanos, and monotonic counter for unpredictable sibling names.
+    let mut z = nanos
+        .wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add((std::process::id() as u64).rotate_left(17));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn parent_dir_for(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn create_exclusive_sibling_file(
+    parent: &Path,
+    stem: &str,
+    suffix: &str,
+) -> Result<(PathBuf, std::fs::File), CoreError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let nonce = next_unique_nonce();
+        let candidate = parent.join(format!(".{stem}.{pid}.{nonce:016x}.{suffix}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("Konnte keine exklusive temporaere Datei fuer '{stem}' anlegen"),
+    )))
+}
+
+fn write_and_sync_exclusive_file(
+    parent: &Path,
+    stem: &str,
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, CoreError> {
+    let (tmp_path, mut tmp_file) = create_exclusive_sibling_file(parent, stem, suffix)?;
+    let write_res: Result<(), CoreError> = (|| {
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        let written = tmp_file.metadata()?.len();
+        if written != bytes.len() as u64 {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "Unvollstaendiger Schreibvorgang ({written} != {} Bytes)",
+                bytes.len()
+            ))));
+        }
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(tmp_path)
+}
+
+fn replace_file_cross_platform(
+    src_tmp: &Path,
+    dest: &Path,
+    rollback_backup: Option<&Path>,
+) -> Result<(), CoreError> {
+    match std::fs::rename(src_tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if dest.exists() {
+                    std::fs::remove_file(dest)?;
+                    if let Err(second_err) = std::fs::rename(src_tmp, dest) {
+                        if let Some(bak) = rollback_backup {
+                            let _ = std::fs::rename(bak, dest);
+                        }
+                        let _ = std::fs::remove_file(src_tmp);
+                        return Err(CoreError::Io(second_err));
+                    }
+                    return Ok(());
+                }
+                let _ = rollback_backup;
+                let _ = std::fs::remove_file(src_tmp);
+                Err(CoreError::Io(first_err))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = rollback_backup;
+                let _ = std::fs::remove_file(src_tmp);
+                Err(CoreError::Io(first_err))
+            }
+        }
+    }
+}
+
+fn atomic_write_file_durable(path: &Path, stem: &str, bytes: &[u8]) -> Result<(), CoreError> {
+    let parent = parent_dir_for(path);
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", bytes)?;
+    replace_file_cross_platform(&tmp_path, path, None)?;
+    sync_dir_best_effort(parent);
+    Ok(())
+}
+
+fn create_durable_backup_copy(
+    existing_primary: &Path,
+    backup_path: &Path,
+    parent: &Path,
+    stem: &str,
+) -> Result<(), CoreError> {
+    // Reject a pre-planted symlink at the backup path.
+    match std::fs::symlink_metadata(backup_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CoreError::InvalidDocument(format!(
+                    ".hcproj Backup-Pfad ist ein Symlink oder keine regulaere Datei: '{}'",
+                    backup_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut src_file = open_verified_regular_file(existing_primary, ".hcproj Bestandsdatei")?;
+    let expected_len = src_file.metadata()?.len();
+    let (bak_tmp, mut bak_file) = create_exclusive_sibling_file(parent, stem, "bak.tmp")?;
+    let copy_res: Result<(), CoreError> = (|| {
+        let copied = std::io::copy(&mut src_file, &mut bak_file)?;
+        bak_file.flush()?;
+        bak_file.sync_all()?;
+        if copied != expected_len {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "Unvollstaendige Backup-Kopie ({copied} != {expected_len} Bytes)"
+            ))));
+        }
+        Ok(())
+    })();
+    drop(bak_file);
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&bak_tmp);
+        return Err(err);
+    }
+    replace_file_cross_platform(&bak_tmp, backup_path, None)?;
+    sync_dir_best_effort(parent);
+    Ok(())
+}
+
+fn atomic_write_hcproj_with_backup(
+    path: &Path,
+    stem: &str,
+    zip_bytes: &[u8],
+) -> Result<(), CoreError> {
+    let parent = parent_dir_for(path);
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // 1. Write and durably fsync the new archive into an exclusive sibling temp file.
+    let tmp_path = write_and_sync_exclusive_file(parent, stem, "tmp", zip_bytes)?;
+
+    // 2. If a primary file already exists, stage a durable backup copy before replacement.
+    let backup_path = ProjectPackage::backup_path_for(path);
+    let created_backup = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(CoreError::InvalidDocument(format!(
+                    ".hcproj Speicherziel ist ein Symlink oder keine regulaere Datei: '{}'",
+                    path.display()
+                )));
+            }
+            if let Err(err) = create_durable_backup_copy(path, &backup_path, parent, stem) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    };
+
+    // 3. Atomically replace the target (with Windows rollback onto backup_path if needed).
+    let backup_ref = created_backup.then_some(backup_path.as_path());
+    if let Err(err) = replace_file_cross_platform(&tmp_path, path, backup_ref) {
+        if created_backup {
+            // Primary remained untouched (or was rolled back on Windows); remove transient backup.
+            let _ = std::fs::remove_file(&backup_path);
+        }
+        return Err(err);
+    }
+    sync_dir_best_effort(parent);
+
+    // 4. Primary is durably committed; clean up the transient replacement backup.
+    if created_backup {
+        let _ = std::fs::remove_file(&backup_path);
+        sync_dir_best_effort(parent);
+    }
+    Ok(())
+}
+
+fn open_verified_regular_file(
+    path: &Path,
+    context_label: &str,
+) -> Result<std::fs::File, CoreError> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(CoreError::InvalidDocument(format!(
+            "{context_label}: Symlink abgelehnt ('{}')",
+            path.display()
+        )));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(CoreError::InvalidDocument(format!(
+            "{context_label}: Keine regulaere Datei (FIFO/Verzeichnis/Geraet abgelehnt): '{}'",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(CoreError::InvalidDocument(format!(
+            "{context_label}: Geoeffnete Datei ist keine regulaere Datei: '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(CoreError::InvalidDocument(format!(
+                "{context_label}: Dateiaustausch (TOCTOU) beim Oeffnen erkannt: '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    context_label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let file = open_verified_regular_file(path, context_label)?;
+    let fmeta = file.metadata()?;
+    if fmeta.len() > max_bytes as u64 {
+        return Err(CoreError::InvalidDocument(format!(
+            "{context_label} ueberschreitet die zulaessige Dateigroesse ({} > {max_bytes} Bytes)",
+            fmeta.len()
+        )));
+    }
+    let prealloc = usize::try_from(fmeta.len())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut buf = Vec::with_capacity(prealloc);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(CoreError::InvalidDocument(format!(
+            "{context_label} ueberschreitet die zulaessige Dateigroesse ({max_bytes} Bytes)"
+        )));
+    }
+    Ok(buf)
+}
+
+fn cleanup_stale_sibling_temps(path: &Path) -> Vec<PathBuf> {
+    let mut cleaned = Vec::new();
+    let Some(stem) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return cleaned;
+    };
+    let parent = parent_dir_for(path);
+    let prefix = format!(".{stem}.");
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return cleaned;
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(&prefix) && name_str.ends_with(".tmp") {
+            let p = ent.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                    && std::fs::remove_file(&p).is_ok()
+                {
+                    cleaned.push(p);
+                }
+            }
+        }
+    }
+    cleaned.sort();
+    cleaned
+}
+
+fn remove_stale_backup_if_regular(path: &Path) -> bool {
+    let backup_path = ProjectPackage::backup_path_for(path);
+    if let Ok(meta) = std::fs::symlink_metadata(&backup_path) {
+        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+            return std::fs::remove_file(&backup_path).is_ok();
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY when `raw` looks like a physically truncated/incomplete ZIP stream
+/// (empty, or starts with a PKWARE Local File Header `PK\x03\x04` and lacks a structurally
+/// complete EOCD + Central Directory). Complete ZIP archives that fail CRC, SHA-256, JSON,
+/// manifest, symlink, or path-security validation return `false` so recovery never masks tampering.
+fn is_physically_truncated_zip(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    // Any interrupted write of a PKWARE ZIP begins with local file header signature PK\x03\x04.
+    if raw.len() < 4 || raw.get(0..4) != Some(&[0x50, 0x4B, 0x03, 0x04]) {
+        return false;
+    }
+    if raw.len() < 22 {
+        return true;
+    }
+    let Some(eocd) = find_valid_eocd(raw) else {
+        return true;
+    };
+    let (Ok(cd_size), Ok(cd_offset)) = (read_u32_le(raw, eocd + 12), read_u32_le(raw, eocd + 16))
+    else {
+        return true;
+    };
+    let Some(cd_end) = (cd_offset as usize).checked_add(cd_size as usize) else {
+        return true;
+    };
+    cd_end > eocd
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_hcproj_bytes_in_memory(
+    raw: &[u8],
+    extract_dir: &Path,
+) -> Result<ValidatedProjectArchive, CoreError> {
+    let files = read_zip_archive(raw).map_err(CoreError::InvalidDocument)?;
+
+    let manifest_bytes = files
+        .get("manifest.json")
+        .ok_or_else(|| CoreError::InvalidDocument("manifest.json fehlt im .hcproj Paket".into()))?;
+    let manifest: ProjectManifest = serde_json::from_slice(manifest_bytes)?;
+    if manifest.schema_version == 0 {
+        return Err(CoreError::InvalidDocument(
+            "Ungueltige .hcproj schema_version 0 (erwartet >= 1)".into(),
+        ));
+    }
+    if manifest.schema_version > PROJECT_PACKAGE_VERSION {
+        return Err(CoreError::UnsupportedVersion {
+            found: manifest.schema_version,
+            supported: PROJECT_PACKAGE_VERSION,
+        });
+    }
+
+    if manifest.sha256_inventory.contains_key("manifest.json") {
+        return Err(CoreError::InvalidDocument(
+            "manifest.json darf nicht im eigenen SHA-256-Inventar stehen".into(),
+        ));
+    }
+
+    // Require primary manifest entries to be covered by the SHA-256 inventory.
+    if !manifest
+        .sha256_inventory
+        .contains_key(&manifest.active_part_entry)
+    {
+        return Err(CoreError::InvalidDocument(format!(
+            "Aktives Teil '{}' fehlt im SHA-256-Inventar",
+            manifest.active_part_entry
+        )));
+    }
+    if let Some(ref d_entry) = manifest.drawing_entry {
+        if !manifest.sha256_inventory.contains_key(d_entry) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Zeichnung '{d_entry}' fehlt im SHA-256-Inventar"
+            )));
+        }
+    }
+    if let Some(ref a_entry) = manifest.assembly_entry {
+        if !manifest.sha256_inventory.contains_key(a_entry) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Baugruppe '{a_entry}' fehlt im SHA-256-Inventar"
+            )));
+        }
+    }
+
+    // Enforce exact 1:1 coverage between non-manifest ZIP entries and manifest.sha256_inventory.
+    for entry_name in files.keys() {
+        if entry_name != "manifest.json" && !manifest.sha256_inventory.contains_key(entry_name) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Unverifizierter Paket-Eintrag fehlt im SHA-256-Inventar: '{entry_name}'"
+            )));
+        }
+    }
+
+    // Verify SHA-256 integrity of every archived asset in memory.
+    for (entry_name, expected_sha) in &manifest.sha256_inventory {
+        if !is_valid_sha256_hex(expected_sha) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Ungueltiges SHA-256-Format im Inventar fuer '{entry_name}'"
+            )));
+        }
+        let bytes = files.get(entry_name).ok_or_else(|| {
+            CoreError::InvalidDocument(format!("Fehlender Paket-Eintrag: {entry_name}"))
+        })?;
+        let actual_sha = sha256_hex(bytes);
+        if actual_sha != *expected_sha {
+            return Err(CoreError::InvalidDocument(format!(
+                "SHA-256 Pruefsummenfehler fuer '{entry_name}' (erwartet {expected_sha}, erhalten {actual_sha})"
+            )));
+        }
+    }
+
+    // Validate all embedded import filenames strictly in memory before touching disk.
+    let mut imports_to_extract: Vec<(String, Vec<u8>)> = Vec::new();
+    for (entry_name, bytes) in &files {
+        if let Some(fname) = entry_name.strip_prefix("imports/") {
+            if !is_safe_import_filename(fname) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Ungueltiger Import-Pfad im Paket: {entry_name}"
+                )));
+            }
+            imports_to_extract.push((fname.to_string(), bytes.clone()));
+        }
+    }
+
+    // Validate and parse PartDocument strictly in memory.
+    let part_bytes = files.get(&manifest.active_part_entry).ok_or_else(|| {
+        CoreError::InvalidDocument(format!(
+            "Aktives Teil '{}' fehlt im Paket",
+            manifest.active_part_entry
+        ))
+    })?;
+    let mut part = PartDocument::from_json_str(
+        std::str::from_utf8(part_bytes)
+            .map_err(|e| CoreError::InvalidDocument(format!("Ungueltiges UTF-8: {e}")))?,
+    )?;
+    remap_part_steps(&mut part, extract_dir, &manifest.sha256_inventory)?;
+
+    // Validate and parse optional DrawingDocument strictly in memory.
+    let drawing = if let Some(ref d_entry) = manifest.drawing_entry {
+        let b = files.get(d_entry).ok_or_else(|| {
+            CoreError::InvalidDocument(format!("Zeichnung '{d_entry}' fehlt im Paket"))
+        })?;
+        let s = std::str::from_utf8(b)
+            .map_err(|e| CoreError::InvalidDocument(format!("Drawing UTF-8: {e}")))?;
+        let drw = DrawingDocument::from_json_str(s)?;
+        if drw.schema_version == 0 {
+            return Err(CoreError::InvalidDocument(
+                "Ungueltige Drawing schema_version 0 im .hcproj Paket".into(),
+            ));
+        }
+        Some(drw)
+    } else {
+        None
+    };
+
+    // Validate and parse optional AssemblyDocument strictly in memory.
+    let assembly = if let Some(ref a_entry) = manifest.assembly_entry {
+        let b = files.get(a_entry).ok_or_else(|| {
+            CoreError::InvalidDocument(format!("Baugruppe '{a_entry}' fehlt im Paket"))
+        })?;
+        let s = std::str::from_utf8(b)
+            .map_err(|e| CoreError::InvalidDocument(format!("Assembly UTF-8: {e}")))?;
+        let mut asm = AssemblyDocument::from_json_str(s)?;
+        if asm.schema_version == 0 {
+            return Err(CoreError::InvalidDocument(
+                "Ungueltige Assembly schema_version 0 im .hcproj Paket".into(),
+            ));
+        }
+        remap_assembly_steps(&mut asm, extract_dir, &manifest.sha256_inventory, 0)?;
+        Some(asm)
+    } else {
+        None
+    };
+
+    // Validate and parse optional revisions log strictly in memory.
+    let revisions = if let Some(b) = files.get("history/revisions.json") {
+        serde_json::from_slice::<Vec<DrawingRevisionEntry>>(b).map_err(|e| {
+            CoreError::InvalidDocument(format!(
+                "Ungueltiger Revisionsverlauf 'history/revisions.json': {e}"
+            ))
+        })?
+    } else {
+        Vec::new()
+    };
+
+    Ok(ValidatedProjectArchive {
+        project_name: manifest.project_name,
+        part,
+        drawing,
+        assembly,
+        revisions,
+        imports_to_extract,
+    })
+}
+
+fn verify_path_not_symlink_dir(path: &Path, label: &str) -> Result<bool, CoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{label} ist ein Symlink und wird abgelehnt: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{label} ist kein Verzeichnis: '{}'",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn verify_target_not_symlink_file(path: &Path, label: &str) -> Result<(), CoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{label} ist ein Symlink und wird nicht ueberschrieben: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{label} ist keine regulaere Datei: '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Extracts pre-validated embedded imports into `extract_dir/imports/` without ever following
+/// symlinks at `extract_dir`, `extract_dir/imports`, or any target filename. Performs a full
+/// pre-flight check before creating any directory or writing any byte, and stages writes via
+/// exclusive `create_new` temp files + `sync_all()` + atomic rename.
+fn extract_verified_imports_safely(
+    extract_dir: &Path,
+    imports: &[(String, Vec<u8>)],
+) -> Result<(), CoreError> {
+    // 1. Pre-flight check on extract_dir, extract_dir/imports, and EVERY target file BEFORE writing.
+    let extract_existed = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
+    let imp_dir = extract_dir.join("imports");
+    let imp_dir_existed = if !imports.is_empty() && extract_existed {
+        let exists = verify_path_not_symlink_dir(&imp_dir, "Import-Extraktionsverzeichnis")?;
+        if exists {
+            for (fname, _) in imports {
+                verify_target_not_symlink_file(&imp_dir.join(fname), "Import-Zieldatei")?;
+            }
+        }
+        exists
+    } else {
+        false
+    };
+
+    // 2. Create extract_dir (if needed) and re-verify it is not a symlink.
+    if !extract_existed {
+        std::fs::create_dir_all(extract_dir)?;
+    }
+    let _ = verify_path_not_symlink_dir(extract_dir, "Extraktionsverzeichnis")?;
+
+    if imports.is_empty() {
+        return Ok(());
+    }
+
+    // 3. Create extract_dir/imports (if needed) and re-verify it is not a symlink.
+    if !imp_dir_existed {
+        match std::fs::create_dir(&imp_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = verify_path_not_symlink_dir(&imp_dir, "Import-Extraktionsverzeichnis")?;
+    #[cfg(unix)]
+    let imp_dir_id = {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(&imp_dir)?;
+        (m.dev(), m.ino())
+    };
+
+    // 4. Stage every import file into exclusive temp files first; clean up all on any failure.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(imports.len());
+    for (fname, bytes) in imports {
+        let dest = imp_dir.join(fname);
+        if let Err(err) = verify_target_not_symlink_file(&dest, "Import-Zieldatei") {
+            for (tmp, _) in &staged {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(err);
+        }
+        match write_and_sync_exclusive_file(&imp_dir, "hcproj_extract", "tmp", bytes) {
+            Ok(tmp_path) => staged.push((tmp_path, dest)),
+            Err(err) => {
+                for (tmp, _) in &staged {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    // 5. Re-verify directory identity & targets, then commit staged files atomically.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let cur = std::fs::symlink_metadata(&imp_dir)?;
+        if cur.file_type().is_symlink()
+            || !cur.file_type().is_dir()
+            || (cur.dev(), cur.ino()) != imp_dir_id
+        {
+            for (tmp, _) in &staged {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(CoreError::InvalidDocument(format!(
+                "Import-Extraktionsverzeichnis wurde waehrend der Extraktion ausgetauscht: '{}'",
+                imp_dir.display()
+            )));
+        }
+    }
+    for idx in 0..staged.len() {
+        let (ref tmp_path, ref dest_path) = staged[idx];
+        let commit_res = verify_target_not_symlink_file(dest_path, "Import-Zieldatei")
+            .and_then(|()| replace_file_cross_platform(tmp_path, dest_path, None));
+        if let Err(err) = commit_res {
+            for (rem_tmp, _) in staged.iter().skip(idx) {
+                let _ = std::fs::remove_file(rem_tmp);
+            }
+            return Err(err);
+        }
+    }
+    sync_dir_best_effort(&imp_dir);
+    Ok(())
+}
+
+fn sanitize_part_entry_stem(raw: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = safe.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "Part1".to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("Part_{trimmed}")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -366,9 +1137,16 @@ fn sanitize_import_filename(raw: &str, fallback: &str) -> String {
     while s.contains("..") {
         s = s.replace("..", "_");
     }
-    let trimmed = s.trim_matches(|c| c == '.' || c == '_');
+    let trimmed = s.trim_matches(|c| c == '.' || c == '_' || c == ' ');
     if !trimmed.is_empty() && is_safe_import_filename(trimmed) {
         trimmed.to_string()
+    } else if !trimmed.is_empty() && is_windows_reserved_name(trimmed) {
+        let prefixed = format!("imp_{trimmed}");
+        if is_safe_import_filename(&prefixed) {
+            prefixed
+        } else {
+            fallback.to_string()
+        }
     } else {
         fallback.to_string()
     }
@@ -381,11 +1159,17 @@ fn embed_step_file(
     inventory: &mut BTreeMap<String, String>,
     entries: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), CoreError> {
-    let raw_bytes = std::fs::read(&*src_path).map_err(|e| {
-        CoreError::InvalidDocument(format!(
-            "Externes STEP '{}' konnte fuer Projektpaket nicht gelesen werden: {e}",
+    let raw_bytes = read_regular_file_bounded(
+        src_path,
+        MAX_ENTRY_BYTES,
+        &format!("Externes STEP '{}'", src_path.display()),
+    )
+    .map_err(|e| match e {
+        CoreError::Io(io_err) => CoreError::InvalidDocument(format!(
+            "Externes STEP '{}' konnte fuer Projektpaket nicht gelesen werden: {io_err}",
             src_path.display()
-        ))
+        )),
+        other => other,
     })?;
     let raw_base = src_path
         .file_name()
@@ -394,27 +1178,27 @@ fn embed_step_file(
     let safe_fallback = sanitize_import_filename(&fallback_name, "import.step");
     let base_name = sanitize_import_filename(&raw_base, &safe_fallback);
 
-    let key_lower = base_name.to_ascii_lowercase();
-    let mut idx = *used_import_names.get(&key_lower).unwrap_or(&0);
+    let key_canonical = canonical_collision_key(&base_name);
+    let mut idx = *used_import_names.get(&key_canonical).unwrap_or(&0);
     let unique_name = loop {
         let candidate = if idx == 0 {
             base_name.clone()
         } else {
             format!("{idx}_{base_name}")
         };
-        let rel_candidate_lower = format!("imports/{candidate}").to_ascii_lowercase();
+        let rel_candidate_key = canonical_collision_key(&format!("imports/{candidate}"));
         let collides = inventory
             .keys()
-            .any(|k| k.to_ascii_lowercase() == rel_candidate_lower)
+            .any(|k| canonical_collision_key(k) == rel_candidate_key)
             || entries
                 .iter()
-                .any(|(k, _)| k.to_ascii_lowercase() == rel_candidate_lower);
+                .any(|(k, _)| canonical_collision_key(k) == rel_candidate_key);
         idx += 1;
         if !collides && is_safe_import_filename(&candidate) {
             break candidate;
         }
     };
-    used_import_names.insert(key_lower, idx);
+    used_import_names.insert(key_canonical, idx);
 
     let rel_entry = format!("imports/{unique_name}");
     inventory.insert(rel_entry.clone(), sha256_hex(&raw_bytes));
@@ -448,7 +1232,13 @@ fn embed_assembly_steps(
     used_import_names: &mut BTreeMap<String, usize>,
     inventory: &mut BTreeMap<String, String>,
     entries: &mut Vec<(String, Vec<u8>)>,
+    depth: usize,
 ) -> Result<(), CoreError> {
+    if depth > MAX_SUBASSEMBLY_DEPTH {
+        return Err(CoreError::InvalidDocument(format!(
+            "Unterbaugruppen-Verschachtelungstiefe ueberschreitet Limit ({MAX_SUBASSEMBLY_DEPTH})"
+        )));
+    }
     for comp in &mut asm.components {
         match &mut comp.source {
             ComponentSource::StepFile { path: src_path } => {
@@ -464,23 +1254,616 @@ fn embed_assembly_steps(
                 embed_part_steps(part, used_import_names, inventory, entries)?;
             }
             ComponentSource::SubAssembly(sub) => {
-                embed_assembly_steps(sub, used_import_names, inventory, entries)?;
+                embed_assembly_steps(sub, used_import_names, inventory, entries, depth + 1)?;
             }
         }
     }
     Ok(())
 }
 
+fn is_forbidden_control_or_bidi_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if stem.is_empty() {
+        return false;
+    }
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return true;
+    }
+    // Windows NT also reserves COM/LPT followed by superscript 1/2/3 (¹, ², ³).
+    if let Some(prefix) = stem.get(..3) {
+        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && matches!(stem.get(3..), Some("\u{00B9}" | "\u{00B2}" | "\u{00B3}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_archive_segment(seg: &str) -> Result<(), String> {
+    if seg.is_empty() {
+        return Err("Leeres Pfadsegment im ZIP-Archiv abgelehnt".into());
+    }
+    if seg.len() > MAX_PATH_SEGMENT_BYTES {
+        return Err(format!(
+            "Pfadsegment ueberschreitet maximale Laenge ({} > {MAX_PATH_SEGMENT_BYTES} Bytes)",
+            seg.len()
+        ));
+    }
+    if seg == "." || seg == ".." || seg.contains("..") {
+        return Err(format!("Path-Traversal-Segment '{seg}' abgelehnt"));
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(format!(
+            "Nachgestellter Punkt oder Leerzeichen in Segment '{seg}' abgelehnt"
+        ));
+    }
+    if is_windows_reserved_name(seg) {
+        return Err(format!(
+            "Reservierter Windows-Geraetename in Segment '{seg}' abgelehnt"
+        ));
+    }
+    for c in seg.chars() {
+        if is_forbidden_control_or_bidi_char(c)
+            || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        {
+            return Err(format!(
+                "Unzulaessiges Zeichen U+{:04X} im Archiv-Pfadsegment abgelehnt",
+                c as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_archive_entry_path(raw_name: &str, is_dir_entry: bool) -> Result<(), String> {
+    if raw_name.is_empty() {
+        return Err("Leerer ZIP-Eintragsname abgelehnt".into());
+    }
+    if raw_name.len() > MAX_ARCHIVE_PATH_BYTES {
+        return Err(format!(
+            "ZIP-Pfad ueberschreitet maximale Laenge ({} > {MAX_ARCHIVE_PATH_BYTES} Bytes)",
+            raw_name.len()
+        ));
+    }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return Err(format!("Absoluter ZIP-Pfad '{raw_name}' abgelehnt"));
+    }
+    if raw_name.contains('\\') || raw_name.contains('\0') || raw_name.contains(':') {
+        return Err(format!(
+            "Unsicherer Backslash/NUL/Laufwerk-Pfad im ZIP-Archiv abgelehnt: '{raw_name}'"
+        ));
+    }
+    let normalized = if is_dir_entry {
+        raw_name.strip_suffix('/').unwrap_or(raw_name)
+    } else {
+        if raw_name.ends_with('/') {
+            return Err(format!(
+                "Datei-Eintrag mit abschliessendem '/' abgelehnt: '{raw_name}'"
+            ));
+        }
+        raw_name
+    };
+    if normalized.is_empty() {
+        return Err(format!("Ungueltiger Wurzel-Pfad '{raw_name}' abgelehnt"));
+    }
+    if Path::new(normalized).is_absolute() {
+        return Err(format!("Absoluter ZIP-Pfad '{raw_name}' abgelehnt"));
+    }
+    for seg in normalized.split('/') {
+        validate_archive_segment(seg)?;
+    }
+    Ok(())
+}
+
 fn is_safe_import_filename(fname: &str) -> bool {
-    !fname.is_empty()
-        && fname != "."
-        && fname != ".."
-        && !fname.contains("..")
-        && !fname.contains('/')
-        && !fname.contains('\\')
-        && !fname.contains('\0')
-        && !fname.contains(':')
-        && !Path::new(fname).is_absolute()
+    !fname.is_empty() && !fname.contains('/') && validate_archive_entry_path(fname, false).is_ok()
+}
+
+/// Sorted Unicode canonical NFD + full case-fold lookup table for lowercase/caseless characters
+/// across Latin-1, Latin Extended-A/B/Additional, Greek, Cyrillic, and Japanese Kana.
+/// Combined with Rust `char::to_lowercase()`, algorithmic Hangul NFD decomposition, and UAX #15
+/// canonical combining class ordering, this detects cross-platform case + NFC/NFD collisions
+/// without adding external crate dependencies.
+const CANONICAL_NFD_FOLD_TABLE: &[(char, &str)] = &[
+    ('\u{00B5}', "\u{03BC}"),
+    ('\u{00DF}', "ss"),
+    ('\u{00E0}', "a\u{0300}"),
+    ('\u{00E1}', "a\u{0301}"),
+    ('\u{00E2}', "a\u{0302}"),
+    ('\u{00E3}', "a\u{0303}"),
+    ('\u{00E4}', "a\u{0308}"),
+    ('\u{00E5}', "a\u{030A}"),
+    ('\u{00E7}', "c\u{0327}"),
+    ('\u{00E8}', "e\u{0300}"),
+    ('\u{00E9}', "e\u{0301}"),
+    ('\u{00EA}', "e\u{0302}"),
+    ('\u{00EB}', "e\u{0308}"),
+    ('\u{00EC}', "i\u{0300}"),
+    ('\u{00ED}', "i\u{0301}"),
+    ('\u{00EE}', "i\u{0302}"),
+    ('\u{00EF}', "i\u{0308}"),
+    ('\u{00F1}', "n\u{0303}"),
+    ('\u{00F2}', "o\u{0300}"),
+    ('\u{00F3}', "o\u{0301}"),
+    ('\u{00F4}', "o\u{0302}"),
+    ('\u{00F5}', "o\u{0303}"),
+    ('\u{00F6}', "o\u{0308}"),
+    ('\u{00F9}', "u\u{0300}"),
+    ('\u{00FA}', "u\u{0301}"),
+    ('\u{00FB}', "u\u{0302}"),
+    ('\u{00FC}', "u\u{0308}"),
+    ('\u{00FD}', "y\u{0301}"),
+    ('\u{00FF}', "y\u{0308}"),
+    ('\u{0101}', "a\u{0304}"),
+    ('\u{0103}', "a\u{0306}"),
+    ('\u{0105}', "a\u{0328}"),
+    ('\u{0107}', "c\u{0301}"),
+    ('\u{0109}', "c\u{0302}"),
+    ('\u{010B}', "c\u{0307}"),
+    ('\u{010D}', "c\u{030C}"),
+    ('\u{010F}', "d\u{030C}"),
+    ('\u{0113}', "e\u{0304}"),
+    ('\u{0115}', "e\u{0306}"),
+    ('\u{0117}', "e\u{0307}"),
+    ('\u{0119}', "e\u{0328}"),
+    ('\u{011B}', "e\u{030C}"),
+    ('\u{011D}', "g\u{0302}"),
+    ('\u{011F}', "g\u{0306}"),
+    ('\u{0121}', "g\u{0307}"),
+    ('\u{0123}', "g\u{0327}"),
+    ('\u{0125}', "h\u{0302}"),
+    ('\u{0129}', "i\u{0303}"),
+    ('\u{012B}', "i\u{0304}"),
+    ('\u{012D}', "i\u{0306}"),
+    ('\u{012F}', "i\u{0328}"),
+    ('\u{0135}', "j\u{0302}"),
+    ('\u{0137}', "k\u{0327}"),
+    ('\u{013A}', "l\u{0301}"),
+    ('\u{013C}', "l\u{0327}"),
+    ('\u{013E}', "l\u{030C}"),
+    ('\u{0144}', "n\u{0301}"),
+    ('\u{0146}', "n\u{0327}"),
+    ('\u{0148}', "n\u{030C}"),
+    ('\u{0149}', "\u{02BC}n"),
+    ('\u{014D}', "o\u{0304}"),
+    ('\u{014F}', "o\u{0306}"),
+    ('\u{0151}', "o\u{030B}"),
+    ('\u{0155}', "r\u{0301}"),
+    ('\u{0157}', "r\u{0327}"),
+    ('\u{0159}', "r\u{030C}"),
+    ('\u{015B}', "s\u{0301}"),
+    ('\u{015D}', "s\u{0302}"),
+    ('\u{015F}', "s\u{0327}"),
+    ('\u{0161}', "s\u{030C}"),
+    ('\u{0163}', "t\u{0327}"),
+    ('\u{0165}', "t\u{030C}"),
+    ('\u{0169}', "u\u{0303}"),
+    ('\u{016B}', "u\u{0304}"),
+    ('\u{016D}', "u\u{0306}"),
+    ('\u{016F}', "u\u{030A}"),
+    ('\u{0171}', "u\u{030B}"),
+    ('\u{0173}', "u\u{0328}"),
+    ('\u{0175}', "w\u{0302}"),
+    ('\u{0177}', "y\u{0302}"),
+    ('\u{017A}', "z\u{0301}"),
+    ('\u{017C}', "z\u{0307}"),
+    ('\u{017E}', "z\u{030C}"),
+    ('\u{017F}', "s"),
+    ('\u{01A1}', "o\u{031B}"),
+    ('\u{01B0}', "u\u{031B}"),
+    ('\u{01CE}', "a\u{030C}"),
+    ('\u{01D0}', "i\u{030C}"),
+    ('\u{01D2}', "o\u{030C}"),
+    ('\u{01D4}', "u\u{030C}"),
+    ('\u{01D6}', "u\u{0308}\u{0304}"),
+    ('\u{01D8}', "u\u{0308}\u{0301}"),
+    ('\u{01DA}', "u\u{0308}\u{030C}"),
+    ('\u{01DC}', "u\u{0308}\u{0300}"),
+    ('\u{01DF}', "a\u{0308}\u{0304}"),
+    ('\u{01E1}', "a\u{0307}\u{0304}"),
+    ('\u{01E3}', "\u{00E6}\u{0304}"),
+    ('\u{01E7}', "g\u{030C}"),
+    ('\u{01E9}', "k\u{030C}"),
+    ('\u{01EB}', "o\u{0328}"),
+    ('\u{01ED}', "o\u{0328}\u{0304}"),
+    ('\u{01EF}', "\u{0292}\u{030C}"),
+    ('\u{01F0}', "j\u{030C}"),
+    ('\u{01F5}', "g\u{0301}"),
+    ('\u{01F9}', "n\u{0300}"),
+    ('\u{01FB}', "a\u{030A}\u{0301}"),
+    ('\u{01FD}', "\u{00E6}\u{0301}"),
+    ('\u{01FF}', "\u{00F8}\u{0301}"),
+    ('\u{0201}', "a\u{030F}"),
+    ('\u{0203}', "a\u{0311}"),
+    ('\u{0205}', "e\u{030F}"),
+    ('\u{0207}', "e\u{0311}"),
+    ('\u{0209}', "i\u{030F}"),
+    ('\u{020B}', "i\u{0311}"),
+    ('\u{020D}', "o\u{030F}"),
+    ('\u{020F}', "o\u{0311}"),
+    ('\u{0211}', "r\u{030F}"),
+    ('\u{0213}', "r\u{0311}"),
+    ('\u{0215}', "u\u{030F}"),
+    ('\u{0217}', "u\u{0311}"),
+    ('\u{0219}', "s\u{0326}"),
+    ('\u{021B}', "t\u{0326}"),
+    ('\u{021F}', "h\u{030C}"),
+    ('\u{0227}', "a\u{0307}"),
+    ('\u{0229}', "e\u{0327}"),
+    ('\u{022B}', "o\u{0308}\u{0304}"),
+    ('\u{022D}', "o\u{0303}\u{0304}"),
+    ('\u{022F}', "o\u{0307}"),
+    ('\u{0231}', "o\u{0307}\u{0304}"),
+    ('\u{0233}', "y\u{0304}"),
+    ('\u{0345}', "\u{03B9}"),
+    ('\u{0374}', "\u{02B9}"),
+    ('\u{037E}', ";"),
+    ('\u{0385}', "\u{00A8}\u{0301}"),
+    ('\u{0387}', "\u{00B7}"),
+    ('\u{0390}', "\u{03B9}\u{0308}\u{0301}"),
+    ('\u{03AC}', "\u{03B1}\u{0301}"),
+    ('\u{03AD}', "\u{03B5}\u{0301}"),
+    ('\u{03AE}', "\u{03B7}\u{0301}"),
+    ('\u{03AF}', "\u{03B9}\u{0301}"),
+    ('\u{03B0}', "\u{03C5}\u{0308}\u{0301}"),
+    ('\u{03C2}', "\u{03C3}"),
+    ('\u{03CA}', "\u{03B9}\u{0308}"),
+    ('\u{03CB}', "\u{03C5}\u{0308}"),
+    ('\u{03CC}', "\u{03BF}\u{0301}"),
+    ('\u{03CD}', "\u{03C5}\u{0301}"),
+    ('\u{03CE}', "\u{03C9}\u{0301}"),
+    ('\u{03D0}', "\u{03B2}"),
+    ('\u{03D1}', "\u{03B8}"),
+    ('\u{03D3}', "\u{03D2}\u{0301}"),
+    ('\u{03D4}', "\u{03D2}\u{0308}"),
+    ('\u{03D5}', "\u{03C6}"),
+    ('\u{03D6}', "\u{03C0}"),
+    ('\u{03F0}', "\u{03BA}"),
+    ('\u{03F1}', "\u{03C1}"),
+    ('\u{03F5}', "\u{03B5}"),
+    ('\u{0439}', "\u{0438}\u{0306}"),
+    ('\u{0450}', "\u{0435}\u{0300}"),
+    ('\u{0451}', "\u{0435}\u{0308}"),
+    ('\u{0453}', "\u{0433}\u{0301}"),
+    ('\u{0457}', "\u{0456}\u{0308}"),
+    ('\u{045C}', "\u{043A}\u{0301}"),
+    ('\u{045D}', "\u{0438}\u{0300}"),
+    ('\u{045E}', "\u{0443}\u{0306}"),
+    ('\u{0477}', "\u{0475}\u{030F}"),
+    ('\u{04C2}', "\u{0436}\u{0306}"),
+    ('\u{04D1}', "\u{0430}\u{0306}"),
+    ('\u{04D3}', "\u{0430}\u{0308}"),
+    ('\u{04D7}', "\u{0435}\u{0306}"),
+    ('\u{04DB}', "\u{04D9}\u{0308}"),
+    ('\u{04DD}', "\u{0436}\u{0308}"),
+    ('\u{04DF}', "\u{0437}\u{0308}"),
+    ('\u{04E3}', "\u{0438}\u{0304}"),
+    ('\u{04E5}', "\u{0438}\u{0308}"),
+    ('\u{04E7}', "\u{043E}\u{0308}"),
+    ('\u{04EB}', "\u{04E9}\u{0308}"),
+    ('\u{04ED}', "\u{044D}\u{0308}"),
+    ('\u{04EF}', "\u{0443}\u{0304}"),
+    ('\u{04F1}', "\u{0443}\u{0308}"),
+    ('\u{04F3}', "\u{0443}\u{030B}"),
+    ('\u{04F5}', "\u{0447}\u{0308}"),
+    ('\u{04F9}', "\u{044B}\u{0308}"),
+    ('\u{1E01}', "a\u{0325}"),
+    ('\u{1E03}', "b\u{0307}"),
+    ('\u{1E05}', "b\u{0323}"),
+    ('\u{1E07}', "b\u{0331}"),
+    ('\u{1E09}', "c\u{0327}\u{0301}"),
+    ('\u{1E0B}', "d\u{0307}"),
+    ('\u{1E0D}', "d\u{0323}"),
+    ('\u{1E0F}', "d\u{0331}"),
+    ('\u{1E11}', "d\u{0327}"),
+    ('\u{1E13}', "d\u{032D}"),
+    ('\u{1E15}', "e\u{0304}\u{0300}"),
+    ('\u{1E17}', "e\u{0304}\u{0301}"),
+    ('\u{1E19}', "e\u{032D}"),
+    ('\u{1E1B}', "e\u{0330}"),
+    ('\u{1E1D}', "e\u{0327}\u{0306}"),
+    ('\u{1E1F}', "f\u{0307}"),
+    ('\u{1E21}', "g\u{0304}"),
+    ('\u{1E23}', "h\u{0307}"),
+    ('\u{1E25}', "h\u{0323}"),
+    ('\u{1E27}', "h\u{0308}"),
+    ('\u{1E29}', "h\u{0327}"),
+    ('\u{1E2B}', "h\u{032E}"),
+    ('\u{1E2D}', "i\u{0330}"),
+    ('\u{1E2F}', "i\u{0308}\u{0301}"),
+    ('\u{1E31}', "k\u{0301}"),
+    ('\u{1E33}', "k\u{0323}"),
+    ('\u{1E35}', "k\u{0331}"),
+    ('\u{1E37}', "l\u{0323}"),
+    ('\u{1E39}', "l\u{0323}\u{0304}"),
+    ('\u{1E3B}', "l\u{0331}"),
+    ('\u{1E3D}', "l\u{032D}"),
+    ('\u{1E3F}', "m\u{0301}"),
+    ('\u{1E41}', "m\u{0307}"),
+    ('\u{1E43}', "m\u{0323}"),
+    ('\u{1E45}', "n\u{0307}"),
+    ('\u{1E47}', "n\u{0323}"),
+    ('\u{1E49}', "n\u{0331}"),
+    ('\u{1E4B}', "n\u{032D}"),
+    ('\u{1E4D}', "o\u{0303}\u{0301}"),
+    ('\u{1E4F}', "o\u{0303}\u{0308}"),
+    ('\u{1E51}', "o\u{0304}\u{0300}"),
+    ('\u{1E53}', "o\u{0304}\u{0301}"),
+    ('\u{1E55}', "p\u{0301}"),
+    ('\u{1E57}', "p\u{0307}"),
+    ('\u{1E59}', "r\u{0307}"),
+    ('\u{1E5B}', "r\u{0323}"),
+    ('\u{1E5D}', "r\u{0323}\u{0304}"),
+    ('\u{1E5F}', "r\u{0331}"),
+    ('\u{1E61}', "s\u{0307}"),
+    ('\u{1E63}', "s\u{0323}"),
+    ('\u{1E65}', "s\u{0301}\u{0307}"),
+    ('\u{1E67}', "s\u{030C}\u{0307}"),
+    ('\u{1E69}', "s\u{0323}\u{0307}"),
+    ('\u{1E6B}', "t\u{0307}"),
+    ('\u{1E6D}', "t\u{0323}"),
+    ('\u{1E6F}', "t\u{0331}"),
+    ('\u{1E71}', "t\u{032D}"),
+    ('\u{1E73}', "u\u{0324}"),
+    ('\u{1E75}', "u\u{0330}"),
+    ('\u{1E77}', "u\u{032D}"),
+    ('\u{1E79}', "u\u{0303}\u{0301}"),
+    ('\u{1E7B}', "u\u{0304}\u{0308}"),
+    ('\u{1E7D}', "v\u{0303}"),
+    ('\u{1E7F}', "v\u{0323}"),
+    ('\u{1E81}', "w\u{0300}"),
+    ('\u{1E83}', "w\u{0301}"),
+    ('\u{1E85}', "w\u{0308}"),
+    ('\u{1E87}', "w\u{0307}"),
+    ('\u{1E89}', "w\u{0323}"),
+    ('\u{1E8B}', "x\u{0307}"),
+    ('\u{1E8D}', "x\u{0308}"),
+    ('\u{1E8F}', "y\u{0307}"),
+    ('\u{1E91}', "z\u{0302}"),
+    ('\u{1E93}', "z\u{0323}"),
+    ('\u{1E95}', "z\u{0331}"),
+    ('\u{1E96}', "h\u{0331}"),
+    ('\u{1E97}', "t\u{0308}"),
+    ('\u{1E98}', "w\u{030A}"),
+    ('\u{1E99}', "y\u{030A}"),
+    ('\u{1E9A}', "a\u{02BE}"),
+    ('\u{1E9B}', "s\u{0307}"),
+    ('\u{1EA1}', "a\u{0323}"),
+    ('\u{1EA3}', "a\u{0309}"),
+    ('\u{1EA5}', "a\u{0302}\u{0301}"),
+    ('\u{1EA7}', "a\u{0302}\u{0300}"),
+    ('\u{1EA9}', "a\u{0302}\u{0309}"),
+    ('\u{1EAB}', "a\u{0302}\u{0303}"),
+    ('\u{1EAD}', "a\u{0323}\u{0302}"),
+    ('\u{1EAF}', "a\u{0306}\u{0301}"),
+    ('\u{1EB1}', "a\u{0306}\u{0300}"),
+    ('\u{1EB3}', "a\u{0306}\u{0309}"),
+    ('\u{1EB5}', "a\u{0306}\u{0303}"),
+    ('\u{1EB7}', "a\u{0323}\u{0306}"),
+    ('\u{1EB9}', "e\u{0323}"),
+    ('\u{1EBB}', "e\u{0309}"),
+    ('\u{1EBD}', "e\u{0303}"),
+    ('\u{1EBF}', "e\u{0302}\u{0301}"),
+    ('\u{1EC1}', "e\u{0302}\u{0300}"),
+    ('\u{1EC3}', "e\u{0302}\u{0309}"),
+    ('\u{1EC5}', "e\u{0302}\u{0303}"),
+    ('\u{1EC7}', "e\u{0323}\u{0302}"),
+    ('\u{1EC9}', "i\u{0309}"),
+    ('\u{1ECB}', "i\u{0323}"),
+    ('\u{1ECD}', "o\u{0323}"),
+    ('\u{1ECF}', "o\u{0309}"),
+    ('\u{1ED1}', "o\u{0302}\u{0301}"),
+    ('\u{1ED3}', "o\u{0302}\u{0300}"),
+    ('\u{1ED5}', "o\u{0302}\u{0309}"),
+    ('\u{1ED7}', "o\u{0302}\u{0303}"),
+    ('\u{1ED9}', "o\u{0323}\u{0302}"),
+    ('\u{1EDB}', "o\u{031B}\u{0301}"),
+    ('\u{1EDD}', "o\u{031B}\u{0300}"),
+    ('\u{1EDF}', "o\u{031B}\u{0309}"),
+    ('\u{1EE1}', "o\u{031B}\u{0303}"),
+    ('\u{1EE3}', "o\u{031B}\u{0323}"),
+    ('\u{1EE5}', "u\u{0323}"),
+    ('\u{1EE7}', "u\u{0309}"),
+    ('\u{1EE9}', "u\u{031B}\u{0301}"),
+    ('\u{1EEB}', "u\u{031B}\u{0300}"),
+    ('\u{1EED}', "u\u{031B}\u{0309}"),
+    ('\u{1EEF}', "u\u{031B}\u{0303}"),
+    ('\u{1EF1}', "u\u{031B}\u{0323}"),
+    ('\u{1EF3}', "y\u{0300}"),
+    ('\u{1EF5}', "y\u{0323}"),
+    ('\u{1EF7}', "y\u{0309}"),
+    ('\u{1EF9}', "y\u{0303}"),
+    ('\u{304C}', "\u{304B}\u{3099}"),
+    ('\u{304E}', "\u{304D}\u{3099}"),
+    ('\u{3050}', "\u{304F}\u{3099}"),
+    ('\u{3052}', "\u{3051}\u{3099}"),
+    ('\u{3054}', "\u{3053}\u{3099}"),
+    ('\u{3056}', "\u{3055}\u{3099}"),
+    ('\u{3058}', "\u{3057}\u{3099}"),
+    ('\u{305A}', "\u{3059}\u{3099}"),
+    ('\u{305C}', "\u{305B}\u{3099}"),
+    ('\u{305E}', "\u{305D}\u{3099}"),
+    ('\u{3060}', "\u{305F}\u{3099}"),
+    ('\u{3062}', "\u{3061}\u{3099}"),
+    ('\u{3065}', "\u{3064}\u{3099}"),
+    ('\u{3067}', "\u{3066}\u{3099}"),
+    ('\u{3069}', "\u{3068}\u{3099}"),
+    ('\u{3070}', "\u{306F}\u{3099}"),
+    ('\u{3071}', "\u{306F}\u{309A}"),
+    ('\u{3073}', "\u{3072}\u{3099}"),
+    ('\u{3074}', "\u{3072}\u{309A}"),
+    ('\u{3076}', "\u{3075}\u{3099}"),
+    ('\u{3077}', "\u{3075}\u{309A}"),
+    ('\u{3079}', "\u{3078}\u{3099}"),
+    ('\u{307A}', "\u{3078}\u{309A}"),
+    ('\u{307C}', "\u{307B}\u{3099}"),
+    ('\u{307D}', "\u{307B}\u{309A}"),
+    ('\u{3094}', "\u{3046}\u{3099}"),
+    ('\u{309E}', "\u{309D}\u{3099}"),
+    ('\u{30AC}', "\u{30AB}\u{3099}"),
+    ('\u{30AE}', "\u{30AD}\u{3099}"),
+    ('\u{30B0}', "\u{30AF}\u{3099}"),
+    ('\u{30B2}', "\u{30B1}\u{3099}"),
+    ('\u{30B4}', "\u{30B3}\u{3099}"),
+    ('\u{30B6}', "\u{30B5}\u{3099}"),
+    ('\u{30B8}', "\u{30B7}\u{3099}"),
+    ('\u{30BA}', "\u{30B9}\u{3099}"),
+    ('\u{30BC}', "\u{30BB}\u{3099}"),
+    ('\u{30BE}', "\u{30BD}\u{3099}"),
+    ('\u{30C0}', "\u{30BF}\u{3099}"),
+    ('\u{30C2}', "\u{30C1}\u{3099}"),
+    ('\u{30C5}', "\u{30C4}\u{3099}"),
+    ('\u{30C7}', "\u{30C6}\u{3099}"),
+    ('\u{30C9}', "\u{30C8}\u{3099}"),
+    ('\u{30D0}', "\u{30CF}\u{3099}"),
+    ('\u{30D1}', "\u{30CF}\u{309A}"),
+    ('\u{30D3}', "\u{30D2}\u{3099}"),
+    ('\u{30D4}', "\u{30D2}\u{309A}"),
+    ('\u{30D6}', "\u{30D5}\u{3099}"),
+    ('\u{30D7}', "\u{30D5}\u{309A}"),
+    ('\u{30D9}', "\u{30D8}\u{3099}"),
+    ('\u{30DA}', "\u{30D8}\u{309A}"),
+    ('\u{30DC}', "\u{30DB}\u{3099}"),
+    ('\u{30DD}', "\u{30DB}\u{309A}"),
+    ('\u{30F4}', "\u{30A6}\u{3099}"),
+    ('\u{30F7}', "\u{30EF}\u{3099}"),
+    ('\u{30F8}', "\u{30F0}\u{3099}"),
+    ('\u{30F9}', "\u{30F1}\u{3099}"),
+    ('\u{30FA}', "\u{30F2}\u{3099}"),
+    ('\u{30FE}', "\u{30FD}\u{3099}"),
+];
+
+fn canonical_combining_class(c: char) -> u8 {
+    match c {
+        '\u{0334}'..='\u{0338}' => 1,
+        '\u{3099}' | '\u{309A}' => 8,
+        '\u{0321}' | '\u{0322}' | '\u{0327}' | '\u{0328}' => 202,
+        '\u{031B}' => 216,
+        '\u{0316}'..='\u{0319}'
+        | '\u{031C}'..='\u{0320}'
+        | '\u{0323}'..='\u{0326}'
+        | '\u{0329}'..='\u{0333}'
+        | '\u{0339}'..='\u{033C}'
+        | '\u{0347}'..='\u{0349}'
+        | '\u{034D}'
+        | '\u{034E}'
+        | '\u{0353}'..='\u{0356}'
+        | '\u{0359}'
+        | '\u{035A}' => 220,
+        '\u{0300}'..='\u{0314}'
+        | '\u{033D}'..='\u{0344}'
+        | '\u{0346}'
+        | '\u{034A}'..='\u{034C}'
+        | '\u{0350}'..='\u{0352}'
+        | '\u{0357}'
+        | '\u{035B}'
+        | '\u{0363}'..='\u{036F}' => 230,
+        '\u{0315}' | '\u{031A}' | '\u{0358}' => 232,
+        '\u{035C}' | '\u{035F}' | '\u{0362}' => 233,
+        '\u{035D}' | '\u{035E}' | '\u{0360}' | '\u{0361}' => 234,
+        '\u{0345}' => 240,
+        _ => 0,
+    }
+}
+
+fn push_hangul_or_canonical_nfd(ch: char, out: &mut Vec<char>) {
+    let cp = ch as u32;
+    // Standard Unicode algorithmic Hangul syllable NFD decomposition (U+AC00..=U+D7A3).
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        let s_idx = cp - 0xAC00;
+        let l = 0x1100 + s_idx / 588;
+        let v = 0x1161 + (s_idx % 588) / 28;
+        let t = s_idx % 28;
+        if let Some(lc) = char::from_u32(l) {
+            out.push(lc);
+        }
+        if let Some(vc) = char::from_u32(v) {
+            out.push(vc);
+        }
+        if t > 0 {
+            if let Some(tc) = char::from_u32(0x11A7 + t) {
+                out.push(tc);
+            }
+        }
+        return;
+    }
+    if let Ok(idx) = CANONICAL_NFD_FOLD_TABLE.binary_search_by_key(&ch, |&(k, _)| k) {
+        out.extend(CANONICAL_NFD_FOLD_TABLE[idx].1.chars());
+    } else {
+        out.push(ch);
+    }
+}
+
+/// Computes a cross-platform collision detection key by applying Unicode case folding,
+/// canonical NFD decomposition, and UAX #15 canonical combining class ordering.
+/// Any two archive paths that collide on case-insensitive or Unicode-normalizing filesystems
+/// (Windows NTFS, macOS APFS/HFS+, Linux) produce identical keys.
+fn canonical_collision_key(path: &str) -> String {
+    let mut chars: Vec<char> = Vec::with_capacity(path.len());
+    for c in path.chars() {
+        for lc in c.to_lowercase() {
+            push_hangul_or_canonical_nfd(lc, &mut chars);
+        }
+    }
+    // UAX #15 Canonical Ordering Algorithm: stably sort contiguous combining mark runs by CCC.
+    let mut i = 0;
+    while i < chars.len() {
+        if canonical_combining_class(chars[i]) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && canonical_combining_class(chars[i]) > 0 {
+            i += 1;
+        }
+        chars[start..i].sort_by_key(|&ch| canonical_combining_class(ch));
+    }
+    chars.into_iter().collect()
 }
 
 fn remap_step_path(
@@ -534,7 +1917,13 @@ fn remap_assembly_steps(
     asm: &mut AssemblyDocument,
     extract_dir: &Path,
     inventory: &BTreeMap<String, String>,
+    depth: usize,
 ) -> Result<(), CoreError> {
+    if depth > MAX_SUBASSEMBLY_DEPTH {
+        return Err(CoreError::InvalidDocument(format!(
+            "Unterbaugruppen-Verschachtelungstiefe ueberschreitet Limit ({MAX_SUBASSEMBLY_DEPTH})"
+        )));
+    }
     for comp in &mut asm.components {
         match &mut comp.source {
             ComponentSource::StepFile { path: step_path } => {
@@ -544,7 +1933,7 @@ fn remap_assembly_steps(
                 remap_part_steps(part, extract_dir, inventory)?;
             }
             ComponentSource::SubAssembly(sub) => {
-                remap_assembly_steps(sub, extract_dir, inventory)?;
+                remap_assembly_steps(sub, extract_dir, inventory, depth + 1)?;
             }
         }
     }
@@ -773,8 +2162,102 @@ fn read_u32_le(b: &[u8], off: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn find_valid_eocd(raw: &[u8]) -> Option<usize> {
+    if raw.len() < 22 {
+        return None;
+    }
+    let search_start = raw.len().saturating_sub(65_557);
+    for i in (search_start..=raw.len() - 22).rev() {
+        if read_u32_le(raw, i).ok() == Some(0x0605_4B50) {
+            if let Ok(comment_len) = read_u16_le(raw, i + 20) {
+                if i.checked_add(22)
+                    .and_then(|v| v.checked_add(comment_len as usize))
+                    == Some(raw.len())
+                {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_zip_entry_attributes(
+    name: &str,
+    is_dir_entry: bool,
+    version_made_by: u16,
+    external_attr: u32,
+) -> Result<(), String> {
+    const S_IFMT: u16 = 0o17_0000;
+    const S_IFIFO: u16 = 0o01_0000;
+    const S_IFCHR: u16 = 0o02_0000;
+    const S_IFDIR: u16 = 0o04_0000;
+    const S_IFBLK: u16 = 0o06_0000;
+    const S_IFREG: u16 = 0o10_0000;
+    const S_IFLNK: u16 = 0o12_0000;
+    const S_IFSOCK: u16 = 0o14_0000;
+    const WIN_FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
+
+    let host_os = (version_made_by >> 8) as u8;
+    let unix_mode = (external_attr >> 16) as u16;
+    let unix_ftype = unix_mode & S_IFMT;
+
+    // Always reject Unix symlink mode regardless of declared host OS.
+    if unix_ftype == S_IFLNK {
+        return Err(format!("ZIP-Symlink-Eintrag (S_IFLNK) abgelehnt: '{name}'"));
+    }
+
+    // Host OS 3 = Unix, 19 = macOS/Darwin: enforce full POSIX file-type validation.
+    if host_os == 3 || host_os == 19 {
+        match unix_ftype {
+            0 => {}
+            S_IFREG => {
+                if is_dir_entry {
+                    return Err(format!(
+                        "Widerspruechlicher ZIP-Eintrag (S_IFREG mit abschliessendem '/'): '{name}'"
+                    ));
+                }
+            }
+            S_IFDIR => {
+                if !is_dir_entry {
+                    return Err(format!(
+                        "Widerspruechlicher ZIP-Verzeichniseintrag (S_IFDIR ohne '/'): '{name}'"
+                    ));
+                }
+            }
+            S_IFIFO | S_IFCHR | S_IFBLK | S_IFSOCK => {
+                return Err(format!(
+                    "ZIP-Spezialdatei-Eintrag (Unix-Modus 0o{unix_mode:o}) abgelehnt: '{name}'"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "Unbekannter Unix-Dateityp (0o{unix_mode:o}) im ZIP-Archiv abgelehnt: '{name}'"
+                ));
+            }
+        }
+    } else {
+        // Reject Unix special file modes smuggled under non-Unix host OS headers.
+        if matches!(unix_ftype, S_IFIFO | S_IFCHR | S_IFBLK | S_IFSOCK) {
+            return Err(format!(
+                "ZIP-Spezialdatei-Eintrag (Modus 0o{unix_mode:o}) abgelehnt: '{name}'"
+            ));
+        }
+        // Host OS 0 (FAT/DOS), 10 (NTFS), 11 (NTFS/VFAT), 14 (VFAT): reject NTFS reparse points.
+        if matches!(host_os, 0 | 10 | 11 | 14) && (external_attr & WIN_FILE_ATTR_REPARSE_POINT) != 0
+        {
+            return Err(format!(
+                "Windows-Reparse-Point/Symlink-Eintrag im ZIP-Archiv abgelehnt: '{name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reads a PKWARE ZIP archive supporting both STORE (method 0) and DEFLATE (method 8),
-/// enforcing strict ZIP-bomb total/per-entry uncompressed byte limits and CRC-32 verification.
+/// enforcing strict ZIP-bomb total/per-entry uncompressed byte limits, entry-count caps,
+/// POSIX/Windows special-file & symlink rejection, Windows/POSIX path safety, cross-platform
+/// case-folding & Unicode canonical collision detection, header consistency, and CRC-32 checks.
 fn read_zip_archive(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     read_zip_archive_with_limits(raw, MAX_ENTRY_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES)
 }
@@ -784,29 +2267,34 @@ fn read_zip_archive_with_limits(
     max_entry_bytes: usize,
     max_total_bytes: usize,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    const MAX_ZIP_ENTRIES: usize = 16_384;
     if raw.len() < 22 {
         return Err("Datei ist zu kurz fuer ein .hcproj ZIP-Archiv".into());
     }
-    // Locate EOCD signature 0x06054B50
-    let search_start = raw.len().saturating_sub(65_557);
-    let mut eocd_off = None;
-    for i in (search_start..=raw.len() - 22).rev() {
-        if read_u32_le(raw, i).ok() == Some(0x0605_4B50) {
-            eocd_off = Some(i);
-            break;
-        }
+    let eocd = find_valid_eocd(raw)
+        .ok_or_else(|| "Kein gueltiger ZIP EOCD-Header in .hcproj gefunden".to_string())?;
+    let disk_num = read_u16_le(raw, eocd + 4)?;
+    let cd_disk = read_u16_le(raw, eocd + 6)?;
+    let entries_on_disk = read_u16_le(raw, eocd + 8)?;
+    let total_entries_u16 = read_u16_le(raw, eocd + 10)?;
+    if disk_num != 0 || cd_disk != 0 || entries_on_disk != total_entries_u16 {
+        return Err("Multi-Disk oder inkonsistenter ZIP EOCD-Header abgelehnt".into());
     }
-    let eocd =
-        eocd_off.ok_or_else(|| "Kein gueltiger ZIP EOCD-Header in .hcproj gefunden".to_string())?;
-    let total_entries = read_u16_le(raw, eocd + 10)? as usize;
+    if total_entries_u16 == u16::MAX {
+        return Err("Nicht unterstuetztes ZIP64-Format (Eintragszahl-Sentinel)".into());
+    }
+    let total_entries = total_entries_u16 as usize;
     if total_entries > MAX_ZIP_ENTRIES {
         return Err(format!(
             "Zu viele ZIP-Eintraege ({total_entries} > {MAX_ZIP_ENTRIES})"
         ));
     }
-    let cd_size = read_u32_le(raw, eocd + 12)? as usize;
-    let cd_offset = read_u32_le(raw, eocd + 16)? as usize;
+    let cd_size_u32 = read_u32_le(raw, eocd + 12)?;
+    let cd_offset_u32 = read_u32_le(raw, eocd + 16)?;
+    if cd_size_u32 == u32::MAX || cd_offset_u32 == u32::MAX {
+        return Err("Nicht unterstuetztes ZIP64-Format (Central-Directory-Sentinel)".into());
+    }
+    let cd_size = cd_size_u32 as usize;
+    let cd_offset = cd_offset_u32 as usize;
     let cd_end = cd_offset
         .checked_add(cd_size)
         .ok_or_else(|| "Central-Directory Offset-Ueberlauf".to_string())?;
@@ -815,25 +2303,42 @@ fn read_zip_archive_with_limits(
     }
 
     let mut out = BTreeMap::new();
+    let mut seen_canonical_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_canonical_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_parent_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut total_uncompressed: usize = 0;
     let mut pos = cd_offset;
+
     for _ in 0..total_entries {
-        if pos >= cd_end {
+        if pos.checked_add(46).is_none_or(|hdr_end| hdr_end > cd_end) {
             return Err("Unerwartetes Ende des Central Directory".into());
         }
         if read_u32_le(raw, pos)? != 0x0201_4B50 {
             return Err("Ungueltige Central-Directory-Signatur".into());
         }
-        let method = read_u16_le(raw, pos.checked_add(10).ok_or("Offset-Ueberlauf")?)?;
+        let version_made_by = read_u16_le(raw, pos + 4)?;
+        let gp_flags = read_u16_le(raw, pos + 8)?;
+        if (gp_flags & 0x0001) != 0 {
+            return Err("Verschluesselte ZIP-Eintraege werden nicht unterstuetzt".into());
+        }
+        let method = read_u16_le(raw, pos + 10)?;
         if method != 0 && method != 8 {
             return Err(format!(
                 "Nicht unterstuetzte ZIP-Kompressionsmethode {method} (unterstuetzt: STORE=0, DEFLATE=8)"
             ));
         }
-        let expected_crc = read_u32_le(raw, pos.checked_add(16).ok_or("Offset-Ueberlauf")?)?;
-        let comp_size = read_u32_le(raw, pos.checked_add(20).ok_or("Offset-Ueberlauf")?)? as usize;
-        let uncomp_size =
-            read_u32_le(raw, pos.checked_add(24).ok_or("Offset-Ueberlauf")?)? as usize;
+        let expected_crc = read_u32_le(raw, pos + 16)?;
+        let comp_size_u32 = read_u32_le(raw, pos + 20)?;
+        let uncomp_size_u32 = read_u32_le(raw, pos + 24)?;
+        let external_attr = read_u32_le(raw, pos + 38)?;
+        let local_off_u32 = read_u32_le(raw, pos + 42)?;
+        if comp_size_u32 == u32::MAX || uncomp_size_u32 == u32::MAX || local_off_u32 == u32::MAX {
+            return Err("Nicht unterstuetzter ZIP64-Eintrag abgelehnt".into());
+        }
+        let comp_size = comp_size_u32 as usize;
+        let uncomp_size = uncomp_size_u32 as usize;
+        let local_off = local_off_u32 as usize;
+
         if method == 0 && comp_size != uncomp_size {
             return Err(format!(
                 "STORE ZIP-Eintrag hat abweichende Groessen (comp={comp_size}, uncomp={uncomp_size})"
@@ -853,14 +2358,22 @@ fn read_zip_archive_with_limits(
             ));
         }
 
-        let name_len = read_u16_le(raw, pos.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
-        let extra_len = read_u16_le(raw, pos.checked_add(30).ok_or("Offset-Ueberlauf")?)? as usize;
-        let comment_len =
-            read_u16_le(raw, pos.checked_add(32).ok_or("Offset-Ueberlauf")?)? as usize;
-        let local_off = read_u32_le(raw, pos.checked_add(42).ok_or("Offset-Ueberlauf")?)? as usize;
+        let name_len = read_u16_le(raw, pos + 28)? as usize;
+        let extra_len = read_u16_le(raw, pos + 30)? as usize;
+        let comment_len = read_u16_le(raw, pos + 32)? as usize;
 
-        let name_start = pos.checked_add(46).ok_or("Offset-Ueberlauf")?;
-        let name_end = name_start.checked_add(name_len).ok_or("Offset-Ueberlauf")?;
+        let name_start = pos + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "Offset-Ueberlauf".to_string())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "Central-Directory Zeigerueberlauf".to_string())?;
+        if next_pos > cd_end {
+            return Err("Central-Directory Eintrag ueberschreitet CD-Grenze".into());
+        }
+
         let name_bytes = raw
             .get(name_start..name_end)
             .ok_or_else(|| "Ungueltige Dateinamenlaenge".to_string())?;
@@ -868,31 +2381,132 @@ fn read_zip_archive_with_limits(
             .map_err(|e| format!("Ungueltiger UTF-8 Dateiname im Archiv: {e}"))?
             .to_string();
 
-        if out.contains_key(&name) {
-            return Err(format!("Doppelter ZIP-Eintrag '{name}' abgelehnt"));
+        let is_dir_entry = name.ends_with('/');
+        if is_dir_entry && uncomp_size != 0 {
+            return Err(format!(
+                "Nicht-leerer ZIP-Verzeichniseintrag abgelehnt: '{name}'"
+            ));
         }
 
+        // Validate POSIX/Windows special-file and symlink mode bits BEFORE touching payload.
+        validate_zip_entry_attributes(&name, is_dir_entry, version_made_by, external_attr)?;
+
+        // Enforce cross-platform path safety (no traversal, control/bidi chars, Windows reserved names, trailing dots/spaces).
+        validate_archive_entry_path(&name, is_dir_entry)?;
+
+        // Enforce cross-platform case-folding + Unicode NFC/NFD canonical uniqueness across ALL entries.
+        let canonical_key = canonical_collision_key(name.trim_end_matches('/'));
+        if is_dir_entry {
+            if let Some(existing_file) = seen_canonical_files.get(&canonical_key) {
+                return Err(format!(
+                    "Kollision zwischen Verzeichnis '{name}' und Datei '{existing_file}' im ZIP-Archiv abgelehnt"
+                ));
+            }
+            if let Some(existing_dir) = seen_canonical_dirs.get(&canonical_key) {
+                return Err(format!(
+                    "Doppelter/kollidierender Verzeichniseintrag '{name}' vs '{existing_dir}' im ZIP-Archiv abgelehnt"
+                ));
+            }
+            seen_canonical_dirs.insert(canonical_key, name.clone());
+        } else {
+            if out.contains_key(&name) {
+                return Err(format!("Doppelter ZIP-Eintrag '{name}' abgelehnt"));
+            }
+            if let Some(existing) = seen_canonical_files.get(&canonical_key) {
+                return Err(format!(
+                    "Plattformuebergreifende Case-/Unicode-Kollision im ZIP-Archiv abgelehnt: '{existing}' vs '{name}'"
+                ));
+            }
+            if let Some(existing_dir) = seen_canonical_dirs.get(&canonical_key) {
+                return Err(format!(
+                    "Kollision zwischen Datei '{name}' und Verzeichnis '{existing_dir}' im ZIP-Archiv abgelehnt"
+                ));
+            }
+            if let Some(child) = seen_parent_dirs.get(&canonical_key) {
+                return Err(format!(
+                    "Pfad-Kollision zwischen Datei '{name}' und Elternverzeichnis von '{child}' abgelehnt"
+                ));
+            }
+            // Register every parent directory prefix of this file and check against existing files.
+            let mut prefix_buf = String::new();
+            let mut segments = name.split('/').peekable();
+            while let Some(seg) = segments.next() {
+                if segments.peek().is_none() {
+                    break;
+                }
+                if !prefix_buf.is_empty() {
+                    prefix_buf.push('/');
+                }
+                prefix_buf.push_str(seg);
+                let parent_key = canonical_collision_key(&prefix_buf);
+                if let Some(existing_file) = seen_canonical_files.get(&parent_key) {
+                    return Err(format!(
+                        "Pfad-Kollision zwischen Elternverzeichnis '{prefix_buf}' von '{name}' und Datei '{existing_file}' abgelehnt"
+                    ));
+                }
+                seen_parent_dirs
+                    .entry(parent_key)
+                    .or_insert_with(|| name.clone());
+            }
+            seen_canonical_files.insert(canonical_key, name.clone());
+        }
+
+        // Validate Local File Header consistency against Central Directory.
+        if local_off.checked_add(30).is_none_or(|end| end > cd_offset) {
+            return Err(format!("Ungueltiger Local-Header-Offset fuer '{name}'"));
+        }
         if read_u32_le(raw, local_off)? != 0x0403_4B50 {
             return Err(format!("Ungueltiger Local-Header fuer '{name}'"));
         }
-        let local_method = read_u16_le(raw, local_off.checked_add(8).ok_or("Offset-Ueberlauf")?)?;
+        let local_gp_flags = read_u16_le(raw, local_off + 6)?;
+        if (local_gp_flags & 0x0001) != 0 {
+            return Err(format!(
+                "Verschluesselter Local-Header fuer '{name}' abgelehnt"
+            ));
+        }
+        let local_method = read_u16_le(raw, local_off + 8)?;
         if local_method != method {
             return Err(format!(
                 "Abweichende Kompressionsmethode im Local-Header fuer '{name}' ({local_method} != {method})"
             ));
         }
-        let l_name_len =
-            read_u16_le(raw, local_off.checked_add(26).ok_or("Offset-Ueberlauf")?)? as usize;
-        let l_extra_len =
-            read_u16_le(raw, local_off.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
-        let data_start = local_off
-            .checked_add(30)
-            .and_then(|v| v.checked_add(l_name_len))
-            .and_then(|v| v.checked_add(l_extra_len))
+        let l_name_len = read_u16_le(raw, local_off + 26)? as usize;
+        let l_extra_len = read_u16_le(raw, local_off + 28)? as usize;
+        let l_name_start = local_off + 30;
+        let l_name_end = l_name_start
+            .checked_add(l_name_len)
+            .ok_or_else(|| "Offset-Ueberlauf im Local-Header".to_string())?;
+        let local_name_bytes = raw
+            .get(l_name_start..l_name_end)
+            .ok_or_else(|| format!("Abgeschnittener Local-Header-Name fuer '{name}'"))?;
+        if local_name_bytes != name_bytes {
+            return Err(format!(
+                "Local-Header-Dateiname weicht vom Central Directory ab fuer '{name}'"
+            ));
+        }
+        // When no data descriptor (bit 3) is present, local CRC and sizes must match CD exactly.
+        if (gp_flags & 0x0008) == 0 && (local_gp_flags & 0x0008) == 0 {
+            let local_crc = read_u32_le(raw, local_off + 14)?;
+            let local_comp = read_u32_le(raw, local_off + 18)? as usize;
+            let local_uncomp = read_u32_le(raw, local_off + 22)? as usize;
+            if local_crc != expected_crc || local_comp != comp_size || local_uncomp != uncomp_size {
+                return Err(format!(
+                    "Abweichende Groessen/CRC zwischen Local-Header und Central Directory fuer '{name}'"
+                ));
+            }
+        }
+
+        let data_start = l_name_end
+            .checked_add(l_extra_len)
             .ok_or_else(|| "Offset-Ueberlauf im Local-Header".to_string())?;
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| "Groessenueberlauf im ZIP-Archiv".to_string())?;
+        if data_end > cd_offset {
+            return Err(format!(
+                "ZIP-Eintragsdaten fuer '{name}' ueberlappen Central Directory"
+            ));
+        }
         let data = raw
             .get(data_start..data_end)
             .ok_or_else(|| format!("Abgeschnittene Daten fuer '{name}'"))?;
@@ -930,7 +2544,11 @@ fn read_zip_archive_with_limits(
                 }
                 buf
             }
-            _ => unreachable!("method validated above"),
+            other => {
+                return Err(format!(
+                    "Nicht unterstuetzte ZIP-Kompressionsmethode {other}"
+                ));
+            }
         };
 
         total_uncompressed = total_uncompressed
@@ -947,15 +2565,16 @@ fn read_zip_archive_with_limits(
             return Err(format!("CRC-32 Fehler fuer '{name}'"));
         }
 
-        // Skip empty directory records created by OS archive tools (e.g. "parts/", "imports/")
-        if !(name.ends_with('/') && uncompressed.is_empty()) {
+        // Skip verified empty directory records created by OS archive tools (e.g. "parts/", "imports/")
+        if !is_dir_entry {
             out.insert(name, uncompressed);
         }
 
-        pos = name_end
-            .checked_add(extra_len)
-            .and_then(|v| v.checked_add(comment_len))
-            .ok_or_else(|| "Central-Directory Zeigerueberlauf".to_string())?;
+        pos = next_pos;
+    }
+
+    if pos != cd_end {
+        return Err("Unerwartete Restdaten am Ende des Central Directory".into());
     }
     Ok(out)
 }

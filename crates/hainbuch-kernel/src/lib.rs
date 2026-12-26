@@ -4552,7 +4552,7 @@ impl BrepSolid {
                     && audit.open_shell_count == 0
                     && audit.volume_mm3.is_finite()
                     && audit.volume_mm3 > 0.0
-                    && (base_vol <= 0.0 || audit.volume_mm3 < base_vol * 1.02)
+                    && (base_vol <= 0.0 || audit.volume_mm3 < base_vol)
             })
         };
         if !is_valid_shell(lo) {
@@ -10188,5 +10188,115 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(ScopedOcctCancelGuard::current_thread_stack_depth(), 0);
         assert!(!ScopedOcctCancelGuard::current_thread_is_cancelled());
+    }
+
+    #[test]
+    fn v19_8_d0_min_gap_guard_shapefix_budget_and_thin_shell_tolerance_scaling() {
+        // 1. Intersecting (d == 0) coaxial thin-wall cut (0.05 mm wall, all edges > 93 mm)
+        //    must populate min_gap_guard_mm ~0.05 mm and tighten max_allowed_fuzzy_mm <= 3e-5 mm.
+        let od = BrepSolid::make_cylinder(15.0, 35.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("outer cyl");
+        let id = BrepSolid::make_cylinder(14.95, 39.0, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("inner cyl");
+        let ring = od.cut(&id).expect("0.05 mm thin-wall ring cut");
+        let br = ring.boolean_recovery_report();
+        assert!(br.used_boolean);
+        assert!(
+            br.min_gap_guard_mm > 0.045 && br.min_gap_guard_mm < 0.055,
+            "d==0 coaxial 0.05 mm cut must report min_gap_guard_mm ~0.05, got {br:?}"
+        );
+        assert!(
+            br.max_allowed_fuzzy_mm <= 3.0e-5,
+            "0.05 mm thin wall must cap max_allowed_fuzzy_mm <= 3e-5 mm, got {br:?}"
+        );
+        assert!(ring.validate_geometry_report().is_valid);
+        assert!(ring.max_local_tolerance_mm() <= 5e-4);
+
+        // 2. Scaled thin-wall shell tolerance: 0.002 mm (2 um) micro-shell succeeds cleanly
+        //    with exact volume and max_local_tolerance_mm <= 2e-5 (200x tighter than old 1e-3).
+        let micro = BrepSolid::make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]).expect("micro box");
+        let mmesh = micro.tessellate(0.05, 0.2);
+        let top_fid = mmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face")
+            .id;
+        let shelled = micro.shell(&[top_fid], 0.002).expect("2 um micro shell");
+        assert!(shelled.validate_geometry_report().is_valid);
+        let v_sh = shelled.mass_properties().volume_mm3;
+        let exp_sh = 1.0 - 0.996 * 0.998 * 0.996;
+        assert!((v_sh - exp_sh).abs() / exp_sh < 1e-3 && v_sh < 1.0);
+        assert!(shelled.max_local_tolerance_mm() <= 2e-5);
+
+        // 2b. Filleted extruded prism shell (20x15x25 + R=4.0 vertical edge fillet + Shell t=2.0):
+        //     Shelling CapTop produces a clean hollow solid (V < V_before), while shelling a side
+        //     face tangent to the R=4 fillet must fail closed instead of returning an unshelled no-op!
+        let fprism = BrepSolid::extrude_polygon(
+            PlaneFrame::top(),
+            &[[-30.0, -22.5], [-10.0, -22.5], [-10.0, -7.5], [-30.0, -7.5]],
+            25.0,
+            false,
+        )
+        .expect("fprism");
+        let fbm = fprism.tessellate(0.35, 0.25);
+        let fb_ve = fbm
+            .edges
+            .iter()
+            .find(|e| (e.bbox_max[1] - e.bbox_min[1]).abs() > 20.0)
+            .expect("fb vert edge")
+            .id;
+        let fbox_fil = fprism.fillet(&[fb_ve], 4.0).expect("R4 fillet");
+        let v_fil = fbox_fil.mass_properties().volume_mm3;
+        let fil_mesh = fbox_fil.tessellate(0.35, 0.25);
+        let fil_top = fil_mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("fil top")
+            .id;
+        let fil_ok = fbox_fil
+            .shell(&[fil_top], 2.0)
+            .expect("filleted box shell t=2.0 on top face");
+        let fil_aud = fil_ok.validate_geometry_report();
+        assert!(
+            fil_aud.is_valid && fil_aud.open_shell_count == 0 && fil_aud.volume_mm3 < v_fil * 0.6,
+            "filleted box shell must be valid, watertight, and genuinely hollowed: {fil_aud:?}"
+        );
+        // Removing a side face tangent to the R=4 fillet cannot be closed at t=2.0 -> must fail closed!
+        let tangent_side = fil_mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] < -0.9)
+            .expect("-X side face tangent to R4 fillet")
+            .id;
+        assert!(
+            fbox_fil.shell(&[tangent_side], 2.0).is_err(),
+            "Shell on tangent-to-fillet face must fail closed instead of returning silent unshelled no-op"
+        );
+
+        // 3. UnifySameDomain merge face-history emits BOTH A and B parents for merged faces.
+        let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("b1");
+        let b2 = BrepSolid::make_box([20.0, 20.0, 20.0], [20.0, 0.0, 0.0]).expect("b2");
+        let fused = b1.fuse(&b2).expect("coplanar fuse");
+        let hist = fused.operation_history();
+        let mut a_outs = std::collections::HashSet::new();
+        let mut b_outs = std::collections::HashSet::new();
+        for e in &hist.entries {
+            match e.role {
+                FaceHistoryRole::FromInputA => {
+                    a_outs.insert(e.out_face_id);
+                }
+                FaceHistoryRole::FromInputB => {
+                    b_outs.insert(e.out_face_id);
+                }
+                _ => {}
+            }
+        }
+        let shared_merges = a_outs.intersection(&b_outs).count();
+        assert_eq!(
+            shared_merges, 4,
+            "coplanar touching-box fuse must emit BOTH A and B parents for all 4 merged faces"
+        );
     }
 }

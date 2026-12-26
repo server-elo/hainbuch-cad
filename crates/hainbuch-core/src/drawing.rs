@@ -1,9 +1,10 @@
 use crate::assembly::{AssemblyBuildOutput, BomItem};
+use crate::eval::collect_resolved_explicit_threads_and_knurls_with_tnp;
 use crate::threads::{
     cylinder_face_axial_interval, lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl,
     DetectedThread,
 };
-use crate::{collect_resolved_explicit_threads_and_knurls, CoreError, PartDocument};
+use crate::{CoreError, PartDocument};
 use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh, SurfaceKind};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -2676,7 +2677,7 @@ pub fn generate_drawing_with_tnp(
     };
 
     let (explicit_threads, detected_knurls) =
-        collect_resolved_explicit_threads_and_knurls(part_doc, mesh);
+        collect_resolved_explicit_threads_and_knurls_with_tnp(part_doc, mesh, tnp_registry);
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
     let hole_table = extract_hole_table(mesh, &detected_threads);
 
