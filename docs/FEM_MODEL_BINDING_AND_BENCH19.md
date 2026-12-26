@@ -27,7 +27,7 @@ HAINBUCH CAD strictly separates three distinct levels of assurance and makes **z
    - `evaluate_policy_with_registries` enforces `FEM_BC_BINDING_MISSING`, `FEM_BC_BINDING_MISMATCH`, `FEM_BREP_SOLID_BINDING_MISMATCH`, and `FEM_VOLUME_BINDING_MISSING` fail-closed at release, blocking swapped intact results under the same `model_hash` and invalidating attached FEM (`Stale`) on any post-attach BC edit.
 3. **True Single-Pass Same-Mesh Benchmark 19 Comparison (Gap 3):**
    - Eliminated duplicate Gmsh execution by introducing `DiscreteTet10Problem`, `build_discrete_tet10_problem`, `solve_discrete_tet10_problem`, and `export_discrete_tet10_to_calculix_inp`.
-   - Both Hainbuch Tet10 and CalculiX `ccx_2.23` `C3D10` now solve the **exact same exported volume nodes, connectivity, fixed DOFs, and consistent Tri6 load vector `rhs`**, verified via identical `volume_mesh_sha256` and `discrete_bc_sha256` digests.
+   - Both Hainbuch Tet10 and CalculiX `ccx_2.23` `C3D10` solve the **numerically equivalent discrete problem exported from the same single-pass `DiscreteTet10Problem`** (same node topology, element connectivity, fixed-DOF mask, and consistent Tri6 load vector `rhs`; text `.inp` coordinates and nodal loads are serialized at `{:.11e}` precision to satisfy CalculiX's 20-character Fortran field width, so the `.inp` deck is numerically equivalent to ~11–12 significant digits rather than IEEE-754 bit-identical, and the commented `volume_mesh_sha256` / `discrete_bc_sha256` header lines are Hainbuch export provenance digests rather than hashes independently recomputed by CalculiX).
 
 ---
 
@@ -48,7 +48,7 @@ HAINBUCH CAD strictly separates three distinct levels of assurance and makes **z
 
 ### Table A — Exact Same-Mesh Accuracy, Energy, Reactions & GCI (`r12 = 1.5680`, `r23 = 1.4010`, Zero Duplicate Gmsh)
 
-| Solver | Level (`clmax`) | Order | Elems / Nodes / DOFs | Shared `mesh_sha[..12]` / `bc_sha[..12]` | `max\|\|u\|\|` (mm) | `+X` Tip Mean `u_x` (mm) | `+X` Tip Max `u_x` (mm) | Clapeyron Energy $U$ (mJ) | Force Eq. Residual | Max Nodal Diff vs. CCX (mm) | Err vs. Timoshenko (`tip_ux`) |
+| Solver | Level (`clmax`) | Order | Elems / Nodes / DOFs | Exported `DiscreteTet10Problem` `mesh_sha[..12]` / `bc_sha[..12]` (Hainbuch provenance) | `max\|\|u\|\|` (mm) | `+X` Tip Mean `u_x` (mm) | `+X` Tip Max `u_x` (mm) | Clapeyron Energy $U$ (mJ) | Force Eq. Residual | Max Nodal Diff vs. CCX (mm) | Err vs. Timoshenko (`tip_ux`) |
 |---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
 | **Hainbuch Tet10 (PCG)** | L1 (`22.0 mm`) | Tet10 | 221 / 484 / 1,452 | `c0a792ee6c73` / `76c1f5ebf44e` | `0.950646` | `0.947959` | `0.947994` | `473.9778` | `2.04e-11` | `5.204e-7` (`+0.0000%`) | `-1.229%` |
 | **CalculiX `ccx_2.23`** | L1 (`22.0 mm`) | C3D10 | 221 / 484 / 1,452 | `c0a792ee6c73` / `76c1f5ebf44e` | `0.950646` | `0.947959` | `0.947994` | `473.9778` | `1.85e-12` | *reference* | `-1.229%` |
@@ -96,7 +96,7 @@ HAINBUCH CAD strictly separates three distinct levels of assurance and makes **z
 
 ## 4. Open Risks & Explicit Limitations
 
-1. **Solver Scaling Beyond ~10k DOFs:** Hainbuch's built-in Tet10 solver uses Jacobi-preconditioned CG, which matches CalculiX `C3D10` to `<= 5.25e-7 mm` (`0.0000%`) on identical meshes but is slower than CalculiX's sparse direct `Spooles` solver at `>= 5.5k–13.2k DOFs` (`906 ms` vs. `321 ms` internal at `13,218 DOFs`).
+1. **Solver Scaling Beyond ~10k DOFs:** Hainbuch's built-in Tet10 solver uses Jacobi-preconditioned CG, which matches CalculiX `C3D10` to `<= 5.25e-7 mm` (`0.0000%`) on the same single-pass discrete problem (`{:.11e}` `.inp` export, numerically equivalent rather than IEEE-754 bit-identical; header SHA-256 comments record Hainbuch export provenance and are not independently recomputed by CalculiX), but is slower than CalculiX's sparse direct `Spooles` solver at `>= 5.5k–13.2k DOFs` (`906 ms` vs. `321 ms` internal at `13,218 DOFs`).
 2. **Nodal Export Precision (`f32`):** Internal FEM assembly, PCG solve, reactions, discrete mesh/BC digests, and v3 B-Rep/geometry fingerprints run in `f64`, while `FemResult::vertex_von_mises_mpa` / `vertex_displacements` (for GPU heatmap rendering) remain `f32`.
 3. **Scope of Pre-Solve Schema v3 Binding:** Schema v3 pre-solve model, B-Rep, volume-mesh, discrete-BC, and authoritative load-case binding covers linear-static 3D FEM (`run_fem_analysis_for_document` / `run_fem_analysis_on_snapshot` / `NODE_STRUCTURAL_FEM`). Thermal, elastoplastic, NLGEOM, buckling, and modal results in `fem_physics.rs` / `fem.rs` do not yet carry equivalent v3 `FemIntegrityCertificate` evidence nodes.
 4. **External Physical Validation:** Software FEM integrity, exact cross-solver agreement, 6-DOF equilibrium, and GCI are **not** physical validation; safety-critical sign-off still requires calibrated test-rig / strain-gauge measurements under Pillar 3.

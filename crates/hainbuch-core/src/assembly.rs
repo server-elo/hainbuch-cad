@@ -762,6 +762,45 @@ pub struct BomItem {
     pub volume_cm3: f64,
 }
 
+/// Lossless per-leaf local-frame render & picking instance inside a [`ComponentRenderData`].
+///
+/// Preserves each leaf part's own floating-origin `local_mesh` (`origin_offset_mm`,
+/// `local_positions`, `local_edge_positions`, and exact `f64` `FaceInfo`/`EdgeInfo` metadata)
+/// together with its exact composed column-major `f64` 4x4 affine world transform
+/// (`world_transform_f64`).
+///
+/// Retaining per-leaf local frames avoids destroying sub-micron details when sibling children of a
+/// nested subassembly span hundreds of meters, while enabling shared BLAS/GPU instancing across
+/// translated, rotated, nested, and mirrored instances.
+#[derive(Debug, Clone)]
+pub struct AssemblyLeafRenderData {
+    /// Stable deterministic 64-bit identity derived from owning component, hierarchy path, and leaf order.
+    pub leaf_id: u64,
+    /// Stable hierarchy path from the owning resolved component down to this leaf part.
+    pub component_path: Vec<ComponentId>,
+    /// Content-addressed geometry batch/BLAS key shared by identical untransformed local meshes.
+    pub geometry_key: u64,
+    /// Shared untransformed leaf-local `RenderMesh` carrying its own lossless floating-origin buffers.
+    pub local_mesh: std::sync::Arc<RenderMesh>,
+    /// Exact column-major 4x4 `f64` affine transform mapping leaf-local coordinates into world space (mm).
+    /// Supports rigid SE(3) poses (`det = +1`) as well as exact Householder mirror reflections (`det = -1`).
+    pub world_transform_f64: [[f64; 4]; 4],
+    /// Face ID offset matching merged `ComponentRenderData::mesh` face IDs (`global_fid = face_id_offset + local_fid`).
+    pub face_id_offset: u32,
+    /// Edge ID offset matching merged `ComponentRenderData::mesh` edge IDs (`global_eid = edge_id_offset + local_eid`).
+    pub edge_id_offset: u32,
+    /// `true` when `world_transform_f64` has negative determinant (odd number of mirror reflections).
+    pub mirrored: bool,
+    /// Exploded display displacement already baked into `world_transform_f64` (mm; `[0; 3]` when not exploded).
+    pub exploded_offset_mm: [f64; 3],
+    /// `true` when produced by the Lightweight Large-Design-Review (LDR) build path.
+    pub is_ldr: bool,
+    /// Exact `f64` world-space bounding box minimum of this leaf (mm).
+    pub world_bbox_min_f64: [f64; 3],
+    /// Exact `f64` world-space bounding box maximum of this leaf (mm).
+    pub world_bbox_max_f64: [f64; 3],
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ComponentRenderData {
     pub id: ComponentId,
@@ -779,6 +818,10 @@ pub struct ComponentRenderData {
     /// Shared untransformed part-local mesh for GPU instancing (when rigid-transform instancing applies).
     #[serde(skip)]
     pub local_mesh: Option<std::sync::Arc<RenderMesh>>,
+    /// Lossless per-leaf local-frame instances with exact composed `f64` transforms across direct
+    /// components, nested subassemblies (including far-separated children), patterns, mirrors, and LDR.
+    #[serde(skip)]
+    pub leaf_instances: Vec<AssemblyLeafRenderData>,
     pub mesh: RenderMesh,
 }
 
@@ -3386,6 +3429,8 @@ impl AssemblyDocument {
             display_solid: Option<BrepSolid>,
             geometry_key: u64,
             local_mesh: Option<std::sync::Arc<RenderMesh>>,
+            leaf_instances: Vec<AssemblyLeafRenderData>,
+            world_mesh_override: Option<RenderMesh>,
         }
 
         let mut built: Vec<BuiltComp> = Vec::new();
@@ -3524,7 +3569,13 @@ impl AssemblyDocument {
                         }
                     }
                     ComponentSource::SubAssembly(sub) => {
-                        let sub_out = sub.solve_and_build(linear_deflection);
+                        let sub_out = if sub.exploded_factor.abs() > 1e-4 {
+                            let mut sub_unexploded = (**sub).clone();
+                            sub_unexploded.exploded_factor = 0.0;
+                            sub_unexploded.solve_and_build(linear_deflection)
+                        } else {
+                            sub.solve_and_build(linear_deflection)
+                        };
                         for d in sub_out.diagnostics {
                             diagnostics.push(format!("{} > {}", comp.display_name, d));
                         }
@@ -3553,16 +3604,26 @@ impl AssemblyDocument {
                             .iter()
                             .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
                             .sum();
+                        let (sub_merged_mesh, sub_child_offsets) = if !sub_out.components.is_empty()
+                        {
+                            let (m, offs) =
+                                merge_component_meshes_with_offsets(&sub_out.components);
+                            (Some(m), offs)
+                        } else {
+                            (None, Vec::new())
+                        };
                         (
                             sub_out.compound_solid,
                             None,
-                            None,
+                            sub_merged_mesh,
                             MaterialKind::AlloySteel42CrMo4,
                             Some((
                                 sub_out.total_mass_grams,
                                 sub_out.center_of_gravity_mm,
                                 sub_vol_mm3,
                                 sub_out.bom,
+                                sub_out.components,
+                                sub_child_offsets,
                             )),
                             None,
                         )
@@ -3643,23 +3704,77 @@ impl AssemblyDocument {
                 assembled.mass_properties()
             };
 
-            let (mass_grams, volume_mm3, center_of_mass, sub_bom) =
-                if let Some((sub_mass, sub_cog_local, sub_vol, sbom)) = sub_override {
-                    let world_cog = if sub_mass > 1e-6 {
-                        v3_add(p, Quat::from_euler_xyz_deg(r).rot_vec(sub_cog_local))
-                    } else {
-                        mp.center_of_mass
-                    };
-                    let vol = if sub_vol > 0.0 {
-                        sub_vol
-                    } else {
-                        mp.volume_mm3
-                    };
-                    (sub_mass, vol, world_cog, Some(sbom))
+            let exploded_offset = v3_sub(display_p, p);
+            let display_m = mat4_from_pose_f64(display_p, r);
+            let (mass_grams, volume_mm3, center_of_mass, sub_bom, leaf_instances) = if let Some((
+                sub_mass,
+                sub_cog_local,
+                sub_vol,
+                sbom,
+                sub_comps,
+                sub_child_offsets,
+            )) =
+                sub_override
+            {
+                let world_cog = if sub_mass > 1e-6 {
+                    v3_add(p, Quat::from_euler_xyz_deg(r).rot_vec(sub_cog_local))
                 } else {
-                    let mg = (mp.volume_mm3 / 1000.0) * mat_kind.density_g_cm3();
-                    (mg, mp.volume_mm3, mp.center_of_mass, None)
+                    mp.center_of_mass
                 };
+                let vol = if sub_vol > 0.0 {
+                    sub_vol
+                } else {
+                    mp.volume_mm3
+                };
+                let leaves = if !sub_comps.is_empty() {
+                    compose_subassembly_leaves(
+                        comp.id,
+                        &sub_comps,
+                        &sub_child_offsets,
+                        display_m,
+                        exploded_offset,
+                        false,
+                    )
+                } else if let Some(ref lm) = local_mesh_arc {
+                    vec![make_single_leaf_instance(
+                        comp.id,
+                        vec![comp.id],
+                        geometry_key,
+                        std::sync::Arc::clone(lm),
+                        display_m,
+                        0,
+                        0,
+                        false,
+                        exploded_offset,
+                        false,
+                        0,
+                    )]
+                } else {
+                    Vec::new()
+                };
+                (sub_mass, vol, world_cog, Some(sbom), leaves)
+            } else {
+                let mg = (mp.volume_mm3 / 1000.0) * mat_kind.density_g_cm3();
+                let leaves = local_mesh_arc
+                    .as_ref()
+                    .map(|lm| {
+                        vec![make_single_leaf_instance(
+                            comp.id,
+                            vec![comp.id],
+                            geometry_key,
+                            std::sync::Arc::clone(lm),
+                            display_m,
+                            0,
+                            0,
+                            false,
+                            exploded_offset,
+                            false,
+                            0,
+                        )]
+                    })
+                    .unwrap_or_default();
+                (mg, mp.volume_mm3, mp.center_of_mass, None, leaves)
+            };
 
             let _ = display_is_identity;
 
@@ -3687,6 +3802,8 @@ impl AssemblyDocument {
                 display_solid,
                 geometry_key,
                 local_mesh: local_mesh_arc,
+                leaf_instances,
+                world_mesh_override: None,
             });
         }
 
@@ -3818,6 +3935,17 @@ impl AssemblyDocument {
                                 });
                                 let id = next_pattern_comp_id;
                                 next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                                let delta_m = mat4_from_translation_f64(offset);
+                                let inst_leaves = transform_leaves_by_mat4(
+                                    &src.leaf_instances,
+                                    id,
+                                    delta_m,
+                                    false,
+                                );
+                                let inst_world_override = src
+                                    .world_mesh_override
+                                    .as_ref()
+                                    .map(|wm| transform_render_mesh_pose(wm, offset, [0.0; 3]));
                                 appended.push(BuiltComp {
                                     id,
                                     root_comp_id: src.root_comp_id,
@@ -3845,6 +3973,8 @@ impl AssemblyDocument {
                                     display_solid,
                                     geometry_key: src.geometry_key,
                                     local_mesh: src.local_mesh.clone(),
+                                    leaf_instances: inst_leaves,
+                                    world_mesh_override: inst_world_override,
                                 });
                             }
                         }
@@ -3923,6 +4053,13 @@ impl AssemblyDocument {
                             let inst_cog = v3_add(delta_t, q_rot.rot_vec(src.center_of_mass));
                             let id = next_pattern_comp_id;
                             next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                            let delta_m = mat4_from_pose_f64(delta_t, delta_euler);
+                            let inst_leaves =
+                                transform_leaves_by_mat4(&src.leaf_instances, id, delta_m, false);
+                            let inst_world_override = src
+                                .world_mesh_override
+                                .as_ref()
+                                .map(|wm| transform_render_mesh_pose(wm, delta_t, delta_euler));
                             appended.push(BuiltComp {
                                 id,
                                 root_comp_id: src.root_comp_id,
@@ -3947,6 +4084,8 @@ impl AssemblyDocument {
                                 display_solid,
                                 geometry_key: src.geometry_key,
                                 local_mesh: src.local_mesh.clone(),
+                                leaf_instances: inst_leaves,
+                                world_mesh_override: inst_world_override,
                             });
                         }
                     }
@@ -3998,6 +4137,22 @@ impl AssemblyDocument {
                         let mir_cog = reflect_point(src.center_of_mass, *plane_origin, n);
                         let id = next_pattern_comp_id;
                         next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                        let ref_m = mat4_from_reflection_f64(*plane_origin, n);
+                        let inst_leaves =
+                            transform_leaves_by_mat4(&src.leaf_instances, id, ref_m, true);
+                        let inst_world_override = if let Some(ref wm) = src.world_mesh_override {
+                            Some(reflect_render_mesh(wm, *plane_origin, n))
+                        } else if let Some(ref lm) = src.local_mesh {
+                            let src_world =
+                                if is_zero_vec3(src.translation) && is_zero_vec3(src.rotation) {
+                                    (**lm).clone()
+                                } else {
+                                    transform_render_mesh_pose(lm, src.translation, src.rotation)
+                                };
+                            Some(reflect_render_mesh(&src_world, *plane_origin, n))
+                        } else {
+                            None
+                        };
                         appended.push(BuiltComp {
                             id,
                             root_comp_id: src.root_comp_id,
@@ -4022,6 +4177,8 @@ impl AssemblyDocument {
                             display_solid,
                             geometry_key: (id as u64) ^ 0x9E37_79B9_7F4A_7C15,
                             local_mesh: None,
+                            leaf_instances: inst_leaves,
+                            world_mesh_override: inst_world_override,
                         });
                     }
                     built.extend(appended);
@@ -4114,6 +4271,8 @@ impl AssemblyDocument {
                                     b.display_solid = b.solid.transformed(exp_delta, [0.0; 3]).ok();
                                 }
                                 b.local_mesh = None;
+                                b.world_mesh_override = None;
+                                b.leaf_instances.clear();
                                 b.geometry_key = (b.id as u64) ^ 0x517C_C1B7_2722_0A95;
                             }
                             Err(e) => {
@@ -4273,7 +4432,9 @@ impl AssemblyDocument {
                     Some(acc) => acc.combine_compound(disp).ok().or(Some(acc)),
                 };
             }
-            let mesh = if let Some(ref lm) = b.local_mesh {
+            let mesh = if let Some(ref wm) = b.world_mesh_override {
+                wm.clone()
+            } else if let Some(ref lm) = b.local_mesh {
                 if is_zero_vec3(b.translation) && is_zero_vec3(b.rotation) {
                     (**lm).clone()
                 } else {
@@ -4282,6 +4443,25 @@ impl AssemblyDocument {
             } else {
                 let target_solid = b.display_solid.as_ref().unwrap_or(&b.solid);
                 target_solid.tessellate(linear_deflection, 0.25)
+            };
+            let leaf_instances = if !b.leaf_instances.is_empty() {
+                b.leaf_instances.clone()
+            } else if !mesh.positions.is_empty() && !mesh.indices.is_empty() {
+                vec![make_single_leaf_instance(
+                    b.id,
+                    vec![b.id],
+                    b.geometry_key,
+                    std::sync::Arc::new(mesh.clone()),
+                    mat4_identity_f64(),
+                    0,
+                    0,
+                    false,
+                    v3_sub(b.translation, b.assembled_translation),
+                    false,
+                    0,
+                )]
+            } else {
+                Vec::new()
             };
             render_components.push(ComponentRenderData {
                 id: b.id,
@@ -4295,6 +4475,7 @@ impl AssemblyDocument {
                 interferes: *interfering_ids.get(&b.id).unwrap_or(&false),
                 geometry_key: b.geometry_key,
                 local_mesh: b.local_mesh.clone(),
+                leaf_instances,
                 mesh,
             });
         }
@@ -4497,6 +4678,7 @@ impl AssemblyDocument {
             sub_bom: Option<Vec<BomItem>>,
             geometry_key: u64,
             local_mesh: Option<std::sync::Arc<RenderMesh>>,
+            leaf_instances: Vec<AssemblyLeafRenderData>,
             world_mesh: RenderMesh,
         }
 
@@ -4589,6 +4771,21 @@ impl AssemblyDocument {
                     );
                     let (w_min, w_max) =
                         transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
+                    let display_m = mat4_from_pose_f64(display_t, solved_r);
+                    let exploded_offset = v3_sub(display_t, solved_t);
+                    let leaf_instances = vec![make_single_leaf_instance(
+                        comp.id,
+                        vec![comp.id],
+                        geom_key,
+                        std::sync::Arc::clone(&local_mesh),
+                        display_m,
+                        0,
+                        0,
+                        false,
+                        exploded_offset,
+                        true,
+                        0,
+                    )];
 
                     built.push(LwBuiltComp {
                         id: comp.id,
@@ -4611,6 +4808,7 @@ impl AssemblyDocument {
                         sub_bom: None,
                         geometry_key: geom_key,
                         local_mesh: Some(local_mesh),
+                        leaf_instances,
                         world_mesh,
                     });
                 }
@@ -4684,6 +4882,21 @@ impl AssemblyDocument {
                     );
                     let (w_min, w_max) =
                         transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
+                    let display_m = mat4_from_pose_f64(display_t, solved_r);
+                    let exploded_offset = v3_sub(display_t, solved_t);
+                    let leaf_instances = vec![make_single_leaf_instance(
+                        comp.id,
+                        vec![comp.id],
+                        geom_key,
+                        std::sync::Arc::clone(&local_mesh),
+                        display_m,
+                        0,
+                        0,
+                        false,
+                        exploded_offset,
+                        true,
+                        0,
+                    )];
 
                     built.push(LwBuiltComp {
                         id: comp.id,
@@ -4706,6 +4919,7 @@ impl AssemblyDocument {
                         sub_bom: None,
                         geometry_key: geom_key,
                         local_mesh: Some(local_mesh),
+                        leaf_instances,
                         world_mesh,
                     });
                 }
@@ -4735,7 +4949,8 @@ impl AssemblyDocument {
                         continue;
                     }
 
-                    let merged_local = merge_component_meshes(&sub_out.components);
+                    let (merged_local, child_offsets) =
+                        merge_component_meshes_with_offsets(&sub_out.components);
                     let local_mesh_arc = std::sync::Arc::new(merged_local);
                     let mut sub_sig = String::from("SUBASM");
                     for sc in &sub_out.components {
@@ -4776,6 +4991,16 @@ impl AssemblyDocument {
                         transform_aabb(sub_res.bbox_min, sub_res.bbox_max, solved_t, solved_r);
                     let world_mesh =
                         transform_render_mesh_pose(&local_mesh_arc, display_t, solved_r);
+                    let display_m = mat4_from_pose_f64(display_t, solved_r);
+                    let exploded_offset = v3_sub(display_t, solved_t);
+                    let leaf_instances = compose_subassembly_leaves(
+                        comp.id,
+                        &sub_out.components,
+                        &child_offsets,
+                        display_m,
+                        exploded_offset,
+                        true,
+                    );
 
                     built.push(LwBuiltComp {
                         id: comp.id,
@@ -4798,6 +5023,7 @@ impl AssemblyDocument {
                         sub_bom: Some(sub_out.bom),
                         geometry_key: geom_key,
                         local_mesh: Some(local_mesh_arc),
+                        leaf_instances,
                         world_mesh,
                     });
                 }
@@ -4923,6 +5149,13 @@ impl AssemblyDocument {
                                         [0.0; 3],
                                     ),
                                 };
+                                let delta_m = mat4_from_translation_f64(offset);
+                                let inst_leaves = transform_leaves_by_mat4(
+                                    &src.leaf_instances,
+                                    id,
+                                    delta_m,
+                                    false,
+                                );
                                 appended.push(LwBuiltComp {
                                     id,
                                     root_comp_id: src.root_comp_id,
@@ -4944,6 +5177,7 @@ impl AssemblyDocument {
                                     sub_bom: src.sub_bom.clone(),
                                     geometry_key: src.geometry_key,
                                     local_mesh: src.local_mesh.clone(),
+                                    leaf_instances: inst_leaves,
                                     world_mesh,
                                 });
                             }
@@ -5013,6 +5247,9 @@ impl AssemblyDocument {
                                     delta_euler,
                                 ),
                             };
+                            let delta_m = mat4_from_pose_f64(delta_t, delta_euler);
+                            let inst_leaves =
+                                transform_leaves_by_mat4(&src.leaf_instances, id, delta_m, false);
                             appended.push(LwBuiltComp {
                                 id,
                                 root_comp_id: src.root_comp_id,
@@ -5034,6 +5271,7 @@ impl AssemblyDocument {
                                 sub_bom: src.sub_bom.clone(),
                                 geometry_key: src.geometry_key,
                                 local_mesh: src.local_mesh.clone(),
+                                leaf_instances: inst_leaves,
                                 world_mesh,
                             });
                         }
@@ -5069,6 +5307,9 @@ impl AssemblyDocument {
                         let mir_mesh = reflect_render_mesh(&src.world_mesh, *plane_origin, n);
                         let (w_min, w_max) =
                             reflect_aabb(src.bbox_min, src.bbox_max, *plane_origin, n);
+                        let ref_m = mat4_from_reflection_f64(*plane_origin, n);
+                        let inst_leaves =
+                            transform_leaves_by_mat4(&src.leaf_instances, id, ref_m, true);
                         appended.push(LwBuiltComp {
                             id,
                             root_comp_id: src.root_comp_id,
@@ -5090,6 +5331,7 @@ impl AssemblyDocument {
                             sub_bom: src.sub_bom.clone(),
                             geometry_key: (id as u64) ^ 0x9E37_79B9_7F4A_7C15,
                             local_mesh: None,
+                            leaf_instances: inst_leaves,
                             world_mesh: mir_mesh,
                         });
                     }
@@ -5150,6 +5392,7 @@ impl AssemblyDocument {
                 part_number: b.part_number,
                 mesh: b.world_mesh,
                 local_mesh: b.local_mesh,
+                leaf_instances: b.leaf_instances,
                 geometry_key: b.geometry_key,
                 color: b.color,
                 translation_mm: b.display_translation,
@@ -5261,20 +5504,347 @@ fn hash_solid_cache_key(key: &SolidCacheKey) -> u64 {
     }
 }
 
-fn merge_component_meshes(comps: &[ComponentRenderData]) -> RenderMesh {
-    let mut positions = Vec::new();
+#[inline]
+pub fn mat4_identity_f64() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+#[inline]
+pub fn mat4_from_translation_f64(t: [f64; 3]) -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// Exact column-major 4x4 `f64` pose matrix (`M = T * Rz(rz) * Ry(ry) * Rx(rx)`) matching
+/// OpenCASCADE `transform_shape` and `Quat::from_euler_xyz_deg`.
+#[inline]
+pub fn mat4_from_pose_f64(translation_mm: [f64; 3], rotation_deg: [f64; 3]) -> [[f64; 4]; 4] {
+    let q = Quat::from_euler_xyz_deg(rotation_deg);
+    let c0 = q.rot_vec([1.0, 0.0, 0.0]);
+    let c1 = q.rot_vec([0.0, 1.0, 0.0]);
+    let c2 = q.rot_vec([0.0, 0.0, 1.0]);
+    [
+        [c0[0], c0[1], c0[2], 0.0],
+        [c1[0], c1[1], c1[2], 0.0],
+        [c2[0], c2[1], c2[2], 0.0],
+        [translation_mm[0], translation_mm[1], translation_mm[2], 1.0],
+    ]
+}
+
+/// Exact column-major 4x4 `f64` Householder reflection matrix across plane `(plane_origin, unit_normal)`.
+/// Has determinant `-1.0` and satisfies `H * H = I`.
+#[inline]
+pub fn mat4_from_reflection_f64(plane_origin: [f64; 3], unit_normal: [f64; 3]) -> [[f64; 4]; 4] {
+    let n = v3_norm(unit_normal);
+    let two_d = 2.0 * v3_dot(plane_origin, n);
+    [
+        [
+            1.0 - 2.0 * n[0] * n[0],
+            -2.0 * n[1] * n[0],
+            -2.0 * n[2] * n[0],
+            0.0,
+        ],
+        [
+            -2.0 * n[0] * n[1],
+            1.0 - 2.0 * n[1] * n[1],
+            -2.0 * n[2] * n[1],
+            0.0,
+        ],
+        [
+            -2.0 * n[0] * n[2],
+            -2.0 * n[1] * n[2],
+            1.0 - 2.0 * n[2] * n[2],
+            0.0,
+        ],
+        [two_d * n[0], two_d * n[1], two_d * n[2], 1.0],
+    ]
+}
+
+#[inline]
+pub fn mat4_mul_f64(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = a[0][row] * b[col][0]
+                + a[1][row] * b[col][1]
+                + a[2][row] * b[col][2]
+                + a[3][row] * b[col][3];
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn mat4_transform_point_f64(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+#[inline]
+pub fn mat4_transform_vector_f64(m: &[[f64; 4]; 4], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn local_mesh_bounds_f64(mesh: &RenderMesh) -> ([f64; 3], [f64; 3]) {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for idx in 0..mesh.positions.len() {
+        if let Some(p) = mesh.world_position_f64(idx) {
+            if p.iter().all(|v| v.is_finite()) {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
+                }
+            }
+        }
+    }
+    if !bmin[0].is_finite() {
+        ([0.0; 3], [0.0; 3])
+    } else {
+        (bmin, bmax)
+    }
+}
+
+fn transform_aabb_mat4_f64(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    m: &[[f64; 4]; 4],
+) -> ([f64; 3], [f64; 3]) {
+    let mut w_min = [f64::INFINITY; 3];
+    let mut w_max = [f64::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        let x = if ix == 0 { bbox_min[0] } else { bbox_max[0] };
+        for iy in 0..2 {
+            let y = if iy == 0 { bbox_min[1] } else { bbox_max[1] };
+            for iz in 0..2 {
+                let z = if iz == 0 { bbox_min[2] } else { bbox_max[2] };
+                let p = mat4_transform_point_f64(m, [x, y, z]);
+                for k in 0..3 {
+                    w_min[k] = w_min[k].min(p[k]);
+                    w_max[k] = w_max[k].max(p[k]);
+                }
+            }
+        }
+    }
+    if !w_min[0].is_finite() {
+        ([0.0; 3], [0.0; 3])
+    } else {
+        (w_min, w_max)
+    }
+}
+
+fn compute_leaf_id(
+    owner_comp_id: ComponentId,
+    component_path: &[ComponentId],
+    leaf_ord: usize,
+    face_id_offset: u32,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        for b in v.to_le_bytes() {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, u64::from(owner_comp_id));
+    mix(&mut h, component_path.len() as u64);
+    for &cid in component_path {
+        mix(&mut h, u64::from(cid));
+    }
+    mix(&mut h, leaf_ord as u64);
+    mix(&mut h, u64::from(face_id_offset));
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_single_leaf_instance(
+    owner_comp_id: ComponentId,
+    component_path: Vec<ComponentId>,
+    geometry_key: u64,
+    local_mesh: std::sync::Arc<RenderMesh>,
+    world_transform_f64: [[f64; 4]; 4],
+    face_id_offset: u32,
+    edge_id_offset: u32,
+    mirrored: bool,
+    exploded_offset_mm: [f64; 3],
+    is_ldr: bool,
+    leaf_ord: usize,
+) -> AssemblyLeafRenderData {
+    let (lmin, lmax) = local_mesh_bounds_f64(&local_mesh);
+    let (world_bbox_min_f64, world_bbox_max_f64) =
+        transform_aabb_mat4_f64(lmin, lmax, &world_transform_f64);
+    let leaf_id = compute_leaf_id(owner_comp_id, &component_path, leaf_ord, face_id_offset);
+    AssemblyLeafRenderData {
+        leaf_id,
+        component_path,
+        geometry_key,
+        local_mesh,
+        world_transform_f64,
+        face_id_offset,
+        edge_id_offset,
+        mirrored,
+        exploded_offset_mm,
+        is_ldr,
+        world_bbox_min_f64,
+        world_bbox_max_f64,
+    }
+}
+
+fn compose_subassembly_leaves(
+    parent_comp_id: ComponentId,
+    sub_components: &[ComponentRenderData],
+    child_offsets: &[(u32, u32)],
+    parent_transform_f64: [[f64; 4]; 4],
+    parent_exploded_offset_mm: [f64; 3],
+    is_ldr: bool,
+) -> Vec<AssemblyLeafRenderData> {
+    let mut leaves = Vec::new();
+    for (idx, sc) in sub_components.iter().enumerate() {
+        let (c_face_off, c_edge_off) = child_offsets.get(idx).copied().unwrap_or((0, 0));
+        if !sc.leaf_instances.is_empty() {
+            for child_leaf in &sc.leaf_instances {
+                let composed_m = mat4_mul_f64(parent_transform_f64, child_leaf.world_transform_f64);
+                let mut path = Vec::with_capacity(1 + child_leaf.component_path.len());
+                path.push(parent_comp_id);
+                path.extend_from_slice(&child_leaf.component_path);
+                let face_off = c_face_off.saturating_add(child_leaf.face_id_offset);
+                let edge_off = c_edge_off.saturating_add(child_leaf.edge_id_offset);
+                let ord = leaves.len();
+                leaves.push(make_single_leaf_instance(
+                    parent_comp_id,
+                    path,
+                    child_leaf.geometry_key,
+                    std::sync::Arc::clone(&child_leaf.local_mesh),
+                    composed_m,
+                    face_off,
+                    edge_off,
+                    child_leaf.mirrored,
+                    v3_add(parent_exploded_offset_mm, child_leaf.exploded_offset_mm),
+                    is_ldr || child_leaf.is_ldr,
+                    ord,
+                ));
+            }
+        } else if let Some(ref lm) = sc.local_mesh {
+            let child_m = mat4_from_pose_f64(sc.translation_mm, sc.rotation_deg);
+            let composed_m = mat4_mul_f64(parent_transform_f64, child_m);
+            let ord = leaves.len();
+            leaves.push(make_single_leaf_instance(
+                parent_comp_id,
+                vec![parent_comp_id, sc.id],
+                sc.geometry_key,
+                std::sync::Arc::clone(lm),
+                composed_m,
+                c_face_off,
+                c_edge_off,
+                false,
+                parent_exploded_offset_mm,
+                is_ldr,
+                ord,
+            ));
+        } else if !sc.mesh.positions.is_empty() && !sc.mesh.indices.is_empty() {
+            let ord = leaves.len();
+            leaves.push(make_single_leaf_instance(
+                parent_comp_id,
+                vec![parent_comp_id, sc.id],
+                sc.geometry_key,
+                std::sync::Arc::new(sc.mesh.clone()),
+                parent_transform_f64,
+                c_face_off,
+                c_edge_off,
+                false,
+                parent_exploded_offset_mm,
+                is_ldr,
+                ord,
+            ));
+        }
+    }
+    leaves
+}
+
+fn transform_leaves_by_mat4(
+    src_leaves: &[AssemblyLeafRenderData],
+    new_owner_comp_id: ComponentId,
+    left_transform_f64: [[f64; 4]; 4],
+    flip_mirror_parity: bool,
+) -> Vec<AssemblyLeafRenderData> {
+    src_leaves
+        .iter()
+        .enumerate()
+        .map(|(ord, leaf)| {
+            let composed_m = mat4_mul_f64(left_transform_f64, leaf.world_transform_f64);
+            let mut path = leaf.component_path.clone();
+            if let Some(first) = path.first_mut() {
+                *first = new_owner_comp_id;
+            } else {
+                path.push(new_owner_comp_id);
+            }
+            let mirrored = if flip_mirror_parity {
+                !leaf.mirrored
+            } else {
+                leaf.mirrored
+            };
+            make_single_leaf_instance(
+                new_owner_comp_id,
+                path,
+                leaf.geometry_key,
+                std::sync::Arc::clone(&leaf.local_mesh),
+                composed_m,
+                leaf.face_id_offset,
+                leaf.edge_id_offset,
+                mirrored,
+                leaf.exploded_offset_mm,
+                leaf.is_ldr,
+                ord,
+            )
+        })
+        .collect()
+}
+
+/// Merges child component meshes while preserving `f64` vertex/edge coordinates, recentered
+/// floating-origin buffers (`origin_offset_mm`, `local_positions`, `local_edge_positions`),
+/// remapped `EdgeInfo` metadata, and returning exact per-child `(face_id_offset, edge_id_offset)`
+/// offsets so `AssemblyLeafRenderData` matches merged face/edge IDs 1:1.
+///
+/// Note: For far-separated children (e.g., spanning hundreds of meters), a single recentered `f32`
+/// buffer cannot retain sub-micron fidelity at both extremes; callers needing sub-micron precision
+/// across large spans must consume `ComponentRenderData::leaf_instances` directly.
+fn merge_component_meshes_with_offsets(
+    comps: &[ComponentRenderData],
+) -> (RenderMesh, Vec<(u32, u32)>) {
+    let mut world_positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut normals = Vec::new();
     let mut vert_face_ids = Vec::new();
     let mut indices = Vec::new();
-    let mut edge_positions = Vec::new();
+    let mut world_edge_positions_f64: Vec<[f64; 3]> = Vec::new();
     let mut edge_segment_ids = Vec::new();
     let mut faces = Vec::new();
+    let mut edges = Vec::new();
+    let mut child_offsets = Vec::with_capacity(comps.len());
     let mut next_face_offset = 0u32;
     let mut next_edge_offset = 0u32;
 
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+
     for c in comps {
         let m = &c.mesh;
-        let v_base = positions.len() as u32;
+        let v_base = world_positions_f64.len() as u32;
         let max_fid = m
             .faces
             .iter()
@@ -5282,9 +5852,30 @@ fn merge_component_meshes(comps: &[ComponentRenderData]) -> RenderMesh {
             .chain(m.vert_face_ids.iter().copied())
             .max()
             .unwrap_or(0);
-        let max_eid = m.edge_segment_ids.iter().copied().max().unwrap_or(0);
+        let max_eid = m
+            .edges
+            .iter()
+            .map(|e| e.id)
+            .chain(m.edge_segment_ids.iter().copied())
+            .max()
+            .unwrap_or(0);
 
-        positions.extend_from_slice(&m.positions);
+        child_offsets.push((next_face_offset, next_edge_offset));
+
+        for idx in 0..m.positions.len() {
+            let wp = m.world_position_f64(idx).unwrap_or([
+                f64::from(m.positions[idx][0]),
+                f64::from(m.positions[idx][1]),
+                f64::from(m.positions[idx][2]),
+            ]);
+            if wp.iter().all(|v| v.is_finite()) {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(wp[k]);
+                    bmax[k] = bmax[k].max(wp[k]);
+                }
+            }
+            world_positions_f64.push(wp);
+        }
         normals.extend_from_slice(&m.normals);
         if m.vert_face_ids.len() == m.positions.len() {
             vert_face_ids.extend(
@@ -5293,11 +5884,24 @@ fn merge_component_meshes(comps: &[ComponentRenderData]) -> RenderMesh {
                     .map(|&id| id.saturating_add(next_face_offset)),
             );
         } else {
-            vert_face_ids.resize(positions.len(), 0);
+            vert_face_ids.resize(world_positions_f64.len(), 0);
         }
         indices.extend(m.indices.iter().map(|&idx| idx + v_base));
 
-        edge_positions.extend_from_slice(&m.edge_positions);
+        for idx in 0..m.edge_positions.len() {
+            let ep = m.edge_world_position_f64(idx).unwrap_or([
+                f64::from(m.edge_positions[idx][0]),
+                f64::from(m.edge_positions[idx][1]),
+                f64::from(m.edge_positions[idx][2]),
+            ]);
+            if ep.iter().all(|v| v.is_finite()) {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(ep[k]);
+                    bmax[k] = bmax[k].max(ep[k]);
+                }
+            }
+            world_edge_positions_f64.push(ep);
+        }
         edge_segment_ids.extend(
             m.edge_segment_ids
                 .iter()
@@ -5309,24 +5913,74 @@ fn merge_component_meshes(comps: &[ComponentRenderData]) -> RenderMesh {
             nf.id = nf.id.saturating_add(next_face_offset);
             faces.push(nf);
         }
+        for e in &m.edges {
+            let mut ne = e.clone();
+            ne.id = ne.id.saturating_add(next_edge_offset);
+            for fid in &mut ne.face_ids {
+                *fid = fid.saturating_add(next_face_offset);
+            }
+            edges.push(ne);
+        }
 
         next_face_offset = next_face_offset.saturating_add(max_fid).saturating_add(1);
         next_edge_offset = next_edge_offset.saturating_add(max_eid).saturating_add(1);
     }
 
-    RenderMesh {
-        positions,
-        normals,
-        vert_face_ids,
-        indices,
-        edge_positions,
-        edge_segment_ids,
-        faces,
-        edges: Vec::new(),
-        origin_offset_mm: [0.0; 3],
-        local_positions: Vec::new(),
-        local_edge_positions: Vec::new(),
-    }
+    let origin_offset_mm = if bmin[0].is_finite() && bmax[0].is_finite() {
+        [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ]
+    } else {
+        [0.0; 3]
+    };
+
+    let positions: Vec<[f32; 3]> = world_positions_f64
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+    let local_positions: Vec<[f32; 3]> = world_positions_f64
+        .iter()
+        .map(|p| {
+            [
+                (p[0] - origin_offset_mm[0]) as f32,
+                (p[1] - origin_offset_mm[1]) as f32,
+                (p[2] - origin_offset_mm[2]) as f32,
+            ]
+        })
+        .collect();
+    let edge_positions: Vec<[f32; 3]> = world_edge_positions_f64
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+    let local_edge_positions: Vec<[f32; 3]> = world_edge_positions_f64
+        .iter()
+        .map(|p| {
+            [
+                (p[0] - origin_offset_mm[0]) as f32,
+                (p[1] - origin_offset_mm[1]) as f32,
+                (p[2] - origin_offset_mm[2]) as f32,
+            ]
+        })
+        .collect();
+
+    (
+        RenderMesh {
+            positions,
+            normals,
+            vert_face_ids,
+            indices,
+            edge_positions,
+            edge_segment_ids,
+            faces,
+            edges,
+            origin_offset_mm,
+            local_positions,
+            local_edge_positions,
+        },
+        child_offsets,
+    )
 }
 
 fn reflect_aabb(
@@ -5363,14 +6017,14 @@ fn transform_render_mesh_pose(
     rotation_deg: [f64; 3],
 ) -> RenderMesh {
     let q = Quat::from_euler_xyz_deg(rotation_deg);
-    let positions = local
-        .positions
-        .iter()
-        .map(|p| {
-            let v = v3_add(
-                translation_mm,
-                q.rot_vec([p[0] as f64, p[1] as f64, p[2] as f64]),
-            );
+    let positions = (0..local.positions.len())
+        .map(|idx| {
+            let p = local.world_position_f64(idx).unwrap_or([
+                f64::from(local.positions[idx][0]),
+                f64::from(local.positions[idx][1]),
+                f64::from(local.positions[idx][2]),
+            ]);
+            let v = v3_add(translation_mm, q.rot_vec(p));
             [v[0] as f32, v[1] as f32, v[2] as f32]
         })
         .collect();
@@ -5382,14 +6036,14 @@ fn transform_render_mesh_pose(
             [v[0] as f32, v[1] as f32, v[2] as f32]
         })
         .collect();
-    let edge_positions = local
-        .edge_positions
-        .iter()
-        .map(|p| {
-            let v = v3_add(
-                translation_mm,
-                q.rot_vec([p[0] as f64, p[1] as f64, p[2] as f64]),
-            );
+    let edge_positions = (0..local.edge_positions.len())
+        .map(|idx| {
+            let p = local.edge_world_position_f64(idx).unwrap_or([
+                f64::from(local.edge_positions[idx][0]),
+                f64::from(local.edge_positions[idx][1]),
+                f64::from(local.edge_positions[idx][2]),
+            ]);
+            let v = v3_add(translation_mm, q.rot_vec(p));
             [v[0] as f32, v[1] as f32, v[2] as f32]
         })
         .collect();
@@ -5417,6 +6071,41 @@ fn transform_render_mesh_pose(
             nf.bbox_min_f64 = f.bbox_min_f64.map(|_| bmin);
             nf.bbox_max_f64 = f.bbox_max_f64.map(|_| bmax);
             nf
+        })
+        .collect();
+    let edges = local
+        .edges
+        .iter()
+        .map(|e| {
+            let mut ne = e.clone();
+            let m = v3_add(translation_mm, q.rot_vec(e.midpoint_world_f64()));
+            let t = q.rot_vec([
+                e.tangent[0] as f64,
+                e.tangent[1] as f64,
+                e.tangent[2] as f64,
+            ]);
+            let (bmin, bmax) = transform_aabb(
+                e.bbox_min_world_f64(),
+                e.bbox_max_world_f64(),
+                translation_mm,
+                rotation_deg,
+            );
+            ne.midpoint = [m[0] as f32, m[1] as f32, m[2] as f32];
+            ne.midpoint_f64 = e.has_exact_midpoint_f64().then_some(m);
+            ne.tangent = [t[0] as f32, t[1] as f32, t[2] as f32];
+            ne.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+            ne.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+            ne.bbox_min_f64 = e.bbox_min_f64.map(|_| bmin);
+            ne.bbox_max_f64 = e.bbox_max_f64.map(|_| bmax);
+            ne.adjacent_normals = e
+                .adjacent_normals
+                .iter()
+                .map(|n| {
+                    let vn = q.rot_vec([n[0] as f64, n[1] as f64, n[2] as f64]);
+                    [vn[0] as f32, vn[1] as f32, vn[2] as f32]
+                })
+                .collect();
+            ne
         })
         .collect();
     let new_origin_offset_mm = v3_add(translation_mm, q.rot_vec(local.origin_offset_mm));
@@ -5452,7 +6141,7 @@ fn transform_render_mesh_pose(
         edge_positions,
         edge_segment_ids: local.edge_segment_ids.clone(),
         faces,
-        edges: Vec::new(),
+        edges,
         origin_offset_mm: new_origin_offset_mm,
         local_positions,
         local_edge_positions,
@@ -5473,15 +6162,14 @@ fn reflect_render_mesh(
     plane_origin: [f64; 3],
     unit_normal: [f64; 3],
 ) -> RenderMesh {
-    let positions = world
-        .positions
-        .iter()
-        .map(|p| {
-            let v = reflect_point(
-                [p[0] as f64, p[1] as f64, p[2] as f64],
-                plane_origin,
-                unit_normal,
-            );
+    let positions = (0..world.positions.len())
+        .map(|idx| {
+            let p = world.world_position_f64(idx).unwrap_or([
+                f64::from(world.positions[idx][0]),
+                f64::from(world.positions[idx][1]),
+                f64::from(world.positions[idx][2]),
+            ]);
+            let v = reflect_point(p, plane_origin, unit_normal);
             [v[0] as f32, v[1] as f32, v[2] as f32]
         })
         .collect();
@@ -5497,15 +6185,14 @@ fn reflect_render_mesh(
     for tri in indices.as_chunks_mut::<3>().0 {
         tri.swap(1, 2);
     }
-    let edge_positions = world
-        .edge_positions
-        .iter()
-        .map(|p| {
-            let v = reflect_point(
-                [p[0] as f64, p[1] as f64, p[2] as f64],
-                plane_origin,
-                unit_normal,
-            );
+    let edge_positions = (0..world.edge_positions.len())
+        .map(|idx| {
+            let p = world.edge_world_position_f64(idx).unwrap_or([
+                f64::from(world.edge_positions[idx][0]),
+                f64::from(world.edge_positions[idx][1]),
+                f64::from(world.edge_positions[idx][2]),
+            ]);
+            let v = reflect_point(p, plane_origin, unit_normal);
             [v[0] as f32, v[1] as f32, v[2] as f32]
         })
         .collect();
@@ -5536,6 +6223,44 @@ fn reflect_render_mesh(
             nf.bbox_min_f64 = f.bbox_min_f64.map(|_| bmin);
             nf.bbox_max_f64 = f.bbox_max_f64.map(|_| bmax);
             nf
+        })
+        .collect();
+    let edges = world
+        .edges
+        .iter()
+        .map(|e| {
+            let mut ne = e.clone();
+            let m = reflect_point(e.midpoint_world_f64(), plane_origin, unit_normal);
+            let t = reflect_vec3(
+                [
+                    e.tangent[0] as f64,
+                    e.tangent[1] as f64,
+                    e.tangent[2] as f64,
+                ],
+                unit_normal,
+            );
+            let (bmin, bmax) = reflect_aabb(
+                e.bbox_min_world_f64(),
+                e.bbox_max_world_f64(),
+                plane_origin,
+                unit_normal,
+            );
+            ne.midpoint = [m[0] as f32, m[1] as f32, m[2] as f32];
+            ne.midpoint_f64 = e.has_exact_midpoint_f64().then_some(m);
+            ne.tangent = [t[0] as f32, t[1] as f32, t[2] as f32];
+            ne.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+            ne.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+            ne.bbox_min_f64 = e.bbox_min_f64.map(|_| bmin);
+            ne.bbox_max_f64 = e.bbox_max_f64.map(|_| bmax);
+            ne.adjacent_normals = e
+                .adjacent_normals
+                .iter()
+                .map(|n| {
+                    let vn = reflect_vec3([n[0] as f64, n[1] as f64, n[2] as f64], unit_normal);
+                    [vn[0] as f32, vn[1] as f32, vn[2] as f32]
+                })
+                .collect();
+            ne
         })
         .collect();
     let new_origin_offset_mm = reflect_point(world.origin_offset_mm, plane_origin, unit_normal);
@@ -5571,7 +6296,7 @@ fn reflect_render_mesh(
         edge_positions,
         edge_segment_ids: world.edge_segment_ids.clone(),
         faces,
-        edges: Vec::new(),
+        edges,
         origin_offset_mm: new_origin_offset_mm,
         local_positions,
         local_edge_positions,
@@ -5621,18 +6346,52 @@ pub fn infer_mate_from_picked_faces(
             "Bitte zwei unterschiedliche Komponenten fuer eine Verknuepfung waehlen".into(),
         );
     }
-    let fa = comp_a
-        .mesh
-        .faces
-        .iter()
-        .find(|f| f.id == face_a_id)
+    let resolve_world_face = |comp: &ComponentRenderData,
+                              face_id: u32|
+     -> Option<hainbuch_kernel::FaceInfo> {
+        // Prefer lossless `leaf_instances` when present so far-separated nested children and
+        // pure-LDR instances without materialized `comp.mesh` still resolve exact `f64` face metadata!
+        for leaf in &comp.leaf_instances {
+            if let Some(local_fid) = face_id.checked_sub(leaf.face_id_offset) {
+                if let Some(f) = leaf.local_mesh.faces.iter().find(|f| f.id == local_fid) {
+                    let mut wf = f.clone();
+                    wf.id = face_id;
+                    let c =
+                        mat4_transform_point_f64(&leaf.world_transform_f64, f.centroid_world_f64());
+                    let n = v3_norm(mat4_transform_vector_f64(
+                        &leaf.world_transform_f64,
+                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                    ));
+                    let ao = mat4_transform_point_f64(
+                        &leaf.world_transform_f64,
+                        f.axis_origin_world_f64(),
+                    );
+                    let (bmin, bmax) = transform_aabb_mat4_f64(
+                        f.bbox_min_world_f64(),
+                        f.bbox_max_world_f64(),
+                        &leaf.world_transform_f64,
+                    );
+                    wf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
+                    wf.centroid_f64 = f.has_exact_centroid_f64().then_some(c);
+                    wf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+                    wf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+                    wf.axis_origin_f64 = f.axis_origin_f64.map(|_| ao);
+                    wf.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+                    wf.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+                    wf.bbox_min_f64 = f.bbox_min_f64.map(|_| bmin);
+                    wf.bbox_max_f64 = f.bbox_max_f64.map(|_| bmax);
+                    return Some(wf);
+                }
+            }
+        }
+        comp.mesh.faces.iter().find(|f| f.id == face_id).cloned()
+    };
+
+    let fa = resolve_world_face(comp_a, face_a_id)
         .ok_or_else(|| format!("Flaeche #{face_a_id} auf '{}' nicht gefunden", comp_a.name))?;
-    let fb = comp_b
-        .mesh
-        .faces
-        .iter()
-        .find(|f| f.id == face_b_id)
+    let fb = resolve_world_face(comp_b, face_b_id)
         .ok_or_else(|| format!("Flaeche #{face_b_id} auf '{}' nicht gefunden", comp_b.name))?;
+    let (fa, fb) = (&fa, &fb);
 
     let to_local_anchor =
         |comp: &ComponentRenderData, world_pt: [f64; 3], world_dir: [f32; 3]| -> MateAnchor {

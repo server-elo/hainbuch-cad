@@ -9,10 +9,12 @@ use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
 };
 use crate::viewport::{
-    build_culled_lod_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
-    InstancingStats, OrbitCamera,
+    build_culled_lod_assembly_batches_with_visibility, AssemblyBvh, AssemblyBvhBuildKind,
+    AssemblyBvhHitF64, AssemblyBvhStats, CadViewportCallback, DisplayMode, InstancedMeshBatch,
+    InstancingStats, OrbitCamera, PickPrecision,
 };
 use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
+#[cfg(test)]
 use glam::{Mat4, Vec3};
 use hainbuch_core::assembly::{
     bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
@@ -27,6 +29,7 @@ use hainbuch_core::fem::{
 use hainbuch_core::fem_physics::{ContactMode, MultiBodyContactResult, NBodyContactResult};
 use hainbuch_core::{generate_toolbox_part_document, MaterialKind, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,16 +61,75 @@ impl NewMateChoice {
     }
 }
 
-/// 3D picked face record inside the interactive Assembly Viewport for 2-click Mate creation.
+/// 3D picked face record inside the interactive Assembly Viewport for true `f64` measurement,
+/// selection, and 2-click Mate creation.
+///
+/// Explicitly separates the TRUE ray-surface intersection point (`hit_point_mm_f64`) from the
+/// B-Rep face centroid / geometric anchor (`face_anchor_mm_f64`) so measurements use the exact
+/// surface hit while mate markers & mate alignment preserve existing face-anchor semantics.
 #[derive(Debug, Clone)]
 pub struct AssemblyFacePick {
     pub comp_id: u32,
     pub comp_name: String,
     pub face_id: u32,
-    /// Exact `f64` world-space picked anchor point (mm), preserved without global `f32` truncation.
+    /// Exact `f64` world-space TRUE ray-surface intersection point (mm), preserved without global `f32` truncation.
+    pub hit_point_mm_f64: [f64; 3],
+    /// Exact `f64` world-space B-Rep face centroid / geometric anchor (mm) for mate overlays & anchor distance.
+    pub face_anchor_mm_f64: [f64; 3],
+    /// Exact `f64` world-space hit point (mm); equals `hit_point_mm_f64`.
     pub world_point_mm_f64: [f64; 3],
+    /// Exact `f64` ray depth from camera/ray origin along unit ray direction (mm).
+    pub hit_t_mm: f64,
+    /// Stable leaf identity within the owning component (distinguishes children inside nested subassemblies).
+    pub leaf_id: u64,
+    /// Stable component hierarchy path from owning resolved component down to the picked leaf part.
+    pub leaf_path: Vec<u32>,
     pub is_cylindrical: bool,
     pub radius_mm: f64,
+    pub is_mirrored: bool,
+    pub is_ldr: bool,
+    pub precision: PickPrecision,
+}
+
+impl From<AssemblyBvhHitF64> for AssemblyFacePick {
+    fn from(h: AssemblyBvhHitF64) -> Self {
+        Self {
+            comp_id: h.comp_id,
+            comp_name: h.comp_name,
+            face_id: h.face_id,
+            hit_point_mm_f64: h.hit_point_mm_f64,
+            face_anchor_mm_f64: h.face_anchor_mm_f64,
+            world_point_mm_f64: h.hit_point_mm_f64,
+            hit_t_mm: h.hit_t_mm,
+            leaf_id: h.leaf_id,
+            leaf_path: h.leaf_path,
+            is_cylindrical: h.is_cylindrical,
+            radius_mm: h.radius_mm,
+            is_mirrored: h.is_mirrored,
+            is_ldr: h.is_ldr,
+            precision: if h.uses_floating_origin_local {
+                PickPrecision::FloatingOriginF64
+            } else {
+                PickPrecision::LegacyWorldF32
+            },
+        }
+    }
+}
+
+/// Exact `f64` Euclidean distance (mm) between two true ray-surface pick points.
+pub fn measure_assembly_pick_distance_mm_f64(a: &AssemblyFacePick, b: &AssemblyFacePick) -> f64 {
+    let dx = b.hit_point_mm_f64[0] - a.hit_point_mm_f64[0];
+    let dy = b.hit_point_mm_f64[1] - a.hit_point_mm_f64[1];
+    let dz = b.hit_point_mm_f64[2] - a.hit_point_mm_f64[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Exact `f64` Euclidean distance (mm) between two picked B-Rep face centroid anchors.
+pub fn measure_assembly_anchor_distance_mm_f64(a: &AssemblyFacePick, b: &AssemblyFacePick) -> f64 {
+    let dx = b.face_anchor_mm_f64[0] - a.face_anchor_mm_f64[0];
+    let dy = b.face_anchor_mm_f64[1] - a.face_anchor_mm_f64[1];
+    let dz = b.face_anchor_mm_f64[2] - a.face_anchor_mm_f64[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 pub struct AssemblyWorkspaceState {
@@ -78,10 +140,13 @@ pub struct AssemblyWorkspaceState {
     pub fit_camera_on_next_solve: bool,
     pub revision: u64,
 
-    // Hardware-accelerated wgpu GPU-instanced 3D assembly batch cache
+    // Hardware-accelerated wgpu GPU-instanced 3D assembly batch cache & two-level BLAS/TLAS BVH
     pub gpu_mesh: Arc<RenderMesh>,
     pub gpu_instanced_batches: Arc<Vec<InstancedMeshBatch>>,
     pub instancing_stats: InstancingStats,
+    pub assembly_bvh: AssemblyBvh,
+    pub hidden_components: HashSet<u32>,
+    pub last_pick: Option<AssemblyFacePick>,
     pub gpu_revision: u64,
     pub gpu_selected_comp: Option<u32>,
     pub display_mode: DisplayMode,
@@ -143,6 +208,9 @@ impl Default for AssemblyWorkspaceState {
             gpu_mesh: Arc::new(RenderMesh::default()),
             gpu_instanced_batches: Arc::new(Vec::new()),
             instancing_stats: InstancingStats::default(),
+            assembly_bvh: AssemblyBvh::new(),
+            hidden_components: HashSet::new(),
+            last_pick: None,
             gpu_revision: 1u64 << 62,
             gpu_selected_comp: None,
             display_mode: DisplayMode::ShadedWithEdges,
@@ -198,6 +266,9 @@ impl AssemblyWorkspaceState {
         self.mate_comp_a = a;
         self.mate_comp_b = b;
         self.picked_face_a = None;
+        self.last_pick = None;
+        self.hidden_components.clear();
+        self.assembly_bvh.invalidate();
         self.link_src_comp = a;
         self.link_tgt_comp = b;
         self.motion_report = None;
@@ -225,6 +296,44 @@ impl AssemblyWorkspaceState {
         Ok(id)
     }
 
+    /// Toggles viewport visibility for a resolved assembly component, updating GPU batches
+    /// and invalidating the Assembly TLAS while reusing cached per-geometry BLASes.
+    pub fn set_component_visibility(&mut self, comp_id: u32, visible: bool) {
+        let changed = if visible {
+            self.hidden_components.remove(&comp_id)
+        } else {
+            self.hidden_components.insert(comp_id)
+        };
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+            self.rebuild_gpu_mesh();
+        }
+    }
+
+    /// Synchronizes the cached BLAS/TLAS `AssemblyBvh` against the current solved assembly,
+    /// visibility set, and revision.
+    pub fn sync_assembly_bvh(&mut self) -> Option<AssemblyBvhStats> {
+        let out = self.assembly_out.as_ref()?;
+        Some(
+            self.assembly_bvh
+                .sync(out, &self.hidden_components, self.revision),
+        )
+    }
+
+    /// Picks the nearest visible assembly surface via the cached two-level `AssemblyBvh` using
+    /// exact analytical `f64` camera rays (`OrbitCamera::screen_ray_rel_f64`).
+    pub fn pick_assembly_face_at(
+        &mut self,
+        u: f32,
+        v: f32,
+        aspect: f32,
+    ) -> Option<AssemblyFacePick> {
+        self.sync_assembly_bvh()?;
+        self.assembly_bvh
+            .raycast_camera_f64(&self.preview_camera, u, v, aspect)
+            .map(AssemblyFacePick::from)
+    }
+
     /// Rebuilds the deduplicated GPU-instanced batches and wireframe edge mesh for the
     /// hardware-accelerated `wgpu` 3D assembly viewport (1 draw call per unique part geometry).
     pub fn rebuild_gpu_mesh(&mut self) {
@@ -232,6 +341,7 @@ impl AssemblyWorkspaceState {
             self.gpu_mesh = Arc::new(RenderMesh::default());
             self.gpu_instanced_batches = Arc::new(Vec::new());
             self.instancing_stats = InstancingStats::default();
+            self.assembly_bvh.invalidate();
             self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
             self.gpu_selected_comp = self.selected_comp;
             self.last_cull_view_proj = None;
@@ -240,9 +350,10 @@ impl AssemblyWorkspaceState {
         let aspect = self.last_viewport_aspect.clamp(0.2, 5.0);
         let fo = self.preview_camera.floating_origin_frame(aspect);
         let vp_arr = fo.view_proj_rel.to_cols_array_2d();
-        let (batches, edge_mesh, stats) = build_culled_lod_assembly_batches(
+        let (batches, edge_mesh, stats) = build_culled_lod_assembly_batches_with_visibility(
             out,
             &self.assembly,
+            &self.hidden_components,
             self.selected_comp,
             &self.preview_camera,
             aspect,
@@ -252,6 +363,8 @@ impl AssemblyWorkspaceState {
         self.gpu_mesh = Arc::new(edge_mesh);
         self.gpu_instanced_batches = Arc::new(batches);
         self.instancing_stats = stats;
+        self.assembly_bvh
+            .sync(out, &self.hidden_components, self.revision);
         self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
         self.gpu_selected_comp = self.selected_comp;
         self.last_cull_view_proj = Some(vp_arr);
@@ -572,18 +685,32 @@ pub fn ui_assembly(
             }
             if state.instancing_stats.total_instances > 0 {
                 ui.separator();
+                let bvh_stats = state.assembly_bvh.stats();
+                let bvh_mode = match bvh_stats.last_build_kind {
+                    AssemblyBvhBuildKind::CacheHit => "Cache",
+                    AssemblyBvhBuildKind::TlasRefit => "Refit",
+                    AssemblyBvhBuildKind::TlasRebuild => "TLAS",
+                    AssemblyBvhBuildKind::FullRebuild => "Full",
+                };
                 ui.colored_label(
                     CAD_BLUE,
                     format!(
-                        "GPU-Instancing: {}/{} sichtbar ({} culled, {} LOD) -> {} Draw-Calls ({} gespart)",
+                        "GPU-Instancing: {}/{} sichtbar ({} culled, {} LOD) -> {} Draw-Calls ({} gespart) | BVH: {} BLAS / {} Leaves ({bvh_mode}, {:.2} ms)",
                         state.instancing_stats.visible_instances,
                         state.instancing_stats.total_instances,
                         state.instancing_stats.culled_instances,
                         state.instancing_stats.lod_instances,
                         state.instancing_stats.unique_meshes,
-                        state.instancing_stats.draw_calls_saved
+                        state.instancing_stats.draw_calls_saved,
+                        bvh_stats.blas_count,
+                        bvh_stats.tlas_leaf_count,
+                        bvh_stats.last_sync_ms,
                     ),
-                );
+                )
+                .on_hover_text(format!(
+                    "BLAS wiederverwendet: {}, neu gebaut: {}, TLAS-Knoten: {}",
+                    bvh_stats.blas_reused, bvh_stats.blas_built, bvh_stats.tlas_node_count
+                ));
             }
             ui.separator();
             if ui
@@ -693,11 +820,37 @@ pub fn ui_assembly(
                     state.picked_face_a = Some(pick);
                 }
             } else {
+                let unit = active_unit_system();
+                let prec_lbl = match pick.precision {
+                    PickPrecision::FloatingOriginF64 => "f64",
+                    PickPrecision::LegacyWorldF32 => "f32-legacy",
+                };
+                let mirror_tag = if pick.is_mirrored { " [Spiegel]" } else { "" };
+                let ldr_tag = if pick.is_ldr { " [LDR]" } else { "" };
+                let dist_suffix = if let Some(ref prev) = state.last_pick {
+                    let hit_d = measure_assembly_pick_distance_mm_f64(prev, &pick);
+                    let anc_d = measure_assembly_anchor_distance_mm_f64(prev, &pick);
+                    format!(
+                        " | d_Hit={} (d_Anker={})",
+                        unit.format_length(hit_d),
+                        unit.format_length(anc_d)
+                    )
+                } else {
+                    String::new()
+                };
                 state.selected_comp = Some(pick.comp_id);
                 *status_toast = format!(
-                    "Komponente '{}' (Flaeche F{}) ausgewaehlt",
-                    pick.comp_name, pick.face_id
+                    "Komponente '{}' (F{}, Pfad {:?}, Leaf #{:#x}, t={:.2} mm, Treffer [{:.4}, {:.4}, {:.4}] mm, {prec_lbl}{mirror_tag}{ldr_tag}){dist_suffix}",
+                    pick.comp_name,
+                    pick.face_id,
+                    pick.leaf_path,
+                    pick.leaf_id,
+                    pick.hit_t_mm,
+                    pick.world_point_mm_f64[0],
+                    pick.world_point_mm_f64[1],
+                    pick.world_point_mm_f64[2],
                 );
+                state.last_pick = Some(pick);
             }
         }
     }
@@ -719,9 +872,11 @@ pub fn ui_assembly(
     ui.columns(2, |cols| {
         // Left Column: Components + Interactive Move/Rotate/Fix
         cols[0].strong("Komponenten (Anklicken zum Verschieben/Fixieren)");
+        let mut vis_toggle: Option<(u32, bool)> = None;
         for c in &mut state.assembly.components {
             let sel = state.selected_comp == Some(c.id);
             let swatch = component_color32(c.color);
+            let mut is_visible = !state.hidden_components.contains(&c.id);
             cols[0].horizontal(|ui| {
                 let (sw_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().rect_filled(sw_rect, 2.0, swatch);
@@ -738,6 +893,9 @@ pub fn ui_assembly(
                     .clicked()
                 {
                     state.selected_comp = Some(c.id);
+                }
+                if ui.checkbox(&mut is_visible, "Sichtbar").changed() {
+                    vis_toggle = Some((c.id, is_visible));
                 }
                 if ui.checkbox(&mut c.fixed, "Fixiert").changed() {
                     comp_changed = true;
@@ -760,6 +918,9 @@ pub fn ui_assembly(
                     remove_comp_id = Some(c.id);
                 }
             });
+        }
+        if let Some((cid, vis)) = vis_toggle {
+            state.set_component_visibility(cid, vis);
         }
 
         if let Some(sel_id) = state.selected_comp {
@@ -1786,16 +1947,6 @@ pub fn ui_assembly(
     ui_action
 }
 
-fn component_pose_mat4(translation_mm: [f64; 3], rotation_deg: [f64; 3]) -> Mat4 {
-    Mat4::from_translation(Vec3::new(
-        translation_mm[0] as f32,
-        translation_mm[1] as f32,
-        translation_mm[2] as f32,
-    )) * Mat4::from_rotation_z(rotation_deg[2].to_radians() as f32)
-        * Mat4::from_rotation_y(rotation_deg[1].to_radians() as f32)
-        * Mat4::from_rotation_x(rotation_deg[0].to_radians() as f32)
-}
-
 fn transform_local_mesh_to_world(
     lm: &RenderMesh,
     translation_mm: [f64; 3],
@@ -1989,47 +2140,56 @@ fn assembly_world_bbox(out: &AssemblyBuildOutput) -> Option<([f64; 3], [f64; 3])
     let mut bmax = [f64::NEG_INFINITY; 3];
     let mut any = false;
     for comp in &out.components {
-        if !comp.mesh.positions.is_empty() {
-            for v in &comp.mesh.positions {
-                any = true;
-                for k in 0..3 {
-                    let val = v[k] as f64;
-                    if val < bmin[k] {
-                        bmin[k] = val;
+        if !comp.leaf_instances.is_empty() {
+            for leaf in &comp.leaf_instances {
+                if leaf.world_bbox_min_f64.iter().all(|v| v.is_finite())
+                    && leaf.world_bbox_max_f64.iter().all(|v| v.is_finite())
+                {
+                    any = true;
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(leaf.world_bbox_min_f64[k]);
+                        bmax[k] = bmax[k].max(leaf.world_bbox_max_f64[k]);
                     }
-                    if val > bmax[k] {
-                        bmax[k] = val;
+                }
+            }
+        } else if !comp.mesh.positions.is_empty() {
+            for idx in 0..comp.mesh.positions.len() {
+                if let Some(v) = comp.mesh.world_position_f64(idx) {
+                    any = true;
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(v[k]);
+                        bmax[k] = bmax[k].max(v[k]);
                     }
                 }
             }
         } else if let Some(ref lm) = comp.local_mesh {
             if !lm.positions.is_empty() {
                 any = true;
-                let mut lmin = [f32::INFINITY; 3];
-                let mut lmax = [f32::NEG_INFINITY; 3];
-                for p in &lm.positions {
-                    for k in 0..3 {
-                        lmin[k] = lmin[k].min(p[k]);
-                        lmax[k] = lmax[k].max(p[k]);
+                let mut lmin = [f64::INFINITY; 3];
+                let mut lmax = [f64::NEG_INFINITY; 3];
+                for idx in 0..lm.positions.len() {
+                    if let Some(p) = lm.world_position_f64(idx) {
+                        for k in 0..3 {
+                            lmin[k] = lmin[k].min(p[k]);
+                            lmax[k] = lmax[k].max(p[k]);
+                        }
                     }
                 }
-                let model = Mat4::from_translation(Vec3::new(
-                    comp.translation_mm[0] as f32,
-                    comp.translation_mm[1] as f32,
-                    comp.translation_mm[2] as f32,
-                )) * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
-                    * Mat4::from_rotation_y(comp.rotation_deg[1].to_radians() as f32)
-                    * Mat4::from_rotation_x(comp.rotation_deg[0].to_radians() as f32);
+                let model =
+                    glam::DMat4::from_cols_array_2d(&hainbuch_core::assembly::mat4_from_pose_f64(
+                        comp.translation_mm,
+                        comp.rotation_deg,
+                    ));
                 for cx in [lmin[0], lmax[0]] {
                     for cy in [lmin[1], lmax[1]] {
                         for cz in [lmin[2], lmax[2]] {
-                            let wp = model.transform_point3(Vec3::new(cx, cy, cz));
-                            bmin[0] = bmin[0].min(wp.x as f64);
-                            bmin[1] = bmin[1].min(wp.y as f64);
-                            bmin[2] = bmin[2].min(wp.z as f64);
-                            bmax[0] = bmax[0].max(wp.x as f64);
-                            bmax[1] = bmax[1].max(wp.y as f64);
-                            bmax[2] = bmax[2].max(wp.z as f64);
+                            let wp = model.transform_point3(glam::DVec3::new(cx, cy, cz));
+                            bmin[0] = bmin[0].min(wp.x);
+                            bmin[1] = bmin[1].min(wp.y);
+                            bmin[2] = bmin[2].min(wp.z);
+                            bmax[0] = bmax[0].max(wp.x);
+                            bmax[1] = bmax[1].max(wp.y);
+                            bmax[2] = bmax[2].max(wp.z);
                         }
                     }
                 }
@@ -2047,316 +2207,75 @@ fn next_comp_id(asm: &AssemblyDocument) -> u32 {
     asm.components.iter().map(|c| c.id).max().unwrap_or(0) + 1
 }
 
-/// Exact ray-triangle Moeller-Trumbore picking across all components of a solved assembly.
-/// Ray-picks the nearest 3D assembly face directly inside camera-relative `FloatingOriginFrame`
-/// space so picking remains precision-stable beyond `100,000 mm` without `f32` world cancellation.
+/// Fast warm-cache picking against a pre-synced two-level BLAS/TLAS [`AssemblyBvh`] using exact
+/// analytical `f64` camera rays (`OrbitCamera::screen_ray_rel_f64`).
+#[cfg(test)]
+pub fn pick_assembly_face_ray_bvh(
+    bvh: &AssemblyBvh,
+    camera: &OrbitCamera,
+    u: f32,
+    v: f32,
+    aspect: f32,
+) -> Option<AssemblyFacePick> {
+    bvh.raycast_camera_f64(camera, u, v, aspect)
+        .map(AssemblyFacePick::from)
+}
+
+/// Exact `f64` BLAS/TLAS picking directly from an `OrbitCamera` (perspective or orthographic).
+#[cfg(test)]
+pub fn pick_assembly_face_ray_camera(
+    out: &AssemblyBuildOutput,
+    camera: &OrbitCamera,
+    u: f32,
+    v: f32,
+    aspect: f32,
+) -> Option<AssemblyFacePick> {
+    let mut bvh = AssemblyBvh::new();
+    let hidden = HashSet::new();
+    bvh.sync(out, &hidden, 0);
+    pick_assembly_face_ray_bvh(&bvh, camera, u, v, aspect)
+}
+
+/// Exact `f64` BLAS/TLAS ray-picking across all components and nested leaf instances of a solved
+/// assembly directly in camera-relative `FloatingOriginFrame` space (reusing shared `MeshBvh` BLASes).
+#[cfg(test)]
 pub fn pick_assembly_face_ray_floating(
     out: &AssemblyBuildOutput,
     fo: &crate::viewport::camera::FloatingOriginFrame,
     u: f32,
     v: f32,
 ) -> Option<AssemblyFacePick> {
-    let (ray_origin, raw_dir) = fo.screen_ray_rel(u, v);
-    if !fo.active {
-        return pick_assembly_face_ray(out, ray_origin, raw_dir);
-    }
-    let dir = raw_dir.normalize_or_zero();
-    if dir.length_squared() < 0.5 {
-        return None;
-    }
-    let shift = fo.origin_shift_mm;
-    let mut best_t = f32::INFINITY;
-    let mut best: Option<AssemblyFacePick> = None;
-
-    for comp in &out.components {
-        if !comp.mesh.positions.is_empty() && comp.mesh.indices.len() >= 3 {
-            let pos = &comp.mesh.positions;
-            for tri in comp.mesh.indices.as_chunks::<3>().0 {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
-                    continue;
-                }
-                let (Some(p0), Some(p1), Some(p2)) = (
-                    comp.mesh.position_relative_to_f64(i0, shift),
-                    comp.mesh.position_relative_to_f64(i1, shift),
-                    comp.mesh.position_relative_to_f64(i2, shift),
-                ) else {
-                    continue;
-                };
-                let v0 = Vec3::from_array(p0);
-                let v1 = Vec3::from_array(p1);
-                let v2 = Vec3::from_array(p2);
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                let h = dir.cross(e2);
-                let a = e1.dot(h);
-                if a.abs() < 1e-7 {
-                    continue;
-                }
-                let f = 1.0 / a;
-                let s = ray_origin - v0;
-                let bu = f * s.dot(h);
-                if !(0.0..=1.0).contains(&bu) {
-                    continue;
-                }
-                let q = s.cross(e1);
-                let bv = f * dir.dot(q);
-                if bv < 0.0 || bu + bv > 1.0 {
-                    continue;
-                }
-                let t = f * e2.dot(q);
-                if t > 1e-4 && t < best_t {
-                    best_t = t;
-                    let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
-                    let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
-                    let hit_rel = ray_origin + dir * t;
-                    let hit_world_f64 = [
-                        f64::from(hit_rel.x) + shift[0],
-                        f64::from(hit_rel.y) + shift[1],
-                        f64::from(hit_rel.z) + shift[2],
-                    ];
-                    let anchor_f64 = fmeta
-                        .map(|fm| fm.centroid_world_f64())
-                        .unwrap_or(hit_world_f64);
-                    best = Some(AssemblyFacePick {
-                        comp_id: comp.id,
-                        comp_name: comp.name.clone(),
-                        face_id: fid,
-                        world_point_mm_f64: anchor_f64,
-                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
-                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
-                    });
-                }
-            }
-        } else if let Some(ref lm) = comp.local_mesh {
-            let pos = &lm.positions;
-            if pos.is_empty() || lm.indices.len() < 3 {
-                continue;
-            }
-            let rel_t = [
-                comp.translation_mm[0] - shift[0],
-                comp.translation_mm[1] - shift[1],
-                comp.translation_mm[2] - shift[2],
-            ];
-            let model_rel = component_pose_mat4(rel_t, comp.rotation_deg);
-            let inv_model = model_rel.inverse();
-            let local_origin = inv_model.transform_point3(ray_origin);
-            let local_dir = inv_model.transform_vector3(dir).normalize_or_zero();
-            if local_dir.length_squared() < 0.5 {
-                continue;
-            }
-            for tri in lm.indices.as_chunks::<3>().0 {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
-                    continue;
-                }
-                let v0 = Vec3::from_array(pos[i0]);
-                let v1 = Vec3::from_array(pos[i1]);
-                let v2 = Vec3::from_array(pos[i2]);
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                let h = local_dir.cross(e2);
-                let a = e1.dot(h);
-                if a.abs() < 1e-7 {
-                    continue;
-                }
-                let f = 1.0 / a;
-                let s = local_origin - v0;
-                let bu = f * s.dot(h);
-                if !(0.0..=1.0).contains(&bu) {
-                    continue;
-                }
-                let q = s.cross(e1);
-                let bv = f * local_dir.dot(q);
-                if bv < 0.0 || bu + bv > 1.0 {
-                    continue;
-                }
-                let t_local = f * e2.dot(q);
-                if t_local <= 1e-4 {
-                    continue;
-                }
-                let hit_local = local_origin + local_dir * t_local;
-                let hit_rel = model_rel.transform_point3(hit_local);
-                let t_rel = (hit_rel - ray_origin).dot(dir);
-                if t_rel > 1e-4 && t_rel < best_t {
-                    best_t = t_rel;
-                    let fid = lm.vert_face_ids.get(i0).copied().unwrap_or(0);
-                    let fmeta = lm.faces.iter().find(|fm| fm.id == fid);
-                    let rot_d = glam::DMat4::from_rotation_z(comp.rotation_deg[2].to_radians())
-                        * glam::DMat4::from_rotation_y(comp.rotation_deg[1].to_radians())
-                        * glam::DMat4::from_rotation_x(comp.rotation_deg[0].to_radians());
-                    let model_d =
-                        glam::DMat4::from_translation(glam::DVec3::from_array(comp.translation_mm))
-                            * rot_d;
-                    let anchor_world_f64 = fmeta
-                        .map(|fm| {
-                            model_d
-                                .transform_point3(glam::DVec3::from_array(fm.centroid_world_f64()))
-                                .to_array()
-                        })
-                        .unwrap_or([
-                            f64::from(hit_rel.x) + shift[0],
-                            f64::from(hit_rel.y) + shift[1],
-                            f64::from(hit_rel.z) + shift[2],
-                        ]);
-                    best = Some(AssemblyFacePick {
-                        comp_id: comp.id,
-                        comp_name: comp.name.clone(),
-                        face_id: fid,
-                        world_point_mm_f64: anchor_world_f64,
-                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
-                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
-                    });
-                }
-            }
-        }
-    }
-    best
+    let (ray_o_rel, ray_d) = fo.screen_ray_rel_f64(u, v)?;
+    let mut bvh = AssemblyBvh::new();
+    let hidden = HashSet::new();
+    bvh.sync(out, &hidden, 0);
+    bvh.raycast_rel_f64(fo.origin_shift_mm, ray_o_rel, ray_d)
+        .map(AssemblyFacePick::from)
 }
 
+#[cfg(test)]
 pub fn pick_assembly_face_ray(
     out: &AssemblyBuildOutput,
     ray_origin: Vec3,
     ray_dir: Vec3,
 ) -> Option<AssemblyFacePick> {
-    let dir = ray_dir.normalize_or_zero();
-    if dir.length_squared() < 0.5 {
-        return None;
-    }
-    let mut best_t = f32::INFINITY;
-    let mut best: Option<AssemblyFacePick> = None;
-
-    for comp in &out.components {
-        if !comp.mesh.positions.is_empty() && comp.mesh.indices.len() >= 3 {
-            let pos = &comp.mesh.positions;
-            for tri in comp.mesh.indices.as_chunks::<3>().0 {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
-                    continue;
-                }
-                let v0 = Vec3::from_array(pos[i0]);
-                let v1 = Vec3::from_array(pos[i1]);
-                let v2 = Vec3::from_array(pos[i2]);
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                let h = dir.cross(e2);
-                let a = e1.dot(h);
-                if a.abs() < 1e-7 {
-                    continue;
-                }
-                let f = 1.0 / a;
-                let s = ray_origin - v0;
-                let u = f * s.dot(h);
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
-                }
-                let q = s.cross(e1);
-                let v = f * dir.dot(q);
-                if v < 0.0 || u + v > 1.0 {
-                    continue;
-                }
-                let t = f * e2.dot(q);
-                if t > 1e-4 && t < best_t {
-                    best_t = t;
-                    let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
-                    let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
-                    let hit_pt = ray_origin + dir * t;
-                    let anchor_f64 = fmeta.map(|fm| fm.centroid_world_f64()).unwrap_or([
-                        f64::from(hit_pt.x),
-                        f64::from(hit_pt.y),
-                        f64::from(hit_pt.z),
-                    ]);
-                    best = Some(AssemblyFacePick {
-                        comp_id: comp.id,
-                        comp_name: comp.name.clone(),
-                        face_id: fid,
-                        world_point_mm_f64: anchor_f64,
-                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
-                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
-                    });
-                }
-            }
-        } else if let Some(ref lm) = comp.local_mesh {
-            // Lightweight LDR fallback when `comp.mesh` was left empty and only `local_mesh` is populated:
-            // transform the world ray into component-local space!
-            let pos = &lm.positions;
-            if pos.is_empty() || lm.indices.len() < 3 {
-                continue;
-            }
-            let model = component_pose_mat4(comp.translation_mm, comp.rotation_deg);
-            let inv_model = model.inverse();
-            let local_origin = inv_model.transform_point3(ray_origin);
-            let local_dir = inv_model.transform_vector3(dir).normalize_or_zero();
-            if local_dir.length_squared() < 0.5 {
-                continue;
-            }
-            for tri in lm.indices.as_chunks::<3>().0 {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
-                    continue;
-                }
-                let v0 = Vec3::from_array(pos[i0]);
-                let v1 = Vec3::from_array(pos[i1]);
-                let v2 = Vec3::from_array(pos[i2]);
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                let h = local_dir.cross(e2);
-                let a = e1.dot(h);
-                if a.abs() < 1e-7 {
-                    continue;
-                }
-                let f = 1.0 / a;
-                let s = local_origin - v0;
-                let u = f * s.dot(h);
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
-                }
-                let q = s.cross(e1);
-                let v = f * local_dir.dot(q);
-                if v < 0.0 || u + v > 1.0 {
-                    continue;
-                }
-                let local_t = f * e2.dot(q);
-                if local_t <= 1e-4 {
-                    continue;
-                }
-                let local_hit = local_origin + local_dir * local_t;
-                let world_hit = model.transform_point3(local_hit);
-                let world_t = (world_hit - ray_origin).dot(dir);
-                if world_t > 1e-4 && world_t < best_t {
-                    best_t = world_t;
-                    let fid = lm.vert_face_ids.get(i0).copied().unwrap_or(0);
-                    let fmeta = lm.faces.iter().find(|fm| fm.id == fid);
-                    let rot_d = glam::DMat4::from_rotation_z(comp.rotation_deg[2].to_radians())
-                        * glam::DMat4::from_rotation_y(comp.rotation_deg[1].to_radians())
-                        * glam::DMat4::from_rotation_x(comp.rotation_deg[0].to_radians());
-                    let model_d =
-                        glam::DMat4::from_translation(glam::DVec3::from_array(comp.translation_mm))
-                            * rot_d;
-                    let world_pt_f64 = fmeta
-                        .map(|fm| {
-                            model_d
-                                .transform_point3(glam::DVec3::from_array(fm.centroid_world_f64()))
-                                .to_array()
-                        })
-                        .unwrap_or([
-                            f64::from(world_hit.x),
-                            f64::from(world_hit.y),
-                            f64::from(world_hit.z),
-                        ]);
-                    best = Some(AssemblyFacePick {
-                        comp_id: comp.id,
-                        comp_name: comp.name.clone(),
-                        face_id: fid,
-                        world_point_mm_f64: world_pt_f64,
-                        is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
-                        radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
-                    });
-                }
-            }
-        }
-    }
-    best
+    let mut bvh = AssemblyBvh::new();
+    let hidden = HashSet::new();
+    bvh.sync(out, &hidden, 0);
+    bvh.raycast_rel_f64(
+        [0.0; 3],
+        [
+            f64::from(ray_origin.x),
+            f64::from(ray_origin.y),
+            f64::from(ray_origin.z),
+        ],
+        [
+            f64::from(ray_dir.x),
+            f64::from(ray_dir.y),
+            f64::from(ray_dir.z),
+        ],
+    )
+    .map(AssemblyFacePick::from)
 }
 
 /// Hardware-accelerated wgpu 3D shaded multi-color assembly viewport with
@@ -2392,16 +2311,16 @@ fn draw_assembly_3d_preview(
         state.rebuild_gpu_mesh();
     }
 
-    let out = state.assembly_out.as_ref()?;
-
     let mut clicked_pick: Option<AssemblyFacePick> = None;
     if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let u = (pos.x - rect.left()) / rect.width().max(1.0);
             let v = (pos.y - rect.top()) / rect.height().max(1.0);
-            clicked_pick = pick_assembly_face_ray_floating(out, &fo, u, v);
+            clicked_pick = state.pick_assembly_face_at(u, v, aspect);
         }
     }
+
+    let out = state.assembly_out.as_ref()?;
 
     // Clean Hainbuch CAD studio backdrop gradient behind the wgpu 3D assembly pass (theme-aware)
     let tk_asm = crate::ui::theme::active_theme_tokens();
@@ -2499,7 +2418,7 @@ fn draw_assembly_3d_preview(
     }
 
     if let Some(ref pick_a) = state.picked_face_a {
-        if let Some(sp) = project_world_f64(pick_a.world_point_mm_f64) {
+        if let Some(sp) = project_world_f64(pick_a.face_anchor_mm_f64) {
             painter.circle_filled(sp, 9.0, HAINBUCH_RED);
             painter.circle_stroke(sp, 9.0, Stroke::new(1.5_f32, Color32::WHITE));
             painter.text(

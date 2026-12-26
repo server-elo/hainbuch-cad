@@ -3048,3 +3048,173 @@ fn v17_7_large_nullspace_coupled_movable_never_false_fully_constrained_and_bound
     );
     assert!(many_kin.mate_residual_mm < 1e-5);
 }
+
+#[test]
+fn v19_6_nested_subassembly_preserves_leaf_f64_transforms_edges_and_far_children_1um_step() {
+    let make_asym_1um_part = || -> PartDocument {
+        let mut doc = PartDocument::empty("AsymStep1umCore");
+        let mut sk_base = hainbuch_sketch::Sketch2D::new();
+        sk_base.add_rectangle(0.0, 0.0, 10.0, 8.0, false);
+        let s1 = doc.push_feature(
+            "SkBase",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_base,
+            },
+        );
+        doc.push_feature(
+            "BossBase",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut sk_step = hainbuch_sketch::Sketch2D::new();
+        sk_step.add_rectangle(-2.75, 0.0, 4.5, 8.0, false);
+        let s2 = doc.push_feature(
+            "SkStep",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_step,
+            },
+        );
+        doc.push_feature(
+            "BossStep",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: s2,
+                depth_mm: 10.001,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    };
+
+    let part = make_asym_1um_part();
+    let far_offset = [750_000.0_f64, 0.0, 0.0];
+
+    // 2-level nested rigid subassembly with far-separated children (0 m and 750 m!) + parent rotation + mirror!
+    let mut inner_sub = AssemblyDocument::empty("WideInnerSub");
+    inner_sub.add_part_component(
+        "NearChild",
+        "NEAR-1",
+        part.clone(),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    inner_sub.add_part_component(
+        "FarChild",
+        "FAR-1",
+        part.clone(),
+        far_offset,
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+
+    let mut top = AssemblyDocument::empty("WideTopNested");
+    top.components.push(AssemblyComponent {
+        id: 1,
+        name: "WideSub".into(),
+        part_number: "SUB-WIDE".into(),
+        source: ComponentSource::SubAssembly(Box::new(inner_sub)),
+        translation_mm: [0.0, 50.0, 0.0],
+        rotation_deg: [0.0, 30.0, 0.0],
+        fixed: true,
+        flexible: false,
+        suppressed: false,
+        color: [0.7; 3],
+        material: None,
+    });
+    top.add_mirror_pattern("MirrorZ", 1, [0.0, 0.0, 100.0], [0.0, 0.0, 1.0]);
+
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "hainbuch_v19_6_core_nested_leaf_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+
+    let full_out = top.solve_and_build(0.05);
+    let ldr_out = top.solve_and_build_lightweight(0.05, Some(&tmp_cache));
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+
+    for (mode, out) in [("Full", &full_out), ("LDR", &ldr_out)] {
+        assert_eq!(
+            out.components.len(),
+            2,
+            "[{mode}] expected original + mirrored wide subassembly"
+        );
+        for (ci, comp) in out.components.iter().enumerate() {
+            assert!(
+                comp.mesh.has_floating_origin_local(),
+                "[{mode} comp#{ci}] merged/reflected mesh must preserve floating-origin local buffers"
+            );
+            assert!(
+                !comp.mesh.edges.is_empty(),
+                "[{mode} comp#{ci}] merged/reflected/transformed mesh must preserve EdgeInfo metadata"
+            );
+            assert_eq!(
+                comp.leaf_instances.len(),
+                2,
+                "[{mode} comp#{ci}] wide subassembly must retain 2 distinct lossless leaf instances"
+            );
+            let is_mirrored_comp = ci == 1;
+            for (li, leaf) in comp.leaf_instances.iter().enumerate() {
+                assert_eq!(leaf.mirrored, is_mirrored_comp);
+                assert!(leaf.local_mesh.has_floating_origin_local());
+                assert!(!leaf.local_mesh.edges.is_empty());
+                // Check exact 1.000 um step height directly from leaf local vertices + composed f64 world_transform!
+                let mut step_y = f64::NEG_INFINITY;
+                let mut base_y = f64::NEG_INFINITY;
+                for vi in 0..leaf.local_mesh.positions.len() {
+                    let lp = leaf.local_mesh.world_position_f64(vi).unwrap();
+                    let wp = mat4_transform_point_f64(&leaf.world_transform_f64, lp);
+                    if lp[0] < -4.9 && lp[1] > 9.5 {
+                        step_y = step_y.max(wp[1]);
+                    }
+                    if lp[0] > 4.9 && lp[1] > 9.5 {
+                        base_y = base_y.max(wp[1]);
+                    }
+                }
+                let dy_um = (step_y - base_y) * 1000.0;
+                assert!(
+                    (dy_um - 1.0).abs() < 0.02,
+                    "[{mode} comp#{ci} leaf#{li}] expected exact 1.000 um step via composed f64 leaf transform, got {dy_um:.4} um"
+                );
+            }
+            // Verify leaf face IDs are disjoint and match comp.mesh.faces!
+            assert!(comp.leaf_instances[1].face_id_offset > comp.leaf_instances[0].face_id_offset);
+        }
+
+        // Verify infer_mate_from_picked_faces works even on pure-LDR (with comp.mesh cleared!)
+        let mut comp_a = out.components[0].clone();
+        let mut comp_b = out.components[1].clone();
+        let fid_a = comp_a.leaf_instances[1].face_id_offset
+            + comp_a.leaf_instances[1].local_mesh.faces[0].id;
+        let fid_b = comp_b.leaf_instances[1].face_id_offset
+            + comp_b.leaf_instances[1].local_mesh.faces[0].id;
+        comp_a.mesh = RenderMesh::default();
+        comp_b.mesh = RenderMesh::default();
+        let inferred = infer_mate_from_picked_faces(&comp_a, fid_a, &comp_b, fid_b);
+        assert!(
+            inferred.is_ok(),
+            "[{mode}] infer_mate_from_picked_faces must resolve exact f64 face from leaf_instances even when comp.mesh is empty: {inferred:?}"
+        );
+    }
+
+    // Full and LDR must produce identical leaf face_id_offset & leaf_path topology!
+    assert_eq!(
+        full_out.components[0].leaf_instances[1].face_id_offset,
+        ldr_out.components[0].leaf_instances[1].face_id_offset
+    );
+    assert_eq!(
+        full_out.components[0].leaf_instances[1].component_path,
+        ldr_out.components[0].leaf_instances[1].component_path
+    );
+}

@@ -1049,7 +1049,8 @@ fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timing
 
     // 2. True single-pass same-mesh 3-level comparison with effective r12 >= 1.3 and r23 >= 1.3.
     //    Gmsh is executed ONCE per level via `build_discrete_tet10_problem`; BOTH Hainbuch Tet10
-    //    and CalculiX C3D10 solve the BIT-IDENTICAL volume nodes, connectivity, fixed DOFs, and RHS!
+    //    and CalculiX C3D10 solve the numerically equivalent discrete problem exported from the
+    //    same single-pass mesh, connectivity, fixed DOFs, and RHS (`{:.11e}` `.inp` serialization).
     let target_clmax_levels = [22.0_f64, 9.0_f64, 6.0_f64];
     let repetitions = 5usize;
     let ccx_available = hainbuch_core::tolerance_scan::find_calculix_binary().is_some();

@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec3, Vec4};
+use glam::{DMat4, DVec3, DVec4, Mat4, Vec3, Vec4};
 use hainbuch_core::SavedCameraView;
 use hainbuch_kernel::PlaneFrame;
 
@@ -14,6 +14,9 @@ pub enum ProjectionMode {
 pub struct FloatingOriginFrame {
     pub origin_shift_mm: [f64; 3],
     pub view_proj_rel: Mat4,
+    /// Full `f64` camera-relative view-projection matrix matching `view_proj_rel` without `f32`
+    /// matrix-inversion quantization during ray generation.
+    pub view_proj_rel_f64: DMat4,
     pub eye_rel: Vec3,
     pub active: bool,
 }
@@ -28,38 +31,64 @@ impl FloatingOriginFrame {
         )
     }
 
-    /// Projects a `f64` world-space point into clip space via the shifted floating-origin matrix.
+    /// Projects a `f64` world-space point into clip space via the full-`f64` floating-origin matrix.
     pub fn project_world_f64(&self, world_mm: [f64; 3]) -> glam::Vec4 {
-        let p = self.shift_point_f64(world_mm);
-        self.view_proj_rel * glam::Vec4::new(p.x, p.y, p.z, 1.0)
+        let p_rel = DVec4::new(
+            world_mm[0] - self.origin_shift_mm[0],
+            world_mm[1] - self.origin_shift_mm[1],
+            world_mm[2] - self.origin_shift_mm[2],
+            1.0,
+        );
+        let c = self.view_proj_rel_f64 * p_rel;
+        glam::Vec4::new(c.x as f32, c.y as f32, c.z as f32, c.w as f32)
+    }
+
+    /// Computes a full-`f64` camera-relative `(origin_rel_f64, unit_dir_f64)` ray from normalized
+    /// viewport coordinates `(u, v) in [0, 1]^2` directly in floating-origin space (`origin_shift_mm`
+    /// subtracted), eliminating `f32` inverse-projection quantization error at `250 m / 750 m`.
+    #[cfg(test)]
+    pub fn screen_ray_rel_f64(&self, u: f32, v: f32) -> Option<([f64; 3], [f64; 3])> {
+        if !u.is_finite()
+            || !v.is_finite()
+            || !self.view_proj_rel_f64.is_finite()
+            || self.view_proj_rel_f64.determinant().abs() <= 1e-18
+        {
+            return None;
+        }
+        let ndc_x = 2.0 * f64::from(u) - 1.0;
+        let ndc_y = 1.0 - 2.0 * f64::from(v);
+        let inv_vp = self.view_proj_rel_f64.inverse();
+        let near_h = inv_vp * DVec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * DVec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if !near_h.is_finite()
+            || !far_h.is_finite()
+            || near_h.w.abs() <= 1e-18
+            || far_h.w.abs() <= 1e-18
+        {
+            return None;
+        }
+        let near = near_h.truncate() / near_h.w;
+        let far = far_h.truncate() / far_h.w;
+        let dir = far - near;
+        let len = dir.length();
+        if !len.is_finite() || len <= 1e-15 {
+            return None;
+        }
+        Some((near.to_array(), (dir / len).to_array()))
     }
 
     /// Computes a camera-relative `(origin_rel, dir)` ray from normalized viewport coordinates
     /// `(u, v) in [0, 1]^2` directly in floating-origin space (`origin_shift_mm` subtracted) so
     /// picking remains free of `f32` cancellation jitter even beyond `100,000 mm`.
+    #[cfg(test)]
     pub fn screen_ray_rel(&self, u: f32, v: f32) -> (Vec3, Vec3) {
-        if !u.is_finite()
-            || !v.is_finite()
-            || !self.view_proj_rel.is_finite()
-            || self.view_proj_rel.determinant().abs() <= 1e-12
-        {
-            return (Vec3::ZERO, Vec3::NEG_Z);
+        if let Some((o, d)) = self.screen_ray_rel_f64(u, v) {
+            return (
+                Vec3::new(o[0] as f32, o[1] as f32, o[2] as f32),
+                Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32),
+            );
         }
-        let ndc_x = 2.0 * u - 1.0;
-        let ndc_y = 1.0 - 2.0 * v;
-        let inv_vp = self.view_proj_rel.inverse();
-        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
-        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
-        if !near_h.is_finite()
-            || !far_h.is_finite()
-            || near_h.w.abs() <= 1e-12
-            || far_h.w.abs() <= 1e-12
-        {
-            return (Vec3::ZERO, Vec3::NEG_Z);
-        }
-        let near = near_h.truncate() / near_h.w;
-        let far = far_h.truncate() / far_h.w;
-        (near, (far - near).normalize_or_zero())
+        (Vec3::ZERO, Vec3::NEG_Z)
     }
 }
 
@@ -293,6 +322,16 @@ impl OrbitCamera {
             dist * pitch.sin(),
             dist * cp * yaw.cos(),
         ];
+        let eye_rel_f64 = if active {
+            DVec3::from_array(offset_f64)
+        } else {
+            DVec3::from_array(target_f64) + DVec3::from_array(offset_f64)
+        };
+        let target_rel_f64 = if active {
+            DVec3::ZERO
+        } else {
+            DVec3::from_array(target_f64)
+        };
         let eye_rel = if active {
             Vec3::new(
                 offset_f64[0] as f32,
@@ -305,9 +344,42 @@ impl OrbitCamera {
         let target_rel = if active { Vec3::ZERO } else { self.target };
         let view_rel = Mat4::look_at_rh(eye_rel, target_rel, Vec3::Y);
         let view_proj_rel = self.proj_matrix(aspect) * view_rel;
+
+        let aspect_f64 = if aspect.is_finite() {
+            f64::from(aspect).clamp(0.01, 100.0)
+        } else {
+            1.0
+        };
+        let dist_f64 = if self.distance.is_finite() {
+            f64::from(self.distance).max(0.5)
+        } else {
+            230.0
+        };
+        let fov_f64 = if self.fov_y_rad.is_finite() {
+            f64::from(self.fov_y_rad).clamp(0.05, 3.0)
+        } else {
+            38.0_f64.to_radians()
+        };
+        let proj_f64 = match self.projection {
+            ProjectionMode::Perspective => {
+                let near = (dist_f64 * 0.002).max(0.1);
+                let far = (dist_f64 * 40.0).max(5000.0);
+                DMat4::perspective_rh(fov_f64, aspect_f64, near, far)
+            }
+            ProjectionMode::Orthographic => {
+                let hh = (dist_f64 * (fov_f64 * 0.5).tan()).max(1.0);
+                let hw = hh * aspect_f64;
+                let span = (dist_f64 * 12.0).max(4000.0);
+                DMat4::orthographic_rh(-hw, hw, -hh, hh, -span * 0.5, span)
+            }
+        };
+        let view_rel_f64 = DMat4::look_at_rh(eye_rel_f64, target_rel_f64, DVec3::Y);
+        let view_proj_rel_f64 = proj_f64 * view_rel_f64;
+
         FloatingOriginFrame {
             origin_shift_mm,
             view_proj_rel,
+            view_proj_rel_f64,
             eye_rel,
             active,
         }

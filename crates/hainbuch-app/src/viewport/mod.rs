@@ -13,7 +13,7 @@ pub mod selection;
 pub mod view_cube;
 
 pub use breadcrumbs::{build_selection_breadcrumbs, draw_selection_breadcrumbs, BreadcrumbAction};
-pub use bvh::MeshBvh;
+pub use bvh::{AssemblyBvh, AssemblyBvhBuildKind, AssemblyBvhHitF64, AssemblyBvhStats, MeshBvh};
 pub use camera::{OrbitCamera, ProjectionMode, StandardView};
 pub use diff_overlay::{compute_visual_3d_diff_with_solid, VisualDiffState};
 pub use gestures::{draw_mouse_gesture_wheel, GestureCommand, MouseGestureState};
@@ -29,9 +29,9 @@ pub use picking::{
 };
 pub use pmi_overlay::{build_3d_pmi_anchors_with_hints, draw_3d_pmi_overlay};
 pub use renderer::{
-    build_cosmetic_thread_rings, build_culled_lod_assembly_batches, resolve_pbr_params,
-    CadGpuResources, CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats,
-    PlaneRenderItem, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    build_cosmetic_thread_rings, build_culled_lod_assembly_batches_with_visibility,
+    resolve_pbr_params, CadGpuResources, CadViewportCallback, DisplayMode, InstancedMeshBatch,
+    InstancingStats, PlaneRenderItem, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 pub use section_view::{SectionAxis, SectionViewManager};
 pub use selection::{MarqueeMode, SelectionEngine, SelectionFilter};

@@ -1,4 +1,6 @@
 pub mod assembly;
+#[cfg(test)]
+mod assembly_bvh_lab;
 pub mod calculix_lab;
 pub mod cam;
 pub mod drawing;

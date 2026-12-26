@@ -5480,10 +5480,15 @@ pub fn solve_discrete_tet10_problem(
     })
 }
 
-/// Exports a [`DiscreteTet10Problem`] directly to a CalculiX `C3D10` `.inp` deck with the
-/// BIT-IDENTICAL volume nodes, element connectivity (mapped from Gmsh MSH2 type-11 to positively
-/// oriented CalculiX `C3D10`), exact per-DOF `*BOUNDARY` constraints from `problem.fixed_dof`,
-/// exact per-DOF `*CLOAD` forces from `problem.rhs`, and `*NODE FILE` / `*NODE PRINT` (`U`, `RF`).
+/// Exports a [`DiscreteTet10Problem`] directly to a CalculiX `C3D10` `.inp` deck representing the
+/// same discrete problem (volume nodes, element connectivity mapped from Gmsh MSH2 type-11 to
+/// positively oriented CalculiX `C3D10`, per-DOF `*BOUNDARY` constraints from `problem.fixed_dof`,
+/// per-DOF `*CLOAD` forces from `problem.rhs`, and `*NODE FILE` / `*NODE PRINT` (`U`, `RF`)).
+///
+/// Coordinates and nodal loads are serialized at `{:.11e}` precision to stay within CalculiX's
+/// 20-character Fortran field width (numerically equivalent to ~11–12 significant digits rather
+/// than IEEE-754 bit-identical). Header SHA-256 comments record Hainbuch export provenance and
+/// are not independently recomputed by CalculiX.
 pub fn export_discrete_tet10_to_calculix_inp(
     problem: &DiscreteTet10Problem,
 ) -> Result<String, String> {

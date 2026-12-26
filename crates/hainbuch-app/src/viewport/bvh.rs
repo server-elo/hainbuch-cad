@@ -1,8 +1,13 @@
 //! Bounding Volume Hierarchy (BVH) over OpenCASCADE B-Rep tessellation triangles for
 //! O(log N) interactive raycasting on large CAD parts and assemblies.
 
-use glam::Vec3;
+use crate::viewport::camera::OrbitCamera;
+use glam::{DMat4, DVec3, Vec3};
+use hainbuch_core::assembly::{mat4_from_pose_f64, AssemblyBuildOutput};
 use hainbuch_kernel::RenderMesh;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Aabb {
@@ -125,6 +130,8 @@ pub struct MeshBvh {
     tri_order: Vec<u32>,
     /// Floating-origin anchor (mm) in world `f64` coordinates when built from lossless `local_positions`.
     origin_offset_mm: [f64; 3],
+    /// Exact `f64` mesh-frame bounding box (`min`, `max`) including `origin_offset_mm`.
+    root_bounds_f64: Option<([f64; 3], [f64; 3])>,
     /// True when BVH node bounds and ray-triangle tests operate in `mesh.local_positions` space.
     uses_local_positions: bool,
     pub revision: u64,
@@ -151,6 +158,7 @@ impl MeshBvh {
                 nodes: Vec::new(),
                 tri_order: Vec::new(),
                 origin_offset_mm,
+                root_bounds_f64: None,
                 uses_local_positions,
                 revision,
                 triangle_count: 0,
@@ -160,6 +168,8 @@ impl MeshBvh {
         let mut valid_tri_indices = Vec::with_capacity(tri_count);
         let mut centroids = Vec::with_capacity(tri_count);
         let mut tri_aabbs = Vec::with_capacity(tri_count);
+        let mut root_min_f64 = [f64::INFINITY; 3];
+        let mut root_max_f64 = [f64::NEG_INFINITY; 3];
         for t in 0..tri_count {
             let (Some(&i0), Some(&i1), Some(&i2)) = (
                 mesh.indices.get(3 * t),
@@ -185,6 +195,13 @@ impl MeshBvh {
             b.grow_point(p0);
             b.grow_point(p1);
             b.grow_point(p2);
+            for a in [a0, a1, a2] {
+                for axis in 0..3 {
+                    let w = origin_offset_mm[axis] + f64::from(a[axis]);
+                    root_min_f64[axis] = root_min_f64[axis].min(w);
+                    root_max_f64[axis] = root_max_f64[axis].max(w);
+                }
+            }
             valid_tri_indices.push(t as u32);
             tri_aabbs.push(b);
             centroids.push((p0 + p1 + p2) * (1.0 / 3.0));
@@ -196,6 +213,7 @@ impl MeshBvh {
                 nodes: Vec::new(),
                 tri_order: Vec::new(),
                 origin_offset_mm,
+                root_bounds_f64: None,
                 uses_local_positions,
                 revision,
                 triangle_count: 0,
@@ -217,10 +235,15 @@ impl MeshBvh {
             .filter_map(|di| valid_tri_indices.get(di as usize).copied())
             .collect();
 
+        let root_bounds_f64 = root_min_f64[0]
+            .is_finite()
+            .then_some((root_min_f64, root_max_f64));
+
         Self {
             nodes,
             tri_order,
             origin_offset_mm,
+            root_bounds_f64,
             uses_local_positions,
             revision,
             triangle_count: valid_count,
@@ -229,6 +252,21 @@ impl MeshBvh {
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Floating-origin anchor (mm) subtracted from mesh vertices when `uses_local_positions_flag()` is true.
+    pub fn origin_offset_mm(&self) -> [f64; 3] {
+        self.origin_offset_mm
+    }
+
+    /// Returns `true` when this BLAS traverses lossless floating-origin `mesh.local_positions`.
+    pub fn uses_local_positions_flag(&self) -> bool {
+        self.uses_local_positions
+    }
+
+    /// Exact `f64` bounding box of the indexed triangles in mesh coordinates (including `origin_offset_mm`).
+    pub fn root_bounds_world_f64(&self) -> Option<([f64; 3], [f64; 3])> {
+        self.root_bounds_f64
     }
 
     #[cfg(test)]
@@ -423,6 +461,18 @@ impl MeshBvh {
         origin: [f64; 3],
         dir: [f64; 3],
     ) -> Option<BvhHitF64> {
+        self.raycast_in_bvh_space_f64_bounded(mesh, origin, dir, f64::INFINITY)
+    }
+
+    /// Bounded, deterministic `f64` raycast directly in BLAS coordinate space (reused by `AssemblyBvh`
+    /// TLAS traversal so BLASes prune against the current TLAS `t_max` with zero duplicate triangle BVH).
+    pub fn raycast_in_bvh_space_f64_bounded(
+        &self,
+        mesh: &RenderMesh,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        t_max: f64,
+    ) -> Option<BvhHitF64> {
         let root = self.nodes.first()?;
         let verts = if self.uses_local_positions && mesh.has_floating_origin_local() {
             &mesh.local_positions
@@ -432,7 +482,8 @@ impl MeshBvh {
             return None;
         };
 
-        let mut best_t = f64::INFINITY;
+        let mut best_t = t_max;
+        let mut best_tie = (u32::MAX, u32::MAX);
         let mut best_hit_local = [0.0_f64; 3];
         let mut best_face: Option<u32> = None;
 
@@ -440,6 +491,7 @@ impl MeshBvh {
         root.bounds.intersect_ray_f64(origin, dir, best_t)?;
         stack.push(0);
 
+        const TIE_EPS: f64 = 1e-12;
         while let Some(node_id) = stack.pop() {
             let Some(node) = self.nodes.get(node_id) else {
                 continue;
@@ -474,30 +526,35 @@ impl MeshBvh {
                     let p1 = [f64::from(a1[0]), f64::from(a1[1]), f64::from(a1[2])];
                     let p2 = [f64::from(a2[0]), f64::from(a2[1]), f64::from(a2[2])];
                     if let Some((t, bu, bv)) = ray_triangle_f64(origin, dir, p0, p1, p2) {
-                        if t < best_t {
+                        let fid = mesh.vert_face_ids.get(i0 as usize).copied().unwrap_or(0);
+                        let tie = (fid, ti);
+                        let strictly_closer = t < best_t - TIE_EPS;
+                        let tie_better = (t - best_t).abs() <= TIE_EPS && tie < best_tie;
+                        if strictly_closer || tie_better {
                             let bw = 1.0 - bu - bv;
                             best_t = t;
+                            best_tie = tie;
                             best_hit_local = [
                                 bw * p0[0] + bu * p1[0] + bv * p2[0],
                                 bw * p0[1] + bu * p1[1] + bv * p2[1],
                                 bw * p0[2] + bu * p1[2] + bv * p2[2],
                             ];
-                            best_face =
-                                Some(mesh.vert_face_ids.get(i0 as usize).copied().unwrap_or(0));
+                            best_face = Some(fid);
                         }
                     }
                 }
             } else {
                 let c0 = node.first as usize;
                 let c1 = c0.saturating_add(1);
+                let bound_t = best_t + TIE_EPS;
                 let d0 = self
                     .nodes
                     .get(c0)
-                    .and_then(|n| n.bounds.intersect_ray_f64(origin, dir, best_t));
+                    .and_then(|n| n.bounds.intersect_ray_f64(origin, dir, bound_t));
                 let d1 = self
                     .nodes
                     .get(c1)
-                    .and_then(|n| n.bounds.intersect_ray_f64(origin, dir, best_t));
+                    .and_then(|n| n.bounds.intersect_ray_f64(origin, dir, bound_t));
                 match (d0, d1) {
                     (Some(t0), Some(t1)) => {
                         if t0 < t1 {
@@ -666,6 +723,992 @@ pub fn ray_triangle_f64(
     }
     let t = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
     (t > 1e-4 && t.is_finite()).then_some((t, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+}
+
+// ================================================================================================
+// Two-Level Assembly BVH (Shared per-unique-geometry `MeshBvh` BLAS + Exact `f64` World TLAS)
+// ================================================================================================
+
+/// Exact `f64` axis-aligned bounding box for the Assembly TLAS (immune to `f32` quantization at
+/// `250 m / 750 m` world coordinates and across far-separated nested subassembly leaves).
+#[derive(Debug, Clone, Copy)]
+pub struct AabbF64 {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl AabbF64 {
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3],
+        }
+    }
+
+    #[inline]
+    pub fn grow_point(&mut self, p: [f64; 3]) {
+        for axis in 0..3 {
+            self.min[axis] = self.min[axis].min(p[axis]);
+            self.max[axis] = self.max[axis].max(p[axis]);
+        }
+    }
+
+    #[inline]
+    pub fn grow_aabb(&mut self, other: &AabbF64) {
+        for axis in 0..3 {
+            self.min[axis] = self.min[axis].min(other.min[axis]);
+            self.max[axis] = self.max[axis].max(other.max[axis]);
+        }
+    }
+
+    #[inline]
+    pub fn centroid(&self) -> [f64; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
+        ]
+    }
+
+    #[inline]
+    pub fn surface_area(&self) -> f64 {
+        if !self.min[0].is_finite() || !self.max[0].is_finite() {
+            return 0.0;
+        }
+        let dx = (self.max[0] - self.min[0]).max(0.0);
+        let dy = (self.max[1] - self.min[1]).max(0.0);
+        let dz = (self.max[2] - self.min[2]).max(0.0);
+        2.0 * (dx * dy + dy * dz + dz * dx)
+    }
+
+    /// Cancellation-free Kay-Kajiya slab intersection in floating-origin-shifted `f64` space.
+    #[inline]
+    pub fn intersect_ray_rel_f64(
+        &self,
+        origin_shift_mm: [f64; 3],
+        origin_rel: [f64; 3],
+        dir: [f64; 3],
+        t_max: f64,
+    ) -> Option<f64> {
+        let mut t_enter = 0.0_f64;
+        let mut t_exit = t_max;
+        const PAD: f64 = 1e-6;
+        for axis in 0..3 {
+            let d = dir[axis];
+            let o = origin_rel[axis];
+            let lo = (self.min[axis] - origin_shift_mm[axis]) - PAD;
+            let hi = (self.max[axis] - origin_shift_mm[axis]) + PAD;
+            if d.abs() < 1e-15 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t0 = (lo - o) * inv;
+                let mut t1 = (hi - o) * inv;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                t_enter = t_enter.max(t0);
+                t_exit = t_exit.min(t1);
+                if t_enter > t_exit {
+                    return None;
+                }
+            }
+        }
+        Some(t_enter)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AssemblyBvhBuildKind {
+    #[default]
+    CacheHit,
+    TlasRefit,
+    TlasRebuild,
+    FullRebuild,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AssemblyBvhStats {
+    pub blas_count: usize,
+    pub tlas_leaf_count: usize,
+    pub tlas_node_count: usize,
+    pub blas_reused: usize,
+    pub blas_built: usize,
+    pub last_build_kind: AssemblyBvhBuildKind,
+    pub last_sync_ms: f64,
+}
+
+/// Exact `f64` ray hit against an assembly's two-level BLAS/TLAS hierarchy.
+/// Separates the true ray-triangle intersection point (`hit_point_mm_f64`) from the B-Rep face
+/// centroid anchor (`face_anchor_mm_f64`).
+#[derive(Debug, Clone)]
+pub struct AssemblyBvhHitF64 {
+    pub comp_id: u32,
+    pub comp_name: String,
+    pub face_id: u32,
+    pub leaf_id: u64,
+    pub leaf_path: Vec<u32>,
+    pub hit_t_mm: f64,
+    pub hit_point_mm_f64: [f64; 3],
+    pub face_anchor_mm_f64: [f64; 3],
+    pub is_cylindrical: bool,
+    pub radius_mm: f64,
+    pub is_mirrored: bool,
+    pub is_ldr: bool,
+    pub uses_floating_origin_local: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BlasKey {
+    geometry_key: u64,
+    vert_count: usize,
+    index_count: usize,
+    faces_len: usize,
+    face_id_sig: u64,
+    origin_bits: [u64; 3],
+    has_local: bool,
+    geom_sample_sig: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AssemblyTlasLeaf {
+    comp_id: u32,
+    comp_name: String,
+    leaf_id: u64,
+    leaf_path: Vec<u32>,
+    blas_key: BlasKey,
+    blas_index: usize,
+    local_mesh: Arc<RenderMesh>,
+    world_transform_f64: DMat4,
+    inv_world_transform_f64: DMat4,
+    world_aabb_f64: AabbF64,
+    face_id_offset: u32,
+    mirrored: bool,
+    is_ldr: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TlasNode {
+    bounds: AabbF64,
+    first: u32,
+    count: u32,
+}
+
+/// Two-level Assembly Acceleration Structure:
+/// - **BLAS cache**: reuses existing [`MeshBvh`] per unique local geometry (1 BLAS shared across
+///   translated, rotated, nested, and mirrored instances of identical parts).
+/// - **TLAS**: exact `f64` AABB BVH over visible leaf instances with front-to-back traversal,
+///   cancellation-free `f64` world-to-local ray transforms, deterministic tie-breaking, and
+///   automatic O(N) TLAS refit / rebuild invalidation across pose, mirror, visibility, exploded,
+///   LDR, TNP, and geometry reload changes.
+#[derive(Debug, Clone, Default)]
+pub struct AssemblyBvh {
+    blas_cache: HashMap<BlasKey, Arc<MeshBvh>>,
+    active_blases: Vec<Arc<MeshBvh>>,
+    tlas_leaves: Vec<AssemblyTlasLeaf>,
+    tlas_nodes: Vec<TlasNode>,
+    leaf_order: Vec<u32>,
+    scene_signature: u64,
+    has_built_once: bool,
+    built_root_sa: f64,
+    stats: AssemblyBvhStats,
+}
+
+#[inline]
+fn fnv_mix_u64(h: &mut u64, v: u64) {
+    for b in v.to_le_bytes() {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+#[inline]
+fn fnv_mix_f64(h: &mut u64, v: f64) {
+    // Normalize -0.0 -> +0.0 for deterministic hashing
+    let norm = if v == 0.0 { 0.0_f64 } else { v };
+    fnv_mix_u64(h, norm.to_bits());
+}
+
+fn compute_mesh_blas_key(geometry_key: u64, mesh: &RenderMesh) -> BlasKey {
+    let has_local = mesh.has_floating_origin_local();
+    let origin = if has_local {
+        mesh.origin_offset_mm
+    } else {
+        [0.0; 3]
+    };
+    let origin_bits = [
+        (if origin[0] == 0.0 { 0.0 } else { origin[0] }).to_bits(),
+        (if origin[1] == 0.0 { 0.0 } else { origin[1] }).to_bits(),
+        (if origin[2] == 0.0 { 0.0 } else { origin[2] }).to_bits(),
+    ];
+
+    // Fast deterministic face-ID / TNP fingerprint (catches TNP face renumbering & face metadata shifts)
+    let mut face_id_sig = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut face_id_sig, mesh.faces.len() as u64);
+    for f in &mesh.faces {
+        fnv_mix_u64(&mut face_id_sig, u64::from(f.id));
+        fnv_mix_u64(&mut face_id_sig, u64::from(f.is_cylindrical));
+        fnv_mix_f64(&mut face_id_sig, f.radius_mm);
+        let c = f.centroid_world_f64();
+        fnv_mix_f64(&mut face_id_sig, c[0]);
+        fnv_mix_f64(&mut face_id_sig, c[1]);
+        fnv_mix_f64(&mut face_id_sig, c[2]);
+    }
+    fnv_mix_u64(&mut face_id_sig, mesh.vert_face_ids.len() as u64);
+    if !mesh.vert_face_ids.is_empty() {
+        let step = (mesh.vert_face_ids.len() / 16).max(1);
+        let mut idx = 0;
+        while idx < mesh.vert_face_ids.len() {
+            fnv_mix_u64(&mut face_id_sig, u64::from(mesh.vert_face_ids[idx]));
+            idx += step;
+        }
+        if let Some(&last) = mesh.vert_face_ids.last() {
+            fnv_mix_u64(&mut face_id_sig, u64::from(last));
+        }
+    }
+
+    // Fast geometry content sample fingerprint (prevents ABA pointer reuse and catches in-place edits)
+    let verts = if has_local {
+        &mesh.local_positions
+    } else {
+        &mesh.positions
+    };
+    let mut geom_sample_sig = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut geom_sample_sig, verts.len() as u64);
+    fnv_mix_u64(&mut geom_sample_sig, mesh.indices.len() as u64);
+    if !verts.is_empty() {
+        let step = (verts.len() / 24).max(1);
+        let mut idx = 0;
+        while idx < verts.len() {
+            let p = verts[idx];
+            fnv_mix_f64(&mut geom_sample_sig, f64::from(p[0]));
+            fnv_mix_f64(&mut geom_sample_sig, f64::from(p[1]));
+            fnv_mix_f64(&mut geom_sample_sig, f64::from(p[2]));
+            idx += step;
+        }
+        if let Some(&last) = verts.last() {
+            fnv_mix_f64(&mut geom_sample_sig, f64::from(last[0]));
+            fnv_mix_f64(&mut geom_sample_sig, f64::from(last[1]));
+            fnv_mix_f64(&mut geom_sample_sig, f64::from(last[2]));
+        }
+    }
+    if !mesh.indices.is_empty() {
+        let step = (mesh.indices.len() / 24).max(1);
+        let mut idx = 0;
+        while idx < mesh.indices.len() {
+            fnv_mix_u64(&mut geom_sample_sig, u64::from(mesh.indices[idx]));
+            idx += step;
+        }
+        if let Some(&last) = mesh.indices.last() {
+            fnv_mix_u64(&mut geom_sample_sig, u64::from(last));
+        }
+    }
+
+    BlasKey {
+        geometry_key,
+        vert_count: verts.len(),
+        index_count: mesh.indices.len(),
+        faces_len: mesh.faces.len(),
+        face_id_sig,
+        origin_bits,
+        has_local,
+        geom_sample_sig,
+    }
+}
+
+fn transform_aabb_dmat4(bmin: [f64; 3], bmax: [f64; 3], m: &DMat4) -> AabbF64 {
+    let mut out = AabbF64::empty();
+    for ix in 0..2 {
+        let x = if ix == 0 { bmin[0] } else { bmax[0] };
+        for iy in 0..2 {
+            let y = if iy == 0 { bmin[1] } else { bmax[1] };
+            for iz in 0..2 {
+                let z = if iz == 0 { bmin[2] } else { bmax[2] };
+                let p = m.transform_point3(DVec3::new(x, y, z));
+                if p.is_finite() {
+                    out.grow_point(p.to_array());
+                }
+            }
+        }
+    }
+    out
+}
+
+impl AssemblyBvh {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Invalidates the cached TLAS and BLAS entries (e.g., on assembly reload).
+    pub fn invalidate(&mut self) {
+        self.blas_cache.clear();
+        self.active_blases.clear();
+        self.tlas_leaves.clear();
+        self.tlas_nodes.clear();
+        self.leaf_order.clear();
+        self.scene_signature = 0;
+        self.has_built_once = false;
+        self.built_root_sa = 0.0;
+        self.stats = AssemblyBvhStats::default();
+    }
+
+    pub fn stats(&self) -> AssemblyBvhStats {
+        self.stats
+    }
+
+    /// Synchronizes the BLAS cache and `f64` TLAS against `out` and `hidden_comp_ids`:
+    /// - Identical state -> O(1) `CacheHit` (0 BLAS builds, 0 TLAS work).
+    /// - Pose / exploded changes with identical leaf topology -> fast O(N) `TlasRefit` reusing 100% BLASes
+    ///   (automatically upgrading to `TlasRebuild` if surface area degrades by > 2.5x).
+    /// - Visibility / suppression / leaf-set changes -> `TlasRebuild` reusing cached BLASes.
+    /// - Geometry / TNP / reload changes -> builds only affected BLASes (`FullRebuild`) and prunes unused BLASes.
+    pub fn sync(
+        &mut self,
+        out: &AssemblyBuildOutput,
+        hidden_comp_ids: &HashSet<u32>,
+        revision: u64,
+    ) -> AssemblyBvhStats {
+        let t0 = Instant::now();
+
+        // Compute fast scene fingerprint (caching per-Arc BlasKey once per unique Arc pointer!)
+        let mut ptr_key_cache: HashMap<usize, BlasKey> = HashMap::new();
+        let mut sig = 0xcbf2_9ce4_8422_2325_u64;
+        fnv_mix_u64(&mut sig, revision);
+        fnv_mix_u64(&mut sig, out.components.len() as u64);
+        fnv_mix_u64(&mut sig, hidden_comp_ids.len() as u64);
+
+        // Sort hidden IDs deterministically for signature stability
+        if !hidden_comp_ids.is_empty() {
+            let mut hids: Vec<u32> = hidden_comp_ids.iter().copied().collect();
+            hids.sort_unstable();
+            for hid in hids {
+                fnv_mix_u64(&mut sig, u64::from(hid));
+            }
+        }
+
+        let mut visible_leaf_cap = 0usize;
+        for comp in &out.components {
+            if hidden_comp_ids.contains(&comp.id) {
+                continue;
+            }
+            fnv_mix_u64(&mut sig, u64::from(comp.id));
+            fnv_mix_u64(&mut sig, comp.geometry_key);
+            if !comp.leaf_instances.is_empty() {
+                visible_leaf_cap += comp.leaf_instances.len();
+                fnv_mix_u64(&mut sig, comp.leaf_instances.len() as u64);
+                for leaf in &comp.leaf_instances {
+                    let ptr = Arc::as_ptr(&leaf.local_mesh) as usize;
+                    let bkey = *ptr_key_cache.entry(ptr).or_insert_with(|| {
+                        compute_mesh_blas_key(leaf.geometry_key, &leaf.local_mesh)
+                    });
+                    fnv_mix_u64(&mut sig, leaf.leaf_id);
+                    fnv_mix_u64(&mut sig, bkey.geometry_key);
+                    fnv_mix_u64(&mut sig, bkey.face_id_sig);
+                    fnv_mix_u64(&mut sig, bkey.geom_sample_sig);
+                    fnv_mix_u64(&mut sig, u64::from(leaf.face_id_offset));
+                    fnv_mix_u64(&mut sig, u64::from(leaf.mirrored));
+                    fnv_mix_u64(&mut sig, u64::from(leaf.is_ldr));
+                    for col in &leaf.world_transform_f64 {
+                        for &val in col {
+                            fnv_mix_f64(&mut sig, val);
+                        }
+                    }
+                    for &ex in &leaf.exploded_offset_mm {
+                        fnv_mix_f64(&mut sig, ex);
+                    }
+                }
+            } else if let Some(ref lm) = comp.local_mesh {
+                visible_leaf_cap += 1;
+                let ptr = Arc::as_ptr(lm) as usize;
+                let bkey = *ptr_key_cache
+                    .entry(ptr)
+                    .or_insert_with(|| compute_mesh_blas_key(comp.geometry_key, lm));
+                fnv_mix_u64(&mut sig, bkey.geometry_key);
+                fnv_mix_u64(&mut sig, bkey.face_id_sig);
+                fnv_mix_u64(&mut sig, bkey.geom_sample_sig);
+                for &v in &comp.translation_mm {
+                    fnv_mix_f64(&mut sig, v);
+                }
+                for &v in &comp.rotation_deg {
+                    fnv_mix_f64(&mut sig, v);
+                }
+            } else if !comp.mesh.positions.is_empty() && !comp.mesh.indices.is_empty() {
+                visible_leaf_cap += 1;
+                let bkey = compute_mesh_blas_key(comp.geometry_key, &comp.mesh);
+                fnv_mix_u64(&mut sig, bkey.geometry_key);
+                fnv_mix_u64(&mut sig, bkey.face_id_sig);
+                fnv_mix_u64(&mut sig, bkey.geom_sample_sig);
+            }
+        }
+
+        if self.has_built_once && sig == self.scene_signature {
+            self.stats.blas_reused = self.stats.blas_count;
+            self.stats.blas_built = 0;
+            self.stats.last_build_kind = AssemblyBvhBuildKind::CacheHit;
+            self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return self.stats;
+        }
+
+        // Collect active visible leaves & resolve/share BLASes
+        let mut new_leaves: Vec<AssemblyTlasLeaf> = Vec::with_capacity(visible_leaf_cap);
+        let mut active_blas_map: HashMap<BlasKey, usize> = HashMap::new();
+        let mut active_blases: Vec<Arc<MeshBvh>> = Vec::new();
+        let mut blas_reused = 0usize;
+        let mut blas_built = 0usize;
+
+        let mut resolve_blas = |bkey: BlasKey, mesh: &RenderMesh| -> (usize, Arc<MeshBvh>) {
+            if let Some(&idx) = active_blas_map.get(&bkey) {
+                return (idx, Arc::clone(&active_blases[idx]));
+            }
+            let blas = if let Some(cached) = self.blas_cache.get(&bkey) {
+                blas_reused += 1;
+                Arc::clone(cached)
+            } else {
+                blas_built += 1;
+                let built = Arc::new(MeshBvh::build(mesh, revision));
+                self.blas_cache.insert(bkey, Arc::clone(&built));
+                built
+            };
+            let idx = active_blases.len();
+            active_blases.push(Arc::clone(&blas));
+            active_blas_map.insert(bkey, idx);
+            (idx, blas)
+        };
+
+        for comp in &out.components {
+            if hidden_comp_ids.contains(&comp.id) {
+                continue;
+            }
+            if !comp.leaf_instances.is_empty() {
+                for leaf in &comp.leaf_instances {
+                    let ptr = Arc::as_ptr(&leaf.local_mesh) as usize;
+                    let bkey = *ptr_key_cache.entry(ptr).or_insert_with(|| {
+                        compute_mesh_blas_key(leaf.geometry_key, &leaf.local_mesh)
+                    });
+                    let (blas_index, blas) = resolve_blas(bkey, &leaf.local_mesh);
+                    let Some((lmin, lmax)) = blas.root_bounds_world_f64() else {
+                        continue;
+                    };
+                    let world_m = DMat4::from_cols_array_2d(&leaf.world_transform_f64);
+                    let det = world_m.determinant();
+                    if !world_m.is_finite() || !det.is_finite() || det.abs() <= 1e-18 {
+                        continue;
+                    }
+                    let inv_m = world_m.inverse();
+                    let world_aabb_f64 = transform_aabb_dmat4(lmin, lmax, &world_m);
+                    new_leaves.push(AssemblyTlasLeaf {
+                        comp_id: comp.id,
+                        comp_name: comp.name.clone(),
+                        leaf_id: leaf.leaf_id,
+                        leaf_path: leaf.component_path.clone(),
+                        blas_key: bkey,
+                        blas_index,
+                        local_mesh: Arc::clone(&leaf.local_mesh),
+                        world_transform_f64: world_m,
+                        inv_world_transform_f64: inv_m,
+                        world_aabb_f64,
+                        face_id_offset: leaf.face_id_offset,
+                        mirrored: leaf.mirrored,
+                        is_ldr: leaf.is_ldr,
+                    });
+                }
+            } else if let Some(ref lm) = comp.local_mesh {
+                let ptr = Arc::as_ptr(lm) as usize;
+                let bkey = *ptr_key_cache
+                    .entry(ptr)
+                    .or_insert_with(|| compute_mesh_blas_key(comp.geometry_key, lm));
+                let (blas_index, blas) = resolve_blas(bkey, lm);
+                let Some((lmin, lmax)) = blas.root_bounds_world_f64() else {
+                    continue;
+                };
+                let world_m = DMat4::from_cols_array_2d(&mat4_from_pose_f64(
+                    comp.translation_mm,
+                    comp.rotation_deg,
+                ));
+                let det = world_m.determinant();
+                if !world_m.is_finite() || !det.is_finite() || det.abs() <= 1e-18 {
+                    continue;
+                }
+                let inv_m = world_m.inverse();
+                let world_aabb_f64 = transform_aabb_dmat4(lmin, lmax, &world_m);
+                new_leaves.push(AssemblyTlasLeaf {
+                    comp_id: comp.id,
+                    comp_name: comp.name.clone(),
+                    leaf_id: u64::from(comp.id),
+                    leaf_path: vec![comp.id],
+                    blas_key: bkey,
+                    blas_index,
+                    local_mesh: Arc::clone(lm),
+                    world_transform_f64: world_m,
+                    inv_world_transform_f64: inv_m,
+                    world_aabb_f64,
+                    face_id_offset: 0,
+                    mirrored: false,
+                    is_ldr: comp.mesh.positions.is_empty(),
+                });
+            } else if !comp.mesh.positions.is_empty() && !comp.mesh.indices.is_empty() {
+                let bkey = compute_mesh_blas_key(comp.geometry_key, &comp.mesh);
+                let mesh_arc = Arc::new(comp.mesh.clone());
+                let (blas_index, blas) = resolve_blas(bkey, &mesh_arc);
+                let Some((lmin, lmax)) = blas.root_bounds_world_f64() else {
+                    continue;
+                };
+                let world_aabb_f64 = AabbF64 {
+                    min: lmin,
+                    max: lmax,
+                };
+                new_leaves.push(AssemblyTlasLeaf {
+                    comp_id: comp.id,
+                    comp_name: comp.name.clone(),
+                    leaf_id: u64::from(comp.id),
+                    leaf_path: vec![comp.id],
+                    blas_key: bkey,
+                    blas_index,
+                    local_mesh: mesh_arc,
+                    world_transform_f64: DMat4::IDENTITY,
+                    inv_world_transform_f64: DMat4::IDENTITY,
+                    world_aabb_f64,
+                    face_id_offset: 0,
+                    mirrored: false,
+                    is_ldr: false,
+                });
+            }
+        }
+
+        // Prune unused BLAS entries so reloads/edits never leak memory
+        self.blas_cache
+            .retain(|k, _| active_blas_map.contains_key(k));
+
+        // Decide fast O(N) TLAS refit vs top-down TLAS rebuild
+        let can_refit = self.has_built_once
+            && blas_built == 0
+            && !self.tlas_nodes.is_empty()
+            && self.tlas_leaves.len() == new_leaves.len()
+            && self
+                .tlas_leaves
+                .iter()
+                .zip(new_leaves.iter())
+                .all(|(a, b)| {
+                    a.comp_id == b.comp_id && a.leaf_id == b.leaf_id && a.blas_key == b.blas_key
+                });
+
+        self.active_blases = active_blases;
+        self.tlas_leaves = new_leaves;
+        self.scene_signature = sig;
+        self.has_built_once = true;
+
+        let build_kind = if can_refit {
+            self.refit_tlas_nodes();
+            let new_sa = self
+                .tlas_nodes
+                .first()
+                .map(|n| n.bounds.surface_area())
+                .unwrap_or(0.0);
+            if self.built_root_sa > 1e-6 && new_sa > self.built_root_sa * 2.5 {
+                self.rebuild_tlas_nodes();
+                AssemblyBvhBuildKind::TlasRebuild
+            } else {
+                AssemblyBvhBuildKind::TlasRefit
+            }
+        } else {
+            self.rebuild_tlas_nodes();
+            if blas_built > 0 {
+                AssemblyBvhBuildKind::FullRebuild
+            } else {
+                AssemblyBvhBuildKind::TlasRebuild
+            }
+        };
+
+        self.stats = AssemblyBvhStats {
+            blas_count: self.active_blases.len(),
+            tlas_leaf_count: self.tlas_leaves.len(),
+            tlas_node_count: self.tlas_nodes.len(),
+            blas_reused,
+            blas_built,
+            last_build_kind: build_kind,
+            last_sync_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+        self.stats
+    }
+
+    fn refit_tlas_nodes(&mut self) {
+        // Post-order bottom-up refit: children always have strictly larger indices than parents!
+        for idx in (0..self.tlas_nodes.len()).rev() {
+            let count = self.tlas_nodes[idx].count as usize;
+            let first = self.tlas_nodes[idx].first as usize;
+            if count > 0 {
+                let mut bounds = AabbF64::empty();
+                let end = first.saturating_add(count).min(self.leaf_order.len());
+                for &li in &self.leaf_order[first..end] {
+                    if let Some(leaf) = self.tlas_leaves.get(li as usize) {
+                        bounds.grow_aabb(&leaf.world_aabb_f64);
+                    }
+                }
+                self.tlas_nodes[idx].bounds = bounds;
+            } else {
+                let mut bounds = AabbF64::empty();
+                if let Some(c0) = self.tlas_nodes.get(first) {
+                    bounds.grow_aabb(&c0.bounds);
+                }
+                if let Some(c1) = self.tlas_nodes.get(first.saturating_add(1)) {
+                    bounds.grow_aabb(&c1.bounds);
+                }
+                self.tlas_nodes[idx].bounds = bounds;
+            }
+        }
+    }
+
+    fn rebuild_tlas_nodes(&mut self) {
+        self.tlas_nodes.clear();
+        self.leaf_order.clear();
+        let n = self.tlas_leaves.len();
+        if n == 0 {
+            self.built_root_sa = 0.0;
+            return;
+        }
+        let centroids: Vec<[f64; 3]> = self
+            .tlas_leaves
+            .iter()
+            .map(|l| l.world_aabb_f64.centroid())
+            .collect();
+        self.leaf_order = (0..n as u32).collect();
+        self.tlas_nodes.reserve(n * 2);
+        self.tlas_nodes.push(TlasNode {
+            bounds: AabbF64::empty(),
+            first: 0,
+            count: n as u32,
+        });
+        Self::subdivide_tlas(
+            0,
+            0,
+            &mut self.tlas_nodes,
+            &mut self.leaf_order,
+            &self.tlas_leaves,
+            &centroids,
+        );
+        self.built_root_sa = self
+            .tlas_nodes
+            .first()
+            .map(|root| root.bounds.surface_area())
+            .unwrap_or(0.0);
+    }
+
+    fn subdivide_tlas(
+        node_idx: usize,
+        depth: usize,
+        nodes: &mut Vec<TlasNode>,
+        leaf_order: &mut [u32],
+        leaves: &[AssemblyTlasLeaf],
+        centroids: &[[f64; 3]],
+    ) {
+        let first = nodes[node_idx].first as usize;
+        let count = nodes[node_idx].count as usize;
+
+        let mut bounds = AabbF64::empty();
+        let mut cent_bounds = AabbF64::empty();
+        for &li in &leaf_order[first..first + count] {
+            let idx = li as usize;
+            bounds.grow_aabb(&leaves[idx].world_aabb_f64);
+            cent_bounds.grow_point(centroids[idx]);
+        }
+        nodes[node_idx].bounds = bounds;
+
+        const TLAS_LEAF_MAX: usize = 2;
+        const TLAS_MAX_DEPTH: usize = 48;
+        if count <= TLAS_LEAF_MAX || depth >= TLAS_MAX_DEPTH {
+            return;
+        }
+
+        let ex = cent_bounds.max[0] - cent_bounds.min[0];
+        let ey = cent_bounds.max[1] - cent_bounds.min[1];
+        let ez = cent_bounds.max[2] - cent_bounds.min[2];
+        let axis = if ex >= ey && ex >= ez {
+            0
+        } else if ey >= ez {
+            1
+        } else {
+            2
+        };
+        let span = cent_bounds.max[axis] - cent_bounds.min[axis];
+        if !span.is_finite() || span < 1e-9 {
+            return;
+        }
+        let split_pos = cent_bounds.min[axis] + 0.5 * span;
+
+        let slice = &mut leaf_order[first..first + count];
+        let mut left = 0usize;
+        let mut right = count;
+        while left < right {
+            let c = centroids[slice[left] as usize][axis];
+            if c < split_pos {
+                left += 1;
+            } else {
+                right -= 1;
+                slice.swap(left, right);
+            }
+        }
+        let left_count = if left == 0 || left == count {
+            count / 2
+        } else {
+            left
+        };
+
+        let left_child = nodes.len();
+        nodes.push(TlasNode {
+            bounds: AabbF64::empty(),
+            first: first as u32,
+            count: left_count as u32,
+        });
+        nodes.push(TlasNode {
+            bounds: AabbF64::empty(),
+            first: (first + left_count) as u32,
+            count: (count - left_count) as u32,
+        });
+        nodes[node_idx].first = left_child as u32;
+        nodes[node_idx].count = 0;
+
+        Self::subdivide_tlas(left_child, depth + 1, nodes, leaf_order, leaves, centroids);
+        Self::subdivide_tlas(
+            left_child + 1,
+            depth + 1,
+            nodes,
+            leaf_order,
+            leaves,
+            centroids,
+        );
+    }
+
+    /// Exact `f64` camera raycast using `OrbitCamera::screen_ray_rel_f64` (perspective & orthographic).
+    pub fn raycast_camera_f64(
+        &self,
+        camera: &OrbitCamera,
+        u: f32,
+        v: f32,
+        aspect: f32,
+    ) -> Option<AssemblyBvhHitF64> {
+        let (origin_shift_mm, ray_o_rel, ray_d) = camera.screen_ray_rel_f64(u, v, aspect)?;
+        self.raycast_rel_f64(origin_shift_mm, ray_o_rel, ray_d)
+    }
+
+    /// Exact `f64` floating-origin camera-relative raycast through the TLAS -> shared `MeshBvh` BLAS.
+    pub fn raycast_rel_f64(
+        &self,
+        origin_shift_mm: [f64; 3],
+        ray_origin_rel_f64: [f64; 3],
+        ray_dir_f64: [f64; 3],
+    ) -> Option<AssemblyBvhHitF64> {
+        let root = self.tlas_nodes.first()?;
+        if !origin_shift_mm.iter().all(|v| v.is_finite())
+            || !ray_origin_rel_f64.iter().all(|v| v.is_finite())
+            || !ray_dir_f64.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let d_len = (ray_dir_f64[0] * ray_dir_f64[0]
+            + ray_dir_f64[1] * ray_dir_f64[1]
+            + ray_dir_f64[2] * ray_dir_f64[2])
+            .sqrt();
+        if !d_len.is_finite() || d_len <= 1e-15 {
+            return None;
+        }
+        let dir = [
+            ray_dir_f64[0] / d_len,
+            ray_dir_f64[1] / d_len,
+            ray_dir_f64[2] / d_len,
+        ];
+        let dir_dvec = DVec3::from_array(dir);
+
+        let mut best_t = f64::INFINITY;
+        let mut best_tie = (u32::MAX, u64::MAX, u32::MAX);
+        let mut best_leaf_idx: Option<usize> = None;
+        let mut best_local_face_id: u32 = 0;
+        let mut best_hit_world_f64 = [0.0_f64; 3];
+        let mut best_uses_fo_local = false;
+
+        let mut stack: Vec<(usize, f64)> = Vec::with_capacity(64);
+        let root_enter =
+            root.bounds
+                .intersect_ray_rel_f64(origin_shift_mm, ray_origin_rel_f64, dir, best_t)?;
+        stack.push((0, root_enter));
+
+        const TIE_EPS: f64 = 1e-12;
+        while let Some((node_id, node_enter)) = stack.pop() {
+            if node_enter > best_t + TIE_EPS {
+                continue;
+            }
+            let Some(node) = self.tlas_nodes.get(node_id) else {
+                continue;
+            };
+            if node.count > 0 {
+                let start = node.first as usize;
+                let Some(end) = start.checked_add(node.count as usize) else {
+                    continue;
+                };
+                let Some(leaf_indices) = self.leaf_order.get(start..end) else {
+                    continue;
+                };
+                for &li in leaf_indices {
+                    let leaf_idx = li as usize;
+                    let Some(leaf) = self.tlas_leaves.get(leaf_idx) else {
+                        continue;
+                    };
+                    if leaf
+                        .world_aabb_f64
+                        .intersect_ray_rel_f64(
+                            origin_shift_mm,
+                            ray_origin_rel_f64,
+                            dir,
+                            best_t + TIE_EPS,
+                        )
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(blas) = self.active_blases.get(leaf.blas_index) else {
+                        continue;
+                    };
+
+                    // Cancellation-free world -> leaf-local `f64` ray transform:
+                    // M = [ L | t ], so M^-1 * (origin_shift + ray_o_rel) = L^-1 * ((origin_shift - t) + ray_o_rel)
+                    let t_leaf = leaf.world_transform_f64.w_axis.truncate().to_array();
+                    let shift_minus_t = [
+                        origin_shift_mm[0] - t_leaf[0],
+                        origin_shift_mm[1] - t_leaf[1],
+                        origin_shift_mm[2] - t_leaf[2],
+                    ];
+                    let o_minus_t = DVec3::new(
+                        shift_minus_t[0] + ray_origin_rel_f64[0],
+                        shift_minus_t[1] + ray_origin_rel_f64[1],
+                        shift_minus_t[2] + ray_origin_rel_f64[2],
+                    );
+                    let o_local = leaf.inv_world_transform_f64.transform_vector3(o_minus_t);
+                    let d_local = leaf.inv_world_transform_f64.transform_vector3(dir_dvec);
+                    let o_bvh = if blas.uses_local_positions_flag() {
+                        let lo = blas.origin_offset_mm();
+                        [o_local.x - lo[0], o_local.y - lo[1], o_local.z - lo[2]]
+                    } else {
+                        o_local.to_array()
+                    };
+
+                    let Some(hit) = blas.raycast_in_bvh_space_f64_bounded(
+                        &leaf.local_mesh,
+                        o_bvh,
+                        d_local.to_array(),
+                        best_t + 1e-6,
+                    ) else {
+                        continue;
+                    };
+
+                    // Reconstruct exact world hit point and cancellation-free world ray depth `t_world`
+                    let p_local = DVec3::from_array(hit.hit_world_mm_f64);
+                    let p_rot = leaf.world_transform_f64.transform_vector3(p_local);
+                    let p_world = [
+                        t_leaf[0] + p_rot.x,
+                        t_leaf[1] + p_rot.y,
+                        t_leaf[2] + p_rot.z,
+                    ];
+                    let p_rel = [
+                        (t_leaf[0] - origin_shift_mm[0]) + p_rot.x,
+                        (t_leaf[1] - origin_shift_mm[1]) + p_rot.y,
+                        (t_leaf[2] - origin_shift_mm[2]) + p_rot.z,
+                    ];
+                    let t_world = (p_rel[0] - ray_origin_rel_f64[0]) * dir[0]
+                        + (p_rel[1] - ray_origin_rel_f64[1]) * dir[1]
+                        + (p_rel[2] - ray_origin_rel_f64[2]) * dir[2];
+                    if !t_world.is_finite() || t_world <= 1e-4 {
+                        continue;
+                    }
+
+                    let global_fid = leaf.face_id_offset.saturating_add(hit.face_id);
+                    let tie = (leaf.comp_id, leaf.leaf_id, global_fid);
+                    let strictly_closer = t_world < best_t - TIE_EPS;
+                    let tie_better = (t_world - best_t).abs() <= TIE_EPS && tie < best_tie;
+                    if strictly_closer || tie_better {
+                        best_t = t_world;
+                        best_tie = tie;
+                        best_leaf_idx = Some(leaf_idx);
+                        best_local_face_id = hit.face_id;
+                        best_hit_world_f64 = p_world;
+                        best_uses_fo_local = hit.uses_floating_origin_local;
+                    }
+                }
+            } else {
+                let c0 = node.first as usize;
+                let c1 = c0.saturating_add(1);
+                let bound_t = best_t + TIE_EPS;
+                let d0 = self.tlas_nodes.get(c0).and_then(|n| {
+                    n.bounds.intersect_ray_rel_f64(
+                        origin_shift_mm,
+                        ray_origin_rel_f64,
+                        dir,
+                        bound_t,
+                    )
+                });
+                let d1 = self.tlas_nodes.get(c1).and_then(|n| {
+                    n.bounds.intersect_ray_rel_f64(
+                        origin_shift_mm,
+                        ray_origin_rel_f64,
+                        dir,
+                        bound_t,
+                    )
+                });
+                match (d0, d1) {
+                    (Some(t0), Some(t1)) => {
+                        if t0 < t1 {
+                            stack.push((c1, t1));
+                            stack.push((c0, t0));
+                        } else {
+                            stack.push((c0, t0));
+                            stack.push((c1, t1));
+                        }
+                    }
+                    (Some(t0), None) => stack.push((c0, t0)),
+                    (None, Some(t1)) => stack.push((c1, t1)),
+                    (None, None) => {}
+                }
+            }
+        }
+
+        let leaf_idx = best_leaf_idx?;
+        let leaf = self.tlas_leaves.get(leaf_idx)?;
+        let global_face_id = leaf.face_id_offset.saturating_add(best_local_face_id);
+        let fmeta = leaf
+            .local_mesh
+            .faces
+            .iter()
+            .find(|fm| fm.id == best_local_face_id);
+        let face_anchor_mm_f64 = fmeta
+            .map(|fm| {
+                let c_local = DVec3::from_array(fm.centroid_world_f64());
+                let t_leaf = leaf.world_transform_f64.w_axis.truncate().to_array();
+                let c_rot = leaf.world_transform_f64.transform_vector3(c_local);
+                [
+                    t_leaf[0] + c_rot.x,
+                    t_leaf[1] + c_rot.y,
+                    t_leaf[2] + c_rot.z,
+                ]
+            })
+            .unwrap_or(best_hit_world_f64);
+
+        Some(AssemblyBvhHitF64 {
+            comp_id: leaf.comp_id,
+            comp_name: leaf.comp_name.clone(),
+            face_id: global_face_id,
+            leaf_id: leaf.leaf_id,
+            leaf_path: leaf.leaf_path.clone(),
+            hit_t_mm: best_t,
+            hit_point_mm_f64: best_hit_world_f64,
+            face_anchor_mm_f64,
+            is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
+            radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
+            is_mirrored: leaf.mirrored,
+            is_ldr: leaf.is_ldr,
+            uses_floating_origin_local: best_uses_fo_local,
+        })
+    }
 }
 
 #[cfg(test)]

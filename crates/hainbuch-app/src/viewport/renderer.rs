@@ -2062,6 +2062,47 @@ impl InstanceRaw {
         }
     }
 
+    /// Builds an `InstanceRaw` from an exact column-major `f64` world transform shifted by
+    /// floating-origin `origin_shift_mm` in `f64` before `f32` GPU upload.
+    pub fn from_mat4_shifted_f64(
+        world_transform_f64: &[[f64; 4]; 4],
+        origin_shift_mm: [f64; 3],
+        color_rgb: [f32; 3],
+        instance_id: u32,
+        flags: u32,
+    ) -> Self {
+        Self {
+            model_col0: [
+                world_transform_f64[0][0] as f32,
+                world_transform_f64[0][1] as f32,
+                world_transform_f64[0][2] as f32,
+                0.0,
+            ],
+            model_col1: [
+                world_transform_f64[1][0] as f32,
+                world_transform_f64[1][1] as f32,
+                world_transform_f64[1][2] as f32,
+                0.0,
+            ],
+            model_col2: [
+                world_transform_f64[2][0] as f32,
+                world_transform_f64[2][1] as f32,
+                world_transform_f64[2][2] as f32,
+                0.0,
+            ],
+            model_col3: [
+                (world_transform_f64[3][0] - origin_shift_mm[0]) as f32,
+                (world_transform_f64[3][1] - origin_shift_mm[1]) as f32,
+                (world_transform_f64[3][2] - origin_shift_mm[2]) as f32,
+                1.0,
+            ],
+            color_tint: [color_rgb[0], color_rgb[1], color_rgb[2], 1.0],
+            instance_id,
+            flags,
+            _pad: [0; 2],
+        }
+    }
+
     pub fn identity(color_rgb: [f32; 3], instance_id: u32, flags: u32) -> Self {
         Self::from_pose([0.0; 3], [0.0; 3], color_rgb, instance_id, flags)
     }
@@ -2382,6 +2423,39 @@ fn append_component_world_edges(
     comp: &hainbuch_core::assembly::ComponentRenderData,
     origin_shift_mm: [f64; 3],
 ) {
+    if comp.leaf_instances.len() > 1 {
+        for leaf in &comp.leaf_instances {
+            let lm = &leaf.local_mesh;
+            if lm.edge_positions.is_empty() {
+                continue;
+            }
+            let m = &leaf.world_transform_f64;
+            edge_only_mesh
+                .edge_positions
+                .reserve(lm.edge_positions.len());
+            edge_only_mesh
+                .edge_segment_ids
+                .reserve(lm.edge_positions.len());
+            for i in 0..lm.edge_positions.len() {
+                if let Some(lp) = lm.edge_world_position_f64(i) {
+                    let wp = hainbuch_core::assembly::mat4_transform_point_f64(m, lp);
+                    edge_only_mesh.edge_positions.push([
+                        (wp[0] - origin_shift_mm[0]) as f32,
+                        (wp[1] - origin_shift_mm[1]) as f32,
+                        (wp[2] - origin_shift_mm[2]) as f32,
+                    ]);
+                    edge_only_mesh.edge_segment_ids.push(
+                        lm.edge_segment_ids
+                            .get(i)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(leaf.edge_id_offset),
+                    );
+                }
+            }
+        }
+        return;
+    }
     if !comp.mesh.edge_positions.is_empty() {
         edge_only_mesh
             .edge_positions
@@ -2426,9 +2500,34 @@ fn append_component_world_edges(
 /// 6-plane Frustum Culling, and distance-based Coarse LOD proxy switching: off-screen components
 /// are culled before GPU upload, and distant components (`dist > lod_distance_mm`) collapse into
 /// a single shared unit-cube LOD draw call in floating-origin-shifted coordinates.
+#[cfg(test)]
 pub fn build_culled_lod_assembly_batches(
     out: &hainbuch_core::assembly::AssemblyBuildOutput,
     asm: &hainbuch_core::assembly::AssemblyDocument,
+    selected_comp: Option<u32>,
+    camera: &OrbitCamera,
+    aspect: f32,
+    lod_distance_mm: f32,
+    enable_culling: bool,
+) -> (Vec<InstancedMeshBatch>, RenderMesh, InstancingStats) {
+    let empty_hidden = std::collections::HashSet::new();
+    build_culled_lod_assembly_batches_with_visibility(
+        out,
+        asm,
+        &empty_hidden,
+        selected_comp,
+        camera,
+        aspect,
+        lod_distance_mm,
+        enable_culling,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_culled_lod_assembly_batches_with_visibility(
+    out: &hainbuch_core::assembly::AssemblyBuildOutput,
+    asm: &hainbuch_core::assembly::AssemblyDocument,
+    hidden_comp_ids: &std::collections::HashSet<u32>,
     selected_comp: Option<u32>,
     camera: &OrbitCamera,
     aspect: f32,
@@ -2459,12 +2558,16 @@ pub fn build_culled_lod_assembly_batches(
     let mut total_triangles_rendered = 0usize;
 
     for comp in &out.components {
+        if hidden_comp_ids.contains(&comp.id) {
+            continue;
+        }
+        let has_leaves = !comp.leaf_instances.is_empty();
         let has_local = comp
             .local_mesh
             .as_ref()
             .is_some_and(|m| !m.positions.is_empty() && !m.indices.is_empty());
         let has_world = !comp.mesh.positions.is_empty() && !comp.mesh.indices.is_empty();
-        if !has_local && !has_world {
+        if !has_leaves && !has_local && !has_world {
             continue;
         }
         total_instances += 1;
@@ -2477,7 +2580,14 @@ pub fn build_culled_lod_assembly_batches(
             comp.translation_mm[1] - shift[1],
             comp.translation_mm[2] - shift[2],
         ];
-        if let Some(ref lm) = comp.local_mesh {
+        if has_leaves {
+            for leaf in &comp.leaf_instances {
+                for k in 0..3 {
+                    bmin_rel[k] = bmin_rel[k].min((leaf.world_bbox_min_f64[k] - shift[k]) as f32);
+                    bmax_rel[k] = bmax_rel[k].max((leaf.world_bbox_max_f64[k] - shift[k]) as f32);
+                }
+            }
+        } else if let Some(ref lm) = comp.local_mesh {
             let mut lmin = [f32::INFINITY; 3];
             let mut lmax = [f32::NEG_INFINITY; 3];
             for p in &lm.positions {
@@ -2559,7 +2669,36 @@ pub fn build_culled_lod_assembly_batches(
 
         append_component_world_edges(&mut edge_only_mesh, comp, shift);
 
-        if let Some(ref local_mesh) = comp.local_mesh {
+        if comp.leaf_instances.len() > 1 && comp.leaf_instances.iter().all(|l| !l.mirrored) {
+            for leaf in &comp.leaf_instances {
+                let lm = &leaf.local_mesh;
+                if lm.positions.is_empty() || lm.indices.is_empty() {
+                    continue;
+                }
+                let inst = InstanceRaw::from_mat4_shifted_f64(
+                    &leaf.world_transform_f64,
+                    shift,
+                    col,
+                    comp.id,
+                    flags,
+                );
+                let key = leaf.geometry_key;
+                if let Some(existing) = batch_map.get_mut(&key) {
+                    existing.instances.push(inst);
+                } else {
+                    batch_order.push(key);
+                    batch_map.insert(
+                        key,
+                        InstancedMeshBatch {
+                            geometry_key: key,
+                            local_mesh: Arc::clone(lm),
+                            instances: vec![inst],
+                        },
+                    );
+                }
+                total_triangles_rendered += lm.indices.len() / 3;
+            }
+        } else if let Some(ref local_mesh) = comp.local_mesh {
             let inst =
                 InstanceRaw::from_pose(rel_translation_mm, comp.rotation_deg, col, comp.id, flags);
             let key = comp.geometry_key;
@@ -2826,6 +2965,7 @@ mod tests {
                         part_number: "DIN912-M8".into(),
                         mesh: RenderMesh::default(),
                         local_mesh: Some(Arc::clone(&cube)),
+                        leaf_instances: Vec::new(),
                         geometry_key: 42,
                         color: [0.5, 0.55, 0.6],
                         translation_mm: [tx, ty, tz],
@@ -2913,6 +3053,7 @@ mod tests {
             part_number: "RB-1".into(),
             mesh: RenderMesh::default(),
             local_mesh: Some(beam),
+            leaf_instances: Vec::new(),
             geometry_key: 77,
             color: [0.6, 0.6, 0.65],
             translation_mm: [0.0, -650.0, 0.0],
