@@ -5559,8 +5559,8 @@ impl AgentSession {
                 let Some(fb) = mesh.faces.iter().find(|f| f.id == fb_id) else {
                     return ToolResult::err(format!("face_b #{fb_id} not found"), json!({}));
                 };
-                let pa = f64_vec3(fa.centroid);
-                let pb = f64_vec3(fb.centroid);
+                let pa = fa.centroid_world_f64();
+                let pb = fb.centroid_world_f64();
                 let delta = v3_sub(pb, pa);
                 let centroid_dist = v3_len(delta);
                 let na = v3_norm(f64_vec3(fa.normal));

@@ -8606,6 +8606,9 @@ TessellationResult tessellate_shape(
             fmeta.cx = static_cast<float>(com.X());
             fmeta.cy = static_cast<float>(com.Y());
             fmeta.cz = static_cast<float>(com.Z());
+            fmeta.cx_f64 = com.X();
+            fmeta.cy_f64 = com.Y();
+            fmeta.cz_f64 = com.Z();
             fmeta.nx = 0.0f;
             fmeta.ny = 0.0f;
             fmeta.nz = 1.0f;

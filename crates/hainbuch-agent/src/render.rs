@@ -725,11 +725,11 @@ fn render_pane_geometry(
     // Camera-relative view matrix centered at Vec3::ZERO (zero world-origin subtraction loss!)
     let eye_rel = eye_dir_safe * dist;
     let view = Mat4::look_at_rh(eye_rel, Vec3::ZERO, up_hint);
-    let to_rel_point = |p: [f32; 3]| -> Vec3 {
+    let to_rel_f64 = |p: [f64; 3]| -> Vec3 {
         Vec3::new(
-            (f64::from(p[0]) - origin_shift_f64[0]) as f32,
-            (f64::from(p[1]) - origin_shift_f64[1]) as f32,
-            (f64::from(p[2]) - origin_shift_f64[2]) as f32,
+            (p[0] - origin_shift_f64[0]) as f32,
+            (p[1] - origin_shift_f64[1]) as f32,
+            (p[2] - origin_shift_f64[2]) as f32,
         )
     };
     let vert_rel = |idx: usize| -> Vec3 {
@@ -985,9 +985,9 @@ fn render_pane_geometry(
             if count < min_visible_pixels {
                 continue;
             }
-            // Prefer exact projected 3D face centroid if it lands directly on that visible face;
+            // Prefer exact projected 3D face centroid (in lossless f64) if it lands directly on that visible face;
             // otherwise fall back to the visible-pixel screen centroid (handles rings, bores & concave faces).
-            let proj_c = project(to_rel_point(f.centroid));
+            let proj_c = project(to_rel_f64(f.centroid_world_f64()));
             let px_c = proj_c.x.round() as i32;
             let py_c = proj_c.y.round() as i32;
             let centroid_on_face = px_c >= min_px
@@ -1973,6 +1973,9 @@ mod tests {
         let shift = [125_000.0_f64, 250_000.0_f64, -175_000.0_f64];
 
         let mut shifted_mesh = out.mesh.clone();
+        for k in 0..3 {
+            shifted_mesh.origin_offset_mm[k] += shift[k];
+        }
         for p in &mut shifted_mesh.positions {
             p[0] = (f64::from(p[0]) + shift[0]) as f32;
             p[1] = (f64::from(p[1]) + shift[1]) as f32;
@@ -1984,9 +1987,14 @@ mod tests {
             ep[2] = (f64::from(ep[2]) + shift[2]) as f32;
         }
         for f in &mut shifted_mesh.faces {
-            f.centroid[0] = (f64::from(f.centroid[0]) + shift[0]) as f32;
-            f.centroid[1] = (f64::from(f.centroid[1]) + shift[1]) as f32;
-            f.centroid[2] = (f64::from(f.centroid[2]) + shift[2]) as f32;
+            let c64 = f.centroid_world_f64();
+            let shifted_c64 = [c64[0] + shift[0], c64[1] + shift[1], c64[2] + shift[2]];
+            f.centroid_f64 = Some(shifted_c64);
+            f.centroid = [
+                shifted_c64[0] as f32,
+                shifted_c64[1] as f32,
+                shifted_c64[2] as f32,
+            ];
         }
         let mut shifted_mp = out.mass_props;
         for k in 0..3 {
@@ -2142,5 +2150,182 @@ mod tests {
             mad < 0.5,
             "Headless floating-origin render of 1 um detail at 100,000,000 mm must match origin render (MAD={mad:.4})"
         );
+    }
+
+    #[test]
+    fn floating_origin_preserves_projected_vertices_and_face_centroids_at_250m() {
+        // Geometric regression test (beyond RGB MAD): verifies exact projected 2D vertex
+        // coordinates, 1 um separation of two adjacent B-Rep faces, lossless f64 face centroids,
+        // and identical face-ID badge overlays between [0, 0, 0] and [250,000, 250,000, -250,000] mm
+        // (where raw f32 ULP is 15.625 um — 15.6x larger than the 1 um step).
+        let make_step = |ox: f64, oy: f64, oz: f64| {
+            let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+            let step =
+                BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+            base.fuse(&step).expect("fuse 1um step")
+        };
+
+        let shift = [250_000.0_f64, 250_000.0_f64, -250_000.0_f64];
+        let solid_o = make_step(0.0, 0.0, 0.0);
+        let solid_f = make_step(shift[0], shift[1], shift[2]);
+        let mesh_o = solid_o.tessellate(0.05, 0.25);
+        let mesh_f = solid_f.tessellate(0.05, 0.25);
+        let mp_o = solid_o.mass_properties();
+        let mp_f = solid_f.mass_properties();
+
+        assert_eq!(mesh_o.positions.len(), mesh_f.positions.len());
+        assert_eq!(mesh_o.faces.len(), mesh_f.faces.len());
+
+        // 1. Verify FaceInfo::centroid_world_f64() preserves exact 1 um Z separation at -250,000 mm
+        //    whereas raw f32 `f.centroid[2]` collapses both top planar faces to the same float.
+        let top_faces_f: Vec<&hainbuch_kernel::FaceInfo> = mesh_f
+            .faces
+            .iter()
+            .filter(|f| f.is_planar && f.normal[2] > 0.99)
+            .collect();
+        assert_eq!(
+            top_faces_f.len(),
+            2,
+            "Expected 2 top (+Z) planar faces (base Z=10.000 & step Z=10.001)"
+        );
+        let mut z_f32: Vec<f32> = top_faces_f.iter().map(|f| f.centroid[2]).collect();
+        z_f32.sort_by(f32::total_cmp);
+        assert!(
+            (z_f32[1] - z_f32[0]).abs() < 1e-6,
+            "Raw f32 face centroids at -250,000 mm must collapse the 1 um step (got {:?})",
+            z_f32
+        );
+        let mut z_f64: Vec<f64> = top_faces_f
+            .iter()
+            .map(|f| f.centroid_world_f64()[2])
+            .collect();
+        z_f64.sort_by(f64::total_cmp);
+        assert!(
+            ((z_f64[1] - z_f64[0]) - 0.001).abs() < 1e-7,
+            "FaceInfo::centroid_world_f64() must preserve exact 1 um separation at -250,000 mm (got {:.9} mm)",
+            z_f64[1] - z_f64[0]
+        );
+
+        // 2. Verify projected 2D vertex & face-centroid coordinates match to < 0.01 px
+        let compute_projection = |mesh: &RenderMesh, mp: &MassProperties| {
+            let anchor = [
+                0.5 * (mp.bbox_min[0] + mp.bbox_max[0]),
+                0.5 * (mp.bbox_min[1] + mp.bbox_max[1]),
+                0.5 * (mp.bbox_min[2] + mp.bbox_max[2]),
+            ];
+            let diag = ((mp.bbox_max[0] - mp.bbox_min[0]).powi(2)
+                + (mp.bbox_max[1] - mp.bbox_min[1]).powi(2)
+                + (mp.bbox_max[2] - mp.bbox_min[2]).powi(2))
+            .sqrt()
+            .max(1.0) as f32;
+            let eye = Vec3::new(1.0, 0.85, 1.0).normalize() * (diag * 2.2);
+            let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+            let proj = Mat4::orthographic_rh(-10.0, 10.0, -10.0, 10.0, 0.1, 200.0);
+            let vp = proj * view;
+            let project_rel = |p: Vec3| -> [f32; 2] {
+                let c = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+                let ndc = c.truncate() / c.w;
+                [(ndc.x * 0.5 + 0.5) * 400.0, (0.5 - ndc.y * 0.5) * 400.0]
+            };
+            let verts: Vec<[f32; 2]> = (0..mesh.positions.len())
+                .map(|i| {
+                    let pr = Vec3::from_array(mesh.position_relative_to_f64(i, anchor).unwrap());
+                    project_rel(pr)
+                })
+                .collect();
+            let centroids: Vec<[f32; 2]> = mesh
+                .faces
+                .iter()
+                .map(|f| {
+                    let c = f.centroid_world_f64();
+                    let cr = Vec3::new(
+                        (c[0] - anchor[0]) as f32,
+                        (c[1] - anchor[1]) as f32,
+                        (c[2] - anchor[2]) as f32,
+                    );
+                    project_rel(cr)
+                })
+                .collect();
+            (verts, centroids)
+        };
+
+        let (verts_o, cents_o) = compute_projection(&mesh_o, &mp_o);
+        let (verts_f, cents_f) = compute_projection(&mesh_f, &mp_f);
+        let max_vert_px_err = verts_o
+            .iter()
+            .zip(verts_f.iter())
+            .map(|(a, b)| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_vert_px_err < 0.01,
+            "Projected vertex coordinates at 250 m diverged by {max_vert_px_err:.6} px (budget < 0.01 px)"
+        );
+        let max_cent_px_err = cents_o
+            .iter()
+            .zip(cents_f.iter())
+            .map(|(a, b)| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_cent_px_err < 0.01,
+            "Projected f64 face centroids at 250 m diverged by {max_cent_px_err:.6} px (budget < 0.01 px)"
+        );
+
+        // 3. Verify annotated render face-ID badges & coordinates are identical at origin vs 250 m
+        let mut fb_o = FrameBuffer::new(240, 180);
+        let mut fb_f = FrameBuffer::new(240, 180);
+        let ov_o = render_pane_geometry(
+            &mut fb_o,
+            0,
+            0,
+            240,
+            180,
+            1,
+            &mesh_o,
+            &mp_o,
+            [0.6, 0.65, 0.72],
+            Vec3::new(1.0, 0.85, 1.0),
+            Vec3::Y,
+            "ISO",
+            &[],
+            true,
+        );
+        let ov_f = render_pane_geometry(
+            &mut fb_f,
+            0,
+            0,
+            240,
+            180,
+            1,
+            &mesh_f,
+            &mp_f,
+            [0.6, 0.65, 0.72],
+            Vec3::new(1.0, 0.85, 1.0),
+            Vec3::Y,
+            "ISO",
+            &[],
+            true,
+        );
+        assert!(
+            !ov_o.badges.is_empty(),
+            "Expected visible annotated face badges"
+        );
+        assert_eq!(ov_o.badges.len(), ov_f.badges.len());
+        for (bo, bf) in ov_o.badges.iter().zip(ov_f.badges.iter()) {
+            assert_eq!(
+                bo.face_id, bf.face_id,
+                "Face badge ID order diverged at 250 m"
+            );
+            let dx = (bo.sx as isize - bf.sx as isize).abs();
+            let dy = (bo.sy as isize - bf.sy as isize).abs();
+            assert!(
+                dx <= 1 && dy <= 1,
+                "Face #{} badge position diverged at 250 m: ({},{}) vs ({},{})",
+                bo.face_id,
+                bo.sx,
+                bo.sy,
+                bf.sx,
+                bf.sy
+            );
+        }
     }
 }

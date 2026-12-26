@@ -177,20 +177,21 @@ pub fn pick_mesh_bvh(
     filter: SelectionFilter,
 ) -> Option<RayPick> {
     let aspect = viewport_w / viewport_h.max(1.0);
-    let (ray_o, ray_d) = camera.screen_ray(u, v, aspect);
+    let fo = camera.floating_origin_frame(aspect);
+    let (ray_o_rel, ray_d) = fo.screen_ray_rel(u, v);
 
-    // 1. O(log N) BVH ray-triangle intersection for exact B-Rep faces
-    let (best_t, best_face) = match bvh.raycast(mesh, ray_o, ray_d) {
+    // 1. O(log N) floating-origin BVH ray-triangle intersection for exact B-Rep faces
+    let (best_t, best_face) = match bvh.raycast_rel(mesh, ray_o_rel, ray_d, fo.origin_shift_mm) {
         Some((t, f)) => (t, Some(f)),
         None => (f32::MAX, None),
     };
 
-    // 2. Occlusion-aware screen-space proximity test for exact B-Rep edges
+    // 2. Occlusion-aware screen-space proximity test for exact B-Rep edges (floating-origin relative)
     let mut best_edge: Option<u32> = None;
     let mut best_edge_pt = Vec3::ZERO;
 
     if filter != SelectionFilter::FacesOnly && filter != SelectionFilter::Body {
-        let vp = camera.view_proj(aspect);
+        let vp_rel = fo.view_proj_rel;
         let cursor_px = Vec2::new(u * viewport_w, v * viewport_h);
         let max_px_dist = if prefer_edges || filter == SelectionFilter::EdgesOnly {
             10.5
@@ -201,35 +202,39 @@ pub fn pick_mesh_bvh(
 
         let seg_count = mesh.edge_positions.len() / 2;
         for s in 0..seg_count {
-            let (Some(&pa), Some(&pb)) = (
-                mesh.edge_positions.get(2 * s),
-                mesh.edge_positions.get(2 * s + 1),
+            let (Some(pa_rel), Some(pb_rel)) = (
+                mesh.edge_position_relative_to_f64(2 * s, fo.origin_shift_mm),
+                mesh.edge_position_relative_to_f64(2 * s + 1, fo.origin_shift_mm),
             ) else {
                 continue;
             };
             let Some(&eid) = mesh.edge_segment_ids.get(2 * s) else {
                 continue;
             };
-            let a = Vec3::from_array(pa);
-            let b = Vec3::from_array(pb);
-            let Some((sa, _)) = project_px(vp, a, viewport_w, viewport_h) else {
+            let a = Vec3::from_array(pa_rel);
+            let b = Vec3::from_array(pb_rel);
+            let Some((sa, _)) = project_px(vp_rel, a, viewport_w, viewport_h) else {
                 continue;
             };
-            let Some((sb, _)) = project_px(vp, b, viewport_w, viewport_h) else {
+            let Some((sb, _)) = project_px(vp_rel, b, viewport_w, viewport_h) else {
                 continue;
             };
 
             let (dist_px, frac) = point_segment_dist_2d(cursor_px, sa, sb);
             if dist_px < best_edge_score {
-                let pt3 = a.lerp(b, frac);
-                let t_edge = (pt3 - ray_o).dot(ray_d);
+                let pt3_rel = a.lerp(b, frac);
+                let t_edge = (pt3_rel - ray_o_rel).dot(ray_d);
                 // Ignore back-side edges occluded behind the front hit face
                 if best_face.is_some() && t_edge > best_t + camera.distance * 0.014 {
                     continue;
                 }
                 best_edge_score = dist_px;
                 best_edge = Some(eid);
-                best_edge_pt = pt3;
+                best_edge_pt = Vec3::new(
+                    (fo.origin_shift_mm[0] + f64::from(pt3_rel.x)) as f32,
+                    (fo.origin_shift_mm[1] + f64::from(pt3_rel.y)) as f32,
+                    (fo.origin_shift_mm[2] + f64::from(pt3_rel.z)) as f32,
+                );
             }
         }
     }
@@ -248,10 +253,15 @@ pub fn pick_mesh_bvh(
     }
 
     if let Some(fid) = best_face {
+        let hit_rel = ray_o_rel + ray_d * best_t;
         Some(RayPick {
             face_id: Some(fid),
             edge_id: best_edge,
-            hit_point: ray_o + ray_d * best_t,
+            hit_point: Vec3::new(
+                (fo.origin_shift_mm[0] + f64::from(hit_rel.x)) as f32,
+                (fo.origin_shift_mm[1] + f64::from(hit_rel.y)) as f32,
+                (fo.origin_shift_mm[2] + f64::from(hit_rel.z)) as f32,
+            ),
         })
     } else {
         best_edge.map(|eid| RayPick {
@@ -837,6 +847,71 @@ mod tests {
                 hainbuch_core::BasePlane::Front
             ))),
             "orthographic ray hitting Front plane border at Z=0 in front of solid at Z=-10 must pick Front plane"
+        );
+    }
+
+    #[test]
+    fn pick_mesh_bvh_floating_origin_picks_1um_step_at_250m() {
+        use hainbuch_kernel::BrepSolid;
+
+        let ox = 250_000.0_f64;
+        let oy = 250_000.0_f64;
+        let oz = -250_000.0_f64;
+        let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+        let step = BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+        let solid = base.fuse(&step).expect("fuse");
+        let mesh = solid.tessellate(0.05, 0.25);
+        let bvh = MeshBvh::build(&mesh, 1);
+
+        let mut cam = OrbitCamera::default();
+        cam.set_standard_view(StandardView::Front);
+        cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+        cam.distance = 35.0;
+
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let fo = cam.floating_origin_frame(w / h);
+        assert!(fo.active);
+
+        let project_world = |pt: [f64; 3]| -> (f32, f32) {
+            let clip = fo.project_world_f64(pt);
+            let ndc = clip.truncate() / clip.w;
+            (ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)
+        };
+
+        let (u_step, v_step) = project_world([ox + 2.5, oy + 5.0, oz + 10.001]);
+        let (u_base, v_base) = project_world([ox + 7.5, oy + 5.0, oz + 10.000]);
+
+        let pick_step = pick_mesh_bvh(
+            &mesh,
+            &bvh,
+            &cam,
+            u_step,
+            v_step,
+            w,
+            h,
+            false,
+            SelectionFilter::FacesOnly,
+        )
+        .expect("step face pick at 250 m");
+        let pick_base = pick_mesh_bvh(
+            &mesh,
+            &bvh,
+            &cam,
+            u_base,
+            v_base,
+            w,
+            h,
+            false,
+            SelectionFilter::FacesOnly,
+        )
+        .expect("base face pick at 250 m");
+
+        let f_step = pick_step.face_id.expect("step face id");
+        let f_base = pick_base.face_id.expect("base face id");
+        assert_ne!(
+            f_step, f_base,
+            "Floating-origin viewport picking at 250 m must select distinct faces for the 1 um step"
         );
     }
 }

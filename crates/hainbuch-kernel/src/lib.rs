@@ -20,6 +20,9 @@ mod ffi {
         cx: f32,
         cy: f32,
         cz: f32,
+        cx_f64: f64,
+        cy_f64: f64,
+        cz_f64: f64,
         nx: f32,
         ny: f32,
         nz: f32,
@@ -1626,6 +1629,10 @@ pub struct FaceInfo {
     pub id: u32,
     pub area_mm2: f64,
     pub centroid: [f32; 3],
+    /// Exact `f64` world-space face centroid (mm) from OCCT `BRepGProp::SurfaceProperties`,
+    /// immune to `f32` quantization at large world coordinates (`250,000+ mm`).
+    #[serde(default)]
+    pub centroid_f64: Option<[f64; 3]>,
     pub normal: [f32; 3],
     pub is_planar: bool,
     pub is_cylindrical: bool,
@@ -1651,6 +1658,23 @@ pub struct FaceInfo {
     pub bbox_max: [f32; 3],
     #[serde(default)]
     pub adjacency_hash: u64,
+}
+
+impl FaceInfo {
+    /// Returns the exact `f64` world-space face centroid (mm) when available from OCCT,
+    /// falling back to `f64::from(self.centroid)` for legacy deserialized or synthetic faces.
+    pub fn centroid_world_f64(&self) -> [f64; 3] {
+        if let Some(c) = self.centroid_f64 {
+            if c.iter().all(|v| v.is_finite()) {
+                return c;
+            }
+        }
+        [
+            f64::from(self.centroid[0]),
+            f64::from(self.centroid[1]),
+            f64::from(self.centroid[2]),
+        ]
+    }
 }
 
 /// Three-state certification status of an analytical B-Rep point projection.
@@ -3265,6 +3289,7 @@ impl BrepSolid {
                 id: f.id,
                 area_mm2: f.area,
                 centroid: [f.cx, f.cy, f.cz],
+                centroid_f64: Some([f.cx_f64, f.cy_f64, f.cz_f64]),
                 normal: [f.nx, f.ny, f.nz],
                 is_planar: f.is_planar,
                 is_cylindrical: f.is_cylindrical,
