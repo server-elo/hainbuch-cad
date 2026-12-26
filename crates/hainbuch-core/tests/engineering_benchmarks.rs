@@ -2318,18 +2318,38 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
                     let n101 = idx(ix + 1, iy, iz + 1);
                     let n011 = idx(ix, iy + 1, iz + 1);
                     let n111 = idx(ix + 1, iy + 1, iz + 1);
-                    if (ix + iy + iz) % 2 == 0 {
-                        tets.push([n000, n100, n110, n101]);
-                        tets.push([n000, n110, n010, n011]);
-                        tets.push([n000, n011, n101, n001]);
-                        tets.push([n110, n101, n011, n111]);
-                        tets.push([n000, n110, n101, n011]);
+                    let cell_tets = if (ix + iy + iz) % 2 == 0 {
+                        [
+                            [n000, n100, n110, n101],
+                            [n000, n110, n010, n011],
+                            [n000, n011, n101, n001],
+                            [n110, n101, n011, n111],
+                            [n000, n110, n101, n011],
+                        ]
                     } else {
-                        tets.push([n100, n110, n010, n111]);
-                        tets.push([n000, n100, n010, n001]);
-                        tets.push([n100, n111, n001, n101]);
-                        tets.push([n010, n111, n001, n011]);
-                        tets.push([n100, n010, n111, n001]);
+                        [
+                            [n100, n110, n010, n111],
+                            [n000, n100, n010, n001],
+                            [n100, n111, n001, n101],
+                            [n010, n111, n001, n011],
+                            [n100, n010, n111, n001],
+                        ]
+                    };
+                    for mut tet in cell_tets {
+                        let p0 = nodes[tet[0]];
+                        let p1 = nodes[tet[1]];
+                        let p2 = nodes[tet[2]];
+                        let p3 = nodes[tet[3]];
+                        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                        let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+                        let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+                            + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
+                            + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+                        if det < 0.0 {
+                            tet.swap(1, 2);
+                        }
+                        tets.push(tet);
                     }
                 }
             }

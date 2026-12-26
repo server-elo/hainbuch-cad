@@ -1361,8 +1361,174 @@ pub fn compute_tet4_quality_and_zz_error(
     }
 }
 
-/// Generates a structured 1-click FEM Engineering Nachweis Report (FKM / $R_{p0,2}$ safety check)
-/// in clean Markdown + standalone Vector PDF 1.4 bytes.
+/// Four-point Gauss quadrature Cauchy stress tensors and integration volume weights for a Tet10 element.
+pub type Tet10GaussStressSample = ([[f64; 6]; 4], [f64; 4]);
+
+/// Evaluates quadratic 10-node tetrahedral (Tet10 / C3D10) mesh quality and genuine 4-point Gauss
+/// energy-norm Zienkiewicz-Zhu (ZZ) stress recovery error percentage using actual Gauss-point Cauchy
+/// stress tensors and continuous recovered nodal Cauchy stress tensors across all 10 nodes per tet.
+///
+/// Gmsh MSH2 type-11 connectivity is assumed: corners `0..4`, mid-edge nodes
+/// `4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3)`.
+pub fn compute_tet10_quality_and_zz_error(
+    nodes: &[[f64; 3]],
+    tets: &[[usize; 10]],
+    elem_gp_sig_and_w: &[Option<Tet10GaussStressSample>],
+    node_sig: &[[f64; 6]],
+    poissons_ratio: f64,
+) -> FemQualityReport {
+    const TET10_EDGE_PAIRS: [(usize, usize); 6] = [(0, 1), (1, 2), (0, 2), (0, 3), (2, 3), (1, 3)];
+    let sqrt5 = 5.0_f64.sqrt();
+    let alpha = (5.0 + 3.0 * sqrt5) / 20.0;
+    let beta = (5.0 - sqrt5) / 20.0;
+    let gp_l: [[f64; 4]; 4] = [
+        [alpha, beta, beta, beta],
+        [beta, alpha, beta, beta],
+        [beta, beta, alpha, beta],
+        [beta, beta, beta, alpha],
+    ];
+    let mut n_gp = [[0.0_f64; 10]; 4];
+    for (g, l) in gp_l.iter().enumerate() {
+        for i in 0..4 {
+            n_gp[g][i] = l[i] * (2.0 * l[i] - 1.0);
+        }
+        for (e_idx, &(a, b)) in TET10_EDGE_PAIRS.iter().enumerate() {
+            n_gp[g][4 + e_idx] = 4.0 * l[a] * l[b];
+        }
+    }
+
+    let nu_eff = if poissons_ratio.is_finite() && poissons_ratio > -0.99 && poissons_ratio < 0.499 {
+        poissons_ratio
+    } else {
+        0.3
+    };
+    let energy_norm_sq = |s: &[f64; 6]| -> f64 {
+        let normal_sq = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+        let cross = s[0] * s[1] + s[1] * s[2] + s[2] * s[0];
+        let shear_sq = s[3] * s[3] + s[4] * s[4] + s[5] * s[5];
+        (normal_sq - 2.0 * nu_eff * cross + 2.0 * (1.0 + nu_eff) * shear_sq).max(0.0)
+    };
+
+    let mut min_sj = 1.0_f64;
+    let mut sum_sj = 0.0_f64;
+    let mut max_ar = 1.0_f64;
+    let mut min_dih = 180.0_f64;
+    let mut inverted = 0usize;
+    let mut degen = 0usize;
+
+    let mut err_energy_sq = 0.0_f64;
+    let mut ref_energy_sq = 0.0_f64;
+    let mut evaluated_gp_elems = 0usize;
+
+    for (eidx, tet) in tets.iter().enumerate() {
+        if tet.iter().any(|&ni| ni >= nodes.len()) {
+            degen += 1;
+            min_sj = min_sj.min(0.0);
+            min_dih = 0.0;
+            continue;
+        }
+        let p = [nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]]];
+        let (sj, ar, dih, is_inv) = tet4_element_quality(p);
+        let gp_entry = elem_gp_sig_and_w.get(eidx);
+        let quad_inv = matches!(gp_entry, Some(None));
+        if is_inv || quad_inv {
+            inverted += 1;
+        }
+        if sj < 0.05 || !ar.is_finite() || quad_inv {
+            degen += 1;
+        }
+        min_sj = min_sj.min(sj);
+        sum_sj += sj;
+        if ar.is_finite() {
+            max_ar = max_ar.max(ar);
+        } else {
+            max_ar = f64::INFINITY;
+        }
+        min_dih = min_dih.min(dih);
+
+        if let Some(Some((gp_sig, gp_w))) = gp_entry {
+            if tet.iter().all(|&ni| ni < node_sig.len()) {
+                evaluated_gp_elems += 1;
+                for g in 0..4 {
+                    let w = gp_w[g];
+                    if !w.is_finite() || w <= 0.0 {
+                        continue;
+                    }
+                    let mut sig_rec = [0.0_f64; 6];
+                    for a in 0..10 {
+                        let na = n_gp[g][a];
+                        let ns = &node_sig[tet[a]];
+                        for k in 0..6 {
+                            sig_rec[k] += na * ns[k];
+                        }
+                    }
+                    let mut diff = [0.0_f64; 6];
+                    for k in 0..6 {
+                        diff[k] = sig_rec[k] - gp_sig[g][k];
+                    }
+                    err_energy_sq += w * energy_norm_sq(&diff);
+                    ref_energy_sq += w * energy_norm_sq(&sig_rec);
+                }
+            }
+        }
+    }
+
+    let zz_pct = if tets.is_empty() {
+        0.0
+    } else if evaluated_gp_elems == 0 {
+        f64::NAN
+    } else if ref_energy_sq > 1e-18 {
+        (err_energy_sq / ref_energy_sq).sqrt() * 100.0
+    } else {
+        0.0
+    };
+
+    let mut warnings = Vec::new();
+    if inverted > 0 {
+        warnings.push(format!(
+            "{inverted} invertierte Tet10-Elemente (negativer Jacobian)"
+        ));
+    }
+    if !tets.is_empty() && min_sj < 0.1 {
+        warnings.push(format!(
+            "Schlechte Elementform: min. Scaled Jacobian = {min_sj:.3} (< 0.10)"
+        ));
+    }
+    if !tets.is_empty() && max_ar > 20.0 {
+        warnings.push(format!(
+            "Hohes Seitenverhältnis: max. Aspect Ratio = {max_ar:.1} (> 20)"
+        ));
+    }
+    if !tets.is_empty() && min_dih < 5.0 {
+        warnings.push(format!(
+            "Spitzer Diederwinkel: min. Dihedral = {min_dih:.2} deg (< 5 deg)"
+        ));
+    }
+    if !zz_pct.is_finite() {
+        warnings.push("Tet10 ZZ-Spannungsfehler konnte nicht berechnet werden (fehlende Gauss-Punkt-Spannungen).".into());
+    }
+
+    FemQualityReport {
+        num_elements: tets.len(),
+        min_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_sj },
+        mean_scaled_jacobian: if tets.is_empty() {
+            0.0
+        } else {
+            sum_sj / (tets.len() as f64)
+        },
+        max_aspect_ratio: max_ar,
+        min_dihedral_deg: if tets.is_empty() { 0.0 } else { min_dih },
+        inverted_elements: inverted,
+        degenerate_elements: degen,
+        zz_stress_error_pct: zz_pct,
+        warnings,
+    }
+}
+
+/// Generates a structured 1-click FEM Engineering Nachweis Report (static linear-elastic $R_{p0,2}$
+/// yield check only — does NOT claim FKM-Richtlinie compliance) in clean Markdown + standalone
+/// Vector PDF 1.4 bytes. Blocks `"BESTANDEN"` if any input is invalid or mesh quality reports
+/// inverted/degenerate-zero elements or non-finite ZZ stress error.
 pub fn generate_fem_nachweis_report(
     part_name: &str,
     material_name: &str,
@@ -1372,12 +1538,46 @@ pub fn generate_fem_nachweis_report(
     solver_label: &str,
     quality: Option<&FemQualityReport>,
 ) -> (String, Vec<u8>) {
+    generate_fem_nachweis_report_verified(
+        part_name,
+        material_name,
+        yield_mpa,
+        max_von_mises_mpa,
+        max_displacement_mm,
+        solver_label,
+        true,
+        quality,
+    )
+}
+
+/// Generates a structured 1-click FEM Engineering Nachweis Report with explicit numerical
+/// invariant gating (`invariants_ok`). Blocks `"BESTANDEN"` whenever `invariants_ok` is `false`,
+/// inputs are invalid, or `quality` reports `inverted_elements > 0` / invalid quality metrics.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_fem_nachweis_report_verified(
+    part_name: &str,
+    material_name: &str,
+    yield_mpa: f64,
+    max_von_mises_mpa: f64,
+    max_displacement_mm: f64,
+    solver_label: &str,
+    invariants_ok: bool,
+    quality: Option<&FemQualityReport>,
+) -> (String, Vec<u8>) {
     let invalid_inputs = !max_von_mises_mpa.is_finite()
         || !max_displacement_mm.is_finite()
         || !yield_mpa.is_finite()
         || yield_mpa <= 0.0
         || max_von_mises_mpa <= 0.0
         || max_displacement_mm < 0.0;
+    let quality_blocked = quality.is_some_and(|q| {
+        q.inverted_elements > 0
+            || q.num_elements == 0
+            || !q.min_scaled_jacobian.is_finite()
+            || q.min_scaled_jacobian <= 0.0
+            || !q.zz_stress_error_pct.is_finite()
+            || q.zz_stress_error_pct < 0.0
+    });
     let (sf, verdict) = if invalid_inputs {
         (
             0.0,
@@ -1385,12 +1585,18 @@ pub fn generate_fem_nachweis_report(
         )
     } else {
         let sf_val = (yield_mpa / max_von_mises_mpa).min(999.0);
-        let v = if sf_val >= 1.5 {
-            "BESTANDEN (S >= 1,5 nach FKM / Rp0,2)"
+        let v = if !invariants_ok && quality_blocked {
+            "UNGUELTIG / BLOCKIERT (numerische Invarianten und Netzqualitaet verletzt)"
+        } else if !invariants_ok {
+            "UNGUELTIG / BLOCKIERT (numerische Invarianten/Gleichgewicht nicht erfuellt)"
+        } else if quality_blocked {
+            "UNGUELTIG / BLOCKIERT (invertierte Elemente oder ungueltige Netzqualitaet)"
+        } else if sf_val >= 1.5 {
+            "BESTANDEN (statischer linear-elastischer Rp0,2-Streckgrenzenvergleich, S >= 1,5)"
         } else if sf_val >= 1.0 {
-            "GRENZWERTIG (1,0 <= S < 1,5 - Nachrechnung empfohlen)"
+            "GRENZWERTIG (1,0 <= S < 1,5 - statischer Rp0,2-Vergleich, Nachrechnung empfohlen)"
         } else {
-            "NICHT BESTANDEN (S < 1,0 - Plastifizierung)"
+            "NICHT BESTANDEN (S < 1,0 - statische Streckgrenze Rp0,2 ueberschritten)"
         };
         (sf_val, v)
     };
@@ -1411,11 +1617,16 @@ pub fn generate_fem_nachweis_report(
     );
     let _ = writeln!(md, "- **Sicherheitsfaktor S = Rp0,2 / sigma_vM:** {sf:.2}");
     let _ = writeln!(md, "- **Bewertung:** {verdict}");
+    let _ = writeln!(
+        md,
+        "- **Geltungsbereich:** Statischer linear-elastischer Vergleich Rp0,2 / sigma_vM; ersetzt keinen genormten Dauerfestigkeits- oder Regelwerksnachweis."
+    );
     if let Some(q) = quality {
         let _ = writeln!(
             md,
-            "- **Netzqualitaet:** {} Elemente | Min Scaled Jacobian {:.3} | Mean {:.3} | Max AR {:.2} | ZZ-Fehler {:.2}%",
+            "- **Netzqualitaet:** {} Elemente | Invertiert {} | Min Scaled Jacobian {:.3} | Mean {:.3} | Max AR {:.2} | ZZ-Fehler {:.2}%",
             q.num_elements,
+            q.inverted_elements,
             q.min_scaled_jacobian,
             q.mean_scaled_jacobian,
             q.max_aspect_ratio,
@@ -1914,6 +2125,110 @@ mod tests {
         assert!(
             sm[0].abs() < 1e-6 && sm[1].abs() < 1e-6 && (sm[2] - 25_000.0).abs() < 1e-5,
             "Moment about remote origin must equal pure applied torque [0, 0, 25000], got sm={sm:?}"
+        );
+    }
+
+    #[test]
+    fn repro_v19_7_nachweis_no_unsupported_fkm_claim_and_blocks_inverted_elements() {
+        let (md_ok, _pdf_ok) = generate_fem_nachweis_report(
+            "Spannflansch_DN110",
+            "42CrMo4",
+            650.0,
+            185.0,
+            0.042,
+            "Conformal Tet10",
+            None,
+        );
+        assert!(
+            !md_ok.contains("FKM"),
+            "Nachweis report must NOT claim unsupported FKM-Richtlinie compliance:\n{md_ok}"
+        );
+        assert!(md_ok.contains("BESTANDEN"));
+
+        let bad_quality = FemQualityReport {
+            num_elements: 100,
+            min_scaled_jacobian: -0.25,
+            mean_scaled_jacobian: 0.65,
+            max_aspect_ratio: 4.5,
+            min_dihedral_deg: 18.0,
+            inverted_elements: 2,
+            degenerate_elements: 2,
+            zz_stress_error_pct: 6.5,
+            warnings: vec!["2 invertierte Elemente".into()],
+        };
+        let (md_inv, _pdf_inv) = generate_fem_nachweis_report(
+            "InvertierterFlansch",
+            "42CrMo4",
+            650.0,
+            120.0, // High nominal SF = 5.42, yet mesh has inverted elements!
+            0.02,
+            "Conformal Tet10",
+            Some(&bad_quality),
+        );
+        assert!(
+            !md_inv.contains("BESTANDEN"),
+            "Nachweis report MUST block BESTANDEN when inverted_elements > 0:\n{md_inv}"
+        );
+
+        let (md_fail_inv, _pdf_fail_inv) = generate_fem_nachweis_report_verified(
+            "GleichgewichtsFehler",
+            "42CrMo4",
+            650.0,
+            120.0,
+            0.02,
+            "Conformal Tet10",
+            false,
+            None,
+        );
+        assert!(
+            !md_fail_inv.contains("BESTANDEN") && md_fail_inv.contains("UNGUELTIG"),
+            "Nachweis report MUST block BESTANDEN when numerical invariants failed:\n{md_fail_inv}"
+        );
+
+        // Verify Tet10 ZZ estimator: exact constant stress -> 0%, discontinuous stress -> genuine >0%
+        let tet10_nodes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+        ];
+        let tet10 = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]];
+        let const_sig = [100.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let q_const = compute_tet10_quality_and_zz_error(
+            &tet10_nodes,
+            &tet10,
+            &[Some(([const_sig; 4], [1.0 / 24.0; 4]))],
+            &[const_sig; 10],
+            0.3,
+        );
+        assert!(
+            q_const.zz_stress_error_pct.abs() < 1e-9,
+            "Constant stress field must have ~0% Tet10 ZZ error, got {}",
+            q_const.zz_stress_error_pct
+        );
+        let disc_gp = [
+            [120.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [80.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [110.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [90.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let q_grad = compute_tet10_quality_and_zz_error(
+            &tet10_nodes,
+            &tet10,
+            &[Some((disc_gp, [1.0 / 24.0; 4]))],
+            &[const_sig; 10],
+            0.3,
+        );
+        assert!(
+            q_grad.zz_stress_error_pct > 10.0 && q_grad.zz_stress_error_pct < 25.0,
+            "Discontinuous GP stress vs recovered nodal average must report genuine ~15.8% ZZ error, got {}",
+            q_grad.zz_stress_error_pct
         );
     }
 }

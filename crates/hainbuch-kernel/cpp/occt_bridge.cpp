@@ -2,6 +2,7 @@
 #include "hainbuch-kernel/src/lib.rs.h"
 
 #include <fstream>
+#include <locale>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -10582,6 +10583,7 @@ rust::String export_brep_ascii(const ShapeHandle& shape) {
         TopoDS_Shape clean = copier.Shape();
         BRepTools::Clean(clean);
         std::ostringstream oss;
+        oss.imbue(std::locale::classic());
         BRepTools::Write(clean, oss);
         return rust::String(oss.str());
     } catch (const Standard_Failure& ex) {
@@ -10742,18 +10744,27 @@ CollisionResult check_collision(
     }
 }
 
-static void collect_hlr_segments(
+static bool collect_hlr_segments(
     const TopoDS_Shape& compound,
     double deflection,
     rust::Vec<float>& out_xy,
     double& min_x, double& min_y,
     double& max_x, double& max_y,
     bool& any_pt) {
+    if (occt_is_cancelled()) {
+        return false;
+    }
     if (compound.IsNull()) {
-        return;
+        return true;
     }
     BRepLib::BuildCurves3d(compound);
+    if (occt_is_cancelled()) {
+        return false;
+    }
     for (TopExp_Explorer exp(compound, TopAbs_EDGE); exp.More(); exp.Next()) {
+        if (occt_is_cancelled()) {
+            return false;
+        }
         try {
             TopoDS_Edge edge = TopoDS::Edge(exp.Current());
             if (BRep_Tool::Degenerated(edge)) {
@@ -10775,6 +10786,9 @@ static void collect_hlr_segments(
             }
             int np = disc.NbPoints();
             for (int k = 1; k < np; ++k) {
+                if ((k & 63) == 0 && occt_is_cancelled()) {
+                    return false;
+                }
                 gp_Pnt p0 = disc.Value(k);
                 gp_Pnt p1 = disc.Value(k + 1);
                 double x0 = p0.X(), y0 = p0.Y();
@@ -10800,6 +10814,7 @@ static void collect_hlr_segments(
             continue;
         }
     }
+    return !occt_is_cancelled();
 }
 
 HlrProjectionResult project_hlr_view(
@@ -10808,9 +10823,13 @@ HlrProjectionResult project_hlr_view(
     double up_x, double up_y, double up_z,
     double deflection) {
     try {
-        OcctScopedLock lock(g_occt_kernel_mutex);
+        if (occt_is_cancelled()) {
+            return HlrProjectionResult{};
+        }
+        OcctScopedLock lock(g_occt_kernel_mutex, "ProjectHLR");
         HlrProjectionResult out{};
-        if (shape.shape.IsNull() ||
+        if (occt_is_cancelled() ||
+            shape.shape.IsNull() ||
             !is_valid_dir(dir_x, dir_y, dir_z) ||
             !std::isfinite(up_x) || !std::isfinite(up_y) || !std::isfinite(up_z) ||
             !std::isfinite(deflection) || !(deflection > 0.0)) {
@@ -10832,24 +10851,36 @@ HlrProjectionResult project_hlr_view(
         Handle(HLRBRep_Algo) hlr = new HLRBRep_Algo();
         hlr->Add(shape.shape);
         hlr->Projector(proj);
+        if (occt_is_cancelled()) {
+            return HlrProjectionResult{};
+        }
         hlr->Update();
+        if (occt_is_cancelled()) {
+            return HlrProjectionResult{};
+        }
         hlr->Hide();
+        if (occt_is_cancelled()) {
+            return HlrProjectionResult{};
+        }
 
         HLRBRep_HLRToShape hlr_shapes(hlr);
         double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
         bool any_pt = false;
-        collect_hlr_segments(hlr_shapes.VCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt);
-        collect_hlr_segments(hlr_shapes.OutLineVCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt);
-        collect_hlr_segments(hlr_shapes.Rg1LineVCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt);
-
-        collect_hlr_segments(hlr_shapes.HCompound(), deflection, out.hidden_xy, min_x, min_y, max_x, max_y, any_pt);
-        collect_hlr_segments(hlr_shapes.OutLineHCompound(), deflection, out.hidden_xy, min_x, min_y, max_x, max_y, any_pt);
+        if (!collect_hlr_segments(hlr_shapes.VCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt) ||
+            !collect_hlr_segments(hlr_shapes.OutLineVCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt) ||
+            !collect_hlr_segments(hlr_shapes.Rg1LineVCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt) ||
+            !collect_hlr_segments(hlr_shapes.HCompound(), deflection, out.hidden_xy, min_x, min_y, max_x, max_y, any_pt) ||
+            !collect_hlr_segments(hlr_shapes.OutLineHCompound(), deflection, out.hidden_xy, min_x, min_y, max_x, max_y, any_pt)) {
+            return HlrProjectionResult{};
+        }
 
         out.min_x = min_x;
         out.min_y = min_y;
         out.max_x = max_x;
         out.max_y = max_y;
         return out;
+    } catch (const OcctCancelledError&) {
+        return HlrProjectionResult{};
     } catch (const Standard_Failure&) {
         return HlrProjectionResult{};
     } catch (...) {
@@ -10862,7 +10893,13 @@ rust::Vec<uint8_t> classify_points_in_solid(
     rust::Slice<const double> pts_xyz) {
     const size_t n = pts_xyz.size() / 3;
     try {
-        OcctScopedLock lock(g_occt_kernel_mutex);
+        if (occt_is_cancelled()) {
+            return rust::Vec<uint8_t>();
+        }
+        OcctScopedLock lock(g_occt_kernel_mutex, "ClassifyPointsInSolid");
+        if (occt_is_cancelled()) {
+            return rust::Vec<uint8_t>();
+        }
         rust::Vec<uint8_t> out;
         out.reserve(n);
         if (shape.shape.IsNull()) {
@@ -10872,6 +10909,9 @@ rust::Vec<uint8_t> classify_points_in_solid(
         try {
             BRepClass3d_SolidClassifier classifier(shape.shape);
             for (size_t i = 0; i < n; ++i) {
+                if ((i & 63u) == 0u && occt_is_cancelled()) {
+                    return rust::Vec<uint8_t>();
+                }
                 double px = pts_xyz[3 * i];
                 double py = pts_xyz[3 * i + 1];
                 double pz = pts_xyz[3 * i + 2];
@@ -10889,10 +10929,14 @@ rust::Vec<uint8_t> classify_points_in_solid(
                 }
             }
             return out;
+        } catch (const OcctCancelledError&) {
+            return rust::Vec<uint8_t>();
         } catch (...) {
             while (out.size() < n) out.push_back(0);
             return out;
         }
+    } catch (const OcctCancelledError&) {
+        return rust::Vec<uint8_t>();
     } catch (...) {
         try {
             rust::Vec<uint8_t> fallback;

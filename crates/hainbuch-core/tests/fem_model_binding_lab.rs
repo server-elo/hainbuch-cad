@@ -1445,3 +1445,1105 @@ fn bench19_apples_to_apples_same_mesh_tet10_vs_calculix_with_r_ge_1_3_and_timing
     assert_eq!(pillars.discretization_gci_verified, Some(true));
     assert!(!pillars.externally_physically_validated);
 }
+
+// ============================================================================
+// Cycle 1 Integrated End-to-End Physics & Safety-Gate Regression Lab Tests
+// ============================================================================
+
+#[test]
+fn cycle1_e2e_fem_stress_uncertainty_guard_band_and_policy_enforcement() {
+    use hainbuch_core::drawing::sha256_hex;
+    use hainbuch_core::engineering::{
+        ForceN, LengthMm, ManufacturerSpecBinding, Rpm, VerificationVerdict,
+    };
+    use hainbuch_core::evidence::{
+        PhysicalCalibrationCertificate, PhysicalMeasuredSample, TrustedCalibrationLab,
+        TrustedCalibrationLabRegistry, NODE_BALANCING, NODE_CLAMPING, NODE_MONTE_CARLO,
+    };
+
+    let ctx = JobContext::new();
+    let beam_doc = build_bench19_doc();
+    let beam_build = beam_doc.rebuild(0.25);
+    let beam_sc = EngineeringScenario::default();
+
+    // 1. Honest FEM stress uncertainty: coarse VoxelHex8 and coarse ConformalTet4Gmsh
+    //    must report realistic relative stress uncertainty well above the old bogus 2% floor,
+    //    and ConformalTet10Gmsh must report genuine non-zero ZZ stress error.
+    let voxel_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 20_000.0, 0.0], // ~50 MPa axial tension on 20x20 mm bar
+        ..Default::default()
+    };
+    let tet4_cfg = FemConfig {
+        mesher: FemMesherKind::ConformalTet4Gmsh,
+        ..voxel_cfg.clone()
+    };
+    let tet10_bend_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [1_000.0, 0.0, 0.0],
+        ..Default::default()
+    };
+
+    let res_voxel =
+        run_fem_analysis_for_document(&beam_doc, &beam_build, &voxel_cfg, &ctx).expect("voxel");
+    let res_tet4 =
+        run_fem_analysis_for_document(&beam_doc, &beam_build, &tet4_cfg, &ctx).expect("tet4");
+    let res_tet10 = run_fem_analysis_for_document(&beam_doc, &beam_build, &tet10_bend_cfg, &ctx)
+        .expect("tet10");
+    assert_eq!(res_voxel.status, FemStatus::Valid);
+    assert_eq!(res_tet4.status, FemStatus::Valid);
+    assert_eq!(res_tet10.status, FemStatus::Valid);
+
+    let tet10_zz = res_tet10
+        .quality
+        .as_ref()
+        .expect("Tet10 quality report")
+        .zz_stress_error_pct;
+    assert!(
+        tet10_zz.is_finite() && tet10_zz > 0.05,
+        "Coarse Tet10 bending must report genuine non-zero ZZ stress error, got {tet10_zz:.4}%"
+    );
+
+    let mut g_voxel = EngineeringEvidenceGraph::build(&beam_doc, &beam_build, &beam_sc);
+    g_voxel
+        .attach_fem_evidence(&beam_doc, &beam_build, &res_voxel, &voxel_cfg, 1.5)
+        .expect("attach voxel");
+    let u_voxel_rel = g_voxel.nodes[NODE_STRUCTURAL_FEM]
+        .uncertainty
+        .model_uncertainty
+        .expect("voxel model uncertainty")
+        / res_voxel.max_von_mises_mpa;
+
+    let mut g_tet4 = EngineeringEvidenceGraph::build(&beam_doc, &beam_build, &beam_sc);
+    g_tet4
+        .attach_fem_evidence(&beam_doc, &beam_build, &res_tet4, &tet4_cfg, 1.5)
+        .expect("attach tet4");
+    let u_tet4_rel = g_tet4.nodes[NODE_STRUCTURAL_FEM]
+        .uncertainty
+        .model_uncertainty
+        .expect("tet4 model uncertainty")
+        / res_tet4.max_von_mises_mpa;
+
+    let mut g_tet10 = EngineeringEvidenceGraph::build(&beam_doc, &beam_build, &beam_sc);
+    g_tet10
+        .attach_fem_evidence(&beam_doc, &beam_build, &res_tet10, &tet10_bend_cfg, 1.5)
+        .expect("attach tet10");
+    let u_tet10_rel = g_tet10.nodes[NODE_STRUCTURAL_FEM]
+        .uncertainty
+        .model_uncertainty
+        .expect("tet10 model uncertainty")
+        / res_tet10.max_von_mises_mpa;
+
+    eprintln!(
+        "[Cycle1 E2E FEM Uncertainty] VoxelHex8 u_rel={:.2}% | Tet4 u_rel={:.2}% | Tet10 u_rel={:.2}% (ZZ={:.2}%)",
+        u_voxel_rel * 100.0,
+        u_tet4_rel * 100.0,
+        u_tet10_rel * 100.0,
+        tet10_zz
+    );
+    assert!(
+        u_voxel_rel >= 0.40,
+        "Coarse VoxelHex8 relative stress uncertainty must be >= 40% (not 2%), got {:.2}%",
+        u_voxel_rel * 100.0
+    );
+    assert!(
+        u_tet4_rel >= 0.25,
+        "Coarse ConformalTet4 relative stress uncertainty must be >= 25% (not 2%), got {:.2}%",
+        u_tet4_rel * 100.0
+    );
+    assert!(
+        u_tet10_rel >= 0.12,
+        "Single-mesh ConformalTet10 relative stress uncertainty must be >= 12%, got {:.2}%",
+        u_tet10_rel * 100.0
+    );
+
+    // 2. Guard-banded safety factor failing when sigma + u_sigma > Sy even while nominal sigma < Sy:
+    //    20x20 mm 42CrMo4 bar (Sy = 650 MPa) under F_y = 200,000 N -> nominal sigma ~ 500 MPa < 650 MPa
+    //    (nominal SF ~ 1.30 > 1.0), YET VoxelHex8 sigma_upper = sigma + u_sigma >= 700 MPa > 650 MPa!
+    let guard_cfg = FemConfig {
+        force_n: [0.0, 200_000.0, 0.0],
+        ..voxel_cfg.clone()
+    };
+    let res_guard = run_fem_analysis_for_document(&beam_doc, &beam_build, &guard_cfg, &ctx)
+        .expect("guard-band tension solve");
+    assert_eq!(res_guard.status, FemStatus::Valid);
+    assert!(
+        res_guard.max_von_mises_mpa < res_guard.yield_strength_mpa
+            && res_guard.min_safety_factor > 1.0,
+        "Precondition: nominal stress {:.1} MPa must stay below Sy {:.1} MPa (nominal SF={:.3})",
+        res_guard.max_von_mises_mpa,
+        res_guard.yield_strength_mpa,
+        res_guard.min_safety_factor
+    );
+    let mut g_guard = EngineeringEvidenceGraph::build(&beam_doc, &beam_build, &beam_sc);
+    g_guard
+        .attach_fem_evidence(&beam_doc, &beam_build, &res_guard, &guard_cfg, 1.0)
+        .expect("attach guard-band solve");
+    let guard_u_mpa = g_guard.nodes[NODE_STRUCTURAL_FEM]
+        .uncertainty
+        .model_uncertainty
+        .expect("guard model uncertainty");
+    assert!(
+        res_guard.max_von_mises_mpa + guard_u_mpa > res_guard.yield_strength_mpa,
+        "Expected sigma + u_sigma ({:.1} + {:.1} MPa) > Sy ({:.1} MPa)",
+        res_guard.max_von_mises_mpa,
+        guard_u_mpa,
+        res_guard.yield_strength_mpa
+    );
+    assert_eq!(
+        g_guard.nodes[NODE_STRUCTURAL_FEM].verdict,
+        VerificationVerdict::Fail,
+        "Guard-banded safety factor MUST fail NODE_STRUCTURAL_FEM when sigma + u_sigma > Sy"
+    );
+    assert_eq!(
+        g_guard.nodes[NODE_STRUCTURAL_FEM].status,
+        EvidenceStatus::Failed
+    );
+    assert!(!g_guard.release_allowed);
+
+    // 3. Full NODE_STRUCTURAL_FEM policy enforcement on realistic chuck document:
+    //    forbid_voxel_fem_fallback, min_validation_level, max_model_uncertainty,
+    //    require_lab_signed_certificates, and physical_validation_history!
+    let chuck_doc = build_sym_chuck_doc(MaterialKind::AlloySteel42CrMo4);
+    let chuck_build = chuck_doc.rebuild(0.25);
+    let chuck_sc = EngineeringScenario {
+        manufacturer_spec: Some(
+            ManufacturerSpecBinding {
+                manufacturer: "HAINBUCH GmbH".into(),
+                product_family: "TOPlus".into(),
+                product_code: "TOPlus-mini-65".into(),
+                product_revision: "Rev.2026".into(),
+                datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                spec_sha256: String::new(),
+                max_rpm: Rpm(8_000.0),
+                max_axial_draw_force_n: ForceN(55_000.0),
+                max_clamping_force_n: Some(ForceN(180_000.0)),
+                min_workpiece_od_mm: Some(LengthMm(4.0)),
+                max_workpiece_od_mm: Some(LengthMm(65.0)),
+            }
+            .with_computed_hash(),
+        ),
+        ..Default::default()
+    };
+    let chuck_voxel_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -15_000.0],
+        ..Default::default()
+    };
+    let chuck_tet10_cfg = FemConfig {
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        ..chuck_voxel_cfg.clone()
+    };
+    let chuck_voxel =
+        run_fem_analysis_for_document(&chuck_doc, &chuck_build, &chuck_voxel_cfg, &ctx)
+            .expect("chuck voxel");
+    let chuck_tet10 =
+        run_fem_analysis_for_document(&chuck_doc, &chuck_build, &chuck_tet10_cfg, &ctx)
+            .expect("chuck tet10");
+
+    // 3a. All 5 release presets reject VoxelHex8 with FEM_VOXEL_FALLBACK_DISALLOWED
+    let mut g_chuck_vox = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &chuck_sc);
+    g_chuck_vox
+        .attach_fem_evidence(
+            &chuck_doc,
+            &chuck_build,
+            &chuck_voxel,
+            &chuck_voxel_cfg,
+            1.5,
+        )
+        .expect("attach chuck voxel");
+    for preset in [
+        ValidationPolicy::industrial_release(),
+        ValidationPolicy::safety_critical_production(),
+        ValidationPolicy::accredited_production_release(),
+        ValidationPolicy::accredited_lab_signed_release(),
+        ValidationPolicy::digital_twin_release(),
+    ] {
+        assert!(preset.forbid_voxel_fem_fallback);
+        let rep = g_chuck_vox.evaluate_policy(&preset);
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM
+                    && v.code == "FEM_VOXEL_FALLBACK_DISALLOWED"),
+            "Release preset '{}' must emit FEM_VOXEL_FALLBACK_DISALLOWED on VoxelHex8: {:?}",
+            preset.name,
+            rep.violations
+        );
+    }
+
+    // 3b. Conformal Tet10 NumericalSimulation violates min_validation_level & max_model_uncertainty
+    let mut g_chuck = EngineeringEvidenceGraph::build(&chuck_doc, &chuck_build, &chuck_sc);
+    g_chuck
+        .attach_fem_evidence(
+            &chuck_doc,
+            &chuck_build,
+            &chuck_tet10,
+            &chuck_tet10_cfg,
+            1.5,
+        )
+        .expect("attach chuck tet10");
+    let ind_rep = g_chuck.evaluate_policy(&ValidationPolicy::industrial_release());
+    assert!(ind_rep
+        .violations
+        .iter()
+        .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "VALIDATION_LEVEL_TOO_LOW"));
+
+    let mut unc_pol = ValidationPolicy::concept_design();
+    unc_pol.require_verified_fem = true;
+    unc_pol
+        .max_model_uncertainty
+        .insert(NODE_STRUCTURAL_FEM.into(), 0.05);
+    let unc_dec = g_chuck.evaluate_release(&unc_pol);
+    assert!(!unc_dec.release_allowed);
+    assert!(unc_dec
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "MODEL_UNCERTAINTY_EXCEEDED"));
+
+    // 3c. require_lab_signed_certificates on NODE_STRUCTURAL_FEM: unsigned fails, DAkkS-signed passes!
+    let qa_key = b"cycle1-e2e-qa-release-hmac-key-2026";
+    let dakks_lab = TrustedCalibrationLab {
+        lab_key_id: "DAKKS-CYCLE1-2026".into(),
+        lab_name: "MPA Stuttgart Test Lab".into(),
+        accreditation_body: "DAkkS".into(),
+        accreditation_number: "D-PL-11027-01-00".into(),
+        valid_until_iso: "2028-12-31".into(),
+        active: true,
+        hmac_secret_key: b"cycle1-dakks-iso17025-secret-key".to_vec(),
+    };
+    let mut lab_reg = TrustedCalibrationLabRegistry::new();
+    lab_reg
+        .register_lab(dakks_lab.clone())
+        .expect("register lab");
+
+    let mk_cert = |inst: &str, std_ref: &str, v1: f64, v2: f64, u_k2: f64, unit: &str| {
+        PhysicalCalibrationCertificate {
+            instrument_id: inst.into(),
+            calibration_certificate_id: format!("DAKKS-{inst}-2026"),
+            calibration_valid_until_iso: "2027-12-31".into(),
+            test_date_iso: "2026-12-24".into(),
+            standard_ref: std_ref.into(),
+            ambient_temp_c: Some(20.0),
+            samples: vec![
+                PhysicalMeasuredSample {
+                    label: "R1".into(),
+                    measured_value: v1,
+                    unit: unit.into(),
+                    nominal_or_limit: None,
+                },
+                PhysicalMeasuredSample {
+                    label: "R2".into(),
+                    measured_value: v2,
+                    unit: unit.into(),
+                    nominal_or_limit: None,
+                },
+            ],
+            sample_mean: None,
+            sample_std_dev: None,
+            instrument_uncertainty_k2: u_k2,
+            uncertainty_unit: unit.into(),
+            accreditation_body: None,
+            accreditation_number: None,
+            raw_certificate_sha256: None,
+            lab_signature_key_id: None,
+            lab_signature_hmac_sha256: None,
+        }
+    };
+    let mut c_clamp = mk_cert("TESTIT-PRO", "DIN 6386", 68_420.0, 68_480.0, 110.0, "N");
+    let mut c_bal = mk_cert("SCHENCK-CAB", "ISO 21940-11", 0.41, 0.43, 0.04, "mm/s");
+    let mut c_cmm = mk_cert("ZEISS-PRISMO", "ISO 10360-2", 2.1, 2.3, 0.6, "um");
+    let mut c_fem = mk_cert(
+        "HBM-QUANTUMX",
+        "VDI/VDE 2635",
+        chuck_tet10.max_von_mises_mpa * 0.99,
+        chuck_tet10.max_von_mises_mpa * 1.01,
+        1.0,
+        "MPa",
+    );
+    c_clamp
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:C1-CLAMP"))
+        .expect("sign clamp");
+    c_bal
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:C1-BAL"))
+        .expect("sign bal");
+    c_cmm
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:C1-CMM"))
+        .expect("sign cmm");
+
+    let mut lab_pol = ValidationPolicy::accredited_lab_signed_release();
+    lab_pol.require_verified_fem = true;
+
+    let mut g_unsigned_fem = g_chuck.clone();
+    g_unsigned_fem
+        .record_calibrated_physical_validation(NODE_CLAMPING, "L1", c_clamp.clone(), true)
+        .expect("clamp");
+    g_unsigned_fem
+        .record_calibrated_physical_validation(NODE_BALANCING, "L2", c_bal.clone(), true)
+        .expect("bal");
+    g_unsigned_fem
+        .record_calibrated_physical_validation(NODE_MONTE_CARLO, "L3", c_cmm.clone(), true)
+        .expect("cmm");
+    g_unsigned_fem
+        .record_calibrated_physical_validation(NODE_STRUCTURAL_FEM, "SELF-FEM", c_fem.clone(), true)
+        .expect("self fem");
+    g_unsigned_fem
+        .sign_certificate_hmac("QA-01", qa_key)
+        .expect("sign");
+    let dec_unsigned =
+        g_unsigned_fem.evaluate_release_with_registries(&lab_pol, Some(qa_key), Some(&lab_reg));
+    assert!(!dec_unsigned.release_allowed);
+    assert!(dec_unsigned.policy_report.violations.iter().any(|v| {
+        v.node_id == NODE_STRUCTURAL_FEM && v.code == "CALIBRATION_LAB_SIGNATURE_MISSING"
+    }));
+
+    // Sign FEM cert with DAkkS lab -> PASSES accredited_lab_signed_release!
+    c_fem
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:C1-FEM"))
+        .expect("sign fem");
+    let mut g_signed = g_chuck.clone();
+    g_signed
+        .record_calibrated_physical_validation(NODE_CLAMPING, "L1", c_clamp, true)
+        .expect("clamp");
+    g_signed
+        .record_calibrated_physical_validation(NODE_BALANCING, "L2", c_bal, true)
+        .expect("bal");
+    g_signed
+        .record_calibrated_physical_validation(NODE_MONTE_CARLO, "L3", c_cmm, true)
+        .expect("cmm");
+    g_signed
+        .record_calibrated_physical_validation(NODE_STRUCTURAL_FEM, "LAB-FEM", c_fem.clone(), true)
+        .expect("lab fem");
+    g_signed
+        .sign_certificate_hmac("QA-01", qa_key)
+        .expect("sign");
+    let dec_signed =
+        g_signed.evaluate_release_with_registries(&lab_pol, Some(qa_key), Some(&lab_reg));
+    assert!(
+        dec_signed.release_allowed,
+        "DAkkS-signed conformal Tet10 FEM must pass accredited_lab_signed_release: {:?}",
+        dec_signed.policy_report.violations
+    );
+
+    // 3d. physical_validation_history on NODE_STRUCTURAL_FEM: FAIL-then-PASS conflict & hash-chain tamper
+    let mut g_conflict = g_chuck.clone();
+    g_conflict
+        .record_calibrated_physical_validation(
+            NODE_STRUCTURAL_FEM,
+            "RIG-FAIL",
+            c_fem.clone(),
+            false,
+        )
+        .expect("record fail");
+    g_conflict
+        .record_calibrated_physical_validation(NODE_STRUCTURAL_FEM, "RIG-PASS", c_fem, true)
+        .expect("record pass after fail");
+    let rep_conflict = g_conflict.evaluate_policy(&ValidationPolicy::concept_design());
+    assert!(rep_conflict
+        .violations
+        .iter()
+        .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "PHYSICAL_TEST_CONFLICT"));
+
+    let mut g_tamper = g_conflict.clone();
+    if let Some(node) = g_tamper.nodes.get_mut(NODE_STRUCTURAL_FEM) {
+        if let Some(first) = node.physical_validation_history.first_mut() {
+            first.test_report_ref = "FORGED-REPORT".into();
+        }
+    }
+    g_tamper.recompute_certificate();
+    let rep_tamper = g_tamper.evaluate_policy(&ValidationPolicy::concept_design());
+    assert!(rep_tamper
+        .violations
+        .iter()
+        .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "PHYSICAL_HISTORY_TAMPERED"));
+}
+
+#[test]
+fn cycle1_e2e_adaptive_brep_face_bcs_and_3d_volume_probes_0m_and_250m() {
+    use hainbuch_core::fem::ConvergenceVerdict;
+
+    let ctx = JobContext::new();
+    let e_mpa = MaterialKind::AlloySteel42CrMo4.youngs_modulus_mpa();
+    let f_x = 1_000.0_f64;
+    let l_mm = 60.0_f64;
+    let area_mm2 = 15.0 * 15.0; // 225 mm^2
+    let sigma_ref = f_x / area_mm2; // 4.444 MPa
+    let u_ref = f_x * l_mm / (e_mpa * area_mm2); // 0.001270 mm
+
+    for &offset_x in &[0.0_f64, 250_000.0_f64] {
+        let bar = BrepSolid::make_box([l_mm, 15.0, 15.0], [offset_x, 0.0, 0.0]).expect("bar");
+        let mesh = bar.tessellate(0.25, 0.35);
+        let mp = bar.mass_properties();
+        if offset_x > 1000.0 {
+            assert!(
+                mesh.has_floating_origin_local(),
+                "Expected floating-origin local positions at 250 m"
+            );
+        }
+
+        // Select exact B-Rep face IDs on X=offset_x (fixed) and X=offset_x+60 (loaded)
+        let fixed_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] < -0.9)
+            .expect("left X face")
+            .id;
+        let load_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] > 0.9)
+            .expect("right X face")
+            .id;
+
+        let interior_probe = [offset_x + 30.0, 7.5, 7.5];
+        let exterior_probe = [offset_x + 30.0, 100.0, 7.5];
+
+        for mesher in [
+            FemMesherKind::VoxelHex8,
+            FemMesherKind::ConformalTet4Gmsh,
+            FemMesherKind::ConformalTet10Gmsh,
+        ] {
+            let cfg = FemConfig {
+                material: MaterialKind::AlloySteel42CrMo4,
+                mesher,
+                grid_resolution: 6,
+                fixed_face_ids: vec![fixed_face],
+                load_face_ids: vec![load_face],
+                force_n: [f_x, 0.0, 0.0],
+                ..Default::default()
+            };
+            let acfg = AdaptiveConvergenceConfig {
+                start_resolution: 6,
+                max_resolution: 8,
+                resolution_step: 2,
+                target_disp_rel_pct: 25.0,
+                target_energy_rel_pct: 25.0,
+                target_stress_rel_pct: 30.0,
+                require_3grid_richardson: false,
+                probe_points_mm: vec![interior_probe, exterior_probe],
+                ..AdaptiveConvergenceConfig::default()
+            };
+            let rep = run_adaptive_mesh_convergence(&bar, &mesh, &mp, &cfg, &acfg, None, &ctx);
+            assert_ne!(
+                rep.verdict,
+                ConvergenceVerdict::Failed,
+                "Adaptive convergence ({mesher:?}, offset_x={offset_x}) failed (must NOT hit InvalidNoFixedNodes): {}",
+                rep.summary_de
+            );
+            let final_res = rep.final_result.expect("adaptive final_result");
+            assert_eq!(final_res.status, FemStatus::Valid);
+            assert!(
+                final_res.verify_integrity(),
+                "Adaptive final_result ({mesher:?}, offset_x={offset_x}) must retain intact v3 seal"
+            );
+            let last_step = rep.steps.last().expect("at least 1 adaptive step");
+            let p_in = last_step.probe_von_mises_mpa[0]
+                .expect("interior 3D volume probe must return valid interpolated stress");
+            assert!(
+                p_in.is_finite() && (p_in - sigma_ref).abs() < 1.2,
+                "Interior 3D probe stress ({mesher:?}, offset_x={offset_x}) expected ~{sigma_ref:.3} MPa, got {p_in:.3} MPa"
+            );
+            assert!(
+                last_step.probe_von_mises_mpa[1].is_none(),
+                "Exterior out-of-volume probe ({mesher:?}, offset_x={offset_x}) must return None, got {:?}",
+                last_step.probe_von_mises_mpa[1]
+            );
+            let u_err_rel = ((final_res.max_displacement_mm - u_ref) / u_ref).abs();
+            assert!(
+                u_err_rel < 0.15,
+                "Adaptive displacement ({mesher:?}, offset_x={offset_x}) expected ~{u_ref:.6} mm, got {:.6} mm (err={:.1}%)",
+                final_res.max_displacement_mm,
+                u_err_rel * 100.0
+            );
+            eprintln!(
+                "[Cycle1 E2E Adaptive Probe] offset={offset_x:.0} mm | {mesher:?} | probe_vm={p_in:.3} MPa (ref {sigma_ref:.3}) | u_max={:.6} mm (ref {u_ref:.6})",
+                final_res.max_displacement_mm
+            );
+        }
+    }
+}
+
+#[test]
+fn cycle1_e2e_same_mass_properties_foreign_mesh_rejected_before_solve_attach_and_release() {
+    let ctx = JobContext::new();
+
+    // Part A: Same-MassProperties solid_X vs mesh_Z + spoofed-faces attack at 0 m and 250 m
+    for &offset_x in &[0.0_f64, 250_000.0_f64] {
+        let cube = BrepSolid::make_box([20.0, 20.0, 20.0], [offset_x, 0.0, 0.0]).expect("cube");
+        let hole_x =
+            BrepSolid::make_cylinder(4.0, 24.0, [offset_x - 2.0, 10.0, 10.0], [1.0, 0.0, 0.0])
+                .expect("hole_x");
+        let hole_z =
+            BrepSolid::make_cylinder(4.0, 24.0, [offset_x + 10.0, 10.0, -2.0], [0.0, 0.0, 1.0])
+                .expect("hole_z");
+        let solid_x = cube.cut(&hole_x).expect("solid_x");
+        let solid_z = cube.cut(&hole_z).expect("solid_z");
+
+        let mesh_x = solid_x.tessellate(0.25, 0.35);
+        let mesh_z = solid_z.tessellate(0.25, 0.35);
+        let mp_x = solid_x.mass_properties();
+        let mp_z = solid_z.mass_properties();
+
+        assert_eq!(mp_x.num_faces, mp_z.num_faces);
+        assert_eq!(mp_x.num_edges, mp_z.num_edges);
+        assert!((mp_x.volume_mm3 - mp_z.volume_mm3).abs() < 1e-3);
+        assert!((mp_x.surface_area_mm2 - mp_z.surface_area_mm2).abs() < 1e-3);
+
+        let dummy_doc = PartDocument::empty("SameMassPropsSnap");
+        let reg = TnpRegistry::new();
+
+        // Genuine (solid_x, mesh_x) succeeds
+        assert!(FemSolveSnapshot::capture_from_parts(
+            &dummy_doc,
+            false,
+            &[],
+            &solid_x,
+            std::sync::Arc::new(mesh_x.clone()),
+            mp_x,
+            reg.clone(),
+        )
+        .is_ok());
+
+        // Foreign mesh_z with identical MassProperties fails closed BEFORE solve
+        assert!(
+            FemSolveSnapshot::capture_from_parts(
+                &dummy_doc,
+                false,
+                &[],
+                &solid_x,
+                std::sync::Arc::new(mesh_z.clone()),
+                mp_x,
+                reg.clone(),
+            )
+            .is_err(),
+            "Foreign mesh_Z paired with solid_X (identical MassProperties, offset={offset_x}) must fail closed"
+        );
+
+        // Spoofed faces attack: mesh_z geometry carrying mesh_x.faces metadata MUST ALSO fail closed!
+        let mut spoofed_mesh = mesh_z.clone();
+        spoofed_mesh.faces = mesh_x.faces.clone();
+        assert!(
+            FemSolveSnapshot::capture_from_parts(
+                &dummy_doc,
+                false,
+                &[],
+                &solid_x,
+                std::sync::Arc::new(spoofed_mesh),
+                mp_x,
+                reg,
+            )
+            .is_err(),
+            "Spoofed mesh (solid_X faces header + mesh_Z triangles, offset={offset_x}) must fail closed"
+        );
+    }
+
+    // Part B: Full PartDocument -> solve -> attach -> release rejection across two distinct
+    //         parts with identical MassProperties (20x20x20 cube with Ø8 hole along Y vs Z)
+    let build_holed_cube_doc = |name: &str, hole_plane: BasePlane| {
+        let mut doc = PartDocument::empty(name);
+        doc.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk_box = Sketch2D::new();
+        sk_box.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let box_sk = doc.push_feature(
+            "CubeSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_box,
+            },
+        );
+        doc.push_feature(
+            "CubeExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: box_sk,
+                depth_mm: 20.0,
+                symmetric: true,
+                reverse: false,
+            },
+        );
+        let mut sk_hole = Sketch2D::new();
+        sk_hole.add_circle(0.0, 0.0, 4.0, false);
+        let hole_sk = doc.push_feature(
+            "HoleSk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(hole_plane, 0.0),
+                plane_feature_id: None,
+                sketch: sk_hole,
+            },
+        );
+        doc.push_feature(
+            "HoleCut",
+            FeatureKind::ExtrudeCut {
+                sketch_id: hole_sk,
+                depth_mm: 24.0,
+                symmetric: true,
+                reverse: false,
+                through_all: true,
+            },
+        );
+        doc
+    };
+
+    let doc_y = build_holed_cube_doc("CubeHoleY", BasePlane::Top);
+    let doc_z = build_holed_cube_doc("CubeHoleZ", BasePlane::Front);
+    let build_y = doc_y.rebuild(0.25);
+    let build_z = doc_z.rebuild(0.25);
+    assert!((build_y.mass_props.volume_mm3 - build_z.mass_props.volume_mm3).abs() < 1e-2);
+    assert!(
+        (build_y.mass_props.surface_area_mm2 - build_z.mass_props.surface_area_mm2).abs() < 1e-2
+    );
+
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 500.0, 0.0],
+        ..Default::default()
+    };
+    let fem_y = run_fem_analysis_for_document(&doc_y, &build_y, &cfg, &ctx).expect("solve doc_y");
+    let fem_z = run_fem_analysis_for_document(&doc_z, &build_z, &cfg, &ctx).expect("solve doc_z");
+    assert_eq!(fem_y.status, FemStatus::Valid);
+    assert_eq!(fem_z.status, FemStatus::Valid);
+
+    let sc = EngineeringScenario::default();
+    let mut graph_z = EngineeringEvidenceGraph::build(&doc_z, &build_z, &sc);
+    // Reject doc_y solve when attaching to doc_z graph
+    assert!(
+        graph_z
+            .attach_fem_evidence(&doc_z, &build_z, &fem_y, &cfg, 1.5)
+            .is_err(),
+        "Same-MassProperties foreign solve (doc_y) MUST fail closed at attach on doc_z"
+    );
+    // Attach genuine doc_z solve, then force-inject doc_y result -> release gate MUST catch it!
+    graph_z
+        .attach_fem_evidence(&doc_z, &build_z, &fem_z, &cfg, 1.5)
+        .expect("attach genuine doc_z");
+    graph_z.artifacts.structural_fem.as_mut().unwrap().result = fem_y;
+    graph_z.recompute_certificate();
+    let mut pol = ValidationPolicy::concept_design();
+    pol.require_verified_fem = true;
+    let dec = graph_z.evaluate_release(&pol);
+    assert!(!dec.release_allowed);
+    assert!(dec
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_BREP_SOLID_BINDING_MISMATCH"));
+    assert!(dec
+        .policy_report
+        .violations
+        .iter()
+        .any(|v| v.code == "FEM_GEOMETRY_BINDING_MISMATCH"));
+}
+
+#[test]
+fn cycle1_e2e_clamping_zero_rpm_crush_fail_closed_and_three_interface_friction_uncertainty() {
+    use hainbuch_core::clamping::{analyze_clamping_system, ClampingSystemConfig, ClampingVerdict};
+
+    // 1. Stationary 0-RPM crush fail-closed even when high-RPM centrifugal unloading reduces
+    //    operating radial force below the crush limit!
+    let crush_cfg = ClampingSystemConfig {
+        axial_draw_force_n: 16_000.0,
+        cone_half_angle_deg: 15.0,
+        cone_friction_mu: 0.08,
+        guide_friction_mu: 0.06,
+        collet_return_force_n: 500.0,
+        segment_count: 6,
+        segment_mass_kg: 0.35,
+        segment_cg_radius_mm: 40.0,
+        workpiece_od_mm: 40.0,
+        workpiece_id_mm: 37.6, // thin 1.2 mm Al6061 tube wall
+        clamping_length_mm: 24.0,
+        workpiece_material: MaterialKind::Aluminum6061,
+        chuck_material: MaterialKind::AlloySteel42CrMo4,
+        workpiece_friction_mu: 0.16,
+        cutting_torque_nm: 20.0,
+        axial_cutting_force_n: 500.0,
+        operating_rpm: 6_500.0,
+        max_rpm: 8_000.0,
+        min_safety_factor: 2.0,
+        friction_uncertainty_pct: 15.0,
+        ..Default::default()
+    };
+    let crush_rep = analyze_clamping_system(&crush_cfg).expect("crush clamping analysis");
+    eprintln!(
+        "[Cycle1 E2E Clamping 0-RPM Crush] F_r0={:.0} N | F_r0_upper={:.0} N | static_crush_sf={:.3} | op_crush_sf={:.3} | verdict={:?} | has_window={}",
+        crush_rep.static_radial_force_n,
+        crush_rep.static_radial_force_upper_n,
+        crush_rep.static_crush_safety_factor,
+        crush_rep.operating_point.crush_safety_factor,
+        crush_rep.verdict,
+        crush_rep.operating_envelope.has_valid_window
+    );
+    assert!(
+        crush_rep.static_crush_safety_factor < 1.0,
+        "Precondition: 0-RPM static crush SF must be < 1.0, got {:.3}",
+        crush_rep.static_crush_safety_factor
+    );
+    assert!(
+        crush_rep.operating_point.crush_safety_factor >= 1.0,
+        "Precondition: high-RPM centrifugal unloading must bring operating crush SF >= 1.0, got {:.3}",
+        crush_rep.operating_point.crush_safety_factor
+    );
+    assert_eq!(
+        crush_rep.verdict,
+        ClampingVerdict::Fail,
+        "Stationary 0-RPM crush MUST force ClampingVerdict::Fail despite high-RPM unloading!"
+    );
+    assert!(!crush_rep.passed);
+    assert!(!crush_rep.operating_envelope.has_valid_window);
+    assert!(crush_rep.operating_envelope.min_safe_rpm.is_none());
+    assert!(crush_rep.operating_envelope.max_safe_envelope_rpm.is_none());
+
+    // 2. 3-interface friction uncertainty (mu_wp, mu_cone, mu_guide) & upper-force ceiling check
+    let mut base_cfg = ClampingSystemConfig {
+        axial_draw_force_n: 25_000.0,
+        cone_half_angle_deg: 15.0,
+        cone_friction_mu: 0.12,
+        guide_friction_mu: 0.10,
+        workpiece_od_mm: 40.0,
+        workpiece_id_mm: 0.0,
+        workpiece_material: MaterialKind::AlloySteel42CrMo4,
+        workpiece_friction_mu: 0.15,
+        cutting_torque_nm: 60.0,
+        axial_cutting_force_n: 1_000.0,
+        operating_rpm: 3_000.0,
+        max_rpm: 8_000.0,
+        min_safety_factor: 2.0,
+        friction_uncertainty_pct: 0.0,
+        max_clamping_force_n: None,
+        ..Default::default()
+    };
+    let rep_zero = analyze_clamping_system(&base_cfg).expect("zero-uncertainty clamping analysis");
+    assert_eq!(rep_zero.verdict, ClampingVerdict::Pass);
+    assert!((rep_zero.static_radial_force_upper_n - rep_zero.static_radial_force_n).abs() < 1e-6);
+
+    base_cfg.friction_uncertainty_pct = 20.0;
+    let rep_unc = analyze_clamping_system(&base_cfg).expect("20%-uncertainty clamping analysis");
+    eprintln!(
+        "[Cycle1 E2E Clamping 3-Interface Frict] F_r0={:.0} N -> F_r0_upper={:.0} N (+{:.1}%) | grip_sf={:.3} -> cons_grip_sf={:.3} (wp-only would be {:.3})",
+        rep_unc.static_radial_force_n,
+        rep_unc.static_radial_force_upper_n,
+        (rep_unc.static_radial_force_upper_n / rep_unc.static_radial_force_n - 1.0) * 100.0,
+        rep_unc.operating_point.grip_safety_factor,
+        rep_unc.operating_point.conservative_grip_safety_factor,
+        rep_unc.operating_point.grip_safety_factor * 0.80
+    );
+    assert!(
+        rep_unc.static_radial_force_upper_n > rep_zero.static_radial_force_n * 1.05,
+        "Low cone/guide friction (-20%) must raise upper static radial force > 5%"
+    );
+    assert!(
+        rep_unc.operating_point.conservative_grip_safety_factor
+            < rep_unc.operating_point.grip_safety_factor * 0.80,
+        "3-interface GUM RSS conservative grip SF ({:.3}) must be strictly below workpiece-only -20% ({:.3})",
+        rep_unc.operating_point.conservative_grip_safety_factor,
+        rep_unc.operating_point.grip_safety_factor * 0.80
+    );
+
+    // Setting max_clamping_force_n between nominal static radial force and upper-envelope force MUST fail closed!
+    let ceiling_n = 0.5 * (rep_unc.static_radial_force_n + rep_unc.static_radial_force_upper_n);
+    base_cfg.max_clamping_force_n = Some(ceiling_n);
+    let rep_ceil = analyze_clamping_system(&base_cfg).expect("ceiling clamping analysis");
+    assert_eq!(
+        rep_ceil.verdict,
+        ClampingVerdict::Fail,
+        "Upper-envelope static radial force ({:.0} N) exceeding max_clamping_force_n ({:.0} N) must fail closed",
+        rep_ceil.static_radial_force_upper_n,
+        ceiling_n
+    );
+}
+
+#[test]
+fn cycle1_e2e_nonlinear_contact_bulk_pretension_air_gap_and_3d_vector_shear() {
+    use hainbuch_core::fem::run_multibody_contact_analysis;
+    use hainbuch_core::fem_nonlinear::{
+        solve_multibody_contact_fem, solve_nbody_contact_fem, ContactBodyMesh, ContactMode,
+        MultiBodyContactInput, NBodyContactInput,
+    };
+
+    let make_rh_tet4_box = |origin: [f64; 3], size: [f64; 3], divs: [usize; 3]| {
+        let [nx, ny, nz] = divs;
+        let mut nodes = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
+        for iz in 0..=nz {
+            for iy in 0..=ny {
+                for ix in 0..=nx {
+                    nodes.push([
+                        origin[0] + size[0] * (ix as f64) / (nx as f64),
+                        origin[1] + size[1] * (iy as f64) / (ny as f64),
+                        origin[2] + size[2] * (iz as f64) / (nz as f64),
+                    ]);
+                }
+            }
+        }
+        let idx = |ix: usize, iy: usize, iz: usize| iz * (ny + 1) * (nx + 1) + iy * (nx + 1) + ix;
+        let mut tets = Vec::with_capacity(nx * ny * nz * 5);
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let c000 = idx(ix, iy, iz);
+                    let c100 = idx(ix + 1, iy, iz);
+                    let c010 = idx(ix, iy + 1, iz);
+                    let c110 = idx(ix + 1, iy + 1, iz);
+                    let c001 = idx(ix, iy, iz + 1);
+                    let c101 = idx(ix + 1, iy, iz + 1);
+                    let c011 = idx(ix, iy + 1, iz + 1);
+                    let c111 = idx(ix + 1, iy + 1, iz + 1);
+                    let cell = if (ix + iy + iz) % 2 == 0 {
+                        [
+                            [c000, c100, c110, c101],
+                            [c000, c110, c010, c011],
+                            [c000, c011, c101, c001],
+                            [c110, c101, c011, c111],
+                            [c000, c110, c101, c011],
+                        ]
+                    } else {
+                        [
+                            [c100, c110, c010, c111],
+                            [c000, c100, c010, c001],
+                            [c100, c111, c001, c101],
+                            [c010, c111, c001, c011],
+                            [c100, c010, c111, c001],
+                        ]
+                    };
+                    for mut tet in cell {
+                        let [p0, p1, p2, p3] =
+                            [nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]]];
+                        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                        let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+                        let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+                            + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
+                            + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+                        if det < 0.0 {
+                            tet.swap(1, 2);
+                        }
+                        tets.push(tet);
+                    }
+                }
+            }
+        }
+        (nodes, tets)
+    };
+
+    let steel_body = |name: &str, nodes_mm: Vec<[f64; 3]>, tets: Vec<[usize; 4]>| ContactBodyMesh {
+        name: name.into(),
+        nodes_mm,
+        tets,
+        youngs_modulus_mpa: 210_000.0,
+        poissons_ratio: 0.30,
+        yield_strength_mpa: 650.0,
+    };
+
+    // 1. Bolt pretension produces genuine bulk flange axial compression (sigma_nn ~ -F_bolt / A_flange = -25.0 MPa)
+    let (na, ta) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+    let (nb, tb) = make_rh_tet4_box([0.0, 20.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+    let fix_a: Vec<usize> = na
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1].abs() < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let top_b: Vec<usize> = nb
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[1] - 40.0).abs() < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+
+    let pre2 = solve_multibody_contact_fem(&MultiBodyContactInput {
+        body_a: steel_body("FlangeA", na.clone(), ta.clone()),
+        body_b: steel_body("FlangeB", nb.clone(), tb.clone()),
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_normal_a_to_b: [0.0, 1.0, 0.0],
+        contact_tolerance_mm: 0.1,
+        contact_area_mm2: 400.0,
+        bolt_pretension_n: 10_000.0,
+        fixed_nodes_a: fix_a.clone(),
+        fixed_dofs_a: vec![],
+        fixed_dofs_b: vec![],
+        nodal_forces_b_n: vec![],
+    })
+    .expect("2-body bolt pretension");
+    assert!(pre2.converged);
+    assert!(((pre2.transmitted_normal_force_n - 10_000.0) / 10_000.0).abs() < 0.03);
+    assert!(((pre2.mean_contact_pressure_mpa - 25.0) / 25.0).abs() < 0.05);
+    assert!(
+        pre2.max_von_mises_mpa >= 20.0 && pre2.max_von_mises_mpa <= 35.0,
+        "2-body bolt pretension bulk stress must be ~25 MPa, got {:.3} MPa",
+        pre2.max_von_mises_mpa
+    );
+
+    let pren = solve_nbody_contact_fem(&NBodyContactInput {
+        bodies: vec![
+            steel_body("FlangeA", na.clone(), ta.clone()),
+            steel_body("FlangeB", nb.clone(), tb.clone()),
+        ],
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_tolerance_mm: 0.1,
+        fixed_body_index: 0,
+        fixed_nodes: fix_a.clone(),
+        fixed_dofs: vec![],
+        loaded_body_index: 1,
+        nodal_forces_n: vec![],
+        bolt_pretension_n: 10_000.0,
+    })
+    .expect("N-body bolt pretension");
+    assert!(pren.converged);
+    assert!(((pren.total_transmitted_normal_force_n - 10_000.0) / 10_000.0).abs() < 0.03);
+    assert!(
+        pren.max_von_mises_mpa >= 20.0 && pren.max_von_mises_mpa <= 35.0,
+        "N-body bolt pretension bulk stress must be ~25 MPa, got {:.3} MPa",
+        pren.max_von_mises_mpa
+    );
+
+    // 2. 2.0 mm air gap MUST fail closed with zero bonded pairs (BOTH low-level & B-Rep/Gmsh pipeline!)
+    let (nb_gap2, tb_gap2) = make_rh_tet4_box([0.0, 22.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+    let inv_top = 1.0 / (top_b.len() as f64);
+    let axial_loads: Vec<(usize, [f64; 3])> = top_b
+        .iter()
+        .map(|&i| (i, [0.0, -10_000.0 * inv_top, 0.0]))
+        .collect();
+    assert!(
+        solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("FlangeA", na.clone(), ta.clone()),
+            body_b: steel_body("GapFlangeB", nb_gap2.clone(), tb_gap2.clone()),
+            contact_mode: ContactMode::Bonded,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.25,
+            contact_area_mm2: 400.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: axial_loads.clone(),
+        })
+        .is_err(),
+        "2-body 2.0 mm air gap with 0.25 mm tolerance must fail closed with zero bonded pairs"
+    );
+    assert!(
+        solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![
+                steel_body("FlangeA", na.clone(), ta.clone()),
+                steel_body("GapFlangeB", nb_gap2, tb_gap2),
+            ],
+            contact_mode: ContactMode::Bonded,
+            contact_tolerance_mm: 0.25,
+            fixed_body_index: 0,
+            fixed_nodes: fix_a.clone(),
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: axial_loads.clone(),
+            bolt_pretension_n: 0.0,
+        })
+        .is_err(),
+        "N-body 2.0 mm air gap with 0.25 mm tolerance must fail closed with zero bonded pairs"
+    );
+
+    // High-level B-Rep -> Gmsh contact pipeline MUST NOT inflate tolerance by 0.75 * clmax!
+    let solid_a = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("solid_a");
+    let solid_b_gap = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 22.0, 0.0]).expect("solid_b");
+    let mesh_a = solid_a.tessellate(0.5, 0.5);
+    let mesh_b_gap = solid_b_gap.tessellate(0.5, 0.5);
+    let brep_gap_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet4Gmsh,
+        grid_resolution: 4,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, -5_000.0, 0.0],
+        ..Default::default()
+    };
+    let brep_gap_res = run_multibody_contact_analysis(
+        &solid_a,
+        &mesh_a,
+        &solid_a.mass_properties(),
+        MaterialKind::AlloySteel42CrMo4,
+        &solid_b_gap,
+        &mesh_b_gap,
+        &solid_b_gap.mass_properties(),
+        MaterialKind::AlloySteel42CrMo4,
+        &brep_gap_cfg,
+        ContactMode::Bonded,
+        [0.0, 1.0, 0.0],
+        0.25,
+        0.0,
+    );
+    assert!(
+        brep_gap_res.is_err(),
+        "B-Rep -> Gmsh 2.0 mm air gap with 0.25 mm tolerance MUST fail closed (zero clmax inflation), got: {:?}",
+        brep_gap_res
+    );
+
+    // 3. True 3D vector shear resultant:
+    //    3a. Pure axial compression -> symmetric radial Poisson tractions cancel to ~0 N
+    let axial2 = solve_multibody_contact_fem(&MultiBodyContactInput {
+        body_a: steel_body("FlangeA", na.clone(), ta.clone()),
+        body_b: steel_body("FlangeB", nb.clone(), tb.clone()),
+        contact_mode: ContactMode::Bonded,
+        contact_normal_a_to_b: [0.0, 1.0, 0.0],
+        contact_tolerance_mm: 0.1,
+        contact_area_mm2: 400.0,
+        bolt_pretension_n: 0.0,
+        fixed_nodes_a: fix_a.clone(),
+        fixed_dofs_a: vec![],
+        fixed_dofs_b: vec![],
+        nodal_forces_b_n: axial_loads,
+    })
+    .expect("pure axial compression");
+    assert!(
+        axial2.transmitted_tangential_force_n < 1.0,
+        "Pure axial compression 3D vector shear resultant must be ~0 N, got {:.3} N",
+        axial2.transmitted_tangential_force_n
+    );
+
+    //    3b. Combined axial + lateral shear (Fx = 1,500 N, Fy = -10,000 N, mu = 0.25 stick)
+    let shear_loads: Vec<(usize, [f64; 3])> = top_b
+        .iter()
+        .map(|&i| (i, [1_500.0 * inv_top, -10_000.0 * inv_top, 0.0]))
+        .collect();
+    let shear_n = solve_nbody_contact_fem(&NBodyContactInput {
+        bodies: vec![steel_body("FlangeA", na, ta), steel_body("FlangeB", nb, tb)],
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_tolerance_mm: 0.1,
+        fixed_body_index: 0,
+        fixed_nodes: fix_a,
+        fixed_dofs: vec![],
+        loaded_body_index: 1,
+        nodal_forces_n: shear_loads,
+        bolt_pretension_n: 0.0,
+    })
+    .expect("stick shear contact");
+    assert!(shear_n.converged);
+    assert!(
+        ((shear_n.total_transmitted_tangential_force_n - 1_500.0) / 1_500.0).abs() < 0.05,
+        "Stick regime 3D vector shear resultant must recover ~1,500 N, got {:.2} N",
+        shear_n.total_transmitted_tangential_force_n
+    );
+
+    eprintln!(
+        "[Cycle1 E2E Contact] Pretension 2B/NB: Fn={:.1}/{:.1} N, p={:.2} MPa, VM_bulk={:.2}/{:.2} MPa | PureAxial Ft={:.3} N | Shear1500 Ft={:.1} N | 2mm Gap=Err",
+        pre2.transmitted_normal_force_n,
+        pren.total_transmitted_normal_force_n,
+        pre2.mean_contact_pressure_mpa,
+        pre2.max_von_mises_mpa,
+        pren.max_von_mises_mpa,
+        axial2.transmitted_tangential_force_n,
+        shear_n.total_transmitted_tangential_force_n
+    );
+}

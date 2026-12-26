@@ -7227,19 +7227,94 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
         )
         .is_err());
 
-    // Attach valid model-bound FEM result, require_verified_fem = true -> PASS!
-    graph
-        .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_res, &chuck_fem_cfg, 1.5)
-        .expect("attach verified model-bound FEM evidence");
-    graph
-        .sign_certificate_hmac("QA-RELEASE-01", qa_key)
-        .expect("re-sign after FEM attach");
+    // Attach unverified VoxelHex8 NumericalSimulation FEM to a cloned graph under
+    // `accredited_lab_signed_release()` -> MUST fail closed with BOTH
+    // `VALIDATION_LEVEL_TOO_LOW` AND `FEM_VOXEL_FALLBACK_DISALLOWED`!
     let mut fem_pol = ValidationPolicy::accredited_lab_signed_release();
     fem_pol.require_verified_fem = true;
+    let mut voxel_graph = graph.clone();
+    voxel_graph
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &fem_res, &chuck_fem_cfg, 1.5)
+        .expect("attach model-bound VoxelHex8 FEM evidence");
+    voxel_graph
+        .sign_certificate_hmac("QA-RELEASE-01", qa_key)
+        .expect("re-sign voxel graph after FEM attach");
+    let voxel_reject =
+        voxel_graph.evaluate_release_with_registries(&fem_pol, Some(qa_key), Some(&lab_reg));
+    assert!(
+        !voxel_reject.release_allowed,
+        "Unverified VoxelHex8 NumericalSimulation FEM MUST be rejected under accredited_lab_signed_release()"
+    );
+    assert!(
+        voxel_reject
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| { v.node_id == NODE_STRUCTURAL_FEM && v.code == "VALIDATION_LEVEL_TOO_LOW" }),
+        "Expected VALIDATION_LEVEL_TOO_LOW on unverified VoxelHex8 NODE_STRUCTURAL_FEM: {:?}",
+        voxel_reject.policy_report.violations
+    );
+    assert!(
+        voxel_reject.policy_report.violations.iter().any(|v| {
+            v.node_id == NODE_STRUCTURAL_FEM && v.code == "FEM_VOXEL_FALLBACK_DISALLOWED"
+        }),
+        "Expected FEM_VOXEL_FALLBACK_DISALLOWED on VoxelHex8 NODE_STRUCTURAL_FEM under accredited_lab_signed_release(): {:?}",
+        voxel_reject.policy_report.violations
+    );
+
+    // 3c. Attach valid conformal Tet10 model-bound FEM + DAkkS lab-signed physical FEM
+    //     strain-gauge validation -> MUST satisfy `accredited_lab_signed_release()`!
+    let chuck_tet10_cfg = FemConfig {
+        material: chuck_doc.material,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -25_000.0],
+        ..Default::default()
+    };
+    let tet10_fem = hainbuch_core::fem::run_fem_analysis_for_document(
+        &chuck_doc,
+        &chuck_build,
+        &chuck_tet10_cfg,
+        &hainbuch_core::job::JobContext::new(),
+    )
+    .expect("document-bound conformal Tet10 chuck FEM solve");
+    assert_eq!(tet10_fem.status, FemStatus::Valid);
+    assert!(tet10_fem.verify_integrity());
+    assert!(
+        tet10_fem
+            .quality
+            .as_ref()
+            .is_some_and(|q| q.inverted_elements == 0 && q.min_scaled_jacobian > 0.0),
+        "Conformal Tet10 solve must have positive-Jacobian quality report: {:?}",
+        tet10_fem.quality
+    );
+
+    graph
+        .attach_fem_evidence(&chuck_doc, &chuck_build, &tet10_fem, &chuck_tet10_cfg, 1.5)
+        .expect("attach verified conformal Tet10 model-bound FEM evidence");
+    let mut c_fem = mk_cert(
+        "HBM-QUANTUMX",
+        "VDI/VDE 2635",
+        tet10_fem.max_von_mises_mpa * 0.98,
+        tet10_fem.max_von_mises_mpa * 1.02,
+        1.2,
+        "MPa",
+    );
+    c_fem
+        .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:VDI2635-FEM-CERT-2026-009"))
+        .expect("sign FEM strain-gauge cert with DAkkS lab");
+    graph
+        .record_calibrated_physical_validation(NODE_STRUCTURAL_FEM, "DAKKS-04", c_fem, true)
+        .expect("record DAkkS lab-signed physical FEM validation");
+    graph
+        .sign_certificate_hmac("QA-RELEASE-01", qa_key)
+        .expect("re-sign after conformal Tet10 FEM attach + DAkkS validation");
     let fem_pass = graph.evaluate_release_with_registries(&fem_pol, Some(qa_key), Some(&lab_reg));
     assert!(
         fem_pass.release_allowed,
-        "Graph with verified model-bound FEM + DAkkS lab signatures MUST pass: {:?}",
+        "Graph with verified conformal Tet10 FEM + DAkkS lab signatures MUST pass: {:?}",
         fem_pass.policy_report.violations
     );
 

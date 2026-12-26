@@ -9,7 +9,458 @@ use crate::fem_direct::{
 };
 use crate::fem_physics::{isotropic_d_matrix, tet4_b_matrix, tet4_vol_and_grads};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+/// Validates a `Tet4` element's signed Jacobian determinant
+/// `det(J) = (p1 - p0) . ((p2 - p0) x (p3 - p0))`, explicitly rejecting both
+/// degenerate/sliver elements and inverted elements (`det < 0`).
+fn tet4_vol_and_grads_strict(pts: [[f64; 3]; 4]) -> Result<(f64, [[f64; 3]; 4]), &'static str> {
+    let [p0, p1, p2, p3] = pts;
+    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+    let c00 = e2[1] * e3[2] - e2[2] * e3[1];
+    let c01 = e2[2] * e3[0] - e2[0] * e3[2];
+    let c02 = e2[0] * e3[1] - e2[1] * e3[0];
+    let det = e1[0] * c00 + e1[1] * c01 + e1[2] * c02;
+    if !det.is_finite() {
+        return Err("non-finite Tet4 Jacobian determinant");
+    }
+    let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
+        return Err("degenerate or sliver Tet4 element (near-zero volume)");
+    };
+    if det < 0.0 {
+        return Err("inverted Tet4 element (negative Jacobian/volume)");
+    }
+    Ok((vol, grads))
+}
+
+/// Exact closest point `q` on 3D triangle `(a, b, c)` to query point `p`,
+/// returning `(q, [w_a, w_b, w_c], dist_sq)` with `w_a + w_b + w_c == 1.0`, `w_k >= 0.0`.
+fn closest_point_on_triangle(
+    p: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+) -> ([f64; 3], [f64; 3], f64) {
+    let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        let d = sub(p, a);
+        return (a, [1.0, 0.0, 0.0], dot(d, d));
+    }
+
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        let d = sub(p, b);
+        return (b, [0.0, 1.0, 0.0], dot(d, d));
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-30);
+        let q = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+        let d = sub(p, q);
+        return (q, [1.0 - v, v, 0.0], dot(d, d));
+    }
+
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        let d = sub(p, c);
+        return (c, [0.0, 0.0, 1.0], dot(d, d));
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-30);
+        let q = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+        let d = sub(p, q);
+        return (q, [1.0 - w, 0.0, w], dot(d, d));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = ((d4 - d3) + (d5 - d6)).max(1e-30);
+        let w = (d4 - d3) / denom;
+        let q = [
+            b[0] + w * (c[0] - b[0]),
+            b[1] + w * (c[1] - b[1]),
+            b[2] + w * (c[2] - b[2]),
+        ];
+        let d = sub(p, q);
+        return (q, [0.0, 1.0 - w, w], dot(d, d));
+    }
+
+    let denom = (va + vb + vc).max(1e-30);
+    let v = vb / denom;
+    let w = vc / denom;
+    let u = (1.0 - v - w).max(0.0);
+    let q = [
+        u * a[0] + v * b[0] + w * c[0],
+        u * a[1] + v * b[1] + w * c[1],
+        u * a[2] + v * b[2] + w * c[2],
+    ];
+    let d = sub(p, q);
+    (q, [u, v, w], dot(d, d))
+}
+
+fn clean_barycentric_weights(mut w: [f64; 3]) -> [f64; 3] {
+    for wk in &mut w {
+        if *wk < 1e-12 {
+            *wk = 0.0;
+        }
+    }
+    let sum = w[0] + w[1] + w[2];
+    if sum > 1e-12 {
+        [w[0] / sum, w[1] / sum, w[2] / sum]
+    } else {
+        [1.0, 0.0, 0.0]
+    }
+}
+
+/// Node-to-surface (NTS) contact pair coupling slave node `slave_node` on Body B
+/// to the barycentric projection `(master_nodes, master_weights)` on an exterior triangle of Body A.
+/// Reduces identically to node-to-node when `master_weights == [1, 0, 0]`.
+#[derive(Clone, Copy)]
+struct NtsContactPair {
+    master_nodes: [usize; 3],
+    master_weights: [f64; 3],
+    slave_node: usize,
+    n_pair: [f64; 3],
+    g0: f64,
+}
+
+fn nts_pair_du(pair: &NtsContactPair, off_a: usize, off_b: usize, u: &[f64]) -> [f64; 3] {
+    let db = 3 * (off_b + pair.slave_node);
+    let mut du = [u[db], u[db + 1], u[db + 2]];
+    for k in 0..3 {
+        let w = pair.master_weights[k];
+        if w > 0.0 {
+            let da = 3 * (off_a + pair.master_nodes[k]);
+            du[0] -= w * u[da];
+            du[1] -= w * u[da + 1];
+            du[2] -= w * u[da + 2];
+        }
+    }
+    du
+}
+
+fn push_nts_pair_block(
+    triplets: &mut Vec<(usize, usize, f64)>,
+    fixed_dof_set: &HashSet<usize>,
+    pair: &NtsContactPair,
+    off_a: usize,
+    off_b: usize,
+    c_blk: &[[f64; 3]; 3],
+) {
+    let mut bases = [0usize; 4];
+    let mut coeffs = [0.0_f64; 4];
+    bases[0] = 3 * (off_b + pair.slave_node);
+    coeffs[0] = 1.0;
+    let mut count = 1usize;
+    for k in 0..3 {
+        let w = pair.master_weights[k];
+        if w > 0.0 {
+            bases[count] = 3 * (off_a + pair.master_nodes[k]);
+            coeffs[count] = -w;
+            count += 1;
+        }
+    }
+    for m in 0..count {
+        for n in m..count {
+            let scale = coeffs[m] * coeffs[n];
+            let bm = bases[m];
+            let bn = bases[n];
+            for (r, row) in c_blk.iter().enumerate() {
+                let c_start = if m == n { r } else { 0 };
+                for (c, &v) in row.iter().enumerate().skip(c_start) {
+                    let val = scale * v;
+                    if val.abs() < 1e-18 {
+                        continue;
+                    }
+                    let di = bm + r;
+                    let dj = bn + c;
+                    if !fixed_dof_set.contains(&di) && !fixed_dof_set.contains(&dj) {
+                        let (lo, hi) = if di <= dj { (di, dj) } else { (dj, di) };
+                        triplets.push((lo, hi, val));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scatter_nts_gap_rhs(
+    rhs: &mut [f64],
+    fixed_dof_set: &HashSet<usize>,
+    pair: &NtsContactPair,
+    off_a: usize,
+    off_b: usize,
+    k_pen: f64,
+) {
+    let db_base = 3 * (off_b + pair.slave_node);
+    for (axis, &nc_a) in pair.n_pair.iter().enumerate() {
+        let f_gap = k_pen * pair.g0 * nc_a;
+        let db = db_base + axis;
+        if !fixed_dof_set.contains(&db) {
+            rhs[db] -= f_gap;
+        }
+        for k in 0..3 {
+            let w = pair.master_weights[k];
+            if w > 0.0 {
+                let da = 3 * (off_a + pair.master_nodes[k]) + axis;
+                if !fixed_dof_set.contains(&da) {
+                    rhs[da] += w * f_gap;
+                }
+            }
+        }
+    }
+}
+
+fn orthonormal_tangent_basis(nc: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let up = if nc[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t1 = [
+        up[1] * nc[2] - up[2] * nc[1],
+        up[2] * nc[0] - up[0] * nc[2],
+        up[0] * nc[1] - up[1] * nc[0],
+    ];
+    let t1l = (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2])
+        .sqrt()
+        .max(1e-12);
+    let t1 = [t1[0] / t1l, t1[1] / t1l, t1[2] / t1l];
+    let t2 = [
+        nc[1] * t1[2] - nc[2] * t1[1],
+        nc[2] * t1[0] - nc[0] * t1[2],
+        nc[0] * t1[1] - nc[1] * t1[0],
+    ];
+    (t1, t2)
+}
+
+/// Computes consistent area-lumped nodal weights `(node_idx, weight)` on the outer bearing/clamping
+/// face of `body` facing `outward_dir` (opposite the mating contact interface) so bolt pretension
+/// compresses the full flange bulk in static equilibrium instead of short-circuiting across
+/// zero-thickness interface penalty springs. Sum of returned weights equals `1.0`.
+#[allow(clippy::too_many_arguments)]
+fn select_outer_bearing_face_weights(
+    body: &ContactBodyMesh,
+    surf: &BodyExteriorSurface,
+    contact_nodes: &HashSet<usize>,
+    outward_dir: [f64; 3],
+    iface_point: [f64; 3],
+    t1: [f64; 3],
+    t2: [f64; 3],
+    uv_bounds: (f64, f64, f64, f64),
+) -> Vec<(usize, f64)> {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    for p in &body.nodes_mm {
+        let s = dot(*p, outward_dir);
+        s_min = s_min.min(s);
+        s_max = s_max.max(s);
+    }
+    let thick = (s_max - s_min).max(1e-3);
+    let iface_s = dot(iface_point, outward_dir);
+    let plane_tol = (0.05 * thick).max(1e-2);
+    let (u_min, u_max, v_min, v_max) = uv_bounds;
+
+    let collect_from_tris = |require_uv_footprint: bool| -> Vec<(usize, f64)> {
+        let mut cands: Vec<(&ExteriorTri, f64)> = Vec::new();
+        let mut best_s = f64::NEG_INFINITY;
+        for tri in &surf.triangles {
+            if dot(tri.normal, outward_dir) <= 0.5 {
+                continue;
+            }
+            if tri.verts.iter().any(|vid| contact_nodes.contains(vid)) {
+                continue;
+            }
+            let p0 = body.nodes_mm[tri.verts[0]];
+            let p1 = body.nodes_mm[tri.verts[1]];
+            let p2 = body.nodes_mm[tri.verts[2]];
+            let c = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            let s = dot(c, outward_dir);
+            if s <= iface_s + 0.05 * thick {
+                continue;
+            }
+            if require_uv_footprint {
+                let u = dot(c, t1);
+                let v = dot(c, t2);
+                if u < u_min || u > u_max || v < v_min || v > v_max {
+                    continue;
+                }
+            }
+            best_s = best_s.max(s);
+            cands.push((tri, s));
+        }
+        if !best_s.is_finite() {
+            return Vec::new();
+        }
+        let mut weight_map: BTreeMap<usize, f64> = BTreeMap::new();
+        for (tri, s) in cands {
+            if s >= best_s - plane_tol {
+                let w = tri.area / 3.0;
+                for &vid in &tri.verts {
+                    *weight_map.entry(vid).or_insert(0.0) += w;
+                }
+            }
+        }
+        let total_w: f64 = weight_map.values().sum();
+        if total_w > 1e-12 {
+            weight_map
+                .into_iter()
+                .map(|(nid, w)| (nid, w / total_w))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+
+    let pass1 = collect_from_tris(true);
+    if !pass1.is_empty() {
+        return pass1;
+    }
+    let pass2 = collect_from_tris(false);
+    if !pass2.is_empty() {
+        return pass2;
+    }
+
+    // Fallback for pointed/curved outer geometry without flat triangles along outward_dir
+    let mut best_s = f64::NEG_INFINITY;
+    for (nid, p) in body.nodes_mm.iter().enumerate() {
+        if !contact_nodes.contains(&nid) {
+            best_s = best_s.max(dot(*p, outward_dir));
+        }
+    }
+    if !best_s.is_finite() {
+        return Vec::new();
+    }
+    let nodes: Vec<usize> = body
+        .nodes_mm
+        .iter()
+        .enumerate()
+        .filter(|(nid, p)| {
+            !contact_nodes.contains(nid) && dot(**p, outward_dir) >= best_s - plane_tol
+        })
+        .map(|(nid, _)| nid)
+        .collect();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let w = 1.0 / (nodes.len() as f64);
+    nodes.into_iter().map(|nid| (nid, w)).collect()
+}
+
+/// Applies self-equilibrating bolt pretension (`pretension_n` in N) across the outer bearing/clamping
+/// faces of `body_a` (`+nc`) and `body_b` (`-nc`) so the bulk of both flanges develops realistic
+/// axial compressive stress (`sigma_nn ≈ -F_bolt / A_flange`) rather than canceling across penalty springs.
+#[allow(clippy::too_many_arguments)]
+fn apply_outer_face_bolt_pretension(
+    f_vec: &mut [f64],
+    fixed_dof_set: &HashSet<usize>,
+    body_a: &ContactBodyMesh,
+    surf_a: &BodyExteriorSurface,
+    off_a: usize,
+    body_b: &ContactBodyMesh,
+    surf_b: &BodyExteriorSurface,
+    off_b: usize,
+    contact_nodes_a: &HashSet<usize>,
+    contact_nodes_b: &HashSet<usize>,
+    contact_points: &[[f64; 3]],
+    nc: [f64; 3],
+    pretension_n: f64,
+) -> Result<(), String> {
+    if !pretension_n.is_finite() || pretension_n <= 0.0 {
+        return Ok(());
+    }
+    let (t1, t2) = orthonormal_tangent_basis(nc);
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut iface_pt = [0.0_f64; 3];
+    for p in contact_points {
+        let u = dot(*p, t1);
+        let v = dot(*p, t2);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+        iface_pt[0] += p[0];
+        iface_pt[1] += p[1];
+        iface_pt[2] += p[2];
+    }
+    let inv_cnt = 1.0 / (contact_points.len().max(1) as f64);
+    iface_pt[0] *= inv_cnt;
+    iface_pt[1] *= inv_cnt;
+    iface_pt[2] *= inv_cnt;
+    let pad_u = ((u_max - u_min) * 0.05).max(1e-2);
+    let pad_v = ((v_max - v_min) * 0.05).max(1e-2);
+    let uv_bounds = (u_min - pad_u, u_max + pad_u, v_min - pad_v, v_max + pad_v);
+
+    let weights_b = select_outer_bearing_face_weights(
+        body_b,
+        surf_b,
+        contact_nodes_b,
+        nc,
+        iface_pt,
+        t1,
+        t2,
+        uv_bounds,
+    );
+    let neg_nc = [-nc[0], -nc[1], -nc[2]];
+    let weights_a = select_outer_bearing_face_weights(
+        body_a,
+        surf_a,
+        contact_nodes_a,
+        neg_nc,
+        iface_pt,
+        t1,
+        t2,
+        uv_bounds,
+    );
+    if weights_a.is_empty() || weights_b.is_empty() {
+        return Err(format!(
+            "Unable to locate outer bearing/clamping faces for bolt pretension between '{}' and '{}'",
+            body_a.name, body_b.name
+        ));
+    }
+    for (nid, w) in weights_b {
+        for (axis, &nc_a) in nc.iter().enumerate() {
+            let db = 3 * (off_b + nid) + axis;
+            if !fixed_dof_set.contains(&db) {
+                f_vec[db] -= pretension_n * w * nc_a;
+            }
+        }
+    }
+    for (nid, w) in weights_a {
+        for (axis, &nc_a) in nc.iter().enumerate() {
+            let da = 3 * (off_a + nid) + axis;
+            if !fixed_dof_set.contains(&da) {
+                f_vec[da] += pretension_n * w * nc_a;
+            }
+        }
+    }
+    Ok(())
+}
 
 // ============================================================================
 // 4. NONLINEAR ELASTOPLASTIC FEM (J2 VON MISES RADIAL-RETURN + NEWTON-RAPHSON)
@@ -662,41 +1113,65 @@ pub fn solve_multibody_contact_fem(
         input.contact_normal_a_to_b[1] / n_len,
         input.contact_normal_a_to_b[2] / n_len,
     ];
-    let tol = input.contact_tolerance_mm.max(1e-3);
+    let tol = input.contact_tolerance_mm;
     let tol_sq = tol * tol;
 
-    // 1. Discover closest EXTERIOR surface-node contact pairs within `contact_tolerance_mm`
-    //    (excludes interior volume nodes so bulk nodes never create phantom internal press-fit springs).
+    // 1. Discover closest EXTERIOR node-to-surface (NTS) contact pairs strictly within `contact_tolerance_mm`
+    //    (honors exact tolerance without air-gap inflation while pairing non-conforming touching faces cleanly).
     let surf_a = extract_body_exterior_surface(&input.body_a);
     let surf_b = extract_body_exterior_surface(&input.body_b);
-    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    let mut pairs: Vec<NtsContactPair> = Vec::new();
     for (ib, pb) in input.body_b.nodes_mm.iter().enumerate() {
         if !surf_b.is_surface[ib] {
             continue;
         }
+        // Only pair exterior nodes on Body B that actually belong to a facet facing Body A (-nc)
+        let opposes_nc = surf_b.incident_facets[ib]
+            .iter()
+            .any(|&(nfb, _)| nfb[0] * nc[0] + nfb[1] * nc[1] + nfb[2] * nc[2] < -0.35);
+        if !opposes_nc {
+            continue;
+        }
         let mut best_d2 = tol_sq;
-        let mut best_ia: Option<usize> = None;
-        for (ia, pa) in input.body_a.nodes_mm.iter().enumerate() {
-            if !surf_a.is_surface[ia] {
+        let mut best_hit: Option<([usize; 3], [f64; 3], [f64; 3])> = None;
+        for tri in &surf_a.triangles {
+            if tri.normal[0] * nc[0] + tri.normal[1] * nc[1] + tri.normal[2] * nc[2] <= 0.35 {
                 continue;
             }
-            let d2 = (pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2);
+            if pb[0] < tri.bmin[0] - tol
+                || pb[0] > tri.bmax[0] + tol
+                || pb[1] < tri.bmin[1] - tol
+                || pb[1] > tri.bmax[1] + tol
+                || pb[2] < tri.bmin[2] - tol
+                || pb[2] > tri.bmax[2] + tol
+            {
+                continue;
+            }
+            let pa0 = input.body_a.nodes_mm[tri.verts[0]];
+            let pa1 = input.body_a.nodes_mm[tri.verts[1]];
+            let pa2 = input.body_a.nodes_mm[tri.verts[2]];
+            let (q, w, d2) = closest_point_on_triangle(*pb, pa0, pa1, pa2);
             if d2 <= best_d2 {
                 best_d2 = d2;
-                best_ia = Some(ia);
+                best_hit = Some((tri.verts, w, q));
             }
         }
-        if let Some(ia) = best_ia {
-            let pa = input.body_a.nodes_mm[ia];
-            let raw_g0 =
-                (pb[0] - pa[0]) * nc[0] + (pb[1] - pa[1]) * nc[1] + (pb[2] - pa[2]) * nc[2];
+        if let Some((verts, raw_w, q)) = best_hit {
+            let weights = clean_barycentric_weights(raw_w);
+            let raw_g0 = (pb[0] - q[0]) * nc[0] + (pb[1] - q[1]) * nc[1] + (pb[2] - q[2]) * nc[2];
             let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
-            pairs.push((ia, ib, g0));
+            pairs.push(NtsContactPair {
+                master_nodes: verts,
+                master_weights: weights,
+                slave_node: ib,
+                n_pair: nc,
+                g0,
+            });
         }
     }
     if pairs.is_empty() {
         return Err(format!(
-            "No mating contact node pairs found within {:.3} mm tolerance",
+            "No mating contact node pairs found within {:.4} mm tolerance",
             tol
         ));
     }
@@ -772,9 +1247,12 @@ pub fn solve_multibody_contact_fem(
                 body.nodes_mm[tet[2]],
                 body.nodes_mm[tet[3]],
             ];
-            let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-                continue;
-            };
+            let (vol, grads) = tet4_vol_and_grads_strict(pts).map_err(|reason| {
+                format!(
+                    "Invalid Tet4 element {:?} on body '{}' in multi-body contact FEM: {reason}",
+                    tet, body.name
+                )
+            })?;
             let b = tet4_b_matrix(&grads);
             let mut db = [[0.0_f64; 12]; 6];
             for i in 0..6 {
@@ -852,20 +1330,33 @@ pub fn solve_multibody_contact_fem(
         }
     }
     if input.bolt_pretension_n.is_finite() && input.bolt_pretension_n > 0.0 {
-        let f_per = input.bolt_pretension_n / (pairs.len() as f64);
-        for &(ia, ib, _) in &pairs {
-            for (axis, &nc_a) in nc.iter().enumerate() {
-                let da = 3 * ia + axis;
-                let db = 3 * (na + ib) + axis;
-                // Pull Body B toward Body A (-nc) and pull Body A toward Body B (+nc)
-                if !fixed_dof_set.contains(&db) {
-                    f_vec[db] -= f_per * nc_a;
-                }
-                if !fixed_dof_set.contains(&da) {
-                    f_vec[da] += f_per * nc_a;
+        let mut contact_nodes_a: HashSet<usize> = HashSet::new();
+        let mut contact_nodes_b: HashSet<usize> = HashSet::new();
+        let mut contact_points: Vec<[f64; 3]> = Vec::with_capacity(pairs.len());
+        for pair in &pairs {
+            contact_nodes_b.insert(pair.slave_node);
+            contact_points.push(input.body_b.nodes_mm[pair.slave_node]);
+            for k in 0..3 {
+                if pair.master_weights[k] > 0.0 {
+                    contact_nodes_a.insert(pair.master_nodes[k]);
                 }
             }
         }
+        apply_outer_face_bolt_pretension(
+            &mut f_vec,
+            &fixed_dof_set,
+            &input.body_a,
+            &surf_a,
+            0,
+            &input.body_b,
+            &surf_b,
+            na,
+            &contact_nodes_a,
+            &contact_nodes_b,
+            &contact_points,
+            nc,
+            input.bolt_pretension_n,
+        )?;
     }
 
     // Penalty contact stiffness scaled cleanly relative to elastic diagonal stiffness (avoids ill-conditioning)
@@ -874,7 +1365,7 @@ pub fn solve_multibody_contact_fem(
     let is_bonded = matches!(input.contact_mode, ContactMode::Bonded);
     let mut active: Vec<bool> = pairs
         .iter()
-        .map(|&(_, _, g0)| is_bonded || g0 <= 1e-9)
+        .map(|pair| is_bonded || pair.g0 <= 1e-9)
         .collect();
     let mut kt_pair = vec![
         match input.contact_mode {
@@ -905,9 +1396,7 @@ pub fn solve_multibody_contact_fem(
         as_iters += 1;
         let mut triplets = base_triplets.clone();
         let mut rhs = f_vec.clone();
-        for (pi, &(ia, ib, g0)) in pairs.iter().enumerate() {
-            let da_base = 3 * ia;
-            let db_base = 3 * (na + ib);
+        for (pi, pair) in pairs.iter().enumerate() {
             let kn = if active[pi] { k_pen } else { k_stab };
             let kt = match input.contact_mode {
                 ContactMode::Bonded => k_pen,
@@ -929,38 +1418,9 @@ pub fn solve_multibody_contact_fem(
                     kc[r][c] = kn * nn + kt * (delta - nn);
                 }
             }
-            for (r, kc_row) in kc.iter().enumerate() {
-                for (c, &v) in kc_row.iter().enumerate() {
-                    if v.abs() < 1e-18 {
-                        continue;
-                    }
-                    let ra = da_base + r;
-                    let ca = da_base + c;
-                    let rb = db_base + r;
-                    let cb = db_base + c;
-                    if !fixed_dof_set.contains(&ra) && !fixed_dof_set.contains(&ca) && ra <= ca {
-                        triplets.push((ra, ca, v));
-                    }
-                    if !fixed_dof_set.contains(&rb) && !fixed_dof_set.contains(&cb) && rb <= cb {
-                        triplets.push((rb, cb, v));
-                    }
-                    if !fixed_dof_set.contains(&ra) && !fixed_dof_set.contains(&cb) {
-                        triplets.push((ra, cb, -v));
-                    }
-                }
-            }
-            if !is_bonded && active[pi] && g0.abs() > 0.0 {
-                for (axis, &nc_a) in nc.iter().enumerate() {
-                    let f_gap = k_pen * g0 * nc_a;
-                    let da = da_base + axis;
-                    let db = db_base + axis;
-                    if !fixed_dof_set.contains(&db) {
-                        rhs[db] -= f_gap;
-                    }
-                    if !fixed_dof_set.contains(&da) {
-                        rhs[da] += f_gap;
-                    }
-                }
+            push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &kc);
+            if !is_bonded && active[pi] && pair.g0.abs() > 0.0 {
+                scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, 0, na, k_pen);
             }
         }
 
@@ -983,14 +1443,10 @@ pub fn solve_multibody_contact_fem(
             ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
             _ => 0.0,
         };
-        for (pi, &(ia, ib, g0)) in pairs.iter().enumerate() {
-            let du = [
-                u_vec[3 * (na + ib)] - u_vec[3 * ia],
-                u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1],
-                u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2],
-            ];
+        for (pi, pair) in pairs.iter().enumerate() {
+            let du = nts_pair_du(pair, 0, na, &u_vec);
             let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-            let g = g0 + du_n;
+            let g = pair.g0 + du_n;
             // Strict compression-only Signorini condition: no artificial tension adhesion (g < 0)
             let should_be_active = g < 0.0;
             if should_be_active != active[pi] {
@@ -1049,19 +1505,15 @@ pub fn solve_multibody_contact_fem(
         }
     }
 
-    // 4. Compute transmitted compressive normal & tangential contact forces, pressure, max disp & stress
+    // 4. Compute transmitted compressive normal & true 3D vector resultant shear force ||sum(f_t,i)||
     let mut transmitted_normal_force_n = 0.0_f64;
-    let mut transmitted_tangential_force_n = 0.0_f64;
+    let mut ft_vec_sum = [0.0_f64; 3];
     let mut active_pairs = 0usize;
     let mut sliding_pairs = 0usize;
-    for (pi, &(ia, ib, g0)) in pairs.iter().enumerate() {
-        let du = [
-            u_vec[3 * (na + ib)] - u_vec[3 * ia],
-            u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1],
-            u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2],
-        ];
+    for (pi, pair) in pairs.iter().enumerate() {
+        let du = nts_pair_du(pair, 0, na, &u_vec);
         let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-        let g = if is_bonded { du_n } else { g0 + du_n };
+        let g = if is_bonded { du_n } else { pair.g0 + du_n };
         if active[pi] {
             active_pairs += 1;
             let fn_comp = (-k_pen * g).max(0.0);
@@ -1071,18 +1523,23 @@ pub fn solve_multibody_contact_fem(
                 du[1] - du_n * nc[1],
                 du[2] - du_n * nc[2],
             ];
-            let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
             let kt_eff = match input.contact_mode {
                 ContactMode::Bonded => k_pen,
                 ContactMode::FrictionlessCompressionOnly => 0.0,
                 ContactMode::FrictionalCompressionOnly { .. } => kt_pair[pi],
             };
-            transmitted_tangential_force_n += kt_eff * ut_mag;
+            for axis in 0..3 {
+                ft_vec_sum[axis] += kt_eff * ut[axis];
+            }
             if sliding[pi] {
                 sliding_pairs += 1;
             }
         }
     }
+    let transmitted_tangential_force_n = (ft_vec_sum[0] * ft_vec_sum[0]
+        + ft_vec_sum[1] * ft_vec_sum[1]
+        + ft_vec_sum[2] * ft_vec_sum[2])
+        .sqrt();
 
     let area_est = if input.contact_area_mm2 > 1e-6 {
         input.contact_area_mm2
@@ -1092,27 +1549,9 @@ pub fn solve_multibody_contact_fem(
         let mut umax = f64::NEG_INFINITY;
         let mut vmin = f64::INFINITY;
         let mut vmax = f64::NEG_INFINITY;
-        let up = if nc[1].abs() < 0.9 {
-            [0.0, 1.0, 0.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        let t1 = [
-            up[1] * nc[2] - up[2] * nc[1],
-            up[2] * nc[0] - up[0] * nc[2],
-            up[0] * nc[1] - up[1] * nc[0],
-        ];
-        let t1l = (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2])
-            .sqrt()
-            .max(1e-9);
-        let t1 = [t1[0] / t1l, t1[1] / t1l, t1[2] / t1l];
-        let t2 = [
-            nc[1] * t1[2] - nc[2] * t1[1],
-            nc[2] * t1[0] - nc[0] * t1[2],
-            nc[0] * t1[1] - nc[1] * t1[0],
-        ];
-        for &(ia, _, _) in &pairs {
-            let p = input.body_a.nodes_mm[ia];
+        let (t1, t2) = orthonormal_tangent_basis(nc);
+        for pair in &pairs {
+            let p = input.body_b.nodes_mm[pair.slave_node];
             let u = p[0] * t1[0] + p[1] * t1[1] + p[2] * t1[2];
             let v = p[0] * t2[0] + p[1] * t2[1] + p[2] * t2[2];
             umin = umin.min(u);
@@ -1233,10 +1672,30 @@ pub struct NBodyContactResult {
     pub dof_count: usize,
 }
 
+/// Explicit per-interface bolt pretension specification targeting one specific mating pair
+/// `(body_a_index, body_b_index)` in an N-body assembly contact solve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InterfaceBoltPretension {
+    pub body_a_index: usize,
+    pub body_b_index: usize,
+    pub pretension_n: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ExteriorTri {
+    verts: [usize; 3],
+    normal: [f64; 3],
+    area: f64,
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+}
+
 struct BodyExteriorSurface {
     is_surface: Vec<bool>,
     /// Per-node incident exterior boundary triangle `(unit_outward_normal, area_mm2)`.
     incident_facets: Vec<Vec<([f64; 3], f64)>>,
+    /// All outward-oriented exterior boundary triangles.
+    triangles: Vec<ExteriorTri>,
 }
 
 fn extract_body_exterior_surface(body: &ContactBodyMesh) -> BodyExteriorSurface {
@@ -1266,6 +1725,7 @@ fn extract_body_exterior_surface(body: &ContactBodyMesh) -> BodyExteriorSurface 
     }
     let mut is_surface = vec![false; n_nodes];
     let mut incident_facets: Vec<Vec<([f64; 3], f64)>> = vec![Vec::new(); n_nodes];
+    let mut triangles: Vec<ExteriorTri> = Vec::new();
     for (_key, (tri, opp, count)) in face_counts {
         if count != 1 {
             continue; // strictly exclude shared interior faces!
@@ -1293,6 +1753,23 @@ fn extract_body_exterior_surface(body: &ContactBodyMesh) -> BodyExteriorSurface 
         }
         let unit_nf = [nf[0] / len, nf[1] / len, nf[2] / len];
         let area = 0.5 * len;
+        let bmin = [
+            p0[0].min(p1[0]).min(p2[0]),
+            p0[1].min(p1[1]).min(p2[1]),
+            p0[2].min(p1[2]).min(p2[2]),
+        ];
+        let bmax = [
+            p0[0].max(p1[0]).max(p2[0]),
+            p0[1].max(p1[1]).max(p2[1]),
+            p0[2].max(p1[2]).max(p2[2]),
+        ];
+        triangles.push(ExteriorTri {
+            verts: tri,
+            normal: unit_nf,
+            area,
+            bmin,
+            bmax,
+        });
         for &vid in &tri {
             is_surface[vid] = true;
             incident_facets[vid].push((unit_nf, area));
@@ -1301,78 +1778,96 @@ fn extract_body_exterior_surface(body: &ContactBodyMesh) -> BodyExteriorSurface 
     BodyExteriorSurface {
         is_surface,
         incident_facets,
+        triangles,
     }
 }
 
-type OpposingNormalPair = ([f64; 3], [f64; 3], [f64; 3], f64);
-type BestOpposingCandidate = (usize, [f64; 3], [f64; 3], [f64; 3], f64);
-
-/// Computes the opposing surface normal pair `(n_pair, na, nb, curvature_spread)` between exterior
-/// boundary node `ni` (on `bi`) and `nj` (on `bj`), filtering out non-opposing side/back faces.
-fn compute_opposing_pair_normal(
-    facets_i: &[([f64; 3], f64)],
-    facets_j: &[([f64; 3], f64)],
-) -> Option<OpposingNormalPair> {
-    if facets_i.is_empty() || facets_j.is_empty() {
+fn avg_unit_normal_and_spread(list: &[([f64; 3], f64)]) -> Option<([f64; 3], f64)> {
+    let mut s = [0.0_f64; 3];
+    for &(n, w) in list {
+        s[0] += n[0] * w;
+        s[1] += n[1] * w;
+        s[2] += n[2] * w;
+    }
+    let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+    if !l.is_finite() || l <= 1e-12 {
         return None;
     }
-    let mut opp_i: Vec<([f64; 3], f64)> = Vec::new();
-    for &(nfa, area_a) in facets_i {
-        let opposes = facets_j
-            .iter()
-            .any(|&(nfb, _)| nfa[0] * nfb[0] + nfa[1] * nfb[1] + nfa[2] * nfb[2] < -0.35);
-        if opposes {
-            opp_i.push((nfa, area_a));
-        }
+    let u = [s[0] / l, s[1] / l, s[2] / l];
+    let mut max_spread = 0.0_f64;
+    for &(n, _) in list {
+        let dot = (n[0] * u[0] + n[1] * u[1] + n[2] * u[2]).clamp(-1.0, 1.0);
+        max_spread = max_spread.max((2.0 * (1.0 - dot)).max(0.0).sqrt());
     }
-    if opp_i.is_empty() {
+    Some((u, max_spread))
+}
+
+type NtsOpposingNormal = ([f64; 3], [[f64; 3]; 3], [f64; 3], f64);
+type BestNtsCandidate = ([usize; 3], [f64; 3], [f64; 3], [[f64; 3]; 3], [f64; 3], f64);
+
+/// Computes the opposing surface normal and curvature spread between master exterior triangle `tri`
+/// (with barycentric weights `weights`) on body `bi` and exterior node `nj` on body `bj`.
+fn compute_nts_opposing_normal(
+    tri: &ExteriorTri,
+    weights: [f64; 3],
+    surf_i: &BodyExteriorSurface,
+    facets_j: &[([f64; 3], f64)],
+) -> Option<NtsOpposingNormal> {
+    if facets_j.is_empty() {
         return None;
     }
     let mut opp_j: Vec<([f64; 3], f64)> = Vec::new();
     for &(nfb, area_b) in facets_j {
-        let opposes = opp_i
-            .iter()
-            .any(|&(nfa, _)| nfa[0] * nfb[0] + nfa[1] * nfb[1] + nfa[2] * nfb[2] < -0.35);
-        if opposes {
+        if tri.normal[0] * nfb[0] + tri.normal[1] * nfb[1] + tri.normal[2] * nfb[2] < -0.35 {
             opp_j.push((nfb, area_b));
         }
     }
     if opp_j.is_empty() {
         return None;
     }
+    let (nb, spread_j) = avg_unit_normal_and_spread(&opp_j)?;
 
-    let avg_unit = |list: &[([f64; 3], f64)]| -> Option<([f64; 3], f64)> {
-        let mut s = [0.0_f64; 3];
-        for &(n, w) in list {
-            s[0] += n[0] * w;
-            s[1] += n[1] * w;
-            s[2] += n[2] * w;
+    let mut na_verts = [tri.normal; 3];
+    let mut na_interp = [0.0_f64; 3];
+    let mut spread_i = 0.0_f64;
+    for k in 0..3 {
+        let w = weights[k];
+        if w <= 0.0 {
+            continue;
         }
-        let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
-        if !l.is_finite() || l <= 1e-12 {
-            return None;
-        }
-        let u = [s[0] / l, s[1] / l, s[2] / l];
-        let mut max_spread = 0.0_f64;
-        for &(n, _) in list {
-            let dot = (n[0] * u[0] + n[1] * u[1] + n[2] * u[2]).clamp(-1.0, 1.0);
-            max_spread = max_spread.max((2.0 * (1.0 - dot)).max(0.0).sqrt());
-        }
-        Some((u, max_spread))
-    };
-
-    let (na, spread_i) = avg_unit(&opp_i)?;
-    let (nb, spread_j) = avg_unit(&opp_j)?;
-    if na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] > -0.25 {
+        let opp_k: Vec<([f64; 3], f64)> = surf_i.incident_facets[tri.verts[k]]
+            .iter()
+            .copied()
+            .filter(|&(nfa, _)| nfa[0] * nb[0] + nfa[1] * nb[1] + nfa[2] * nb[2] < -0.35)
+            .collect();
+        let (na_k, sp_k) = if !opp_k.is_empty() {
+            avg_unit_normal_and_spread(&opp_k).unwrap_or((tri.normal, 0.0))
+        } else {
+            (tri.normal, 0.0)
+        };
+        na_verts[k] = na_k;
+        na_interp[0] += w * na_k[0];
+        na_interp[1] += w * na_k[1];
+        na_interp[2] += w * na_k[2];
+        spread_i = spread_i.max(sp_k);
+    }
+    let nl =
+        (na_interp[0] * na_interp[0] + na_interp[1] * na_interp[1] + na_interp[2] * na_interp[2])
+            .sqrt();
+    if !nl.is_finite() || nl <= 1e-12 {
         return None;
     }
-    let diff = [na[0] - nb[0], na[1] - nb[1], na[2] - nb[2]];
+    let na_q = [na_interp[0] / nl, na_interp[1] / nl, na_interp[2] / nl];
+    if na_q[0] * nb[0] + na_q[1] * nb[1] + na_q[2] * nb[2] > -0.25 {
+        return None;
+    }
+    let diff = [na_q[0] - nb[0], na_q[1] - nb[1], na_q[2] - nb[2]];
     let dl = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
     if !dl.is_finite() || dl <= 1e-9 {
         return None;
     }
     let n_pair = [diff[0] / dl, diff[1] / dl, diff[2] / dl];
-    Some((n_pair, na, nb, spread_i + spread_j))
+    Some((n_pair, na_verts, nb, spread_i + spread_j))
 }
 
 fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -1393,7 +1888,31 @@ fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) 
 /// Automatically discovers all mating contact interfaces across `N >= 2` bodies and solves the
 /// coupled global Sparse $LDL^T$ contact system (`Bonded`, `FrictionlessCompressionOnly`, or
 /// Coulomb `FrictionalCompressionOnly`).
+///
+/// When `input.bolt_pretension_n > 0`, pretension is bound ONLY to the unambiguous bolted
+/// interface (single interface, direct `{fixed_body_index, loaded_body_index}` interface, or
+/// unique collinear stack path between `fixed_body_index` and `loaded_body_index`) and applied
+/// across outer bearing faces — NEVER blindly applied to unrelated interfaces.
 pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContactResult, String> {
+    solve_nbody_contact_fem_impl(input, None)
+}
+
+/// Solves N-body assembly contact FEM with explicit per-interface bolt pretension targets.
+///
+/// Each [`InterfaceBoltPretension`] is bound strictly to its configured `(body_a_index, body_b_index)`
+/// interface and applied across outer bearing/clamping faces; `input.bolt_pretension_n` is ignored
+/// in favor of the explicit `interface_pretensions` list.
+pub fn solve_nbody_contact_fem_with_pretensions(
+    input: &NBodyContactInput,
+    interface_pretensions: &[InterfaceBoltPretension],
+) -> Result<NBodyContactResult, String> {
+    solve_nbody_contact_fem_impl(input, Some(interface_pretensions))
+}
+
+fn solve_nbody_contact_fem_impl(
+    input: &NBodyContactInput,
+    explicit_pretensions: Option<&[InterfaceBoltPretension]>,
+) -> Result<NBodyContactResult, String> {
     let n_bodies = input.bodies.len();
     if n_bodies < 2 {
         return Err("N-body assembly contact FEM requires at least 2 bodies".into());
@@ -1445,22 +1964,14 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         body_surfaces.push(extract_body_exterior_surface(b));
     }
 
-    let tol = input.contact_tolerance_mm.max(1e-3);
+    let tol = input.contact_tolerance_mm;
     let tol_sq = tol * tol;
-
-    #[derive(Clone, Copy)]
-    struct ContactNodePair {
-        ni: usize,
-        nj: usize,
-        n_pair: [f64; 3],
-        g0: f64,
-    }
 
     struct DiscoveredInterface {
         bi: usize,
         bj: usize,
         normal: [f64; 3],
-        pairs: Vec<ContactNodePair>,
+        pairs: Vec<NtsContactPair>,
     }
 
     let mut interfaces_raw: Vec<DiscoveredInterface> = Vec::new();
@@ -1479,7 +1990,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             }
             let surf_i = &body_surfaces[bi];
             let surf_j = &body_surfaces[bj];
-            let mut pairs: Vec<ContactNodePair> = Vec::new();
+            let mut pairs: Vec<NtsContactPair> = Vec::new();
             let mut sum_n = [0.0_f64; 3];
 
             for (nj, pj) in input.bodies[bj].nodes_mm.iter().enumerate() {
@@ -1487,45 +1998,77 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                     continue;
                 }
                 let mut best_d2 = tol_sq;
-                let mut best_cand: Option<BestOpposingCandidate> = None;
-                for (ni, pi) in input.bodies[bi].nodes_mm.iter().enumerate() {
-                    if !surf_i.is_surface[ni] {
+                let mut best_cand: Option<BestNtsCandidate> = None;
+                for tri in &surf_i.triangles {
+                    if pj[0] < tri.bmin[0] - tol
+                        || pj[0] > tri.bmax[0] + tol
+                        || pj[1] < tri.bmin[1] - tol
+                        || pj[1] > tri.bmax[1] + tol
+                        || pj[2] < tri.bmin[2] - tol
+                        || pj[2] > tri.bmax[2] + tol
+                    {
                         continue;
                     }
-                    let d2 =
-                        (pj[0] - pi[0]).powi(2) + (pj[1] - pi[1]).powi(2) + (pj[2] - pi[2]).powi(2);
+                    let pi0 = input.bodies[bi].nodes_mm[tri.verts[0]];
+                    let pi1 = input.bodies[bi].nodes_mm[tri.verts[1]];
+                    let pi2 = input.bodies[bi].nodes_mm[tri.verts[2]];
+                    let (_q, raw_w, d2) = closest_point_on_triangle(*pj, pi0, pi1, pi2);
                     if d2 <= best_d2 {
-                        if let Some((n_pair, na, nb, spread)) = compute_opposing_pair_normal(
-                            &surf_i.incident_facets[ni],
+                        let weights = clean_barycentric_weights(raw_w);
+                        if let Some((n_pair, na_verts, nb, spread)) = compute_nts_opposing_normal(
+                            tri,
+                            weights,
+                            surf_i,
                             &surf_j.incident_facets[nj],
                         ) {
                             best_d2 = d2;
-                            best_cand = Some((ni, n_pair, na, nb, spread));
+                            best_cand = Some((tri.verts, weights, n_pair, na_verts, nb, spread));
                         }
                     }
                 }
-                if let Some((ni, n_pair, na, nb, spread)) = best_cand {
-                    let xi = input.bodies[bi].nodes_mm[ni];
+                if let Some((master_nodes, master_weights, n_pair, na_verts, nb, spread)) =
+                    best_cand
+                {
                     let xj = *pj;
-                    let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
-                    let g_i = dx[0] * na[0] + dx[1] * na[1] + dx[2] * na[2];
-                    let g_j = -(dx[0] * nb[0] + dx[1] * nb[1] + dx[2] * nb[2]);
+                    let mut g_i = 0.0_f64;
+                    let mut g_j = 0.0_f64;
+                    let mut t_off_weighted = 0.0_f64;
+                    for k in 0..3 {
+                        let w = master_weights[k];
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let xi = input.bodies[bi].nodes_mm[master_nodes[k]];
+                        let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                        g_i += w
+                            * (dx[0] * na_verts[k][0]
+                                + dx[1] * na_verts[k][1]
+                                + dx[2] * na_verts[k][2]);
+                        g_j += w * (-(dx[0] * nb[0] + dx[1] * nb[1] + dx[2] * nb[2]));
+                        let g_proj = dx[0] * n_pair[0] + dx[1] * n_pair[1] + dx[2] * n_pair[2];
+                        let dt = [
+                            dx[0] - g_proj * n_pair[0],
+                            dx[1] - g_proj * n_pair[1],
+                            dx[2] - g_proj * n_pair[2],
+                        ];
+                        t_off_weighted +=
+                            w * (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]).sqrt();
+                    }
                     let g_sym = 0.5 * (g_i + g_j);
-                    let g_proj = dx[0] * n_pair[0] + dx[1] * n_pair[1] + dx[2] * n_pair[2];
-                    let dt = [
-                        dx[0] - g_proj * n_pair[0],
-                        dx[1] - g_proj * n_pair[1],
-                        dx[2] - g_proj * n_pair[2],
-                    ];
-                    let t_off = (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]).sqrt();
                     // Compensate curved-mesh tangential facet chord discretization error (0.0 on flat faces!)
-                    let chord_relief = 0.25 * t_off * spread;
+                    let chord_relief = 0.25 * t_off_weighted * spread;
                     let raw_g0 = g_sym + chord_relief;
                     let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
                     sum_n[0] += n_pair[0];
                     sum_n[1] += n_pair[1];
                     sum_n[2] += n_pair[2];
-                    pairs.push(ContactNodePair { ni, nj, n_pair, g0 });
+                    pairs.push(NtsContactPair {
+                        master_nodes,
+                        master_weights,
+                        slave_node: nj,
+                        n_pair,
+                        g0,
+                    });
                 }
             }
             if !pairs.is_empty() {
@@ -1552,7 +2095,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
     }
     if interfaces_raw.is_empty() {
         return Err(format!(
-            "No mating contact interfaces discovered among {} bodies within {:.3} mm tolerance",
+            "No mating contact interfaces discovered among {} bodies within {:.4} mm tolerance",
             n_bodies, tol
         ));
     }
@@ -1605,9 +2148,12 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 body.nodes_mm[tet[2]],
                 body.nodes_mm[tet[3]],
             ];
-            let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
-                continue;
-            };
+            let (vol, grads) = tet4_vol_and_grads_strict(pts).map_err(|reason| {
+                format!(
+                    "Invalid Tet4 element {:?} on body {} ('{}') in N-body contact FEM: {reason}",
+                    tet, bi, body.name
+                )
+            })?;
             let b = tet4_b_matrix(&grads);
             let mut db = [[0.0_f64; 12]; 6];
             for i in 0..6 {
@@ -1691,23 +2237,201 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             }
         }
     }
-    if input.bolt_pretension_n.is_finite() && input.bolt_pretension_n > 0.0 {
-        for iface in &interfaces_raw {
-            let f_per = input.bolt_pretension_n / (iface.pairs.len() as f64);
-            let off_i = node_offsets[iface.bi];
-            let off_j = node_offsets[iface.bj];
+    let apply_interface_pretension =
+        |f_vec: &mut [f64], iface: &DiscoveredInterface, pretension_n: f64| -> Result<(), String> {
+            let mut contact_nodes_a: HashSet<usize> = HashSet::new();
+            let mut contact_nodes_b: HashSet<usize> = HashSet::new();
+            let mut contact_points: Vec<[f64; 3]> = Vec::with_capacity(iface.pairs.len());
             for pair in &iface.pairs {
-                for (axis, &nc_a) in pair.n_pair.iter().enumerate() {
-                    let da = 3 * (off_i + pair.ni) + axis;
-                    let db = 3 * (off_j + pair.nj) + axis;
-                    if !fixed_dof_set.contains(&db) {
-                        f_vec[db] -= f_per * nc_a;
-                    }
-                    if !fixed_dof_set.contains(&da) {
-                        f_vec[da] += f_per * nc_a;
+                contact_nodes_b.insert(pair.slave_node);
+                contact_points.push(input.bodies[iface.bj].nodes_mm[pair.slave_node]);
+                for k in 0..3 {
+                    if pair.master_weights[k] > 0.0 {
+                        contact_nodes_a.insert(pair.master_nodes[k]);
                     }
                 }
             }
+            apply_outer_face_bolt_pretension(
+                f_vec,
+                &fixed_dof_set,
+                &input.bodies[iface.bi],
+                &body_surfaces[iface.bi],
+                node_offsets[iface.bi],
+                &input.bodies[iface.bj],
+                &body_surfaces[iface.bj],
+                node_offsets[iface.bj],
+                &contact_nodes_a,
+                &contact_nodes_b,
+                &contact_points,
+                iface.normal,
+                pretension_n,
+            )
+        };
+
+    if let Some(specs) = explicit_pretensions {
+        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+        for spec in specs {
+            if spec.body_a_index >= n_bodies
+                || spec.body_b_index >= n_bodies
+                || spec.body_a_index == spec.body_b_index
+            {
+                return Err(format!(
+                    "Invalid InterfaceBoltPretension body indices ({}, {}) for {} bodies",
+                    spec.body_a_index, spec.body_b_index, n_bodies
+                ));
+            }
+            if !spec.pretension_n.is_finite() || spec.pretension_n < 0.0 {
+                return Err(format!(
+                    "Invalid InterfaceBoltPretension force {} N for bodies ({}, {})",
+                    spec.pretension_n, spec.body_a_index, spec.body_b_index
+                ));
+            }
+            let key = (
+                spec.body_a_index.min(spec.body_b_index),
+                spec.body_a_index.max(spec.body_b_index),
+            );
+            if !seen_pairs.insert(key) {
+                return Err(format!(
+                    "Duplicate InterfaceBoltPretension target for bodies ({}, {})",
+                    key.0, key.1
+                ));
+            }
+            if spec.pretension_n > 0.0 {
+                let Some(iface) = interfaces_raw
+                    .iter()
+                    .find(|it| it.bi == key.0 && it.bj == key.1)
+                else {
+                    return Err(format!(
+                        "No discovered contact interface between bodies ({}, {}) for configured bolt pretension {:.1} N",
+                        key.0, key.1, spec.pretension_n
+                    ));
+                };
+                apply_interface_pretension(&mut f_vec, iface, spec.pretension_n)?;
+            }
+        }
+    } else if input.bolt_pretension_n.is_finite() && input.bolt_pretension_n > 0.0 {
+        if interfaces_raw.len() == 1 {
+            apply_interface_pretension(&mut f_vec, &interfaces_raw[0], input.bolt_pretension_n)?;
+        } else if input.fixed_body_index != input.loaded_body_index {
+            let direct_key = (
+                input.fixed_body_index.min(input.loaded_body_index),
+                input.fixed_body_index.max(input.loaded_body_index),
+            );
+            if let Some(iface) = interfaces_raw
+                .iter()
+                .find(|it| it.bi == direct_key.0 && it.bj == direct_key.1)
+            {
+                apply_interface_pretension(&mut f_vec, iface, input.bolt_pretension_n)?;
+            } else {
+                // Check for a unique collinear bolted stack connecting fixed_body_index -> loaded_body_index
+                let cf = bboxes[input.fixed_body_index].2;
+                let cl = bboxes[input.loaded_body_index].2;
+                let d_fl = [cl[0] - cf[0], cl[1] - cf[1], cl[2] - cf[2]];
+                let d_fl_len = (d_fl[0] * d_fl[0] + d_fl[1] * d_fl[1] + d_fl[2] * d_fl[2]).sqrt();
+                let stack_axis = if d_fl_len > 1e-9 {
+                    Some([d_fl[0] / d_fl_len, d_fl[1] / d_fl_len, d_fl[2] / d_fl_len])
+                } else {
+                    None
+                };
+                let mut stack_path: Option<Vec<usize>> = None;
+                if let Some(axis) = stack_axis {
+                    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_bodies];
+                    for (idx, it) in interfaces_raw.iter().enumerate() {
+                        let align = (it.normal[0] * axis[0]
+                            + it.normal[1] * axis[1]
+                            + it.normal[2] * axis[2])
+                            .abs();
+                        if align > 0.85 {
+                            adj[it.bi].push((it.bj, idx));
+                            adj[it.bj].push((it.bi, idx));
+                        }
+                    }
+                    let mut prev: Vec<Option<(usize, usize)>> = vec![None; n_bodies];
+                    let mut visited = vec![false; n_bodies];
+                    let mut q = VecDeque::new();
+                    visited[input.fixed_body_index] = true;
+                    q.push_back(input.fixed_body_index);
+                    while let Some(u) = q.pop_front() {
+                        if u == input.loaded_body_index {
+                            break;
+                        }
+                        for &(v, i_idx) in &adj[u] {
+                            if !visited[v] {
+                                visited[v] = true;
+                                prev[v] = Some((u, i_idx));
+                                q.push_back(v);
+                            }
+                        }
+                    }
+                    if visited[input.loaded_body_index] {
+                        let mut edges = Vec::new();
+                        let mut cur = input.loaded_body_index;
+                        while let Some((p, i_idx)) = prev[cur] {
+                            edges.push(i_idx);
+                            cur = p;
+                        }
+                        stack_path = Some(edges);
+                    }
+                }
+                if let (Some(axis), Some(edges)) = (stack_axis, stack_path) {
+                    if let (Some(&load_edge), Some(&fix_edge)) = (edges.first(), edges.last()) {
+                        let iface_fix = &interfaces_raw[fix_edge];
+                        let iface_load = &interfaces_raw[load_edge];
+                        let mut contact_nodes_fix: HashSet<usize> = HashSet::new();
+                        let mut contact_nodes_load: HashSet<usize> = HashSet::new();
+                        let mut contact_points: Vec<[f64; 3]> = Vec::new();
+                        for pair in &iface_fix.pairs {
+                            if iface_fix.bi == input.fixed_body_index {
+                                for k in 0..3 {
+                                    if pair.master_weights[k] > 0.0 {
+                                        contact_nodes_fix.insert(pair.master_nodes[k]);
+                                    }
+                                }
+                            } else {
+                                contact_nodes_fix.insert(pair.slave_node);
+                            }
+                        }
+                        for pair in &iface_load.pairs {
+                            contact_points
+                                .push(input.bodies[iface_load.bj].nodes_mm[pair.slave_node]);
+                            if iface_load.bj == input.loaded_body_index {
+                                contact_nodes_load.insert(pair.slave_node);
+                            } else {
+                                for k in 0..3 {
+                                    if pair.master_weights[k] > 0.0 {
+                                        contact_nodes_load.insert(pair.master_nodes[k]);
+                                    }
+                                }
+                            }
+                        }
+                        apply_outer_face_bolt_pretension(
+                            &mut f_vec,
+                            &fixed_dof_set,
+                            &input.bodies[input.fixed_body_index],
+                            &body_surfaces[input.fixed_body_index],
+                            node_offsets[input.fixed_body_index],
+                            &input.bodies[input.loaded_body_index],
+                            &body_surfaces[input.loaded_body_index],
+                            node_offsets[input.loaded_body_index],
+                            &contact_nodes_fix,
+                            &contact_nodes_load,
+                            &contact_points,
+                            axis,
+                            input.bolt_pretension_n,
+                        )?;
+                    }
+                } else {
+                    return Err(
+                        "Ambiguous bolt_pretension_n across multiple N-body interfaces; use solve_nbody_contact_fem_with_pretensions to bind pretension to explicit (body_a_index, body_b_index) interface(s)"
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            return Err(
+                "Ambiguous bolt_pretension_n across multiple N-body interfaces (fixed_body_index == loaded_body_index); use solve_nbody_contact_fem_with_pretensions to specify explicit target interface(s)"
+                    .into(),
+            );
         }
     }
 
@@ -1721,33 +2445,6 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
     let mut as_iters = 0usize;
     let mut converged = false;
 
-    let push_sym_pair_block = |triplets: &mut Vec<(usize, usize, f64)>,
-                               da_base: usize,
-                               db_base: usize,
-                               c_blk: &[[f64; 3]; 3]| {
-        for (r, row) in c_blk.iter().enumerate() {
-            for (c, &v) in row.iter().enumerate() {
-                if v.abs() < 1e-18 {
-                    continue;
-                }
-                let ra = da_base + r;
-                let ca = da_base + c;
-                let rb = db_base + r;
-                let cb = db_base + c;
-                if !fixed_dof_set.contains(&ra) && !fixed_dof_set.contains(&ca) && ra <= ca {
-                    triplets.push((ra, ca, v));
-                }
-                if !fixed_dof_set.contains(&rb) && !fixed_dof_set.contains(&cb) && rb <= cb {
-                    triplets.push((rb, cb, v));
-                }
-                if !fixed_dof_set.contains(&ra) && !fixed_dof_set.contains(&cb) {
-                    let (lo, hi) = if ra <= cb { (ra, cb) } else { (cb, ra) };
-                    triplets.push((lo, hi, -v));
-                }
-            }
-        }
-    };
-
     if matches!(input.contact_mode, ContactMode::Bonded) {
         as_iters = 1;
         let mut triplets = base_triplets.clone();
@@ -1756,15 +2453,10 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             let off_i = node_offsets[iface.bi];
             let off_j = node_offsets[iface.bj];
             for pair in &iface.pairs {
-                push_sym_pair_block(
-                    &mut triplets,
-                    3 * (off_i + pair.ni),
-                    3 * (off_j + pair.nj),
-                    &c_bonded,
-                );
+                push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, off_i, off_j, &c_bonded);
             }
         }
-        let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
+        let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
         let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
         u_vec = u_sol;
         active.fill(true);
@@ -1799,9 +2491,6 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 let off_j = node_offsets[iface.bj];
                 for pair in &iface.pairs {
                     let nc = pair.n_pair;
-                    let g0 = pair.g0;
-                    let da_base = 3 * (off_i + pair.ni);
-                    let db_base = 3 * (off_j + pair.nj);
                     let (kn, kt) = if active[gp] {
                         let kt_s = if mu > 0.0 { k_pen * 0.5 } else { k_stab };
                         (k_pen, kt_s)
@@ -1816,24 +2505,14 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                             *cell = kn * nn + kt * (delta - nn);
                         }
                     }
-                    push_sym_pair_block(&mut triplets, da_base, db_base, &c_blk);
-                    if active[gp] && g0.abs() > 0.0 {
-                        for (axis, &nc_a) in nc.iter().enumerate() {
-                            let f_gap = k_pen * g0 * nc_a;
-                            let da = da_base + axis;
-                            let db = db_base + axis;
-                            if !fixed_dof_set.contains(&db) {
-                                rhs[db] -= f_gap;
-                            }
-                            if !fixed_dof_set.contains(&da) {
-                                rhs[da] += f_gap;
-                            }
-                        }
+                    push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, off_i, off_j, &c_blk);
+                    if active[gp] && pair.g0.abs() > 0.0 {
+                        scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, off_i, off_j, k_pen);
                     }
                     gp += 1;
                 }
             }
-            let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
+            let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
             let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
             u_vec = u_sol;
 
@@ -1844,11 +2523,8 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 let off_j = node_offsets[iface.bj];
                 for pair in &iface.pairs {
                     let nc = pair.n_pair;
-                    let da = 3 * (off_i + pair.ni);
-                    let db = 3 * (off_j + pair.nj);
-                    let du_n = (u_vec[db] - u_vec[da]) * nc[0]
-                        + (u_vec[db + 1] - u_vec[da + 1]) * nc[1]
-                        + (u_vec[db + 2] - u_vec[da + 2]) * nc[2];
+                    let du = nts_pair_du(pair, off_i, off_j, &u_vec);
+                    let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
                     let g = pair.g0 + du_n;
                     let now_active = g < 0.0;
                     if now_active != active[gp] {
@@ -1875,9 +2551,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 let off_j = node_offsets[iface.bj];
                 for pair in &iface.pairs {
                     let nc = pair.n_pair;
-                    let da = 3 * (off_i + pair.ni);
-                    let db = 3 * (off_j + pair.nj);
-                    let du = [u[db] - u[da], u[db + 1] - u[da + 1], u[db + 2] - u[da + 2]];
+                    let du = nts_pair_du(pair, off_i, off_j, u);
                     let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
                     let g = pair.g0 + du_n;
                     let is_act = g < 0.0;
@@ -1906,9 +2580,16 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                             }
                         }
                     }
+                    let db = 3 * (off_j + pair.slave_node);
                     for (axis, &fc) in fc_on_j.iter().enumerate() {
                         f_int[db + axis] += fc;
-                        f_int[da + axis] -= fc;
+                        for k in 0..3 {
+                            let w = pair.master_weights[k];
+                            if w > 0.0 {
+                                let da = 3 * (off_i + pair.master_nodes[k]);
+                                f_int[da + axis] -= w * fc;
+                            }
+                        }
                     }
                 }
             }
@@ -1949,13 +2630,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 let off_j = node_offsets[iface.bj];
                 for pair in &iface.pairs {
                     let nc = pair.n_pair;
-                    let da_base = 3 * (off_i + pair.ni);
-                    let db_base = 3 * (off_j + pair.nj);
-                    let du = [
-                        u_vec[db_base] - u_vec[da_base],
-                        u_vec[db_base + 1] - u_vec[da_base + 1],
-                        u_vec[db_base + 2] - u_vec[da_base + 2],
-                    ];
+                    let du = nts_pair_du(pair, off_i, off_j, &u_vec);
                     let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
                     let g = pair.g0 + du_n;
 
@@ -1983,7 +2658,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                             }
                         }
                     }
-                    push_sym_pair_block(&mut triplets, da_base, db_base, &c_blk);
+                    push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, off_i, off_j, &c_blk);
                 }
             }
 
@@ -2045,13 +2720,7 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             let off_j = node_offsets[iface.bj];
             for pair in &iface.pairs {
                 let nc = pair.n_pair;
-                let da = 3 * (off_i + pair.ni);
-                let db = 3 * (off_j + pair.nj);
-                let du = [
-                    u_vec[db] - u_vec[da],
-                    u_vec[db + 1] - u_vec[da + 1],
-                    u_vec[db + 2] - u_vec[da + 2],
-                ];
+                let du = nts_pair_du(pair, off_i, off_j, &u_vec);
                 let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
                 let g = pair.g0 + du_n;
                 active[gp] = g < 0.0;
@@ -2087,17 +2756,11 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         let mut act = 0usize;
         let mut slp = 0usize;
         let mut fn_sum = 0.0_f64;
-        let mut ft_sum = 0.0_f64;
+        let mut ft_vec_sum = [0.0_f64; 3];
         for pair in &iface.pairs {
             let nc = pair.n_pair;
             let g0 = pair.g0;
-            let da = 3 * (off_i + pair.ni);
-            let db = 3 * (off_j + pair.nj);
-            let du = [
-                u_vec[db] - u_vec[da],
-                u_vec[db + 1] - u_vec[da + 1],
-                u_vec[db + 2] - u_vec[da + 2],
-            ];
+            let du = nts_pair_du(pair, off_i, off_j, &u_vec);
             let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
             let ut = [
                 du[0] - du_n * nc[0],
@@ -2109,7 +2772,9 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 ContactMode::Bonded => {
                     act += 1;
                     fn_sum += (-k_pen * du_n).max(0.0);
-                    ft_sum += k_pen * ut_mag;
+                    for axis in 0..3 {
+                        ft_vec_sum[axis] += k_pen * ut[axis];
+                    }
                 }
                 ContactMode::FrictionlessCompressionOnly
                 | ContactMode::FrictionalCompressionOnly { .. } => {
@@ -2120,7 +2785,10 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                         fn_sum += pn;
                         if mu_report > 0.0 {
                             let r_reg = (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
-                            ft_sum += mu_report * pn * (ut_mag / r_reg);
+                            let scale = (mu_report * pn) / r_reg;
+                            for axis in 0..3 {
+                                ft_vec_sum[axis] += scale * ut[axis];
+                            }
                         }
                         if sliding[gp] {
                             slp += 1;
@@ -2130,6 +2798,10 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
             }
             gp += 1;
         }
+        let ft_sum = (ft_vec_sum[0] * ft_vec_sum[0]
+            + ft_vec_sum[1] * ft_vec_sum[1]
+            + ft_vec_sum[2] * ft_vec_sum[2])
+            .sqrt();
         total_active += act;
         total_sliding += slp;
         total_fn += fn_sum;
@@ -2233,6 +2905,8 @@ pub struct NlgeomResult {
     /// Small-strain linear baseline max displacement (mm) under the identical full load.
     pub linear_max_displacement_mm: f64,
     /// Ratio `linear_max_displacement_mm / max_displacement_mm` (`> 1.0` indicates membrane stiffening).
+    /// Set to `f64::NAN` when `converged == false` (or `max_displacement_mm <= 1e-12`) so partial-load
+    /// displacements are never divided into the full-load linear baseline.
     pub geometric_stiffening_ratio: f64,
     pub element_cauchy_von_mises_mpa: Vec<f64>,
     pub max_cauchy_von_mises_mpa: f64,
@@ -2657,7 +3331,8 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
                             }
                             let r_try = r_try_sq.sqrt();
                             if r_try.is_finite()
-                                && (r_try <= r0 * 1.02 || r_try <= 1e-4 * target_norm)
+                                && (r_try <= (1.0 - 1e-4 * alpha) * r0
+                                    || r_try <= 1e-4 * target_norm)
                             {
                                 u_sub = u_try;
                                 vm_sub = vm_try;
@@ -2717,10 +3392,10 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
         displacements_mm.push(ui);
     }
     let max_vm = final_vm.iter().copied().fold(0.0_f64, f64::max);
-    let stiffening = if max_disp > 1e-12 {
+    let stiffening = if all_converged && max_disp > 1e-12 && linear_max_disp.is_finite() {
         linear_max_disp / max_disp
     } else {
-        1.0
+        f64::NAN
     };
 
     Ok(NlgeomResult {
@@ -2735,4 +3410,657 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
         load_disp_curve,
         dof_count: n_dof,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rh_tet4_box(
+        origin: [f64; 3],
+        size: [f64; 3],
+        n: [usize; 3],
+    ) -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+        let (nx, ny, nz) = (n[0], n[1], n[2]);
+        let mut nodes = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
+        for k in 0..=nz {
+            for j in 0..=ny {
+                for i in 0..=nx {
+                    nodes.push([
+                        origin[0] + size[0] * (i as f64) / (nx as f64),
+                        origin[1] + size[1] * (j as f64) / (ny as f64),
+                        origin[2] + size[2] * (k as f64) / (nz as f64),
+                    ]);
+                }
+            }
+        }
+        let idx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
+        let mut tets = Vec::with_capacity(nx * ny * nz * 6);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let n000 = idx(i, j, k);
+                    let n100 = idx(i + 1, j, k);
+                    let n110 = idx(i + 1, j + 1, k);
+                    let n010 = idx(i, j + 1, k);
+                    let n001 = idx(i, j, k + 1);
+                    let n101 = idx(i + 1, j, k + 1);
+                    let n111 = idx(i + 1, j + 1, k + 1);
+                    let n011 = idx(i, j + 1, k + 1);
+                    // Right-handed Kuhn 6-tet decomposition (all det > 0)
+                    tets.push([n000, n100, n110, n111]);
+                    tets.push([n000, n110, n010, n111]);
+                    tets.push([n000, n010, n011, n111]);
+                    tets.push([n000, n011, n001, n111]);
+                    tets.push([n000, n001, n101, n111]);
+                    tets.push([n000, n101, n100, n111]);
+                }
+            }
+        }
+        (nodes, tets)
+    }
+
+    fn steel_body(name: &str, nodes_mm: Vec<[f64; 3]>, tets: Vec<[usize; 4]>) -> ContactBodyMesh {
+        ContactBodyMesh {
+            name: name.into(),
+            nodes_mm,
+            tets,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.30,
+            yield_strength_mpa: 650.0,
+        }
+    }
+
+    #[test]
+    fn multibody_bolt_pretension_develops_bulk_flange_axial_compression() {
+        // Two stacked 20x20x20 mm steel flange blocks (A = 400 mm^2), zero external load,
+        // F_bolt = 10,000 N -> analytical bulk axial compression sigma_yy = -25.0 MPa.
+        let (na, ta) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+        let (nb, tb) = make_rh_tet4_box([0.0, 20.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+        let fix_a: Vec<usize> = na
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let res = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("LowerFlange", na, ta),
+            body_b: steel_body("UpperFlange", nb, tb),
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 400.0,
+            bolt_pretension_n: 10_000.0,
+            fixed_nodes_a: fix_a,
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: vec![],
+        })
+        .expect("bolt pretension contact solve");
+
+        assert!(res.converged);
+        assert!(
+            ((res.transmitted_normal_force_n - 10_000.0) / 10_000.0).abs() < 0.03,
+            "Expected ~10,000 N transmitted normal force, got {:.1} N",
+            res.transmitted_normal_force_n
+        );
+        assert!(
+            res.max_von_mises_mpa >= 20.0 && res.max_von_mises_mpa <= 35.0,
+            "Flange bulk must develop realistic ~25 MPa compressive stress (not ~0 MPa short-circuit), got {:.3} MPa",
+            res.max_von_mises_mpa
+        );
+
+        // Self-equilibrating side-supported case: Body A fixed on x = 0 side wall (NOT y = 0!)
+        // so BOTH outer bearing faces (y = 0 on A and y = 40 on B) are free and receive equal
+        // and opposite +/-10,000 N preload across the full flange bulk.
+        let (na2, ta2) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+        let (nb2, tb2) = make_rh_tet4_box([0.0, 20.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+        let fix_side_a: Vec<usize> = na2
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let res_side = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("LowerFlangeSideFix", na2, ta2),
+            body_b: steel_body("UpperFlangeSideFix", nb2, tb2),
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 400.0,
+            bolt_pretension_n: 10_000.0,
+            fixed_nodes_a: fix_side_a,
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: vec![],
+        })
+        .expect("self-equilibrating side-supported bolt pretension solve");
+        assert!(res_side.converged);
+        assert!(
+            ((res_side.transmitted_normal_force_n - 10_000.0) / 10_000.0).abs() < 0.03,
+            "Side-supported self-equilibrating bolt pretension must transmit ~10,000 N, got {:.1} N",
+            res_side.transmitted_normal_force_n
+        );
+        assert!(
+            res_side.max_von_mises_mpa >= 20.0,
+            "Side-supported flange bulk must develop >= 20 MPa compressive stress, got {:.3} MPa",
+            res_side.max_von_mises_mpa
+        );
+    }
+
+    #[test]
+    fn nbody_bolt_pretension_does_not_preload_unrelated_interface() {
+        // Base (0..40 x 0..10 x 0..20) supports TWO separate upper blocks:
+        // Body 1 (BoltedFlange, x=0..20, y=10..20, loaded_body_index=1)
+        // Body 2 (UnrelatedBlock, x=22..40, y=10..20, zero load, lateral rollers)
+        let (n0, t0) = make_rh_tet4_box([0.0, 0.0, 0.0], [40.0, 10.0, 20.0], [4, 1, 2]);
+        let (n1, t1) = make_rh_tet4_box([0.0, 10.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (n2, t2) = make_rh_tet4_box([22.0, 10.0, 0.0], [18.0, 10.0, 20.0], [2, 1, 2]);
+        let fix_0: Vec<usize> = n0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let res = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![
+                steel_body("Base", n0, t0),
+                steel_body("BoltedFlange", n1, t1),
+                steel_body("UnrelatedGuide", n2, t2),
+            ],
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_0,
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: vec![],
+            bolt_pretension_n: 10_000.0,
+        })
+        .expect("3-body selective pretension solve");
+
+        assert!(res.converged);
+        assert_eq!(res.interface_count, 2);
+        let iface_bolted = res
+            .interfaces
+            .iter()
+            .find(|i| i.body_a_index == 0 && i.body_b_index == 1)
+            .expect("interface 0-1");
+        let iface_unrelated = res
+            .interfaces
+            .iter()
+            .find(|i| i.body_a_index == 0 && i.body_b_index == 2)
+            .expect("interface 0-2");
+        assert!(
+            ((iface_bolted.normal_force_n - 10_000.0) / 10_000.0).abs() < 0.05,
+            "Bolted interface 0-1 should carry ~10,000 N, got {:.1} N",
+            iface_bolted.normal_force_n
+        );
+        assert!(
+            iface_unrelated.normal_force_n < 1.0,
+            "Unrelated interface 0-2 must NOT receive blind bolt pretension, got {:.1} N",
+            iface_unrelated.normal_force_n
+        );
+        assert!(
+            res.max_von_mises_mpa >= 20.0,
+            "Bolted flange bulk must develop realistic axial stress (~25 MPa), got {:.3} MPa",
+            res.max_von_mises_mpa
+        );
+    }
+
+    #[test]
+    fn contact_tangential_force_is_true_3d_vector_resultant() {
+        // Pure axial compression [0, -10_000, 0] with nu = 0.30 produces symmetric radial Poisson
+        // traction across the interface whose 3D vector resultant is 0 N (NOT sum of magnitudes!).
+        let (na, ta) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+        let (nb, tb) = make_rh_tet4_box([0.0, 20.0, 0.0], [20.0, 20.0, 20.0], [2, 2, 2]);
+        let fix_a: Vec<usize> = na
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let top_b: Vec<usize> = nb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - 40.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let fp = -10_000.0 / (top_b.len() as f64);
+        let loads: Vec<(usize, [f64; 3])> = top_b.iter().map(|&i| (i, [0.0, fp, 0.0])).collect();
+
+        let res2 = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("A", na.clone(), ta.clone()),
+            body_b: steel_body("B", nb.clone(), tb.clone()),
+            contact_mode: ContactMode::Bonded,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 400.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: loads.clone(),
+        })
+        .expect("2-body pure axial compression");
+        assert!(
+            res2.transmitted_tangential_force_n < 1.0,
+            "Pure axial compression 3D vector resultant shear must be ~0 N, got {:.2} N",
+            res2.transmitted_tangential_force_n
+        );
+
+        let resn = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![steel_body("A", na, ta), steel_body("B", nb, tb)],
+            contact_mode: ContactMode::Bonded,
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_a,
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: loads,
+            bolt_pretension_n: 0.0,
+        })
+        .expect("N-body pure axial compression");
+        assert!(
+            resn.total_transmitted_tangential_force_n < 1.0,
+            "N-body pure axial compression 3D vector resultant shear must be ~0 N, got {:.2} N",
+            resn.total_transmitted_tangential_force_n
+        );
+    }
+
+    #[test]
+    fn contact_rejects_inverted_and_degenerate_tet4_and_respects_air_gap_tolerance() {
+        let (na, mut ta_inv) = make_rh_tet4_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [1, 1, 1]);
+        let (nb, tb) = make_rh_tet4_box([0.0, 10.0, 0.0], [10.0, 10.0, 10.0], [1, 1, 1]);
+        let fix_a: Vec<usize> = na
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let top_b: Vec<usize> = nb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - 20.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let loads: Vec<(usize, [f64; 3])> =
+            top_b.iter().map(|&i| (i, [0.0, -250.0, 0.0])).collect();
+
+        // 1. Inverted Tet4 (negative Jacobian via swapped vertices 1 and 2) MUST be rejected!
+        ta_inv[0].swap(1, 2);
+        let inv2 = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("A_inv", na.clone(), ta_inv.clone()),
+            body_b: steel_body("B", nb.clone(), tb.clone()),
+            contact_mode: ContactMode::Bonded,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 100.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: loads.clone(),
+        });
+        assert!(
+            inv2.is_err(),
+            "2-body contact must explicitly reject inverted Tet4 elements"
+        );
+
+        let inv_n = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![
+                steel_body("A_inv", na.clone(), ta_inv),
+                steel_body("B", nb.clone(), tb.clone()),
+            ],
+            contact_mode: ContactMode::Bonded,
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_a.clone(),
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: loads.clone(),
+            bolt_pretension_n: 0.0,
+        });
+        assert!(
+            inv_n.is_err(),
+            "N-body contact must explicitly reject inverted Tet4 elements"
+        );
+
+        // 2. Degenerate (flat zero-volume) Tet4 MUST be rejected (not silently skipped)!
+        let (na_ok, mut ta_deg) = make_rh_tet4_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [1, 1, 1]);
+        ta_deg.push([0, 1, 2, 2]); // zero-volume degenerate tet
+        let deg2 = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("A_deg", na_ok.clone(), ta_deg.clone()),
+            body_b: steel_body("B", nb.clone(), tb.clone()),
+            contact_mode: ContactMode::Bonded,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 100.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: loads.clone(),
+        });
+        assert!(
+            deg2.is_err(),
+            "2-body contact must reject degenerate Tet4 instead of silently continuing"
+        );
+        let deg_n = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![
+                steel_body("A_deg", na_ok.clone(), ta_deg),
+                steel_body("B", nb, tb.clone()),
+            ],
+            contact_mode: ContactMode::Bonded,
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_a.clone(),
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: loads.clone(),
+            bolt_pretension_n: 0.0,
+        });
+        assert!(
+            deg_n.is_err(),
+            "N-body contact must reject degenerate Tet4 instead of silently continuing"
+        );
+
+        // 3. Respect explicit small contact_tolerance_mm (no silent 1e-3 inflation or air-gap gluing)
+        let (_, ta_valid) = make_rh_tet4_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [1, 1, 1]);
+        let (nb_gap, tb_gap) = make_rh_tet4_box([0.0, 10.0008, 0.0], [10.0, 10.0, 10.0], [1, 1, 1]);
+        let gap_small = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("A", na_ok.clone(), ta_valid.clone()),
+            body_b: steel_body("B_gap", nb_gap, tb_gap),
+            contact_mode: ContactMode::Bonded,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 5e-4, // gap is 8e-4 > 5e-4, must NOT inflate tol to 1e-3!
+            contact_area_mm2: 100.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: loads.clone(),
+        });
+        assert!(
+            gap_small.is_err(),
+            "0.0008 mm air gap with contact_tolerance_mm = 0.0005 must NOT be glued by silent 1e-3 floor"
+        );
+
+        // 4. Non-conforming touching faces (2x1x2 vs 3x1x3, gap = 0.0 mm) MUST pair cleanly
+        //    even under tight contact_tolerance_mm = 0.05 mm!
+        let (na_nc, ta_nc) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (nb_nc, tb_nc) = make_rh_tet4_box([0.0, 10.0, 0.0], [20.0, 10.0, 20.0], [3, 1, 3]);
+        let fix_nc: Vec<usize> = na_nc
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let top_nc: Vec<usize> = nb_nc
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - 20.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let fp_nc = -10_000.0 / (top_nc.len() as f64);
+        let loads_nc: Vec<(usize, [f64; 3])> =
+            top_nc.iter().map(|&i| (i, [0.0, fp_nc, 0.0])).collect();
+        let nc_res = solve_multibody_contact_fem(&MultiBodyContactInput {
+            body_a: steel_body("A_nc", na_nc, ta_nc),
+            body_b: steel_body("B_nc", nb_nc, tb_nc),
+            contact_mode: ContactMode::Bonded,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.05,
+            contact_area_mm2: 400.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_nc,
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: loads_nc,
+        })
+        .expect("non-conforming touching faces should pair within 0.05 mm");
+        assert!(
+            nc_res.active_contact_pairs >= 16,
+            "All 16 mating nodes on 3x3 face must pair via surface projection, got {}",
+            nc_res.active_contact_pairs
+        );
+        assert!(
+            ((nc_res.transmitted_normal_force_n - 10_000.0) / 10_000.0).abs() < 0.03,
+            "Non-conforming touching interface must transmit full 10,000 N, got {:.1} N",
+            nc_res.transmitted_normal_force_n
+        );
+    }
+
+    #[test]
+    fn nbody_explicit_pretension_stack_isolation_and_2mm_air_gap_rejection() {
+        // 1. Explicit per-interface pretension on 3-body Base + Flange + Guide targeting ONLY (0, 2)
+        let (n0, t0) = make_rh_tet4_box([0.0, 0.0, 0.0], [40.0, 10.0, 20.0], [4, 1, 2]);
+        let (n1, t1) = make_rh_tet4_box([0.0, 10.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (n2, t2) = make_rh_tet4_box([22.0, 10.0, 0.0], [18.0, 10.0, 20.0], [2, 1, 2]);
+        let fix_0: Vec<usize> = n0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let base_input = NBodyContactInput {
+            bodies: vec![
+                steel_body("Base", n0, t0),
+                steel_body("Flange1", n1, t1),
+                steel_body("Flange2", n2, t2),
+            ],
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_0,
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: vec![],
+            bolt_pretension_n: 0.0,
+        };
+        let res_only_02 = solve_nbody_contact_fem_with_pretensions(
+            &base_input,
+            &[InterfaceBoltPretension {
+                body_a_index: 0,
+                body_b_index: 2,
+                pretension_n: 6_000.0,
+            }],
+        )
+        .expect("explicit pretension on (0, 2)");
+        assert!(res_only_02.converged);
+        let i01 = res_only_02
+            .interfaces
+            .iter()
+            .find(|i| i.body_a_index == 0 && i.body_b_index == 1)
+            .expect("0-1");
+        let i02 = res_only_02
+            .interfaces
+            .iter()
+            .find(|i| i.body_a_index == 0 && i.body_b_index == 2)
+            .expect("0-2");
+        assert!(
+            i01.normal_force_n < 1.0,
+            "0-1 must stay unloaded, got {:.1}",
+            i01.normal_force_n
+        );
+        assert!(
+            ((i02.normal_force_n - 6_000.0) / 6_000.0).abs() < 0.05,
+            "0-2 must carry ~6,000 N, got {:.1}",
+            i02.normal_force_n
+        );
+
+        // Missing target interface (1, 2) must fail closed
+        assert!(solve_nbody_contact_fem_with_pretensions(
+            &base_input,
+            &[InterfaceBoltPretension {
+                body_a_index: 1,
+                body_b_index: 2,
+                pretension_n: 5_000.0,
+            }],
+        )
+        .is_err());
+
+        // Ambiguous fixed_body_index == loaded_body_index with multiple interfaces & nonzero pretension must fail closed
+        let mut ambig_input = base_input.clone();
+        ambig_input.loaded_body_index = 0;
+        ambig_input.bolt_pretension_n = 5_000.0;
+        assert!(solve_nbody_contact_fem(&ambig_input).is_err());
+
+        // 2. 3-body vertical stack (0-1-2) with explicit pretension ONLY on (0, 1):
+        //    interface (0, 1) carries ~8,000 N while unbolted upper interface (1, 2) stays ~0 N!
+        let (s0, st0) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (s1, st1) = make_rh_tet4_box([0.0, 10.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (s2, st2) = make_rh_tet4_box([0.0, 20.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let sfix: Vec<usize> = s0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let stack_input = NBodyContactInput {
+            bodies: vec![
+                steel_body("Base", s0, st0),
+                steel_body("Middle", s1, st1),
+                steel_body("Top", s2, st2),
+            ],
+            contact_mode: ContactMode::FrictionlessCompressionOnly,
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: sfix,
+            fixed_dofs: vec![],
+            loaded_body_index: 2,
+            nodal_forces_n: vec![],
+            bolt_pretension_n: 0.0,
+        };
+        let stack_01 = solve_nbody_contact_fem_with_pretensions(
+            &stack_input,
+            &[InterfaceBoltPretension {
+                body_a_index: 0,
+                body_b_index: 1,
+                pretension_n: 8_000.0,
+            }],
+        )
+        .expect("stack explicit (0, 1) pretension");
+        assert!(stack_01.converged);
+        let s_i01 = stack_01
+            .interfaces
+            .iter()
+            .find(|i| i.body_a_index == 0 && i.body_b_index == 1)
+            .expect("stack 0-1");
+        let s_i12 = stack_01
+            .interfaces
+            .iter()
+            .find(|i| i.body_a_index == 1 && i.body_b_index == 2)
+            .expect("stack 1-2");
+        assert!(
+            ((s_i01.normal_force_n - 8_000.0) / 8_000.0).abs() < 0.05,
+            "Stack 0-1 must carry ~8,000 N, got {:.1}",
+            s_i01.normal_force_n
+        );
+        assert!(
+            s_i12.normal_force_n < 1.0,
+            "Unbolted stack 1-2 must stay unloaded (~0 N), got {:.1}",
+            s_i12.normal_force_n
+        );
+
+        // 3. 2.0 mm air gap with contact_tolerance_mm = 0.05 mm MUST produce zero bonded pairs (Err)
+        let (ga, gta) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (gb, gtb) = make_rh_tet4_box([0.0, 12.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let gfix: Vec<usize> = ga
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let gtop: Vec<usize> = gb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - 22.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let air_gap_nbody = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![steel_body("Low", ga, gta), steel_body("High", gb, gtb)],
+            contact_mode: ContactMode::Bonded,
+            contact_tolerance_mm: 0.05,
+            fixed_body_index: 0,
+            fixed_nodes: gfix,
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: gtop.iter().map(|&i| (i, [0.0, -500.0, 0.0])).collect(),
+            bolt_pretension_n: 0.0,
+        });
+        assert!(
+            air_gap_nbody.is_err(),
+            "2.0 mm air gap with 0.05 mm tolerance must NEVER glue as bonded contact"
+        );
+    }
+
+    #[test]
+    fn nlgeom_non_converged_reports_nan_geometric_stiffening_ratio() {
+        // Construct a slender beam/column: moderate transverse load converges with finite stiffening
+        // ratio, whereas severe axial buckling compression stalls Newton sub-stepping without
+        // element inversion -> geometric_stiffening_ratio MUST be NaN (never bogus u_lin / u_partial).
+        let (nodes, tets) = make_rh_tet4_box([0.0, 0.0, 0.0], [100.0, 3.0, 6.0], [6, 1, 1]);
+        let ends: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let tip: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[0] - 100.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        // Moderate load: must converge with finite geometric_stiffening_ratio > 0
+        let ok_res = solve_nlgeom_fem(&NlgeomInput {
+            nodes_mm: nodes.clone(),
+            tets: tets.clone(),
+            youngs_modulus_mpa: 20_000.0,
+            poissons_ratio: 0.30,
+            fixed_nodes: ends.clone(),
+            fixed_dofs: vec![],
+            nodal_forces_n: tip.iter().map(|&i| (i, [0.0, -25.0, 0.0])).collect(),
+            num_load_steps: 4,
+        })
+        .expect("moderate cantilever NLGEOM solve");
+        assert!(ok_res.converged);
+        assert!(
+            ok_res.geometric_stiffening_ratio.is_finite()
+                && ok_res.geometric_stiffening_ratio > 0.5
+        );
+
+        // Severe axial buckling load well past Euler critical load with tiny lateral imperfection:
+        // must either return Err or Ok with converged == false and geometric_stiffening_ratio.is_nan()
+        let mut saw_non_converged = false;
+        for f_axial in [-6_000.0, -12_000.0, -24_000.0] {
+            let f_per = f_axial / (tip.len() as f64);
+            match solve_nlgeom_fem(&NlgeomInput {
+                nodes_mm: nodes.clone(),
+                tets: tets.clone(),
+                youngs_modulus_mpa: 20_000.0,
+                poissons_ratio: 0.30,
+                fixed_nodes: ends.clone(),
+                fixed_dofs: vec![],
+                nodal_forces_n: tip.iter().map(|&i| (i, [f_per, -1.0, 0.0])).collect(),
+                num_load_steps: 1,
+            }) {
+                Ok(res) if !res.converged => {
+                    assert!(
+                        res.geometric_stiffening_ratio.is_nan(),
+                        "Non-converged NLGEOM must report NaN geometric_stiffening_ratio, got {}",
+                        res.geometric_stiffening_ratio
+                    );
+                    saw_non_converged = true;
+                    break;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        assert!(
+            saw_non_converged,
+            "Test should exercise the non-converged NLGEOM branch and verify NaN stiffening ratio"
+        );
+    }
 }

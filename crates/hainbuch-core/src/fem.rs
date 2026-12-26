@@ -832,6 +832,472 @@ fn verify_solid_matches_mass_props(
     Ok(actual)
 }
 
+/// Verifies pre-solve that BOTH `mass_props` AND `mesh: &RenderMesh` geometrically and
+/// topologically correspond to the actual OCCT [`BrepSolid`] (closing the same-`MassProperties`
+/// foreign-mesh gap where two distinct solids share identical volume, surface area, CoM, bbox,
+/// and face/edge counts).
+///
+/// Uses exact `f64` OCCT face frames (`planar_face_frame` / `cylindrical_face_tangent`),
+/// `mesh.world_position_f64()` (preserving sub-micron floating-origin fidelity at 0 m and 250 m),
+/// and a single batched `solid.project_points_to_faces` projection across per-face triangle
+/// centroids and curved-surface vertices (`< 2 ms` on industrial CAD solids).
+fn verify_solid_matches_mesh_and_mass_props(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+) -> Result<MassProperties, String> {
+    let actual = verify_solid_matches_mass_props(solid, mass_props)?;
+
+    let expected_faces = actual.num_faces as usize;
+    if expected_faces == 0 || mesh.faces.len() != expected_faces {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: RenderMesh hat {} Faces, BrepSolid hat jedoch {} Faces.",
+            mesh.faces.len(),
+            expected_faces
+        ));
+    }
+    if mesh.positions.len() < 4 || mesh.indices.len() < 12 || !mesh.indices.len().is_multiple_of(3)
+    {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: Ungueltige RenderMesh-Triangulation ({} Vertices, {} Indizes).",
+            mesh.positions.len(),
+            mesh.indices.len()
+        ));
+    }
+    if mesh.vert_face_ids.len() != mesh.positions.len()
+        || mesh.normals.len() != mesh.positions.len()
+    {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: Inkonsistente RenderMesh-Pufferlaengen (positions={}, normals={}, vert_face_ids={}).",
+            mesh.positions.len(),
+            mesh.normals.len(),
+            mesh.vert_face_ids.len()
+        ));
+    }
+
+    let diag_raw = ((actual.bbox_max[0] - actual.bbox_min[0]).powi(2)
+        + (actual.bbox_max[1] - actual.bbox_min[1]).powi(2)
+        + (actual.bbox_max[2] - actual.bbox_min[2]).powi(2))
+    .sqrt();
+    let diag = diag_raw.max(1.0);
+    let max_abs_coord = actual
+        .bbox_min
+        .iter()
+        .chain(actual.bbox_max.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let coord_tol_f64 = (1e-3 * diag).clamp(1e-3, 0.5);
+    let vertex_tol = if mesh.has_floating_origin_local() {
+        coord_tol_f64
+    } else {
+        coord_tol_f64.max(1e-4 * max_abs_coord)
+    };
+
+    // 1. Validate face metadata table (unique 1..=num_faces IDs, finite fields, total surface area)
+    let mut face_by_id: Vec<Option<&hainbuch_kernel::FaceInfo>> = vec![None; expected_faces + 1];
+    let mut sum_face_area = 0.0_f64;
+    for f in &mesh.faces {
+        let fid = f.id as usize;
+        if fid == 0 || fid > expected_faces {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Ungueltige RenderMesh Face-ID {} (erwartet 1..={expected_faces}).",
+                f.id
+            ));
+        }
+        if face_by_id[fid].is_some() {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Doppelte RenderMesh Face-ID {}.",
+                f.id
+            ));
+        }
+        if !f.area_mm2.is_finite() || f.area_mm2 < 0.0 {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Ungueltige Face-Flaeche bei Face #{}.",
+                f.id
+            ));
+        }
+        let c = f.centroid_world_f64();
+        if !c.iter().all(|v| v.is_finite()) || !f.normal.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Nicht-endliche Face-Metadaten bei Face #{}.",
+                f.id
+            ));
+        }
+        sum_face_area += f.area_mm2;
+        face_by_id[fid] = Some(f);
+    }
+    let area_scale = actual
+        .surface_area_mm2
+        .abs()
+        .max(sum_face_area.abs())
+        .max(1e-6);
+    if (sum_face_area - actual.surface_area_mm2).abs() / area_scale > 1e-3 {
+        return Err(format!(
+            "Pre-Solve-Konsistenzfehler: Summe der RenderMesh-Face-Flaechen ({sum_face_area:.3} mm^2) weicht von BrepSolid ({:.3} mm^2) ab.",
+            actual.surface_area_mm2
+        ));
+    }
+
+    // 2. Verify all mesh vertex world positions in f64 (floating-origin aware) lie inside solid bbox
+    for vi in 0..mesh.positions.len() {
+        let Some(p) = mesh.world_position_f64(vi) else {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Vertex #{vi} konnte nicht in f64 rekonstruiert werden."
+            ));
+        };
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Nicht-endliche Vertex-Koordinate bei Vertex #{vi}."
+            ));
+        }
+        for k in 0..3 {
+            if p[k] < actual.bbox_min[k] - vertex_tol || p[k] > actual.bbox_max[k] + vertex_tol {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: RenderMesh-Vertex #{vi} liegt ausserhalb der BrepSolid-BoundingBox (Achse {k})."
+                ));
+            }
+        }
+    }
+
+    let unit3 = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let m = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if m.is_finite() && m > 1e-12 {
+            Some([v[0] / m, v[1] / m, v[2] / m])
+        } else {
+            None
+        }
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let dist3 = |a: [f64; 3], b: [f64; 3]| {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    };
+
+    // 3. Exact f64 per-face B-Rep surface-kind, centroid, normal, and cylinder-axis verification
+    for f in &mesh.faces {
+        let is_plane = f.is_planar || f.surface_type == hainbuch_kernel::SurfaceKind::Plane;
+        let is_cyl = f.is_cylindrical || f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder;
+        let face_coord_tol = if f.has_exact_centroid_f64() {
+            coord_tol_f64
+        } else {
+            coord_tol_f64.max(1e-4 * max_abs_coord)
+        };
+        if is_plane {
+            let Some(frame) = solid.planar_face_frame(f.id) else {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: RenderMesh Face #{} ist planar, aber BrepSolid Face #{} ist keine Ebene.",
+                    f.id, f.id
+                ));
+            };
+            let fc = f.centroid_world_f64();
+            let d_c = dist3(fc, frame.origin);
+            if !d_c.is_finite() || d_c > face_coord_tol {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Planarer Face-Schwerpunkt #{} weicht um {d_c:.4} mm vom BrepSolid ab.",
+                    f.id
+                ));
+            }
+            let Some(fnorm) = unit3([
+                f64::from(f.normal[0]),
+                f64::from(f.normal[1]),
+                f64::from(f.normal[2]),
+            ]) else {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige Normale bei RenderMesh Face #{}.",
+                    f.id
+                ));
+            };
+            let Some(snorm) = unit3(frame.normal) else {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige BrepSolid-Normale bei Face #{}.",
+                    f.id
+                ));
+            };
+            if dot3(fnorm, snorm) < 0.995 {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Planare Face-Normale #{} stimmt nicht mit BrepSolid ueberein (dot={:.4}).",
+                    f.id,
+                    dot3(fnorm, snorm)
+                ));
+            }
+        } else if is_cyl {
+            let Some(frame) = solid.cylindrical_face_tangent(f.id, 0.0) else {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: RenderMesh Face #{} ist zylindrisch, aber BrepSolid Face #{} ist kein Zylinder.",
+                    f.id, f.id
+                ));
+            };
+            let Some(f_ax) = unit3([
+                f64::from(f.normal[0]),
+                f64::from(f.normal[1]),
+                f64::from(f.normal[2]),
+            ]) else {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige Zylinderachse bei RenderMesh Face #{}.",
+                    f.id
+                ));
+            };
+            let Some(s_ax) = unit3(frame.v_axis) else {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige BrepSolid-Zylinderachse bei Face #{}.",
+                    f.id
+                ));
+            };
+            if dot3(f_ax, s_ax).abs() < 0.995 {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Zylinderachse von Face #{} stimmt nicht mit BrepSolid ueberein (|dot|={:.4}).",
+                    f.id,
+                    dot3(f_ax, s_ax).abs()
+                ));
+            }
+            let cyl_tol = if f.axis_origin_f64.is_some() {
+                coord_tol_f64
+            } else {
+                coord_tol_f64.max(1e-4 * max_abs_coord)
+            };
+            let f_axis_mid = f.axis_origin_world_f64();
+            let expected_tangent_origin = [
+                f_axis_mid[0] + frame.normal[0] * f.radius_mm,
+                f_axis_mid[1] + frame.normal[1] * f.radius_mm,
+                f_axis_mid[2] + frame.normal[2] * f.radius_mm,
+            ];
+            let d_cyl = dist3(frame.origin, expected_tangent_origin);
+            if !d_cyl.is_finite() || d_cyl > cyl_tol {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Zylinderposition/-radius von Face #{} weicht um {d_cyl:.4} mm vom BrepSolid ab.",
+                    f.id
+                ));
+            }
+        } else if solid.planar_face_frame(f.id).is_some()
+            || solid.cylindrical_face_tangent(f.id, 0.0).is_some()
+        {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Oberflaechentyp von RenderMesh Face #{} ({:?}) stimmt nicht mit BrepSolid ueberein.",
+                f.id, f.surface_type
+            ));
+        }
+    }
+
+    // 4. Verify actual triangulated mesh geometry (positions/local_positions/indices/vert_face_ids)
+    //    lies physically on `solid`'s B-Rep faces — defeating spoofed `mesh.faces` headers paired
+    //    with foreign triangles, rotated holes, or chiral mirrors.
+    #[derive(Clone, Copy)]
+    struct BestTriForFace {
+        area2: f64,
+        p0: [f64; 3],
+        p1: [f64; 3],
+        p2: [f64; 3],
+        tri_n: [f64; 3],
+        max_edge: f64,
+        ruling_mid: Option<[f64; 3]>,
+    }
+    let mut best_tri: Vec<Option<BestTriForFace>> = vec![None; expected_faces + 1];
+    let n_verts = mesh.positions.len();
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            return Err("Pre-Solve-Konsistenzfehler: RenderMesh Dreiecksindex ausserhalb der Vertex-Grenzen.".into());
+        }
+        let fid = mesh.vert_face_ids[i0] as usize;
+        if fid == 0 || fid > expected_faces {
+            return Err(format!(
+                "Pre-Solve-Konsistenzfehler: Ungueltige vert_face_id {fid} in RenderMesh."
+            ));
+        }
+        let (Some(p0), Some(p1), Some(p2)) = (
+            mesh.world_position_f64(i0),
+            mesh.world_position_f64(i1),
+            mesh.world_position_f64(i2),
+        ) else {
+            continue;
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cr = cross3_fem(e1, e2);
+        let area2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        if !area2.is_finite() || area2 <= 1e-14 {
+            continue;
+        }
+        let replace = best_tri[fid].is_none_or(|cur| area2 > cur.area2);
+        if replace {
+            let tri_n = [cr[0] / area2, cr[1] / area2, cr[2] / area2];
+            let max_edge = dist3(p0, p1).max(dist3(p1, p2)).max(dist3(p2, p0));
+            // On ruled surfaces (cylinders/cones), an edge sharing identical vertex normals lies
+            // along a straight generator whose midpoint sits strictly inside the curved B-Rep face.
+            let n_arr = [
+                unit3([
+                    f64::from(mesh.normals[i0][0]),
+                    f64::from(mesh.normals[i0][1]),
+                    f64::from(mesh.normals[i0][2]),
+                ]),
+                unit3([
+                    f64::from(mesh.normals[i1][0]),
+                    f64::from(mesh.normals[i1][1]),
+                    f64::from(mesh.normals[i1][2]),
+                ]),
+                unit3([
+                    f64::from(mesh.normals[i2][0]),
+                    f64::from(mesh.normals[i2][1]),
+                    f64::from(mesh.normals[i2][2]),
+                ]),
+            ];
+            let p_arr = [p0, p1, p2];
+            let mut ruling_mid = None;
+            let mut best_ruling_len = 0.0_f64;
+            for (ea, eb) in [(0usize, 1usize), (1, 2), (2, 0)] {
+                if let (Some(na), Some(nb)) = (n_arr[ea], n_arr[eb]) {
+                    if dot3(na, nb) > 0.999 {
+                        let elen = dist3(p_arr[ea], p_arr[eb]);
+                        if elen > best_ruling_len {
+                            best_ruling_len = elen;
+                            ruling_mid = Some([
+                                0.5 * (p_arr[ea][0] + p_arr[eb][0]),
+                                0.5 * (p_arr[ea][1] + p_arr[eb][1]),
+                                0.5 * (p_arr[ea][2] + p_arr[eb][2]),
+                            ]);
+                        }
+                    }
+                }
+            }
+            best_tri[fid] = Some(BestTriForFace {
+                area2,
+                p0,
+                p1,
+                p2,
+                tri_n,
+                max_edge,
+                ruling_mid,
+            });
+        }
+    }
+
+    struct ProjCheck {
+        fid: u32,
+        expected_normal: Option<[f64; 3]>,
+        tol: f64,
+    }
+    let mut sample_pts: Vec<[f64; 3]> = Vec::new();
+    let mut sample_cands: Vec<Vec<u32>> = Vec::new();
+    let mut sample_checks: Vec<ProjCheck> = Vec::new();
+
+    // Prioritize largest faces if a massive part has > 96 faces, while checking all faces <= 96
+    let mut face_order: Vec<usize> = (1..=expected_faces).collect();
+    if face_order.len() > 96 {
+        face_order.sort_unstable_by(|&a, &b| {
+            let aa = face_by_id[a].map_or(0.0, |f| f.area_mm2);
+            let ab = face_by_id[b].map_or(0.0, |f| f.area_mm2);
+            ab.total_cmp(&aa)
+        });
+        face_order.truncate(96);
+    }
+
+    for fid in face_order {
+        let Some(f) = face_by_id[fid] else {
+            continue;
+        };
+        let Some(bt) = best_tri[fid] else {
+            continue;
+        };
+        let is_plane = f.is_planar || f.surface_type == hainbuch_kernel::SurfaceKind::Plane;
+        let tri_c = [
+            (bt.p0[0] + bt.p1[0] + bt.p2[0]) / 3.0,
+            (bt.p0[1] + bt.p1[1] + bt.p2[1]) / 3.0,
+            (bt.p0[2] + bt.p1[2] + bt.p2[2]) / 3.0,
+        ];
+        if is_plane {
+            // Fast triangle-to-face-plane consistency check before OCCT projection
+            if let Some(fnorm) = unit3([
+                f64::from(f.normal[0]),
+                f64::from(f.normal[1]),
+                f64::from(f.normal[2]),
+            ]) {
+                let fc = f.centroid_world_f64();
+                let plane_off = dot3(
+                    [tri_c[0] - fc[0], tri_c[1] - fc[1], tri_c[2] - fc[2]],
+                    fnorm,
+                )
+                .abs();
+                if plane_off > vertex_tol || dot3(bt.tri_n, fnorm) < 0.90 {
+                    return Err(format!(
+                        "Pre-Solve-Konsistenzfehler: RenderMesh-Dreieck auf planarer Face #{fid} stimmt nicht mit Face-Ebene/-Normale ueberein."
+                    ));
+                }
+            }
+            sample_pts.push(tri_c);
+            sample_cands.push(vec![fid as u32]);
+            sample_checks.push(ProjCheck {
+                fid: fid as u32,
+                expected_normal: Some(bt.tri_n),
+                tol: vertex_tol,
+            });
+        } else {
+            // Non-planar face: check vertex (exact on analytical surface) + interior ruling midpoint
+            // or sag-bounded triangle centroid (catches holes/pockets whose boundary rings share planar faces!)
+            sample_pts.push(bt.p0);
+            sample_cands.push(vec![fid as u32]);
+            sample_checks.push(ProjCheck {
+                fid: fid as u32,
+                expected_normal: None,
+                tol: vertex_tol,
+            });
+            if let Some(rmid) = bt.ruling_mid {
+                sample_pts.push(rmid);
+                sample_cands.push(vec![fid as u32]);
+                sample_checks.push(ProjCheck {
+                    fid: fid as u32,
+                    expected_normal: None,
+                    tol: vertex_tol,
+                });
+            } else {
+                sample_pts.push(tri_c);
+                sample_cands.push(vec![fid as u32]);
+                sample_checks.push(ProjCheck {
+                    fid: fid as u32,
+                    expected_normal: None,
+                    tol: vertex_tol.max(0.35 * bt.max_edge),
+                });
+            }
+        }
+    }
+
+    if !sample_pts.is_empty() {
+        let projs = solid.project_points_to_faces(&sample_pts, &sample_cands);
+        if projs.len() != sample_checks.len() {
+            return Err(
+                "Pre-Solve-Konsistenzfehler: B-Rep-Flaechenprojektion lieferte unvollstaendige Antwort."
+                    .into(),
+            );
+        }
+        for (proj, chk) in projs.iter().zip(&sample_checks) {
+            if !proj.valid || !proj.signed_distance_mm.is_finite() {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: Ungueltige B-Rep-Projektion fuer RenderMesh Face #{}.",
+                    chk.fid
+                ));
+            }
+            let dist = proj.signed_distance_mm.abs();
+            if dist > chk.tol {
+                return Err(format!(
+                    "Pre-Solve-Konsistenzfehler: RenderMesh-Geometrie auf Face #{} weicht um {dist:.4} mm (> {:.4} mm) vom BrepSolid ab.",
+                    chk.fid, chk.tol
+                ));
+            }
+            if let Some(exp_n) = chk.expected_normal {
+                if let Some(pn) = unit3(proj.normal) {
+                    if dot3(pn, exp_n) < 0.90 {
+                        return Err(format!(
+                            "Pre-Solve-Konsistenzfehler: RenderMesh-Dreiecksnormale auf Face #{} stimmt nicht mit BrepSolid-Normale ueberein (dot={:.4}).",
+                            chk.fid,
+                            dot3(pn, exp_n)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(actual)
+}
+
 /// Computes a deterministic Schema v3 SHA-256 fingerprint of the actual discretized 3D volume
 /// mesh (element kind tag, exact `f64` node coordinates, and exact element connectivity indices)
 /// right before stiffness assembly and linear solve.
@@ -981,12 +1447,12 @@ pub fn capture_fem_model_binding_from_parts(
                 .into(),
         );
     }
-    let actual_mp = verify_solid_matches_mass_props(solid, mass_props)?;
+    let actual_mp = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
     let geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
     let material_sha256 = compute_fem_material_fingerprint_v2(doc.material)?;
     let tnp_registry_sha256 = compute_fem_tnp_registry_fingerprint_v2(Some(tnp_registry))?;
-    let model_hash = crate::evidence::compute_document_model_hash_from_parts(
+    let model_hash = crate::evidence::try_compute_document_model_hash_from_parts(
         doc,
         geometry_stale,
         blocked_feature_ids,
@@ -994,7 +1460,7 @@ pub fn capture_fem_model_binding_from_parts(
         mesh,
         mass_props,
         tnp_registry,
-    )
+    )?
     .0;
     Ok(FemModelBindingContext {
         part_name: doc.name.clone(),
@@ -1119,7 +1585,7 @@ fn capture_presolve_fem_proof(
     registry: Option<&crate::tnp::TnpRegistry>,
     binding: Option<&FemModelBindingContext>,
 ) -> Result<PreSolveFemProof, String> {
-    let actual_mp = verify_solid_matches_mass_props(solid, mass_props)?;
+    let actual_mp = verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let brep_solid_sha256 = compute_brep_solid_fingerprint_v3_with_mp(solid, &actual_mp)?;
     let input_geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
     let material_sha256 = compute_fem_material_fingerprint_v2(config.material)?;
@@ -1766,10 +2232,10 @@ impl FemResult {
                 self.moment_equilibrium_error_rel
             ));
         }
-        let strain_energy_ok = self.strain_energy_mj.is_finite() && self.strain_energy_mj >= 0.0;
+        let strain_energy_ok = self.strain_energy_mj.is_finite() && self.strain_energy_mj > 0.0;
         if !strain_energy_ok {
             errors.push(format!(
-                "Ungueltige Verzerrungsenergie (strain_energy_mj={}).",
+                "Ungueltige oder nicht-positive Verzerrungsenergie (strain_energy_mj={}).",
                 self.strain_energy_mj
             ));
         }
@@ -1925,8 +2391,28 @@ impl FemResult {
         let numerical_equilibrium_verified = num.valid;
         diagnostics.extend(num.errors);
 
+        const MAX_VERIFIED_GCI_PCT: f64 = 15.0;
+        const MAX_VERIFIED_PROBE_GCI_PCT: f64 = 25.0;
         let discretization_gci_verified = gci.map(|est| {
+            let ratios_ok =
+                est.r12.is_finite() && est.r23.is_finite() && est.r12 > 1.02 && est.r23 > 1.02;
+            let orders_finite =
+                est.observed_order_disp.is_finite() && est.observed_order_energy.is_finite();
+            let disp_gci_ok = est.gci_disp_fine_pct.is_finite()
+                && est.gci_disp_fine_pct >= 0.0
+                && est.gci_disp_fine_pct <= MAX_VERIFIED_GCI_PCT;
+            let energy_gci_ok = est.gci_energy_fine_pct.is_finite()
+                && est.gci_energy_fine_pct >= 0.0
+                && est.gci_energy_fine_pct <= MAX_VERIFIED_GCI_PCT;
+            let probe_gci_ok = est.gci_probe_stress_fine_pct.is_none_or(|p| {
+                p.is_finite() && (0.0..=MAX_VERIFIED_PROBE_GCI_PCT).contains(&p)
+            });
             let ok = est.monotonic_convergence
+                && ratios_ok
+                && orders_finite
+                && disp_gci_ok
+                && energy_gci_ok
+                && probe_gci_ok
                 && matches!(
                     est.disp_status,
                     GciConvergenceStatus::AsymptoticMonotonic
@@ -1940,8 +2426,8 @@ impl FemResult {
                 && est.fourth_grid_verified != Some(false);
             if !ok {
                 diagnostics.push(format!(
-                    "Richardson/GCI-Diskretisierungspruefung nicht bestanden (disp={:?}, energy={:?}, gci_disp={:.2}%).",
-                    est.disp_status, est.energy_status, est.gci_disp_fine_pct
+                    "Richardson/GCI-Diskretisierungspruefung nicht bestanden (disp={:?}, energy={:?}, gci_disp={:.2}%, gci_energy={:.2}%).",
+                    est.disp_status, est.energy_status, est.gci_disp_fine_pct, est.gci_energy_fine_pct
                 ));
             }
             ok
@@ -1955,6 +2441,27 @@ impl FemResult {
             externally_physically_validated: false,
             diagnostics,
         }
+    }
+
+    /// Generates an honest static linear-elastic $R_{p0,2}$ Nachweis report gated on this
+    /// result's live numerical invariants and mesh quality (blocking `"BESTANDEN"` if invariants
+    /// failed or `inverted_elements > 0`).
+    pub fn generate_nachweis_report(
+        &self,
+        part_name: &str,
+        material_name: &str,
+    ) -> (String, Vec<u8>) {
+        let invariants_ok = self.verify_numerical_invariants().valid;
+        crate::fem_direct::generate_fem_nachweis_report_verified(
+            part_name,
+            material_name,
+            self.yield_strength_mpa,
+            self.max_von_mises_mpa,
+            self.max_displacement_mm,
+            &self.mesher_used,
+            invariants_ok,
+            self.quality.as_ref(),
+        )
     }
 }
 
@@ -3682,6 +4189,546 @@ pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: usize) -> [us
     dims
 }
 
+/// Optional 3D volume stress probe evaluation request evaluated directly in `f64` on the solved
+/// 3D FEM volume mesh (Tet4/Tet10 barycentric shape functions or Hex8 trilinear interpolation)
+/// without ever mutating `RenderMesh`.
+struct VolumeProbeEval<'a> {
+    probes: &'a [Option<[f64; 3]>],
+    surface_tol_mm: f64,
+    out_vm_mpa: &'a mut Vec<Option<f64>>,
+}
+
+/// Computes signed Clapeyron strain energy `U = 0.5 * f^T u` (mJ when `f` in N, `u` in mm).
+/// Never masks negative work behind `.abs()` so indefinite/corrupted stiffness trips SPD invariants.
+#[inline]
+fn compute_signed_strain_energy_mj(rhs: &[f64], u: &[f64]) -> f64 {
+    0.5 * rhs.iter().zip(u).map(|(f, d)| f * d).sum::<f64>()
+}
+
+/// Solves a 3x3 linear system `M * x = b` in `f64` using scale-aware determinant guarding.
+fn solve_3x3_f64(m: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    let frob2 = m[0][0] * m[0][0]
+        + m[0][1] * m[0][1]
+        + m[0][2] * m[0][2]
+        + m[1][0] * m[1][0]
+        + m[1][1] * m[1][1]
+        + m[1][2] * m[1][2]
+        + m[2][0] * m[2][0]
+        + m[2][1] * m[2][1]
+        + m[2][2] * m[2][2];
+    let scale = (frob2 / 3.0).sqrt().powi(3);
+    if !det.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || det.abs() <= (1e-12 * scale).max(1e-300)
+    {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let c10 = m[0][2] * m[2][1] - m[0][1] * m[2][2];
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = m[0][1] * m[2][0] - m[0][0] * m[2][1];
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = m[0][2] * m[1][0] - m[0][0] * m[1][2];
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let x0 = (c00 * b[0] + c10 * b[1] + c20 * b[2]) * inv_det;
+    let x1 = (c01 * b[0] + c11 * b[1] + c21 * b[2]) * inv_det;
+    let x2 = (c02 * b[0] + c12 * b[1] + c22 * b[2]) * inv_det;
+    if x0.is_finite() && x1.is_finite() && x2.is_finite() {
+        Some([x0, x1, x2])
+    } else {
+        None
+    }
+}
+
+/// Computes exact `f64` tetrahedral barycentric coordinates `[L0, L1, L2, L3]` for point `p`
+/// in linear tetrahedron `(x0, x1, x2, x3)`.
+fn tet4_barycentric(
+    p: [f64; 3],
+    x0: [f64; 3],
+    x1: [f64; 3],
+    x2: [f64; 3],
+    x3: [f64; 3],
+) -> Option<[f64; 4]> {
+    let m = [
+        [x1[0] - x0[0], x2[0] - x0[0], x3[0] - x0[0]],
+        [x1[1] - x0[1], x2[1] - x0[1], x3[1] - x0[1]],
+        [x1[2] - x0[2], x2[2] - x0[2], x3[2] - x0[2]],
+    ];
+    let rhs = [p[0] - x0[0], p[1] - x0[1], p[2] - x0[2]];
+    let [l1, l2, l3] = solve_3x3_f64(m, rhs)?;
+    let l0 = 1.0 - l1 - l2 - l3;
+    if l0.is_finite() {
+        Some([l0, l1, l2, l3])
+    } else {
+        None
+    }
+}
+
+/// Evaluates 3D probe points directly on a solved Conformal Tet4 volume mesh in `f64` via
+/// linear tetrahedral barycentric shape-function interpolation of nodal Cauchy stress tensors,
+/// with a strictly bounded face-projection fallback for curved-boundary surface probes.
+fn eval_probes_on_tet4_volume(
+    probes: &[Option<[f64; 3]>],
+    node_coords: &[[f64; 3]],
+    tets: &[[usize; 4]],
+    node_sig: &[[f64; 6]],
+    clmax: f64,
+    surface_tol_mm: f64,
+) -> Vec<Option<f64>> {
+    const TET4_FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]];
+    let bounded_tol = surface_tol_mm.min((clmax.abs()).max(1.0)).max(1e-3);
+    let bounded_tol2 = bounded_tol * bounded_tol;
+
+    probes
+        .iter()
+        .map(|opt_pt| {
+            let pt = (*opt_pt)?;
+            if !pt.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let mut best_inside: Option<(f64, usize, [f64; 4])> = None;
+            let mut best_surf: Option<(f64, usize, [usize; 3], [f64; 3])> = None;
+
+            for (ti, tet) in tets.iter().enumerate() {
+                if tet
+                    .iter()
+                    .any(|&nid| nid >= node_coords.len() || nid >= node_sig.len())
+                {
+                    continue;
+                }
+                let p0 = node_coords[tet[0]];
+                let p1 = node_coords[tet[1]];
+                let p2 = node_coords[tet[2]];
+                let p3 = node_coords[tet[3]];
+                let mut tmin = [f64::INFINITY; 3];
+                let mut tmax = [f64::NEG_INFINITY; 3];
+                for p in [p0, p1, p2, p3] {
+                    for k in 0..3 {
+                        tmin[k] = tmin[k].min(p[k]);
+                        tmax[k] = tmax[k].max(p[k]);
+                    }
+                }
+                let pad = bounded_tol + 1e-4;
+                if pt[0] < tmin[0] - pad
+                    || pt[0] > tmax[0] + pad
+                    || pt[1] < tmin[1] - pad
+                    || pt[1] > tmax[1] + pad
+                    || pt[2] < tmin[2] - pad
+                    || pt[2] > tmax[2] + pad
+                {
+                    continue;
+                }
+                if let Some(l) = tet4_barycentric(pt, p0, p1, p2, p3) {
+                    let min_l = l[0].min(l[1]).min(l[2]).min(l[3]);
+                    if min_l >= -1e-6 && best_inside.is_none_or(|(cur, _, _)| min_l > cur) {
+                        best_inside = Some((min_l, ti, l));
+                    }
+                }
+                if best_inside.is_none() {
+                    let pts = [p0, p1, p2, p3];
+                    for f in TET4_FACES {
+                        let (d2, bary) =
+                            closest_point_on_triangle_bary(pt, pts[f[0]], pts[f[1]], pts[f[2]]);
+                        if d2 <= bounded_tol2 && best_surf.is_none_or(|(cur, _, _, _)| d2 < cur) {
+                            best_surf = Some((d2, ti, f, bary));
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, ti, l_raw)) = best_inside {
+                let mut l = [
+                    l_raw[0].clamp(0.0, 1.0),
+                    l_raw[1].clamp(0.0, 1.0),
+                    l_raw[2].clamp(0.0, 1.0),
+                    l_raw[3].clamp(0.0, 1.0),
+                ];
+                let sum = l[0] + l[1] + l[2] + l[3];
+                if !sum.is_finite() || sum <= 1e-12 {
+                    return None;
+                }
+                let inv = 1.0 / sum;
+                for v in &mut l {
+                    *v *= inv;
+                }
+                let tet = tets[ti];
+                let mut sig = [0.0_f64; 6];
+                for a in 0..4 {
+                    let ns = &node_sig[tet[a]];
+                    for k in 0..6 {
+                        sig[k] += l[a] * ns[k];
+                    }
+                }
+                let vm = von_mises_from_tensor(&sig);
+                vm.is_finite().then_some(vm)
+            } else if let Some((_, ti, f, bary)) = best_surf {
+                let tet = tets[ti];
+                let mut sig = [0.0_f64; 6];
+                for a in 0..3 {
+                    let ns = &node_sig[tet[f[a]]];
+                    for k in 0..6 {
+                        sig[k] += bary[a] * ns[k];
+                    }
+                }
+                let vm = von_mises_from_tensor(&sig);
+                vm.is_finite().then_some(vm)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Evaluates quadratic Tet10 shape functions `N[0..10]` at barycentric coordinates `[L0, L1, L2, L3]`.
+#[inline]
+fn tet10_shape_functions(l: [f64; 4]) -> [f64; 10] {
+    let mut n = [0.0_f64; 10];
+    for i in 0..4 {
+        n[i] = l[i] * (2.0 * l[i] - 1.0);
+    }
+    for (e_idx, &(a, b)) in TET10_EDGE_PAIRS.iter().enumerate() {
+        n[4 + e_idx] = 4.0 * l[a] * l[b];
+    }
+    n
+}
+
+/// Evaluates 3D probe points directly on a solved Conformal Tet10 volume mesh in `f64` via
+/// isoparametric Newton-Raphson inversion and exact quadratic Tet10 shape-function interpolation
+/// of nodal Cauchy stress tensors, with a bounded Tri6 sub-triangle boundary fallback.
+fn eval_probes_on_tet10_volume(
+    probes: &[Option<[f64; 3]>],
+    node_coords: &[[f64; 3]],
+    tets: &[[usize; 10]],
+    node_sig: &[[f64; 6]],
+    clmax: f64,
+    surface_tol_mm: f64,
+) -> Vec<Option<f64>> {
+    const DL: [[f64; 3]; 4] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    const TET10_REF_L: [[f64; 4]; 10] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.0, 0.0],
+        [0.0, 0.5, 0.5, 0.0],
+        [0.5, 0.0, 0.5, 0.0],
+        [0.5, 0.0, 0.0, 0.5],
+        [0.0, 0.0, 0.5, 0.5],
+        [0.0, 0.5, 0.0, 0.5],
+    ];
+    const TET10_FACE_SUBTRIS: [[usize; 3]; 16] = [
+        [0, 4, 6],
+        [4, 1, 5],
+        [6, 5, 2],
+        [4, 5, 6],
+        [0, 4, 7],
+        [4, 1, 9],
+        [7, 9, 3],
+        [4, 9, 7],
+        [1, 5, 9],
+        [5, 2, 8],
+        [9, 8, 3],
+        [5, 8, 9],
+        [0, 6, 7],
+        [6, 2, 8],
+        [7, 8, 3],
+        [6, 8, 7],
+    ];
+
+    let bounded_tol = surface_tol_mm.min((clmax.abs()).max(1.0)).max(1e-3);
+    let bounded_tol2 = bounded_tol * bounded_tol;
+
+    probes
+        .iter()
+        .map(|opt_pt| {
+            let pt = (*opt_pt)?;
+            if !pt.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let mut best_inside: Option<(f64, usize, [f64; 4])> = None;
+            let mut best_surf: Option<(f64, usize, [f64; 4])> = None;
+
+            for (ti, tet) in tets.iter().enumerate() {
+                if tet
+                    .iter()
+                    .any(|&nid| nid >= node_coords.len() || nid >= node_sig.len())
+                {
+                    continue;
+                }
+                let mut pts = [[0.0_f64; 3]; 10];
+                let mut tmin = [f64::INFINITY; 3];
+                let mut tmax = [f64::NEG_INFINITY; 3];
+                for a in 0..10 {
+                    let p = node_coords[tet[a]];
+                    pts[a] = p;
+                    for k in 0..3 {
+                        tmin[k] = tmin[k].min(p[k]);
+                        tmax[k] = tmax[k].max(p[k]);
+                    }
+                }
+                let pad = bounded_tol + 1e-4;
+                if pt[0] < tmin[0] - pad
+                    || pt[0] > tmax[0] + pad
+                    || pt[1] < tmin[1] - pad
+                    || pt[1] > tmax[1] + pad
+                    || pt[2] < tmin[2] - pad
+                    || pt[2] > tmax[2] + pad
+                {
+                    continue;
+                }
+                let elem_scale = ((tmax[0] - tmin[0]).powi(2)
+                    + (tmax[1] - tmin[1]).powi(2)
+                    + (tmax[2] - tmin[2]).powi(2))
+                .sqrt()
+                .max(1e-6);
+
+                if let Some(l_lin) = tet4_barycentric(pt, pts[0], pts[1], pts[2], pts[3]) {
+                    let min_lin = l_lin[0].min(l_lin[1]).min(l_lin[2]).min(l_lin[3]);
+                    let max_lin = l_lin[0].max(l_lin[1]).max(l_lin[2]).max(l_lin[3]);
+                    if min_lin >= -0.35 && max_lin <= 1.35 {
+                        let mut r = l_lin[1];
+                        let mut s = l_lin[2];
+                        let mut t = l_lin[3];
+                        let mut converged = false;
+                        for _iter in 0..8 {
+                            let l = [1.0 - r - s - t, r, s, t];
+                            let n = tet10_shape_functions(l);
+                            let mut x = [0.0_f64; 3];
+                            for i in 0..10 {
+                                x[0] += n[i] * pts[i][0];
+                                x[1] += n[i] * pts[i][1];
+                                x[2] += n[i] * pts[i][2];
+                            }
+                            let res = [x[0] - pt[0], x[1] - pt[1], x[2] - pt[2]];
+                            let res_norm =
+                                (res[0] * res[0] + res[1] * res[1] + res[2] * res[2]).sqrt();
+                            if res_norm <= 1e-10 * elem_scale {
+                                converged = true;
+                                break;
+                            }
+                            let mut jmat = [[0.0_f64; 3]; 3];
+                            for i in 0..4 {
+                                let f = 4.0 * l[i] - 1.0;
+                                for c in 0..3 {
+                                    let dn = f * DL[i][c];
+                                    jmat[0][c] += dn * pts[i][0];
+                                    jmat[1][c] += dn * pts[i][1];
+                                    jmat[2][c] += dn * pts[i][2];
+                                }
+                            }
+                            for (e_idx, &(a, b)) in TET10_EDGE_PAIRS.iter().enumerate() {
+                                let k = 4 + e_idx;
+                                for c in 0..3 {
+                                    let dn = 4.0 * (l[b] * DL[a][c] + l[a] * DL[b][c]);
+                                    jmat[0][c] += dn * pts[k][0];
+                                    jmat[1][c] += dn * pts[k][1];
+                                    jmat[2][c] += dn * pts[k][2];
+                                }
+                            }
+                            let Some(delta) = solve_3x3_f64(jmat, [-res[0], -res[1], -res[2]])
+                            else {
+                                break;
+                            };
+                            r += delta[0];
+                            s += delta[1];
+                            t += delta[2];
+                            if !r.is_finite()
+                                || !s.is_finite()
+                                || !t.is_finite()
+                                || r.abs() > 2.0
+                                || s.abs() > 2.0
+                                || t.abs() > 2.0
+                            {
+                                break;
+                            }
+                        }
+                        if converged {
+                            let l = [1.0 - r - s - t, r, s, t];
+                            let min_l = l[0].min(l[1]).min(l[2]).min(l[3]);
+                            if min_l >= -1e-6 && best_inside.is_none_or(|(cur, _, _)| min_l > cur) {
+                                best_inside = Some((min_l, ti, l));
+                            }
+                        }
+                    }
+                }
+
+                if best_inside.is_none() {
+                    for sub in TET10_FACE_SUBTRIS {
+                        let (d2, bary) = closest_point_on_triangle_bary(
+                            pt,
+                            pts[sub[0]],
+                            pts[sub[1]],
+                            pts[sub[2]],
+                        );
+                        if d2 <= bounded_tol2 && best_surf.is_none_or(|(cur, _, _)| d2 < cur) {
+                            let mut l = [0.0_f64; 4];
+                            for k in 0..4 {
+                                l[k] = bary[0] * TET10_REF_L[sub[0]][k]
+                                    + bary[1] * TET10_REF_L[sub[1]][k]
+                                    + bary[2] * TET10_REF_L[sub[2]][k];
+                            }
+                            best_surf = Some((d2, ti, l));
+                        }
+                    }
+                }
+            }
+
+            let chosen = if let Some((_, ti, l_raw)) = best_inside {
+                let mut l = [
+                    l_raw[0].clamp(0.0, 1.0),
+                    l_raw[1].clamp(0.0, 1.0),
+                    l_raw[2].clamp(0.0, 1.0),
+                    l_raw[3].clamp(0.0, 1.0),
+                ];
+                let sum = l[0] + l[1] + l[2] + l[3];
+                if !sum.is_finite() || sum <= 1e-12 {
+                    return None;
+                }
+                let inv = 1.0 / sum;
+                for v in &mut l {
+                    *v *= inv;
+                }
+                Some((ti, l))
+            } else {
+                best_surf.map(|(_, ti, l)| (ti, l))
+            };
+
+            let (ti, l) = chosen?;
+            let tet = tets[ti];
+            let n = tet10_shape_functions(l);
+            let mut sig = [0.0_f64; 6];
+            for a in 0..10 {
+                let ns = &node_sig[tet[a]];
+                for k in 0..6 {
+                    sig[k] += n[a] * ns[k];
+                }
+            }
+            let vm = von_mises_from_tensor(&sig);
+            vm.is_finite().then_some(vm)
+        })
+        .collect()
+}
+
+/// Evaluates 3D probe points directly on a solved Voxel Hex8 volume mesh in `f64` via
+/// trilinear Cauchy stress tensor interpolation with a strictly bounded active-cell fallback.
+#[allow(clippy::too_many_arguments)]
+fn eval_probes_on_hex8_volume(
+    probes: &[Option<[f64; 3]>],
+    node_map: &HashMap<(usize, usize, usize), usize>,
+    node_coords: &[[f64; 3]],
+    anchored_node: &[bool],
+    node_sig: &[[f64; 6]],
+    bmin: [f64; 3],
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    surface_tol_mm: f64,
+) -> Vec<Option<f64>> {
+    let h_max = hx.max(hy).max(hz);
+    let bounded_tol = surface_tol_mm.min((h_max * 1.15).max(1e-3)).max(1e-3);
+    let bounded_tol2 = bounded_tol * bounded_tol;
+
+    probes
+        .iter()
+        .map(|opt_pt| {
+            let pt = (*opt_pt)?;
+            if nx == 0 || ny == 0 || nz == 0 || !pt.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let fx = (pt[0] - bmin[0]) / hx;
+            let fy = (pt[1] - bmin[1]) / hy;
+            let fz = (pt[2] - bmin[2]) / hz;
+            if !fx.is_finite() || !fy.is_finite() || !fz.is_finite() {
+                return None;
+            }
+            let tol_x = bounded_tol / hx.max(1e-9);
+            let tol_y = bounded_tol / hy.max(1e-9);
+            let tol_z = bounded_tol / hz.max(1e-9);
+            if fx < -tol_x
+                || fx > nx as f64 + tol_x
+                || fy < -tol_y
+                || fy > ny as f64 + tol_y
+                || fz < -tol_z
+                || fz > nz as f64 + tol_z
+            {
+                return None;
+            }
+            let ix = (fx.floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+            let iy = (fy.floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+            let iz = (fz.floor() as isize).clamp(0, (nz - 1) as isize) as usize;
+            let tx = (fx - ix as f64).clamp(0.0, 1.0);
+            let ty = (fy - iy as f64).clamp(0.0, 1.0);
+            let tz = (fz - iz as f64).clamp(0.0, 1.0);
+            let mut corners = [0usize; 8];
+            let mut all_present = true;
+            'corners: for dz in 0..=1usize {
+                for dy in 0..=1usize {
+                    for dx in 0..=1usize {
+                        if let Some(&nid) = node_map.get(&(ix + dx, iy + dy, iz + dz)) {
+                            if nid < node_sig.len() {
+                                corners[(dz << 2) | (dy << 1) | dx] = nid;
+                            } else {
+                                all_present = false;
+                                break 'corners;
+                            }
+                        } else {
+                            all_present = false;
+                            break 'corners;
+                        }
+                    }
+                }
+            }
+            if all_present {
+                let wx = [1.0 - tx, tx];
+                let wy = [1.0 - ty, ty];
+                let wz = [1.0 - tz, tz];
+                let mut sig = [0.0_f64; 6];
+                for dz in 0..=1usize {
+                    for dy in 0..=1usize {
+                        for dx in 0..=1usize {
+                            let w = wx[dx] * wy[dy] * wz[dz];
+                            let ns = &node_sig[corners[(dz << 2) | (dy << 1) | dx]];
+                            for k in 0..6 {
+                                sig[k] += w * ns[k];
+                            }
+                        }
+                    }
+                }
+                let vm = von_mises_from_tensor(&sig);
+                return vm.is_finite().then_some(vm);
+            }
+
+            let mut best: Option<(f64, usize)> = None;
+            for (nid, &nc) in node_coords.iter().enumerate() {
+                if !anchored_node.get(nid).copied().unwrap_or(false) || nid >= node_sig.len() {
+                    continue;
+                }
+                let d2 =
+                    (nc[0] - pt[0]).powi(2) + (nc[1] - pt[1]).powi(2) + (nc[2] - pt[2]).powi(2);
+                if d2 <= bounded_tol2 && best.is_none_or(|(cur, _)| d2 < cur) {
+                    best = Some((d2, nid));
+                }
+            }
+            let (_, nid) = best?;
+            let vm = von_mises_from_tensor(&node_sig[nid]);
+            vm.is_finite().then_some(vm)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_conformal_tet4_gmsh(
     gmsh_bin: &Path,
@@ -3692,6 +4739,7 @@ fn run_conformal_tet4_gmsh(
     t0: Instant,
     ctx: &crate::job::JobContext,
     discrete_out: &mut Option<DiscreteSolveProof>,
+    probe_eval: Option<VolumeProbeEval<'_>>,
 ) -> Result<FemResult, String> {
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
@@ -4137,7 +5185,22 @@ fn run_conformal_tet4_gmsh(
             ));
         }
     };
-    let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
+    let strain_energy_mj: f64 = compute_signed_strain_energy_mj(&rhs, &u);
+    if !strain_energy_mj.is_finite() || strain_energy_mj <= 0.0 {
+        return Ok(fail_fem(
+            FemStatus::NotConverged,
+            "Conformal Tet4 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: Nicht-positive oder nicht-endliche Verzerrungsenergie (Tet4: U={strain_energy_mj:.4e} mJ <= 0)."
+            ),
+            warnings,
+        ));
+    }
     ctx.set_progress(0.85);
 
     // Volume-weighted 6-component stress-tensor averaging at nodes before computing Von-Mises
@@ -4229,30 +5292,41 @@ fn run_conformal_tet4_gmsh(
         f_app_norm,
         reaction_moment_n_mm,
     );
-    let node_vm: Vec<f64> = (0..num_nodes)
+    let node_sig: Vec<[f64; 6]> = (0..num_nodes)
         .map(|i| {
             if node_sig_w[i] > 1e-14 {
                 let inv_w = 1.0 / node_sig_w[i];
-                let avg_sig = [
+                [
                     node_sig_sum[i][0] * inv_w,
                     node_sig_sum[i][1] * inv_w,
                     node_sig_sum[i][2] * inv_w,
                     node_sig_sum[i][3] * inv_w,
                     node_sig_sum[i][4] * inv_w,
                     node_sig_sum[i][5] * inv_w,
-                ];
-                von_mises_from_tensor(&avg_sig)
+                ]
             } else {
-                0.0
+                [0.0; 6]
             }
         })
         .collect();
+    let node_vm: Vec<f64> = node_sig.iter().map(von_mises_from_tensor).collect();
     let max_node_vm = node_vm.iter().copied().fold(0.0_f64, f64::max);
     let max_vm = if max_node_vm > 1e-9 {
         max_node_vm
     } else {
         max_elem_vm
     };
+
+    if let Some(pe) = probe_eval {
+        *pe.out_vm_mpa = eval_probes_on_tet4_volume(
+            pe.probes,
+            &node_coords,
+            &tets,
+            &node_sig,
+            clmax,
+            pe.surface_tol_mm,
+        );
+    }
 
     let mut max_disp = 0.0_f64;
     for nid in 0..num_nodes {
@@ -5019,6 +6093,7 @@ fn solve_discrete_tet10_problem_internal(
     mesh: &RenderMesh,
     t0: Instant,
     ctx: &crate::job::JobContext,
+    probe_eval: Option<VolumeProbeEval<'_>>,
 ) -> (FemResult, Vec<[f64; 3]>) {
     let e_mpa = problem.youngs_modulus_mpa;
     let nu = problem.poissons_ratio;
@@ -5177,7 +6252,25 @@ fn solve_discrete_tet10_problem_internal(
             );
         }
     };
-    let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
+    let strain_energy_mj: f64 = compute_signed_strain_energy_mj(&rhs, &u);
+    if !strain_energy_mj.is_finite() || strain_energy_mj <= 0.0 {
+        return (
+            fail_fem(
+                FemStatus::NotConverged,
+                "Conformal Tet10 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!(
+                    "Abbruch: Nicht-positive oder nicht-endliche Verzerrungsenergie (Tet10: U={strain_energy_mj:.4e} mJ <= 0)."
+                ),
+                warnings,
+            ),
+            Vec::new(),
+        );
+    }
     ctx.set_progress(0.85);
 
     // Recover nodal stress tensors via exact linear Gauss-point extrapolation + volume-weighted
@@ -5189,12 +6282,15 @@ fn solve_discrete_tet10_problem_internal(
 
     let mut node_sig_sum = vec![[0.0_f64; 6]; num_nodes];
     let mut node_sig_w = vec![0.0_f64; num_nodes];
+    let mut elem_gp_sig_and_w: Vec<Option<crate::fem_direct::Tet10GaussStressSample>> =
+        Vec::with_capacity(problem.tets.len());
     let mut reaction_force_n = [0.0_f64; 3];
     let mut reaction_moment_n_mm = [0.0_f64; 3];
     let (pivot_r0, l_char_mm) = compute_mesh_pivot_and_lchar(&problem.node_coords);
 
     for (ti, tet) in problem.tets.iter().enumerate() {
         let Some(ref gp_data) = elem_gp[ti] else {
+            elem_gp_sig_and_w.push(None);
             continue;
         };
         let mut ue = [0.0_f64; 30];
@@ -5205,9 +6301,11 @@ fn solve_discrete_tet10_problem_internal(
         }
 
         let mut gp_sig = [[0.0_f64; 6]; 4];
+        let mut gp_w = [0.0_f64; 4];
         let mut elem_vol = 0.0_f64;
         for (g_idx, (bmat, w_vol)) in gp_data.iter().enumerate() {
             elem_vol += *w_vol;
+            gp_w[g_idx] = *w_vol;
             let mut eps = [0.0_f64; 6];
             for r_i in 0..6 {
                 let mut s = 0.0;
@@ -5277,6 +6375,7 @@ fn solve_discrete_tet10_problem_internal(
             }
             node_sig_w[nid] += elem_vol;
         }
+        elem_gp_sig_and_w.push(Some((gp_sig, gp_w)));
     }
 
     let f_app_norm = (problem.applied_force_n[0].powi(2)
@@ -5298,25 +6397,36 @@ fn solve_discrete_tet10_problem_internal(
         reaction_moment_n_mm,
     );
 
-    let node_vm: Vec<f64> = (0..num_nodes)
+    let node_sig: Vec<[f64; 6]> = (0..num_nodes)
         .map(|i| {
             if node_sig_w[i] > 1e-14 {
                 let inv_w = 1.0 / node_sig_w[i];
-                let avg_sig = [
+                [
                     node_sig_sum[i][0] * inv_w,
                     node_sig_sum[i][1] * inv_w,
                     node_sig_sum[i][2] * inv_w,
                     node_sig_sum[i][3] * inv_w,
                     node_sig_sum[i][4] * inv_w,
                     node_sig_sum[i][5] * inv_w,
-                ];
-                von_mises_from_tensor(&avg_sig)
+                ]
             } else {
-                0.0
+                [0.0; 6]
             }
         })
         .collect();
+    let node_vm: Vec<f64> = node_sig.iter().map(von_mises_from_tensor).collect();
     let max_vm = node_vm.iter().copied().fold(0.0_f64, f64::max);
+
+    if let Some(pe) = probe_eval {
+        *pe.out_vm_mpa = eval_probes_on_tet10_volume(
+            pe.probes,
+            &problem.node_coords,
+            &problem.tets,
+            &node_sig,
+            clmax,
+            pe.surface_tol_mm,
+        );
+    }
 
     let mut max_disp = 0.0_f64;
     let mut nodal_displacements_mm = Vec::with_capacity(num_nodes);
@@ -5344,15 +6454,12 @@ fn solve_discrete_tet10_problem_internal(
             0.0
         };
 
-    let corner_tets: Vec<[usize; 4]> = problem
-        .tets
-        .iter()
-        .map(|t| [t[0], t[1], t[2], t[3]])
-        .collect();
-    let quality = crate::fem_direct::compute_tet4_quality_and_zz_error(
+    let quality = crate::fem_direct::compute_tet10_quality_and_zz_error(
         &problem.node_coords,
-        &corner_tets,
-        &[],
+        &problem.tets,
+        &elem_gp_sig_and_w,
+        &node_sig,
+        nu,
     );
     warnings.extend(quality.warnings.iter().cloned());
     if !equilibrium_error_rel.is_finite()
@@ -5429,7 +6536,7 @@ pub fn build_discrete_tet10_problem(
     clmax_override_mm: Option<f64>,
     ctx: &crate::job::JobContext,
 ) -> Result<DiscreteTet10Problem, String> {
-    verify_solid_matches_mass_props(solid, mass_props)?;
+    verify_solid_matches_mesh_and_mass_props(solid, mesh, mass_props)?;
     let resolved_cfg = resolve_fem_boundaries(config, mesh, registry)?;
     let gmsh_bin = find_gmsh_binary().ok_or_else(|| {
         "Gmsh nicht gefunden (GMSH_BIN oder PATH pruefen) — Tet10-Netz nicht verfuegbar."
@@ -5464,7 +6571,7 @@ pub fn solve_discrete_tet10_problem(
 ) -> Result<DiscreteTet10Solution, String> {
     let t0 = Instant::now();
     let (result, nodal_displacements_mm) =
-        solve_discrete_tet10_problem_internal(problem, mesh, t0, ctx);
+        solve_discrete_tet10_problem_internal(problem, mesh, t0, ctx, None);
     if result.status != FemStatus::Valid {
         return Err(format!(
             "Tet10-Solve fehlgeschlagen ({:?}): {}",
@@ -5649,6 +6756,7 @@ fn run_conformal_tet10_gmsh(
     t0: Instant,
     ctx: &crate::job::JobContext,
     discrete_out: &mut Option<DiscreteSolveProof>,
+    probe_eval: Option<VolumeProbeEval<'_>>,
 ) -> Result<FemResult, String> {
     let problem = match build_discrete_tet10_problem_internal(
         gmsh_bin, solid, mesh, mass_props, config, None, t0, ctx,
@@ -5660,7 +6768,8 @@ fn run_conformal_tet10_gmsh(
         volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
         discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
     });
-    let (res, _nodal_disp) = solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx);
+    let (res, _nodal_disp) =
+        solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx, probe_eval);
     Ok(res)
 }
 
@@ -5757,6 +6866,7 @@ fn run_fem_analysis_internal_bound(
         registry,
         ctx,
         &mut discrete_proof,
+        None,
     );
     res.seal_integrity_from_presolve(presolve_proof, discrete_proof);
     res
@@ -5807,6 +6917,7 @@ pub fn run_fem_analysis_for_document(
     run_fem_analysis_on_snapshot(&snapshot, config, ctx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fem_analysis_with_tnp_inner(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -5815,6 +6926,7 @@ fn run_fem_analysis_with_tnp_inner(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
     discrete_out: &mut Option<DiscreteSolveProof>,
+    probe_eval: Option<VolumeProbeEval<'_>>,
 ) -> FemResult {
     let t0 = Instant::now();
     let e_mpa = config.material.youngs_modulus_mpa();
@@ -5886,6 +6998,7 @@ fn run_fem_analysis_with_tnp_inner(
     }
 
     // Try conformal 3D tetrahedral meshing via Gmsh when configured
+    let mut probe_eval = probe_eval;
     match config.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
             Some(bin) => {
@@ -5898,6 +7011,7 @@ fn run_fem_analysis_with_tnp_inner(
                     t0,
                     ctx,
                     discrete_out,
+                    probe_eval.take(),
                 ) {
                     Ok(res) => {
                         ctx.set_progress(1.0);
@@ -5956,6 +7070,7 @@ fn run_fem_analysis_with_tnp_inner(
                     t0,
                     ctx,
                     discrete_out,
+                    probe_eval.take(),
                 ) {
                     Ok(res) => {
                         ctx.set_progress(1.0);
@@ -6005,6 +7120,12 @@ fn run_fem_analysis_with_tnp_inner(
         },
         FemMesherKind::AutoConformalTet4 => {
             if let Some(bin) = find_gmsh_binary() {
+                let mut auto_probe_out = Vec::new();
+                let auto_pe = probe_eval.as_ref().map(|pe| VolumeProbeEval {
+                    probes: pe.probes,
+                    surface_tol_mm: pe.surface_tol_mm,
+                    out_vm_mpa: &mut auto_probe_out,
+                });
                 match run_conformal_tet4_gmsh(
                     &bin,
                     solid,
@@ -6014,8 +7135,12 @@ fn run_fem_analysis_with_tnp_inner(
                     t0,
                     ctx,
                     discrete_out,
+                    auto_pe,
                 ) {
                     Ok(res) => {
+                        if let Some(pe) = probe_eval.take() {
+                            *pe.out_vm_mpa = auto_probe_out;
+                        }
                         ctx.set_progress(1.0);
                         return res;
                     }
@@ -6498,15 +7623,43 @@ fn run_fem_analysis_with_tnp_inner(
             rhs[i] = 0.0;
         }
     }
-    if let (Ok(volume_mesh_sha256), Ok(discrete_bc_sha256)) = (
-        compute_volume_mesh_fingerprint_v3("hex8", &node_coords, &elem_nodes),
-        compute_discrete_bc_fingerprint_v3(&fixed_dof, &rhs),
-    ) {
-        *discrete_out = Some(DiscreteSolveProof {
-            volume_mesh_sha256,
-            discrete_bc_sha256,
-        });
-    }
+    let volume_mesh_sha256 =
+        match compute_volume_mesh_fingerprint_v3("hex8", &node_coords, &elem_nodes) {
+            Ok(h) => h,
+            Err(e) => {
+                return fail_fem(
+                    FemStatus::NotConverged,
+                    "Voxel Hex8",
+                    e_mpa,
+                    nu,
+                    sy_mpa,
+                    mesh.positions.len(),
+                    t0,
+                    format!("Abbruch: Voxel-Hex8 Volumennetz-Fingerprint fehlgeschlagen: {e}"),
+                    warnings,
+                );
+            }
+        };
+    let discrete_bc_sha256 = match compute_discrete_bc_fingerprint_v3(&fixed_dof, &rhs) {
+        Ok(h) => h,
+        Err(e) => {
+            return fail_fem(
+                FemStatus::NotConverged,
+                "Voxel Hex8",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!("Abbruch: Voxel-Hex8 Diskreter-BC-Fingerprint fehlgeschlagen: {e}"),
+                warnings,
+            );
+        }
+    };
+    *discrete_out = Some(DiscreteSolveProof {
+        volume_mesh_sha256,
+        discrete_bc_sha256,
+    });
 
     let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
     let t_solve = Instant::now();
@@ -6627,7 +7780,22 @@ fn run_fem_analysis_with_tnp_inner(
             );
         }
     };
-    let strain_energy_mj: f64 = 0.5 * rhs.iter().zip(&u).map(|(f, d)| f * d).sum::<f64>().abs();
+    let strain_energy_mj: f64 = compute_signed_strain_energy_mj(&rhs, &u);
+    if !strain_energy_mj.is_finite() || strain_energy_mj <= 0.0 {
+        return fail_fem(
+            FemStatus::NotConverged,
+            "Voxel Hex8",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            format!(
+                "Abbruch: Nicht-positive oder nicht-endliche Verzerrungsenergie (Voxel Hex8: U={strain_energy_mj:.4e} mJ <= 0)."
+            ),
+            warnings,
+        );
+    }
     ctx.set_progress(0.85);
 
     // 7. Compute stress tensors at all 8 Gauss points (±1/√3) and extrapolate trilinearly to corners
@@ -6686,25 +7854,43 @@ fn run_fem_analysis_with_tnp_inner(
         }
     }
 
-    let node_vm: Vec<f64> = (0..num_nodes)
+    let node_sig: Vec<[f64; 6]> = (0..num_nodes)
         .map(|i| {
             if node_sig_cnt[i] > 0 {
                 let inv = 1.0 / node_sig_cnt[i] as f64;
-                let avg = [
+                [
                     node_sig_sum[i][0] * inv,
                     node_sig_sum[i][1] * inv,
                     node_sig_sum[i][2] * inv,
                     node_sig_sum[i][3] * inv,
                     node_sig_sum[i][4] * inv,
                     node_sig_sum[i][5] * inv,
-                ];
-                von_mises_from_tensor(&avg)
+                ]
             } else {
-                0.0
+                [0.0; 6]
             }
         })
         .collect();
+    let node_vm: Vec<f64> = node_sig.iter().map(von_mises_from_tensor).collect();
     let max_vm = node_vm.iter().copied().fold(0.0_f64, f64::max);
+
+    if let Some(pe) = probe_eval {
+        *pe.out_vm_mpa = eval_probes_on_hex8_volume(
+            pe.probes,
+            &node_map,
+            &node_coords,
+            &anchored_node,
+            &node_sig,
+            bmin,
+            hx,
+            hy,
+            hz,
+            nx,
+            ny,
+            nz,
+            pe.surface_tol_mm,
+        );
+    }
 
     let mut max_disp = 0.0_f64;
     for nid in 0..num_nodes {
@@ -6718,13 +7904,17 @@ fn run_fem_analysis_with_tnp_inner(
     let mut vertex_von_mises_mpa = Vec::with_capacity(mesh.positions.len());
     let mut vertex_displacements = Vec::with_capacity(mesh.positions.len());
     let mut fallback_vertex_count = 0usize;
-    for &[vx, vy, vz] in &mesh.positions {
+    for vi in 0..mesh.positions.len() {
+        let [vx, vy, vz] = mesh.world_position_f64(vi).unwrap_or([
+            f64::from(mesh.positions[vi][0]),
+            f64::from(mesh.positions[vi][1]),
+            f64::from(mesh.positions[vi][2]),
+        ]);
         // Exact trilinear Hex8 cell interpolation when all 8 cell corners are present in the active
-        // 3D FEM volume mesh (ensures interior 3D probes & surface points interpolate smoothly
-        // without nearest-node step jumps across refinements).
-        let fx = (vx as f64 - bmin[0]) / hx;
-        let fy = (vy as f64 - bmin[1]) / hy;
-        let fz = (vz as f64 - bmin[2]) / hz;
+        // 3D FEM volume mesh (using floating-origin-exact f64 world positions).
+        let fx = (vx - bmin[0]) / hx;
+        let fy = (vy - bmin[1]) / hy;
+        let fz = (vz - bmin[2]) / hz;
         let mut trilinear_sample: Option<(f64, [f64; 3])> = None;
         if nx > 0 && ny > 0 && nz > 0 && fx.is_finite() && fy.is_finite() && fz.is_finite() {
             let ix = (fx.floor() as isize).clamp(0, (nx - 1) as isize) as usize;
@@ -6815,9 +8005,7 @@ fn run_fem_analysis_with_tnp_inner(
                     if !anchored_node[nid] {
                         continue;
                     }
-                    let d2 = (nc[0] - vx as f64).powi(2)
-                        + (nc[1] - vy as f64).powi(2)
-                        + (nc[2] - vz as f64).powi(2);
+                    let d2 = (nc[0] - vx).powi(2) + (nc[1] - vy).powi(2) + (nc[2] - vz).powi(2);
                     if d2 < best_d2 {
                         best_d2 = d2;
                         best = nid;
@@ -7633,8 +8821,13 @@ fn evaluate_quantity_gci(
         Some((p, res)) if p.is_finite() && p >= 0.05 => (p, Some(res), true),
         _ => (formal_p.min(0.5), None, false),
     };
-    let denom23 = (r23.powf(p_obs) - 1.0).max(1e-6);
-    let raw_gci_fine = rel23_pct / denom23;
+    // Clamp effective GCI order at `formal_p` when `p_obs > formal_p` so artificially inflated
+    // observed order (e.g. non-asymptotic cancellation artifacts) cannot unconservatively collapse
+    // discretization uncertainty toward zero (ASME V&V 20 / Oberkampf & Roy conservative bound).
+    let p_eff = p_obs.min(formal_p);
+    let denom23_obs = (r23.powf(p_obs) - 1.0).max(1e-6);
+    let denom23_gci = (r23.powf(p_eff) - 1.0).max(1e-6);
+    let raw_gci_fine = rel23_pct / denom23_gci;
 
     // Evaluate Roache's asymptotic range ratio against the FORMAL element order `formal_p`
     // (NEVER substituting `p_obs` back into its own defining equation, which is an algebraic
@@ -7661,7 +8854,7 @@ fn evaluate_quantity_gci(
     } else {
         GciConvergenceStatus::NonAsymptoticMonotonic
     };
-    let ext = f3 + e23 / denom23;
+    let ext = f3 + e23 / denom23_obs;
     QuantityGci {
         order: p_obs,
         extrapolated: ext,
@@ -8057,6 +9250,53 @@ fn closest_point_on_triangle_bary(
     dist_sq_bary([(1.0 - v - w).max(0.0), v, w])
 }
 
+/// Detects a mesh-refinement stress singularity using `ln(r)`-normalized growth exponents
+/// `alpha = ln(s_k / s_{k-1}) / ln(r_k)` and normalized slopes `(s_k - s_{k-1}) / ln(r_k)`.
+///
+/// Normalizes the observed relative stress rise to a reference mesh doubling (`r_ref = 2.0`),
+/// `sd_norm_2 = (1 - 2^(-alpha_23)) * 100%`, so small refinement ratios (e.g. `r = 1.1` on a
+/// Williams corner singularity `sigma ~ h^(-0.45)`) cannot hide behind a small raw step delta `sd`.
+///
+/// Returns `Some((alpha_23, is_diverging_power_law))` when `sd_norm_2 > (2.5 * target_stress_pct).max(12.0)`.
+/// `is_diverging_power_law` is `true` when the `ln(r)`-normalized slope is non-decaying
+/// (`slope_23 >= 0.90 * slope_12`), distinguishing genuine power-law/logarithmic singularities from
+/// smooth monotonic convergence from below.
+fn detect_stress_singularity_ln_r(
+    s0: f64,
+    s1: f64,
+    s2: f64,
+    r12: f64,
+    r23: f64,
+    target_stress_pct: f64,
+) -> Option<(f64, bool)> {
+    if ![s0, s1, s2, r12, r23, target_stress_pct]
+        .iter()
+        .all(|v| v.is_finite())
+        || s0 <= 0.0
+        || !(s2 > s1 && s1 > s0)
+        || r12 <= 1.02
+        || r23 <= 1.02
+    {
+        return None;
+    }
+    let ln_r12 = r12.ln();
+    let ln_r23 = r23.ln();
+    if ln_r12 <= 1e-9 || ln_r23 <= 1e-9 {
+        return None;
+    }
+    let alpha_23 = (s2 / s1).ln() / ln_r23;
+    let slope_12 = (s1 - s0) / ln_r12;
+    let slope_23 = (s2 - s1) / ln_r23;
+    let sd_norm_2_pct = (1.0 - 2.0_f64.powf(-alpha_23)) * 100.0;
+    let thresh_pct = (2.5 * target_stress_pct).max(12.0);
+    let is_diverging_power_law = slope_23 >= 0.90 * slope_12 && sd_norm_2_pct > thresh_pct;
+    if sd_norm_2_pct > thresh_pct {
+        Some((alpha_23, is_diverging_power_law))
+    } else {
+        None
+    }
+}
+
 /// Automatically refines the FEM mesh until displacement, Clapeyron strain energy, and stresses
 /// (or user probe points) stabilize within [`AdaptiveConvergenceConfig`] tolerances, checking
 /// DOF & RAM budgets BEFORE solving, never interpreting missing stress probes as 0 MPa, and
@@ -8086,10 +9326,11 @@ pub fn run_adaptive_mesh_convergence(
     .max(1.0);
     let max_surface_tol = (bbox_diag * 0.05).max(1.0);
 
-    // Pre-map optional 3D stress probe points onto mesh triangles with barycentric weights.
-    // Valid interior points (verified via OCCT BRepClass3d_SolidClassifier) or points within
-    // `max_surface_tol` of the B-Rep surface resolve cleanly; out-of-domain or non-finite
-    // probes stay `None` (NEVER silently converted to 0.0 MPa!).
+    // Pre-validate optional 3D stress probe points in exact f64 (preserving floating-origin
+    // precision and NEVER mutating `mesh.positions` or breaking `vert_face_ids` / B-Rep BCs).
+    // Valid interior points (OCCT BRepClass3d_SolidClassifier) or points within `max_surface_tol`
+    // of the B-Rep surface are evaluated directly on each solved 3D volume mesh via shape-function
+    // interpolation; out-of-domain or non-finite probes stay `None` (NEVER coerced to 0.0 MPa!).
     let finite_probes: Vec<[f64; 3]> = adaptive_cfg
         .probe_points_mm
         .iter()
@@ -8102,13 +9343,7 @@ pub fn run_adaptive_mesh_convergence(
         solid.classify_points_in_solid(&finite_probes)
     };
     let mut finite_cursor = 0usize;
-    let base_mesh_vert_count = mesh.positions.len();
-    let mut eval_mesh_opt: Option<RenderMesh> = if adaptive_cfg.probe_points_mm.is_empty() {
-        None
-    } else {
-        Some(mesh.clone())
-    };
-    let probe_vert_indices: Vec<Option<usize>> = adaptive_cfg
+    let validated_probes: Vec<Option<[f64; 3]>> = adaptive_cfg
         .probe_points_mm
         .iter()
         .map(|&pt| {
@@ -8126,30 +9361,21 @@ pub fn run_adaptive_mesh_convergence(
                     if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
                         continue;
                     }
-                    let p0 = mesh.positions[i0];
-                    let p1 = mesh.positions[i1];
-                    let p2 = mesh.positions[i2];
-                    let (d2, _bary) = closest_point_on_triangle_bary(
-                        pt,
-                        [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])],
-                        [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2])],
-                        [f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2])],
-                    );
+                    let (Some(p0), Some(p1), Some(p2)) = (
+                        mesh.world_position_f64(i0),
+                        mesh.world_position_f64(i1),
+                        mesh.world_position_f64(i2),
+                    ) else {
+                        continue;
+                    };
+                    let (d2, _bary) = closest_point_on_triangle_bary(pt, p0, p1, p2);
                     if d2 < best_d2 {
                         best_d2 = d2;
                     }
                 }
                 valid = best_d2.sqrt() <= max_surface_tol;
             }
-            if valid {
-                let em = eval_mesh_opt.as_mut()?;
-                let vidx = em.positions.len();
-                em.positions
-                    .push([pt[0] as f32, pt[1] as f32, pt[2] as f32]);
-                Some(vidx)
-            } else {
-                None
-            }
+            valid.then_some(pt)
         })
         .collect();
 
@@ -8199,22 +9425,24 @@ pub fn run_adaptive_mesh_convergence(
         let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
         let presolve_proof =
             capture_presolve_fem_proof(solid, mesh, mass_props, &cfg, registry, None).ok();
-        let eval_mesh_ref = eval_mesh_opt.as_ref().unwrap_or(mesh);
         let mut discrete_proof = None;
+        let mut probe_vm: Vec<Option<f64>> = vec![None; validated_probes.len()];
+        let probe_req = (!validated_probes.is_empty()).then(|| VolumeProbeEval {
+            probes: &validated_probes,
+            surface_tol_mm: max_surface_tol,
+            out_vm_mpa: &mut probe_vm,
+        });
         let mut res = run_fem_analysis_with_tnp_inner(
             solid,
-            eval_mesh_ref,
+            mesh,
             mass_props,
             &cfg,
             registry,
             &step_ctx,
             &mut discrete_proof,
+            probe_req,
         );
         if res.status == FemStatus::Cancelled {
-            if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
-                res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
-                res.vertex_displacements.truncate(base_mesh_vert_count);
-            }
             if let Some(proof) = presolve_proof {
                 res.seal_integrity_from_presolve(proof, discrete_proof);
             }
@@ -8234,10 +9462,6 @@ pub fn run_adaptive_mesh_convergence(
             break;
         }
         if res.status != FemStatus::Valid || !res.converged {
-            if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
-                res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
-                res.vertex_displacements.truncate(base_mesh_vert_count);
-            }
             if let Some(proof) = presolve_proof {
                 res.seal_integrity_from_presolve(proof, discrete_proof);
             }
@@ -8257,20 +9481,8 @@ pub fn run_adaptive_mesh_convergence(
             };
         }
 
-        // Sample 3D probe stress directly from the solved 3D FEM volume field (never from coarse
-        // 8-vertex display triangles!). Preserve missing/non-finite probes explicitly as `None`.
-        let probe_vm: Vec<Option<f64>> = probe_vert_indices
-            .iter()
-            .map(|opt_idx| {
-                let vidx = (*opt_idx)?;
-                let val = f64::from(*res.vertex_von_mises_mpa.get(vidx)?);
-                val.is_finite().then_some(val)
-            })
-            .collect();
-        if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
-            res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
-            res.vertex_displacements.truncate(base_mesh_vert_count);
-        }
+        // Preserve exact probe count (missing/out-of-volume probes remain `None`).
+        probe_vm.resize(validated_probes.len(), None);
         if let Some(proof) = presolve_proof {
             res.seal_integrity_from_presolve(proof, discrete_proof);
         }
@@ -8353,20 +9565,21 @@ pub fn run_adaptive_mesh_convergence(
         if steps.len() >= 2 {
             let prev = &steps[steps.len() - 2];
             let last = &steps[steps.len() - 1];
-            let step_refinement_ratio = match (prev.characteristic_h_mm, last.characteristic_h_mm) {
-                (Some(h_prev), Some(h_last))
-                    if h_prev.is_finite() && h_last.is_finite() && h_last > 0.0 =>
-                {
-                    h_prev / h_last
-                }
-                _ => {
-                    if prev.num_elements > 0 && last.num_elements > prev.num_elements {
-                        (last.num_elements as f64 / prev.num_elements as f64).cbrt()
-                    } else {
-                        1.0
+            let pair_refinement_ratio = |a: &AdaptiveConvergenceStep,
+                                         b: &AdaptiveConvergenceStep|
+             -> f64 {
+                match (a.characteristic_h_mm, b.characteristic_h_mm) {
+                    (Some(ha), Some(hb)) if ha.is_finite() && hb.is_finite() && hb > 0.0 => ha / hb,
+                    _ => {
+                        if a.num_elements > 0 && b.num_elements > a.num_elements {
+                            (b.num_elements as f64 / a.num_elements as f64).cbrt()
+                        } else {
+                            1.0
+                        }
                     }
                 }
             };
+            let step_refinement_ratio = pair_refinement_ratio(prev, last);
             let refined = last.num_elements > prev.num_elements && step_refinement_ratio > 1.02;
             let dd = last.disp_delta_pct.unwrap_or(f64::INFINITY);
             let ed = last.energy_delta_pct.unwrap_or(f64::INFINITY);
@@ -8386,11 +9599,34 @@ pub fn run_adaptive_mesh_convergence(
                     })
             };
 
+            let singularity_hit = if steps.len() >= 3
+                && refined
+                && dd <= target_disp
+                && ed <= target_energy
+                && probes_ok
+            {
+                let prev2 = &steps[steps.len() - 3];
+                let r12 = pair_refinement_ratio(prev2, prev);
+                detect_stress_singularity_ln_r(
+                    prev2.max_von_mises_mpa,
+                    prev.max_von_mises_mpa,
+                    last.max_von_mises_mpa,
+                    r12,
+                    step_refinement_ratio,
+                    target_stress,
+                )
+            } else {
+                None
+            };
+            let diverging_singularity_blocks_pass = last.probe_von_mises_mpa.is_empty()
+                && singularity_hit.is_some_and(|(_, is_div)| is_div);
+
             if refined
                 && dd <= target_disp
                 && ed <= target_energy
                 && sd <= target_stress
                 && probes_ok
+                && !diverging_singularity_blocks_pass
             {
                 let disc = compute_richardson_gci(&steps, base_cfg.mesher);
                 // P0 guard: when 3-grid Richardson verification is required (default), NEVER emit
@@ -8543,32 +9779,30 @@ pub fn run_adaptive_mesh_convergence(
                 }
             }
 
-            // Stress singularity detection: >= 3 levels, global displacement & strain energy converged,
-            // probes (if any) converged, yet peak von Mises keeps growing sharply across consecutive meshes.
-            if steps.len() >= 3 && refined && dd <= target_disp && ed <= target_energy && probes_ok
-            {
+            // Stress singularity detection (normalized by ln(r)): >= 3 levels, global displacement &
+            // strain energy converged, probes (if any) converged, yet peak von Mises grows sharply
+            // with refinement (including Williams corner singularities at small refinement ratio r).
+            if let Some((alpha_23, _is_div)) = singularity_hit {
                 let s0 = steps[steps.len() - 3].max_von_mises_mpa;
                 let s1 = prev.max_von_mises_mpa;
                 let s2 = last.max_von_mises_mpa;
-                if s2 > s1 && s1 > s0 && sd > (2.5 * target_stress).max(12.0) {
-                    warnings.push(format!(
-                        "Spannungssingularitaet vermutet: Verschiebung (dU={dd:.2}%) und Dehnenergie (dE={ed:.2}%) sind konvergiert, aber Max-Spannung steigt monoton ({s0:.1} -> {s1:.1} -> {s2:.1} MPa, +{sd:.1}%). Bitte Auswertung an Sondenpunkten oder Kerbradius verrunden."
-                    ));
-                    let disc = compute_richardson_gci(&steps, base_cfg.mesher);
-                    ctx.set_progress(1.0);
-                    return AdaptiveConvergenceReport {
-                        verdict: ConvergenceVerdict::StressSingularityDetected,
-                        verification_level: FemVerificationLevel::Unverified,
-                        summary_de: format!(
-                            "Globale Steifigkeit konvergiert (dU={dd:.2}%, dE={ed:.2}%), aber lokale Spannungssingularitaet erkannt ({s0:.1} -> {s1:.1} -> {s2:.1} MPa)."
-                        ),
-                        discretization_estimate: disc,
-                        steps,
-                        final_result,
-                        singularity_suspected: true,
-                        warnings,
-                    };
-                }
+                warnings.push(format!(
+                    "Spannungssingularitaet vermutet: Verschiebung (dU={dd:.2}%) und Dehnenergie (dE={ed:.2}%) sind konvergiert, aber Max-Spannung steigt monoton ({s0:.1} -> {s1:.1} -> {s2:.1} MPa, +{sd:.1}%, ln(r)-Exponent alpha={alpha_23:.2}). Bitte Auswertung an Sondenpunkten oder Kerbradius verrunden."
+                ));
+                let disc = compute_richardson_gci(&steps, base_cfg.mesher);
+                ctx.set_progress(1.0);
+                return AdaptiveConvergenceReport {
+                    verdict: ConvergenceVerdict::StressSingularityDetected,
+                    verification_level: FemVerificationLevel::Unverified,
+                    summary_de: format!(
+                        "Globale Steifigkeit konvergiert (dU={dd:.2}%, dE={ed:.2}%), aber lokale Spannungssingularitaet erkannt ({s0:.1} -> {s1:.1} -> {s2:.1} MPa, alpha={alpha_23:.2})."
+                    ),
+                    discretization_estimate: disc,
+                    steps,
+                    final_result,
+                    singularity_suspected: true,
+                    warnings,
+                };
             }
         }
 
@@ -10941,7 +12175,6 @@ pub fn run_multibody_contact_analysis(
             )
         })
         .collect();
-    let tol_eff = contact_tolerance_mm.max(clmax_a.max(clmax_b) * 0.75);
     crate::fem_physics::solve_multibody_contact_fem(&crate::fem_physics::MultiBodyContactInput {
         body_a: crate::fem_physics::ContactBodyMesh {
             name: "BodyA".into(),
@@ -10961,7 +12194,7 @@ pub fn run_multibody_contact_analysis(
         },
         contact_mode,
         contact_normal_a_to_b,
-        contact_tolerance_mm: tol_eff,
+        contact_tolerance_mm,
         contact_area_mm2: 0.0,
         bolt_pretension_n,
         fixed_nodes_a,
@@ -11085,7 +12318,6 @@ pub fn run_nbody_assembly_contact_analysis(
     }
 
     let mut bodies = Vec::with_capacity(n_parts);
-    let mut clmax_max = 0.0_f64;
     let mut fixed_nodes = Vec::new();
     let mut load_nodes = Vec::new();
 
@@ -11093,7 +12325,6 @@ pub fn run_nbody_assembly_contact_analysis(
         let mp = part.solid.mass_properties();
         let (nodes, tets, clmax) =
             build_conformal_tet4_for_multiphysics(&part.solid, &mp, config.grid_resolution)?;
-        clmax_max = clmax_max.max(clmax);
         let mesh = part.solid.tessellate(0.5, 0.35);
         if idx == fixed_body_index {
             fixed_nodes = select_multiphysics_bc_nodes(
@@ -11144,11 +12375,10 @@ pub fn run_nbody_assembly_contact_analysis(
             )
         })
         .collect();
-    let tol_eff = contact_tolerance_mm.max(clmax_max * 0.85);
     crate::fem_physics::solve_nbody_contact_fem(&crate::fem_physics::NBodyContactInput {
         bodies,
         contact_mode,
-        contact_tolerance_mm: tol_eff,
+        contact_tolerance_mm,
         fixed_body_index,
         fixed_nodes,
         fixed_dofs: vec![],
@@ -12715,5 +13945,541 @@ mod tests {
         );
         assert!(ac_rep.steps.len() >= 2);
         assert!(ac_rep.steps[0].strain_energy_mj > 0.0);
+    }
+
+    #[test]
+    fn repro_v19_7_adaptive_brep_face_bcs_with_volume_probes() {
+        // Reproduces P0 #2: adaptive mesh convergence with explicit B-Rep face_ids + interior
+        // 3D probe_points_mm previously pushed probes onto eval_mesh.positions, breaking
+        // `vert_face_ids.len() == positions.len()` -> `InvalidNoFixedNodes`, and breaking
+        // `has_floating_origin_local()`.
+        for &offset_x in &[0.0_f64, 250_000.0_f64] {
+            let bar = BrepSolid::make_box([60.0, 15.0, 15.0], [offset_x, 0.0, 0.0]).unwrap();
+            let mesh = bar.tessellate(0.5, 0.3);
+            let mp = bar.mass_properties();
+            let left_fid = mesh
+                .faces
+                .iter()
+                .find(|f| f.is_planar && f.normal[0] < -0.95)
+                .expect("left planar face")
+                .id;
+            let right_fid = mesh
+                .faces
+                .iter()
+                .find(|f| f.is_planar && f.normal[0] > 0.95)
+                .expect("right planar face")
+                .id;
+            let cfg = FemConfig {
+                fixed_side: BoundarySide::BottomY, // intentionally wrong; fixed_face_ids must govern
+                load_side: BoundarySide::BottomY,
+                fixed_face_ids: vec![left_fid],
+                load_face_ids: vec![right_fid],
+                force_n: [1000.0, 0.0, 0.0],
+                mesher: FemMesherKind::VoxelHex8,
+                ..FemConfig::default()
+            };
+            let acfg = AdaptiveConvergenceConfig {
+                start_resolution: 5,
+                max_resolution: 9,
+                resolution_step: 2,
+                target_disp_rel_pct: 20.0,
+                target_energy_rel_pct: 20.0,
+                target_stress_rel_pct: 25.0,
+                require_3grid_richardson: false,
+                probe_points_mm: vec![[offset_x + 30.0, 7.5, 7.5]],
+                ..AdaptiveConvergenceConfig::default()
+            };
+            let rep = run_adaptive_mesh_convergence(
+                &bar,
+                &mesh,
+                &mp,
+                &cfg,
+                &acfg,
+                None,
+                &crate::job::JobContext::new(),
+            );
+            assert_ne!(
+                rep.verdict,
+                ConvergenceVerdict::Failed,
+                "Adaptive convergence with B-Rep face BCs + probes at offset_x={offset_x} must NOT fail: {} / {:?}",
+                rep.summary_de,
+                rep.warnings
+            );
+            let probe_val = rep.steps[0].probe_von_mises_mpa[0]
+                .expect("valid interior probe stress must be evaluated");
+            // Uniaxial tension: F = 1000 N, A = 15 * 15 = 225 mm^2 -> sigma = 4.444 MPa
+            assert!(
+                (probe_val - (1000.0 / 225.0)).abs() < 1.0,
+                "Expected interior probe von Mises ~4.44 MPa at offset_x={offset_x}, got {probe_val}"
+            );
+            let final_res = rep.final_result.as_ref().expect("final result");
+            assert_eq!(final_res.vertex_von_mises_mpa.len(), mesh.positions.len());
+            assert!(final_res.verify_integrity());
+        }
+
+        // Also verify Conformal Tet4 & Tet10 volume barycentric probe evaluation with B-Rep face BCs
+        if find_gmsh_binary().is_some() {
+            let bar = BrepSolid::make_box([60.0, 15.0, 15.0], [0.0, 0.0, 0.0]).unwrap();
+            let mesh = bar.tessellate(0.5, 0.3);
+            let mp = bar.mass_properties();
+            let left_fid = mesh
+                .faces
+                .iter()
+                .find(|f| f.is_planar && f.normal[0] < -0.95)
+                .unwrap()
+                .id;
+            let right_fid = mesh
+                .faces
+                .iter()
+                .find(|f| f.is_planar && f.normal[0] > 0.95)
+                .unwrap()
+                .id;
+            for mesher in [
+                FemMesherKind::ConformalTet4Gmsh,
+                FemMesherKind::ConformalTet10Gmsh,
+            ] {
+                let cfg = FemConfig {
+                    fixed_side: BoundarySide::BottomY,
+                    load_side: BoundarySide::BottomY,
+                    fixed_face_ids: vec![left_fid],
+                    load_face_ids: vec![right_fid],
+                    force_n: [1000.0, 0.0, 0.0],
+                    mesher,
+                    ..FemConfig::default()
+                };
+                let acfg = AdaptiveConvergenceConfig {
+                    start_resolution: 5,
+                    max_resolution: 7,
+                    resolution_step: 2,
+                    target_disp_rel_pct: 25.0,
+                    target_energy_rel_pct: 25.0,
+                    target_stress_rel_pct: 30.0,
+                    require_3grid_richardson: false,
+                    probe_points_mm: vec![[30.0, 7.5, 7.5]],
+                    ..AdaptiveConvergenceConfig::default()
+                };
+                let rep = run_adaptive_mesh_convergence(
+                    &bar,
+                    &mesh,
+                    &mp,
+                    &cfg,
+                    &acfg,
+                    None,
+                    &crate::job::JobContext::new(),
+                );
+                assert_ne!(
+                    rep.verdict,
+                    ConvergenceVerdict::Failed,
+                    "Adaptive convergence ({mesher:?}) with B-Rep face BCs + 3D probe failed: {}",
+                    rep.summary_de
+                );
+                let p_vm =
+                    rep.steps[0].probe_von_mises_mpa[0].expect("interior probe stress on tet mesh");
+                assert!(
+                    (p_vm - (1000.0 / 225.0)).abs() < 1.2,
+                    "Expected ~4.44 MPa on {mesher:?} interior probe, got {p_vm}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repro_v19_7_same_mass_properties_foreign_mesh_rejected_at_0m_and_250m() {
+        // Reproduces P0 #5: two 20x20x20 cubes with centered Ø8 through-hole along X vs Z have
+        // IDENTICAL MassProperties (volume, surface area, CoM, bbox, num_faces, num_edges, num_solids).
+        // Pairing solid_X with mesh_Z MUST fail closed in capture_fem_model_binding_from_parts
+        // and FemSolveSnapshot::capture_from_parts at BOTH 0 m and 250 m!
+        for &offset_x in &[0.0_f64, 250_000.0_f64] {
+            let cube = BrepSolid::make_box([20.0, 20.0, 20.0], [offset_x, 0.0, 0.0]).unwrap();
+            let hole_x =
+                BrepSolid::make_cylinder(4.0, 24.0, [offset_x - 2.0, 10.0, 10.0], [1.0, 0.0, 0.0])
+                    .unwrap();
+            let hole_z =
+                BrepSolid::make_cylinder(4.0, 24.0, [offset_x + 10.0, 10.0, -2.0], [0.0, 0.0, 1.0])
+                    .unwrap();
+            let solid_x = cube.cut(&hole_x).unwrap();
+            let solid_z = cube.cut(&hole_z).unwrap();
+
+            let mesh_x = solid_x.tessellate(0.25, 0.35);
+            let mesh_z = solid_z.tessellate(0.25, 0.35);
+            let mp_x = solid_x.mass_properties();
+            let mp_z = solid_z.mass_properties();
+
+            // Confirm identical MassProperties precondition
+            assert_eq!(mp_x.num_faces, mp_z.num_faces);
+            assert_eq!(mp_x.num_edges, mp_z.num_edges);
+            assert_eq!(mp_x.num_solids, mp_z.num_solids);
+            assert!((mp_x.volume_mm3 - mp_z.volume_mm3).abs() < 1e-3);
+            assert!((mp_x.surface_area_mm2 - mp_z.surface_area_mm2).abs() < 1e-3);
+
+            let doc = crate::document::PartDocument::empty("SameMassPropsCube");
+            let reg = crate::tnp::TnpRegistry::new();
+
+            // Genuine matched pair MUST succeed quickly
+            let t_chk = Instant::now();
+            assert!(
+                verify_solid_matches_mesh_and_mass_props(&solid_x, &mesh_x, &mp_x).is_ok(),
+                "verify_solid_matches_mesh_and_mass_props must succeed on matched pair at offset_x={offset_x}"
+            );
+            let chk_ms = t_chk.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "verify_solid_matches_mesh_and_mass_props (cube+hole, offset_x={offset_x}): {chk_ms:.3} ms"
+            );
+            assert!(
+                capture_fem_model_binding_from_parts(
+                    &doc,
+                    false,
+                    &[],
+                    &solid_x,
+                    &mesh_x,
+                    &mp_x,
+                    &reg
+                )
+                .is_ok(),
+                "Genuine matched (solid_X, mesh_X) at offset_x={offset_x} must succeed"
+            );
+            assert!(
+                FemSolveSnapshot::capture_from_parts(
+                    &doc,
+                    false,
+                    &[],
+                    &solid_x,
+                    Arc::new(mesh_x.clone()),
+                    mp_x,
+                    reg.clone(),
+                )
+                .is_ok(),
+                "Genuine matched FemSolveSnapshot at offset_x={offset_x} must succeed"
+            );
+
+            // Foreign mesh_Z paired with solid_X (despite identical MassProperties!) MUST FAIL CLOSED!
+            assert!(
+                capture_fem_model_binding_from_parts(
+                    &doc, false, &[], &solid_x, &mesh_z, &mp_x, &reg
+                )
+                .is_err(),
+                "Foreign mesh_Z with identical MassProperties at offset_x={offset_x} MUST be rejected by capture_fem_model_binding_from_parts"
+            );
+            assert!(
+                FemSolveSnapshot::capture_from_parts(
+                    &doc,
+                    false,
+                    &[],
+                    &solid_x,
+                    Arc::new(mesh_z.clone()),
+                    mp_x,
+                    reg.clone(),
+                )
+                .is_err(),
+                "Foreign mesh_Z with identical MassProperties at offset_x={offset_x} MUST be rejected by FemSolveSnapshot::capture_from_parts"
+            );
+
+            // Spoofed mesh: valid solid_X face table paired with foreign mesh_Z triangles/vertices MUST ALSO FAIL CLOSED!
+            let mut spoofed_mesh = mesh_z.clone();
+            spoofed_mesh.faces = mesh_x.faces.clone();
+            assert!(
+                capture_fem_model_binding_from_parts(
+                    &doc,
+                    false,
+                    &[],
+                    &solid_x,
+                    &spoofed_mesh,
+                    &mp_x,
+                    &reg,
+                )
+                .is_err(),
+                "Spoofed mesh with solid_X faces metadata but mesh_Z triangles at offset_x={offset_x} MUST fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn repro_v19_7_gci_order_clamping_and_verification_pillars_bounds() {
+        // 1. Inflated observed order p_obs = 8.0 on Tet10 (formal_p = 2.0) MUST clamp p_eff = 2.0
+        //    in GCI calculation so uncertainty cannot collapse toward zero.
+        let r12 = 1.20_f64;
+        let r23 = 1.25_f64;
+        let h3 = 1.0_f64;
+        let h2 = h3 * r23;
+        let h1 = h2 * r12;
+        let mk = |h: f64, n: usize| AdaptiveConvergenceStep {
+            grid_resolution: 8,
+            num_elements: n,
+            num_dofs: n * 3,
+            characteristic_h_mm: Some(h),
+            max_displacement_mm: 10.0 - 0.05 * h.powf(8.0),
+            strain_energy_mj: 50.0 - 0.25 * h.powf(8.0),
+            max_von_mises_mpa: 100.0,
+            probe_von_mises_mpa: Vec::new(),
+            disp_delta_pct: None,
+            energy_delta_pct: None,
+            stress_delta_pct: None,
+            equilibrium_error_rel: 1e-9,
+            elapsed_ms: 1.0,
+        };
+        let steps = vec![mk(h1, 500), mk(h2, 1_000), mk(h3, 2_000)];
+        let est = compute_richardson_gci(&steps, FemMesherKind::ConformalTet10Gmsh)
+            .expect("high-order GCI");
+        assert!(
+            (est.observed_order_disp - 8.0).abs() < 0.05,
+            "observed_order_disp should still report true solved p_obs ~ 8.0, got {}",
+            est.observed_order_disp
+        );
+        let f2 = steps[1].max_displacement_mm;
+        let f3 = steps[2].max_displacement_mm;
+        let rel23_pct = ((f3 - f2).abs() / f3.abs()) * 100.0;
+        let expected_clamped_gci = 3.0 * rel23_pct / (r23.powf(2.0) - 1.0);
+        assert!(
+            est.gci_disp_fine_pct >= expected_clamped_gci - 1e-6,
+            "Inflated p_obs=8.0 MUST clamp p_eff=min(p_obs, formal_p=2.0) in GCI: expected >= {expected_clamped_gci:.4}%, got {:.4}%",
+            est.gci_disp_fine_pct
+        );
+
+        // 2. verification_pillars() MUST fail discretization_gci_verified on excessive (> 15%) or NaN/Inf GCI
+        let bar = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0; 3]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let res = run_fem_analysis(
+            &bar,
+            &mesh,
+            &mp,
+            &FemConfig {
+                mesher: FemMesherKind::VoxelHex8,
+                grid_resolution: 5,
+                force_n: [0.0, -200.0, 0.0],
+                ..FemConfig::default()
+            },
+        );
+        for bad_gci_val in [250.0_f64, f64::NAN, f64::INFINITY, -1.0_f64] {
+            let mut bad_est = est.clone();
+            bad_est.gci_disp_fine_pct = bad_gci_val;
+            let pillars = res.verification_pillars(None, Some(&bad_est));
+            assert_eq!(
+                pillars.discretization_gci_verified,
+                Some(false),
+                "verification_pillars MUST reject GCI={bad_gci_val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repro_v19_7_tet10_zz_stress_error_is_genuine_nonzero_on_bending() {
+        if find_gmsh_binary().is_none() {
+            return;
+        }
+        let beam = BrepSolid::make_box([100.0, 20.0, 20.0], [0.0; 3]).unwrap();
+        let mesh = beam.tessellate(0.5, 0.35);
+        let mp = beam.mass_properties();
+        let res = run_fem_analysis(
+            &beam,
+            &mesh,
+            &mp,
+            &FemConfig {
+                mesher: FemMesherKind::ConformalTet10Gmsh,
+                grid_resolution: 6,
+                fixed_side: BoundarySide::LeftX,
+                load_side: BoundarySide::RightX,
+                force_n: [0.0, -1000.0, 0.0],
+                ..FemConfig::default()
+            },
+        );
+        assert_eq!(res.status, FemStatus::Valid);
+        let q = res.quality.as_ref().expect("Tet10 quality report");
+        assert!(
+            q.zz_stress_error_pct.is_finite() && q.zz_stress_error_pct > 0.05,
+            "Coarse Tet10 bending MUST report genuine non-zero ZZ stress error (not fake 0.00% from empty slice!), got {:.4}%",
+            q.zz_stress_error_pct
+        );
+    }
+
+    #[test]
+    fn repro_v19_7_voxel_hex8_floating_origin_world_position_f64() {
+        // At 250,000 mm (250 m), f32 ULP is 0.015625 mm. On a fine 2x4x2 mm part (or a 20x40x20 mm
+        // cantilever where f32 positions are quantized/perturbed while local_positions+origin_offset_mm
+        // hold exact f64 coords), Voxel Hex8 MUST map stresses via `mesh.world_position_f64()`.
+        let offset = 250_000.0_f64;
+        let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [offset, 0.0, 0.0]).unwrap();
+        let mut mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        assert!(mesh.has_floating_origin_local());
+        // Corrupt ONLY the legacy f32 `mesh.positions` by +50 mm while keeping exact floating-origin
+        // `origin_offset_mm + local_positions` intact: if Voxel Hex8 wrongly reads raw `mesh.positions`
+        // instead of `world_position_f64`, every vertex misses the [offset, offset+20] grid and
+        // triggers fallback_vertex_count == mesh.positions.len()!
+        for p in &mut mesh.positions {
+            p[0] += 50.0;
+        }
+        let res = run_fem_analysis(
+            &bar,
+            &mesh,
+            &mp,
+            &FemConfig {
+                mesher: FemMesherKind::VoxelHex8,
+                grid_resolution: 6,
+                fixed_side: BoundarySide::BottomY,
+                load_side: BoundarySide::TopY,
+                force_n: [0.0, -40_000.0, 0.0],
+                ..FemConfig::default()
+            },
+        );
+        assert_eq!(res.status, FemStatus::Valid, "errors={:?}", res.errors);
+        assert_eq!(
+            res.fallback_vertex_count, 0,
+            "Voxel Hex8 vertex mapping MUST use world_position_f64() rather than raw f32 mesh.positions"
+        );
+        let max_v_vm = res
+            .vertex_von_mises_mpa
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (f64::from(max_v_vm) - 100.0).abs() < 10.0,
+            "Expected ~100 MPa uniaxial compression on 20x20 cross-section at 250 m, got {max_v_vm}"
+        );
+    }
+
+    #[test]
+    fn repro_v19_7_negative_strain_energy_and_ln_r_singularity_and_volume_probe_bounds() {
+        // 1. Signed strain energy must NEVER mask negative work behind `.abs()`
+        let rhs = [1000.0, 0.0, 0.0];
+        let u_bad = [-0.25, 0.0, 0.0];
+        let u_neg = compute_signed_strain_energy_mj(&rhs, &u_bad);
+        assert!(
+            u_neg < 0.0 && (u_neg + 125.0).abs() < 1e-12,
+            "Negative strain energy must remain signed (-125.0 mJ), got {u_neg}"
+        );
+
+        let bar = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0; 3]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let mut fem_neg = run_fem_analysis(
+            &bar,
+            &mesh,
+            &mp,
+            &FemConfig {
+                mesher: FemMesherKind::VoxelHex8,
+                grid_resolution: 5,
+                force_n: [0.0, -200.0, 0.0],
+                ..FemConfig::default()
+            },
+        );
+        assert_eq!(fem_neg.status, FemStatus::Valid);
+        assert!(fem_neg.verify_numerical_invariants().valid);
+
+        fem_neg.strain_energy_mj = -10.0;
+        let inv_neg = fem_neg.verify_numerical_invariants();
+        assert!(!inv_neg.valid && !inv_neg.strain_energy_ok);
+        let (md_neg, _) = fem_neg.generate_nachweis_report("NegEnergy", "42CrMo4");
+        assert!(
+            !md_neg.contains("BESTANDEN"),
+            "Nachweis report must block BESTANDEN when numerical invariants fail:\n{md_neg}"
+        );
+
+        fem_neg.strain_energy_mj = 0.0;
+        assert!(
+            !fem_neg.verify_numerical_invariants().strain_energy_ok,
+            "Zero strain energy must fail SPD numerical invariants"
+        );
+
+        // 2. Singularity detection normalized by ln(r):
+        //    Williams corner singularity sigma(h) = 100 * h^(-0.45) at small r = 1.1:
+        //    raw sd is only 4.38% (< 5% target_stress!), yet alpha_23 = 0.45 and slope grows -> MUST detect!
+        let h0 = 1.21_f64;
+        let h1 = 1.10_f64;
+        let h2 = 1.00_f64;
+        let s0 = 100.0 * h0.powf(-0.45);
+        let s1 = 100.0 * h1.powf(-0.45);
+        let s2 = 100.0 * h2.powf(-0.45);
+        let hit = detect_stress_singularity_ln_r(s0, s1, s2, h0 / h1, h1 / h2, 5.0)
+            .expect("Williams singularity at r=1.1 MUST be detected via ln(r) normalization");
+        assert!(
+            (hit.0 - 0.45).abs() < 1e-3 && hit.1,
+            "Expected diverging power-law singularity alpha~0.45, got {hit:?}"
+        );
+
+        // Smooth convergent stress sigma(h) = 100 - 2*h^2 MUST NOT trigger singularity!
+        let sc0 = 100.0 - 2.0 * 16.0;
+        let sc1 = 100.0 - 2.0 * 4.0;
+        let sc2 = 100.0 - 2.0 * 1.0;
+        assert!(
+            detect_stress_singularity_ln_r(sc0, sc1, sc2, 2.0, 2.0, 5.0).is_none(),
+            "Smooth convergent stress sequence must NOT be misclassified as a singularity"
+        );
+
+        // 3. Direct f64 Tet4/Tet10 volume probe barycentric interpolation accuracy + out-of-volume rejection
+        let tet4_nodes = [
+            [250_000.0, 0.0, 0.0],
+            [250_010.0, 0.0, 0.0],
+            [250_000.0, 10.0, 0.0],
+            [250_000.0, 0.0, 10.0],
+        ];
+        let tet4_conn = [[0, 1, 2, 3]];
+        // Linear uniaxial stress field sigma_xx(x) = 10 * (x - 250_000) MPa -> at x=250_002.5, sigma_xx = 25 MPa
+        let tet4_sig = [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let probe_res = eval_probes_on_tet4_volume(
+            &[
+                Some([250_002.5, 2.5, 2.5]),   // exact interior point
+                Some([250_050.0, 50.0, 50.0]), // far outside volume -> MUST be None
+            ],
+            &tet4_nodes,
+            &tet4_conn,
+            &tet4_sig,
+            10.0,
+            1.0,
+        );
+        let vm_in = probe_res[0].expect("interior probe at 250 m");
+        assert!(
+            (vm_in - 25.0).abs() < 1e-9,
+            "Exact f64 Tet4 barycentric probe at 250 m expected 25.0 MPa, got {vm_in}"
+        );
+        assert!(
+            probe_res[1].is_none(),
+            "Out-of-volume Tet4 probe must return None, got {:?}",
+            probe_res[1]
+        );
+
+        // 4. Direct f64 Tet10 quadratic isoparametric volume probe interpolation at 250 m + out-of-volume rejection
+        //    Quadratic uniaxial stress field sigma_xx(x) = (x - 250_000)^2 MPa on [0..10]^3 corner tet:
+        //    at x = 250_002.5 (r = 0.25), exact sigma_xx = 6.25 MPa!
+        let tet10_nodes = [
+            [250_000.0, 0.0, 0.0],
+            [250_010.0, 0.0, 0.0],
+            [250_000.0, 10.0, 0.0],
+            [250_000.0, 0.0, 10.0],
+            [250_005.0, 0.0, 0.0], // 4=(0,1)
+            [250_005.0, 5.0, 0.0], // 5=(1,2)
+            [250_000.0, 5.0, 0.0], // 6=(0,2)
+            [250_000.0, 0.0, 5.0], // 7=(0,3)
+            [250_000.0, 5.0, 5.0], // 8=(2,3)
+            [250_005.0, 0.0, 5.0], // 9=(1,3)
+        ];
+        let tet10_conn = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]];
+        let tet10_sig: [[f64; 6]; 10] = tet10_nodes.map(|p| {
+            let dx = p[0] - 250_000.0;
+            [dx * dx, 0.0, 0.0, 0.0, 0.0, 0.0]
+        });
+        let probe10_res = eval_probes_on_tet10_volume(
+            &[Some([250_002.5, 2.5, 2.5]), Some([250_050.0, 50.0, 50.0])],
+            &tet10_nodes,
+            &tet10_conn,
+            &tet10_sig,
+            10.0,
+            1.0,
+        );
+        let vm10_in = probe10_res[0].expect("interior Tet10 probe at 250 m");
+        assert!(
+            (vm10_in - 6.25).abs() < 1e-8,
+            "Exact f64 quadratic Tet10 probe at 250 m expected 6.25 MPa, got {vm10_in}"
+        );
+        assert!(
+            probe10_res[1].is_none(),
+            "Out-of-volume Tet10 probe must return None, got {:?}",
+            probe10_res[1]
+        );
     }
 }

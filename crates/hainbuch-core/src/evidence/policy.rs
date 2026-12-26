@@ -46,6 +46,10 @@ pub struct ValidationPolicy {
     /// Require an attached, integrity-verified `NODE_STRUCTURAL_FEM` node (`FemIntegrityCertificate`).
     #[serde(default)]
     pub require_verified_fem: bool,
+    /// Reject unverified non-conformal `VoxelHex8` (or unknown) FEM fallback solves on
+    /// `NODE_STRUCTURAL_FEM` for release-grade approval.
+    #[serde(default)]
+    pub forbid_voxel_fem_fallback: bool,
 }
 
 impl ValidationPolicy {
@@ -66,6 +70,7 @@ impl ValidationPolicy {
             require_calibrated_physical_certificates: false,
             require_lab_signed_certificates: false,
             require_verified_fem: false,
+            forbid_voxel_fem_fallback: false,
         }
     }
 
@@ -86,6 +91,7 @@ impl ValidationPolicy {
             require_calibrated_physical_certificates: false,
             require_lab_signed_certificates: false,
             require_verified_fem: false,
+            forbid_voxel_fem_fallback: true,
         }
     }
 
@@ -116,6 +122,7 @@ impl ValidationPolicy {
             require_calibrated_physical_certificates: false,
             require_lab_signed_certificates: false,
             require_verified_fem: false,
+            forbid_voxel_fem_fallback: true,
         }
     }
 
@@ -147,6 +154,7 @@ impl ValidationPolicy {
             require_calibrated_physical_certificates: true,
             require_lab_signed_certificates: false,
             require_verified_fem: false,
+            forbid_voxel_fem_fallback: true,
         }
     }
 
@@ -178,6 +186,7 @@ impl ValidationPolicy {
             require_calibrated_physical_certificates: false,
             require_lab_signed_certificates: false,
             require_verified_fem: false,
+            forbid_voxel_fem_fallback: true,
         }
     }
 }

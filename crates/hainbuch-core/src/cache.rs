@@ -275,10 +275,11 @@ impl ContentCacheInner {
         self.tail = Some(idx);
     }
 
-    fn remove_slot(&mut self, idx: usize) {
+    fn remove_slot(&mut self, idx: usize) -> Option<CachedSolidArtifact> {
         self.unlink(idx);
         let key = std::mem::take(&mut self.nodes[idx].key);
-        if let Some(old) = self.nodes[idx].val.take() {
+        let evicted = self.nodes[idx].val.take();
+        if let Some(ref old) = evicted {
             let bytes = old.estimated_bytes.max(1);
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
             self.total_native_occt_bytes = self
@@ -297,11 +298,14 @@ impl ContentCacheInner {
         self.nodes[idx].occupied = false;
         self.index.remove(&key);
         self.free_slots.push(idx);
+        evicted
     }
 
-    fn evict_lru_one(&mut self) -> bool {
+    fn evict_lru_one(&mut self, evicted: &mut Vec<CachedSolidArtifact>) -> bool {
         if let Some(oldest) = self.head {
-            self.remove_slot(oldest);
+            if let Some(old) = self.remove_slot(oldest) {
+                evicted.push(old);
+            }
             self.evictions += 1;
             true
         } else {
@@ -336,25 +340,30 @@ impl ContentCacheInner {
         }
     }
 
-    fn insert(&mut self, key: String, val: CachedSolidArtifact) {
+    fn insert(&mut self, key: String, val: CachedSolidArtifact) -> Vec<CachedSolidArtifact> {
+        let mut evicted = Vec::new();
         // Never cache errored artifacts in the shared clean cache (FIX-05)
         if val.has_errors {
-            return;
+            evicted.push(val);
+            return evicted;
         }
         let item_bytes = val.estimated_bytes.max(1);
         let item_native = val.native_occt_bytes;
         // If a single artifact exceeds the entire cache byte budget, skip caching rather than
         // flushing the cache and overflowing the budget.
         if item_bytes > self.max_bytes {
-            return;
+            evicted.push(val);
+            return evicted;
         }
         if let Some(&existing_idx) = self.index.get(&key) {
-            self.remove_slot(existing_idx);
+            if let Some(old) = self.remove_slot(existing_idx) {
+                evicted.push(old);
+            }
         }
         while self.index.len() >= self.max_entries
             || self.total_bytes.saturating_add(item_bytes) > self.max_bytes
         {
-            if !self.evict_lru_one() {
+            if !self.evict_lru_one(&mut evicted) {
                 break;
             }
         }
@@ -382,24 +391,29 @@ impl ContentCacheInner {
         self.total_native_occt_bytes = self.total_native_occt_bytes.saturating_add(item_native);
         self.index.insert(key, idx);
         self.push_tail(idx);
+        evicted
     }
 
-    fn set_memory_budget(&mut self, max_bytes: usize) {
+    fn set_memory_budget(&mut self, max_bytes: usize) -> Vec<CachedSolidArtifact> {
         self.max_bytes = max_bytes.max(4 * 1024);
+        let mut evicted = Vec::new();
         while self.total_bytes > self.max_bytes {
-            if !self.evict_lru_one() {
+            if !self.evict_lru_one(&mut evicted) {
                 break;
             }
         }
+        evicted
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> Vec<CachedSolidArtifact> {
+        let mut evicted = Vec::with_capacity(self.index.len());
         for node in &mut self.nodes {
             if let Some(old) = node.val.take() {
                 if Arc::strong_count(&old.solid) > 1 {
                     self.evicted_live_refs
                         .push((Arc::downgrade(&old.solid), old.estimated_bytes.max(1)));
                 }
+                evicted.push(old);
             }
         }
         self.index.clear();
@@ -414,6 +428,7 @@ impl ContentCacheInner {
         self.misses = 0;
         self.evictions = 0;
         self.single_flight_coalesced = 0;
+        evicted
     }
 }
 
@@ -887,11 +902,21 @@ pub fn cache_get(key: &str) -> Option<CachedSolidArtifact> {
 }
 
 /// Inserts a built & tessellated solid into the process-wide content-addressable cache.
+/// Evicted artifacts are returned out of the mutex and dropped after releasing the lock so
+/// `ShapeHandle::~ShapeHandle()` waiting on `g_occt_kernel_mutex` never stalls concurrent readers.
 pub fn cache_insert(artifact: CachedSolidArtifact) {
-    if let Ok(mut guard) = global_cache().lock() {
-        let key = artifact.content_key.clone();
-        guard.insert(key, artifact);
+    if artifact.has_errors {
+        return;
     }
+    let key = artifact.content_key.clone();
+    let evicted = {
+        if let Ok(mut guard) = global_cache().lock() {
+            guard.insert(key, artifact)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(evicted);
 }
 
 /// Returns global cache hit/miss/memory/native-OCCT/RSS/eviction/single-flight statistics.
@@ -923,17 +948,29 @@ pub fn cache_stats() -> CacheStats {
 
 /// Adjusts the process-wide memory budget (bytes) of the solid cache, immediately evicting
 /// least-recently-used entries in O(1) per eviction until usage is within budget (FIX-07).
+/// Evicted artifacts are dropped strictly after releasing the global cache mutex.
 pub fn cache_set_memory_budget_bytes(max_bytes: usize) {
-    if let Ok(mut guard) = global_cache().lock() {
-        guard.set_memory_budget(max_bytes);
-    }
+    let evicted = {
+        if let Ok(mut guard) = global_cache().lock() {
+            guard.set_memory_budget(max_bytes)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(evicted);
 }
 
 /// Clears all entries and resets hit/miss/eviction counters (useful in deterministic benchmarks/tests).
+/// Cleared artifacts are dropped strictly after releasing the global cache mutex.
 pub fn cache_clear() {
-    if let Ok(mut guard) = global_cache().lock() {
-        guard.clear();
-    }
+    let evicted = {
+        if let Ok(mut guard) = global_cache().lock() {
+            guard.clear()
+        } else {
+            Vec::new()
+        }
+    };
+    drop(evicted);
 }
 
 /// Builds (or retrieves from the SHA-256 content-addressable cache) a `PartDocument`'s
@@ -1101,5 +1138,131 @@ mod tests {
             part_content_key(&doc_nan, f64::NAN),
             part_content_key(&doc_nan, f64::INFINITY)
         );
+    }
+
+    fn make_test_artifact(
+        key: &str,
+        estimated_bytes: usize,
+        native_occt_bytes: usize,
+        has_errors: bool,
+        revision: u64,
+    ) -> CachedSolidArtifact {
+        let solid = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("box");
+        let mass_props = solid.mass_properties();
+        CachedSolidArtifact {
+            content_key: key.to_string(),
+            solid: Arc::new(Mutex::new(solid)),
+            mesh: Arc::new(RenderMesh::default()),
+            mass_props,
+            diagnostics: Arc::new(Vec::new()),
+            has_errors,
+            estimated_bytes,
+            native_occt_bytes,
+            revision,
+        }
+    }
+
+    #[test]
+    fn content_cache_returns_evicted_artifacts_for_drop_outside_mutex() {
+        let mut inner = ContentCacheInner::new(8, 128 * 1024);
+
+        let a1 = make_test_artifact("k1", 50 * 1024, 10 * 1024, false, 1);
+        let a2 = make_test_artifact("k2", 50 * 1024, 10 * 1024, false, 2);
+        assert!(inner.insert("k1".into(), a1).is_empty());
+        assert!(inner.insert("k2".into(), a2).is_empty());
+        assert_eq!(inner.index.len(), 2);
+        assert_eq!(inner.total_bytes, 100 * 1024);
+        assert_eq!(inner.total_native_occt_bytes, 20 * 1024);
+        assert_eq!(inner.evictions, 0);
+
+        // Inserting k3 exceeds 128 KiB budget and must return evicted k1 still alive
+        // (strong_count == 1) so the caller drops its OCCT ShapeHandle outside the mutex.
+        let a3 = make_test_artifact("k3", 50 * 1024, 12 * 1024, false, 3);
+        let evicted = inner.insert("k3".into(), a3);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].content_key, "k1");
+        assert_eq!(Arc::strong_count(&evicted[0].solid), 1);
+        assert_eq!(inner.index.len(), 2);
+        assert_eq!(inner.total_bytes, 100 * 1024);
+        assert_eq!(inner.total_native_occt_bytes, 22 * 1024);
+        assert_eq!(inner.evictions, 1);
+        assert_eq!(inner.prune_evicted_refs(), (0, 0));
+        drop(evicted);
+
+        // Replacing an existing key must also return the replaced artifact out of the lock.
+        let a2_new = make_test_artifact("k2", 50 * 1024, 11 * 1024, false, 4);
+        let replaced = inner.insert("k2".into(), a2_new);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].content_key, "k2");
+        assert_eq!(replaced[0].revision, 2);
+        assert_eq!(Arc::strong_count(&replaced[0].solid), 1);
+        drop(replaced);
+
+        // Rejected artifacts (errored or oversized) are also returned to drop outside the lock.
+        let err_art = make_test_artifact("k_err", 8 * 1024, 1024, true, 5);
+        let rejected_err = inner.insert("k_err".into(), err_art);
+        assert_eq!(rejected_err.len(), 1);
+        assert_eq!(Arc::strong_count(&rejected_err[0].solid), 1);
+        drop(rejected_err);
+
+        let huge_art = make_test_artifact("k_huge", 512 * 1024, 1024, false, 6);
+        let rejected_huge = inner.insert("k_huge".into(), huge_art);
+        assert_eq!(rejected_huge.len(), 1);
+        assert_eq!(Arc::strong_count(&rejected_huge[0].solid), 1);
+        drop(rejected_huge);
+
+        // Pin k3 externally before shrinking budget -> set_memory_budget returns evicted items
+        // outside lock and tracks externally pinned Weak refs consistently.
+        let pinned_k3 = inner.get("k3").expect("k3 present");
+        let evicted_budget = inner.set_memory_budget(4 * 1024);
+        assert_eq!(evicted_budget.len(), 2);
+        assert_eq!(inner.index.len(), 0);
+        assert_eq!(inner.total_bytes, 0);
+        assert_eq!(inner.total_native_occt_bytes, 0);
+        drop(evicted_budget);
+        assert_eq!(inner.prune_evicted_refs(), (1, 50 * 1024));
+        drop(pinned_k3);
+        assert_eq!(inner.prune_evicted_refs(), (0, 0));
+
+        // clear() returns all cached artifacts to drop outside the lock and resets stats.
+        let mut inner2 = ContentCacheInner::new(8, 128 * 1024);
+        assert!(inner2
+            .insert(
+                "c1".into(),
+                make_test_artifact("c1", 20 * 1024, 4096, false, 10)
+            )
+            .is_empty());
+        assert!(inner2
+            .insert(
+                "c2".into(),
+                make_test_artifact("c2", 20 * 1024, 4096, false, 11)
+            )
+            .is_empty());
+        let cleared = inner2.clear();
+        assert_eq!(cleared.len(), 2);
+        assert!(cleared.iter().all(|a| Arc::strong_count(&a.solid) == 1));
+        assert_eq!(inner2.index.len(), 0);
+        assert_eq!(inner2.total_bytes, 0);
+        assert_eq!(inner2.total_native_occt_bytes, 0);
+        assert_eq!(inner2.hits, 0);
+        assert_eq!(inner2.misses, 0);
+        assert_eq!(inner2.evictions, 0);
+        drop(cleared);
+    }
+
+    #[test]
+    fn global_cache_replace_and_reject_drop_outside_mutex_and_keep_stats_consistent() {
+        let key = "test_global_evict_outside_mutex_unique_key".to_string();
+        let first = make_test_artifact(&key, 8 * 1024, 1024, false, 101);
+        let second = make_test_artifact(&key, 8 * 1024, 1024, false, 102);
+
+        cache_insert(first);
+        cache_insert(second);
+
+        let fetched = cache_get(&key).expect("updated entry present");
+        assert_eq!(fetched.revision, 102);
+        let stats = cache_stats();
+        assert!(stats.entries >= 1);
+        assert!(stats.memory_bytes >= 8 * 1024);
     }
 }

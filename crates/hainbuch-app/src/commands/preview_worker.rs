@@ -154,17 +154,20 @@ impl Drop for AsyncPreviewWorker {
     fn drop(&mut self) {
         self.active_cancel.cancel();
         self.mailbox.shutdown.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.mailbox.pending.lock() {
+        {
+            let mut guard = self
+                .mailbox
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *guard = None;
             self.mailbox.condvar.notify_all();
         }
-        // Only join synchronously when the worker is already idle so cancelling or committing a
-        // feature NEVER blocks the 60 FPS UI thread waiting on an uninterruptible OCCT kernel call;
-        // a busy worker sees `shutdown == true` immediately after finishing and exits cleanly.
-        if !self.mailbox.busy.load(Ordering::Acquire) {
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+        // Always join the worker thread cleanly after cancelling its cooperative token so a
+        // detached thread holding `RebuildCache` / OCCT `ShapeHandle`s can never race static
+        // destruction of `g_occt_kernel_mutex` during process exit.
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
         }
     }
 }
@@ -197,9 +200,14 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
         let Some(job) = req else {
             continue;
         };
-        if job.cancel.is_cancelled() || job.generation != mailbox.latest_gen.load(Ordering::Acquire)
+        if mailbox.shutdown.load(Ordering::Acquire)
+            || job.cancel.is_cancelled()
+            || job.generation != mailbox.latest_gen.load(Ordering::Acquire)
         {
             mailbox.busy.store(false, Ordering::Release);
+            if mailbox.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             continue;
         }
 
@@ -222,11 +230,15 @@ fn preview_worker_loop(mailbox: Arc<SharedMailbox>) {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         // Drop result cleanly if superseded or cooperatively cancelled inside eval/OCCT
-        if out.cancelled
+        if mailbox.shutdown.load(Ordering::Acquire)
+            || out.cancelled
             || job.cancel.is_cancelled()
             || job.generation != mailbox.latest_gen.load(Ordering::Acquire)
         {
             mailbox.busy.store(false, Ordering::Release);
+            if mailbox.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             continue;
         }
 
@@ -436,5 +448,34 @@ mod tests {
         assert_eq!(full.evaluated_features, total_features);
         assert!(full.solid.is_some());
         assert!(full.mass_props.volume_mm3 > 40_000.0);
+    }
+
+    #[test]
+    fn async_preview_worker_drop_while_busy_joins_thread_cleanly() {
+        let (doc, sk_id) = cube_doc_with_sketch();
+        let mut worker = AsyncPreviewWorker::new();
+        let mailbox = Arc::clone(&worker.mailbox);
+
+        let _ = worker.submit(
+            doc,
+            "DropWhileBusy".into(),
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 25.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        // Drop immediately while job is queued or actively running: must cancel, wake, and join
+        // synchronously so zero detached worker threads remain alive after Drop returns.
+        drop(worker);
+
+        assert!(mailbox.shutdown.load(Ordering::Acquire));
+        assert!(!mailbox.busy.load(Ordering::Acquire));
+        assert_eq!(
+            Arc::strong_count(&mailbox),
+            1,
+            "worker thread must have fully exited and been joined before AsyncPreviewWorker::drop returned"
+        );
     }
 }

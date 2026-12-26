@@ -365,6 +365,19 @@ struct RootHashes {
     kinematics: ContentHash,
     clamping_loads: ContentHash,
     requirements: ContentHash,
+    fem_brep_solid_sha256: String,
+    fem_geometry_sha256: String,
+    fem_material_sha256: String,
+    fem_tnp_registry_sha256: String,
+    geometry_fingerprint_error: Option<String>,
+    material_fingerprint_error: Option<String>,
+}
+
+struct DocumentModelFingerprints {
+    model_hash: ContentHash,
+    brep_solid_sha256: String,
+    geometry_sha256: String,
+    tnp_registry_sha256: String,
 }
 
 fn quantize_for_hash(v: f64) -> f64 {
@@ -375,12 +388,141 @@ fn quantize_for_hash(v: f64) -> f64 {
     }
 }
 
+fn compute_document_model_fingerprints_from_parts(
+    doc: &PartDocument,
+    geometry_stale: bool,
+    blocked_feature_ids: &[crate::FeatureId],
+    solid: Option<&hainbuch_kernel::BrepSolid>,
+    mesh: &hainbuch_kernel::RenderMesh,
+    mass_props: &hainbuch_kernel::MassProperties,
+    tnp_registry: &crate::tnp::TnpRegistry,
+) -> Result<DocumentModelFingerprints, String> {
+    #[derive(Serialize)]
+    struct GeomRootPayload<'a> {
+        features: &'a [crate::FeatureNode],
+        parameters: &'a [crate::GlobalParameter],
+        parameter_bindings: &'a [crate::ParameterBinding],
+        rollback_count: Option<usize>,
+        geometry_stale: bool,
+        blocked_feature_ids: &'a [crate::FeatureId],
+        has_solid: bool,
+        volume_mm3: f64,
+        surface_area_mm2: f64,
+        bbox_min: [f64; 3],
+        bbox_max: [f64; 3],
+        face_count: usize,
+        edge_count: usize,
+        fem_brep_solid_sha256: &'a str,
+        fem_geometry_sha256: &'a str,
+        fem_tnp_registry_sha256: &'a str,
+    }
+    let has_solid = solid.is_some();
+    let fem_brep_solid_sha256 = match solid {
+        Some(s) => crate::fem::compute_brep_solid_fingerprint_v3(s)?,
+        None => String::new(),
+    };
+    let fem_geometry_sha256 = crate::fem::compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
+    let fem_tnp_registry_sha256 =
+        crate::fem::compute_fem_tnp_registry_fingerprint_v2(Some(tnp_registry))?;
+    let geom_payload = GeomRootPayload {
+        features: &doc.features,
+        parameters: &doc.parameters,
+        parameter_bindings: &doc.parameter_bindings,
+        rollback_count: doc.rollback_count,
+        geometry_stale,
+        blocked_feature_ids,
+        has_solid,
+        volume_mm3: quantize_for_hash(mass_props.volume_mm3),
+        surface_area_mm2: quantize_for_hash(mass_props.surface_area_mm2),
+        bbox_min: mass_props.bbox_min.map(quantize_for_hash),
+        bbox_max: mass_props.bbox_max.map(quantize_for_hash),
+        face_count: mesh.faces.len(),
+        edge_count: mesh.edges.len(),
+        fem_brep_solid_sha256: &fem_brep_solid_sha256,
+        fem_geometry_sha256: &fem_geometry_sha256,
+        fem_tnp_registry_sha256: &fem_tnp_registry_sha256,
+    };
+    Ok(DocumentModelFingerprints {
+        model_hash: ContentHash::from_json(&geom_payload),
+        brep_solid_sha256: fem_brep_solid_sha256,
+        geometry_sha256: fem_geometry_sha256,
+        tnp_registry_sha256: fem_tnp_registry_sha256,
+    })
+}
+
+fn domain_separated_model_hash_error(
+    doc: &PartDocument,
+    has_solid: bool,
+    err: &str,
+) -> ContentHash {
+    #[derive(Serialize)]
+    struct ModelHashErrorPayload<'a> {
+        domain: &'static str,
+        part_name: &'a str,
+        has_solid: bool,
+        feature_count: usize,
+        error: &'a str,
+    }
+    ContentHash::from_json(&ModelHashErrorPayload {
+        domain: "hainbuch-document-model-hash-fingerprint-error-v1",
+        part_name: &doc.name,
+        has_solid,
+        feature_count: doc.features.len(),
+        error: err,
+    })
+}
+
+/// Fallible authoritative canonical document/model revision hash shared by
+/// [`EngineeringEvidenceGraph::model_hash`] and [`crate::fem::capture_fem_model_binding`].
+///
+/// Fails closed (`Err`) if B-Rep solid, mesh/mass geometry, or TNP registry fingerprinting fails
+/// instead of silently substituting empty digest strings.
+pub fn try_compute_document_model_hash(
+    doc: &PartDocument,
+    build: &RebuildOutput,
+) -> Result<ContentHash, String> {
+    try_compute_document_model_hash_from_parts(
+        doc,
+        build.geometry_stale,
+        &build.blocked_feature_ids,
+        build.solid.as_ref(),
+        &build.mesh,
+        &build.mass_props,
+        &build.tnp_registry,
+    )
+}
+
+/// Fallible part-by-part variant of [`try_compute_document_model_hash`] returning an explicit
+/// `Result` without silent empty-hash fallbacks.
+pub fn try_compute_document_model_hash_from_parts(
+    doc: &PartDocument,
+    geometry_stale: bool,
+    blocked_feature_ids: &[crate::FeatureId],
+    solid: Option<&hainbuch_kernel::BrepSolid>,
+    mesh: &hainbuch_kernel::RenderMesh,
+    mass_props: &hainbuch_kernel::MassProperties,
+    tnp_registry: &crate::tnp::TnpRegistry,
+) -> Result<ContentHash, String> {
+    compute_document_model_fingerprints_from_parts(
+        doc,
+        geometry_stale,
+        blocked_feature_ids,
+        solid,
+        mesh,
+        mass_props,
+        tnp_registry,
+    )
+    .map(|fp| fp.model_hash)
+}
+
 /// Computes the single authoritative canonical document/model revision hash shared by
 /// [`EngineeringEvidenceGraph::model_hash`] and [`crate::fem::capture_fem_model_binding`].
 ///
 /// Binds the full parametric feature tree, parameters, parameter bindings, rollback state,
 /// staleness/blocked flags, B-Rep mass properties, deterministic v2 full mesh/topology fingerprint,
-/// and deterministic v2 TNP registry fingerprint.
+/// and deterministic v2 TNP registry fingerprint. Prefer [`try_compute_document_model_hash`] for
+/// explicit `Result` propagation; on fingerprint failure this wrapper emits a domain-separated
+/// error-tagged hash instead of silently substituting empty component digests.
 pub fn compute_document_model_hash(doc: &PartDocument, build: &RebuildOutput) -> ContentHash {
     compute_document_model_hash_from_parts(
         doc,
@@ -404,52 +546,18 @@ pub fn compute_document_model_hash_from_parts(
     mass_props: &hainbuch_kernel::MassProperties,
     tnp_registry: &crate::tnp::TnpRegistry,
 ) -> ContentHash {
-    #[derive(Serialize)]
-    struct GeomRootPayload<'a> {
-        features: &'a [crate::FeatureNode],
-        parameters: &'a [crate::GlobalParameter],
-        parameter_bindings: &'a [crate::ParameterBinding],
-        rollback_count: Option<usize>,
-        geometry_stale: bool,
-        blocked_feature_ids: &'a [crate::FeatureId],
-        has_solid: bool,
-        volume_mm3: f64,
-        surface_area_mm2: f64,
-        bbox_min: [f64; 3],
-        bbox_max: [f64; 3],
-        face_count: usize,
-        edge_count: usize,
-        fem_brep_solid_sha256: String,
-        fem_geometry_sha256: String,
-        fem_tnp_registry_sha256: String,
-    }
-    let has_solid = solid.is_some();
-    let fem_brep_solid_sha256 = solid
-        .and_then(|s| crate::fem::compute_brep_solid_fingerprint_v3(s).ok())
-        .unwrap_or_default();
-    let fem_geometry_sha256 =
-        crate::fem::compute_fem_geometry_fingerprint_v2(mesh, mass_props).unwrap_or_default();
-    let fem_tnp_registry_sha256 =
-        crate::fem::compute_fem_tnp_registry_fingerprint_v2(Some(tnp_registry)).unwrap_or_default();
-    let geom_payload = GeomRootPayload {
-        features: &doc.features,
-        parameters: &doc.parameters,
-        parameter_bindings: &doc.parameter_bindings,
-        rollback_count: doc.rollback_count,
+    match try_compute_document_model_hash_from_parts(
+        doc,
         geometry_stale,
         blocked_feature_ids,
-        has_solid,
-        volume_mm3: quantize_for_hash(mass_props.volume_mm3),
-        surface_area_mm2: quantize_for_hash(mass_props.surface_area_mm2),
-        bbox_min: mass_props.bbox_min.map(quantize_for_hash),
-        bbox_max: mass_props.bbox_max.map(quantize_for_hash),
-        face_count: mesh.faces.len(),
-        edge_count: mesh.edges.len(),
-        fem_brep_solid_sha256,
-        fem_geometry_sha256,
-        fem_tnp_registry_sha256,
-    };
-    ContentHash::from_json(&geom_payload)
+        solid,
+        mesh,
+        mass_props,
+        tnp_registry,
+    ) {
+        Ok(hash) => hash,
+        Err(err) => domain_separated_model_hash_error(doc, solid.is_some(), &err),
+    }
 }
 
 fn compute_root_hashes(
@@ -499,7 +607,41 @@ fn compute_root_hashes(
         target_max_tir_um: f64,
     }
 
-    let geometry_hash = compute_document_model_hash(doc, build);
+    let (
+        geometry_hash,
+        fem_brep_solid_sha256,
+        fem_geometry_sha256,
+        fem_tnp_registry_sha256,
+        geometry_fingerprint_error,
+    ) = match compute_document_model_fingerprints_from_parts(
+        doc,
+        build.geometry_stale,
+        &build.blocked_feature_ids,
+        build.solid.as_ref(),
+        &build.mesh,
+        &build.mass_props,
+        &build.tnp_registry,
+    ) {
+        Ok(fp) => (
+            fp.model_hash,
+            fp.brep_solid_sha256,
+            fp.geometry_sha256,
+            fp.tnp_registry_sha256,
+            None,
+        ),
+        Err(err) => (
+            domain_separated_model_hash_error(doc, build.solid.is_some(), &err),
+            String::new(),
+            String::new(),
+            String::new(),
+            Some(err),
+        ),
+    };
+    let (fem_material_sha256, material_fingerprint_error) =
+        match crate::fem::compute_fem_material_fingerprint_v2(doc.material) {
+            Ok(h) => (h, None),
+            Err(err) => (String::new(), Some(err)),
+        };
     let mat_payload = MatRootPayload {
         material: doc.material,
         density_g_cm3: doc.material.density_g_cm3(),
@@ -543,6 +685,12 @@ fn compute_root_hashes(
         kinematics: ContentHash::from_json(&kin_payload),
         clamping_loads: ContentHash::from_json(&loads_payload),
         requirements: ContentHash::from_json(&req_payload),
+        fem_brep_solid_sha256,
+        fem_geometry_sha256,
+        fem_material_sha256,
+        fem_tnp_registry_sha256,
+        geometry_fingerprint_error,
+        material_fingerprint_error,
     }
 }
 
@@ -726,29 +874,26 @@ impl EngineeringEvidenceGraph {
         self.manufacturer_spec = scenario.manufacturer_spec.clone();
         let roots = compute_root_hashes(doc, build, scenario);
         self.model_hash = roots.geometry.clone();
-        self.fem_brep_solid_sha256 = build
-            .solid
-            .as_ref()
-            .and_then(|s| crate::fem::compute_brep_solid_fingerprint_v3(s).ok())
-            .unwrap_or_default();
-        self.fem_geometry_sha256 =
-            crate::fem::compute_fem_geometry_fingerprint_v2(&build.mesh, &build.mass_props)
-                .unwrap_or_default();
-        self.fem_material_sha256 =
-            crate::fem::compute_fem_material_fingerprint_v2(doc.material).unwrap_or_default();
-        self.fem_tnp_registry_sha256 =
-            crate::fem::compute_fem_tnp_registry_fingerprint_v2(Some(&build.tnp_registry))
-                .unwrap_or_default();
+        self.fem_brep_solid_sha256 = roots.fem_brep_solid_sha256.clone();
+        self.fem_geometry_sha256 = roots.fem_geometry_sha256.clone();
+        self.fem_material_sha256 = roots.fem_material_sha256.clone();
+        self.fem_tnp_registry_sha256 = roots.fem_tnp_registry_sha256.clone();
+        let mut fem_bc_fingerprint_error: Option<String> = None;
         if let Some(ref scfg) = scenario.structural_fem_load_case {
             self.expected_fem_config = Some(scfg.clone());
             self.expected_fem_bc_from_scenario = true;
             if scfg.material == doc.material {
-                self.expected_fem_bc_sha256 = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+                match crate::fem::compute_fem_bc_provenance_fingerprint_v2(
                     scfg,
                     &build.mesh,
                     Some(&build.tnp_registry),
-                )
-                .unwrap_or_default();
+                ) {
+                    Ok(h) => self.expected_fem_bc_sha256 = h,
+                    Err(err) => {
+                        self.expected_fem_bc_sha256.clear();
+                        fem_bc_fingerprint_error = Some(err);
+                    }
+                }
             } else {
                 self.expected_fem_bc_sha256.clear();
             }
@@ -758,12 +903,17 @@ impl EngineeringEvidenceGraph {
             self.expected_fem_bc_from_scenario = false;
         } else if let Some(ref cfg) = self.expected_fem_config {
             if cfg.material == doc.material {
-                self.expected_fem_bc_sha256 = crate::fem::compute_fem_bc_provenance_fingerprint_v2(
+                match crate::fem::compute_fem_bc_provenance_fingerprint_v2(
                     cfg,
                     &build.mesh,
                     Some(&build.tnp_registry),
-                )
-                .unwrap_or_default();
+                ) {
+                    Ok(h) => self.expected_fem_bc_sha256 = h,
+                    Err(err) => {
+                        self.expected_fem_bc_sha256.clear();
+                        fem_bc_fingerprint_error = Some(err);
+                    }
+                }
             } else {
                 self.expected_fem_bc_sha256.clear();
             }
@@ -815,18 +965,34 @@ impl EngineeringEvidenceGraph {
         let invalidated_ids = self.invalidate_nodes(&changed_refs);
 
         // Update root input nodes to Valid with fresh hashes (unless geometry is stale due to
-        // blocked cyclic/invalid parameter bindings, in which case NODE_GEOMETRY stays Stale).
+        // blocked cyclic/invalid parameter bindings, or geometry/material fingerprinting failed closed).
         for (id, hash, desc) in &root_specs {
             let mut rec = make_root_node(id, hash, &roots.geometry, desc);
-            if *id == NODE_GEOMETRY && build.geometry_stale {
-                rec.status = EvidenceStatus::Stale;
-                rec.verdict = VerificationVerdict::NotVerified;
-                rec.solver_verdict = VerificationVerdict::NotVerified;
-                rec.summary_de = format!(
-                    "Geometrie veraltet: {} Feature(s) wegen DAG-Zyklus oder ungültiger Parameterbindung blockiert ({:?}).",
-                    build.blocked_feature_ids.len(),
-                    build.blocked_feature_ids
-                );
+            if *id == NODE_GEOMETRY {
+                if let Some(ref fp_err) = roots.geometry_fingerprint_error {
+                    rec.status = EvidenceStatus::SolverError;
+                    rec.verdict = VerificationVerdict::SolverError;
+                    rec.solver_verdict = VerificationVerdict::SolverError;
+                    rec.summary_de =
+                        format!("Geometrie-Fingerabdruck fehlgeschlagen (fail-closed): {fp_err}");
+                } else if build.geometry_stale {
+                    rec.status = EvidenceStatus::Stale;
+                    rec.verdict = VerificationVerdict::NotVerified;
+                    rec.solver_verdict = VerificationVerdict::NotVerified;
+                    rec.summary_de = format!(
+                        "Geometrie veraltet: {} Feature(s) wegen DAG-Zyklus oder ungültiger Parameterbindung blockiert ({:?}).",
+                        build.blocked_feature_ids.len(),
+                        build.blocked_feature_ids
+                    );
+                }
+            } else if *id == NODE_MATERIAL {
+                if let Some(ref mat_err) = roots.material_fingerprint_error {
+                    rec.status = EvidenceStatus::SolverError;
+                    rec.verdict = VerificationVerdict::SolverError;
+                    rec.solver_verdict = VerificationVerdict::SolverError;
+                    rec.summary_de =
+                        format!("Werkstoff-Fingerabdruck fehlgeschlagen (fail-closed): {mat_err}");
+                }
             }
             self.nodes.insert((*id).to_string(), rec);
         }
@@ -1013,7 +1179,7 @@ impl EngineeringEvidenceGraph {
             && root_specs.iter().all(|(id, _, _)| {
                 self.nodes
                     .get(*id)
-                    .is_some_and(|n| n.status != EvidenceStatus::Stale)
+                    .is_some_and(|n| n.status == EvidenceStatus::Valid)
             });
         // Explicitly mark any attached NODE_STRUCTURAL_FEM Stale if its stored v3 binding hashes
         // no longer match the refreshed document revision, B-Rep solid, mesh geometry, material,
@@ -1049,6 +1215,7 @@ impl EngineeringEvidenceGraph {
         let fem_expected_missing =
             self.expected_fem_config.is_some() && !self.nodes.contains_key(NODE_STRUCTURAL_FEM);
         let fem_blocks_gate = fem_expected_missing
+            || fem_bc_fingerprint_error.is_some()
             || self.nodes.get(NODE_STRUCTURAL_FEM).is_some_and(|n| {
                 n.status != EvidenceStatus::Valid || n.verdict != VerificationVerdict::Pass
             });
@@ -1064,11 +1231,22 @@ impl EngineeringEvidenceGraph {
             let mut limiting = Vec::new();
             let mut verdicts = Vec::new();
             let mut min_validation = ValidationLevel::PhysicallyValidated;
-            if build.geometry_stale {
+            if let Some(ref fp_err) = roots.geometry_fingerprint_error {
+                verdicts.push(VerificationVerdict::SolverError);
+                limiting.push(format!(
+                    "{NODE_GEOMETRY}: Geometrie-Fingerabdruck fehlgeschlagen (fail-closed): {fp_err}"
+                ));
+            } else if build.geometry_stale {
                 verdicts.push(VerificationVerdict::NotVerified);
                 limiting.push(format!(
                     "{NODE_GEOMETRY}: Parametrische Geometrie veraltet ({} blockierte(s) Feature(s) wegen Zyklus oder ungültiger Parameterbindung)",
                     build.blocked_feature_ids.len()
+                ));
+            }
+            if let Some(ref mat_err) = roots.material_fingerprint_error {
+                verdicts.push(VerificationVerdict::SolverError);
+                limiting.push(format!(
+                    "{NODE_MATERIAL}: Werkstoff-Fingerabdruck fehlgeschlagen (fail-closed): {mat_err}"
                 ));
             }
             for aid in &analysis_ids {
@@ -1085,7 +1263,16 @@ impl EngineeringEvidenceGraph {
                     limiting.push(format!("{aid}: fehlender Evidenzknoten"));
                 }
             }
+            if let Some(ref bc_err) = fem_bc_fingerprint_error {
+                verdicts.push(VerificationVerdict::SolverError);
+                limiting.push(format!(
+                    "{NODE_STRUCTURAL_FEM}: FEM-Lastfall-Fingerabdruck fehlgeschlagen (fail-closed): {bc_err}"
+                ));
+            }
             if let Some(fem_node) = self.nodes.get(NODE_STRUCTURAL_FEM) {
+                if fem_node.validation < min_validation {
+                    min_validation = fem_node.validation;
+                }
                 if fem_node.status == EvidenceStatus::Stale {
                     verdicts.push(VerificationVerdict::NotVerified);
                     limiting.push(format!(
@@ -1100,6 +1287,7 @@ impl EngineeringEvidenceGraph {
                     }
                 }
             } else if self.expected_fem_config.is_some() {
+                min_validation = ValidationLevel::AnalyticalEstimate;
                 verdicts.push(VerificationVerdict::NotVerified);
                 limiting.push(format!(
                     "{NODE_STRUCTURAL_FEM}: Erwarteter FEM-Lastfall im EngineeringScenario konfiguriert, aber noch kein gueltiger FEM-Nachweis angehaengt."
@@ -1498,6 +1686,10 @@ impl EngineeringEvidenceGraph {
                         ("mm", "m") => Some(1e-3),
                         ("Hz", "rpm") => Some(60.0),
                         ("rpm", "Hz") => Some(1.0 / 60.0),
+                        ("GPa", "MPa") => Some(1_000.0),
+                        ("kPa", "MPa") => Some(1e-3),
+                        ("Pa", "MPa") => Some(1e-6),
+                        ("N/mm2", "MPa") | ("N/mm²", "MPa") => Some(1.0),
                         _ => None,
                     };
                     match scale {
@@ -1630,7 +1822,8 @@ impl EngineeringEvidenceGraph {
             node.summary_de
         );
 
-        // Recompute release gate aggregate state from ALL root input nodes + all 5 analysis nodes
+        // Recompute release gate aggregate state from ALL root input nodes + all analysis nodes
+        // (including NODE_STRUCTURAL_FEM whenever attached or expected by scenario/load case).
         let root_ids = [
             NODE_GEOMETRY,
             NODE_MATERIAL,
@@ -1639,20 +1832,32 @@ impl EngineeringEvidenceGraph {
             NODE_CLAMPING_LOADS,
             NODE_REQUIREMENTS,
         ];
-        let analysis_ids = [
+        let mut analysis_ids: Vec<&str> = vec![
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
             NODE_ROTORDYNAMICS,
             NODE_CLAMPING,
             NODE_MONTE_CARLO,
         ];
+        if self.nodes.contains_key(NODE_STRUCTURAL_FEM)
+            || self.artifacts.structural_fem.is_some()
+            || self.expected_fem_config.is_some()
+        {
+            analysis_ids.push(NODE_STRUCTURAL_FEM);
+        }
         let mut limiting = Vec::new();
         let mut verdicts = Vec::new();
         let mut min_validation = ValidationLevel::PhysicallyValidated;
         let mut all_roots_fresh = true;
         for rid in &root_ids {
             if let Some(rn) = self.nodes.get(*rid) {
-                if rn.status == EvidenceStatus::Stale {
+                if rn.status == EvidenceStatus::SolverError
+                    || rn.solver_verdict == VerificationVerdict::SolverError
+                {
+                    all_roots_fresh = false;
+                    verdicts.push(VerificationVerdict::SolverError);
+                    limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
+                } else if rn.status == EvidenceStatus::Stale {
                     all_roots_fresh = false;
                     verdicts.push(VerificationVerdict::NotVerified);
                     limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
@@ -1669,6 +1874,7 @@ impl EngineeringEvidenceGraph {
                     limiting.push(format!("{}: {}", n.id.0, n.summary_de));
                 }
             } else {
+                min_validation = ValidationLevel::AnalyticalEstimate;
                 verdicts.push(VerificationVerdict::NotVerified);
                 limiting.push(format!("{aid}: fehlender Evidenzknoten"));
             }
@@ -1855,13 +2061,32 @@ impl EngineeringEvidenceGraph {
             ));
         }
 
-        let (rec, art) = build_structural_fem_evidence(
+        let (mut rec, art) = build_structural_fem_evidence(
             fem_res,
             &live_binding,
             &expected_bc_sha256,
             &self.model_hash,
             min_required_sf,
         )?;
+        // Preserve append-only physical_validation_history on NODE_STRUCTURAL_FEM across re-attaches
+        // so historical physical FAIL records on an unchanged input_hash can never be erased!
+        if let Some(prev) = self.nodes.get(NODE_STRUCTURAL_FEM) {
+            rec.physical_validation_history = prev.physical_validation_history.clone();
+            let has_hist_fail_for_rev = rec
+                .physical_validation_history
+                .iter()
+                .any(|h| !h.passed_physical_test && h.bound_input_hash == rec.input_hash);
+            if has_hist_fail_for_rev {
+                if rec.verdict != VerificationVerdict::SolverError {
+                    rec.verdict = VerificationVerdict::Fail;
+                    rec.status = EvidenceStatus::Failed;
+                }
+                rec.summary_de = format!(
+                    "FAIL (historischer physischer FAIL-Pruefbericht fuer unveraenderte Eingabe-Revision vorhanden) — {}",
+                    rec.summary_de
+                );
+            }
+        }
         self.expected_fem_config = Some(expected_config.clone());
         self.expected_fem_bc_sha256 = expected_bc_sha256;
         self.nodes.insert(NODE_STRUCTURAL_FEM.to_string(), rec);
@@ -1887,16 +2112,29 @@ impl EngineeringEvidenceGraph {
         let all_roots_fresh = root_ids.iter().all(|rid| {
             self.nodes
                 .get(*rid)
-                .is_some_and(|n| n.status != EvidenceStatus::Stale)
+                .is_some_and(|n| n.status == EvidenceStatus::Valid)
         });
         let mut verdicts = Vec::new();
         let mut limiting = Vec::new();
-        if !all_roots_fresh {
-            verdicts.push(VerificationVerdict::NotVerified);
-            limiting.push(format!("{NODE_GEOMETRY}: Eingabeknoten veraltet (Stale)"));
+        let mut min_validation = ValidationLevel::PhysicallyValidated;
+        for rid in &root_ids {
+            if let Some(rn) = self.nodes.get(*rid) {
+                if rn.status == EvidenceStatus::SolverError
+                    || rn.solver_verdict == VerificationVerdict::SolverError
+                {
+                    verdicts.push(VerificationVerdict::SolverError);
+                    limiting.push(format!("{}: {}", rn.id.0, rn.summary_de));
+                } else if rn.status == EvidenceStatus::Stale {
+                    verdicts.push(VerificationVerdict::NotVerified);
+                    limiting.push(format!("{}: Eingabeknoten veraltet (Stale)", rn.id.0));
+                }
+            }
         }
         for aid in &analysis_ids {
             if let Some(n) = self.nodes.get(*aid) {
+                if n.validation < min_validation {
+                    min_validation = n.validation;
+                }
                 if n.status == EvidenceStatus::Stale {
                     verdicts.push(VerificationVerdict::NotVerified);
                     limiting.push(format!("{}: Evidenz veraltet (Stale)", n.id.0));
@@ -1907,6 +2145,7 @@ impl EngineeringEvidenceGraph {
                     }
                 }
             } else {
+                min_validation = ValidationLevel::AnalyticalEstimate;
                 verdicts.push(VerificationVerdict::NotVerified);
                 limiting.push(format!("{aid}: fehlender Evidenzknoten"));
             }
@@ -1929,6 +2168,7 @@ impl EngineeringEvidenceGraph {
         self.release_allowed = overall == VerificationVerdict::Pass && all_valid && all_roots_fresh;
         self.limiting_factors = limiting;
         if let Some(gate) = self.nodes.get_mut(NODE_RELEASE_GATE) {
+            gate.validation = min_validation;
             gate.verdict = overall;
             gate.solver_verdict = overall;
             gate.status = verdict_to_status(overall);
@@ -2105,8 +2345,8 @@ impl EngineeringEvidenceGraph {
             }
         }
 
-        // Check all root input nodes (especially `NODE_GEOMETRY` on `geometry_stale`) when
-        // `policy.forbid_stale` is enabled so stale parametric geometry ALWAYS blocks policy pass.
+        // Check all root input nodes for staleness (`policy.forbid_stale`) AND fingerprint/root SolverErrors
+        // so stale or corrupt parametric geometry ALWAYS blocks policy pass fail-closed.
         let root_ids = [
             NODE_GEOMETRY,
             NODE_MATERIAL,
@@ -2115,40 +2355,81 @@ impl EngineeringEvidenceGraph {
             NODE_CLAMPING_LOADS,
             NODE_REQUIREMENTS,
         ];
-        if policy.forbid_stale {
-            for rid in &root_ids {
-                if let Some(rn) = self.nodes.get(*rid) {
-                    if rn.status == EvidenceStatus::Stale {
-                        violations.push(PolicyViolation {
-                            node_id: rn.id.0.clone(),
-                            code: "STALE_EVIDENCE".into(),
-                            message_de: format!(
-                                "Eingabeknoten '{}' ist veraltet (Stale) — Neuberechnung/Behebung vor Freigabe erforderlich.",
-                                rn.id.0
-                            ),
-                        });
-                    }
+        for rid in &root_ids {
+            if let Some(rn) = self.nodes.get(*rid) {
+                if rn.status == EvidenceStatus::SolverError
+                    || rn.solver_verdict == VerificationVerdict::SolverError
+                {
+                    violations.push(PolicyViolation {
+                        node_id: rn.id.0.clone(),
+                        code: "SOLVER_ERROR_PRESERVED".into(),
+                        message_de: format!(
+                            "Eingabeknoten '{}' meldet einen Fingerabdruck-/Solver-Fehler (fail-closed): {}",
+                            rn.id.0, rn.summary_de
+                        ),
+                    });
+                } else if policy.forbid_stale && rn.status == EvidenceStatus::Stale {
+                    violations.push(PolicyViolation {
+                        node_id: rn.id.0.clone(),
+                        code: "STALE_EVIDENCE".into(),
+                        message_de: format!(
+                            "Eingabeknoten '{}' ist veraltet (Stale) — Neuberechnung/Behebung vor Freigabe erforderlich.",
+                            rn.id.0
+                        ),
+                    });
                 }
             }
         }
 
-        let analysis_ids = [
+        let has_fem_node = self.nodes.contains_key(NODE_STRUCTURAL_FEM);
+        let has_fem_art = self.artifacts.structural_fem.is_some();
+        let fem_required = policy.require_verified_fem
+            || self.expected_fem_config.is_some()
+            || policy.per_node_min_level.contains_key(NODE_STRUCTURAL_FEM)
+            || policy
+                .max_node_uncertainty
+                .contains_key(NODE_STRUCTURAL_FEM)
+            || policy
+                .max_model_uncertainty
+                .contains_key(NODE_STRUCTURAL_FEM)
+            || policy
+                .max_measurement_uncertainty
+                .contains_key(NODE_STRUCTURAL_FEM);
+        let include_fem = has_fem_node || has_fem_art || fem_required;
+
+        let mut analysis_ids: Vec<&str> = vec![
             NODE_WALL_THICKNESS,
             NODE_BALANCING,
             NODE_ROTORDYNAMICS,
             NODE_CLAMPING,
             NODE_MONTE_CARLO,
         ];
+        if include_fem {
+            analysis_ids.push(NODE_STRUCTURAL_FEM);
+        }
         let mut lowest_level = ValidationLevel::PhysicallyValidated;
 
         for aid in &analysis_ids {
             let Some(node) = self.nodes.get(*aid) else {
                 lowest_level = ValidationLevel::AnalyticalEstimate;
-                violations.push(PolicyViolation {
-                    node_id: (*aid).to_string(),
-                    code: "MISSING_NODE".into(),
-                    message_de: format!("Pflicht-Evidenzknoten '{aid}' fehlt im Nachweisgraph."),
-                });
+                if *aid == NODE_STRUCTURAL_FEM {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_STRUCTURAL_FEM.into(),
+                        code: "FEM_EVIDENCE_MISSING".into(),
+                        message_de: format!(
+                            "Policy '{}' bzw. konfigurierter FEM-Lastfall verlangt einen modellgebundenen, integritaetsgeprueften 3D-FEM-Evidenzknoten ({NODE_STRUCTURAL_FEM}).",
+                            policy.name
+                        ),
+                    });
+                } else {
+                    violations.push(PolicyViolation {
+                        node_id: (*aid).to_string(),
+                        code: "MISSING_NODE".into(),
+                        message_de: format!(
+                            "Pflicht-Evidenzknoten '{aid}' fehlt im Nachweisgraph."
+                        ),
+                    });
+                }
                 continue;
             };
             if node.validation < lowest_level {
@@ -2217,8 +2498,9 @@ impl EngineeringEvidenceGraph {
                     }
                 }
             }
-            // Verify append-only hash-chain integrity of `physical_validation_history` AND detect
-            // BOTH conflicting PASS-after-FAIL AND edit+revert replays of a previously failed revision!
+            // Verify append-only hash-chain integrity of `physical_validation_history`, detect
+            // BOTH conflicting PASS-after-FAIL AND edit+revert replays of a previously failed
+            // revision, AND enforce calibration validity/expiry on active-revision history entries!
             let mut expected_prev_hash: Option<String> = None;
             let mut history_chain_ok = true;
             let mut has_failed_for_current_rev = false;
@@ -2229,6 +2511,45 @@ impl EngineeringEvidenceGraph {
                 }
                 if !rec.passed_physical_test && rec.bound_input_hash == node.input_hash {
                     has_failed_for_current_rev = true;
+                }
+                if rec.passed_physical_test && rec.bound_input_hash == node.input_hash {
+                    if let Some(ref cert) = rec.calibration {
+                        if let Err(err) = cert.validate() {
+                            if !violations.iter().any(|v| {
+                                v.node_id == node.id.0
+                                    && v.code == "CALIBRATION_CERTIFICATE_INVALID"
+                            }) {
+                                violations.push(PolicyViolation {
+                                    node_id: node.id.0.clone(),
+                                    code: "CALIBRATION_CERTIFICATE_INVALID".into(),
+                                    message_de: format!(
+                                        "Kalibrierzertifikat in Pruefhistorie '{}' fuer Knoten '{}' ungueltig/abgelaufen: {err}",
+                                        rec.test_report_ref, node.id.0
+                                    ),
+                                });
+                            }
+                        } else if let Some(reg) = lab_registry {
+                            if cert.lab_signature_hmac_sha256.is_some()
+                                || cert.lab_signature_key_id.is_some()
+                            {
+                                if let Err(err) = cert.verify_laboratory_signature(reg) {
+                                    if !violations.iter().any(|v| {
+                                        v.node_id == node.id.0
+                                            && v.code == "CALIBRATION_LAB_SIGNATURE_INVALID"
+                                    }) {
+                                        violations.push(PolicyViolation {
+                                            node_id: node.id.0.clone(),
+                                            code: "CALIBRATION_LAB_SIGNATURE_INVALID".into(),
+                                            message_de: format!(
+                                                "Akkreditierte Labor-Signatur in Pruefhistorie fuer Knoten '{}' ungueltig: {err}",
+                                                node.id.0
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 expected_prev_hash = Some(ContentHash::from_json(rec).0);
             }
@@ -2304,8 +2625,10 @@ impl EngineeringEvidenceGraph {
                     ),
                 });
             }
+            let requires_physical_cert = required_level == ValidationLevel::PhysicallyValidated
+                || node.validation == ValidationLevel::PhysicallyValidated;
             if policy.require_calibrated_physical_certificates
-                && required_level == ValidationLevel::PhysicallyValidated
+                && requires_physical_cert
                 && node
                     .physical_validation
                     .as_ref()
@@ -2398,9 +2721,7 @@ impl EngineeringEvidenceGraph {
                     }),
                 }
             }
-            if policy.require_lab_signed_certificates
-                && required_level == ValidationLevel::PhysicallyValidated
-            {
+            if policy.require_lab_signed_certificates && requires_physical_cert {
                 match (
                     node.physical_validation
                         .as_ref()
@@ -2459,21 +2780,16 @@ impl EngineeringEvidenceGraph {
             }
         }
 
-        // Verify optional/required structural FEM evidence strictly separating:
-        //   Pillar 1a: Cryptographic Integrity & Schema v3 (fail-closed on legacy v0/v1/v2 or tampering)
-        //   Pillar 1b: Pre-Solve Model/B-Rep-Solid/Geometry/Material/TNP/Authoritative-BC/Volume-Mesh Binding
-        //   Pillar 2:  Internal Numerical Verification (6-DOF force/moment equilibrium)
-        //   Pillar 3:  External Physical Validation (if policy.per_node_min_level requires PhysicallyValidated)
-        let has_fem_node = self.nodes.contains_key(NODE_STRUCTURAL_FEM);
-        let has_fem_art = self.artifacts.structural_fem.is_some();
-        if (policy.require_verified_fem || self.expected_fem_config.is_some())
-            && (!has_fem_node || !has_fem_art)
-        {
+        // Verify FEM artifact-specific Pillar 1a/1b cryptographic binding, Pillar 2 numerical/mesh
+        // quality invariants, and release-grade VoxelHex8 fallback exclusion.
+        // (General node policy rules—min_validation_level, uncertainty caps, lab signatures,
+        // staleness, pass verdict, and physical_validation_history—are enforced uniformly above.)
+        if fem_required && has_fem_node && !has_fem_art {
             violations.push(PolicyViolation {
                 node_id: NODE_STRUCTURAL_FEM.into(),
                 code: "FEM_EVIDENCE_MISSING".into(),
                 message_de: format!(
-                    "Policy '{}' bzw. konfigurierter FEM-Lastfall verlangt einen modellgebundenen, integritaetsgeprueften 3D-FEM-Evidenzknoten ({NODE_STRUCTURAL_FEM}).",
+                    "Policy '{}' bzw. konfigurierter FEM-Lastfall verlangt ein vollstaendiges FemResult-Artefakt fuer {NODE_STRUCTURAL_FEM}.",
                     policy.name
                 ),
             });
@@ -2603,7 +2919,7 @@ impl EngineeringEvidenceGraph {
                             }
                         }
                     }
-                    // Pillar 2: Separate internal numerical verification (6-DOF equilibrium)
+                    // Pillar 2: Separate internal numerical verification (6-DOF equilibrium, energy, mesh quality)
                     if fem_art.result.status == crate::fem::FemStatus::Valid {
                         let num = fem_art.result.verify_numerical_invariants();
                         if !num.valid {
@@ -2611,70 +2927,50 @@ impl EngineeringEvidenceGraph {
                                 node_id: NODE_STRUCTURAL_FEM.into(),
                                 code: "FEM_NUMERICAL_VERIFICATION_FAILED".into(),
                                 message_de: format!(
-                                    "Interne numerische FEM-Verifikation (6-DOF-Gleichgewicht) fehlgeschlagen: {}",
+                                    "Interne numerische FEM-Verifikation (6-DOF-Gleichgewicht/Energie) fehlgeschlagen: {}",
                                     num.errors.join(" | ")
                                 ),
                             });
                         }
-                    }
-                }
-            }
-            if let Some(fem_node) = self.nodes.get(NODE_STRUCTURAL_FEM) {
-                if fem_node.solver_verdict == VerificationVerdict::SolverError {
-                    violations.push(PolicyViolation {
-                        node_id: NODE_STRUCTURAL_FEM.into(),
-                        code: "SOLVER_ERROR_PRESERVED".into(),
-                        message_de: "FEM-Evidenzknoten meldet unveraenderten SolverError.".into(),
-                    });
-                }
-                if policy.forbid_stale && fem_node.status == EvidenceStatus::Stale {
-                    violations.push(PolicyViolation {
-                        node_id: NODE_STRUCTURAL_FEM.into(),
-                        code: "STALE_EVIDENCE".into(),
-                        message_de: "FEM-Evidenzknoten ist veraltet (Stale).".into(),
-                    });
-                }
-                if policy.require_all_pass
-                    && (fem_node.verdict != VerificationVerdict::Pass
-                        || fem_node.status != EvidenceStatus::Valid)
-                {
-                    violations.push(PolicyViolation {
-                        node_id: NODE_STRUCTURAL_FEM.into(),
-                        code: "VERDICT_NOT_PASS".into(),
-                        message_de: format!(
-                            "FEM-Evidenzknoten hat Status {:?} / Verdict {:?} (PASS erforderlich).",
-                            fem_node.status, fem_node.verdict
-                        ),
-                    });
-                }
-                // Pillar 3: External physical validation requirement (explicitly never satisfied by software FEM alone!)
-                if let Some(&req_fem_lvl) = policy.per_node_min_level.get(NODE_STRUCTURAL_FEM) {
-                    if fem_node.validation < req_fem_lvl {
-                        violations.push(PolicyViolation {
-                            node_id: NODE_STRUCTURAL_FEM.into(),
-                            code: "VALIDATION_LEVEL_TOO_LOW".into(),
-                            message_de: format!(
-                                "Knoten '{NODE_STRUCTURAL_FEM}' erreicht nur {:?} (Integritaet/Gleichgewicht ersetzen keine externe physische Validierung), Policy '{}' verlangt mindestens {:?}.",
-                                fem_node.validation, policy.name, req_fem_lvl
-                            ),
-                        });
-                    }
-                    if req_fem_lvl == ValidationLevel::PhysicallyValidated
-                        && policy.require_calibrated_physical_certificates
-                        && fem_node
-                            .physical_validation
-                            .as_ref()
-                            .and_then(|pv| pv.calibration.as_ref())
-                            .is_none()
-                    {
-                        violations.push(PolicyViolation {
-                            node_id: NODE_STRUCTURAL_FEM.into(),
-                            code: "CALIBRATION_CERTIFICATE_MISSING".into(),
-                            message_de: format!(
-                                "Policy '{}' verlangt ein gueltiges Kalibrierzertifikat fuer externe physische FEM-Validierung ({NODE_STRUCTURAL_FEM}).",
-                                policy.name
-                            ),
-                        });
+                        let bad_quality = fem_art.result.num_elements == 0
+                            || !fem_art.result.max_von_mises_mpa.is_finite()
+                            || fem_art.result.max_von_mises_mpa < 0.0
+                            || !fem_art.result.yield_strength_mpa.is_finite()
+                            || fem_art.result.yield_strength_mpa <= 0.0
+                            || fem_art.result.quality.as_ref().is_some_and(|q| {
+                                q.inverted_elements > 0
+                                    || !q.min_scaled_jacobian.is_finite()
+                                    || q.min_scaled_jacobian < 0.0
+                            });
+                        if bad_quality {
+                            violations.push(PolicyViolation {
+                                node_id: NODE_STRUCTURAL_FEM.into(),
+                                code: "FEM_MESH_QUALITY_FAILED".into(),
+                                message_de: "FEM-Netzqualitaets- oder Feldpruefung fehlgeschlagen (invertierte Elemente, ungueltiger Jacobian oder nicht-endliche Spannung/Streckgrenze).".into(),
+                            });
+                        }
+                        let mesher_fidelity =
+                            compute::classify_fem_mesher(&fem_art.result.mesher_used);
+                        let is_release_grade = policy.forbid_voxel_fem_fallback
+                            || policy.min_validation_level
+                                >= ValidationLevel::IndependentlyBenchmarked;
+                        let fem_physically_validated = self
+                            .nodes
+                            .get(NODE_STRUCTURAL_FEM)
+                            .is_some_and(|n| n.validation == ValidationLevel::PhysicallyValidated);
+                        if is_release_grade
+                            && mesher_fidelity.is_voxel_or_unverified_fallback()
+                            && !fem_physically_validated
+                        {
+                            violations.push(PolicyViolation {
+                                node_id: NODE_STRUCTURAL_FEM.into(),
+                                code: "FEM_VOXEL_FALLBACK_DISALLOWED".into(),
+                                message_de: format!(
+                                    "Nicht-konformes Voxel-FEM-Ersatznetz ('{}') ist fuer freigaberelevante Policy '{}' ohne externe physische Validierung fail-closed gesperrt — konformes Tet10-Netz erforderlich.",
+                                    fem_art.result.mesher_used, policy.name
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -2683,8 +2979,10 @@ impl EngineeringEvidenceGraph {
         let compliant = violations.is_empty();
         let summary_de = if compliant {
             format!(
-                "POLICY PASS '{}': Alle 5 Evidenzknoten erfuellen Freigabestufe {:?}, Zertifikat integer.",
-                policy.name, lowest_level
+                "POLICY PASS '{}': Alle {} Evidenzknoten erfuellen Freigabestufe {:?}, Zertifikat integer.",
+                policy.name,
+                analysis_ids.len(),
+                lowest_level
             )
         } else {
             format!(
@@ -2994,5 +3292,717 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.code == "SOLVER_ERROR_PRESERVED"));
+    }
+
+    fn build_test_sym_chuck_doc() -> (PartDocument, RebuildOutput) {
+        let sym_params = crate::workholding::WorkholdingCandidateParams {
+            candidate_id: "FEM-EVID-01".into(),
+            outer_diameter_mm: 96.0,
+            body_length_mm: 52.0,
+            bore_diameter_mm: 44.0,
+            wedge_angle_deg: 15.0,
+            axial_draw_force_kn: 42.0,
+            overhang_mm: 45.0,
+            bolt_circle_dia_mm: 70.0,
+            bolt_circle_hole_count: 6,
+            bolt_hole_dia_mm: 8.4,
+        };
+        let doc = crate::workholding::build_workholding_part_document(
+            &sym_params,
+            MaterialKind::AlloySteel42CrMo4,
+        );
+        let build = doc.rebuild(0.25);
+        (doc, build)
+    }
+
+    #[test]
+    fn repro_fem_stress_uncertainty_guard_band_and_voxel_release_gate() {
+        let (doc, build) = build_test_sym_chuck_doc();
+        let sc = EngineeringScenario::default();
+        let ctx = crate::job::JobContext::new();
+
+        let voxel_cfg = crate::fem::FemConfig {
+            material: doc.material,
+            mesher: crate::fem::FemMesherKind::VoxelHex8,
+            grid_resolution: 6,
+            fixed_side: crate::fem::BoundarySide::BottomY,
+            load_side: crate::fem::BoundarySide::TopY,
+            force_n: [0.0, 0.0, -25_000.0],
+            ..Default::default()
+        };
+        let fem_res = crate::fem::run_fem_analysis_for_document(&doc, &build, &voxel_cfg, &ctx)
+            .expect("document-bound VoxelHex8 solve");
+        assert_eq!(fem_res.status, crate::fem::FemStatus::Valid);
+        assert!(fem_res.max_von_mises_mpa > 0.0);
+        assert!(fem_res.min_safety_factor > 1.5);
+
+        // 1. Marginal safety factor (nominal SF is only 1% above min_required_sf):
+        //    Honest VoxelHex8 discretization uncertainty MUST be >= 40% (not bogus 2%)
+        //    and guard-banded SF MUST fail instead of silently passing!
+        let marginal_min_sf = fem_res.min_safety_factor / 1.01;
+        let mut g_marginal = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        g_marginal
+            .attach_fem_evidence(&doc, &build, &fem_res, &voxel_cfg, marginal_min_sf)
+            .expect("attach marginal VoxelHex8 FEM");
+        let fem_node = &g_marginal.nodes[NODE_STRUCTURAL_FEM];
+        let u_mpa = fem_node
+            .uncertainty
+            .model_uncertainty
+            .expect("FEM model stress uncertainty must be quantified");
+        let rel_u = u_mpa / fem_res.max_von_mises_mpa;
+        assert!(
+            rel_u >= 0.40,
+            "Unverified coarse VoxelHex8 stress uncertainty must be >= 40% (got {:.2}%)",
+            rel_u * 100.0
+        );
+        assert_eq!(
+            fem_node.verdict,
+            VerificationVerdict::Fail,
+            "Marginal nominal SF ({:.3} vs {:.3}) MUST fail once guard-banded by stress uncertainty (+/-{:.2} MPa)",
+            fem_res.min_safety_factor,
+            marginal_min_sf,
+            u_mpa
+        );
+        assert!(
+            !g_marginal.release_allowed,
+            "Guard-banded FEM failure must block release_allowed"
+        );
+
+        // 2. Generous safety factor on unverified VoxelHex8 MUST still be rejected by release-grade
+        //    policies (industrial_release), even when nominal & guard-banded SF >= 1.5!
+        let mut g_voxel = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        g_voxel
+            .attach_fem_evidence(&doc, &build, &fem_res, &voxel_cfg, 1.5)
+            .expect("attach VoxelHex8 FEM for concept screening");
+        let concept_dec = g_voxel.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(
+            concept_dec.release_allowed,
+            "High-margin VoxelHex8 concept screening should still pass concept_design: {:?}",
+            concept_dec.policy_report.violations
+        );
+        let ind_dec = g_voxel.evaluate_release(&ValidationPolicy::industrial_release());
+        assert!(
+            !ind_dec.release_allowed,
+            "Unverified VoxelHex8 MUST NEVER pass release-grade industrial_release"
+        );
+        assert!(
+            ind_dec
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM
+                    && v.code == "FEM_VOXEL_FALLBACK_DISALLOWED"),
+            "Expected FEM_VOXEL_FALLBACK_DISALLOWED on industrial_release, got: {:?}",
+            ind_dec.policy_report.violations
+        );
+    }
+
+    #[test]
+    fn repro_fem_node_policy_enforcement_level_uncertainty_lab_sig_and_history() {
+        let (doc, build) = build_test_sym_chuck_doc();
+        let sc = EngineeringScenario {
+            manufacturer_spec: Some(
+                ManufacturerSpecBinding {
+                    manufacturer: "HAINBUCH GmbH".into(),
+                    product_family: "TOPlus".into(),
+                    product_code: "TOPlus-mini-65".into(),
+                    product_revision: "Rev.2026".into(),
+                    datasheet_ref: "DS-TOPLUS-65-2026".into(),
+                    spec_sha256: String::new(),
+                    max_rpm: Rpm(8_000.0),
+                    max_axial_draw_force_n: crate::engineering::ForceN(55_000.0),
+                    max_clamping_force_n: Some(crate::engineering::ForceN(180_000.0)),
+                    min_workpiece_od_mm: Some(crate::engineering::LengthMm(4.0)),
+                    max_workpiece_od_mm: Some(crate::engineering::LengthMm(65.0)),
+                }
+                .with_computed_hash(),
+            ),
+            ..EngineeringScenario::default()
+        };
+        let ctx = crate::job::JobContext::new();
+        let tet10_cfg = crate::fem::FemConfig {
+            material: doc.material,
+            mesher: crate::fem::FemMesherKind::ConformalTet10Gmsh,
+            grid_resolution: 6,
+            fixed_side: crate::fem::BoundarySide::BottomY,
+            load_side: crate::fem::BoundarySide::TopY,
+            force_n: [0.0, 0.0, -25_000.0],
+            ..Default::default()
+        };
+        let fem_res = crate::fem::run_fem_analysis_for_document(&doc, &build, &tet10_cfg, &ctx)
+            .expect("document-bound ConformalTet10 solve");
+        assert_eq!(fem_res.status, crate::fem::FemStatus::Valid);
+
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        graph
+            .attach_fem_evidence(&doc, &build, &fem_res, &tet10_cfg, 1.5)
+            .expect("attach ConformalTet10 FEM");
+
+        // 1. industrial_release MUST enforce min_validation_level (IndependentlyBenchmarked) on NODE_STRUCTURAL_FEM
+        //    and track lowest_validation_level <= NumericalSimulation!
+        let mut ind_pol = ValidationPolicy::industrial_release();
+        ind_pol.per_node_min_level.clear();
+        let ind_rep = graph.evaluate_policy(&ind_pol);
+        assert!(!ind_rep.compliant);
+        assert!(
+            ind_rep
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "VALIDATION_LEVEL_TOO_LOW"),
+            "industrial_release must enforce min_validation_level on NODE_STRUCTURAL_FEM: {:?}",
+            ind_rep.violations
+        );
+        assert!(
+            ind_rep.lowest_validation_level <= ValidationLevel::NumericalSimulation,
+            "lowest_validation_level must track NODE_STRUCTURAL_FEM (got {:?})",
+            ind_rep.lowest_validation_level
+        );
+
+        // 2. Uncertainty caps (max_node_uncertainty, max_model_uncertainty, max_measurement_uncertainty)
+        //    MUST be enforced on NODE_STRUCTURAL_FEM!
+        let mut pol_u = ValidationPolicy::concept_design();
+        pol_u
+            .max_node_uncertainty
+            .insert(NODE_STRUCTURAL_FEM.into(), 1e-6);
+        pol_u
+            .max_model_uncertainty
+            .insert(NODE_STRUCTURAL_FEM.into(), 1e-6);
+        pol_u
+            .max_measurement_uncertainty
+            .insert(NODE_STRUCTURAL_FEM.into(), 5.0);
+        let rep_u = graph.evaluate_policy(&pol_u);
+        assert!(!rep_u.compliant);
+        assert!(rep_u
+            .violations
+            .iter()
+            .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "UNCERTAINTY_EXCEEDED"));
+        assert!(rep_u
+            .violations
+            .iter()
+            .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "MODEL_UNCERTAINTY_EXCEEDED"));
+        assert!(rep_u.violations.iter().any(
+            |v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "MEASUREMENT_UNCERTAINTY_MISSING"
+        ));
+
+        // 3. Physical FAIL on NODE_STRUCTURAL_FEM followed by PASS on same input_hash -> PHYSICAL_TEST_CONFLICT!
+        let mut g_conflict = graph.clone();
+        g_conflict
+            .record_physical_validation(
+                NODE_STRUCTURAL_FEM,
+                "STRAIN-FAIL-01",
+                Some(2.0),
+                Some("MPa"),
+                false,
+            )
+            .expect("record physical FAIL on FEM");
+        assert!(
+            !g_conflict.release_allowed,
+            "Physical FAIL on NODE_STRUCTURAL_FEM must immediately block release_allowed"
+        );
+        g_conflict
+            .record_physical_validation(
+                NODE_STRUCTURAL_FEM,
+                "STRAIN-PASS-02",
+                Some(2.0),
+                Some("MPa"),
+                true,
+            )
+            .expect("record conflicting PASS on FEM");
+        let rep_conflict = g_conflict.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(!rep_conflict.compliant);
+        assert!(
+            rep_conflict
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "PHYSICAL_TEST_CONFLICT"),
+            "Expected PHYSICAL_TEST_CONFLICT on NODE_STRUCTURAL_FEM: {:?}",
+            rep_conflict.violations
+        );
+
+        // 4. Tampered physical_validation_history hash chain on NODE_STRUCTURAL_FEM -> PHYSICAL_HISTORY_TAMPERED!
+        let mut g_tamper_hist = g_conflict.clone();
+        if let Some(fem_node) = g_tamper_hist.nodes.get_mut(NODE_STRUCTURAL_FEM) {
+            if let Some(rec) = fem_node.physical_validation_history.get_mut(1) {
+                rec.prev_record_sha256 = Some("0".repeat(64));
+            }
+        }
+        g_tamper_hist.recompute_certificate();
+        let rep_hist = g_tamper_hist.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(
+            rep_hist
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM && v.code == "PHYSICAL_HISTORY_TAMPERED"),
+            "Expected PHYSICAL_HISTORY_TAMPERED on NODE_STRUCTURAL_FEM: {:?}",
+            rep_hist.violations
+        );
+
+        // 5. Accredited lab-signed certificate enforcement & expiry check on NODE_STRUCTURAL_FEM!
+        let mut lab_reg = TrustedCalibrationLabRegistry::new();
+        let dakks_lab = TrustedCalibrationLab {
+            lab_key_id: "DAKKS-FEM-01".into(),
+            lab_name: "MPA Stuttgart Test Lab".into(),
+            accreditation_body: "DAkkS".into(),
+            accreditation_number: "D-PL-11027-01-00".into(),
+            valid_until_iso: "2028-12-31".into(),
+            active: true,
+            hmac_secret_key: b"mpa-stuttgart-dakks-secret-key-2026".to_vec(),
+        };
+        lab_reg
+            .register_lab(dakks_lab.clone())
+            .expect("register lab");
+        let qa_key = b"hainbuch-fem-qa-release-signing-key-2026";
+
+        let mk_cert = |inst: &str, std_ref: &str, v1: f64, v2: f64, u_k2: f64, unit: &str| {
+            PhysicalCalibrationCertificate {
+                instrument_id: inst.into(),
+                calibration_certificate_id: format!("CERT-{inst}-2026"),
+                calibration_valid_until_iso: "2027-12-31".into(),
+                test_date_iso: "2026-12-20".into(),
+                standard_ref: std_ref.into(),
+                ambient_temp_c: Some(20.0),
+                samples: vec![
+                    PhysicalMeasuredSample {
+                        label: "S1".into(),
+                        measured_value: v1,
+                        unit: unit.into(),
+                        nominal_or_limit: None,
+                    },
+                    PhysicalMeasuredSample {
+                        label: "S2".into(),
+                        measured_value: v2,
+                        unit: unit.into(),
+                        nominal_or_limit: None,
+                    },
+                ],
+                sample_mean: None,
+                sample_std_dev: None,
+                instrument_uncertainty_k2: u_k2,
+                uncertainty_unit: unit.into(),
+                accreditation_body: None,
+                accreditation_number: None,
+                raw_certificate_sha256: None,
+                lab_signature_key_id: None,
+                lab_signature_hmac_sha256: None,
+            }
+        };
+
+        let mut c_clamp = mk_cert("TESTIT-PRO", "DIN 6386", 68_420.0, 68_480.0, 110.0, "N");
+        let mut c_bal = mk_cert("SCHENCK-CAB", "ISO 21940-11", 0.41, 0.43, 0.04, "mm/s");
+        let mut c_cmm = mk_cert("ZEISS-PRISMO", "ISO 10360-2", 2.1, 2.3, 0.6, "um");
+        let mut c_fem = mk_cert("HBM-QUANTUMX", "VDI/VDE 2635", 18.2, 18.6, 1.2, "MPa");
+        c_clamp
+            .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:CLAMP"))
+            .expect("sign clamp");
+        c_bal
+            .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:BAL"))
+            .expect("sign bal");
+        c_cmm
+            .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:CMM"))
+            .expect("sign cmm");
+
+        // Self-declared (unsigned!) FEM cert MUST fail accredited_lab_signed_release()!
+        let mut g_unsigned_fem = graph.clone();
+        g_unsigned_fem
+            .record_calibrated_physical_validation(
+                NODE_CLAMPING,
+                "LAB-CLAMP",
+                c_clamp.clone(),
+                true,
+            )
+            .expect("clamp");
+        g_unsigned_fem
+            .record_calibrated_physical_validation(NODE_BALANCING, "LAB-BAL", c_bal.clone(), true)
+            .expect("bal");
+        g_unsigned_fem
+            .record_calibrated_physical_validation(NODE_MONTE_CARLO, "LAB-CMM", c_cmm.clone(), true)
+            .expect("cmm");
+        g_unsigned_fem
+            .record_calibrated_physical_validation(
+                NODE_STRUCTURAL_FEM,
+                "SELF-FEM",
+                c_fem.clone(),
+                true,
+            )
+            .expect("self fem");
+        g_unsigned_fem
+            .sign_certificate_hmac("QA-01", qa_key)
+            .expect("sign");
+        let lab_pol = ValidationPolicy::accredited_lab_signed_release();
+        let dec_unsigned =
+            g_unsigned_fem.evaluate_release_with_registries(&lab_pol, Some(qa_key), Some(&lab_reg));
+        assert!(
+            !dec_unsigned.release_allowed,
+            "Unsigned calibration certificate on NODE_STRUCTURAL_FEM MUST fail accredited_lab_signed_release"
+        );
+        assert!(
+            dec_unsigned
+                .policy_report
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM
+                    && v.code == "CALIBRATION_LAB_SIGNATURE_MISSING"),
+            "Expected CALIBRATION_LAB_SIGNATURE_MISSING on NODE_STRUCTURAL_FEM: {:?}",
+            dec_unsigned.policy_report.violations
+        );
+
+        // Expired calibration certificate on NODE_STRUCTURAL_FEM -> CALIBRATION_CERTIFICATE_INVALID!
+        let mut g_expired_fem = g_unsigned_fem.clone();
+        if let Some(pv) = g_expired_fem
+            .nodes
+            .get_mut(NODE_STRUCTURAL_FEM)
+            .and_then(|n| n.physical_validation.as_mut())
+        {
+            if let Some(ref mut cert) = pv.calibration {
+                cert.calibration_valid_until_iso = "2025-01-01".into();
+            }
+        }
+        g_expired_fem.recompute_certificate();
+        let rep_expired = g_expired_fem.evaluate_policy(&ValidationPolicy::concept_design());
+        assert!(
+            rep_expired
+                .violations
+                .iter()
+                .any(|v| v.node_id == NODE_STRUCTURAL_FEM
+                    && v.code == "CALIBRATION_CERTIFICATE_INVALID"),
+            "Expired calibration cert on NODE_STRUCTURAL_FEM must fail: {:?}",
+            rep_expired.violations
+        );
+
+        // Properly DAkkS lab-signed conformal Tet10 FEM cert -> PASSES accredited_lab_signed_release()!
+        c_fem
+            .sign_as_laboratory(&dakks_lab, sha256_hex(b"PDF:FEM"))
+            .expect("sign fem");
+        let mut g_signed = graph.clone();
+        g_signed
+            .record_calibrated_physical_validation(NODE_CLAMPING, "LAB-CLAMP", c_clamp, true)
+            .expect("clamp");
+        g_signed
+            .record_calibrated_physical_validation(NODE_BALANCING, "LAB-BAL", c_bal, true)
+            .expect("bal");
+        g_signed
+            .record_calibrated_physical_validation(NODE_MONTE_CARLO, "LAB-CMM", c_cmm, true)
+            .expect("cmm");
+        g_signed
+            .record_calibrated_physical_validation(NODE_STRUCTURAL_FEM, "LAB-FEM", c_fem, true)
+            .expect("lab fem");
+        g_signed
+            .sign_certificate_hmac("QA-01", qa_key)
+            .expect("sign");
+        let mut lab_pol_req = lab_pol;
+        lab_pol_req.require_verified_fem = true;
+        let dec_signed =
+            g_signed.evaluate_release_with_registries(&lab_pol_req, Some(qa_key), Some(&lab_reg));
+        assert!(
+            dec_signed.release_allowed,
+            "Conformal Tet10 FEM + DAkkS lab signature MUST pass accredited_lab_signed_release: {:?}",
+            dec_signed.policy_report.violations
+        );
+    }
+
+    #[test]
+    fn repro_document_model_hash_fails_closed_without_silent_empty_fallback() {
+        let (doc, mut build) = build_test_sym_chuck_doc();
+        let sc = EngineeringScenario::default();
+
+        // Valid build produces identical digest between try_* and compat wrapper
+        let ok_try =
+            try_compute_document_model_hash(&doc, &build).expect("valid build hash must succeed");
+        let ok_compat = compute_document_model_hash(&doc, &build);
+        assert_eq!(ok_try, ok_compat);
+
+        // Corrupt mass_props with NaN so geometry fingerprinting fails
+        build.mass_props.volume_mm3 = f64::NAN;
+        assert!(
+            try_compute_document_model_hash(&doc, &build).is_err(),
+            "try_compute_document_model_hash MUST return Err on non-finite mass_props"
+        );
+        assert!(
+            try_compute_document_model_hash_from_parts(
+                &doc,
+                build.geometry_stale,
+                &build.blocked_feature_ids,
+                build.solid.as_ref(),
+                &build.mesh,
+                &build.mass_props,
+                &build.tnp_registry,
+            )
+            .is_err(),
+            "try_compute_document_model_hash_from_parts MUST return Err without silent empty fallback"
+        );
+
+        // Compat wrapper must NOT collide a failing solid/geometry fingerprint with solid=None or another error
+        let err_hash_with_solid = compute_document_model_hash_from_parts(
+            &doc,
+            build.geometry_stale,
+            &build.blocked_feature_ids,
+            build.solid.as_ref(),
+            &build.mesh,
+            &build.mass_props,
+            &build.tnp_registry,
+        );
+        let err_hash_no_solid = compute_document_model_hash_from_parts(
+            &doc,
+            build.geometry_stale,
+            &build.blocked_feature_ids,
+            None,
+            &build.mesh,
+            &build.mass_props,
+            &build.tnp_registry,
+        );
+        assert_ne!(err_hash_with_solid, ok_try);
+        assert_ne!(err_hash_with_solid, err_hash_no_solid);
+
+        let graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        assert_eq!(
+            graph.nodes[NODE_GEOMETRY].status,
+            EvidenceStatus::SolverError,
+            "Corrupt geometry fingerprint MUST mark NODE_GEOMETRY as SolverError instead of silent empty-hash fallback"
+        );
+        assert!(
+            !graph.release_allowed,
+            "Corrupt geometry fingerprint MUST block release_allowed"
+        );
+        let dec = graph.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec.release_allowed);
+        assert_eq!(dec.verdict, VerificationVerdict::SolverError);
+        assert!(dec
+            .policy_report
+            .violations
+            .iter()
+            .any(|v| v.node_id == NODE_GEOMETRY && v.code == "SOLVER_ERROR_PRESERVED"));
+    }
+
+    #[test]
+    fn fem_stress_uncertainty_scales_with_zz_fidelity_elements_jacobian_gci_and_rejects_inverted_or_bad_invariants(
+    ) {
+        let base_tet10 = crate::fem::FemResult {
+            status: crate::fem::FemStatus::Valid,
+            mesher_used: "Conformal Tet10 (Gmsh HXT order=2, clmax=4.0 mm)".into(),
+            num_elements: 800,
+            num_nodes: 1600,
+            num_dofs: 4800,
+            cg_iterations: 42,
+            converged: true,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.3,
+            yield_strength_mpa: 750.0,
+            max_displacement_mm: 0.05,
+            max_von_mises_mpa: 496.6887, // nominal SF = 750 / 496.6887 = 1.510
+            min_safety_factor: 750.0 / 496.6887,
+            strain_energy_mj: 12.5,
+            reaction_force_n: [0.0, 0.0, 25_000.0],
+            equilibrium_error_rel: 1e-12,
+            reaction_moment_n_mm: [0.0, 0.0, 0.0],
+            moment_equilibrium_error_rel: 1e-12,
+            fallback_vertex_count: 0,
+            vertex_von_mises_mpa: vec![496.6887_f32],
+            vertex_displacements: vec![[0.0, 0.0, -0.05]],
+            elapsed_ms: 50.0,
+            meshing_ms: 20.0,
+            solve_ms: 30.0,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            quality: Some(crate::fem_direct::FemQualityReport {
+                num_elements: 800,
+                min_scaled_jacobian: 0.45,
+                mean_scaled_jacobian: 0.78,
+                max_aspect_ratio: 2.1,
+                min_dihedral_deg: 35.0,
+                inverted_elements: 0,
+                degenerate_elements: 0,
+                zz_stress_error_pct: 2.5,
+                warnings: Vec::new(),
+            }),
+            integrity: None,
+        };
+
+        // 1. Marginal SF=1.51 vs 1.50 on single-mesh Tet10 (unverified GCI):
+        //    uncertainty >= 12% pushes sigma_upper >= 556 MPa -> SF_guard <= 1.35 < 1.50 -> Fail!
+        let single_tet10 =
+            compute::assess_fem_stress_uncertainty_and_verdict(&base_tet10, 1.50, None)
+                .expect("valid single-mesh Tet10 assessment");
+        assert!(
+            single_tet10.total_stress_uncertainty_rel >= 0.12,
+            "Unverified single-mesh Tet10 must carry >= 12% uncertainty (got {:.2}%)",
+            single_tet10.total_stress_uncertainty_rel * 100.0
+        );
+        assert!(single_tet10.guard_banded_sf < 1.50);
+        assert_eq!(single_tet10.verdict, VerificationVerdict::Fail);
+
+        // 2. GCI-verified Tet10 carries lower uncertainty than unverified single-mesh Tet10
+        let gci_tet10 =
+            compute::assess_fem_stress_uncertainty_and_verdict(&base_tet10, 1.35, Some(true))
+                .expect("valid GCI-verified Tet10 assessment");
+        assert!(
+            gci_tet10.total_stress_uncertainty_rel < single_tet10.total_stress_uncertainty_rel,
+            "GCI-verified Tet10 ({:.2}%) should have strictly lower uncertainty than unverified ({:.2}%)",
+            gci_tet10.total_stress_uncertainty_rel * 100.0,
+            single_tet10.total_stress_uncertainty_rel * 100.0
+        );
+        assert_eq!(gci_tet10.verdict, VerificationVerdict::Pass);
+
+        // 3. Failed GCI (Some(false)) blocks Pass (NotVerified) and adds conservative penalty
+        let failed_gci =
+            compute::assess_fem_stress_uncertainty_and_verdict(&base_tet10, 0.5, Some(false))
+                .expect("failed GCI returns NotVerified");
+        assert_eq!(failed_gci.verdict, VerificationVerdict::NotVerified);
+        assert!(
+            failed_gci.total_stress_uncertainty_rel > single_tet10.total_stress_uncertainty_rel
+        );
+
+        // 4. Coarse 20-element Tet4 with eq=1e-12 MUST carry substantial conservative uncertainty (> 50%)
+        //    and push sigma_upper OVER yield (SF_guard < 1.0 -> Fail)!
+        let mut coarse_tet4 = base_tet10.clone();
+        coarse_tet4.mesher_used = "Conformal Tet4 (Gmsh HXT, clmax=18.0 mm)".into();
+        coarse_tet4.num_elements = 20;
+        if let Some(ref mut q) = coarse_tet4.quality {
+            q.num_elements = 20;
+            q.zz_stress_error_pct = 24.0;
+        }
+        let a_tet4 = compute::assess_fem_stress_uncertainty_and_verdict(&coarse_tet4, 1.50, None)
+            .expect("coarse Tet4 assessment");
+        assert!(
+            a_tet4.total_stress_uncertainty_rel >= 0.50,
+            "Coarse 20-elem Tet4 with 24% ZZ error must have >= 50% uncertainty (got {:.2}%)",
+            a_tet4.total_stress_uncertainty_rel * 100.0
+        );
+        assert!(
+            a_tet4.sigma_upper_mpa > coarse_tet4.yield_strength_mpa,
+            "Uncertainty on marginal coarse Tet4 must push sigma_upper ({:.1}) over yield ({:.1})",
+            a_tet4.sigma_upper_mpa,
+            coarse_tet4.yield_strength_mpa
+        );
+        assert!(a_tet4.guard_banded_sf < 1.0);
+        assert_eq!(a_tet4.verdict, VerificationVerdict::Fail);
+
+        // 5. Higher ZZ error and degraded min_scaled_jacobian strictly increase stress uncertainty
+        let mut high_zz = base_tet10.clone();
+        if let Some(ref mut q) = high_zz.quality {
+            q.zz_stress_error_pct = 28.0;
+        }
+        let a_high_zz = compute::assess_fem_stress_uncertainty_and_verdict(&high_zz, 1.50, None)
+            .expect("high ZZ assessment");
+        assert!(
+            a_high_zz.total_stress_uncertainty_rel
+                > single_tet10.total_stress_uncertainty_rel + 0.15
+        );
+
+        let mut poor_jac = base_tet10.clone();
+        if let Some(ref mut q) = poor_jac.quality {
+            q.min_scaled_jacobian = 0.02;
+        }
+        let a_poor_jac = compute::assess_fem_stress_uncertainty_and_verdict(&poor_jac, 1.50, None)
+            .expect("poor Jacobian assessment");
+        assert!(
+            a_poor_jac.total_stress_uncertainty_rel
+                > single_tet10.total_stress_uncertainty_rel + 0.15
+        );
+
+        // 6. Fail-closed: inverted_elements > 0 MUST be rejected!
+        let mut inverted = base_tet10.clone();
+        if let Some(ref mut q) = inverted.quality {
+            q.inverted_elements = 2;
+            q.min_scaled_jacobian = -0.15;
+        }
+        assert!(
+            compute::assess_fem_stress_uncertainty_and_verdict(&inverted, 1.50, None).is_err(),
+            "Inverted elements > 0 MUST be rejected fail-closed"
+        );
+
+        // 7. Fail-closed: negative strain energy or failed equilibrium invariants MUST be rejected!
+        let mut neg_energy = base_tet10.clone();
+        neg_energy.strain_energy_mj = -0.5;
+        assert!(
+            compute::assess_fem_stress_uncertainty_and_verdict(&neg_energy, 1.50, None).is_err(),
+            "Negative strain_energy_mj MUST fail numerical invariants fail-closed"
+        );
+        let mut bad_eq = base_tet10.clone();
+        bad_eq.equilibrium_error_rel = 0.12;
+        assert!(
+            compute::assess_fem_stress_uncertainty_and_verdict(&bad_eq, 1.50, None).is_err(),
+            "Failed force equilibrium (> 5%) MUST fail closed"
+        );
+        let mut bad_mom = base_tet10;
+        bad_mom.moment_equilibrium_error_rel = 0.09;
+        assert!(
+            compute::assess_fem_stress_uncertainty_and_verdict(&bad_mom, 1.50, None).is_err(),
+            "Failed moment equilibrium (> 5%) MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn fem_policy_rejects_injected_inverted_elements_and_all_release_presets_block_unverified_voxel(
+    ) {
+        let (doc, build) = build_test_sym_chuck_doc();
+        let sc = EngineeringScenario::default();
+        let ctx = crate::job::JobContext::new();
+        let voxel_cfg = crate::fem::FemConfig {
+            material: doc.material,
+            mesher: crate::fem::FemMesherKind::VoxelHex8,
+            grid_resolution: 6,
+            fixed_side: crate::fem::BoundarySide::BottomY,
+            load_side: crate::fem::BoundarySide::TopY,
+            force_n: [0.0, 0.0, -500.0],
+            ..Default::default()
+        };
+        let fem_res = crate::fem::run_fem_analysis_for_document(&doc, &build, &voxel_cfg, &ctx)
+            .expect("voxel solve");
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        graph
+            .attach_fem_evidence(&doc, &build, &fem_res, &voxel_cfg, 1.5)
+            .expect("attach voxel for concept screening");
+
+        // All 5 release-grade presets MUST reject unverified VoxelHex8 with FEM_VOXEL_FALLBACK_DISALLOWED
+        for preset in [
+            ValidationPolicy::industrial_release(),
+            ValidationPolicy::safety_critical_production(),
+            ValidationPolicy::accredited_production_release(),
+            ValidationPolicy::accredited_lab_signed_release(),
+            ValidationPolicy::digital_twin_release(),
+        ] {
+            assert!(
+                preset.forbid_voxel_fem_fallback,
+                "Release preset '{}' must set forbid_voxel_fem_fallback = true",
+                preset.name
+            );
+            let rep = graph.evaluate_policy(&preset);
+            assert!(!rep.compliant);
+            assert!(
+                rep.violations
+                    .iter()
+                    .any(|v| v.node_id == NODE_STRUCTURAL_FEM
+                        && v.code == "FEM_VOXEL_FALLBACK_DISALLOWED"),
+                "Release preset '{}' must reject unverified VoxelHex8: {:?}",
+                preset.name,
+                rep.violations
+            );
+        }
+
+        // Defense-in-depth: injecting inverted elements directly into stored artifact trips FEM_MESH_QUALITY_FAILED!
+        let mut g_inv = graph.clone();
+        if let Some(ref mut art) = g_inv.artifacts.structural_fem {
+            art.result.quality = Some(crate::fem_direct::FemQualityReport {
+                num_elements: art.result.num_elements,
+                min_scaled_jacobian: -0.05,
+                mean_scaled_jacobian: 0.5,
+                max_aspect_ratio: 5.0,
+                min_dihedral_deg: 5.0,
+                inverted_elements: 3,
+                degenerate_elements: 0,
+                zz_stress_error_pct: 5.0,
+                warnings: Vec::new(),
+            });
+        }
+        g_inv.recompute_certificate();
+        let dec_inv = g_inv.evaluate_release(&ValidationPolicy::concept_design());
+        assert!(!dec_inv.release_allowed);
+        assert!(
+            dec_inv.policy_report.violations.iter().any(|v| {
+                v.node_id == NODE_STRUCTURAL_FEM && v.code == "FEM_MESH_QUALITY_FAILED"
+            }),
+            "Injected inverted elements must emit FEM_MESH_QUALITY_FAILED: {:?}",
+            dec_inv.policy_report.violations
+        );
     }
 }
