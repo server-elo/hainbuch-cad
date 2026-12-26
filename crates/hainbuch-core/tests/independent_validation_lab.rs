@@ -7139,47 +7139,104 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
         .any(|v| v.code == "CALIBRATION_LAB_SIGNATURE_INVALID"));
 
     // -------------------------------------------------------------------------
-    // 3. `FemIntegrityCertificate` & `NODE_STRUCTURAL_FEM` Evidence Attachment
+    // 3. `FemIntegrityCertificate` v2 Pre-Solve Model Binding & `NODE_STRUCTURAL_FEM` Evidence
     // -------------------------------------------------------------------------
+    // 3a. Foreign-model intact FEM (20x100x20 steel bar) MUST be rejected fail-closed on chuck graph!
     let bar = BrepSolid::make_box([20.0, 100.0, 20.0], [0.0, 0.0, 0.0]).expect("bar");
     let bar_mesh = bar.tessellate(0.25, 0.5);
     let bar_mp = bar.mass_properties();
-    let fem_cfg = FemConfig {
+    let foreign_cfg = FemConfig {
         material: MaterialKind::AlloySteel42CrMo4,
         mesher: FemMesherKind::ConformalTet10Gmsh,
         grid_resolution: 8,
         fixed_side: BoundarySide::BottomY,
         load_side: BoundarySide::TopY,
-        force_n: [0.0, 0.0, -500.0],
+        force_n: [0.0, 0.0, -25_000.0],
         ..Default::default()
     };
-    let fem_res = run_fem_analysis(&bar, &bar_mesh, &bar_mp, &fem_cfg);
+    let foreign_fem = run_fem_analysis(&bar, &bar_mesh, &bar_mp, &foreign_cfg);
+    assert_eq!(foreign_fem.status, FemStatus::Valid);
+    assert!(foreign_fem.verify_integrity());
+    assert!(
+        graph
+            .attach_fem_evidence(&chuck_doc, &chuck_build, &foreign_fem, None, 1.5)
+            .is_err(),
+        "Foreign-model / unbound bar FEM MUST be rejected fail-closed on chuck EvidenceGraph"
+    );
+
+    // 3b. Genuine pre-solve document-bound FEM solved directly on `chuck_doc` + `chuck_build`
+    let chuck_fem_cfg = FemConfig {
+        material: chuck_doc.material,
+        mesher: FemMesherKind::VoxelHex8,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 0.0, -25_000.0],
+        ..Default::default()
+    };
+    let fem_res = hainbuch_core::fem::run_fem_analysis_for_document(
+        &chuck_doc,
+        &chuck_build,
+        &chuck_fem_cfg,
+        &hainbuch_core::job::JobContext::new(),
+    )
+    .expect("document-bound chuck FEM solve");
     assert_eq!(fem_res.status, FemStatus::Valid);
     assert!(
         fem_res.verify_integrity(),
-        "Fresh FEM solve MUST carry a valid FemIntegrityCertificate"
+        "Fresh FEM solve MUST carry a valid Schema v2 FemIntegrityCertificate"
     );
     let cert = fem_res.integrity.as_ref().expect("integrity cert");
+    assert_eq!(
+        cert.schema_version,
+        hainbuch_core::fem::FEM_INTEGRITY_SCHEMA_VERSION
+    );
     assert_eq!(cert.engine_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(cert.occt_version, hainbuch_kernel::occt_version());
+    assert_eq!(
+        cert.model_revision_sha256.as_deref(),
+        Some(graph.model_hash.as_str())
+    );
 
     // Tampering scalar stress OR single nodal stress field MUST fail verify_integrity() & attach!
     let mut tampered_scalar = fem_res.clone();
     tampered_scalar.max_von_mises_mpa *= 0.5;
     assert!(!tampered_scalar.verify_integrity());
-    assert!(graph.attach_fem_evidence(&tampered_scalar, 1.5).is_err());
+    assert!(graph
+        .attach_fem_evidence(
+            &chuck_doc,
+            &chuck_build,
+            &tampered_scalar,
+            Some(&chuck_fem_cfg),
+            1.5
+        )
+        .is_err());
 
     let mut tampered_field = fem_res.clone();
     if let Some(first_vm) = tampered_field.vertex_von_mises_mpa.first_mut() {
         *first_vm += 1.0;
     }
     assert!(!tampered_field.verify_integrity());
-    assert!(graph.attach_fem_evidence(&tampered_field, 1.5).is_err());
+    assert!(graph
+        .attach_fem_evidence(
+            &chuck_doc,
+            &chuck_build,
+            &tampered_field,
+            Some(&chuck_fem_cfg),
+            1.5
+        )
+        .is_err());
 
-    // Attach valid FEM result, require_verified_fem = true -> PASS!
+    // Attach valid model-bound FEM result, require_verified_fem = true -> PASS!
     graph
-        .attach_fem_evidence(&fem_res, 1.5)
-        .expect("attach verified FEM evidence");
+        .attach_fem_evidence(
+            &chuck_doc,
+            &chuck_build,
+            &fem_res,
+            Some(&chuck_fem_cfg),
+            1.5,
+        )
+        .expect("attach verified model-bound FEM evidence");
     graph
         .sign_certificate_hmac("QA-RELEASE-01", qa_key)
         .expect("re-sign after FEM attach");
@@ -7188,14 +7245,14 @@ fn val28_v19_4_floating_origin_lab_signatures_fem_integrity_and_complex_tnp_repa
     let fem_pass = graph.evaluate_release_with_registries(&fem_pol, Some(qa_key), Some(&lab_reg));
     assert!(
         fem_pass.release_allowed,
-        "Graph with verified FEM + DAkkS lab signatures MUST pass: {:?}",
+        "Graph with verified model-bound FEM + DAkkS lab signatures MUST pass: {:?}",
         fem_pass.policy_report.violations
     );
 
     // Post-attachment tampering of stored FemResult artifact trips FEM_INTEGRITY_INVALID!
     let mut post_tamper = graph.clone();
     if let Some(ref mut fem_art) = post_tamper.artifacts.structural_fem {
-        fem_art.result.min_safety_factor = 999.0;
+        fem_art.result.min_safety_factor += 10.0;
     }
     let post_eval =
         post_tamper.evaluate_release_with_registries(&fem_pol, Some(qa_key), Some(&lab_reg));

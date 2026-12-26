@@ -11,8 +11,8 @@
 
 use crate::cache::part_content_key;
 use crate::fem::{
-    run_buckling_analysis, run_fem_analysis, run_thermal_analysis, BoundarySide, FemConfig,
-    FemStatus,
+    run_buckling_analysis, run_fem_analysis_for_document, run_thermal_analysis, BoundarySide,
+    FemConfig, FemStatus,
 };
 use crate::iso286::{evaluate_fit_pair, FitType};
 use crate::{FeatureKind, MaterialKind, PartDocument};
@@ -1260,69 +1260,97 @@ pub fn verify_part_engineering(
             force_n: fem_req.force_n,
             ..FemConfig::default()
         };
-        let fres = run_fem_analysis(solid, &out.mesh, &mp, &cfg);
-        let sf_ok = fres.converged
-            && matches!(fres.status, FemStatus::Valid)
-            && fres.min_safety_factor >= fem_req.min_safety_factor;
-        let disp_ok = fem_req
-            .max_displacement_mm
-            .map(|lim| fres.max_displacement_mm <= lim)
-            .unwrap_or(true);
-        let ok = sf_ok && disp_ok;
-        if !ok {
-            hints.push(format!(
-                "Static FEM failed criteria: status={:?}, SF={:.2} (min {:.2}), disp={:.4} mm",
-                fres.status,
-                fres.min_safety_factor,
-                fem_req.min_safety_factor,
-                fres.max_displacement_mm
-            ));
+        let job_ctx = crate::job::JobContext::new();
+        match run_fem_analysis_for_document(doc, &out, &cfg, &job_ctx) {
+            Err(err) => {
+                hints.push(format!("Static FEM pre-solve binding blocked: {err}"));
+                checks.push(VerificationCheckResult {
+                    category: "FEM Static".into(),
+                    name: "Linear-Static Structural Safety Factor".into(),
+                    status: CheckStatus::Fail,
+                    actual: "binding_blocked".into(),
+                    expected: format!("SF >= {:.2} (model-bound v2)", fem_req.min_safety_factor),
+                    margin: "blocked".into(),
+                    detail: err,
+                });
+            }
+            Ok(fres) => {
+                let integrity_ok = fres.verify_integrity();
+                let num_ok = fres.verify_numerical_invariants().valid;
+                let sf_ok = integrity_ok
+                    && num_ok
+                    && fres.converged
+                    && matches!(fres.status, FemStatus::Valid)
+                    && fres.min_safety_factor >= fem_req.min_safety_factor;
+                let disp_ok = fem_req
+                    .max_displacement_mm
+                    .map(|lim| fres.max_displacement_mm <= lim)
+                    .unwrap_or(true);
+                let ok = sf_ok && disp_ok;
+                if !ok {
+                    hints.push(format!(
+                        "Static FEM failed criteria: status={:?}, integrity={}, num_eq={}, SF={:.2} (min {:.2}), disp={:.4} mm",
+                        fres.status,
+                        integrity_ok,
+                        num_ok,
+                        fres.min_safety_factor,
+                        fem_req.min_safety_factor,
+                        fres.max_displacement_mm
+                    ));
+                }
+                let clamp_note = if res_clamped {
+                    hints.push(format!(
+                        "Static FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
+                        fem_req.grid_resolution, effective_res
+                    ));
+                    format!(
+                        ", grid_res={effective_res} (clamped from {})",
+                        fem_req.grid_resolution
+                    )
+                } else {
+                    format!(", grid_res={effective_res}")
+                };
+                checks.push(VerificationCheckResult {
+                    category: "FEM Static".into(),
+                    name: "Linear-Static Structural Safety Factor".into(),
+                    status: if !ok {
+                        CheckStatus::Fail
+                    } else if res_clamped {
+                        CheckStatus::Warn
+                    } else {
+                        CheckStatus::Pass
+                    },
+                    actual: format!(
+                        "SF={:.2}, max_von_mises={:.2} MPa, max_disp={:.4} mm ({})",
+                        fres.min_safety_factor,
+                        fres.max_von_mises_mpa,
+                        fres.max_displacement_mm,
+                        fres.mesher_used
+                    ),
+                    expected: match fem_req.max_displacement_mm {
+                        Some(d) => format!(
+                            "SF >= {:.2}, max_disp <= {:.4} mm",
+                            fem_req.min_safety_factor, d
+                        ),
+                        None => format!("SF >= {:.2}", fem_req.min_safety_factor),
+                    },
+                    margin: format!(
+                        "SF margin {:+.2}",
+                        fres.min_safety_factor - fem_req.min_safety_factor
+                    ),
+                    detail: format!(
+                        "status={:?}, elements={}, nodes={}, converged={}, integrity_v2={}, num_eq={}{}",
+                        fres.status,
+                        fres.num_elements,
+                        fres.num_nodes,
+                        fres.converged,
+                        integrity_ok,
+                        num_ok,
+                        clamp_note
+                    ),
+                });
+            }
         }
-        let clamp_note = if res_clamped {
-            hints.push(format!(
-                "Static FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
-                fem_req.grid_resolution, effective_res
-            ));
-            format!(
-                ", grid_res={effective_res} (clamped from {})",
-                fem_req.grid_resolution
-            )
-        } else {
-            format!(", grid_res={effective_res}")
-        };
-        checks.push(VerificationCheckResult {
-            category: "FEM Static".into(),
-            name: "Linear-Static Structural Safety Factor".into(),
-            status: if !ok {
-                CheckStatus::Fail
-            } else if res_clamped {
-                CheckStatus::Warn
-            } else {
-                CheckStatus::Pass
-            },
-            actual: format!(
-                "SF={:.2}, max_von_mises={:.2} MPa, max_disp={:.4} mm ({})",
-                fres.min_safety_factor,
-                fres.max_von_mises_mpa,
-                fres.max_displacement_mm,
-                fres.mesher_used
-            ),
-            expected: match fem_req.max_displacement_mm {
-                Some(d) => format!(
-                    "SF >= {:.2}, max_disp <= {:.4} mm",
-                    fem_req.min_safety_factor, d
-                ),
-                None => format!("SF >= {:.2}", fem_req.min_safety_factor),
-            },
-            margin: format!(
-                "SF margin {:+.2}",
-                fres.min_safety_factor - fem_req.min_safety_factor
-            ),
-            detail: format!(
-                "status={:?}, elements={}, nodes={}, converged={}{}",
-                fres.status, fres.num_elements, fres.num_nodes, fres.converged, clamp_note
-            ),
-        });
     }
 
     // 11. Optional 3D Thermal Conduction FEM Check

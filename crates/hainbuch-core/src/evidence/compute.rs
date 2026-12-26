@@ -690,6 +690,7 @@ pub(super) fn compute_monte_carlo_evidence(
 
 pub(super) fn build_structural_fem_evidence(
     fem_res: &crate::fem::FemResult,
+    binding: &crate::fem::FemModelBindingContext,
     model_hash: &ContentHash,
     min_required_sf: f64,
 ) -> Result<
@@ -702,32 +703,64 @@ pub(super) fn build_structural_fem_evidence(
     if !min_required_sf.is_finite() || min_required_sf <= 0.0 {
         return Err("min_required_sf muss endlich und > 0 sein.".into());
     }
-    if !fem_res.verify_integrity() {
-        return Err(
-            "FEM-Ergebnis fehlgeschlagen bei Integritaetspruefung (FemIntegrityCertificate fehlt, beschaedigt oder Physik-Invariante verletzt)."
-                .into(),
-        );
+    let integ = fem_res.verify_integrity_detailed();
+    if !integ.valid {
+        return Err(format!(
+            "FEM-Integritaetspruefung fehlgeschlagen (Pillar 1): {}",
+            integ.errors.join(" | ")
+        ));
     }
     let Some(ref cert) = fem_res.integrity else {
         return Err("FemIntegrityCertificate fehlt.".into());
     };
+    if cert.schema_version < crate::fem::FEM_INTEGRITY_SCHEMA_VERSION {
+        return Err(format!(
+            "Veraltetes FemIntegrityCertificate Schema v{} abgelehnt (erforderlich >= v{}).",
+            cert.schema_version,
+            crate::fem::FEM_INTEGRITY_SCHEMA_VERSION
+        ));
+    }
+    if cert.model_revision_sha256.as_deref() != Some(model_hash.as_str())
+        || cert.model_revision_sha256.as_deref() != Some(binding.model_hash.as_str())
+        || cert.input_geometry_sha256 != binding.geometry_sha256
+        || cert.material_sha256 != binding.material_sha256
+        || cert.tnp_registry_sha256 != binding.tnp_registry_sha256
+    {
+        return Err(
+            "FEM-Modellbindung (Pillar 1b) verletzt: Zertifikatshashes stimmen nicht mit der aktuellen Dokument-/Geometrie-/Werkstoff-/TNP-Revision ueberein."
+                .into(),
+        );
+    }
+    // Pillar 2: Separate internal numerical verification (6-DOF force/moment equilibrium)
+    let num_ver = fem_res.verify_numerical_invariants();
+    if fem_res.status == crate::fem::FemStatus::Valid && !num_ver.valid {
+        return Err(format!(
+            "Interne numerische FEM-Verifikation fehlgeschlagen (Pillar 2): {}",
+            num_ver.errors.join(" | ")
+        ));
+    }
+
     let deps = vec![
         EvidenceId::new(NODE_GEOMETRY),
         EvidenceId::new(NODE_MATERIAL),
     ];
     let solver = SolverIdentity {
-        name: "hainbuch-core::fem::run_fem_analysis".into(),
+        name: "hainbuch-core::fem::run_fem_analysis_for_document".into(),
         engine_version: cert.engine_version.clone(),
         kernel_version: Some(cert.occt_version.clone()),
         method: format!(
-            "{} + 6-DOF static force/moment equilibrium + SHA-256 FemIntegrityCertificate",
-            fem_res.mesher_used
+            "{} + Schema-v{} Pre-Solve Model Binding + 6-DOF Equilibrium (no external physical validation)",
+            fem_res.mesher_used, cert.schema_version
         ),
     };
     let input_hash = ContentHash::from_bytes(
         format!(
-            "fem_geom={};fem_bc={};solver={}",
+            "schema=v{};model={};fem_geom={};fem_mat={};fem_tnp={};fem_bc={};solver={}",
+            cert.schema_version,
+            binding.model_hash,
             cert.input_geometry_sha256,
+            cert.material_sha256,
+            cert.tnp_registry_sha256,
             cert.bc_provenance_sha256,
             solver.fingerprint().as_str()
         )
@@ -775,12 +808,23 @@ pub(super) fn build_structural_fem_evidence(
             ),
         ],
     );
-    let assumptions = vec![ModelAssumption {
-        id: "ASM-FEM-LIN-ELASTIC".into(),
-        description: "Linear-elastische 3D-FEM mit 6-DOF-Kraft-/Momentengleichgewichtspruefung und kryptografischem FemIntegrityCertificate.".into(),
-        conservative: false,
-    }];
+    let assumptions = vec![
+        ModelAssumption {
+            id: "ASM-FEM-LIN-ELASTIC".into(),
+            description: "Linear-elastische 3D-FEM mit Pre-Solve-Modellbindung (Schema v2: Geometrie/Koordinaten/Indizes/Topologie/Werkstoff/TNP/BC) und 6-DOF-Kraft-/Momentengleichgewicht.".into(),
+            conservative: false,
+        },
+        ModelAssumption {
+            id: "ASM-FEM-THREE-PILLARS".into(),
+            description: "Kryptografische Integritaet & Modellbindung (Saeule 1) sowie internes numerisches Gleichgewicht/GCI (Saeule 2) ersetzen KEINE externe physische Pruefstand-Validierung oder Akkreditierung (Saeule 3).".into(),
+            conservative: true,
+        },
+    ];
     let metrics = BTreeMap::from([
+        (
+            "integrity_schema_version".into(),
+            cert.schema_version as f64,
+        ),
         ("max_displacement_mm".into(), fem_res.max_displacement_mm),
         ("max_von_mises_mpa".into(), fem_res.max_von_mises_mpa),
         ("min_safety_factor".into(), fem_res.min_safety_factor),
@@ -796,11 +840,14 @@ pub(super) fn build_structural_fem_evidence(
         ),
         ("num_elements".into(), fem_res.num_elements as f64),
         ("num_dofs".into(), fem_res.num_dofs as f64),
+        ("meshing_ms".into(), fem_res.meshing_ms),
+        ("solve_ms".into(), fem_res.solve_ms),
     ]);
     let summary_de = format!(
-        "{:?}: FEM {} (max_vm={:.2} MPa, u_max={:.4} mm, SF={:.2} vs. >= {:.2}, eq={:.2}%/{:.2}%)",
+        "{:?}: FEM {} [v{} modellgebunden, numerisch geprueft, nicht physisch validiert] (max_vm={:.2} MPa, u_max={:.4} mm, SF={:.2} vs. >= {:.2}, eq={:.2}%/{:.2}%)",
         verdict,
         fem_res.mesher_used,
+        cert.schema_version,
         fem_res.max_von_mises_mpa,
         fem_res.max_displacement_mm,
         fem_res.min_safety_factor,

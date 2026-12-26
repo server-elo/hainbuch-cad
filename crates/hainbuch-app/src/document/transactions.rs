@@ -109,6 +109,8 @@ pub struct DocumentController {
     pub last_heal_report: Option<DeepHealReport>,
     pub dag: DependencyGraph,
     pub tnp_registry: hainbuch_core::tnp::TnpRegistry,
+    pub geometry_stale: bool,
+    pub blocked_feature_ids: Vec<FeatureId>,
     pub rebuild_ms: f64,
     pub autosave_status: AutosaveStatus,
     autosave_dirty_since: Option<std::time::Instant>,
@@ -145,6 +147,8 @@ impl DocumentController {
             last_heal_report: None,
             dag: DependencyGraph::default(),
             tnp_registry: hainbuch_core::tnp::TnpRegistry::new(),
+            geometry_stale: false,
+            blocked_feature_ids: Vec::new(),
             rebuild_ms: 0.0,
             autosave_status: AutosaveStatus::Idle,
             autosave_dirty_since: None,
@@ -627,7 +631,24 @@ impl DocumentController {
         self.last_heal_report = out.last_heal_report;
         self.dag = out.dag;
         self.tnp_registry = out.tnp_registry;
+        self.geometry_stale = out.geometry_stale;
+        self.blocked_feature_ids = out.blocked_feature_ids;
         self.rebuild_ms = out.elapsed_ms;
+    }
+
+    /// Captures the live pre-solve cryptographic FEM model binding for the current active document,
+    /// mesh, mass properties, and TNP registry.
+    pub fn capture_fem_binding(&self) -> Option<hainbuch_core::fem::FemModelBindingContext> {
+        hainbuch_core::fem::capture_fem_model_binding_from_parts(
+            &self.doc,
+            self.geometry_stale,
+            &self.blocked_feature_ids,
+            self.solid.is_some(),
+            &self.mesh,
+            &self.mass_props,
+            &self.tnp_registry,
+        )
+        .ok()
     }
 
     pub fn rebuild_no_autosave(&mut self) {

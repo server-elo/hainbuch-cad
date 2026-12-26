@@ -6,11 +6,11 @@ use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
     run_adaptive_mesh_convergence, run_buckling_analysis_with_context,
-    run_elastoplastic_analysis_with_context, run_fem_analysis_with_tnp,
+    run_elastoplastic_analysis_with_context, run_fem_analysis_with_tnp_and_binding,
     run_mesh_convergence_with_context, run_modal_analysis_with_context,
     run_nlgeom_analysis_with_context, run_thermal_analysis_with_context,
     run_thermomechanical_analysis_with_context, AdaptiveConvergenceConfig,
-    AdaptiveConvergenceReport, FemConfig, FemResult, MeshConvergenceReport,
+    AdaptiveConvergenceReport, FemConfig, FemModelBindingContext, FemResult, MeshConvergenceReport,
     MeshConvergenceTolerance, ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
@@ -186,6 +186,7 @@ impl BackgroundWorker {
         mass_props: MassProperties,
         cfg: FemConfig,
         tnp_registry: Option<TnpRegistry>,
+        binding: Option<FemModelBindingContext>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
@@ -197,12 +198,13 @@ impl BackgroundWorker {
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let _guard = WorkerThreadGuard::enter(&threads_arc);
-            let result = run_fem_analysis_with_tnp(
+            let result = run_fem_analysis_with_tnp_and_binding(
                 &solid_copy,
                 &mesh,
                 &mass_props,
                 &cfg,
                 tnp_registry.as_ref(),
+                binding.as_ref(),
                 &job_ctx,
             );
             if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
@@ -813,6 +815,7 @@ mod tests {
                     Arc::clone(&mesh),
                     mp,
                     cfg.clone(),
+                    None,
                     None,
                 )
                 .expect("submit cycle");

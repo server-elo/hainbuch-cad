@@ -19,7 +19,7 @@ use hainbuch_core::{
     drawing::{
         export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
     },
-    fem::{run_fem_analysis_with_tnp, FemConfig},
+    fem::{capture_fem_model_binding, run_fem_analysis_with_tnp_and_binding, FemConfig},
     import_cad_file, BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId,
     FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
 };
@@ -2818,8 +2818,13 @@ fn handle_client_with_timeout_and_token(
                 );
                 return;
             }
-            let (solid_opt, mesh, mp, tnp_reg) = {
+            let (solid_opt, mesh, mp, tnp_reg, binding_opt) = {
                 let guard = lock_state(&state);
+                let binding = if cfg.material == guard.doc.material {
+                    capture_fem_model_binding(&guard.doc, &guard.last_build).ok()
+                } else {
+                    None
+                };
                 (
                     guard
                         .last_build
@@ -2829,6 +2834,7 @@ fn handle_client_with_timeout_and_token(
                     guard.last_build.mesh.clone(),
                     guard.last_build.mass_props,
                     guard.last_build.tnp_registry.clone(),
+                    binding,
                 )
             };
             let Some(solid) = solid_opt else {
@@ -2842,7 +2848,15 @@ fn handle_client_with_timeout_and_token(
                 return;
             };
             let job_ctx = hainbuch_core::job::JobContext::new();
-            let res = run_fem_analysis_with_tnp(&solid, &mesh, &mp, &cfg, Some(&tnp_reg), &job_ctx);
+            let res = run_fem_analysis_with_tnp_and_binding(
+                &solid,
+                &mesh,
+                &mp,
+                &cfg,
+                Some(&tnp_reg),
+                binding_opt.as_ref(),
+                &job_ctx,
+            );
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }

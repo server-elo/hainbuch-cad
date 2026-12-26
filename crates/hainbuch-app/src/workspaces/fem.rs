@@ -686,23 +686,57 @@ pub fn ui_fem(
                     ui.end_row();
                     ui.strong("Netz / Solver:");
                     ui.label(format!(
-                        "{} Elemente, {} Knoten, {} DOFs, {} PCG-It. ({:.1} ms) | Fallback-V: {}",
+                        "{} Elemente, {} Knoten, {} DOFs, {} PCG-It. (Meshing {:.1} ms | Solve {:.1} ms | Gesamt {:.1} ms) | Fallback-V: {}",
                         r.num_elements,
                         r.num_nodes,
                         r.num_dofs,
                         r.cg_iterations,
+                        r.meshing_ms,
+                        r.solve_ms,
                         r.elapsed_ms,
                         r.fallback_vertex_count
                     ));
                     ui.end_row();
-                    ui.strong("Gleichgewicht (R + F = 0):");
-                    ui.label(format!(
-                        "Reaktion ({}, {}, {}) | rel. Fehler {:.2e}",
-                        unit.format_force_n(r.reaction_force_n[0]),
-                        unit.format_force_n(r.reaction_force_n[1]),
-                        unit.format_force_n(r.reaction_force_n[2]),
-                        r.equilibrium_error_rel
-                    ));
+                    ui.strong("Numerik (6-DOF Gleichgewicht):");
+                    let num_ver = r.verify_numerical_invariants();
+                    let eq_col = if num_ver.valid { CAD_GREEN } else { HAINBUCH_RED };
+                    ui.colored_label(
+                        eq_col,
+                        format!(
+                            "Reaktion ({}, {}, {}) | Kraft {:.2e} | Moment {:.2e}",
+                            unit.format_force_n(r.reaction_force_n[0]),
+                            unit.format_force_n(r.reaction_force_n[1]),
+                            unit.format_force_n(r.reaction_force_n[2]),
+                            r.equilibrium_error_rel,
+                            r.moment_equilibrium_error_rel,
+                        ),
+                    );
+                    ui.end_row();
+                    ui.strong("Integritaet / Bindung (Saeule 1):");
+                    let integ = r.verify_integrity_detailed();
+                    let integ_col = if integ.valid && integ.document_bound {
+                        CAD_GREEN
+                    } else if integ.valid {
+                        CAD_AMBER
+                    } else {
+                        HAINBUCH_RED
+                    };
+                    ui.colored_label(
+                        integ_col,
+                        if integ.valid && integ.document_bound {
+                            format!("Schema v{} integer & Pre-Solve dokumentgebunden", integ.schema_version)
+                        } else if integ.valid {
+                            format!("Schema v{} integer (ohne Dokumentbindung / abweichender Werkstoff)", integ.schema_version)
+                        } else {
+                            "FEHLGESCHLAGEN (ungueltiges oder veraltetes Zertifikat)".into()
+                        },
+                    );
+                    ui.end_row();
+                    ui.strong("Physische Validierung (Saeule 3):");
+                    ui.colored_label(
+                        CAD_MUTED,
+                        "Nicht durchgefuehrt (Software-FEM ersetzt keinen kalibrierten Pruefstand)",
+                    );
                     ui.end_row();
                 });
         }

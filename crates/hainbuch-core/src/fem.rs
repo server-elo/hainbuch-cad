@@ -263,22 +263,653 @@ impl Default for FemConfig {
     }
 }
 
+/// Current cryptographic certificate schema version for [`FemIntegrityCertificate`].
+///
+/// - Schema `0`/`1` (legacy): hashed only scalar mass properties and vertex/index counts without
+///   actual vertex coordinates, triangle indices, face/edge topology, material properties, TNP
+///   registry, or pre-solve document revision binding -> rejected fail-closed by v2 verification.
+/// - Schema `2`: deterministic full floating-origin `f64` vertex coordinates, triangle indices,
+///   vertex-face assignments, B-Rep face/edge topology, material specification, TNP registry,
+///   resolved boundary provenance, and optional pre-solve `PartDocument` revision hash.
+pub const FEM_INTEGRITY_SCHEMA_VERSION: u32 = 2;
+
+#[inline]
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[inline]
+fn push_f64_canonical(buf: &mut Vec<u8>, v: f64, label: &str) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err(format!(
+            "Nicht-endlicher f64-Wert in FEM-Fingerprint ({label})."
+        ));
+    }
+    let norm = if v == 0.0 { 0.0_f64 } else { v };
+    buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn push_f32_canonical(buf: &mut Vec<u8>, v: f32, label: &str) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err(format!(
+            "Nicht-endlicher f32-Wert in FEM-Fingerprint ({label})."
+        ));
+    }
+    let norm = if v == 0.0 { 0.0_f32 } else { v };
+    buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn push_len_prefixed_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
+#[inline]
+fn surface_kind_tag(kind: hainbuch_kernel::SurfaceKind) -> u8 {
+    match kind {
+        hainbuch_kernel::SurfaceKind::Plane => 1,
+        hainbuch_kernel::SurfaceKind::Cylinder => 2,
+        hainbuch_kernel::SurfaceKind::Cone => 3,
+        hainbuch_kernel::SurfaceKind::Sphere => 4,
+        hainbuch_kernel::SurfaceKind::Torus => 5,
+        hainbuch_kernel::SurfaceKind::BSpline => 6,
+        hainbuch_kernel::SurfaceKind::Other => 0,
+    }
+}
+
+#[inline]
+fn curve_kind_tag(kind: hainbuch_kernel::CurveKind) -> u8 {
+    match kind {
+        hainbuch_kernel::CurveKind::Line => 1,
+        hainbuch_kernel::CurveKind::Circle => 2,
+        hainbuch_kernel::CurveKind::Ellipse => 3,
+        hainbuch_kernel::CurveKind::BSpline => 4,
+        hainbuch_kernel::CurveKind::Other => 0,
+    }
+}
+
+/// Computes a deterministic, versioned (v2) cryptographic SHA-256 fingerprint of the complete
+/// B-Rep surface mesh, floating-origin `f64` vertex coordinates, triangle connectivity/winding,
+/// vertex-to-face assignments, canonical B-Rep face & edge topology, and mass properties.
+///
+/// Fails closed (`Err`) if any coordinate, bounding box, area, or mass property is non-finite.
+pub fn compute_fem_geometry_fingerprint_v2(
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+) -> Result<String, String> {
+    let est_cap = 256
+        + mesh.positions.len().saturating_mul(36)
+        + mesh.indices.len().saturating_mul(4)
+        + mesh.vert_face_ids.len().saturating_mul(4)
+        + mesh.faces.len().saturating_mul(160)
+        + mesh.edges.len().saturating_mul(120);
+    let mut buf = Vec::with_capacity(est_cap.min(8 * 1024 * 1024));
+    buf.extend_from_slice(b"hainbuch-fem-geometry-v2\0");
+
+    // 1. Mass & B-Rep volume/surface invariants
+    push_f64_canonical(&mut buf, mass_props.volume_mm3, "mass_props.volume_mm3")?;
+    push_f64_canonical(
+        &mut buf,
+        mass_props.surface_area_mm2,
+        "mass_props.surface_area_mm2",
+    )?;
+    for (k, &c) in mass_props.center_of_mass.iter().enumerate() {
+        push_f64_canonical(&mut buf, c, &format!("mass_props.center_of_mass[{k}]"))?;
+    }
+    for (k, &c) in mass_props.bbox_min.iter().enumerate() {
+        push_f64_canonical(&mut buf, c, &format!("mass_props.bbox_min[{k}]"))?;
+    }
+    for (k, &c) in mass_props.bbox_max.iter().enumerate() {
+        push_f64_canonical(&mut buf, c, &format!("mass_props.bbox_max[{k}]"))?;
+    }
+    buf.extend_from_slice(&mass_props.num_faces.to_le_bytes());
+    buf.extend_from_slice(&mass_props.num_edges.to_le_bytes());
+    buf.extend_from_slice(&mass_props.num_solids.to_le_bytes());
+
+    // 2. Floating-origin anchor + every vertex in exact f64 world space (and local f32 when present)
+    for (k, &o) in mesh.origin_offset_mm.iter().enumerate() {
+        push_f64_canonical(&mut buf, o, &format!("mesh.origin_offset_mm[{k}]"))?;
+    }
+    let has_local = mesh.has_floating_origin_local();
+    buf.push(u8::from(has_local));
+    buf.extend_from_slice(&(mesh.positions.len() as u64).to_le_bytes());
+    for i in 0..mesh.positions.len() {
+        let Some(wp) = mesh.world_position_f64(i) else {
+            return Err(format!("Fehlende Vertex-Koordinate bei Index {i}."));
+        };
+        push_f64_canonical(&mut buf, wp[0], "mesh.world_position_f64.x")?;
+        push_f64_canonical(&mut buf, wp[1], "mesh.world_position_f64.y")?;
+        push_f64_canonical(&mut buf, wp[2], "mesh.world_position_f64.z")?;
+        if has_local {
+            let lp = mesh.local_positions[i];
+            push_f32_canonical(&mut buf, lp[0], "mesh.local_positions.x")?;
+            push_f32_canonical(&mut buf, lp[1], "mesh.local_positions.y")?;
+            push_f32_canonical(&mut buf, lp[2], "mesh.local_positions.z")?;
+        }
+    }
+
+    // 3. Full triangle connectivity & winding order
+    buf.extend_from_slice(&(mesh.indices.len() as u64).to_le_bytes());
+    for &idx in &mesh.indices {
+        buf.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    // 4. Vertex-to-face topological assignment
+    buf.extend_from_slice(&(mesh.vert_face_ids.len() as u64).to_le_bytes());
+    for &fid in &mesh.vert_face_ids {
+        buf.extend_from_slice(&fid.to_le_bytes());
+    }
+
+    // 5. Canonical sorted B-Rep face topology (immune to input face vector ordering)
+    let mut face_order: Vec<usize> = (0..mesh.faces.len()).collect();
+    face_order.sort_unstable_by_key(|&i| mesh.faces[i].id);
+    buf.extend_from_slice(&(face_order.len() as u64).to_le_bytes());
+    for fi in face_order {
+        let f = &mesh.faces[fi];
+        buf.extend_from_slice(&f.id.to_le_bytes());
+        buf.push(surface_kind_tag(f.surface_type));
+        buf.push(u8::from(f.is_planar));
+        buf.push(u8::from(f.is_cylindrical));
+        buf.push(u8::from(f.is_internal));
+        buf.push(u8::from(f.has_closed_circular_edge));
+        buf.extend_from_slice(&f.adjacency_hash.to_le_bytes());
+        push_f64_canonical(&mut buf, f.area_mm2, "face.area_mm2")?;
+        push_f64_canonical(&mut buf, f.radius_mm, "face.radius_mm")?;
+        push_f64_canonical(&mut buf, f.cyl_u_span_rad, "face.cyl_u_span_rad")?;
+        push_f64_canonical(&mut buf, f.cyl_v_span_mm, "face.cyl_v_span_mm")?;
+        let cw = f.centroid_world_f64();
+        for c in cw {
+            push_f64_canonical(&mut buf, c, "face.centroid_world_f64")?;
+        }
+        for n in f.normal {
+            push_f32_canonical(&mut buf, n, "face.normal")?;
+        }
+        let ax = f.axis_origin_world_f64();
+        for a in ax {
+            push_f64_canonical(&mut buf, a, "face.axis_origin_world_f64")?;
+        }
+        let bmin = f.bbox_min_world_f64();
+        let bmax = f.bbox_max_world_f64();
+        for c in bmin {
+            push_f64_canonical(&mut buf, c, "face.bbox_min_world_f64")?;
+        }
+        for c in bmax {
+            push_f64_canonical(&mut buf, c, "face.bbox_max_world_f64")?;
+        }
+    }
+
+    // 6. Canonical sorted B-Rep edge topology
+    let mut edge_order: Vec<usize> = (0..mesh.edges.len()).collect();
+    edge_order.sort_unstable_by_key(|&i| mesh.edges[i].id);
+    buf.extend_from_slice(&(edge_order.len() as u64).to_le_bytes());
+    for ei in edge_order {
+        let e = &mesh.edges[ei];
+        buf.extend_from_slice(&e.id.to_le_bytes());
+        buf.push(curve_kind_tag(e.curve_type));
+        buf.push(u8::from(e.is_circular));
+        push_f64_canonical(&mut buf, e.length_mm, "edge.length_mm")?;
+        push_f64_canonical(&mut buf, e.radius_mm, "edge.radius_mm")?;
+        let mw = e.midpoint_world_f64();
+        for c in mw {
+            push_f64_canonical(&mut buf, c, "edge.midpoint_world_f64")?;
+        }
+        let mut adj_fids = e.face_ids.clone();
+        adj_fids.sort_unstable();
+        adj_fids.dedup();
+        buf.extend_from_slice(&(adj_fids.len() as u64).to_le_bytes());
+        for fid in adj_fids {
+            buf.extend_from_slice(&fid.to_le_bytes());
+        }
+    }
+
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes a deterministic v2 cryptographic SHA-256 fingerprint of a material identity and its
+/// exact elastic, strength, density, and thermal constants.
+pub fn compute_fem_material_fingerprint_v2(material: MaterialKind) -> Result<String, String> {
+    let e_mpa = material.youngs_modulus_mpa();
+    let nu = material.poissons_ratio();
+    let sy_mpa = material.yield_strength_mpa();
+    let rho = material.density_g_cm3();
+    let alpha = material.thermal_expansion_per_k();
+    let k_th = material.thermal_conductivity_w_mk();
+    if !e_mpa.is_finite()
+        || e_mpa <= 0.0
+        || !nu.is_finite()
+        || nu <= -1.0
+        || nu >= 0.5
+        || !sy_mpa.is_finite()
+        || sy_mpa <= 0.0
+        || !rho.is_finite()
+        || rho <= 0.0
+    {
+        return Err(format!(
+            "Ungueltige Werkstoffkennwerte fuer {:?} (E={e_mpa}, nu={nu}, Re={sy_mpa}, rho={rho}).",
+            material
+        ));
+    }
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(b"hainbuch-fem-material-v2\0");
+    let mat_json = serde_json::to_string(&material)
+        .map_err(|e| format!("Werkstoff-Serialisierung fehlgeschlagen: {e}"))?;
+    push_len_prefixed_bytes(&mut buf, mat_json.as_bytes());
+    push_f64_canonical(&mut buf, e_mpa, "material.youngs_modulus_mpa")?;
+    push_f64_canonical(&mut buf, nu, "material.poissons_ratio")?;
+    push_f64_canonical(&mut buf, sy_mpa, "material.yield_strength_mpa")?;
+    push_f64_canonical(&mut buf, rho, "material.density_g_cm3")?;
+    push_f64_canonical(&mut buf, alpha, "material.thermal_expansion_per_k")?;
+    push_f64_canonical(&mut buf, k_th, "material.thermal_conductivity_w_mk")?;
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes a deterministic v2 cryptographic SHA-256 fingerprint of an optional [`crate::tnp::TnpRegistry`],
+/// sorting all `HashMap` entries canonically so iteration order never perturbs the digest.
+pub fn compute_fem_tnp_registry_fingerprint_v2(
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"hainbuch-fem-tnp-v2\0");
+    let Some(reg) = registry else {
+        buf.push(0);
+        return Ok(crate::drawing::sha256_hex(&buf));
+    };
+    buf.push(1);
+    push_f64_canonical(
+        &mut buf,
+        reg.characteristic_length_mm,
+        "tnp.characteristic_length_mm",
+    )?;
+
+    let mut face_entries: Vec<(u32, &crate::tnp::TnpFaceKey)> = reg
+        .face_id_to_key
+        .iter()
+        .map(|(&fid, k)| (fid, k))
+        .collect();
+    face_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    buf.extend_from_slice(&(face_entries.len() as u64).to_le_bytes());
+    for (fid, key) in face_entries {
+        buf.extend_from_slice(&fid.to_le_bytes());
+        buf.extend_from_slice(&key.feature_id.to_le_bytes());
+        buf.extend_from_slice(&(key.role as u8).to_le_bytes());
+        buf.extend_from_slice(&key.local_index.to_le_bytes());
+        buf.extend_from_slice(&key.split_index.to_le_bytes());
+    }
+
+    let mut edge_entries: Vec<(u32, &crate::tnp::TnpEdgeKey)> = reg
+        .edge_id_to_key
+        .iter()
+        .map(|(&eid, k)| (eid, k))
+        .collect();
+    edge_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    buf.extend_from_slice(&(edge_entries.len() as u64).to_le_bytes());
+    for (eid, key) in edge_entries {
+        buf.extend_from_slice(&eid.to_le_bytes());
+        for fk in [&key.face_a, &key.face_b] {
+            buf.extend_from_slice(&fk.feature_id.to_le_bytes());
+            buf.extend_from_slice(&(fk.role as u8).to_le_bytes());
+            buf.extend_from_slice(&fk.local_index.to_le_bytes());
+            buf.extend_from_slice(&fk.split_index.to_le_bytes());
+        }
+        buf.extend_from_slice(&key.intersection_index.to_le_bytes());
+    }
+
+    let mut split_links: Vec<(&crate::tnp::TnpFaceKey, Vec<&crate::tnp::TnpFaceKey>)> = reg
+        .split_ancestry
+        .iter()
+        .map(|link| {
+            let mut ch: Vec<&crate::tnp::TnpFaceKey> = link.children.iter().collect();
+            ch.sort_unstable();
+            (&link.parent, ch)
+        })
+        .collect();
+    split_links.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    buf.extend_from_slice(&(split_links.len() as u64).to_le_bytes());
+    for (parent, children) in split_links {
+        buf.extend_from_slice(&parent.feature_id.to_le_bytes());
+        buf.extend_from_slice(&(parent.role as u8).to_le_bytes());
+        buf.extend_from_slice(&parent.local_index.to_le_bytes());
+        buf.extend_from_slice(&parent.split_index.to_le_bytes());
+        buf.extend_from_slice(&(children.len() as u64).to_le_bytes());
+        for c in children {
+            buf.extend_from_slice(&c.feature_id.to_le_bytes());
+            buf.extend_from_slice(&(c.role as u8).to_le_bytes());
+            buf.extend_from_slice(&c.local_index.to_le_bytes());
+            buf.extend_from_slice(&c.split_index.to_le_bytes());
+        }
+    }
+
+    Ok(crate::drawing::sha256_hex(&buf))
+}
+
+/// Computes a deterministic v2 cryptographic SHA-256 fingerprint of FEM boundary conditions,
+/// solver/mesher configuration, material, TNP references, effective resolved face IDs, and
+/// active TNP registry state.
+pub fn compute_fem_bc_provenance_fingerprint_v2(
+    config: &FemConfig,
+    mesh: &RenderMesh,
+    registry: Option<&crate::tnp::TnpRegistry>,
+) -> Result<String, String> {
+    for (k, &f) in config.force_n.iter().enumerate() {
+        if !f.is_finite() {
+            return Err(format!(
+                "Nicht-endlicher Kraftvektor in FEM-Konfiguration (force_n[{k}]={f})."
+            ));
+        }
+    }
+    let mat_hash = compute_fem_material_fingerprint_v2(config.material)?;
+    let tnp_hash = compute_fem_tnp_registry_fingerprint_v2(registry)?;
+
+    let mut fixed_ids = config.fixed_face_ids.clone();
+    fixed_ids.sort_unstable();
+    fixed_ids.dedup();
+    let mut load_ids = config.load_face_ids.clone();
+    load_ids.sort_unstable();
+    load_ids.dedup();
+
+    let resolved_state: Result<(Vec<u32>, Vec<u32>), String> =
+        resolve_fem_boundaries(config, mesh, registry).map(|rc| {
+            let mut rf = rc.fixed_face_ids;
+            rf.sort_unstable();
+            rf.dedup();
+            let mut rl = rc.load_face_ids;
+            rl.sort_unstable();
+            rl.dedup();
+            (rf, rl)
+        });
+
+    let norm_force = [
+        if config.force_n[0] == 0.0 {
+            0.0
+        } else {
+            config.force_n[0]
+        },
+        if config.force_n[1] == 0.0 {
+            0.0
+        } else {
+            config.force_n[1]
+        },
+        if config.force_n[2] == 0.0 {
+            0.0
+        } else {
+            config.force_n[2]
+        },
+    ];
+
+    #[derive(Serialize)]
+    struct CanonicalBcPayload<'a> {
+        schema: &'static str,
+        material: MaterialKind,
+        material_sha256: &'a str,
+        mesher: FemMesherKind,
+        grid_resolution: usize,
+        fixed_side: BoundarySide,
+        load_side: BoundarySide,
+        force_n: [f64; 3],
+        fixed_face_ids: &'a [u32],
+        load_face_ids: &'a [u32],
+        fixed_refs: &'a [BoundaryReference],
+        load_refs: &'a [BoundaryReference],
+        tnp_registry_sha256: &'a str,
+        resolved_ok: bool,
+        resolved_fixed_face_ids: &'a [u32],
+        resolved_load_face_ids: &'a [u32],
+        resolved_err: Option<&'a str>,
+    }
+
+    let (resolved_ok, resolved_fixed, resolved_load, resolved_err) = match &resolved_state {
+        Ok((rf, rl)) => (true, rf.as_slice(), rl.as_slice(), None),
+        Err(msg) => (false, &[][..], &[][..], Some(msg.as_str())),
+    };
+
+    let payload = CanonicalBcPayload {
+        schema: "hainbuch-fem-bc-v2",
+        material: config.material,
+        material_sha256: &mat_hash,
+        mesher: config.mesher,
+        grid_resolution: config.grid_resolution,
+        fixed_side: config.fixed_side,
+        load_side: config.load_side,
+        force_n: norm_force,
+        fixed_face_ids: &fixed_ids,
+        load_face_ids: &load_ids,
+        fixed_refs: &config.fixed_refs,
+        load_refs: &config.load_refs,
+        tnp_registry_sha256: &tnp_hash,
+        resolved_ok,
+        resolved_fixed_face_ids: resolved_fixed,
+        resolved_load_face_ids: resolved_load,
+        resolved_err,
+    };
+
+    let mut out = String::with_capacity(512);
+    let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+        .map_err(|e| format!("Kanonische BC-Serialisierung fehlgeschlagen: {e}"))?;
+    crate::cache::write_canonical_json(&canon, &mut out);
+    Ok(crate::drawing::sha256_hex(out.as_bytes()))
+}
+
+/// Pre-solve cryptographic model binding snapshot captured directly from an authoritative
+/// [`crate::document::PartDocument`] and [`crate::eval::RebuildOutput`] BEFORE running FEM.
+///
+/// Prevents post-hoc relabeling: the binding digests are frozen before the mesher/solver runs and
+/// verified against the actual mesh, material, and TNP registry passed into the solver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FemModelBindingContext {
+    pub part_name: String,
+    /// Authoritative document/model revision hash matching [`crate::evidence::EngineeringEvidenceGraph::model_hash`].
+    pub model_hash: String,
+    /// Deterministic v2 full mesh coordinates/indices/topology SHA-256.
+    pub geometry_sha256: String,
+    /// Deterministic v2 material specification SHA-256.
+    pub material_sha256: String,
+    /// Deterministic v2 TNP registry SHA-256.
+    pub tnp_registry_sha256: String,
+}
+
+/// Captures an authoritative pre-solve [`FemModelBindingContext`] from `(doc, rebuild)`.
+///
+/// Fails closed if `rebuild.geometry_stale` is true, if no 3D B-Rep solid exists, or if any
+/// geometry/material/TNP datum is non-finite.
+pub fn capture_fem_model_binding(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+) -> Result<FemModelBindingContext, String> {
+    capture_fem_model_binding_from_parts(
+        doc,
+        rebuild.geometry_stale,
+        &rebuild.blocked_feature_ids,
+        rebuild.solid.is_some(),
+        &rebuild.mesh,
+        &rebuild.mass_props,
+        &rebuild.tnp_registry,
+    )
+}
+
+/// Captures an authoritative pre-solve [`FemModelBindingContext`] directly from unpacked live
+/// document/rebuild state (e.g. Desktop UI `DocumentController`).
+pub fn capture_fem_model_binding_from_parts(
+    doc: &crate::document::PartDocument,
+    geometry_stale: bool,
+    blocked_feature_ids: &[crate::FeatureId],
+    has_solid: bool,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    tnp_registry: &crate::tnp::TnpRegistry,
+) -> Result<FemModelBindingContext, String> {
+    if geometry_stale {
+        return Err(
+            "Parametrische Geometrie ist veraltet (geometry_stale=true) — keine gueltige FEM-Modellbindung moeglich."
+                .into(),
+        );
+    }
+    if !has_solid {
+        return Err(
+            "Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden — keine FEM-Modellbindung moeglich."
+                .into(),
+        );
+    }
+    let geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
+    let material_sha256 = compute_fem_material_fingerprint_v2(doc.material)?;
+    let tnp_registry_sha256 = compute_fem_tnp_registry_fingerprint_v2(Some(tnp_registry))?;
+    let model_hash = crate::evidence::compute_document_model_hash_from_parts(
+        doc,
+        geometry_stale,
+        blocked_feature_ids,
+        has_solid,
+        mesh,
+        mass_props,
+        tnp_registry,
+    )
+    .0;
+    Ok(FemModelBindingContext {
+        part_name: doc.name.clone(),
+        model_hash,
+        geometry_sha256,
+        material_sha256,
+        tnp_registry_sha256,
+    })
+}
+
+/// Internal pre-solve proof captured exclusively inside `fem.rs` BEFORE invoking any solver,
+/// ensuring certificates cannot be relabeled or forged post-hoc via public APIs.
+struct PreSolveFemProof {
+    model_revision_sha256: Option<String>,
+    input_geometry_sha256: String,
+    material_sha256: String,
+    tnp_registry_sha256: String,
+    bc_provenance_sha256: String,
+}
+
+fn capture_presolve_fem_proof(
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+) -> Result<PreSolveFemProof, String> {
+    let input_geometry_sha256 = compute_fem_geometry_fingerprint_v2(mesh, mass_props)?;
+    let material_sha256 = compute_fem_material_fingerprint_v2(config.material)?;
+    let tnp_registry_sha256 = compute_fem_tnp_registry_fingerprint_v2(registry)?;
+    let bc_provenance_sha256 = compute_fem_bc_provenance_fingerprint_v2(config, mesh, registry)?;
+
+    let model_revision_sha256 = if let Some(b) = binding {
+        if !is_hex64(&b.model_hash) {
+            return Err(
+                "FemModelBindingContext enthaelt keinen gueltigen 64-Hex model_hash.".into(),
+            );
+        }
+        if b.geometry_sha256 != input_geometry_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.geometry_sha256 stimmt nicht mit dem uebergebenen Mesh/MassProperties ueberein."
+                    .into(),
+            );
+        }
+        if b.material_sha256 != material_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.material_sha256 stimmt nicht mit FemConfig.material ueberein."
+                    .into(),
+            );
+        }
+        if b.tnp_registry_sha256 != tnp_registry_sha256 {
+            return Err(
+                "Pre-Solve-Bindungsfehler: FemModelBindingContext.tnp_registry_sha256 stimmt nicht mit dem uebergebenen TnpRegistry ueberein."
+                    .into(),
+            );
+        }
+        Some(b.model_hash.clone())
+    } else {
+        None
+    };
+
+    Ok(PreSolveFemProof {
+        model_revision_sha256,
+        input_geometry_sha256,
+        material_sha256,
+        tnp_registry_sha256,
+        bc_provenance_sha256,
+    })
+}
+
 /// Cryptographic provenance & result-integrity certificate sealing a [`FemResult`] against
-/// post-hoc tampering, untracked engine/OCCT upgrades, or unverified mesh/boundary conditions.
+/// post-hoc tampering, foreign-model substitution, untracked engine/OCCT upgrades, or unverified
+/// mesh/material/TNP/boundary conditions (Schema v2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FemIntegrityCertificate {
+    /// Certificate schema version (`0`/`1` legacy certificates are rejected fail-closed; requires `>= 2`).
+    #[serde(default)]
+    pub schema_version: u32,
     pub engine_version: String,
     pub occt_version: String,
     pub mesher_used: String,
-    /// SHA-256 of the input surface-mesh & B-Rep mass-properties provenance.
+    /// Pre-solve authoritative `PartDocument` + `RebuildOutput` revision hash (`None` for standalone
+    /// solid-only runs; mandatory `Some(...)` for Evidence Graph attachment & release gates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_sha256: Option<String>,
+    /// Deterministic v2 SHA-256 of full `f64` floating-origin vertex coordinates, triangle indices,
+    /// vertex-face IDs, B-Rep face/edge topology, and mass properties.
     pub input_geometry_sha256: String,
-    /// SHA-256 of boundary conditions (material, force vector, fixed/load faces, persistent TNP refs).
+    /// Deterministic v2 SHA-256 of material identity and exact elastic/strength/thermal constants.
+    #[serde(default)]
+    pub material_sha256: String,
+    /// Deterministic v2 SHA-256 of the active TNP registry state.
+    #[serde(default)]
+    pub tnp_registry_sha256: String,
+    /// Deterministic v2 SHA-256 of boundary conditions (material, mesher, force, fixed/load faces, TNP refs).
     pub bc_provenance_sha256: String,
-    /// SHA-256 of the full nodal displacement & von Mises stress output fields.
+    /// Deterministic SHA-256 of the full nodal displacement & von Mises stress output fields.
     pub field_payload_sha256: String,
-    /// Canonical SHA-256 sealing every scalar metric, 6-DOF equilibrium residual, mesh quality report,
-    /// solver/OCCT version, geometry/BC provenance hash, and nodal field hash.
+    /// Canonical SHA-256 sealing every schema v2 provenance hash, scalar metric, 6-DOF equilibrium
+    /// residual, mesh quality report, solver/OCCT version, and nodal field hash.
     pub certificate_sha256: String,
+}
+
+/// Pillar 1 report: cryptographic provenance seal, schema version, and finite field integrity.
+/// Strictly separate from Pillar 2 (numerical equilibrium/GCI) and Pillar 3 (external physical validation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FemIntegrityReport {
+    pub valid: bool,
+    pub schema_version: u32,
+    pub document_bound: bool,
+    pub model_revision_sha256: Option<String>,
+    pub errors: Vec<String>,
+}
+
+/// Pillar 2 report: internal numerical verification (6-DOF static force/moment equilibrium,
+/// solver convergence, non-negative strain energy, and optional Richardson/GCI discretization status).
+/// Strictly separate from Pillar 1 (integrity/binding) and Pillar 3 (external physical validation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FemNumericalVerification {
+    pub valid: bool,
+    pub status_valid: bool,
+    pub converged: bool,
+    pub force_equilibrium_ok: bool,
+    pub moment_equilibrium_ok: bool,
+    pub strain_energy_ok: bool,
+    pub force_equilibrium_error_rel: f64,
+    pub moment_equilibrium_error_rel: f64,
+    pub gci_verified: Option<bool>,
+    pub errors: Vec<String>,
+}
+
+/// Explicit three-pillar verification summary separating:
+/// 1) Cryptographic integrity & model binding,
+/// 2) Internal numerical verification (6-DOF equilibrium & optional GCI),
+/// 3) External physical validation (test-rig/strain-gauge/CMM — ALWAYS `false` from solver alone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FemVerificationPillars {
+    pub integrity_verified: bool,
+    pub model_binding_verified: bool,
+    pub numerical_equilibrium_verified: bool,
+    pub discretization_gci_verified: Option<bool>,
+    /// Always `false` for pure software solver runs; can only become `true` via a calibrated
+    /// external physical test record in [`crate::evidence::EngineeringEvidenceGraph`].
+    pub externally_physically_validated: bool,
+    pub diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,56 +945,87 @@ pub struct FemResult {
     pub vertex_von_mises_mpa: Vec<f32>,
     pub vertex_displacements: Vec<[f32; 3]>,
     pub elapsed_ms: f64,
+    /// Wall-clock meshing & volume-mesh parsing duration in milliseconds (separate from `solve_ms`).
+    #[serde(default)]
+    pub meshing_ms: f64,
+    /// Wall-clock stiffness assembly, linear solver, and stress/reaction recovery duration in milliseconds.
+    #[serde(default)]
+    pub solve_ms: f64,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<crate::fem_direct::FemQualityReport>,
-    /// Cryptographic provenance & tamper-detection seal computed automatically on solve completion.
+    /// Cryptographic provenance & tamper-detection seal computed automatically from pre-solve
+    /// inputs upon solve completion (Schema v2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<FemIntegrityCertificate>,
 }
 
 impl FemResult {
-    fn compute_field_payload_sha256(&self) -> String {
+    fn compute_field_payload_sha256_checked(&self) -> Result<String, String> {
+        if self.vertex_von_mises_mpa.len() != self.vertex_displacements.len() {
+            return Err(format!(
+                "Inkonsistente Knotendatenlaenge: vertex_von_mises_mpa={} vs vertex_displacements={}.",
+                self.vertex_von_mises_mpa.len(),
+                self.vertex_displacements.len()
+            ));
+        }
         let mut bytes = Vec::with_capacity(
-            16 + self.vertex_von_mises_mpa.len() * 4 + self.vertex_displacements.len() * 12,
+            32 + self.vertex_von_mises_mpa.len() * 4 + self.vertex_displacements.len() * 12,
         );
+        bytes.extend_from_slice(b"hainbuch-fem-fields-v2\0");
         bytes.extend_from_slice(&(self.vertex_von_mises_mpa.len() as u64).to_le_bytes());
-        for &vm in &self.vertex_von_mises_mpa {
-            let bits = if vm.is_nan() {
-                0x7fc0_0000_u32
-            } else {
-                vm.to_bits()
-            };
-            bytes.extend_from_slice(&bits.to_le_bytes());
+        for (i, &vm) in self.vertex_von_mises_mpa.iter().enumerate() {
+            if !vm.is_finite() {
+                return Err(format!(
+                    "Nicht-endlicher Knotenspannungswert (vertex_von_mises_mpa[{i}]={vm})."
+                ));
+            }
+            if self.status == FemStatus::Valid && vm < 0.0 {
+                return Err(format!(
+                    "Negative Von-Mises-Knotenspannung bei gueltigem Solve (vertex_von_mises_mpa[{i}]={vm})."
+                ));
+            }
+            let norm = if vm == 0.0 { 0.0_f32 } else { vm };
+            bytes.extend_from_slice(&norm.to_bits().to_le_bytes());
         }
         bytes.extend_from_slice(&(self.vertex_displacements.len() as u64).to_le_bytes());
-        for d in &self.vertex_displacements {
-            for &c in d {
-                let bits = if c.is_nan() {
-                    0x7fc0_0000_u32
-                } else {
-                    c.to_bits()
-                };
-                bytes.extend_from_slice(&bits.to_le_bytes());
+        for (i, d) in self.vertex_displacements.iter().enumerate() {
+            for (k, &c) in d.iter().enumerate() {
+                if !c.is_finite() {
+                    return Err(format!(
+                        "Nicht-endlicher Knotenverschiebungswert (vertex_displacements[{i}][{k}]={c})."
+                    ));
+                }
+                let norm = if c == 0.0 { 0.0_f32 } else { c };
+                bytes.extend_from_slice(&norm.to_bits().to_le_bytes());
             }
         }
-        crate::drawing::sha256_hex(&bytes)
+        Ok(crate::drawing::sha256_hex(&bytes))
     }
 
-    fn compute_certificate_digest_with(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_certificate_digest_v2(
         &self,
+        schema_version: u32,
         engine_version: &str,
         occt_version: &str,
+        model_revision_sha256: Option<&str>,
         input_geometry_sha256: &str,
+        material_sha256: &str,
+        tnp_registry_sha256: &str,
         bc_provenance_sha256: &str,
         field_payload_sha256: &str,
-    ) -> String {
+    ) -> Result<String, String> {
         #[derive(Serialize)]
-        struct CanonicalFemSeal<'a> {
+        struct CanonicalFemSealV2<'a> {
+            schema_version: u32,
             engine_version: &'a str,
             occt_version: &'a str,
+            model_revision_sha256: Option<&'a str>,
             input_geometry_sha256: &'a str,
+            material_sha256: &'a str,
+            tnp_registry_sha256: &'a str,
             bc_provenance_sha256: &'a str,
             field_payload_sha256: &'a str,
             status: FemStatus,
@@ -388,10 +1050,14 @@ impl FemResult {
             errors: &'a [String],
             quality: &'a Option<crate::fem_direct::FemQualityReport>,
         }
-        let payload = CanonicalFemSeal {
+        let payload = CanonicalFemSealV2 {
+            schema_version,
             engine_version,
             occt_version,
+            model_revision_sha256,
             input_geometry_sha256,
+            material_sha256,
+            tnp_registry_sha256,
             bc_provenance_sha256,
             field_payload_sha256,
             status: self.status,
@@ -416,132 +1082,457 @@ impl FemResult {
             errors: &self.errors,
             quality: &self.quality,
         };
-        let mut out = String::with_capacity(512);
-        if let Ok(canon) = crate::cache::canonical_serde::to_canonical_value(&payload) {
-            crate::cache::write_canonical_json(&canon, &mut out);
-        } else if let Ok(fallback) = serde_json::to_value(&payload) {
-            crate::cache::write_canonical_json(&fallback, &mut out);
-        }
-        crate::drawing::sha256_hex(out.as_bytes())
+        let mut out = String::with_capacity(768);
+        let canon = crate::cache::canonical_serde::to_canonical_value(&payload)
+            .map_err(|e| format!("FEM-Zertifikats-Serialisierung fehlgeschlagen: {e}"))?;
+        crate::cache::write_canonical_json(&canon, &mut out);
+        Ok(crate::drawing::sha256_hex(out.as_bytes()))
     }
 
-    /// Seals `self` with a cryptographic [`FemIntegrityCertificate`] bound to the exact input
-    /// geometry, boundary conditions, live engine + OCCT versions, and full output fields.
-    pub fn seal_integrity(
-        &mut self,
-        mesh: &RenderMesh,
-        mass_props: &MassProperties,
-        config: &FemConfig,
-    ) {
-        let mut geom_str = String::with_capacity(256);
-        let geom_payload = (
-            mass_props.volume_mm3,
-            mass_props.surface_area_mm2,
-            mass_props.center_of_mass,
-            mass_props.bbox_min,
-            mass_props.bbox_max,
-            mass_props.num_faces,
-            mass_props.num_edges,
-            mesh.positions.len(),
-            mesh.indices.len(),
-            mesh.origin_offset_mm,
-        );
-        if let Ok(v) = crate::cache::canonical_serde::to_canonical_value(&geom_payload) {
-            crate::cache::write_canonical_json(&v, &mut geom_str);
-        }
-        let input_geometry_sha256 = crate::drawing::sha256_hex(geom_str.as_bytes());
-
-        let mut bc_str = String::with_capacity(256);
-        let bc_payload = (
-            config.material,
-            config.mesher,
-            config.grid_resolution,
-            config.fixed_side,
-            config.load_side,
-            config.force_n,
-            &config.fixed_face_ids,
-            &config.load_face_ids,
-            &config.fixed_refs,
-            &config.load_refs,
-        );
-        if let Ok(v) = crate::cache::canonical_serde::to_canonical_value(&bc_payload) {
-            crate::cache::write_canonical_json(&v, &mut bc_str);
-        }
-        let bc_provenance_sha256 = crate::drawing::sha256_hex(bc_str.as_bytes());
-
+    /// Module-private pre-solve sealing helper. Prevents external post-hoc relabeling or
+    /// re-sealing of a [`FemResult`] onto a different mesh, material, or document revision.
+    fn seal_integrity_from_presolve(&mut self, proof: PreSolveFemProof) {
+        let field_payload_sha256 = match self.compute_field_payload_sha256_checked() {
+            Ok(h) => h,
+            Err(err) => {
+                self.integrity = None;
+                self.errors
+                    .push(format!("FEM-Integritaetsversiegelung abgelehnt: {err}"));
+                return;
+            }
+        };
         let engine_version = env!("CARGO_PKG_VERSION").to_string();
         let occt_version = hainbuch_kernel::occt_version().to_string();
-        let field_payload_sha256 = self.compute_field_payload_sha256();
-        let certificate_sha256 = self.compute_certificate_digest_with(
+        let certificate_sha256 = match self.compute_certificate_digest_v2(
+            FEM_INTEGRITY_SCHEMA_VERSION,
             &engine_version,
             &occt_version,
-            &input_geometry_sha256,
-            &bc_provenance_sha256,
+            proof.model_revision_sha256.as_deref(),
+            &proof.input_geometry_sha256,
+            &proof.material_sha256,
+            &proof.tnp_registry_sha256,
+            &proof.bc_provenance_sha256,
             &field_payload_sha256,
-        );
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                self.integrity = None;
+                self.errors
+                    .push(format!("FEM-Zertifikatshash fehlgeschlagen: {err}"));
+                return;
+            }
+        };
         self.integrity = Some(FemIntegrityCertificate {
+            schema_version: FEM_INTEGRITY_SCHEMA_VERSION,
             engine_version,
             occt_version,
             mesher_used: self.mesher_used.clone(),
-            input_geometry_sha256,
-            bc_provenance_sha256,
+            model_revision_sha256: proof.model_revision_sha256,
+            input_geometry_sha256: proof.input_geometry_sha256,
+            material_sha256: proof.material_sha256,
+            tnp_registry_sha256: proof.tnp_registry_sha256,
+            bc_provenance_sha256: proof.bc_provenance_sha256,
             field_payload_sha256,
             certificate_sha256,
         });
     }
 
-    /// Verifies BOTH cryptographic integrity (no post-hoc tampering of scalars, 6-DOF equilibrium,
-    /// errors, mesh quality, or nodal displacement/stress fields) AND core physics invariants for
-    /// `FemStatus::Valid` results.
-    pub fn verify_integrity(&self) -> bool {
+    /// Pillar 1 verification: checks schema version (`>= 2`, fail-closed on legacy v0/v1),
+    /// canonical cryptographic hashes, absence of `NaN`/infinite/corrupted scalar & nodal fields,
+    /// and tamper-proof seal consistency.
+    ///
+    /// Does NOT conflate cryptographic integrity with 6-DOF equilibrium or external physical
+    /// validation — call [`Self::verify_numerical_invariants`] for Pillar 2 and check calibrated
+    /// physical test records on [`crate::evidence::EngineeringEvidenceGraph`] for Pillar 3.
+    pub fn verify_integrity_detailed(&self) -> FemIntegrityReport {
+        let mut errors = Vec::new();
         let Some(ref cert) = self.integrity else {
-            return false;
+            return FemIntegrityReport {
+                valid: false,
+                schema_version: 0,
+                document_bound: false,
+                model_revision_sha256: None,
+                errors: vec!["FemIntegrityCertificate fehlt.".into()],
+            };
         };
-        let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_hex64(&cert.input_geometry_sha256)
-            || !is_hex64(&cert.bc_provenance_sha256)
-            || !is_hex64(&cert.field_payload_sha256)
-            || !is_hex64(&cert.certificate_sha256)
-            || cert.engine_version.trim().is_empty()
-            || cert.occt_version.trim().is_empty()
-            || cert.mesher_used != self.mesher_used
+
+        if cert.schema_version < FEM_INTEGRITY_SCHEMA_VERSION {
+            errors.push(format!(
+                "Veraltetes/unzureichend gebundenes FemIntegrityCertificate Schema v{} (erforderlich >= v{}).",
+                cert.schema_version, FEM_INTEGRITY_SCHEMA_VERSION
+            ));
+        }
+        if cert.engine_version.trim().is_empty() {
+            errors.push("FemIntegrityCertificate.engine_version ist leer.".into());
+        }
+        if cert.occt_version.trim().is_empty() {
+            errors.push("FemIntegrityCertificate.occt_version ist leer.".into());
+        }
+        if cert.mesher_used != self.mesher_used {
+            errors.push("FemIntegrityCertificate.mesher_used stimmt nicht mit FemResult.mesher_used ueberein.".into());
+        }
+        if !is_hex64(&cert.input_geometry_sha256) {
+            errors.push("Ungueltiger input_geometry_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if !is_hex64(&cert.material_sha256) {
+            errors.push("Ungueltiger material_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if !is_hex64(&cert.tnp_registry_sha256) {
+            errors.push("Ungueltiger tnp_registry_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if !is_hex64(&cert.bc_provenance_sha256) {
+            errors.push("Ungueltiger bc_provenance_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if !is_hex64(&cert.field_payload_sha256) {
+            errors.push("Ungueltiger field_payload_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if !is_hex64(&cert.certificate_sha256) {
+            errors.push("Ungueltiger certificate_sha256 (erwartet 64 Hex-Zeichen).".into());
+        }
+        if let Some(ref mr) = cert.model_revision_sha256 {
+            if !is_hex64(mr) {
+                errors.push("Ungueltiger model_revision_sha256 (erwartet 64 Hex-Zeichen).".into());
+            }
+        }
+
+        // Scalar finiteness & basic physical domain integrity (fail-closed on NaN/Inf/corrupted fields)
+        if !self.youngs_modulus_mpa.is_finite() || self.youngs_modulus_mpa <= 0.0 {
+            errors.push(format!(
+                "Ungueltiger E-Modul (youngs_modulus_mpa={}).",
+                self.youngs_modulus_mpa
+            ));
+        }
+        if !self.poissons_ratio.is_finite()
+            || self.poissons_ratio <= -1.0
+            || self.poissons_ratio >= 0.5
         {
-            return false;
+            errors.push(format!(
+                "Ungueltige Querkontraktionszahl (poissons_ratio={}).",
+                self.poissons_ratio
+            ));
         }
-        if self.compute_field_payload_sha256() != cert.field_payload_sha256 {
-            return false;
+        if !self.yield_strength_mpa.is_finite() || self.yield_strength_mpa <= 0.0 {
+            errors.push(format!(
+                "Ungueltige Streckgrenze (yield_strength_mpa={}).",
+                self.yield_strength_mpa
+            ));
         }
-        let expected_cert = self.compute_certificate_digest_with(
-            &cert.engine_version,
-            &cert.occt_version,
-            &cert.input_geometry_sha256,
-            &cert.bc_provenance_sha256,
-            &cert.field_payload_sha256,
-        );
-        if expected_cert != cert.certificate_sha256 {
-            return false;
+        if !self.max_displacement_mm.is_finite() || self.max_displacement_mm < 0.0 {
+            errors.push(format!(
+                "Ungueltige maximale Verschiebung (max_displacement_mm={}).",
+                self.max_displacement_mm
+            ));
+        }
+        if !self.max_von_mises_mpa.is_finite() || self.max_von_mises_mpa < 0.0 {
+            errors.push(format!(
+                "Ungueltige maximale Von-Mises-Spannung (max_von_mises_mpa={}).",
+                self.max_von_mises_mpa
+            ));
+        }
+        if !self.min_safety_factor.is_finite() || self.min_safety_factor < 0.0 {
+            errors.push(format!(
+                "Ungueltiger Sicherheitsfaktor (min_safety_factor={}).",
+                self.min_safety_factor
+            ));
+        }
+        if !self.strain_energy_mj.is_finite() || self.strain_energy_mj < 0.0 {
+            errors.push(format!(
+                "Ungueltige Verzerrungsenergie (strain_energy_mj={}).",
+                self.strain_energy_mj
+            ));
+        }
+        if !self.reaction_force_n.iter().all(|v| v.is_finite()) {
+            errors.push("Nicht-endliche Lagerreaktionskraft (reaction_force_n).".into());
+        }
+        if !self.reaction_moment_n_mm.iter().all(|v| v.is_finite()) {
+            errors.push("Nicht-endliches Lagerreaktionsmoment (reaction_moment_n_mm).".into());
+        }
+        if !self.equilibrium_error_rel.is_finite() || self.equilibrium_error_rel < 0.0 {
+            errors.push(format!(
+                "Ungueltiger Kraftgleichgewichtsfehler (equilibrium_error_rel={}).",
+                self.equilibrium_error_rel
+            ));
+        }
+        if !self.moment_equilibrium_error_rel.is_finite() || self.moment_equilibrium_error_rel < 0.0
+        {
+            errors.push(format!(
+                "Ungueltiger Momentengleichgewichtsfehler (moment_equilibrium_error_rel={}).",
+                self.moment_equilibrium_error_rel
+            ));
+        }
+        if !self.elapsed_ms.is_finite()
+            || self.elapsed_ms < 0.0
+            || !self.meshing_ms.is_finite()
+            || self.meshing_ms < 0.0
+            || !self.solve_ms.is_finite()
+            || self.solve_ms < 0.0
+        {
+            errors.push("Ungueltige Zeitmesswerte (elapsed_ms/meshing_ms/solve_ms).".into());
         }
         if self.status == FemStatus::Valid
             && (!self.converged
                 || self.num_elements == 0
                 || self.num_nodes == 0
                 || self.num_dofs == 0
-                || !self.errors.is_empty()
-                || !self.max_displacement_mm.is_finite()
-                || self.max_displacement_mm < 0.0
-                || !self.max_von_mises_mpa.is_finite()
-                || self.max_von_mises_mpa < 0.0
-                || !self.min_safety_factor.is_finite()
-                || !self.strain_energy_mj.is_finite()
-                || self.strain_energy_mj < 0.0
-                || !self.equilibrium_error_rel.is_finite()
-                || self.equilibrium_error_rel > 0.05
-                || !self.moment_equilibrium_error_rel.is_finite()
-                || self.moment_equilibrium_error_rel > 0.05)
+                || !self.errors.is_empty())
         {
-            return false;
+            errors.push(
+                "Inkonsistenter FemStatus::Valid bei fehlender Konvergenz, leerem Netz oder vorhandenen Fehlern."
+                    .into(),
+            );
         }
-        true
+
+        // Nodal payload check (rejects NaN/Inf/negative von Mises AND detects single-vertex tampering)
+        match self.compute_field_payload_sha256_checked() {
+            Ok(live_field_hash) => {
+                if live_field_hash != cert.field_payload_sha256 {
+                    errors.push(
+                        "Knotenfeld-Hash (field_payload_sha256) stimmt nicht ueberein (Verschiebungs- oder Spannungsfeld manipuliert)."
+                            .into(),
+                    );
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+
+        // Canonical v2 seal digest check (catches tampering of any sealed metadata, scalar, or hash)
+        if cert.schema_version >= FEM_INTEGRITY_SCHEMA_VERSION {
+            match self.compute_certificate_digest_v2(
+                cert.schema_version,
+                &cert.engine_version,
+                &cert.occt_version,
+                cert.model_revision_sha256.as_deref(),
+                &cert.input_geometry_sha256,
+                &cert.material_sha256,
+                &cert.tnp_registry_sha256,
+                &cert.bc_provenance_sha256,
+                &cert.field_payload_sha256,
+            ) {
+                Ok(expected_cert) => {
+                    if expected_cert != cert.certificate_sha256 {
+                        errors.push(
+                            "Kryptografischer Zertifikatshash (certificate_sha256) stimmt nicht ueberein (Manipulation erkannt)."
+                                .into(),
+                        );
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+
+        FemIntegrityReport {
+            valid: errors.is_empty(),
+            schema_version: cert.schema_version,
+            document_bound: cert.model_revision_sha256.is_some(),
+            model_revision_sha256: cert.model_revision_sha256.clone(),
+            errors,
+        }
+    }
+
+    /// Convenience boolean wrapper for Pillar 1 cryptographic & data integrity verification.
+    pub fn verify_integrity(&self) -> bool {
+        self.verify_integrity_detailed().valid
+    }
+
+    /// Pillar 2 verification: evaluates internal numerical verification invariants (convergence,
+    /// 6-DOF static force and moment equilibrium `<= 5%`, finite non-negative strain energy).
+    ///
+    /// Note: Passing numerical verification confirms self-consistency of the discrete FE solution
+    /// ONLY — it does NOT constitute external physical validation or accreditation.
+    pub fn verify_numerical_invariants(&self) -> FemNumericalVerification {
+        let mut errors = Vec::new();
+        let status_valid = self.status == FemStatus::Valid;
+        if !status_valid {
+            errors.push(format!(
+                "FEM-Status ist {:?} (erforderlich Valid).",
+                self.status
+            ));
+        }
+        if !self.converged {
+            errors.push("Linearer FEM-Solver ist nicht konvergiert.".into());
+        }
+        let force_equilibrium_ok = self.equilibrium_error_rel.is_finite()
+            && self.equilibrium_error_rel >= 0.0
+            && self.equilibrium_error_rel <= 0.05;
+        if !force_equilibrium_ok {
+            errors.push(format!(
+                "3D-Kraftgleichgewicht verletzt (rel. Fehler {:.4e} > 5.00e-2).",
+                self.equilibrium_error_rel
+            ));
+        }
+        let moment_equilibrium_ok = self.moment_equilibrium_error_rel.is_finite()
+            && self.moment_equilibrium_error_rel >= 0.0
+            && self.moment_equilibrium_error_rel <= 0.05;
+        if !moment_equilibrium_ok {
+            errors.push(format!(
+                "3D-Momentengleichgewicht verletzt (rel. Fehler {:.4e} > 5.00e-2).",
+                self.moment_equilibrium_error_rel
+            ));
+        }
+        let strain_energy_ok = self.strain_energy_mj.is_finite() && self.strain_energy_mj >= 0.0;
+        if !strain_energy_ok {
+            errors.push(format!(
+                "Ungueltige Verzerrungsenergie (strain_energy_mj={}).",
+                self.strain_energy_mj
+            ));
+        }
+        FemNumericalVerification {
+            valid: errors.is_empty(),
+            status_valid,
+            converged: self.converged,
+            force_equilibrium_ok,
+            moment_equilibrium_ok,
+            strain_energy_ok,
+            force_equilibrium_error_rel: self.equilibrium_error_rel,
+            moment_equilibrium_error_rel: self.moment_equilibrium_error_rel,
+            gci_verified: None,
+            errors,
+        }
+    }
+
+    /// Strictly verifies that `self` is integrity-intact (Schema v2) AND was solved pre-solve
+    /// against the exact `expected_binding` (`model_hash`, full mesh/topology `geometry_sha256`,
+    /// `material_sha256`, `tnp_registry_sha256`) and optional `expected_config`.
+    ///
+    /// Fails closed on any mismatch, legacy v0/v1 certificate, unbound solve (`model_revision_sha256 == None`),
+    /// foreign model, stale revision, or BC/material drift.
+    pub fn verify_model_binding(
+        &self,
+        expected_binding: &FemModelBindingContext,
+        expected_config: Option<(&FemConfig, &RenderMesh, Option<&crate::tnp::TnpRegistry>)>,
+    ) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        let integrity = self.verify_integrity_detailed();
+        if !integrity.valid {
+            errs.extend(integrity.errors);
+        }
+        let Some(ref cert) = self.integrity else {
+            return Err(errs);
+        };
+        if cert.schema_version < FEM_INTEGRITY_SCHEMA_VERSION {
+            let msg = format!(
+                "FEM-Zertifikat Schema v{} ist nicht ausreichend modellgebunden (erforderlich >= v{}).",
+                cert.schema_version, FEM_INTEGRITY_SCHEMA_VERSION
+            );
+            if !errs.contains(&msg) {
+                errs.push(msg);
+            }
+        }
+        match cert.model_revision_sha256.as_deref() {
+            None => errs.push(
+                "FEM-Ergebnis wurde ohne Pre-Solve-Dokumentbindung erzeugt (model_revision_sha256 fehlt) — Anhaengen an Evidence Graph blockiert."
+                    .into(),
+            ),
+            Some(actual_rev) if actual_rev != expected_binding.model_hash => errs.push(format!(
+                "Modellrevisions-Mismatch: FEM-Ergebnis gehoert zu Revision '{}', aktives Modell hat Revision '{}'.",
+                &actual_rev[..actual_rev.len().min(16)],
+                &expected_binding.model_hash[..expected_binding.model_hash.len().min(16)]
+            )),
+            Some(_) => {}
+        }
+        if cert.input_geometry_sha256 != expected_binding.geometry_sha256 {
+            errs.push(
+                "Geometrie-/Mesh-Bindungs-Mismatch: Geloeste Vertex-Koordinaten, Indizes oder Topologie stimmen nicht mit dem aktuellen Modell ueberein."
+                    .into(),
+            );
+        }
+        if cert.material_sha256 != expected_binding.material_sha256 {
+            errs.push(
+                "Werkstoff-Bindungs-Mismatch: Geloester FEM-Werkstoff stimmt nicht mit dem aktuellen PartDocument-Werkstoff ueberein."
+                    .into(),
+            );
+        }
+        if cert.tnp_registry_sha256 != expected_binding.tnp_registry_sha256 {
+            errs.push(
+                "TNP-Provenienz-Mismatch: Topologische Referenz-Registry beim Solve stimmt nicht mit dem aktuellen Rebuild ueberein."
+                    .into(),
+            );
+        }
+        if let Some((cfg, mesh, reg)) = expected_config {
+            match compute_fem_bc_provenance_fingerprint_v2(cfg, mesh, reg) {
+                Ok(expected_bc) => {
+                    if cert.bc_provenance_sha256 != expected_bc {
+                        errs.push(
+                            "Randbedingungs-/Solver-Mismatch: bc_provenance_sha256 stimmt nicht mit der erwarteten FemConfig ueberein."
+                                .into(),
+                        );
+                    }
+                }
+                Err(e) => errs.push(format!(
+                    "Erwartete FemConfig konnte nicht gehasht werden: {e}"
+                )),
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+
+    /// Produces an explicit three-pillar verification summary separating cryptographic integrity &
+    /// model binding, internal numerical verification (6-DOF equilibrium & optional Richardson GCI),
+    /// and external physical validation (always `false` from software solver output alone).
+    pub fn verification_pillars(
+        &self,
+        expected_binding: Option<&FemModelBindingContext>,
+        expected_config: Option<(&FemConfig, &RenderMesh, Option<&crate::tnp::TnpRegistry>)>,
+        gci: Option<&DiscretizationEstimate>,
+    ) -> FemVerificationPillars {
+        let mut diagnostics = Vec::new();
+        let integ = self.verify_integrity_detailed();
+        let integrity_verified = integ.valid;
+        diagnostics.extend(integ.errors);
+
+        let model_binding_verified = match expected_binding {
+            Some(b) => match self.verify_model_binding(b, expected_config) {
+                Ok(()) => true,
+                Err(errs) => {
+                    for e in errs {
+                        if !diagnostics.contains(&e) {
+                            diagnostics.push(e);
+                        }
+                    }
+                    false
+                }
+            },
+            None => false,
+        };
+
+        let num = self.verify_numerical_invariants();
+        let numerical_equilibrium_verified = num.valid;
+        diagnostics.extend(num.errors);
+
+        let discretization_gci_verified = gci.map(|est| {
+            let ok = est.monotonic_convergence
+                && matches!(
+                    est.disp_status,
+                    GciConvergenceStatus::AsymptoticMonotonic
+                        | GciConvergenceStatus::NonAsymptoticMonotonic
+                )
+                && matches!(
+                    est.energy_status,
+                    GciConvergenceStatus::AsymptoticMonotonic
+                        | GciConvergenceStatus::NonAsymptoticMonotonic
+                )
+                && est.fourth_grid_verified != Some(false);
+            if !ok {
+                diagnostics.push(format!(
+                    "Richardson/GCI-Diskretisierungspruefung nicht bestanden (disp={:?}, energy={:?}, gci_disp={:.2}%).",
+                    est.disp_status, est.energy_status, est.gci_disp_fine_pct
+                ));
+            }
+            ok
+        });
+
+        FemVerificationPillars {
+            integrity_verified,
+            model_binding_verified,
+            numerical_equilibrium_verified,
+            discretization_gci_verified,
+            externally_physically_validated: false,
+            diagnostics,
+        }
     }
 }
 
@@ -801,21 +1792,13 @@ fn select_nodes_on_brep_faces(
         if !face_ids.contains(&fid) {
             continue;
         }
-        let pa = [
-            mesh.positions[i0][0] as f64,
-            mesh.positions[i0][1] as f64,
-            mesh.positions[i0][2] as f64,
-        ];
-        let pb = [
-            mesh.positions[i1][0] as f64,
-            mesh.positions[i1][1] as f64,
-            mesh.positions[i1][2] as f64,
-        ];
-        let pc = [
-            mesh.positions[i2][0] as f64,
-            mesh.positions[i2][1] as f64,
-            mesh.positions[i2][2] as f64,
-        ];
+        let (Some(pa), Some(pb), Some(pc)) = (
+            mesh.world_position_f64(i0),
+            mesh.world_position_f64(i1),
+            mesh.world_position_f64(i2),
+        ) else {
+            continue;
+        };
         let tmin = [
             pa[0].min(pb[0]).min(pc[0]) - tol_mm,
             pa[1].min(pb[1]).min(pc[1]) - tol_mm,
@@ -1349,10 +2332,69 @@ fn compute_scaled_face_tol(raw_tol: f64, amin: [f64; 3], amax: [f64; 3]) -> f64 
     }
 }
 
+/// Selects boundary nodes on a conformal Gmsh B-Rep mesh for a `BoundarySide` using tight
+/// plane precision (`1e-4 * span`, capped at `0.05 mm`) FIRST so quadratic Tet10 mid-edge or
+/// interior nodes near a planar face are never accidentally clamped/loaded as the mesh refines.
+/// Falls back to wider bands ONLY when a curved tangent extremity has fewer than 3 (optionally
+/// non-collinear) nodes on the exact plane.
+fn select_conformal_side_nodes(
+    node_coords: &[[f64; 3]],
+    side: BoundarySide,
+    amin: [f64; 3],
+    amax: [f64; 3],
+    allowed_mask: Option<&[bool]>,
+    require_non_collinear: bool,
+) -> Vec<bool> {
+    let span = [
+        (amax[0] - amin[0]).abs(),
+        (amax[1] - amin[1]).abs(),
+        (amax[2] - amin[2]).abs(),
+    ];
+    let bbox_diag = (span[0] * span[0] + span[1] * span[1] + span[2] * span[2]).sqrt();
+    let tiers: [(f64, f64); 3] = [(1e-4, 0.05), (5e-3, 1.0), (0.02, f64::INFINITY)];
+    let mut best = vec![false; node_coords.len()];
+    for (frac, cap) in tiers {
+        let tol = [
+            (span[0] * frac).min(cap).max(1e-5),
+            (span[1] * frac).min(cap).max(1e-5),
+            (span[2] * frac).min(cap).max(1e-5),
+        ];
+        let mask: Vec<bool> = node_coords
+            .iter()
+            .enumerate()
+            .map(|(nid, &p)| {
+                let allowed = allowed_mask
+                    .and_then(|m| m.get(nid).copied())
+                    .unwrap_or(true);
+                allowed && side_matches(side, p, amin, amax, tol)
+            })
+            .collect();
+        let count = mask.iter().filter(|&&b| b).count();
+        if count >= 3 {
+            if !require_non_collinear {
+                return mask;
+            }
+            let mut tmp_fixed = vec![false; node_coords.len() * 3];
+            for (nid, &is_f) in mask.iter().enumerate() {
+                if is_f {
+                    tmp_fixed[3 * nid] = true;
+                    tmp_fixed[3 * nid + 1] = true;
+                    tmp_fixed[3 * nid + 2] = true;
+                }
+            }
+            if fixed_nodes_are_non_collinear(node_coords, &tmp_fixed, bbox_diag) {
+                return mask;
+            }
+        }
+        best = mask;
+    }
+    best
+}
+
 fn recompute_anchored_bounds(
     node_coords: &[[f64; 3]],
     anchored_node: &[bool],
-) -> ([f64; 3], [f64; 3], [f64; 3]) {
+) -> ([f64; 3], [f64; 3]) {
     let mut amin = [f64::INFINITY; 3];
     let mut amax = [f64::NEG_INFINITY; 3];
     for (nid, &p) in node_coords.iter().enumerate() {
@@ -1363,12 +2405,7 @@ fn recompute_anchored_bounds(
             }
         }
     }
-    let btol = [
-        ((amax[0] - amin[0]) * 0.02).max(1e-4),
-        ((amax[1] - amin[1]) * 0.02).max(1e-4),
-        ((amax[2] - amin[2]) * 0.02).max(1e-4),
-    ];
-    (amin, amax, btol)
+    (amin, amax)
 }
 
 /// Maps nodal Von-Mises stresses and displacements onto CAD `RenderMesh` vertices using a
@@ -1407,10 +2444,15 @@ fn map_nodes_to_render_mesh(
     let mut vertex_von_mises_mpa = Vec::with_capacity(mesh.positions.len());
     let mut vertex_displacements = Vec::with_capacity(mesh.positions.len());
     let mut fallback_vertex_count = 0usize;
-    for &[vx, vy, vz] in &mesh.positions {
-        let gx = to_grid(vx as f64);
-        let gy = to_grid(vy as f64);
-        let gz = to_grid(vz as f64);
+    for vi in 0..mesh.positions.len() {
+        let [vx, vy, vz] = mesh.world_position_f64(vi).unwrap_or([
+            f64::from(mesh.positions[vi][0]),
+            f64::from(mesh.positions[vi][1]),
+            f64::from(mesh.positions[vi][2]),
+        ]);
+        let gx = to_grid(vx);
+        let gy = to_grid(vy);
+        let gz = to_grid(vz);
         let mut best_nid = None;
         let mut best_d2 = f64::INFINITY;
         for dx in -1i64..=1 {
@@ -1419,9 +2461,8 @@ fn map_nodes_to_render_mesh(
                     if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
                         for &nid in bucket {
                             let nc = node_coords[nid];
-                            let d2 = (nc[0] - vx as f64).powi(2)
-                                + (nc[1] - vy as f64).powi(2)
-                                + (nc[2] - vz as f64).powi(2);
+                            let d2 =
+                                (nc[0] - vx).powi(2) + (nc[1] - vy).powi(2) + (nc[2] - vz).powi(2);
                             if d2 < best_d2 {
                                 best_d2 = d2;
                                 best_nid = Some(nid);
@@ -1438,9 +2479,7 @@ fn map_nodes_to_render_mesh(
                 let mut exact_best = 0usize;
                 let mut exact_d2 = f64::INFINITY;
                 for (nid, &nc) in node_coords.iter().enumerate() {
-                    let d2 = (nc[0] - vx as f64).powi(2)
-                        + (nc[1] - vy as f64).powi(2)
-                        + (nc[2] - vz as f64).powi(2);
+                    let d2 = (nc[0] - vx).powi(2) + (nc[1] - vy).powi(2) + (nc[2] - vz).powi(2);
                     if d2 < exact_d2 {
                         exact_d2 = d2;
                         exact_best = nid;
@@ -1504,6 +2543,8 @@ fn fail_fem(
         vertex_von_mises_mpa: vec![0.0; n_verts],
         vertex_displacements: vec![[0.0; 3]; n_verts],
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        meshing_ms: 0.0,
+        solve_ms: 0.0,
         errors: vec![error_msg.into()],
         warnings,
         quality: None,
@@ -2237,6 +3278,7 @@ fn run_conformal_tet4_gmsh(
     let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
     ctx.set_progress(0.1);
+    let t_mesh = Instant::now();
     let (msh_txt, strategy_used, clmax, mut warnings) =
         run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "fem4", ctx)?;
     ctx.set_progress(0.45);
@@ -2323,6 +3365,7 @@ fn run_conformal_tet4_gmsh(
             warnings,
         ));
     }
+    let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
@@ -2348,20 +3391,11 @@ fn run_conformal_tet4_gmsh(
             amax[k] = amax[k].max(p[k]);
         }
     }
-    let mut btol = [
-        ((amax[0] - amin[0]) * 0.02).max(1e-4),
-        ((amax[1] - amin[1]) * 0.02).max(1e-4),
-        ((amax[2] - amin[2]) * 0.02).max(1e-4),
-    ];
-
     let mut face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     let fixed_mask = if !config.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.fixed_face_ids, face_tol)
     } else {
-        node_coords
-            .iter()
-            .map(|&p| side_matches(config.fixed_side, p, amin, amax, btol))
-            .collect()
+        select_conformal_side_nodes(&node_coords, config.fixed_side, amin, amax, None, true)
     };
 
     let mut fixed_dof = vec![false; ndof];
@@ -2463,10 +3497,9 @@ fn run_conformal_tet4_gmsh(
     }
 
     if tets.len() < orig_tet_count {
-        let (nmin, nmax, nbtol) = recompute_anchored_bounds(&node_coords, &anchored_node);
+        let (nmin, nmax) = recompute_anchored_bounds(&node_coords, &anchored_node);
         amin = nmin;
         amax = nmax;
-        btol = nbtol;
         face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     }
 
@@ -2474,10 +3507,14 @@ fn run_conformal_tet4_gmsh(
     let raw_load_mask = if !config.load_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.load_face_ids, face_tol)
     } else {
-        node_coords
-            .iter()
-            .map(|&p| side_matches(config.load_side, p, amin, amax, btol))
-            .collect()
+        select_conformal_side_nodes(
+            &node_coords,
+            config.load_side,
+            amin,
+            amax,
+            Some(&anchored_node),
+            true,
+        )
     };
     let is_load_node: Vec<bool> = (0..num_nodes)
         .map(|nid| anchored_node[nid] && !fixed_dof[3 * nid] && raw_load_mask[nid])
@@ -2528,6 +3565,7 @@ fn run_conformal_tet4_gmsh(
         }
     }
 
+    let t_solve = Instant::now();
     let dmat = elasticity_matrix(e_mpa, nu);
     let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
     let mut elem_b: Vec<Option<([[f64; 12]; 6], f64)>> = Vec::with_capacity(tets.len());
@@ -2831,6 +3869,7 @@ fn run_conformal_tet4_gmsh(
             0.0
         };
 
+    let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     Ok(FemResult {
         status: FemStatus::Valid,
         mesher_used: format!(
@@ -2857,6 +3896,8 @@ fn run_conformal_tet4_gmsh(
         vertex_von_mises_mpa,
         vertex_displacements,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        meshing_ms,
+        solve_ms,
         errors: Vec::new(),
         warnings,
         quality: Some(quality),
@@ -3102,6 +4143,7 @@ fn run_conformal_tet10_gmsh(
     let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
     ctx.set_progress(0.1);
+    let t_mesh = Instant::now();
     let (msh_txt, strategy_used, clmax, mut warnings) =
         run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "fem10", ctx)?;
     ctx.set_progress(0.45);
@@ -3191,6 +4233,7 @@ fn run_conformal_tet10_gmsh(
             warnings,
         ));
     }
+    let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
 
     let num_nodes = node_coords.len();
     let ndof = num_nodes * 3;
@@ -3216,20 +4259,12 @@ fn run_conformal_tet10_gmsh(
             amax[k] = amax[k].max(p[k]);
         }
     }
-    let mut btol = [
-        ((amax[0] - amin[0]) * 0.02).max(1e-4),
-        ((amax[1] - amin[1]) * 0.02).max(1e-4),
-        ((amax[2] - amin[2]) * 0.02).max(1e-4),
-    ];
     let mut face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
 
     let fixed_mask = if !config.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.fixed_face_ids, face_tol)
     } else {
-        node_coords
-            .iter()
-            .map(|&p| side_matches(config.fixed_side, p, amin, amax, btol))
-            .collect()
+        select_conformal_side_nodes(&node_coords, config.fixed_side, amin, amax, None, true)
     };
 
     let mut fixed_dof = vec![false; ndof];
@@ -3338,10 +4373,9 @@ fn run_conformal_tet10_gmsh(
     }
 
     if tets.len() < orig_tet_count {
-        let (nmin, nmax, nbtol) = recompute_anchored_bounds(&node_coords, &anchored_node);
+        let (nmin, nmax) = recompute_anchored_bounds(&node_coords, &anchored_node);
         amin = nmin;
         amax = nmax;
-        btol = nbtol;
         face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     }
 
@@ -3350,10 +4384,14 @@ fn run_conformal_tet10_gmsh(
     let raw_load_mask = if !config.load_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.load_face_ids, face_tol)
     } else {
-        node_coords
-            .iter()
-            .map(|&p| side_matches(config.load_side, p, amin, amax, btol))
-            .collect()
+        select_conformal_side_nodes(
+            &node_coords,
+            config.load_side,
+            amin,
+            amax,
+            Some(&anchored_node),
+            true,
+        )
     };
     let is_load_node: Vec<bool> = (0..num_nodes)
         .map(|nid| anchored_node[nid] && !fixed_dof[3 * nid] && raw_load_mask[nid])
@@ -3456,6 +4494,7 @@ fn run_conformal_tet10_gmsh(
         }
     }
 
+    let t_solve = Instant::now();
     let dmat = elasticity_matrix(e_mpa, nu);
     let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
     let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(tets.len());
@@ -3777,6 +4816,7 @@ fn run_conformal_tet10_gmsh(
         ));
     }
 
+    let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     Ok(FemResult {
         status: FemStatus::Valid,
         mesher_used: format!(
@@ -3803,6 +4843,8 @@ fn run_conformal_tet10_gmsh(
         vertex_von_mises_mpa,
         vertex_displacements,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        meshing_ms,
+        solve_ms,
         errors: Vec::new(),
         warnings,
         quality: Some(quality),
@@ -3811,17 +4853,21 @@ fn run_conformal_tet10_gmsh(
 }
 
 /// Runs a fail-safe 3D linear-elastic FEM simulation (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8).
+/// Produces a schema v2 integrity-sealed standalone result (`model_revision_sha256 = None`).
+/// For Evidence Graph attachment, use [`run_fem_analysis_for_document`] or
+/// [`run_fem_analysis_with_tnp_and_binding`] so pre-solve document binding is captured.
 pub fn run_fem_analysis(
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     config: &FemConfig,
 ) -> FemResult {
-    run_fem_analysis_with_tnp(
+    run_fem_analysis_with_tnp_and_binding(
         solid,
         mesh,
         mass_props,
         config,
+        None,
         None,
         &crate::job::JobContext::new(),
     )
@@ -3829,9 +4875,8 @@ pub fn run_fem_analysis(
 
 /// Runs 3D linear-elastic FEM resolving persistent TNP [`BoundaryReference`] entries via `registry`
 /// (blocking on missing/ambiguous/type-changed faces) and honoring [`crate::job::JobContext`].
-/// Every returned [`FemResult`] is automatically sealed with a cryptographic
-/// [`FemIntegrityCertificate`] bound to the input geometry, boundary conditions, engine + OCCT
-/// versions, and nodal displacement/stress output fields.
+/// Every returned [`FemResult`] is sealed from pre-solve deterministic v2 fingerprints of the
+/// complete mesh coordinates, indices, topology, material, TNP registry, and boundary conditions.
 pub fn run_fem_analysis_with_tnp(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -3840,9 +4885,74 @@ pub fn run_fem_analysis_with_tnp(
     registry: Option<&crate::tnp::TnpRegistry>,
     ctx: &crate::job::JobContext,
 ) -> FemResult {
+    run_fem_analysis_with_tnp_and_binding(solid, mesh, mass_props, config, registry, None, ctx)
+}
+
+/// Runs 3D linear-elastic FEM with an optional pre-solve [`FemModelBindingContext`] captured from
+/// the active `PartDocument` + `RebuildOutput`. Verifies BEFORE solving that `binding` matches the
+/// exact `(mesh, mass_props, config.material, registry)` passed to the solver and seals the
+/// returned [`FemResult`] exclusively from the pre-solve proof (no post-hoc relabeling).
+pub fn run_fem_analysis_with_tnp_and_binding(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    registry: Option<&crate::tnp::TnpRegistry>,
+    binding: Option<&FemModelBindingContext>,
+    ctx: &crate::job::JobContext,
+) -> FemResult {
+    let t0 = Instant::now();
+    let presolve_proof =
+        match capture_presolve_fem_proof(mesh, mass_props, config, registry, binding) {
+            Ok(p) => p,
+            Err(msg) => {
+                return fail_fem(
+                    FemStatus::InvalidBoundaryReference,
+                    "Pre-Solve Binding Check",
+                    config.material.youngs_modulus_mpa(),
+                    config.material.poissons_ratio(),
+                    config.material.yield_strength_mpa(),
+                    mesh.positions.len(),
+                    t0,
+                    msg,
+                    Vec::new(),
+                );
+            }
+        };
     let mut res = run_fem_analysis_with_tnp_inner(solid, mesh, mass_props, config, registry, ctx);
-    res.seal_integrity(mesh, mass_props, config);
+    res.seal_integrity_from_presolve(presolve_proof);
     res
+}
+
+/// Authoritative document-bound FEM entry point: captures [`FemModelBindingContext`] directly from
+/// `(doc, rebuild)` BEFORE solving, enforces `config.material == doc.material` and
+/// `!rebuild.geometry_stale`, runs the solver, and seals the Schema v2 [`FemIntegrityCertificate`]
+/// with the pre-solve document revision hash required for Evidence Graph attachment.
+pub fn run_fem_analysis_for_document(
+    doc: &crate::document::PartDocument,
+    rebuild: &crate::eval::RebuildOutput,
+    config: &FemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<FemResult, String> {
+    if config.material != doc.material {
+        return Err(format!(
+            "Werkstoff-Mismatch vor FEM-Solve: FemConfig.material={:?} stimmt nicht mit PartDocument.material={:?} ueberein.",
+            config.material, doc.material
+        ));
+    }
+    let binding = capture_fem_model_binding(doc, rebuild)?;
+    let Some(ref solid) = rebuild.solid else {
+        return Err("Kein gueltiger 3D-B-Rep-Solid im RebuildOutput vorhanden.".into());
+    };
+    Ok(run_fem_analysis_with_tnp_and_binding(
+        solid,
+        &rebuild.mesh,
+        &rebuild.mass_props,
+        config,
+        Some(&rebuild.tnp_registry),
+        Some(&binding),
+        ctx,
+    ))
 }
 
 fn run_fem_analysis_with_tnp_inner(
@@ -4071,6 +5181,7 @@ fn run_fem_analysis_with_tnp_inner(
         );
     }
 
+    let t_mesh = Instant::now();
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
     let span = [
@@ -4407,7 +5518,7 @@ fn run_fem_analysis_with_tnp_inner(
     }
 
     if elems.len() < orig_elem_count {
-        let (nmin, nmax, _) = recompute_anchored_bounds(&node_coords, &anchored_node);
+        let (nmin, nmax) = recompute_anchored_bounds(&node_coords, &anchored_node);
         amin = nmin;
         amax = nmax;
         face_tol = compute_scaled_face_tol((hx.max(hy).max(hz) * 0.65).max(0.5), amin, amax);
@@ -4503,6 +5614,8 @@ fn run_fem_analysis_with_tnp_inner(
         }
     }
 
+    let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
+    let t_solve = Instant::now();
     // 5. Compute single prototype H8 stiffness matrix and assemble sparse global K
     let dmat = elasticity_matrix(e_mpa, nu);
     let ke = hex8_stiffness(hx, hy, hz, &dmat);
@@ -4912,6 +6025,7 @@ fn run_fem_analysis_with_tnp_inner(
         );
     }
 
+    let solve_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
     ctx.set_progress(1.0);
     FemResult {
         status: FemStatus::Valid,
@@ -4936,6 +6050,8 @@ fn run_fem_analysis_with_tnp_inner(
         vertex_von_mises_mpa,
         vertex_displacements,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        meshing_ms,
+        solve_ms,
         errors: Vec::new(),
         warnings,
         quality: None,
@@ -6187,10 +7303,25 @@ pub fn run_adaptive_mesh_convergence(
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = cur_res;
         let step_ctx = ctx.with_resource_limits(Some(max_dofs), Some(max_mem));
+        let presolve_proof =
+            capture_presolve_fem_proof(mesh, mass_props, &cfg, registry, None).ok();
         let eval_mesh_ref = eval_mesh_opt.as_ref().unwrap_or(mesh);
-        let mut res =
-            run_fem_analysis_with_tnp(solid, eval_mesh_ref, mass_props, &cfg, registry, &step_ctx);
+        let mut res = run_fem_analysis_with_tnp_inner(
+            solid,
+            eval_mesh_ref,
+            mass_props,
+            &cfg,
+            registry,
+            &step_ctx,
+        );
         if res.status == FemStatus::Cancelled {
+            if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
+                res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
+                res.vertex_displacements.truncate(base_mesh_vert_count);
+            }
+            if let Some(proof) = presolve_proof {
+                res.seal_integrity_from_presolve(proof);
+            }
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Cancelled,
                 verification_level: FemVerificationLevel::Unverified,
@@ -6207,6 +7338,13 @@ pub fn run_adaptive_mesh_convergence(
             break;
         }
         if res.status != FemStatus::Valid || !res.converged {
+            if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
+                res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
+                res.vertex_displacements.truncate(base_mesh_vert_count);
+            }
+            if let Some(proof) = presolve_proof {
+                res.seal_integrity_from_presolve(proof);
+            }
             warnings.extend(res.errors.clone());
             return AdaptiveConvergenceReport {
                 verdict: ConvergenceVerdict::Failed,
@@ -6236,6 +7374,9 @@ pub fn run_adaptive_mesh_convergence(
         if res.vertex_von_mises_mpa.len() > base_mesh_vert_count {
             res.vertex_von_mises_mpa.truncate(base_mesh_vert_count);
             res.vertex_displacements.truncate(base_mesh_vert_count);
+        }
+        if let Some(proof) = presolve_proof {
+            res.seal_integrity_from_presolve(proof);
         }
 
         let (disp_delta, energy_delta, stress_delta) = if let Some(prev) = steps.last() {
@@ -6859,19 +8000,11 @@ fn assemble_modal_tet10(
             amax[k] = amax[k].max(p[k]);
         }
     }
-    let btol = [
-        ((amax[0] - amin[0]) * 0.02).max(1e-4),
-        ((amax[1] - amin[1]) * 0.02).max(1e-4),
-        ((amax[2] - amin[2]) * 0.02).max(1e-4),
-    ];
     let face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
     } else {
-        node_coords
-            .iter()
-            .map(|&p| side_matches(cfg.fixed_side, p, amin, amax, btol))
-            .collect()
+        select_conformal_side_nodes(&node_coords, cfg.fixed_side, amin, amax, None, true)
     };
 
     let mut fixed_dof = vec![false; ndof];
@@ -7136,19 +8269,11 @@ fn assemble_modal_tet4(
             amax[k] = amax[k].max(p[k]);
         }
     }
-    let btol = [
-        ((amax[0] - amin[0]) * 0.02).max(1e-4),
-        ((amax[1] - amin[1]) * 0.02).max(1e-4),
-        ((amax[2] - amin[2]) * 0.02).max(1e-4),
-    ];
     let face_tol = compute_scaled_face_tol((clmax * 0.14).clamp(0.15, 1.5), amin, amax);
     let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
     } else {
-        node_coords
-            .iter()
-            .map(|&p| side_matches(cfg.fixed_side, p, amin, amax, btol))
-            .collect()
+        select_conformal_side_nodes(&node_coords, cfg.fixed_side, amin, amax, None, true)
     };
 
     let mut fixed_dof = vec![false; ndof];

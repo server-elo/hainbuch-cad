@@ -4684,13 +4684,28 @@ impl AgentSession {
             }
         }
 
-        let res = hainbuch_core::fem::run_fem_analysis_with_tnp(
+        let pre_binding = if cfg.material == self.doc.material {
+            hainbuch_core::fem::capture_fem_model_binding(&self.doc, &self.last_build).ok()
+        } else {
+            None
+        };
+        let res = hainbuch_core::fem::run_fem_analysis_with_tnp_and_binding(
             solid,
             &self.last_build.mesh,
             &self.last_build.mass_props,
             &cfg,
             Some(&self.last_build.tnp_registry),
+            pre_binding.as_ref(),
             &job_ctx,
+        );
+        let pillars = res.verification_pillars(
+            pre_binding.as_ref(),
+            Some((
+                &cfg,
+                &self.last_build.mesh,
+                Some(&self.last_build.tnp_registry),
+            )),
+            None,
         );
         ToolResult::ok(json!({
             "ok": res.converged && matches!(res.status, hainbuch_core::fem::FemStatus::Valid),
@@ -4714,9 +4729,18 @@ impl AgentSession {
             "min_safety_factor": res.min_safety_factor,
             "reaction_force_n": res.reaction_force_n,
             "equilibrium_error_rel": res.equilibrium_error_rel,
+            "reaction_moment_n_mm": res.reaction_moment_n_mm,
+            "moment_equilibrium_error_rel": res.moment_equilibrium_error_rel,
+            "integrity_schema_version": res.integrity.as_ref().map(|c| c.schema_version).unwrap_or(0),
+            "integrity_verified": pillars.integrity_verified,
+            "model_binding_verified": pillars.model_binding_verified,
+            "numerical_equilibrium_verified": pillars.numerical_equilibrium_verified,
+            "externally_physically_validated": pillars.externally_physically_validated,
             "errors": res.errors,
             "warnings": res.warnings,
             "elapsed_ms": res.elapsed_ms,
+            "meshing_ms": res.meshing_ms,
+            "solve_ms": res.solve_ms,
         }))
     }
 
