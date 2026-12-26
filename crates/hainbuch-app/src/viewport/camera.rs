@@ -882,6 +882,157 @@ impl OrbitCamera {
         }
     }
 
+    /// Analytically projects a camera-relative `f64` point `pt_rel_mm` (already shifted by
+    /// `origin_shift_mm` from [`screen_ray_rel_f64`]) into homogeneous `f64` clip coordinates
+    /// `[clip_x, clip_y, clip_z, clip_w]` matching `wgpu` `[0, 1]` depth without `f32` matrix loss.
+    pub fn project_rel_f64_to_clip(&self, pt_rel_mm: [f64; 3], aspect: f32) -> Option<[f64; 4]> {
+        if !aspect.is_finite() || !pt_rel_mm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let aspect = f64::from(aspect).clamp(0.01, 100.0);
+        let dist = if self.distance.is_finite() {
+            f64::from(self.distance).max(0.5)
+        } else {
+            230.0
+        };
+        let fov = if self.fov_y_rad.is_finite() {
+            f64::from(self.fov_y_rad).clamp(0.05, 3.0)
+        } else {
+            38.0_f64.to_radians()
+        };
+
+        let target_f64 = self.target_f64();
+        let target_norm =
+            (target_f64[0].powi(2) + target_f64[1].powi(2) + target_f64[2].powi(2)).sqrt();
+        let active = target_norm > 1_000.0;
+        let target_rel = if active { [0.0; 3] } else { target_f64 };
+
+        let (right, up, z_cam) = self.camera_basis_f64();
+        let eye_rel = [
+            target_rel[0] + z_cam[0] * dist,
+            target_rel[1] + z_cam[1] * dist,
+            target_rel[2] + z_cam[2] * dist,
+        ];
+        let d = [
+            pt_rel_mm[0] - eye_rel[0],
+            pt_rel_mm[1] - eye_rel[1],
+            pt_rel_mm[2] - eye_rel[2],
+        ];
+        let vx = d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
+        let vy = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
+        let vz = d[0] * z_cam[0] + d[1] * z_cam[1] + d[2] * z_cam[2];
+        let tan_half = (0.5 * fov).tan();
+
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let near = (dist * 0.002).max(0.1);
+                let far = (dist * 40.0).max(5000.0);
+                let fy = 1.0 / tan_half;
+                let fx = fy / aspect;
+                let depth = -vz;
+                let cx = vx * fx;
+                let cy = vy * fy;
+                let cz = (depth - near) * (far / (far - near));
+                let cw = depth;
+                Some([cx, cy, cz, cw])
+            }
+            ProjectionMode::Orthographic => {
+                let hh = (dist * tan_half).max(1.0);
+                let hw = hh * aspect;
+                let span = (dist * 12.0).max(4000.0);
+                let near = -span * 0.5;
+                let far = span;
+                let depth = -vz;
+                let cx = vx / hw;
+                let cy = vy / hh;
+                let cz = (depth - near) / (far - near);
+                Some([cx, cy, cz, 1.0])
+            }
+        }
+    }
+
+    /// Constructs the exact `f64` visibility ray from the camera frustum near plane directly
+    /// through a camera-relative 3D point `pt_rel_mm` (already shifted by `origin_shift_mm`),
+    /// returning `(ray_origin_rel_mm, ray_dir_unit, t_to_point_mm)`.
+    /// Used for parallax-free edge occlusion testing without coarse distance-scaled fudge factors.
+    pub fn visibility_ray_to_rel_point_f64(
+        &self,
+        pt_rel_mm: [f64; 3],
+    ) -> Option<([f64; 3], [f64; 3], f64)> {
+        if !pt_rel_mm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let dist = if self.distance.is_finite() {
+            f64::from(self.distance).max(0.5)
+        } else {
+            230.0
+        };
+        let target_f64 = self.target_f64();
+        let target_norm =
+            (target_f64[0].powi(2) + target_f64[1].powi(2) + target_f64[2].powi(2)).sqrt();
+        let active = target_norm > 1_000.0;
+        let target_rel = if active { [0.0; 3] } else { target_f64 };
+        let (_, _, z_cam) = self.camera_basis_f64();
+        let eye_rel = [
+            target_rel[0] + z_cam[0] * dist,
+            target_rel[1] + z_cam[1] * dist,
+            target_rel[2] + z_cam[2] * dist,
+        ];
+
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let near = (dist * 0.002).max(0.1);
+                let v = [
+                    pt_rel_mm[0] - eye_rel[0],
+                    pt_rel_mm[1] - eye_rel[1],
+                    pt_rel_mm[2] - eye_rel[2],
+                ];
+                let d_eye = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if !d_eye.is_finite() || d_eye <= 1e-12 {
+                    return None;
+                }
+                let dir = [v[0] / d_eye, v[1] / d_eye, v[2] / d_eye];
+                let forward_cos = -(dir[0] * z_cam[0] + dir[1] * z_cam[1] + dir[2] * z_cam[2]);
+                if forward_cos <= 1e-9 {
+                    return None;
+                }
+                let t_near = near / forward_cos;
+                let t_target = d_eye - t_near;
+                if !t_target.is_finite() || t_target <= 0.0 {
+                    return None;
+                }
+                let origin_rel = [
+                    eye_rel[0] + dir[0] * t_near,
+                    eye_rel[1] + dir[1] * t_near,
+                    eye_rel[2] + dir[2] * t_near,
+                ];
+                Some((origin_rel, dir, t_target))
+            }
+            ProjectionMode::Orthographic => {
+                let span = (dist * 12.0).max(4000.0);
+                let near_shift = span * 0.5;
+                let dir = [-z_cam[0], -z_cam[1], -z_cam[2]];
+                // Point on the orthographic near plane directly behind pt_rel_mm along +z_cam:
+                let rel_eye = [
+                    pt_rel_mm[0] - eye_rel[0],
+                    pt_rel_mm[1] - eye_rel[1],
+                    pt_rel_mm[2] - eye_rel[2],
+                ];
+                let vz = rel_eye[0] * z_cam[0] + rel_eye[1] * z_cam[1] + rel_eye[2] * z_cam[2];
+                let t_target = near_shift - vz;
+                if !t_target.is_finite() || t_target <= 0.0 {
+                    return None;
+                }
+                let origin_rel = [
+                    pt_rel_mm[0] + z_cam[0] * t_target,
+                    pt_rel_mm[1] + z_cam[1] * t_target,
+                    pt_rel_mm[2] + z_cam[2] * t_target,
+                ];
+                Some((origin_rel, dir, t_target))
+            }
+        }
+    }
+
     /// Analytically projects an exact `f64` world point (mm) into normalized viewport coordinates
     /// `(u, v) in [0, 1]^2` without any global `f32` quantization, returning `None` if clipped.
     #[cfg(test)]

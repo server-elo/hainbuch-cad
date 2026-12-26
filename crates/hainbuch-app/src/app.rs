@@ -32,9 +32,9 @@ use crate::viewport::{
     pick_sketch_plane_target, plane_target_of, project_world_f64_to_viewport,
     project_world_to_viewport, resolve_pbr_params, BreadcrumbAction, CadGpuResources,
     CadViewportCallback, DisplayMode, DragGizmoSpec, GestureCommand, HeadsUpAction, HeadsUpState,
-    MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera, PickPrecision, PlaneRenderItem,
-    PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter, SketchPlaneHover,
-    StandardView, TriadGizmoSpec, ViewportErrorCallout, VisualDiffState,
+    MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera, PickEntityKind, PickPrecision,
+    PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter,
+    SketchPlaneHover, StandardView, TriadGizmoSpec, ViewportErrorCallout, VisualDiffState,
 };
 use crate::workspaces::assembly::AssemblyUiAction;
 use crate::workspaces::calculix_lab::CalculixLabAction;
@@ -3866,7 +3866,11 @@ impl HainbuchCadApp {
                                 match (mesh_hit, plane_hit) {
                                     (None, Some(_)) => true,
                                     (Some(mh), Some(ph)) => {
-                                        ph.on_border && ph.t_mm <= mh.hit_t_mm + 0.25
+                                        let solid_t = mh
+                                            .face_hit
+                                            .map(|fh| fh.hit_t_mm)
+                                            .unwrap_or(mh.hit_t_mm);
+                                        ph.on_border && ph.t_mm <= solid_t + 0.25
                                     }
                                     _ => false,
                                 }
@@ -3916,15 +3920,15 @@ impl HainbuchCadApp {
                                     }
                                 }
                             } else if let Some(hit) = mesh_hit {
-                                let hp_f64 = hit.hit_point_mm_f64;
-                                self.cursor_world_pos = Some(hp_f64);
                                 self.hover_plane = None;
+                                // Use each entity's own exact `f64` hit point for section back-mapping
+                                // so a nearby edge hit never contaminates face mapping or vice versa.
                                 let mapped_face = hit.face_id.and_then(|dfid| {
                                     self.section.map_picked_face(
                                         &display_mesh,
                                         &self.ctrl.mesh,
                                         dfid,
-                                        Some(hp_f64),
+                                        hit.face_hit.map(|fh| fh.hit_point_mm_f64),
                                     )
                                 });
                                 let mapped_edge = hit.edge_id.and_then(|deid| {
@@ -3932,9 +3936,20 @@ impl HainbuchCadApp {
                                         &display_mesh,
                                         &self.ctrl.mesh,
                                         deid,
-                                        Some(hp_f64),
+                                        hit.edge_hit.map(|eh| eh.hit_point_mm_f64),
                                     )
                                 });
+                                let primary_cursor_pt = match hit.primary_kind {
+                                    PickEntityKind::Edge if mapped_edge.is_some() => hit
+                                        .edge_hit
+                                        .map(|eh| eh.hit_point_mm_f64)
+                                        .unwrap_or(hit.hit_point_mm_f64),
+                                    _ => hit
+                                        .face_hit
+                                        .map(|fh| fh.hit_point_mm_f64)
+                                        .unwrap_or(hit.hit_point_mm_f64),
+                                };
+                                self.cursor_world_pos = Some(primary_cursor_pt);
                                 self.selection.hover_face = mapped_face.unwrap_or(0);
                                 self.selection.hover_edge = mapped_edge.unwrap_or(0);
 
@@ -3957,12 +3972,24 @@ impl HainbuchCadApp {
                                         );
                                         if self.tool == ViewportTool::Measure {
                                             let base_mesh = self.ctrl.mesh.clone();
+                                            // Keep exact provenance separation: if an edge survived
+                                            // section mapping, measure with edge provenance; otherwise
+                                            // measure the face using `face_hit`'s own point & precision.
+                                            let (meas_pt, meas_prec) = if mapped_edge.is_some() {
+                                                hit.edge_hit
+                                                    .map(|eh| (eh.hit_point_mm_f64, eh.precision))
+                                                    .unwrap_or((hit.hit_point_mm_f64, hit.precision))
+                                            } else {
+                                                hit.face_hit
+                                                    .map(|fh| (fh.hit_point_mm_f64, fh.precision))
+                                                    .unwrap_or((hit.hit_point_mm_f64, hit.precision))
+                                            };
                                             self.record_measure_pick(
                                                 &base_mesh,
                                                 mapped_face,
                                                 mapped_edge,
-                                                hp_f64,
-                                                hit.precision,
+                                                meas_pt,
+                                                meas_prec,
                                             );
                                         }
                                     }

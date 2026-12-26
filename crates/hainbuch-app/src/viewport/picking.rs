@@ -5,7 +5,7 @@ use crate::viewport::camera::{FloatingOriginFrame, OrbitCamera};
 use crate::viewport::selection::{MarqueeMode, SelectionFilter};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use hainbuch_core::{BasePlane, FeatureId, ResolvedRefPlane};
-use hainbuch_kernel::{PlaneFrame, RenderMesh};
+use hainbuch_kernel::{CurveKind, PlaneFrame, RenderMesh, SurfaceKind};
 use std::collections::{HashMap, HashSet};
 
 /// Precision provenance of an interactive 3D pick hit.
@@ -169,15 +169,38 @@ pub fn pick_sketch_plane_target(
     (None, hit_count)
 }
 
+/// Identifies which geometric entity owns `RayPick::hit_point_mm_f64`, `hit_t_mm`, and `precision`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickEntityKind {
+    Face,
+    Edge,
+}
+
+/// Entity-specific `f64` pick hit preserving exact per-entity coordinates, ray depth, and precision.
+#[derive(Debug, Clone, Copy)]
+pub struct EntityHitF64 {
+    pub id: u32,
+    pub hit_point_mm_f64: [f64; 3],
+    pub hit_t_mm: f64,
+    pub precision: PickPrecision,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RayPick {
     pub face_id: Option<u32>,
     pub edge_id: Option<u32>,
-    /// Exact `f64` world-space hit point (mm), reconstructed without global `f32` round-trip.
+    /// Exact face-hit geometry (id, 3D point, depth, precision) when a B-Rep face was intersected.
+    pub face_hit: Option<EntityHitF64>,
+    /// Exact edge-hit geometry (id, 3D point, depth, precision) when a visible B-Rep edge was matched.
+    pub edge_hit: Option<EntityHitF64>,
+    /// Which entity (`Face` or `Edge`) is the primary selection owning `hit_point_mm_f64`,
+    /// `hit_t_mm`, and `precision`.
+    pub primary_kind: PickEntityKind,
+    /// Exact `f64` world-space hit point (mm) of the primary entity, without global `f32` round-trip.
     pub hit_point_mm_f64: [f64; 3],
-    /// Exact `f64` camera-relative hit depth along the picking ray (mm).
+    /// Exact `f64` camera-relative hit depth along the picking ray (mm) of the primary entity.
     pub hit_t_mm: f64,
-    /// Precision provenance of the geometry underlying this pick hit.
+    /// Precision provenance of the primary entity.
     pub precision: PickPrecision,
 }
 
@@ -232,6 +255,191 @@ pub fn intersect_plane_frame_f64(
     Some((t_mm, hit_world_mm_f64, [lu, lv]))
 }
 
+/// Clips a 3D edge segment `[wa_f64, wb_f64]` against the camera's near (`z >= 0`), far
+/// (`w - z >= 0`), and positive-`w` frustum planes in exact homogeneous `f64` clip space,
+/// measures 2D viewport pixel proximity in `f64`, and recovers the exact 3D point on the
+/// segment via perspective-correct homogeneous rational interpolation:
+/// `s_clipped = (f * w0) / ((1 - f) * w1 + f * w0)` (reducing identically to `f` in orthographic).
+///
+/// Returns `(dist_px_f64, pt_world_mm_f64, pt_rel_mm_f64)` when any visible portion lies in front
+/// of the camera frustum.
+#[allow(clippy::too_many_arguments)]
+fn eval_edge_segment_perspective_f64(
+    wa_f64: [f64; 3],
+    wb_f64: [f64; 3],
+    origin_shift_mm: [f64; 3],
+    camera: &OrbitCamera,
+    aspect: f32,
+    cursor_px: [f64; 2],
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Option<(f64, [f64; 3], [f64; 3])> {
+    let pa_rel = [
+        wa_f64[0] - origin_shift_mm[0],
+        wa_f64[1] - origin_shift_mm[1],
+        wa_f64[2] - origin_shift_mm[2],
+    ];
+    let pb_rel = [
+        wb_f64[0] - origin_shift_mm[0],
+        wb_f64[1] - origin_shift_mm[1],
+        wb_f64[2] - origin_shift_mm[2],
+    ];
+    let ca = camera.project_rel_f64_to_clip(pa_rel, aspect)?;
+    let cb = camera.project_rel_f64_to_clip(pb_rel, aspect)?;
+
+    // Exact homogeneous clipping of C(s) = ca + s * (cb - ca), s in [0, 1]
+    // against w >= 1e-9, z >= 0 (near plane), and w - z >= 0 (far plane).
+    let mut s0 = 0.0_f64;
+    let mut s1 = 1.0_f64;
+    let half_spaces = [
+        (ca[3] - 1e-9, cb[3] - 1e-9),
+        (ca[2], cb[2]),
+        (ca[3] - ca[2], cb[3] - cb[2]),
+    ];
+    for (fa, fb) in half_spaces {
+        let df = fb - fa;
+        let f0 = fa + df * s0;
+        let f1 = fa + df * s1;
+        if f0 < 0.0 && f1 < 0.0 {
+            return None;
+        }
+        if f0 < 0.0 {
+            let denom = f1 - f0;
+            if denom.abs() <= 1e-18 {
+                return None;
+            }
+            s0 += (s1 - s0) * (-f0 / denom);
+        } else if f1 < 0.0 {
+            let denom = f0 - f1;
+            if denom.abs() <= 1e-18 {
+                return None;
+            }
+            s1 -= (s1 - s0) * (-f1 / denom);
+        }
+        if s0 > s1 {
+            return None;
+        }
+    }
+
+    let lerp4 = |t: f64| -> [f64; 4] {
+        [
+            ca[0] + (cb[0] - ca[0]) * t,
+            ca[1] + (cb[1] - ca[1]) * t,
+            ca[2] + (cb[2] - ca[2]) * t,
+            ca[3] + (cb[3] - ca[3]) * t,
+        ]
+    };
+    let c0 = lerp4(s0);
+    let c1 = lerp4(s1);
+    let w0 = c0[3];
+    let w1 = c1[3];
+    if !w0.is_finite() || !w1.is_finite() || w0 <= 1e-9 || w1 <= 1e-9 {
+        return None;
+    }
+
+    let sa = [
+        ((c0[0] / w0) * 0.5 + 0.5) * viewport_w,
+        (0.5 - (c0[1] / w0) * 0.5) * viewport_h,
+    ];
+    let sb = [
+        ((c1[0] / w1) * 0.5 + 0.5) * viewport_w,
+        (0.5 - (c1[1] / w1) * 0.5) * viewport_h,
+    ];
+    let ab = [sb[0] - sa[0], sb[1] - sa[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let (dist_px, s_clipped) = if len2 < 1e-12 {
+        // Segment projects onto a single screen point (pointing along view ray):
+        // choose the nearer visible clipped endpoint in NDC depth.
+        let dx = cursor_px[0] - sa[0];
+        let dy = cursor_px[1] - sa[1];
+        let z0 = c0[2] / w0;
+        let z1 = c1[2] / w1;
+        (dx.hypot(dy), if z0 <= z1 { 0.0 } else { 1.0 })
+    } else {
+        let ap = [cursor_px[0] - sa[0], cursor_px[1] - sa[1]];
+        let frac = ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0);
+        let proj = [sa[0] + ab[0] * frac, sa[1] + ab[1] * frac];
+        let dist_px = (cursor_px[0] - proj[0]).hypot(cursor_px[1] - proj[1]);
+        // Exact perspective-correct 3D interpolation parameter along clipped segment [c0, c1]:
+        // p_ndc(s) = ((1-s)*w0*p0 + s*w1*p1) / ((1-s)*w0 + s*w1) == (1-f)*p0 + f*p1
+        // => s = (f * w0) / ((1 - f) * w1 + f * w0)
+        let denom = (1.0 - frac) * w1 + frac * w0;
+        let s_persp = if denom.abs() > 1e-18 {
+            ((frac * w0) / denom).clamp(0.0, 1.0)
+        } else {
+            frac
+        };
+        (dist_px, s_persp)
+    };
+
+    let s_full = (s0 + s_clipped * (s1 - s0)).clamp(0.0, 1.0);
+    let pt_world_f64 = [
+        wa_f64[0] + (wb_f64[0] - wa_f64[0]) * s_full,
+        wa_f64[1] + (wb_f64[1] - wa_f64[1]) * s_full,
+        wa_f64[2] + (wb_f64[2] - wa_f64[2]) * s_full,
+    ];
+    let pt_rel_f64 = [
+        pt_world_f64[0] - origin_shift_mm[0],
+        pt_world_f64[1] - origin_shift_mm[1],
+        pt_world_f64[2] - origin_shift_mm[2],
+    ];
+    Some((dist_px, pt_world_f64, pt_rel_f64))
+}
+
+/// Checks whether a 3D point `pt_rel_f64` on edge `eid` is occluded by the solid mesh along the
+/// direct visibility ray from the camera frustum near plane to `pt_rel_f64`.
+///
+/// Eliminates both parallax bias (hovering beside a visible silhouette edge) and coarse
+/// `camera.distance * 0.014` depth leaks (which falsely exposed occluded edges behind `1 µm` steps
+/// and thin walls). Only curved self-adjacent faces get a bounded tessellation chord-sag allowance.
+fn is_edge_point_occluded_f64(
+    mesh: &RenderMesh,
+    bvh: &MeshBvh,
+    camera: &OrbitCamera,
+    origin_shift_mm: [f64; 3],
+    pt_rel_f64: [f64; 3],
+    eid: u32,
+) -> bool {
+    let Some((vis_o, vis_dir, t_target)) = camera.visibility_ray_to_rel_point_f64(pt_rel_f64)
+    else {
+        return true;
+    };
+    let Some(vis_hit) = bvh.raycast_rel_f64(mesh, vis_o, vis_dir, origin_shift_mm) else {
+        return false;
+    };
+    let depth_behind_mm = t_target - vis_hit.t_mm;
+    if depth_behind_mm <= 5e-4 {
+        // Point lies on or in front of the nearest surface (within 0.5 um numerical tolerance)
+        return false;
+    }
+
+    // Check whether the blocking triangle belongs to a curved face adjacent to this very edge
+    // (tessellation chord sag on convex cylindrical/curved rims, NOT an unrelated occluding wall).
+    if let Some(edge_meta) = mesh.edges.iter().find(|e| e.id == eid) {
+        let is_own_face = edge_meta.face_ids.contains(&vis_hit.face_id);
+        if is_own_face {
+            let blocking_is_planar = mesh
+                .faces
+                .iter()
+                .find(|f| f.id == vis_hit.face_id)
+                .map(|f| f.is_planar && f.surface_type == SurfaceKind::Plane)
+                .unwrap_or(false);
+            if !blocking_is_planar || edge_meta.curve_type != CurveKind::Line {
+                // Bounded chord-sag tolerance for curved faces/edges only (never distance-scaled!)
+                let sag_tol_mm = if edge_meta.is_circular && edge_meta.radius_mm > 0.0 {
+                    (edge_meta.radius_mm * 0.02).clamp(0.05, 0.35)
+                } else {
+                    0.15
+                };
+                return depth_behind_mm > sag_tol_mm;
+            }
+        }
+    }
+
+    // Blocked strictly by an unrelated face (or an edge's own planar face) by > 0.5 um
+    true
+}
+
 /// Ray-casts against the current B-Rep tessellation using the BVH acceleration structure.
 #[allow(clippy::too_many_arguments)]
 pub fn pick_mesh_bvh(
@@ -246,109 +454,13 @@ pub fn pick_mesh_bvh(
     filter: SelectionFilter,
 ) -> Option<RayPick> {
     let aspect = viewport_w / viewport_h.max(1.0);
-    let fo = camera.floating_origin_frame(aspect);
     let (origin_shift_mm, ray_o_rel_f64, ray_d_f64) = camera.screen_ray_rel_f64(u, v, aspect)?;
 
     // 1. O(log N) full-`f64` floating-origin BVH ray-triangle intersection for exact B-Rep faces
-    let face_hit = bvh.raycast_rel_f64(mesh, ray_o_rel_f64, ray_d_f64, origin_shift_mm);
-    let best_t_f64 = face_hit.map(|h| h.t_mm).unwrap_or(f64::INFINITY);
-    let best_face = face_hit.map(|h| h.face_id);
-
-    // 2. Occlusion-aware screen-space proximity test for exact B-Rep edges (floating-origin relative)
-    let mut best_edge: Option<u32> = None;
-    let mut best_edge_pt_f64 = [0.0_f64; 3];
-    let mut best_edge_t_f64 = f64::INFINITY;
-    let edge_precision = if mesh.has_floating_origin_local_edges() {
-        PickPrecision::FloatingOriginF64
-    } else {
-        PickPrecision::LegacyWorldF32
-    };
-
-    if filter != SelectionFilter::FacesOnly && filter != SelectionFilter::Body {
-        let vp_rel = fo.view_proj_rel;
-        let cursor_px = Vec2::new(u * viewport_w, v * viewport_h);
-        let max_px_dist = if prefer_edges || filter == SelectionFilter::EdgesOnly {
-            10.5
-        } else {
-            6.5
-        };
-        let mut best_edge_score = max_px_dist;
-
-        let seg_count = mesh.edge_positions.len() / 2;
-        for s in 0..seg_count {
-            let (Some(pa_rel), Some(pb_rel)) = (
-                mesh.edge_position_relative_to_f64(2 * s, fo.origin_shift_mm),
-                mesh.edge_position_relative_to_f64(2 * s + 1, fo.origin_shift_mm),
-            ) else {
-                continue;
-            };
-            let Some(&eid) = mesh.edge_segment_ids.get(2 * s) else {
-                continue;
-            };
-            let a = Vec3::from_array(pa_rel);
-            let b = Vec3::from_array(pb_rel);
-            let Some((sa, _)) = project_px(vp_rel, a, viewport_w, viewport_h) else {
-                continue;
-            };
-            let Some((sb, _)) = project_px(vp_rel, b, viewport_w, viewport_h) else {
-                continue;
-            };
-
-            let (dist_px, frac) = point_segment_dist_2d(cursor_px, sa, sb);
-            if dist_px < best_edge_score {
-                let (Some(wa_f64), Some(wb_f64)) = (
-                    mesh.edge_world_position_f64(2 * s),
-                    mesh.edge_world_position_f64(2 * s + 1),
-                ) else {
-                    continue;
-                };
-                let frac_f64 = f64::from(frac);
-                let pt_world_f64 = [
-                    wa_f64[0] + (wb_f64[0] - wa_f64[0]) * frac_f64,
-                    wa_f64[1] + (wb_f64[1] - wa_f64[1]) * frac_f64,
-                    wa_f64[2] + (wb_f64[2] - wa_f64[2]) * frac_f64,
-                ];
-                let pt_rel_f64 = [
-                    pt_world_f64[0] - origin_shift_mm[0],
-                    pt_world_f64[1] - origin_shift_mm[1],
-                    pt_world_f64[2] - origin_shift_mm[2],
-                ];
-                let t_edge_f64 = (pt_rel_f64[0] - ray_o_rel_f64[0]) * ray_d_f64[0]
-                    + (pt_rel_f64[1] - ray_o_rel_f64[1]) * ray_d_f64[1]
-                    + (pt_rel_f64[2] - ray_o_rel_f64[2]) * ray_d_f64[2];
-                // Ignore back-side edges occluded behind the front hit face
-                if best_face.is_some()
-                    && t_edge_f64 > best_t_f64 + f64::from(camera.distance) * 0.014
-                {
-                    continue;
-                }
-                best_edge_score = dist_px;
-                best_edge = Some(eid);
-                best_edge_pt_f64 = pt_world_f64;
-                best_edge_t_f64 = t_edge_f64;
-            }
-        }
-    }
-
-    if prefer_edges || filter == SelectionFilter::EdgesOnly {
-        if let Some(eid) = best_edge {
-            return Some(RayPick {
-                face_id: best_face,
-                edge_id: Some(eid),
-                hit_point_mm_f64: best_edge_pt_f64,
-                hit_t_mm: best_edge_t_f64,
-                precision: edge_precision,
-            });
-        }
-        if filter == SelectionFilter::EdgesOnly {
-            return None;
-        }
-    }
-
-    if let Some(fh) = face_hit {
-        Some(RayPick {
-            face_id: Some(fh.face_id),
-            edge_id: best_edge,
+    let face_hit = bvh
+        .raycast_rel_f64(mesh, ray_o_rel_f64, ray_d_f64, origin_shift_mm)
+        .map(|fh| EntityHitF64 {
+            id: fh.face_id,
             hit_point_mm_f64: fh.hit_world_mm_f64,
             hit_t_mm: fh.t_mm,
             precision: if fh.uses_floating_origin_local {
@@ -356,14 +468,121 @@ pub fn pick_mesh_bvh(
             } else {
                 PickPrecision::LegacyWorldF32
             },
+        });
+
+    // 2. Perspective-correct `f64` edge picking with frustum near/far clipping & direct visibility check
+    let mut edge_hit: Option<EntityHitF64> = None;
+    let edge_precision = if mesh.has_floating_origin_local_edges() {
+        PickPrecision::FloatingOriginF64
+    } else {
+        PickPrecision::LegacyWorldF32
+    };
+
+    if filter != SelectionFilter::FacesOnly && filter != SelectionFilter::Body {
+        let w_f64 = f64::from(viewport_w);
+        let h_f64 = f64::from(viewport_h);
+        let cursor_px = [f64::from(u) * w_f64, f64::from(v) * h_f64];
+        let max_px_dist = if prefer_edges || filter == SelectionFilter::EdgesOnly {
+            10.5_f64
+        } else {
+            6.5_f64
+        };
+        let mut best_edge_score = max_px_dist;
+        let mut best_edge_t = f64::INFINITY;
+
+        let seg_count = mesh.edge_positions.len() / 2;
+        for s in 0..seg_count {
+            let Some(&eid) = mesh.edge_segment_ids.get(2 * s) else {
+                continue;
+            };
+            let (Some(wa_f64), Some(wb_f64)) = (
+                mesh.edge_world_position_f64(2 * s),
+                mesh.edge_world_position_f64(2 * s + 1),
+            ) else {
+                continue;
+            };
+            let Some((dist_px, pt_world_f64, pt_rel_f64)) = eval_edge_segment_perspective_f64(
+                wa_f64,
+                wb_f64,
+                origin_shift_mm,
+                camera,
+                aspect,
+                cursor_px,
+                w_f64,
+                h_f64,
+            ) else {
+                continue;
+            };
+            // Fast reject segments outside current best screen radius (allow slight tie window
+            // so a strictly nearer overlapping edge wins when two edges project to the same pixel)
+            if dist_px > best_edge_score + 0.25 {
+                continue;
+            }
+            let t_edge_f64 = (pt_rel_f64[0] - ray_o_rel_f64[0]) * ray_d_f64[0]
+                + (pt_rel_f64[1] - ray_o_rel_f64[1]) * ray_d_f64[1]
+                + (pt_rel_f64[2] - ray_o_rel_f64[2]) * ray_d_f64[2];
+            if !t_edge_f64.is_finite() || t_edge_f64 <= 0.0 {
+                continue;
+            }
+            let clearly_closer_px = dist_px + 0.25 < best_edge_score;
+            let same_px_but_nearer_depth =
+                (dist_px - best_edge_score).abs() <= 0.25 && t_edge_f64 < best_edge_t;
+            if !clearly_closer_px && !same_px_but_nearer_depth {
+                continue;
+            }
+            // Direct parallax-free visibility check against solid BVH
+            if bvh.node_count() > 0
+                && is_edge_point_occluded_f64(mesh, bvh, camera, origin_shift_mm, pt_rel_f64, eid)
+            {
+                continue;
+            }
+            best_edge_score = dist_px;
+            best_edge_t = t_edge_f64;
+            edge_hit = Some(EntityHitF64 {
+                id: eid,
+                hit_point_mm_f64: pt_world_f64,
+                hit_t_mm: t_edge_f64,
+                precision: edge_precision,
+            });
+        }
+    }
+
+    if filter == SelectionFilter::EdgesOnly {
+        return edge_hit.map(|eh| RayPick {
+            face_id: None,
+            edge_id: Some(eh.id),
+            face_hit: None,
+            edge_hit: Some(eh),
+            primary_kind: PickEntityKind::Edge,
+            hit_point_mm_f64: eh.hit_point_mm_f64,
+            hit_t_mm: eh.hit_t_mm,
+            precision: eh.precision,
+        });
+    }
+
+    // In SelectionFilter::All, an edge hit takes selection priority (matching SelectionEngine::apply_click),
+    // while both `face_hit` and `edge_hit` remain cleanly separated for downstream consumers.
+    if let Some(eh) = edge_hit {
+        Some(RayPick {
+            face_id: face_hit.map(|fh| fh.id),
+            edge_id: Some(eh.id),
+            face_hit,
+            edge_hit: Some(eh),
+            primary_kind: PickEntityKind::Edge,
+            hit_point_mm_f64: eh.hit_point_mm_f64,
+            hit_t_mm: eh.hit_t_mm,
+            precision: eh.precision,
         })
     } else {
-        best_edge.map(|eid| RayPick {
-            face_id: None,
-            edge_id: Some(eid),
-            hit_point_mm_f64: best_edge_pt_f64,
-            hit_t_mm: best_edge_t_f64,
-            precision: edge_precision,
+        face_hit.map(|fh| RayPick {
+            face_id: Some(fh.id),
+            edge_id: None,
+            face_hit: Some(fh),
+            edge_hit: None,
+            primary_kind: PickEntityKind::Face,
+            hit_point_mm_f64: fh.hit_point_mm_f64,
+            hit_t_mm: fh.hit_t_mm,
+            precision: fh.precision,
         })
     }
 }
@@ -572,17 +791,6 @@ fn project_px(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<(Vec2, f32)> {
     let sx = (ndc.x * 0.5 + 0.5) * w;
     let sy = (0.5 - ndc.y * 0.5) * h;
     Some((Vec2::new(sx, sy), ndc.z))
-}
-
-fn point_segment_dist_2d(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
-    let ab = b - a;
-    let len2 = ab.length_squared();
-    if len2 < 1e-6 {
-        return (p.distance(a), 0.0);
-    }
-    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-    let proj = a + ab * t;
-    (p.distance(proj), t)
 }
 
 fn seg_intersects_rect(a: Vec2, b: Vec2, rmin: Vec2, rmax: Vec2) -> bool {
@@ -1607,5 +1815,495 @@ mod tests {
             MarqueeMode::Crossing,
         );
         assert!(!mf.is_empty());
+    }
+
+    #[test]
+    fn oblique_edge_picking_is_perspective_correct_near_clipped_and_ortho_exact_at_0m_250m_750m() {
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let aspect = w / h;
+
+        let make_single_edge_mesh = |pa: [f64; 3], pb: [f64; 3], eid: u32| -> RenderMesh {
+            let off = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
+            RenderMesh {
+                edge_positions: vec![
+                    [pa[0] as f32, pa[1] as f32, pa[2] as f32],
+                    [pb[0] as f32, pb[1] as f32, pb[2] as f32],
+                ],
+                edge_segment_ids: vec![eid, eid],
+                origin_offset_mm: off,
+                local_edge_positions: vec![
+                    [
+                        (pa[0] - off[0]) as f32,
+                        (pa[1] - off[1]) as f32,
+                        (pa[2] - off[2]) as f32,
+                    ],
+                    [
+                        (pb[0] - off[0]) as f32,
+                        (pb[1] - off[1]) as f32,
+                        (pb[2] - off[2]) as f32,
+                    ],
+                ],
+                ..RenderMesh::default()
+            }
+        };
+
+        for (label, shift) in [
+            ("0m", [0.0_f64, 0.0, 0.0]),
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            // Eye sits at shift + (0, 0, +100) looking along -Z.
+            // Endpoint A at depth w_a = 15 mm (z = +85), Endpoint B at depth w_b = 135 mm (z = -35) => 9x depth ratio.
+            let pa = [shift[0] - 2.0, shift[1], shift[2] + 85.0];
+            let pb = [shift[0] + 18.0, shift[1], shift[2] - 35.0];
+            let edge_mesh = make_single_edge_mesh(pa, pb, 42);
+            let bvh = MeshBvh::build(&edge_mesh, 1);
+
+            // 1. Perspective mode: test screen midpoint (0.5), quarter points (0.25, 0.75), and both endpoints (0.0, 1.0)
+            let mut cam_p = OrbitCamera::default();
+            cam_p.set_standard_view(StandardView::Front);
+            cam_p.projection = ProjectionMode::Perspective;
+            cam_p.set_target_f64(shift);
+            cam_p.distance = 100.0;
+
+            let (ua, va) = cam_p.project_world_f64_to_uv(pa, aspect).expect("ua");
+            let (ub, vb) = cam_p.project_world_f64_to_uv(pb, aspect).expect("ub");
+            let wa_depth = 15.0_f64;
+            let wb_depth = 135.0_f64;
+
+            for frac_2d in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+                let u_q = (f64::from(ua) + (f64::from(ub) - f64::from(ua)) * frac_2d) as f32;
+                let v_q = (f64::from(va) + (f64::from(vb) - f64::from(va)) * frac_2d) as f32;
+                let expected_s =
+                    (frac_2d * wa_depth) / ((1.0 - frac_2d) * wb_depth + frac_2d * wa_depth);
+                let expected_pt = [
+                    pa[0] + (pb[0] - pa[0]) * expected_s,
+                    pa[1] + (pb[1] - pa[1]) * expected_s,
+                    pa[2] + (pb[2] - pa[2]) * expected_s,
+                ];
+
+                let hit = pick_mesh_bvh(
+                    &edge_mesh,
+                    &bvh,
+                    &cam_p,
+                    u_q,
+                    v_q,
+                    w,
+                    h,
+                    true,
+                    SelectionFilter::EdgesOnly,
+                )
+                .unwrap_or_else(|| panic!("{label}/persp frac={frac_2d}: edge pick failed"));
+                assert_eq!(hit.primary_kind, PickEntityKind::Edge);
+                assert_eq!(hit.edge_id, Some(42));
+                assert!(hit.face_id.is_none() && hit.face_hit.is_none());
+                assert_eq!(hit.precision, PickPrecision::FloatingOriginF64);
+
+                let err_mm = ((hit.hit_point_mm_f64[0] - expected_pt[0]).powi(2)
+                    + (hit.hit_point_mm_f64[1] - expected_pt[1]).powi(2)
+                    + (hit.hit_point_mm_f64[2] - expected_pt[2]).powi(2))
+                .sqrt();
+                assert!(
+                    err_mm < 1e-3,
+                    "{label}/persp frac={frac_2d}: expected perspective-correct 3D point {expected_pt:?}, got {:?} (err={err_mm:.6} mm)",
+                    hit.hit_point_mm_f64
+                );
+
+                // Verify recovered 3D hit lies directly ON the analytical picking ray at `hit_t_mm`
+                let (oshift, ro, rd) = cam_p.screen_ray_rel_f64(u_q, v_q, aspect).expect("ray f64");
+                let ray_pt = [
+                    oshift[0] + ro[0] + rd[0] * hit.hit_t_mm,
+                    oshift[1] + ro[1] + rd[1] * hit.hit_t_mm,
+                    oshift[2] + ro[2] + rd[2] * hit.hit_t_mm,
+                ];
+                let ray_err = ((hit.hit_point_mm_f64[0] - ray_pt[0]).powi(2)
+                    + (hit.hit_point_mm_f64[1] - ray_pt[1]).powi(2)
+                    + (hit.hit_point_mm_f64[2] - ray_pt[2]).powi(2))
+                .sqrt();
+                assert!(
+                    ray_err < 1e-3,
+                    "{label}/persp frac={frac_2d}: edge hit must match picking ray depth (ray_err={ray_err:.6} mm)"
+                );
+            }
+
+            // 2. Orthographic control case: equal clip w = 1 -> screen midpoint == 3D midpoint (s == 0.5)
+            let mut cam_o = OrbitCamera::default();
+            cam_o.set_standard_view(StandardView::Front);
+            cam_o.projection = ProjectionMode::Orthographic;
+            cam_o.set_target_f64(shift);
+            cam_o.distance = 100.0;
+
+            let (oua, ova) = cam_o.project_world_f64_to_uv(pa, aspect).expect("oua");
+            let (oub, ovb) = cam_o.project_world_f64_to_uv(pb, aspect).expect("oub");
+            let hit_o = pick_mesh_bvh(
+                &edge_mesh,
+                &bvh,
+                &cam_o,
+                0.5 * (oua + oub),
+                0.5 * (ova + ovb),
+                w,
+                h,
+                true,
+                SelectionFilter::EdgesOnly,
+            )
+            .unwrap_or_else(|| panic!("{label}/ortho: edge pick failed"));
+            let mid_3d = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
+            let err_o = ((hit_o.hit_point_mm_f64[0] - mid_3d[0]).powi(2)
+                + (hit_o.hit_point_mm_f64[1] - mid_3d[1]).powi(2)
+                + (hit_o.hit_point_mm_f64[2] - mid_3d[2]).powi(2))
+            .sqrt();
+            assert!(
+                err_o < 1e-3,
+                "{label}/ortho: screen midpoint must match 3D midpoint {mid_3d:?}, got {:?} (err={err_o:.6} mm)",
+                hit_o.hit_point_mm_f64
+            );
+
+            // 3. Near-plane clipping: endpoint A lies BEHIND camera eye (z = +120, eye at +100, w < 0),
+            // endpoint B lies in front of near plane (z = -20, depth = 120). Clicking a visible point
+            // on the segment (s = 0.75 => z = +15, depth = 85 mm) must succeed accurately!
+            let pa_behind = [shift[0] - 4.0, shift[1], shift[2] + 120.0];
+            let pb_front = [shift[0] + 12.0, shift[1], shift[2] - 20.0];
+            let clipped_mesh = make_single_edge_mesh(pa_behind, pb_front, 77);
+            let clipped_bvh = MeshBvh::build(&clipped_mesh, 2);
+            let s_vis = 0.75_f64;
+            let vis_pt = [
+                pa_behind[0] + (pb_front[0] - pa_behind[0]) * s_vis,
+                pa_behind[1] + (pb_front[1] - pa_behind[1]) * s_vis,
+                pa_behind[2] + (pb_front[2] - pa_behind[2]) * s_vis,
+            ];
+            let (uv_x, uv_y) = cam_p
+                .project_world_f64_to_uv(vis_pt, aspect)
+                .expect("visible point on near-clipped edge projects");
+            let hit_clip = pick_mesh_bvh(
+                &clipped_mesh,
+                &clipped_bvh,
+                &cam_p,
+                uv_x,
+                uv_y,
+                w,
+                h,
+                true,
+                SelectionFilter::EdgesOnly,
+            )
+            .unwrap_or_else(|| {
+                panic!("{label}/near-clip: visible portion of clipped edge must be pickable")
+            });
+            assert_eq!(hit_clip.edge_id, Some(77));
+            let err_clip = ((hit_clip.hit_point_mm_f64[0] - vis_pt[0]).powi(2)
+                + (hit_clip.hit_point_mm_f64[1] - vis_pt[1]).powi(2)
+                + (hit_clip.hit_point_mm_f64[2] - vis_pt[2]).powi(2))
+            .sqrt();
+            assert!(
+                err_clip < 1e-3,
+                "{label}/near-clip: expected {vis_pt:?}, got {:?} (err={err_clip:.6} mm)",
+                hit_clip.hit_point_mm_f64
+            );
+
+            // 4. Degenerate view-aligned edge (pointing straight along camera -Z ray):
+            // must return the nearer visible endpoint, never the hidden far endpoint.
+            let p_far = [shift[0], shift[1], shift[2] - 20.0];
+            let p_near = [shift[0], shift[1], shift[2] + 40.0];
+            // Put far endpoint FIRST in edge_positions to prove ordering doesn't pick the back end!
+            let aligned_mesh = make_single_edge_mesh(p_far, p_near, 99);
+            let aligned_bvh = MeshBvh::build(&aligned_mesh, 3);
+            let hit_al = pick_mesh_bvh(
+                &aligned_mesh,
+                &aligned_bvh,
+                &cam_p,
+                0.5,
+                0.5,
+                w,
+                h,
+                true,
+                SelectionFilter::EdgesOnly,
+            )
+            .expect("view-aligned edge pick");
+            assert!(
+                (hit_al.hit_point_mm_f64[2] - p_near[2]).abs() < 1e-4,
+                "{label}/view-aligned: must return front endpoint Z={}, got {}",
+                p_near[2],
+                hit_al.hit_point_mm_f64[2]
+            );
+        }
+    }
+
+    #[test]
+    fn edge_occlusion_rejects_hidden_1um_step_and_thin_wall_edges_while_preserving_visible_rims_and_provenance(
+    ) {
+        use hainbuch_kernel::BrepSolid;
+
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let aspect = w / h;
+
+        for (label, shift) in [
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            let [ox, oy, oz] = shift;
+
+            // 1. Real OCCT 1 um step viewed obliquely from -X (yaw = -0.6):
+            // the vertical riser faces +X (away from camera), so `seam_bot` at Z = oz + 10.000 is
+            // occluded behind the solid front step face at Z = oz + 10.001!
+            let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+            let step =
+                BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+            let solid = base.fuse(&step).expect("fuse");
+            let mesh = solid.tessellate(0.05, 0.25);
+            let bvh_step = MeshBvh::build(&mesh, 1);
+
+            let seam_top = mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 5.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz + 10.001)).abs() < 1e-4
+                })
+                .expect("seam_top");
+            let seam_bot = mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 5.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz + 10.000)).abs() < 1e-4
+                })
+                .expect("seam_bot");
+            assert_ne!(seam_top.id, seam_bot.id);
+
+            let mut cam_occ = OrbitCamera::default();
+            cam_occ.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+            cam_occ.yaw = -0.6;
+            cam_occ.pitch = 0.0;
+            cam_occ.distance = 35.0;
+            let (ub_s, vb_s) = cam_occ
+                .project_world_f64_to_uv(seam_bot.midpoint_world_f64(), aspect)
+                .expect("project seam_bot");
+            let pick_occ = pick_mesh_bvh(
+                &mesh,
+                &bvh_step,
+                &cam_occ,
+                ub_s,
+                vb_s,
+                w,
+                h,
+                true,
+                SelectionFilter::All,
+            )
+            .expect("pick at 1 um seam");
+            assert_ne!(
+                pick_occ.edge_id,
+                Some(seam_bot.id),
+                "{label}: occluded 1 um bottom seam edge #{} must NOT be picked through the solid step face",
+                seam_bot.id
+            );
+            assert_eq!(
+                pick_occ.edge_id,
+                Some(seam_top.id),
+                "{label}: visible front 1 um step seam edge #{} must win over occluded bottom seam",
+                seam_top.id
+            );
+
+            // 2. Occluded back-rib edge behind a 0.20 mm thin plate (total occlusion depth 0.25 mm,
+            // which previously slipped past camera.distance * 0.014 = 0.49 mm!):
+            let thin = BrepSolid::make_box([10.0, 10.0, 0.2], [ox, oy, oz]).expect("thin plate");
+            let back_rib =
+                BrepSolid::make_box([2.0, 10.0, 0.05], [ox + 4.0, oy, oz - 0.05]).expect("rib");
+            let thin_solid = thin.fuse(&back_rib).expect("fuse thin");
+            let tm = thin_solid.tessellate(0.05, 0.25);
+            let tb = MeshBvh::build(&tm, 2);
+            let back_edge = tm
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 4.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz - 0.05)).abs() < 0.01
+                })
+                .expect("back rib edge");
+
+            let mut cam_front = OrbitCamera::default();
+            cam_front.set_standard_view(StandardView::Front);
+            cam_front.set_target_f64([ox + 5.0, oy + 5.0, oz + 0.1]);
+            cam_front.distance = 35.0;
+            let (u_back, v_back) = cam_front
+                .project_world_f64_to_uv(back_edge.midpoint_world_f64(), aspect)
+                .expect("project back edge");
+            let pick_back = pick_mesh_bvh(
+                &tm,
+                &tb,
+                &cam_front,
+                u_back,
+                v_back,
+                w,
+                h,
+                true,
+                SelectionFilter::All,
+            )
+            .expect("front plate face pick");
+            assert_eq!(
+                pick_back.edge_id, None,
+                "{label}: occluded back-side edge #{} behind 0.2 mm wall must NOT leak through front face",
+                back_edge.id
+            );
+            assert_eq!(pick_back.primary_kind, PickEntityKind::Face);
+            assert!(pick_back.face_hit.is_some() && pick_back.edge_hit.is_none());
+
+            // 3. Provenance separation when hovering 4 px beside a visible front edge (both face & edge hit):
+            let (ue_t, ve_t) = cam_front
+                .project_world_f64_to_uv([ox + 0.0, oy + 5.0, oz + 0.2], aspect)
+                .expect("front left edge uv");
+            // Offset 4 px inward onto the front face (inside the 10.5 px edge halo)
+            let u_near_edge = ue_t + 4.0 / w;
+            let pick_both = pick_mesh_bvh(
+                &tm,
+                &tb,
+                &cam_front,
+                u_near_edge,
+                ve_t,
+                w,
+                h,
+                true,
+                SelectionFilter::All,
+            )
+            .expect("near-edge pick hits both face and edge");
+            assert_eq!(pick_both.primary_kind, PickEntityKind::Edge);
+            let eh = pick_both.edge_hit.expect("edge_hit present");
+            let fh = pick_both.face_hit.expect("face_hit present");
+            assert_eq!(pick_both.edge_id, Some(eh.id));
+            assert_eq!(pick_both.face_id, Some(fh.id));
+            assert_eq!(pick_both.hit_point_mm_f64, eh.hit_point_mm_f64);
+            assert_eq!(pick_both.hit_t_mm, eh.hit_t_mm);
+            assert_eq!(pick_both.precision, eh.precision);
+            // Face hit stays on the interior cursor ray (> 0.02 mm away from edge in X), never overwritten by edge point!
+            assert!(
+                (fh.hit_point_mm_f64[0] - eh.hit_point_mm_f64[0]).abs() > 0.02,
+                "{label}: face_hit and edge_hit must remain strictly separated (face={:?}, edge={:?})",
+                fh.hit_point_mm_f64,
+                eh.hit_point_mm_f64
+            );
+        }
+
+        // 4. UX preservation on curved B-Rep geometry (cylinder + sample Hainbuch flange):
+        // hovering 4 px beside a visible top circular rim edge must STILL pick that circular edge,
+        // while an occluded back-side circular rim behind the cylinder wall must stay rejected!
+        let cyl = BrepSolid::make_cylinder(30.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder");
+        let cyl_mesh = cyl.tessellate(0.25, 0.25);
+        let cyl_bvh = MeshBvh::build(&cyl_mesh, 8);
+        let top_rim = cyl_mesh
+            .edges
+            .iter()
+            .find(|e| e.is_circular && (e.midpoint_world_f64()[1] - 20.0).abs() < 0.1)
+            .expect("cylinder top circular rim");
+        let bot_rim = cyl_mesh
+            .edges
+            .iter()
+            .find(|e| e.is_circular && e.midpoint_world_f64()[1].abs() < 0.1)
+            .expect("cylinder bottom circular rim");
+        assert_ne!(top_rim.id, bot_rim.id);
+
+        let mut cam_cyl = OrbitCamera::default();
+        cam_cyl.set_target_f64([0.0, 10.0, 0.0]);
+        cam_cyl.yaw = 0.0;
+        cam_cyl.pitch = 0.75; // oblique top-front view looking down along -Z/-Y
+        cam_cyl.distance = 140.0;
+
+        // Pick a point on the front of the top circular rim (0, 20, +30) hovered 4 px inward
+        let (ut, vt) = cam_cyl
+            .project_world_f64_to_uv([0.0, 20.0, 30.0], aspect)
+            .expect("top rim front uv");
+        let pick_top_rim = pick_mesh_bvh(
+            &cyl_mesh,
+            &cyl_bvh,
+            &cam_cyl,
+            ut,
+            vt - 4.0 / h,
+            w,
+            h,
+            true,
+            SelectionFilter::All,
+        )
+        .expect("visible curved top rim pick");
+        assert_eq!(
+            pick_top_rim.edge_id,
+            Some(top_rim.id),
+            "visible curved circular rim edge must remain pickable when hovered 4 px off-center"
+        );
+
+        // Aim directly at the OCCLUDED back side of the bottom circular rim (0, 0, -30) through the cylinder
+        let (ub_occ, vb_occ) = cam_cyl
+            .project_world_f64_to_uv([0.0, 0.0, -30.0], aspect)
+            .expect("occluded bottom rim back uv");
+        let pick_bot_occ = pick_mesh_bvh(
+            &cyl_mesh,
+            &cyl_bvh,
+            &cam_cyl,
+            ub_occ,
+            vb_occ,
+            w,
+            h,
+            true,
+            SelectionFilter::All,
+        )
+        .expect("cylinder body face pick");
+        assert_ne!(
+            pick_bot_occ.edge_id,
+            Some(bot_rim.id),
+            "occluded back side of bottom circular rim must not be picked through the cylinder body"
+        );
+
+        // Also confirm exact 0-px click on a visible top circular edge of `sample_hainbuch_flange` picks it
+        let flange = PartDocument::sample_hainbuch_flange();
+        let fout = flange.rebuild(0.25);
+        let fbvh = MeshBvh::build(&fout.mesh, 9);
+        let circ_edge = fout
+            .mesh
+            .edges
+            .iter()
+            .filter(|e| e.is_circular && e.radius_mm > 20.0)
+            .max_by(|a, b| {
+                a.midpoint_world_f64()[1]
+                    .partial_cmp(&b.midpoint_world_f64()[1])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("top circular rim edge on flange");
+        let mut cam_flange = OrbitCamera::default();
+        cam_flange.set_standard_view(StandardView::Top);
+        cam_flange.set_target_f64([0.0, circ_edge.midpoint_world_f64()[1], 0.0]);
+        cam_flange.distance = 220.0;
+        let (uc, vc) = cam_flange
+            .project_world_f64_to_uv(circ_edge.midpoint_world_f64(), aspect)
+            .expect("flange rim uv");
+        let pick_rim = pick_mesh_bvh(
+            &fout.mesh,
+            &fbvh,
+            &cam_flange,
+            uc,
+            vc,
+            w,
+            h,
+            true,
+            SelectionFilter::All,
+        )
+        .expect("flange curved circular rim pick");
+        assert_eq!(
+            pick_rim.edge_id,
+            Some(circ_edge.id),
+            "exact click on visible top circular rim of sample flange must select that edge"
+        );
     }
 }
