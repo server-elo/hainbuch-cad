@@ -8622,6 +8622,9 @@ TessellationResult tessellate_shape(
             fmeta.axis_ox = 0.0f;
             fmeta.axis_oy = 0.0f;
             fmeta.axis_oz = 0.0f;
+            fmeta.axis_ox_f64 = 0.0;
+            fmeta.axis_oy_f64 = 0.0;
+            fmeta.axis_oz_f64 = 0.0;
             fmeta.surface_type = 6;
             Bnd_Box fbox;
             BRepBndLib::Add(face, fbox, false);
@@ -8634,6 +8637,12 @@ TessellationResult tessellate_shape(
                 fmeta.bmax_x = static_cast<float>(x1);
                 fmeta.bmax_y = static_cast<float>(y1);
                 fmeta.bmax_z = static_cast<float>(z1);
+                fmeta.bmin_x_f64 = x0;
+                fmeta.bmin_y_f64 = y0;
+                fmeta.bmin_z_f64 = z0;
+                fmeta.bmax_x_f64 = x1;
+                fmeta.bmax_y_f64 = y1;
+                fmeta.bmax_z_f64 = z1;
             }
 
             BRepAdaptor_Surface surf(face, true);
@@ -8672,6 +8681,9 @@ TessellationResult tessellate_shape(
                 fmeta.axis_ox = static_cast<float>(axis_mid.X());
                 fmeta.axis_oy = static_cast<float>(axis_mid.Y());
                 fmeta.axis_oz = static_cast<float>(axis_mid.Z());
+                fmeta.axis_ox_f64 = axis_mid.X();
+                fmeta.axis_oy_f64 = axis_mid.Y();
+                fmeta.axis_oz_f64 = axis_mid.Z();
 
                 double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
                 BRepTools::UVBounds(face, umin, umax, vmin, vmax);
@@ -8967,6 +8979,9 @@ TessellationResult tessellate_shape(
                 emeta.mx = static_cast<float>(mid.X());
                 emeta.my = static_cast<float>(mid.Y());
                 emeta.mz = static_cast<float>(mid.Z());
+                emeta.mx_f64 = mid.X();
+                emeta.my_f64 = mid.Y();
+                emeta.mz_f64 = mid.Z();
                 double tmag = tang.Magnitude();
                 if (tmag > 1e-12) {
                     tang /= tmag;
@@ -8995,6 +9010,12 @@ TessellationResult tessellate_shape(
                     emeta.bmax_x = static_cast<float>(x1);
                     emeta.bmax_y = static_cast<float>(y1);
                     emeta.bmax_z = static_cast<float>(z1);
+                    emeta.bmin_x_f64 = x0;
+                    emeta.bmin_y_f64 = y0;
+                    emeta.bmin_z_f64 = z0;
+                    emeta.bmax_x_f64 = x1;
+                    emeta.bmax_y_f64 = y1;
+                    emeta.bmax_z_f64 = z1;
                 }
                 if (edge_faces_map.Contains(edge)) {
                     const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);

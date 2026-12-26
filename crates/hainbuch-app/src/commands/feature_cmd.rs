@@ -251,7 +251,7 @@ pub struct PendingFeatureCmd {
     pub preview_failure_report: Option<hainbuch_core::failure::GeometryFailureReport>,
     pub preview_elapsed_ms: f64,
     pub hole_pick_stage: Option<HolePickStage>,
-    pub hole_hover_world: Option<[f32; 3]>,
+    pub hole_hover_world: Option<[f64; 3]>,
     dirty_since: Option<Instant>,
     has_initial_preview: bool,
     rebuild_cache: RebuildCache,
@@ -379,7 +379,8 @@ impl PendingFeatureCmd {
                     })
                 });
                 let (plane, x_mm, y_mm) = if let Some((fm, pl)) = preselected_planar {
-                    let (cx, cy) = Self::project_world_onto_plane(pl, fm.centroid, false);
+                    let (cx, cy) =
+                        Self::project_world_onto_plane(pl, fm.centroid_world_f64(), false);
                     (pl, cx, cy)
                 } else {
                     (PlaneRef::new(BasePlane::Top, 0.0), 0.0, 0.0)
@@ -1026,9 +1027,7 @@ impl PendingFeatureCmd {
             [0.0, -1.0, 0.0]
         };
 
-        let cx = face.centroid[0] as f64;
-        let cy = face.centroid[1] as f64;
-        let cz = face.centroid[2] as f64;
+        let [cx, cy, cz] = face.centroid_world_f64();
 
         type HolePlaneCandidate = ((i64, f64), BasePlane, f64, f64, f64);
         let mut best: Option<HolePlaneCandidate> = None;
@@ -1049,7 +1048,7 @@ impl PendingFeatureCmd {
             // PlaneRef::to_frame() applies .offset(offset_mm) along bp.normal BEFORE .rotated_around_u(angle_deg),
             // so origin = bp.normal * offset_mm and (centroid - origin) . rot_n == 0 => offset_mm = (centroid . rot_n) / (bp.normal . rot_n).
             let offset_mm = (cx * rot_n[0] + cy * rot_n[1] + cz * rot_n[2]) / denom;
-            if !offset_mm.is_finite() || offset_mm.abs() > 50_000.0 {
+            if !offset_mm.is_finite() || offset_mm.abs() > 1_000_000.0 {
                 continue;
             }
             let align_rank = (align * 1e7).round() as i64;
@@ -1082,17 +1081,24 @@ impl PendingFeatureCmd {
         ))
     }
 
-    fn project_world_onto_plane(
-        plane: PlaneRef,
-        world_pt: [f32; 3],
-        fine_snap: bool,
-    ) -> (f64, f64) {
+    /// Projects an exact `f64` world point (mm) onto `plane`'s local `(u, v)` coordinates without
+    /// snap rounding, preserving sub-micron precision even at `250,000+ mm` / `750,000+ mm`.
+    pub fn project_world_onto_plane_exact(plane: PlaneRef, world_pt: [f64; 3]) -> (f64, f64) {
         let frame = plane.to_frame();
-        let rx = world_pt[0] as f64 - frame.origin[0];
-        let ry = world_pt[1] as f64 - frame.origin[1];
-        let rz = world_pt[2] as f64 - frame.origin[2];
+        let rx = world_pt[0] - frame.origin[0];
+        let ry = world_pt[1] - frame.origin[1];
+        let rz = world_pt[2] - frame.origin[2];
         let u = rx * frame.u_axis[0] + ry * frame.u_axis[1] + rz * frame.u_axis[2];
         let v = rx * frame.v_axis[0] + ry * frame.v_axis[1] + rz * frame.v_axis[2];
+        (u, v)
+    }
+
+    fn project_world_onto_plane(
+        plane: PlaneRef,
+        world_pt: [f64; 3],
+        fine_snap: bool,
+    ) -> (f64, f64) {
+        let (u, v) = Self::project_world_onto_plane_exact(plane, world_pt);
         let step = if fine_snap { 0.1 } else { 0.5 };
         let su = ((u / step).round() * step * 1000.0).round() / 1000.0;
         let sv = ((v / step).round() * step * 1000.0).round() / 1000.0;
@@ -1108,7 +1114,7 @@ impl PendingFeatureCmd {
             ));
         }
         let pl = Self::try_hole_plane_from_face(face)?;
-        let (cx, cy) = Self::project_world_onto_plane(pl, face.centroid, false);
+        let (cx, cy) = Self::project_world_onto_plane(pl, face.centroid_world_f64(), false);
         if let FeatureKind::HoleWizard {
             plane, x_mm, y_mm, ..
         } = &mut self.kind
@@ -1130,10 +1136,10 @@ impl PendingFeatureCmd {
         Err("Aktiver Befehl ist kein Bohrungsassistent.".into())
     }
 
-    /// Projects a 3D cursor position onto the active `HoleWizard` plane's local `(x_mm, y_mm)`.
+    /// Projects an exact `f64` 3D cursor position onto the active `HoleWizard` plane's local `(x_mm, y_mm)`.
     pub fn project_hole_point_local(
         &self,
-        world_pt: [f32; 3],
+        world_pt: [f64; 3],
         fine_snap: bool,
     ) -> Option<(f64, f64)> {
         if let FeatureKind::HoleWizard { plane, .. } = &self.kind {
@@ -1143,10 +1149,20 @@ impl PendingFeatureCmd {
         }
     }
 
-    /// Step 2 of 2: places (or repositions) the hole center at the clicked 3D point on the target face.
+    /// Projects an exact `f64` 3D point onto the active `HoleWizard` plane without grid snapping.
+    #[cfg(test)]
+    pub fn project_hole_point_local_exact(&self, world_pt: [f64; 3]) -> Option<(f64, f64)> {
+        if let FeatureKind::HoleWizard { plane, .. } = &self.kind {
+            Some(Self::project_world_onto_plane_exact(*plane, world_pt))
+        } else {
+            None
+        }
+    }
+
+    /// Step 2 of 2: places (or repositions) the hole center at the clicked exact `f64` 3D point on the target face.
     pub fn place_hole_point(
         &mut self,
-        world_pt: [f32; 3],
+        world_pt: [f64; 3],
         fine_snap: bool,
     ) -> Result<(f64, f64), String> {
         let Some((u, v)) = self.project_hole_point_local(world_pt, fine_snap) else {
@@ -1188,17 +1204,17 @@ impl PendingFeatureCmd {
         }
     }
 
-    /// Current 3D world-space center of a pending `HoleWizard` on its plane.
-    pub fn hole_center_world(&self) -> Option<[f32; 3]> {
+    /// Current exact `f64` 3D world-space center of a pending `HoleWizard` on its plane.
+    pub fn hole_center_world(&self) -> Option<[f64; 3]> {
         if let FeatureKind::HoleWizard {
             plane, x_mm, y_mm, ..
         } = self.kind
         {
             let f = plane.to_frame();
             Some([
-                (f.origin[0] + x_mm * f.u_axis[0] + y_mm * f.v_axis[0]) as f32,
-                (f.origin[1] + x_mm * f.u_axis[1] + y_mm * f.v_axis[1]) as f32,
-                (f.origin[2] + x_mm * f.u_axis[2] + y_mm * f.v_axis[2]) as f32,
+                f.origin[0] + x_mm * f.u_axis[0] + y_mm * f.v_axis[0],
+                f.origin[1] + x_mm * f.u_axis[1] + y_mm * f.v_axis[1],
+                f.origin[2] + x_mm * f.u_axis[2] + y_mm * f.v_axis[2],
             ])
         } else {
             None
@@ -3091,10 +3107,11 @@ mod tests {
         );
 
         // Place an off-centroid point along the chamfer face (shifted +12 mm along u_axis)
+        let cf_c = chamfer_face.centroid_world_f64();
         let off_pt = [
-            chamfer_face.centroid[0] + (pf.u_axis[0] as f32) * 12.0,
-            chamfer_face.centroid[1] + (pf.u_axis[1] as f32) * 12.0,
-            chamfer_face.centroid[2] + (pf.u_axis[2] as f32) * 12.0,
+            cf_c[0] + pf.u_axis[0] * 12.0,
+            cf_c[1] + pf.u_axis[1] * 12.0,
+            cf_c[2] + pf.u_axis[2] * 12.0,
         ];
         if let FeatureKind::HoleWizard {
             diameter_mm,
@@ -3114,10 +3131,10 @@ mod tests {
         cmd.place_hole_point(off_pt, true)
             .expect("place off-centroid point on 45-deg chamfer");
         let world_center = cmd.hole_center_world().expect("hole world center");
-        let surface_dist = ((world_center[0] - chamfer_face.centroid[0]) * chamfer_face.normal[0]
-            + (world_center[1] - chamfer_face.centroid[1]) * chamfer_face.normal[1]
-            + (world_center[2] - chamfer_face.centroid[2]) * chamfer_face.normal[2])
-            .abs();
+        let surface_dist = ((world_center[0] - cf_c[0]) * f64::from(chamfer_face.normal[0])
+            + (world_center[1] - cf_c[1]) * f64::from(chamfer_face.normal[1])
+            + (world_center[2] - cf_c[2]) * f64::from(chamfer_face.normal[2]))
+        .abs();
         assert!(
             surface_dist < 0.02,
             "off-centroid hole start must lie flush on tilted chamfer face, got surface_dist={surface_dist}"
@@ -3175,5 +3192,162 @@ mod tests {
             cmd.preview_plane_frame.is_some(),
             "instant RefPlane preview must populate preview_plane_frame instead of clearing preview_dirty before updating"
         );
+    }
+
+    #[test]
+    fn hole_placement_preserves_1um_offset_and_local_coords_at_250m_and_750m() {
+        use crate::viewport::{
+            pick_mesh_bvh, MeshBvh, OrbitCamera, PickPrecision, SelectionFilter, StandardView,
+        };
+        use hainbuch_kernel::BrepSolid;
+
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let aspect = w / h;
+
+        for (label, origin) in [
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+            let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+            let step =
+                BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+            let solid = base.fuse(&step).expect("fuse");
+            let mesh = solid.tessellate(0.05, 0.25);
+            let bvh = MeshBvh::build(&mesh, 1);
+
+            let mut cam = OrbitCamera::default();
+            cam.set_standard_view(StandardView::Front);
+            cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+            cam.distance = 35.0;
+
+            let (u_s, v_s) = cam
+                .project_world_f64_to_uv([ox + 2.5, oy + 5.0, oz + 10.001], aspect)
+                .expect("step uv");
+            let (u_b, v_b) = cam
+                .project_world_f64_to_uv([ox + 7.5, oy + 5.0, oz + 10.000], aspect)
+                .expect("base uv");
+            let pick_s = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                u_s,
+                v_s,
+                w,
+                h,
+                false,
+                SelectionFilter::FacesOnly,
+            )
+            .expect("pick step");
+            let pick_b = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                u_b,
+                v_b,
+                w,
+                h,
+                false,
+                SelectionFilter::FacesOnly,
+            )
+            .expect("pick base");
+            assert_eq!(pick_s.precision, PickPrecision::FloatingOriginF64);
+
+            let f_step = mesh
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == pick_s.face_id)
+                .expect("step face info");
+            let f_base = mesh
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == pick_b.face_id)
+                .expect("base face info");
+
+            let mut cmd_s = PendingFeatureCmd::start_with_mesh(
+                PendingFeatureType::HoleWizard,
+                None,
+                &[],
+                &[],
+                Some(&mesh),
+            );
+            let mut cmd_b = PendingFeatureCmd::start_with_mesh(
+                PendingFeatureType::HoleWizard,
+                None,
+                &[],
+                &[],
+                Some(&mesh),
+            );
+            cmd_s
+                .select_hole_face(f_step)
+                .unwrap_or_else(|e| panic!("{label}: select_hole_face on step failed: {e}"));
+            cmd_b
+                .select_hole_face(f_base)
+                .unwrap_or_else(|e| panic!("{label}: select_hole_face on base failed: {e}"));
+
+            let fr_s = cmd_s.hole_plane_frame().expect("step frame");
+            let fr_b = cmd_b.hole_plane_frame().expect("base frame");
+            assert!(
+                ((fr_s.origin[2] - fr_b.origin[2]) - 0.001).abs() < 1e-6,
+                "{label}: HoleWizard plane Z origin must preserve exact 1 um step, got diff={:.8}",
+                fr_s.origin[2] - fr_b.origin[2]
+            );
+
+            // Two picked points 1 um apart in X on the step face must remain 1 um apart in exact local (u, v)!
+            let (u_p1, v_p1) = cam
+                .project_world_f64_to_uv([ox + 2.500, oy + 5.0, oz + 10.001], aspect)
+                .expect("p1 uv");
+            let (u_p2, v_p2) = cam
+                .project_world_f64_to_uv([ox + 2.501, oy + 5.0, oz + 10.001], aspect)
+                .expect("p2 uv");
+            let h1 = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                u_p1,
+                v_p1,
+                w,
+                h,
+                false,
+                SelectionFilter::FacesOnly,
+            )
+            .expect("h1");
+            let h2 = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                u_p2,
+                v_p2,
+                w,
+                h,
+                false,
+                SelectionFilter::FacesOnly,
+            )
+            .expect("h2");
+            let (lu1, _lv1) = cmd_s
+                .project_hole_point_local_exact(h1.hit_point_mm_f64)
+                .expect("exact local 1");
+            let (lu2, _lv2) = cmd_s
+                .project_hole_point_local_exact(h2.hit_point_mm_f64)
+                .expect("exact local 2");
+            assert!(
+                ((lu2 - lu1).abs() - 0.001).abs() < 5e-5,
+                "{label}: HoleWizard local U projection must preserve 1 um delta, got {:.8} mm",
+                (lu2 - lu1).abs()
+            );
+
+            // Fine-snapped placement keeps hole_center_world flush on the 1 um step plane in f64
+            cmd_s
+                .place_hole_point(h1.hit_point_mm_f64, true)
+                .expect("place hole point");
+            let wc = cmd_s.hole_center_world().expect("hole world center f64");
+            assert!(
+                (wc[2] - (oz + 10.001)).abs() < 1e-4,
+                "{label}: hole_center_world Z must sit flush on +1 um step ({:.6}), got {:.6}",
+                oz + 10.001,
+                wc[2]
+            );
+        }
     }
 }

@@ -138,22 +138,37 @@ impl Default for OrbitCamera {
 }
 
 impl OrbitCamera {
-    /// Orthonormal camera right/up/backward (`+Z`) basis derived directly from `(yaw, pitch)`
-    /// without subtracting `(target + offset) - target`, completely immune to `f32` cancellation
-    /// even at `1e8+ mm` floating-origin world coordinates.
-    fn camera_basis(&self) -> (Vec3, Vec3, Vec3) {
-        let yaw = if self.yaw.is_finite() { self.yaw } else { 0.0 };
+    /// Analytical `f64` orthonormal camera right/up/backward (`+Z`) basis derived directly from
+    /// `(yaw, pitch)`, free of `f32` cancellation even at `1e8+ mm` floating-origin coordinates.
+    fn camera_basis_f64(&self) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let yaw = if self.yaw.is_finite() {
+            f64::from(self.yaw)
+        } else {
+            0.0
+        };
         let pitch = if self.pitch.is_finite() {
-            self.pitch.clamp(-1.54, 1.54)
+            f64::from(self.pitch).clamp(-1.54, 1.54)
         } else {
             0.0
         };
         let (sy, cy) = yaw.sin_cos();
         let (sp, cp) = pitch.sin_cos();
-        let z_cam = Vec3::new(cp * sy, sp, cp * cy);
-        let right = Vec3::new(cy, 0.0, -sy);
-        let up = Vec3::new(-sp * sy, cp, -sp * cy);
+        let z_cam = [cp * sy, sp, cp * cy];
+        let right = [cy, 0.0, -sy];
+        let up = [-sp * sy, cp, -sp * cy];
         (right, up, z_cam)
+    }
+
+    /// Orthonormal camera right/up/backward (`+Z`) basis derived directly from `(yaw, pitch)`
+    /// without subtracting `(target + offset) - target`, completely immune to `f32` cancellation
+    /// even at `1e8+ mm` floating-origin world coordinates.
+    fn camera_basis(&self) -> (Vec3, Vec3, Vec3) {
+        let (r, u, z) = self.camera_basis_f64();
+        (
+            Vec3::new(r[0] as f32, r[1] as f32, r[2] as f32),
+            Vec3::new(u[0] as f32, u[1] as f32, u[2] as f32),
+            Vec3::new(z[0] as f32, z[1] as f32, z[2] as f32),
+        )
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -627,11 +642,19 @@ impl OrbitCamera {
         self.transition_to_saved_view_internal(sv, true);
     }
 
-    /// Sets the camera orbit pivot directly to a 3D point (e.g. selected face/edge/plane centroid).
+    /// Sets the camera orbit pivot directly to an exact `f64` 3D world point (mm).
+    pub fn focus_point_f64(&mut self, point_mm: [f64; 3]) {
+        if point_mm.iter().all(|v| v.is_finite()) {
+            self.transition = None;
+            self.set_target_f64(point_mm);
+        }
+    }
+
+    /// Sets the camera orbit pivot directly to a 3D point (legacy `f32` wrapper kept for tests).
+    #[cfg(test)]
     pub fn focus_point(&mut self, point: Vec3) {
         if point.is_finite() {
-            self.transition = None;
-            self.set_target_f64([f64::from(point.x), f64::from(point.y), f64::from(point.z)]);
+            self.focus_point_f64([f64::from(point.x), f64::from(point.y), f64::from(point.z)]);
         }
     }
 
@@ -767,7 +790,153 @@ impl OrbitCamera {
         self.distance = ((diag_f64 * 1.45) as f32).clamp(20.0, self.max_distance);
     }
 
+    /// Analytically computes a camera-relative `f64` picking ray `(origin_shift_mm, ray_origin_rel_mm,
+    /// ray_dir_unit)` from normalized viewport coordinates `(u, v) in [0, 1]^2` without inverting a
+    /// global `f32` matrix, preserving sub-nanometer ray accuracy at `250,000+ mm` / `750,000+ mm`
+    /// in both perspective and orthographic projection modes.
+    pub fn screen_ray_rel_f64(
+        &self,
+        u: f32,
+        v: f32,
+        aspect: f32,
+    ) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+        if !u.is_finite() || !v.is_finite() || !aspect.is_finite() {
+            return None;
+        }
+        let aspect = f64::from(aspect).clamp(0.01, 100.0);
+        let dist = if self.distance.is_finite() {
+            f64::from(self.distance).max(0.5)
+        } else {
+            230.0
+        };
+        let fov = if self.fov_y_rad.is_finite() {
+            f64::from(self.fov_y_rad).clamp(0.05, 3.0)
+        } else {
+            38.0_f64.to_radians()
+        };
+
+        let target_f64 = self.target_f64();
+        let target_norm =
+            (target_f64[0].powi(2) + target_f64[1].powi(2) + target_f64[2].powi(2)).sqrt();
+        let active = target_norm > 1_000.0;
+        let origin_shift_mm = if active { target_f64 } else { [0.0; 3] };
+        let target_rel = if active { [0.0; 3] } else { target_f64 };
+
+        let (right, up, z_cam) = self.camera_basis_f64();
+        let eye_rel = [
+            target_rel[0] + z_cam[0] * dist,
+            target_rel[1] + z_cam[1] * dist,
+            target_rel[2] + z_cam[2] * dist,
+        ];
+        let ndc_x = 2.0 * f64::from(u) - 1.0;
+        let ndc_y = 1.0 - 2.0 * f64::from(v);
+        let tan_half = (0.5 * fov).tan();
+
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let near = (dist * 0.002).max(0.1);
+                let sx = ndc_x * aspect * tan_half;
+                let sy = ndc_y * tan_half;
+                // Unnormalized direction on the z_view = -1 plane: forward + sx * right + sy * up
+                let du = [
+                    -z_cam[0] + right[0] * sx + up[0] * sy,
+                    -z_cam[1] + right[1] * sx + up[1] * sy,
+                    -z_cam[2] + right[2] * sx + up[2] * sy,
+                ];
+                let len = (du[0] * du[0] + du[1] * du[1] + du[2] * du[2]).sqrt();
+                if !len.is_finite() || len <= 1e-12 {
+                    return None;
+                }
+                let dir = [du[0] / len, du[1] / len, du[2] / len];
+                let origin_rel = [
+                    eye_rel[0] + du[0] * near,
+                    eye_rel[1] + du[1] * near,
+                    eye_rel[2] + du[2] * near,
+                ];
+                Some((origin_shift_mm, origin_rel, dir))
+            }
+            ProjectionMode::Orthographic => {
+                let hh = (dist * tan_half).max(1.0);
+                let hw = hh * aspect;
+                let span = (dist * 12.0).max(4000.0);
+                // Matches `Mat4::orthographic_rh(-hw, hw, -hh, hh, -span * 0.5, span)`:
+                // ndc_z = 0 lies at z_view = -(-span * 0.5) = +span * 0.5 along +z_cam.
+                let near_shift = span * 0.5;
+                let origin_rel = [
+                    eye_rel[0]
+                        + right[0] * (ndc_x * hw)
+                        + up[0] * (ndc_y * hh)
+                        + z_cam[0] * near_shift,
+                    eye_rel[1]
+                        + right[1] * (ndc_x * hw)
+                        + up[1] * (ndc_y * hh)
+                        + z_cam[1] * near_shift,
+                    eye_rel[2]
+                        + right[2] * (ndc_x * hw)
+                        + up[2] * (ndc_y * hh)
+                        + z_cam[2] * near_shift,
+                ];
+                let dir = [-z_cam[0], -z_cam[1], -z_cam[2]];
+                Some((origin_shift_mm, origin_rel, dir))
+            }
+        }
+    }
+
+    /// Analytically projects an exact `f64` world point (mm) into normalized viewport coordinates
+    /// `(u, v) in [0, 1]^2` without any global `f32` quantization, returning `None` if clipped.
+    #[cfg(test)]
+    pub fn project_world_f64_to_uv(&self, world_mm: [f64; 3], aspect: f32) -> Option<(f32, f32)> {
+        if !aspect.is_finite() || !world_mm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let aspect = f64::from(aspect).clamp(0.01, 100.0);
+        let dist = if self.distance.is_finite() {
+            f64::from(self.distance).max(0.5)
+        } else {
+            230.0
+        };
+        let fov = if self.fov_y_rad.is_finite() {
+            f64::from(self.fov_y_rad).clamp(0.05, 3.0)
+        } else {
+            38.0_f64.to_radians()
+        };
+        let (right, up, z_cam) = self.camera_basis_f64();
+        let target_f64 = self.target_f64();
+        let rel_t = [
+            world_mm[0] - target_f64[0],
+            world_mm[1] - target_f64[1],
+            world_mm[2] - target_f64[2],
+        ];
+        // Vector from eye to point: (world - target) - z_cam * dist
+        let rel_e = [
+            rel_t[0] - z_cam[0] * dist,
+            rel_t[1] - z_cam[1] * dist,
+            rel_t[2] - z_cam[2] * dist,
+        ];
+        let vx = rel_e[0] * right[0] + rel_e[1] * right[1] + rel_e[2] * right[2];
+        let vy = rel_e[0] * up[0] + rel_e[1] * up[1] + rel_e[2] * up[2];
+        let vz = rel_e[0] * z_cam[0] + rel_e[1] * z_cam[1] + rel_e[2] * z_cam[2];
+        let tan_half = (0.5 * fov).tan();
+        let (ndc_x, ndc_y) = match self.projection {
+            ProjectionMode::Perspective => {
+                let near = (dist * 0.002).max(0.1);
+                let depth = -vz;
+                if depth < near {
+                    return None;
+                }
+                (vx / (depth * aspect * tan_half), vy / (depth * tan_half))
+            }
+            ProjectionMode::Orthographic => {
+                let hh = (dist * tan_half).max(1.0);
+                let hw = hh * aspect;
+                (vx / hw, vy / hh)
+            }
+        };
+        Some(((ndc_x * 0.5 + 0.5) as f32, (0.5 - ndc_y * 0.5) as f32))
+    }
+
     /// Computes a world-space ray `(origin, unit_direction)` from normalized viewport coords `u, v in [0, 1]`.
+    #[cfg(test)]
     pub fn screen_ray(&self, u: f32, v: f32, aspect: f32) -> (Vec3, Vec3) {
         if !u.is_finite() || !v.is_finite() {
             return (Vec3::ZERO, Vec3::NEG_Z);
@@ -1226,5 +1395,152 @@ mod tests {
         });
         assert!(!cam_tr.is_transitioning());
         assert!((cam_tr.target_f64()[0] - (1.0e6 + 0.125)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn analytical_screen_ray_rel_f64_matches_matrix_and_preserves_sub_micron_at_750m() {
+        let aspect = 800.0_f32 / 600.0_f32;
+        for mode in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+            let mut cam = OrbitCamera {
+                projection: mode,
+                yaw: 0.48,
+                pitch: 0.35,
+                distance: 120.0,
+                ..Default::default()
+            };
+            cam.set_target_f64([12.5, -7.25, 31.0]);
+
+            let fo = cam.floating_origin_frame(aspect);
+            // Independent f64 matrix inverse reference to verify our analytical ray to < 1e-11
+            let dist_f64 = f64::from(cam.distance);
+            let fov_f64 = f64::from(cam.fov_y_rad);
+            let aspect_f64 = f64::from(aspect);
+            let (r64, u64, z64) = cam.camera_basis_f64();
+            let tgt_rel = [
+                cam.target_f64()[0] - fo.origin_shift_mm[0],
+                cam.target_f64()[1] - fo.origin_shift_mm[1],
+                cam.target_f64()[2] - fo.origin_shift_mm[2],
+            ];
+            let eye_rel_64 = glam::DVec3::new(
+                tgt_rel[0] + z64[0] * dist_f64,
+                tgt_rel[1] + z64[1] * dist_f64,
+                tgt_rel[2] + z64[2] * dist_f64,
+            );
+            let _ = (r64, u64);
+            let view_64 = glam::DMat4::look_at_rh(
+                eye_rel_64,
+                glam::DVec3::from_array(tgt_rel),
+                glam::DVec3::Y,
+            );
+            let proj_64 = match mode {
+                ProjectionMode::Perspective => glam::DMat4::perspective_rh(
+                    fov_f64,
+                    aspect_f64,
+                    (dist_f64 * 0.002).max(0.1),
+                    (dist_f64 * 40.0).max(5000.0),
+                ),
+                ProjectionMode::Orthographic => {
+                    let hh = (dist_f64 * (fov_f64 * 0.5).tan()).max(1.0);
+                    let hw = hh * aspect_f64;
+                    let span = (dist_f64 * 12.0).max(4000.0);
+                    glam::DMat4::orthographic_rh(-hw, hw, -hh, hh, -span * 0.5, span)
+                }
+            };
+            let inv_vp_64 = (proj_64 * view_64).inverse();
+
+            for (u, v) in [(0.5_f32, 0.5_f32), (0.2, 0.3), (0.85, 0.72)] {
+                let (ro_m, rd_m) = fo.screen_ray_rel(u, v);
+                let (shift, ro_f64, rd_f64) = cam
+                    .screen_ray_rel_f64(u, v, aspect)
+                    .expect("analytical f64 ray");
+                assert_eq!(shift, fo.origin_shift_mm);
+
+                let ndc_x = 2.0 * f64::from(u) - 1.0;
+                let ndc_y = 1.0 - 2.0 * f64::from(v);
+                let nh = inv_vp_64 * glam::DVec4::new(ndc_x, ndc_y, 0.0, 1.0);
+                let fh = inv_vp_64 * glam::DVec4::new(ndc_x, ndc_y, 1.0, 1.0);
+                let ref_o = (nh.truncate() / nh.w).to_array();
+                let ref_d = ((fh.truncate() / fh.w) - (nh.truncate() / nh.w))
+                    .normalize()
+                    .to_array();
+
+                for k in 0..3 {
+                    // Exact match against f64 DMat4::inverse reference
+                    assert!(
+                        (ro_f64[k] - ref_o[k]).abs() < 1e-9,
+                        "mode={mode:?} u={u} v={v} f64 origin mismatch axis {k}: got={} ref={}",
+                        ro_f64[k],
+                        ref_o[k]
+                    );
+                    assert!(
+                        (rd_f64[k] - ref_d[k]).abs() < 1e-11,
+                        "mode={mode:?} u={u} v={v} f64 dir mismatch axis {k}: got={} ref={}",
+                        rd_f64[k],
+                        ref_d[k]
+                    );
+                    // Coarse agreement with legacy f32 Mat4::inverse (which suffers ~1e-5 far/near conditioning error)
+                    assert!(
+                        (ro_f64[k] - f64::from(ro_m[k])).abs() < 1e-2,
+                        "mode={mode:?} u={u} v={v} f32 origin drift axis {k}: f64={} mat={}",
+                        ro_f64[k],
+                        ro_m[k]
+                    );
+                    assert!(
+                        (rd_f64[k] - f64::from(rd_m[k])).abs() < 5e-5,
+                        "mode={mode:?} u={u} v={v} f32 dir drift axis {k}: f64={} mat={}",
+                        rd_f64[k],
+                        rd_m[k]
+                    );
+                }
+            }
+        }
+
+        // Far-origin round-trip at 750 m across multiple perspectives & distances:
+        // projecting a world point to (u,v) and intersecting its analytical f64 ray with the plane
+        // Z = pt[2] recovers the point well within < 0.05 um.
+        let origin = [500_000.0_f64, 900_000.0, -750_000.0];
+        let pt_a = [origin[0] + 2.5, origin[1] + 5.0, origin[2] + 10.001];
+        let pt_b = [origin[0] + 2.5, origin[1] + 5.0, origin[2] + 10.000];
+        for (mode, yaw, pitch, dist) in [
+            (ProjectionMode::Perspective, 0.0_f32, 0.0_f32, 35.0_f32),
+            (ProjectionMode::Orthographic, 0.0, 0.0, 35.0),
+            (ProjectionMode::Perspective, 0.42, 0.31, 45.0),
+            (ProjectionMode::Perspective, 0.785, 0.615, 250.0),
+        ] {
+            let mut cam = OrbitCamera {
+                projection: mode,
+                yaw,
+                pitch,
+                distance: dist,
+                ..Default::default()
+            };
+            cam.set_target_f64([origin[0] + 5.0, origin[1] + 5.0, origin[2] + 10.0]);
+
+            let (ua, va) = cam
+                .project_world_f64_to_uv(pt_a, aspect)
+                .expect("project pt_a");
+            let (ub, vb) = cam
+                .project_world_f64_to_uv(pt_b, aspect)
+                .expect("project pt_b");
+            let (shift_a, ro_a, rd_a) = cam.screen_ray_rel_f64(ua, va, aspect).expect("ray a");
+            let (shift_b, ro_b, rd_b) = cam.screen_ray_rel_f64(ub, vb, aspect).expect("ray b");
+            let ta = ((pt_a[2] - shift_a[2]) - ro_a[2]) / rd_a[2];
+            let tb = ((pt_b[2] - shift_b[2]) - ro_b[2]) / rd_b[2];
+            let rec_a = [
+                shift_a[0] + ro_a[0] + rd_a[0] * ta,
+                shift_a[1] + ro_a[1] + rd_a[1] * ta,
+                shift_a[2] + ro_a[2] + rd_a[2] * ta,
+            ];
+            let rec_b = [
+                shift_b[0] + ro_b[0] + rd_b[0] * tb,
+                shift_b[1] + ro_b[1] + rd_b[1] * tb,
+                shift_b[2] + ro_b[2] + rd_b[2] * tb,
+            ];
+            assert!(((rec_a[2] - rec_b[2]) - 0.001).abs() < 1e-9);
+            assert!(
+                (rec_a[0] - pt_a[0]).abs() < 5e-5 && (rec_a[1] - pt_a[1]).abs() < 5e-5,
+                "mode={mode:?} dist={dist} XY drift too large: rec_a={rec_a:?} pt_a={pt_a:?}"
+            );
+        }
     }
 }

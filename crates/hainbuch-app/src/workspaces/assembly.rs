@@ -64,7 +64,8 @@ pub struct AssemblyFacePick {
     pub comp_id: u32,
     pub comp_name: String,
     pub face_id: u32,
-    pub world_point: [f32; 3],
+    /// Exact `f64` world-space picked anchor point (mm), preserved without global `f32` truncation.
+    pub world_point_mm_f64: [f64; 3],
     pub is_cylindrical: bool,
     pub radius_mm: f64,
 }
@@ -1800,58 +1801,72 @@ fn transform_local_mesh_to_world(
     translation_mm: [f64; 3],
     rotation_deg: [f64; 3],
 ) -> RenderMesh {
-    let model = component_pose_mat4(translation_mm, rotation_deg);
-    let rot_only = Mat4::from_rotation_z(rotation_deg[2].to_radians() as f32)
-        * Mat4::from_rotation_y(rotation_deg[1].to_radians() as f32)
-        * Mat4::from_rotation_x(rotation_deg[0].to_radians() as f32);
-    let positions: Vec<[f32; 3]> = lm
-        .positions
-        .iter()
-        .map(|&p| model.transform_point3(Vec3::from_array(p)).to_array())
-        .collect();
-    let normals: Vec<[f32; 3]> = lm
-        .normals
-        .iter()
-        .map(|&n| {
-            rot_only
-                .transform_vector3(Vec3::from_array(n))
-                .normalize_or_zero()
-                .to_array()
+    let rot_d = glam::DMat4::from_rotation_z(rotation_deg[2].to_radians())
+        * glam::DMat4::from_rotation_y(rotation_deg[1].to_radians())
+        * glam::DMat4::from_rotation_x(rotation_deg[0].to_radians());
+    let model_d = glam::DMat4::from_translation(glam::DVec3::from_array(translation_mm)) * rot_d;
+    let xform_pt = |p: [f64; 3]| -> [f64; 3] {
+        model_d
+            .transform_point3(glam::DVec3::from_array(p))
+            .to_array()
+    };
+    let xform_dir = |v: [f32; 3]| -> [f32; 3] {
+        let d = rot_d
+            .transform_vector3(glam::DVec3::new(
+                f64::from(v[0]),
+                f64::from(v[1]),
+                f64::from(v[2]),
+            ))
+            .normalize_or_zero();
+        [d.x as f32, d.y as f32, d.z as f32]
+    };
+
+    let positions: Vec<[f32; 3]> = (0..lm.positions.len())
+        .filter_map(|i| lm.world_position_f64(i))
+        .map(|p| {
+            let w = xform_pt(p);
+            [w[0] as f32, w[1] as f32, w[2] as f32]
         })
         .collect();
-    let edge_positions: Vec<[f32; 3]> = lm
-        .edge_positions
-        .iter()
-        .map(|&p| model.transform_point3(Vec3::from_array(p)).to_array())
+    let normals: Vec<[f32; 3]> = lm.normals.iter().map(|&n| xform_dir(n)).collect();
+    let edge_positions: Vec<[f32; 3]> = (0..lm.edge_positions.len())
+        .filter_map(|i| lm.edge_world_position_f64(i))
+        .map(|p| {
+            let w = xform_pt(p);
+            [w[0] as f32, w[1] as f32, w[2] as f32]
+        })
         .collect();
     let faces = lm
         .faces
         .iter()
         .map(|f| {
             let mut wf = f.clone();
-            wf.centroid = model
-                .transform_point3(Vec3::from_array(f.centroid))
-                .to_array();
-            wf.axis_origin = model
-                .transform_point3(Vec3::from_array(f.axis_origin))
-                .to_array();
-            wf.normal = rot_only
-                .transform_vector3(Vec3::from_array(f.normal))
-                .normalize_or_zero()
-                .to_array();
-            let mut bmin = Vec3::splat(f32::INFINITY);
-            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-            for cx in [f.bbox_min[0], f.bbox_max[0]] {
-                for cy in [f.bbox_min[1], f.bbox_max[1]] {
-                    for cz in [f.bbox_min[2], f.bbox_max[2]] {
-                        let wp = model.transform_point3(Vec3::new(cx, cy, cz));
-                        bmin = bmin.min(wp);
-                        bmax = bmax.max(wp);
+            let c = xform_pt(f.centroid_world_f64());
+            let ao = xform_pt(f.axis_origin_world_f64());
+            wf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
+            wf.centroid_f64 = f.has_exact_centroid_f64().then_some(c);
+            wf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+            wf.axis_origin_f64 = f.axis_origin_f64.map(|_| ao);
+            wf.normal = xform_dir(f.normal);
+            let fmin = f.bbox_min_world_f64();
+            let fmax = f.bbox_max_world_f64();
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            for cx in [fmin[0], fmax[0]] {
+                for cy in [fmin[1], fmax[1]] {
+                    for cz in [fmin[2], fmax[2]] {
+                        let wp = xform_pt([cx, cy, cz]);
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(wp[k]);
+                            bmax[k] = bmax[k].max(wp[k]);
+                        }
                     }
                 }
             }
-            wf.bbox_min = bmin.to_array();
-            wf.bbox_max = bmax.to_array();
+            wf.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+            wf.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+            wf.bbox_min_f64 = f.bbox_min_f64.map(|_| bmin);
+            wf.bbox_max_f64 = f.bbox_max_f64.map(|_| bmax);
             wf
         })
         .collect();
@@ -1860,16 +1875,63 @@ fn transform_local_mesh_to_world(
         .iter()
         .map(|e| {
             let mut we = e.clone();
-            we.midpoint = model
-                .transform_point3(Vec3::from_array(e.midpoint))
-                .to_array();
-            we.tangent = rot_only
-                .transform_vector3(Vec3::from_array(e.tangent))
-                .normalize_or_zero()
-                .to_array();
+            let m = xform_pt(e.midpoint_world_f64());
+            we.midpoint = [m[0] as f32, m[1] as f32, m[2] as f32];
+            we.midpoint_f64 = e.has_exact_midpoint_f64().then_some(m);
+            we.tangent = xform_dir(e.tangent);
+            let emin = e.bbox_min_world_f64();
+            let emax = e.bbox_max_world_f64();
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            for cx in [emin[0], emax[0]] {
+                for cy in [emin[1], emax[1]] {
+                    for cz in [emin[2], emax[2]] {
+                        let wp = xform_pt([cx, cy, cz]);
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(wp[k]);
+                            bmax[k] = bmax[k].max(wp[k]);
+                        }
+                    }
+                }
+            }
+            we.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+            we.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+            we.bbox_min_f64 = e.bbox_min_f64.map(|_| bmin);
+            we.bbox_max_f64 = e.bbox_max_f64.map(|_| bmax);
             we
         })
         .collect();
+    let new_origin_offset_mm = xform_pt(lm.origin_offset_mm);
+    let local_positions: Vec<[f32; 3]> = if lm.has_floating_origin_local() {
+        lm.local_positions
+            .iter()
+            .map(|&p| {
+                let d = rot_d.transform_vector3(glam::DVec3::new(
+                    f64::from(p[0]),
+                    f64::from(p[1]),
+                    f64::from(p[2]),
+                ));
+                [d.x as f32, d.y as f32, d.z as f32]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let local_edge_positions: Vec<[f32; 3]> = if lm.has_floating_origin_local_edges() {
+        lm.local_edge_positions
+            .iter()
+            .map(|&p| {
+                let d = rot_d.transform_vector3(glam::DVec3::new(
+                    f64::from(p[0]),
+                    f64::from(p[1]),
+                    f64::from(p[2]),
+                ));
+                [d.x as f32, d.y as f32, d.z as f32]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     RenderMesh {
         positions,
         normals,
@@ -1879,9 +1941,9 @@ fn transform_local_mesh_to_world(
         edge_segment_ids: lm.edge_segment_ids.clone(),
         faces,
         edges,
-        origin_offset_mm: [0.0; 3],
-        local_positions: Vec::new(),
-        local_edge_positions: Vec::new(),
+        origin_offset_mm: new_origin_offset_mm,
+        local_positions,
+        local_edge_positions,
     }
 }
 
@@ -2014,21 +2076,16 @@ pub fn pick_assembly_face_ray_floating(
                 if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
                     continue;
                 }
-                let v0 = fo.shift_point_f64([
-                    f64::from(pos[i0][0]),
-                    f64::from(pos[i0][1]),
-                    f64::from(pos[i0][2]),
-                ]);
-                let v1 = fo.shift_point_f64([
-                    f64::from(pos[i1][0]),
-                    f64::from(pos[i1][1]),
-                    f64::from(pos[i1][2]),
-                ]);
-                let v2 = fo.shift_point_f64([
-                    f64::from(pos[i2][0]),
-                    f64::from(pos[i2][1]),
-                    f64::from(pos[i2][2]),
-                ]);
+                let (Some(p0), Some(p1), Some(p2)) = (
+                    comp.mesh.position_relative_to_f64(i0, shift),
+                    comp.mesh.position_relative_to_f64(i1, shift),
+                    comp.mesh.position_relative_to_f64(i2, shift),
+                ) else {
+                    continue;
+                };
+                let v0 = Vec3::from_array(p0);
+                let v1 = Vec3::from_array(p1);
+                let v2 = Vec3::from_array(p2);
                 let e1 = v1 - v0;
                 let e2 = v2 - v0;
                 let h = dir.cross(e2);
@@ -2053,16 +2110,19 @@ pub fn pick_assembly_face_ray_floating(
                     let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
                     let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
                     let hit_rel = ray_origin + dir * t;
-                    let hit_world = [
-                        (f64::from(hit_rel.x) + shift[0]) as f32,
-                        (f64::from(hit_rel.y) + shift[1]) as f32,
-                        (f64::from(hit_rel.z) + shift[2]) as f32,
+                    let hit_world_f64 = [
+                        f64::from(hit_rel.x) + shift[0],
+                        f64::from(hit_rel.y) + shift[1],
+                        f64::from(hit_rel.z) + shift[2],
                     ];
+                    let anchor_f64 = fmeta
+                        .map(|fm| fm.centroid_world_f64())
+                        .unwrap_or(hit_world_f64);
                     best = Some(AssemblyFacePick {
                         comp_id: comp.id,
                         comp_name: comp.name.clone(),
                         face_id: fid,
-                        world_point: fmeta.map(|fm| fm.centroid).unwrap_or(hit_world),
+                        world_point_mm_f64: anchor_f64,
                         is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
                         radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
                     });
@@ -2122,19 +2182,28 @@ pub fn pick_assembly_face_ray_floating(
                     best_t = t_rel;
                     let fid = lm.vert_face_ids.get(i0).copied().unwrap_or(0);
                     let fmeta = lm.faces.iter().find(|fm| fm.id == fid);
-                    let anchor_rel = fmeta
-                        .map(|fm| model_rel.transform_point3(Vec3::from_array(fm.centroid)))
-                        .unwrap_or(hit_rel);
-                    let anchor_world = [
-                        (f64::from(anchor_rel.x) + shift[0]) as f32,
-                        (f64::from(anchor_rel.y) + shift[1]) as f32,
-                        (f64::from(anchor_rel.z) + shift[2]) as f32,
-                    ];
+                    let rot_d = glam::DMat4::from_rotation_z(comp.rotation_deg[2].to_radians())
+                        * glam::DMat4::from_rotation_y(comp.rotation_deg[1].to_radians())
+                        * glam::DMat4::from_rotation_x(comp.rotation_deg[0].to_radians());
+                    let model_d =
+                        glam::DMat4::from_translation(glam::DVec3::from_array(comp.translation_mm))
+                            * rot_d;
+                    let anchor_world_f64 = fmeta
+                        .map(|fm| {
+                            model_d
+                                .transform_point3(glam::DVec3::from_array(fm.centroid_world_f64()))
+                                .to_array()
+                        })
+                        .unwrap_or([
+                            f64::from(hit_rel.x) + shift[0],
+                            f64::from(hit_rel.y) + shift[1],
+                            f64::from(hit_rel.z) + shift[2],
+                        ]);
                     best = Some(AssemblyFacePick {
                         comp_id: comp.id,
                         comp_name: comp.name.clone(),
                         face_id: fid,
-                        world_point: anchor_world,
+                        world_point_mm_f64: anchor_world_f64,
                         is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
                         radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
                     });
@@ -2192,11 +2261,16 @@ pub fn pick_assembly_face_ray(
                     let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
                     let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
                     let hit_pt = ray_origin + dir * t;
+                    let anchor_f64 = fmeta.map(|fm| fm.centroid_world_f64()).unwrap_or([
+                        f64::from(hit_pt.x),
+                        f64::from(hit_pt.y),
+                        f64::from(hit_pt.z),
+                    ]);
                     best = Some(AssemblyFacePick {
                         comp_id: comp.id,
                         comp_name: comp.name.clone(),
                         face_id: fid,
-                        world_point: fmeta.map(|fm| fm.centroid).unwrap_or(hit_pt.to_array()),
+                        world_point_mm_f64: anchor_f64,
                         is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
                         radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
                     });
@@ -2253,18 +2327,28 @@ pub fn pick_assembly_face_ray(
                     best_t = world_t;
                     let fid = lm.vert_face_ids.get(i0).copied().unwrap_or(0);
                     let fmeta = lm.faces.iter().find(|fm| fm.id == fid);
-                    let world_pt = fmeta
+                    let rot_d = glam::DMat4::from_rotation_z(comp.rotation_deg[2].to_radians())
+                        * glam::DMat4::from_rotation_y(comp.rotation_deg[1].to_radians())
+                        * glam::DMat4::from_rotation_x(comp.rotation_deg[0].to_radians());
+                    let model_d =
+                        glam::DMat4::from_translation(glam::DVec3::from_array(comp.translation_mm))
+                            * rot_d;
+                    let world_pt_f64 = fmeta
                         .map(|fm| {
-                            model
-                                .transform_point3(Vec3::from_array(fm.centroid))
+                            model_d
+                                .transform_point3(glam::DVec3::from_array(fm.centroid_world_f64()))
                                 .to_array()
                         })
-                        .unwrap_or(world_hit.to_array());
+                        .unwrap_or([
+                            f64::from(world_hit.x),
+                            f64::from(world_hit.y),
+                            f64::from(world_hit.z),
+                        ]);
                     best = Some(AssemblyFacePick {
                         comp_id: comp.id,
                         comp_name: comp.name.clone(),
                         face_id: fid,
-                        world_point: world_pt,
+                        world_point_mm_f64: world_pt_f64,
                         is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
                         radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
                     });
@@ -2415,12 +2499,7 @@ fn draw_assembly_3d_preview(
     }
 
     if let Some(ref pick_a) = state.picked_face_a {
-        let pt_f64 = [
-            f64::from(pick_a.world_point[0]),
-            f64::from(pick_a.world_point[1]),
-            f64::from(pick_a.world_point[2]),
-        ];
-        if let Some(sp) = project_world_f64(pt_f64) {
+        if let Some(sp) = project_world_f64(pick_a.world_point_mm_f64) {
             painter.circle_filled(sp, 9.0, HAINBUCH_RED);
             painter.circle_stroke(sp, 9.0, Stroke::new(1.5_f32, Color32::WHITE));
             painter.text(
@@ -2603,5 +2682,71 @@ mod tests {
             .expect("floating-origin ray pick must hit block at X=100,000 mm");
         assert_eq!(hit.comp_id, cid);
         assert!(hit.face_id > 0);
+        assert!(hit.world_point_mm_f64[0] > 99_900.0);
+    }
+
+    #[test]
+    fn transform_local_mesh_to_world_and_assembly_pick_preserve_1um_f64_at_250m() {
+        use hainbuch_kernel::BrepSolid;
+
+        let base = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("base");
+        let step = BrepSolid::make_box([5.0, 10.0, 0.001], [0.0, 0.0, 10.0]).expect("1um step");
+        let solid = base.fuse(&step).expect("fuse");
+        let local_mesh = solid.tessellate(0.05, 0.25);
+
+        let shift = [250_000.0_f64, 250_000.0, -250_000.0];
+        let world_mesh = transform_local_mesh_to_world(&local_mesh, shift, [0.0, 0.0, 0.0]);
+        assert!(world_mesh.has_floating_origin_local());
+        assert!(world_mesh.has_floating_origin_local_edges());
+
+        let f_step = world_mesh
+            .faces
+            .iter()
+            .find(|f| {
+                f.is_planar
+                    && f.normal[2] > 0.99
+                    && (f.centroid_world_f64()[2] - (shift[2] + 10.001)).abs() < 1e-4
+            })
+            .expect("transformed step face with exact centroid_f64");
+        let f_base = world_mesh
+            .faces
+            .iter()
+            .find(|f| {
+                f.is_planar
+                    && f.normal[2] > 0.99
+                    && (f.centroid_world_f64()[2] - (shift[2] + 10.000)).abs() < 1e-4
+            })
+            .expect("transformed base face with exact centroid_f64");
+        assert!(f_step.has_exact_centroid_f64());
+        assert!(f_base.has_exact_centroid_f64());
+        assert!(
+            ((f_step.centroid_world_f64()[2] - f_base.centroid_world_f64()[2]) - 0.001).abs()
+                < 1e-6,
+            "transform_local_mesh_to_world must preserve exact 1 um centroid_f64 delta at 250 m"
+        );
+
+        let e_step = world_mesh
+            .edges
+            .iter()
+            .find(|e| {
+                let m = e.midpoint_world_f64();
+                (m[0] - shift[0]).abs() < 0.05 && (m[2] - (shift[2] + 10.001)).abs() < 1e-4
+            })
+            .expect("transformed step edge with exact midpoint_f64");
+        let e_base = world_mesh
+            .edges
+            .iter()
+            .find(|e| {
+                let m = e.midpoint_world_f64();
+                (m[0] - (shift[0] + 10.0)).abs() < 0.05 && (m[2] - (shift[2] + 10.000)).abs() < 1e-4
+            })
+            .expect("transformed base edge with exact midpoint_f64");
+        assert!(e_step.has_exact_midpoint_f64());
+        assert!(e_base.has_exact_midpoint_f64());
+        assert!(
+            ((e_step.midpoint_world_f64()[2] - e_base.midpoint_world_f64()[2]) - 0.001).abs()
+                < 1e-6,
+            "transform_local_mesh_to_world must preserve exact 1 um midpoint_f64 delta at 250 m"
+        );
     }
 }

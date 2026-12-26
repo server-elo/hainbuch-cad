@@ -63,6 +63,22 @@ impl UnitSystem {
         }
     }
 
+    /// High-resolution measurement length formatter preserving sub-micron (`0.0001 mm` / `µm`)
+    /// precision for the interactive 3D Measure tool without altering coarse general UI labels.
+    pub fn format_length_measure(self, mm: f64) -> String {
+        let v = self.display_from_mm(mm);
+        match self {
+            UnitSystem::Mm => {
+                if mm.abs() < 1.0 && mm.abs() > 0.0 {
+                    format!("{v:.4} mm ({:.2} um)", mm * 1000.0)
+                } else {
+                    format!("{v:.4} mm")
+                }
+            }
+            UnitSystem::Inch => format!("{v:.5} in"),
+        }
+    }
+
     /// Formats a surface area given in `mm^2` into `mm²` (`MMGS`) or `in²` (`IPS`, `1 in² = 645.16 mm²`).
     pub fn format_area_mm2(self, mm2: f64) -> String {
         match self {

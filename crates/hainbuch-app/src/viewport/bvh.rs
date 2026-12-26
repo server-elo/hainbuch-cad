@@ -31,6 +31,7 @@ impl Aabb {
     }
 
     /// Exact Kay-Kajiya slab ray-AABB intersection (NaN-free for axis-aligned CAD views).
+    #[cfg(test)]
     #[inline]
     pub fn intersect_ray(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<f32> {
         let mut t_enter = 0.0_f32;
@@ -60,6 +61,53 @@ impl Aabb {
         }
         Some(t_enter)
     }
+
+    /// Exact Kay-Kajiya slab ray-AABB intersection in `f64` (with slight padding so `f32` AABB
+    /// rounding never rejects valid sub-micron triangle hits).
+    #[inline]
+    pub fn intersect_ray_f64(&self, origin: [f64; 3], dir: [f64; 3], t_max: f64) -> Option<f64> {
+        let mut t_enter = 0.0_f64;
+        let mut t_exit = t_max;
+        const PAD: f64 = 1e-4;
+        for axis in 0..3 {
+            let d = dir[axis];
+            let o = origin[axis];
+            let lo = f64::from(self.min[axis]) - PAD;
+            let hi = f64::from(self.max[axis]) + PAD;
+            if d.abs() < 1e-12 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t0 = (lo - o) * inv;
+                let mut t1 = (hi - o) * inv;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                t_enter = t_enter.max(t0);
+                t_exit = t_exit.min(t1);
+                if t_enter > t_exit {
+                    return None;
+                }
+            }
+        }
+        Some(t_enter)
+    }
+}
+
+/// Exact `f64` BVH ray-triangle hit preserving mesh-local barycentric coordinates and world anchor.
+#[derive(Debug, Clone, Copy)]
+pub struct BvhHitF64 {
+    /// Ray parameter `t` (mm) along the caller's unit ray from `origin_rel_f64`.
+    pub t_mm: f64,
+    /// Picked B-Rep face ID from `mesh.vert_face_ids`.
+    pub face_id: u32,
+    /// Reconstructed `f64` world-space hit point (mm): `origin_offset_mm + hit_local_f64`.
+    pub hit_world_mm_f64: [f64; 3],
+    /// `true` when intersected against lossless floating-origin `mesh.local_positions`,
+    /// `false` when falling back to legacy global-`f32` `mesh.positions`.
+    pub uses_floating_origin_local: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +229,11 @@ impl MeshBvh {
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    #[cfg(test)]
+    pub fn uses_local_positions(&self) -> bool {
+        self.uses_local_positions
     }
 
     fn subdivide(
@@ -317,6 +370,7 @@ impl MeshBvh {
 
     /// Floating-origin camera-relative raycast: shifts a ray already expressed relative to
     /// `frame_origin_shift_mm` directly into mesh-local BVH space in `f64` with zero cancellation.
+    #[cfg(test)]
     pub fn raycast_rel(
         &self,
         mesh: &RenderMesh,
@@ -324,22 +378,161 @@ impl MeshBvh {
         dir: Vec3,
         frame_origin_shift_mm: [f64; 3],
     ) -> Option<(f32, u32)> {
-        let anchor_delta = if self.uses_local_positions {
-            Vec3::new(
-                (frame_origin_shift_mm[0] - self.origin_offset_mm[0]) as f32,
-                (frame_origin_shift_mm[1] - self.origin_offset_mm[1]) as f32,
-                (frame_origin_shift_mm[2] - self.origin_offset_mm[2]) as f32,
-            )
-        } else {
-            Vec3::new(
-                frame_origin_shift_mm[0] as f32,
-                frame_origin_shift_mm[1] as f32,
-                frame_origin_shift_mm[2] as f32,
-            )
-        };
-        self.raycast_in_bvh_space(mesh, origin_rel + anchor_delta, dir)
+        let hit = self.raycast_rel_f64(
+            mesh,
+            [
+                f64::from(origin_rel.x),
+                f64::from(origin_rel.y),
+                f64::from(origin_rel.z),
+            ],
+            [f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)],
+            frame_origin_shift_mm,
+        )?;
+        Some((hit.t_mm as f32, hit.face_id))
     }
 
+    /// Full-`f64` floating-origin camera-relative raycast: shifts `origin_rel_f64` into mesh-local
+    /// BVH space in `f64`, runs Möller–Trumbore intersection in `f64`, and reconstructs the exact
+    /// world hit point via mesh-local barycentric interpolation + `origin_offset_mm` in `f64`.
+    pub fn raycast_rel_f64(
+        &self,
+        mesh: &RenderMesh,
+        origin_rel_f64: [f64; 3],
+        dir_f64: [f64; 3],
+        frame_origin_shift_mm: [f64; 3],
+    ) -> Option<BvhHitF64> {
+        let origin_bvh = if self.uses_local_positions {
+            [
+                origin_rel_f64[0] + (frame_origin_shift_mm[0] - self.origin_offset_mm[0]),
+                origin_rel_f64[1] + (frame_origin_shift_mm[1] - self.origin_offset_mm[1]),
+                origin_rel_f64[2] + (frame_origin_shift_mm[2] - self.origin_offset_mm[2]),
+            ]
+        } else {
+            [
+                origin_rel_f64[0] + frame_origin_shift_mm[0],
+                origin_rel_f64[1] + frame_origin_shift_mm[1],
+                origin_rel_f64[2] + frame_origin_shift_mm[2],
+            ]
+        };
+        self.raycast_in_bvh_space_f64(mesh, origin_bvh, dir_f64)
+    }
+
+    fn raycast_in_bvh_space_f64(
+        &self,
+        mesh: &RenderMesh,
+        origin: [f64; 3],
+        dir: [f64; 3],
+    ) -> Option<BvhHitF64> {
+        let root = self.nodes.first()?;
+        let verts = if self.uses_local_positions && mesh.has_floating_origin_local() {
+            &mesh.local_positions
+        } else if !self.uses_local_positions {
+            &mesh.positions
+        } else {
+            return None;
+        };
+
+        let mut best_t = f64::INFINITY;
+        let mut best_hit_local = [0.0_f64; 3];
+        let mut best_face: Option<u32> = None;
+
+        let mut stack: Vec<usize> = Vec::with_capacity(64);
+        root.bounds.intersect_ray_f64(origin, dir, best_t)?;
+        stack.push(0);
+
+        while let Some(node_id) = stack.pop() {
+            let Some(node) = self.nodes.get(node_id) else {
+                continue;
+            };
+            if node.count > 0 {
+                let start = node.first as usize;
+                let Some(end) = start.checked_add(node.count as usize) else {
+                    continue;
+                };
+                let Some(leaf_tris) = self.tri_order.get(start..end) else {
+                    continue;
+                };
+                for &ti in leaf_tris {
+                    let Some(t3) = (ti as usize).checked_mul(3) else {
+                        continue;
+                    };
+                    let (Some(&i0), Some(&i1), Some(&i2)) = (
+                        mesh.indices.get(t3),
+                        mesh.indices.get(t3 + 1),
+                        mesh.indices.get(t3 + 2),
+                    ) else {
+                        continue;
+                    };
+                    let (Some(&a0), Some(&a1), Some(&a2)) = (
+                        verts.get(i0 as usize),
+                        verts.get(i1 as usize),
+                        verts.get(i2 as usize),
+                    ) else {
+                        continue;
+                    };
+                    let p0 = [f64::from(a0[0]), f64::from(a0[1]), f64::from(a0[2])];
+                    let p1 = [f64::from(a1[0]), f64::from(a1[1]), f64::from(a1[2])];
+                    let p2 = [f64::from(a2[0]), f64::from(a2[1]), f64::from(a2[2])];
+                    if let Some((t, bu, bv)) = ray_triangle_f64(origin, dir, p0, p1, p2) {
+                        if t < best_t {
+                            let bw = 1.0 - bu - bv;
+                            best_t = t;
+                            best_hit_local = [
+                                bw * p0[0] + bu * p1[0] + bv * p2[0],
+                                bw * p0[1] + bu * p1[1] + bv * p2[1],
+                                bw * p0[2] + bu * p1[2] + bv * p2[2],
+                            ];
+                            best_face =
+                                Some(mesh.vert_face_ids.get(i0 as usize).copied().unwrap_or(0));
+                        }
+                    }
+                }
+            } else {
+                let c0 = node.first as usize;
+                let c1 = c0.saturating_add(1);
+                let d0 = self
+                    .nodes
+                    .get(c0)
+                    .and_then(|n| n.bounds.intersect_ray_f64(origin, dir, best_t));
+                let d1 = self
+                    .nodes
+                    .get(c1)
+                    .and_then(|n| n.bounds.intersect_ray_f64(origin, dir, best_t));
+                match (d0, d1) {
+                    (Some(t0), Some(t1)) => {
+                        if t0 < t1 {
+                            stack.push(c1);
+                            stack.push(c0);
+                        } else {
+                            stack.push(c0);
+                            stack.push(c1);
+                        }
+                    }
+                    (Some(_), None) => stack.push(c0),
+                    (None, Some(_)) => stack.push(c1),
+                    (None, None) => {}
+                }
+            }
+        }
+
+        let anchor = if self.uses_local_positions {
+            self.origin_offset_mm
+        } else {
+            [0.0; 3]
+        };
+        best_face.map(|face_id| BvhHitF64 {
+            t_mm: best_t,
+            face_id,
+            hit_world_mm_f64: [
+                anchor[0] + best_hit_local[0],
+                anchor[1] + best_hit_local[1],
+                anchor[2] + best_hit_local[2],
+            ],
+            uses_floating_origin_local: self.uses_local_positions,
+        })
+    }
+
+    #[cfg(test)]
     fn raycast_in_bvh_space(
         &self,
         mesh: &RenderMesh,
@@ -436,6 +629,46 @@ impl MeshBvh {
     }
 }
 
+/// Exact `f64` Möller–Trumbore ray-triangle intersection returning `(t, bary_u, bary_v)`.
+#[inline]
+pub fn ray_triangle_f64(
+    o: [f64; 3],
+    d: [f64; 3],
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+) -> Option<(f64, f64, f64)> {
+    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+    let h = [
+        d[1] * e2[2] - d[2] * e2[1],
+        d[2] * e2[0] - d[0] * e2[2],
+        d[0] * e2[1] - d[1] * e2[0],
+    ];
+    let a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+    if a.abs() < 1e-12 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = [o[0] - v0[0], o[1] - v0[1], o[2] - v0[2]];
+    let u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+        return None;
+    }
+    let q = [
+        s[1] * e1[2] - s[2] * e1[1],
+        s[2] * e1[0] - s[0] * e1[2],
+        s[0] * e1[1] - s[1] * e1[0],
+    ];
+    let v = f * (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]);
+    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+        return None;
+    }
+    let t = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+    (t > 1e-4 && t.is_finite()).then_some((t, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+}
+
+#[cfg(test)]
 #[inline]
 pub fn ray_triangle(o: Vec3, d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
     let e1 = v1 - v0;

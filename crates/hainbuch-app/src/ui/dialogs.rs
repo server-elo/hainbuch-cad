@@ -5,9 +5,8 @@ use crate::document::DocumentController;
 use crate::ui::i18n::{active_unit_system, t};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::ui::ViewportTool;
-use crate::viewport::{OrbitCamera, StandardView};
+use crate::viewport::{OrbitCamera, PickPrecision, StandardView};
 use egui::{RichText, Vec2};
-use glam::Vec3;
 use hainbuch_core::featureworks::{recognize_brep_features, FeatureWorksReport};
 use hainbuch_core::library::builtin_library;
 use hainbuch_core::metrology::{compute_balancing_report, BalancingAxis, Iso1940Grade};
@@ -53,8 +52,23 @@ pub fn mesh_quality_grade_badge(grade: MeshQualityGrade) -> (&'static str, egui:
 #[derive(Debug, Clone)]
 pub struct MeasurePick {
     pub label: String,
-    pub point: Vec3,
+    /// Exact `f64` world-space measured point (mm), preserved without global `f32` round-trip.
+    pub point_mm_f64: [f64; 3],
+    /// Precision provenance of the geometry underlying this measurement pick.
+    pub precision: PickPrecision,
     pub extra: String,
+}
+
+/// Computes exact `f64` axis deltas `(dx, dy, dz)` and Euclidean distance (mm) between two
+/// interactive 3D measurement picks without `f32` cancellation at large world coordinates.
+pub fn measure_picks_delta_mm(a: &MeasurePick, b: &MeasurePick) -> ([f64; 3], f64) {
+    let d = [
+        b.point_mm_f64[0] - a.point_mm_f64[0],
+        b.point_mm_f64[1] - a.point_mm_f64[1],
+        b.point_mm_f64[2] - a.point_mm_f64[2],
+    ];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    (d, dist)
 }
 
 pub enum DialogAction {
@@ -114,15 +128,14 @@ pub fn draw_dialogs(
                     );
                 }
                 if measure_picks.len() == 2 {
-                    let a = measure_picks[0].point;
-                    let b = measure_picks[1].point;
-                    let delta = b - a;
+                    let (delta, dist_mm) =
+                        measure_picks_delta_mm(&measure_picks[0], &measure_picks[1]);
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
                             "{}: {}",
                             t("Abstand", "Distance"),
-                            unit.format_length(delta.length() as f64)
+                            unit.format_length_measure(dist_mm)
                         ))
                         .size(15.0)
                         .strong()
@@ -130,10 +143,28 @@ pub fn draw_dialogs(
                     );
                     ui.label(format!(
                         "dX: {}   dY: {}   dZ: {}",
-                        unit.format_length(delta.x.abs() as f64),
-                        unit.format_length(delta.y.abs() as f64),
-                        unit.format_length(delta.z.abs() as f64)
+                        unit.format_length_measure(delta[0].abs()),
+                        unit.format_length_measure(delta[1].abs()),
+                        unit.format_length_measure(delta[2].abs())
                     ));
+                    let has_legacy = measure_picks
+                        .iter()
+                        .any(|p| p.precision == PickPrecision::LegacyWorldF32);
+                    let far_origin = measure_picks.iter().any(|p| {
+                        p.point_mm_f64
+                            .iter()
+                            .any(|c| c.is_finite() && c.abs() > 1_000.0)
+                    });
+                    if has_legacy && far_origin {
+                        ui.label(
+                            RichText::new(t(
+                                "Hinweis: Legacy-f32-Mesh — keine Submikrometer-Garantie bei grosser Weltkoordinate.",
+                                "Note: Legacy f32 mesh — sub-micron accuracy not guaranteed at large world coordinates.",
+                            ))
+                            .small()
+                            .color(CAD_AMBER),
+                        );
+                    }
                 }
                 if ui.small_button(t("Zuruecksetzen", "Reset")).clicked() {
                     measure_picks.clear();

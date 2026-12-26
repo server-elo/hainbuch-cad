@@ -5398,42 +5398,24 @@ fn transform_render_mesh_pose(
         .iter()
         .map(|f| {
             let mut nf = f.clone();
-            let c = v3_add(
-                translation_mm,
-                q.rot_vec([
-                    f.centroid[0] as f64,
-                    f.centroid[1] as f64,
-                    f.centroid[2] as f64,
-                ]),
-            );
+            let c = v3_add(translation_mm, q.rot_vec(f.centroid_world_f64()));
             let n = q.rot_vec([f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64]);
-            let ao = v3_add(
-                translation_mm,
-                q.rot_vec([
-                    f.axis_origin[0] as f64,
-                    f.axis_origin[1] as f64,
-                    f.axis_origin[2] as f64,
-                ]),
-            );
+            let ao = v3_add(translation_mm, q.rot_vec(f.axis_origin_world_f64()));
             let (bmin, bmax) = transform_aabb(
-                [
-                    f.bbox_min[0] as f64,
-                    f.bbox_min[1] as f64,
-                    f.bbox_min[2] as f64,
-                ],
-                [
-                    f.bbox_max[0] as f64,
-                    f.bbox_max[1] as f64,
-                    f.bbox_max[2] as f64,
-                ],
+                f.bbox_min_world_f64(),
+                f.bbox_max_world_f64(),
                 translation_mm,
                 rotation_deg,
             );
             nf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
+            nf.centroid_f64 = f.has_exact_centroid_f64().then_some(c);
             nf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
             nf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+            nf.axis_origin_f64 = f.axis_origin_f64.map(|_| ao);
             nf.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
             nf.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+            nf.bbox_min_f64 = f.bbox_min_f64.map(|_| bmin);
+            nf.bbox_max_f64 = f.bbox_max_f64.map(|_| bmax);
             nf
         })
         .collect();
@@ -5532,50 +5514,55 @@ fn reflect_render_mesh(
         .iter()
         .map(|f| {
             let mut nf = f.clone();
-            let c = reflect_point(
-                [
-                    f.centroid[0] as f64,
-                    f.centroid[1] as f64,
-                    f.centroid[2] as f64,
-                ],
-                plane_origin,
-                unit_normal,
-            );
+            let c = reflect_point(f.centroid_world_f64(), plane_origin, unit_normal);
             let n = reflect_vec3(
                 [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
                 unit_normal,
             );
-            let ao = reflect_point(
-                [
-                    f.axis_origin[0] as f64,
-                    f.axis_origin[1] as f64,
-                    f.axis_origin[2] as f64,
-                ],
-                plane_origin,
-                unit_normal,
-            );
+            let ao = reflect_point(f.axis_origin_world_f64(), plane_origin, unit_normal);
             let (bmin, bmax) = reflect_aabb(
-                [
-                    f.bbox_min[0] as f64,
-                    f.bbox_min[1] as f64,
-                    f.bbox_min[2] as f64,
-                ],
-                [
-                    f.bbox_max[0] as f64,
-                    f.bbox_max[1] as f64,
-                    f.bbox_max[2] as f64,
-                ],
+                f.bbox_min_world_f64(),
+                f.bbox_max_world_f64(),
                 plane_origin,
                 unit_normal,
             );
             nf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
+            nf.centroid_f64 = f.has_exact_centroid_f64().then_some(c);
             nf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
             nf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+            nf.axis_origin_f64 = f.axis_origin_f64.map(|_| ao);
             nf.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
             nf.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
+            nf.bbox_min_f64 = f.bbox_min_f64.map(|_| bmin);
+            nf.bbox_max_f64 = f.bbox_max_f64.map(|_| bmax);
             nf
         })
         .collect();
+    let new_origin_offset_mm = reflect_point(world.origin_offset_mm, plane_origin, unit_normal);
+    let local_positions: Vec<[f32; 3]> = if world.has_floating_origin_local() {
+        world
+            .local_positions
+            .iter()
+            .map(|p| {
+                let v = reflect_vec3([p[0] as f64, p[1] as f64, p[2] as f64], unit_normal);
+                [v[0] as f32, v[1] as f32, v[2] as f32]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let local_edge_positions: Vec<[f32; 3]> = if world.has_floating_origin_local_edges() {
+        world
+            .local_edge_positions
+            .iter()
+            .map(|p| {
+                let v = reflect_vec3([p[0] as f64, p[1] as f64, p[2] as f64], unit_normal);
+                [v[0] as f32, v[1] as f32, v[2] as f32]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     RenderMesh {
         positions,
         normals,
@@ -5585,9 +5572,9 @@ fn reflect_render_mesh(
         edge_segment_ids: world.edge_segment_ids.clone(),
         faces,
         edges: Vec::new(),
-        origin_offset_mm: [0.0; 3],
-        local_positions: Vec::new(),
-        local_edge_positions: Vec::new(),
+        origin_offset_mm: new_origin_offset_mm,
+        local_positions,
+        local_edge_positions,
     }
 }
 
@@ -5648,12 +5635,9 @@ pub fn infer_mate_from_picked_faces(
         .ok_or_else(|| format!("Flaeche #{face_b_id} auf '{}' nicht gefunden", comp_b.name))?;
 
     let to_local_anchor =
-        |comp: &ComponentRenderData, world_pt: [f32; 3], world_dir: [f32; 3]| -> MateAnchor {
+        |comp: &ComponentRenderData, world_pt: [f64; 3], world_dir: [f32; 3]| -> MateAnchor {
             let q_inv = Quat::from_euler_xyz_deg(comp.rotation_deg).conjugate();
-            let rel = v3_sub(
-                [world_pt[0] as f64, world_pt[1] as f64, world_pt[2] as f64],
-                comp.translation_mm,
-            );
+            let rel = v3_sub(world_pt, comp.translation_mm);
             let loc_pt = q_inv.rot_vec(rel);
             let loc_ax = q_inv.rot_vec([
                 world_dir[0] as f64,
@@ -5663,32 +5647,23 @@ pub fn infer_mate_from_picked_faces(
             MateAnchor::new(loc_pt, loc_ax)
         };
 
-    // For cylindrical faces, use `axis_origin` (which lies ON the true cylinder centerline,
-    // even for partial cylindrical arcs where `centroid` is radially offset from the axis!),
-    // falling back to `centroid` only for synthetic unit-test fixtures that left `axis_origin = [0,0,0]`
-    // far outside `radius`.
-    let face_ref_point = |f: &hainbuch_kernel::FaceInfo| -> [f32; 3] {
-        if f.is_cylindrical && f.axis_origin.iter().all(|v| v.is_finite()) {
-            let ao = [
-                f.axis_origin[0] as f64,
-                f.axis_origin[1] as f64,
-                f.axis_origin[2] as f64,
-            ];
+    // For cylindrical faces, use exact `f64` `axis_origin` (which lies ON the true cylinder
+    // centerline, even for partial cylindrical arcs where `centroid` is radially offset from the
+    // axis!), falling back to `centroid_world_f64` only for synthetic fixtures with `axis_origin=[0,0,0]`.
+    let face_ref_point = |f: &hainbuch_kernel::FaceInfo| -> [f64; 3] {
+        let ao = f.axis_origin_world_f64();
+        if f.is_cylindrical && ao.iter().all(|v| v.is_finite()) {
             let ao_nonzero = ao.iter().any(|v| v.abs() > 1e-6);
-            let c = [
-                f.centroid[0] as f64,
-                f.centroid[1] as f64,
-                f.centroid[2] as f64,
-            ];
+            let c = f.centroid_world_f64();
             let dir = v3_norm([f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64]);
             let cr = v3_cross(v3_sub(c, ao), dir);
             let dist_to_ax = v3_dot(cr, cr).sqrt();
             let r_lim = f.radius_mm.abs() + 1.0;
             if ao_nonzero || dist_to_ax <= r_lim {
-                return f.axis_origin;
+                return ao;
             }
         }
-        f.centroid
+        f.centroid_world_f64()
     };
 
     let pt_a = face_ref_point(fa);

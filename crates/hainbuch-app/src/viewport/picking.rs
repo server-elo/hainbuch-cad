@@ -1,12 +1,27 @@
 //! BVH-accelerated 3D B-Rep picking (exact faces, occlusion-aware edges, and Window/Crossing marquee).
 
 use crate::viewport::bvh::MeshBvh;
-use crate::viewport::camera::OrbitCamera;
+use crate::viewport::camera::{FloatingOriginFrame, OrbitCamera};
 use crate::viewport::selection::{MarqueeMode, SelectionFilter};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use hainbuch_core::{BasePlane, FeatureId, ResolvedRefPlane};
-use hainbuch_kernel::RenderMesh;
+use hainbuch_kernel::{PlaneFrame, RenderMesh};
 use std::collections::{HashMap, HashSet};
+
+/// Precision provenance of an interactive 3D pick hit.
+///
+/// Surfaces honestly whether the underlying geometry carried lossless `f64` / floating-origin
+/// local coordinates (`FloatingOriginF64`) or fell back to legacy global-`f32` buffers
+/// (`LegacyWorldF32`), preventing unproven sub-micron guarantees on legacy meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickPrecision {
+    /// Analytical `f64` plane frame or lossless floating-origin local tessellation
+    /// (`origin_offset_mm + local_positions/local_edge_positions`).
+    FloatingOriginF64,
+    /// Legacy global-`f32` mesh fallback (`local_positions` / `local_edge_positions` absent).
+    /// Subject to IEEE-754 `f32` quantization at large world offsets (`> 1,000 mm`).
+    LegacyWorldF32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaneTarget {
@@ -17,7 +32,10 @@ pub enum PlaneTarget {
 #[derive(Debug, Clone, Copy)]
 pub struct PlanePick {
     pub target: PlaneTarget,
-    pub t: f32,
+    /// Exact `f64` camera-relative hit depth along the picking ray (mm).
+    pub t_mm: f64,
+    /// Exact `f64` world-space intersection point on the reference plane (mm).
+    pub hit_point_mm_f64: [f64; 3],
     pub on_border: bool,
 }
 
@@ -119,12 +137,7 @@ pub fn pick_sketch_plane_target(
     } else {
         match (mesh_hit, plane_hit) {
             (None, Some(_)) => true,
-            (Some(mh), Some(ph)) => {
-                let aspect = viewport_w / viewport_h.max(1.0);
-                let (ray_o, ray_d) = camera.screen_ray(u, v, aspect);
-                let mesh_t = (mh.hit_point - ray_o).dot(ray_d);
-                ph.on_border && ph.t <= mesh_t + 0.25
-            }
+            (Some(mh), Some(ph)) => ph.on_border && ph.t_mm <= mh.hit_t_mm + 0.25,
             _ => false,
         }
     };
@@ -160,7 +173,63 @@ pub fn pick_sketch_plane_target(
 pub struct RayPick {
     pub face_id: Option<u32>,
     pub edge_id: Option<u32>,
-    pub hit_point: Vec3,
+    /// Exact `f64` world-space hit point (mm), reconstructed without global `f32` round-trip.
+    pub hit_point_mm_f64: [f64; 3],
+    /// Exact `f64` camera-relative hit depth along the picking ray (mm).
+    pub hit_t_mm: f64,
+    /// Precision provenance of the geometry underlying this pick hit.
+    pub precision: PickPrecision,
+}
+
+/// Shared exact `f64` ray-plane intersection in camera-relative floating-origin space.
+/// Returns `(t_mm, hit_world_mm_f64, [local_u_mm, local_v_mm])` when the ray hits in front
+/// of the near plane and is not nearly parallel (`|dot(dir, normal)| >= min_abs_denom`).
+pub fn intersect_plane_frame_f64(
+    frame: &PlaneFrame,
+    camera: &OrbitCamera,
+    u: f32,
+    v: f32,
+    aspect: f32,
+    min_abs_denom: f64,
+) -> Option<(f64, [f64; 3], [f64; 2])> {
+    let (origin_shift_mm, ray_o_rel, ray_d) = camera.screen_ray_rel_f64(u, v, aspect)?;
+    let n = frame.normal;
+    let denom = ray_d[0] * n[0] + ray_d[1] * n[1] + ray_d[2] * n[2];
+    if !denom.is_finite() || denom.abs() < min_abs_denom {
+        return None;
+    }
+    let plane_o_rel = [
+        frame.origin[0] - origin_shift_mm[0],
+        frame.origin[1] - origin_shift_mm[1],
+        frame.origin[2] - origin_shift_mm[2],
+    ];
+    let diff = [
+        plane_o_rel[0] - ray_o_rel[0],
+        plane_o_rel[1] - ray_o_rel[1],
+        plane_o_rel[2] - ray_o_rel[2],
+    ];
+    let t_mm = (diff[0] * n[0] + diff[1] * n[1] + diff[2] * n[2]) / denom;
+    if !t_mm.is_finite() || t_mm <= 0.0 {
+        return None;
+    }
+    let hit_rel = [
+        ray_o_rel[0] + ray_d[0] * t_mm,
+        ray_o_rel[1] + ray_d[1] * t_mm,
+        ray_o_rel[2] + ray_d[2] * t_mm,
+    ];
+    let rel = [
+        hit_rel[0] - plane_o_rel[0],
+        hit_rel[1] - plane_o_rel[1],
+        hit_rel[2] - plane_o_rel[2],
+    ];
+    let lu = rel[0] * frame.u_axis[0] + rel[1] * frame.u_axis[1] + rel[2] * frame.u_axis[2];
+    let lv = rel[0] * frame.v_axis[0] + rel[1] * frame.v_axis[1] + rel[2] * frame.v_axis[2];
+    let hit_world_mm_f64 = [
+        origin_shift_mm[0] + hit_rel[0],
+        origin_shift_mm[1] + hit_rel[1],
+        origin_shift_mm[2] + hit_rel[2],
+    ];
+    Some((t_mm, hit_world_mm_f64, [lu, lv]))
 }
 
 /// Ray-casts against the current B-Rep tessellation using the BVH acceleration structure.
@@ -178,17 +247,22 @@ pub fn pick_mesh_bvh(
 ) -> Option<RayPick> {
     let aspect = viewport_w / viewport_h.max(1.0);
     let fo = camera.floating_origin_frame(aspect);
-    let (ray_o_rel, ray_d) = fo.screen_ray_rel(u, v);
+    let (origin_shift_mm, ray_o_rel_f64, ray_d_f64) = camera.screen_ray_rel_f64(u, v, aspect)?;
 
-    // 1. O(log N) floating-origin BVH ray-triangle intersection for exact B-Rep faces
-    let (best_t, best_face) = match bvh.raycast_rel(mesh, ray_o_rel, ray_d, fo.origin_shift_mm) {
-        Some((t, f)) => (t, Some(f)),
-        None => (f32::MAX, None),
-    };
+    // 1. O(log N) full-`f64` floating-origin BVH ray-triangle intersection for exact B-Rep faces
+    let face_hit = bvh.raycast_rel_f64(mesh, ray_o_rel_f64, ray_d_f64, origin_shift_mm);
+    let best_t_f64 = face_hit.map(|h| h.t_mm).unwrap_or(f64::INFINITY);
+    let best_face = face_hit.map(|h| h.face_id);
 
     // 2. Occlusion-aware screen-space proximity test for exact B-Rep edges (floating-origin relative)
     let mut best_edge: Option<u32> = None;
-    let mut best_edge_pt = Vec3::ZERO;
+    let mut best_edge_pt_f64 = [0.0_f64; 3];
+    let mut best_edge_t_f64 = f64::INFINITY;
+    let edge_precision = if mesh.has_floating_origin_local_edges() {
+        PickPrecision::FloatingOriginF64
+    } else {
+        PickPrecision::LegacyWorldF32
+    };
 
     if filter != SelectionFilter::FacesOnly && filter != SelectionFilter::Body {
         let vp_rel = fo.view_proj_rel;
@@ -222,19 +296,36 @@ pub fn pick_mesh_bvh(
 
             let (dist_px, frac) = point_segment_dist_2d(cursor_px, sa, sb);
             if dist_px < best_edge_score {
-                let pt3_rel = a.lerp(b, frac);
-                let t_edge = (pt3_rel - ray_o_rel).dot(ray_d);
+                let (Some(wa_f64), Some(wb_f64)) = (
+                    mesh.edge_world_position_f64(2 * s),
+                    mesh.edge_world_position_f64(2 * s + 1),
+                ) else {
+                    continue;
+                };
+                let frac_f64 = f64::from(frac);
+                let pt_world_f64 = [
+                    wa_f64[0] + (wb_f64[0] - wa_f64[0]) * frac_f64,
+                    wa_f64[1] + (wb_f64[1] - wa_f64[1]) * frac_f64,
+                    wa_f64[2] + (wb_f64[2] - wa_f64[2]) * frac_f64,
+                ];
+                let pt_rel_f64 = [
+                    pt_world_f64[0] - origin_shift_mm[0],
+                    pt_world_f64[1] - origin_shift_mm[1],
+                    pt_world_f64[2] - origin_shift_mm[2],
+                ];
+                let t_edge_f64 = (pt_rel_f64[0] - ray_o_rel_f64[0]) * ray_d_f64[0]
+                    + (pt_rel_f64[1] - ray_o_rel_f64[1]) * ray_d_f64[1]
+                    + (pt_rel_f64[2] - ray_o_rel_f64[2]) * ray_d_f64[2];
                 // Ignore back-side edges occluded behind the front hit face
-                if best_face.is_some() && t_edge > best_t + camera.distance * 0.014 {
+                if best_face.is_some()
+                    && t_edge_f64 > best_t_f64 + f64::from(camera.distance) * 0.014
+                {
                     continue;
                 }
                 best_edge_score = dist_px;
                 best_edge = Some(eid);
-                best_edge_pt = Vec3::new(
-                    (fo.origin_shift_mm[0] + f64::from(pt3_rel.x)) as f32,
-                    (fo.origin_shift_mm[1] + f64::from(pt3_rel.y)) as f32,
-                    (fo.origin_shift_mm[2] + f64::from(pt3_rel.z)) as f32,
-                );
+                best_edge_pt_f64 = pt_world_f64;
+                best_edge_t_f64 = t_edge_f64;
             }
         }
     }
@@ -244,7 +335,9 @@ pub fn pick_mesh_bvh(
             return Some(RayPick {
                 face_id: best_face,
                 edge_id: Some(eid),
-                hit_point: best_edge_pt,
+                hit_point_mm_f64: best_edge_pt_f64,
+                hit_t_mm: best_edge_t_f64,
+                precision: edge_precision,
             });
         }
         if filter == SelectionFilter::EdgesOnly {
@@ -252,27 +345,32 @@ pub fn pick_mesh_bvh(
         }
     }
 
-    if let Some(fid) = best_face {
-        let hit_rel = ray_o_rel + ray_d * best_t;
+    if let Some(fh) = face_hit {
         Some(RayPick {
-            face_id: Some(fid),
+            face_id: Some(fh.face_id),
             edge_id: best_edge,
-            hit_point: Vec3::new(
-                (fo.origin_shift_mm[0] + f64::from(hit_rel.x)) as f32,
-                (fo.origin_shift_mm[1] + f64::from(hit_rel.y)) as f32,
-                (fo.origin_shift_mm[2] + f64::from(hit_rel.z)) as f32,
-            ),
+            hit_point_mm_f64: fh.hit_world_mm_f64,
+            hit_t_mm: fh.t_mm,
+            precision: if fh.uses_floating_origin_local {
+                PickPrecision::FloatingOriginF64
+            } else {
+                PickPrecision::LegacyWorldF32
+            },
         })
     } else {
         best_edge.map(|eid| RayPick {
             face_id: None,
             edge_id: Some(eid),
-            hit_point: best_edge_pt,
+            hit_point_mm_f64: best_edge_pt_f64,
+            hit_t_mm: best_edge_t_f64,
+            precision: edge_precision,
         })
     }
 }
 
 /// Window (enclosed) or Crossing (intersecting) 2D marquee box selection over B-Rep faces & edges.
+/// Uses camera-relative `FloatingOriginFrame` projection and `position_relative_to_f64` /
+/// `edge_position_relative_to_f64` so marquee selection stays free of `f32` jitter at `250,000+ mm`.
 /// `box_min_px` and `box_max_px` are viewport-relative pixel coordinates.
 pub fn pick_marquee(
     mesh: &RenderMesh,
@@ -284,7 +382,8 @@ pub fn pick_marquee(
     mode: MarqueeMode,
 ) -> (Vec<u32>, Vec<u32>) {
     let aspect = viewport_w / viewport_h.max(1.0);
-    let vp = camera.view_proj(aspect);
+    let fo = camera.floating_origin_frame(aspect);
+    let vp_rel = fo.view_proj_rel;
 
     let in_box = |p: Vec2| -> bool {
         p.x >= box_min_px.x && p.x <= box_max_px.x && p.y >= box_min_px.y && p.y <= box_max_px.y
@@ -293,14 +392,17 @@ pub fn pick_marquee(
     // Faces: track whether every vertex is inside (Window) or any vertex is inside (Crossing)
     let mut face_any: HashSet<u32> = HashSet::new();
     let mut face_all: HashMap<u32, bool> = HashMap::new();
-    for (idx, &pos) in mesh.positions.iter().enumerate() {
+    for idx in 0..mesh.positions.len() {
         let Some(&fid) = mesh.vert_face_ids.get(idx) else {
             continue;
         };
         if fid == 0 {
             continue;
         }
-        let inside = project_px(vp, Vec3::from_array(pos), viewport_w, viewport_h)
+        let Some(pos_rel) = mesh.position_relative_to_f64(idx, fo.origin_shift_mm) else {
+            continue;
+        };
+        let inside = project_px(vp_rel, Vec3::from_array(pos_rel), viewport_w, viewport_h)
             .map(|(p, _)| in_box(p))
             .unwrap_or(false);
         if inside {
@@ -330,14 +432,14 @@ pub fn pick_marquee(
         if eid == 0 {
             continue;
         }
-        let (Some(&pa_pos), Some(&pb_pos)) = (
-            mesh.edge_positions.get(2 * s),
-            mesh.edge_positions.get(2 * s + 1),
+        let (Some(pa_rel), Some(pb_rel)) = (
+            mesh.edge_position_relative_to_f64(2 * s, fo.origin_shift_mm),
+            mesh.edge_position_relative_to_f64(2 * s + 1, fo.origin_shift_mm),
         ) else {
             continue;
         };
-        let pa = project_px(vp, Vec3::from_array(pa_pos), viewport_w, viewport_h);
-        let pb = project_px(vp, Vec3::from_array(pb_pos), viewport_w, viewport_h);
+        let pa = project_px(vp_rel, Vec3::from_array(pa_rel), viewport_w, viewport_h);
+        let pb = project_px(vp_rel, Vec3::from_array(pb_rel), viewport_w, viewport_h);
         let (a_in, b_in, cross) = match (pa, pb) {
             (Some((sa, _)), Some((sb, _))) => {
                 let ia = in_box(sa);
@@ -367,7 +469,9 @@ pub fn pick_marquee(
 }
 
 /// Returns ALL visible `ResolvedRefPlane` hits under cursor `(u, v)` ordered by selection priority:
-/// - In `planes_only` mode, interior hits are first-class and sorted strictly by distance `t`.
+/// - Evaluated completely in `f64` inside the camera-relative floating-origin frame (zero `f32`
+///   plane origin/normal/axis truncation even at `250,000+ mm` / `750,000+ mm`).
+/// - In `planes_only` mode, interior hits are first-class and sorted strictly by exact depth `t_mm`.
 /// - In normal mode, hits near a plane border rank ahead of interior hits so overlapping borders are easy to pick.
 #[allow(clippy::too_many_arguments)]
 pub fn pick_ref_planes_all(
@@ -381,8 +485,8 @@ pub fn pick_ref_planes_all(
     planes_only: bool,
 ) -> Vec<PlanePick> {
     let aspect = viewport_w / viewport_h.max(1.0);
-    let (ray_o, ray_d) = camera.screen_ray(u, v, aspect);
-    let border_thresh = half_size * 0.78;
+    let half_size_f64 = f64::from(half_size);
+    let border_thresh = half_size_f64 * 0.78;
     let mut hits: Vec<PlanePick> = Vec::new();
 
     for plane in planes {
@@ -392,46 +496,19 @@ pub fn pick_ref_planes_all(
         let Some(target) = plane_target_of(plane) else {
             continue;
         };
-
-        let origin = Vec3::new(
-            plane.frame.origin[0] as f32,
-            plane.frame.origin[1] as f32,
-            plane.frame.origin[2] as f32,
-        );
-        let normal = Vec3::new(
-            plane.frame.normal[0] as f32,
-            plane.frame.normal[1] as f32,
-            plane.frame.normal[2] as f32,
-        );
-        let denom = ray_d.dot(normal);
-        if denom.abs() < 0.045 {
+        let Some((t_mm, hit_point_mm_f64, [lu, lv])) =
+            intersect_plane_frame_f64(&plane.frame, camera, u, v, aspect, 0.045)
+        else {
             continue;
-        }
-        let t = (origin - ray_o).dot(normal) / denom;
-        if t <= 0.0 || !t.is_finite() {
-            continue;
-        }
-        let hit = ray_o + ray_d * t;
-        let rel = hit - origin;
-        let u_ax = Vec3::new(
-            plane.frame.u_axis[0] as f32,
-            plane.frame.u_axis[1] as f32,
-            plane.frame.u_axis[2] as f32,
-        );
-        let v_ax = Vec3::new(
-            plane.frame.v_axis[0] as f32,
-            plane.frame.v_axis[1] as f32,
-            plane.frame.v_axis[2] as f32,
-        );
-        let lu = rel.dot(u_ax);
-        let lv = rel.dot(v_ax);
-        if lu.abs() > half_size || lv.abs() > half_size {
+        };
+        if lu.abs() > half_size_f64 || lv.abs() > half_size_f64 {
             continue;
         }
         let on_border = lu.abs() >= border_thresh || lv.abs() >= border_thresh;
         hits.push(PlanePick {
             target,
-            t,
+            t_mm,
+            hit_point_mm_f64,
             on_border,
         });
     }
@@ -440,7 +517,9 @@ pub fn pick_ref_planes_all(
         if !planes_only && a.on_border != b.on_border {
             b.on_border.cmp(&a.on_border)
         } else {
-            a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal)
+            a.t_mm
+                .partial_cmp(&b.t_mm)
+                .unwrap_or(std::cmp::Ordering::Equal)
         }
     });
     hits
@@ -467,6 +546,18 @@ pub fn pick_ref_plane(
 /// Projects a 3D world point to viewport-relative pixel coordinates (returns `None` if behind camera).
 pub fn project_world_to_viewport(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<Vec2> {
     project_px(vp, p, w, h).map(|(pt, _)| pt)
+}
+
+/// Projects an exact `f64` world point (mm) through a camera-relative `FloatingOriginFrame` to
+/// viewport-relative pixel coordinates without `f32` world-coordinate cancellation.
+pub fn project_world_f64_to_viewport(
+    fo: &FloatingOriginFrame,
+    world_mm: [f64; 3],
+    w: f32,
+    h: f32,
+) -> Option<Vec2> {
+    let p_rel = fo.shift_point_f64(world_mm);
+    project_px(fo.view_proj_rel, p_rel, w, h).map(|(pt, _)| pt)
 }
 
 fn project_px(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<(Vec2, f32)> {
@@ -913,5 +1004,608 @@ mod tests {
             f_step, f_base,
             "Floating-origin viewport picking at 250 m must select distinct faces for the 1 um step"
         );
+        assert_eq!(pick_step.precision, PickPrecision::FloatingOriginF64);
+        assert_eq!(pick_base.precision, PickPrecision::FloatingOriginF64);
+        assert!(
+            ((pick_step.hit_point_mm_f64[2] - pick_base.hit_point_mm_f64[2]) - 0.001).abs() < 1e-5,
+            "hit_point_mm_f64 must preserve exact 1 um Z delta at 250 m: step={:?} base={:?}",
+            pick_step.hit_point_mm_f64,
+            pick_base.hit_point_mm_f64
+        );
+    }
+
+    #[test]
+    fn end_to_end_1um_step_at_250m_and_750m_across_perspectives_measure_and_edge_midpoints() {
+        use crate::app::HainbuchCadApp;
+        use crate::ui::dialogs::measure_picks_delta_mm;
+        use crate::ui::i18n::UnitSystem;
+        use hainbuch_kernel::BrepSolid;
+
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let aspect = w / h;
+
+        for (label, origin) in [
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+            let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base box");
+            let step =
+                BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("1um step");
+            let solid = base.fuse(&step).expect("fuse step");
+            let mesh = solid.tessellate(0.05, 0.25);
+            let bvh = MeshBvh::build(&mesh, 1);
+            assert!(mesh.has_floating_origin_local());
+            assert!(mesh.has_floating_origin_local_edges());
+            assert!(bvh.uses_local_positions());
+
+            // Prove global f32 WOULD collapse the 1 um step at this offset
+            assert_eq!(
+                (oz + 10.001) as f32,
+                (oz + 10.000) as f32,
+                "{label}: sanity check that raw f32 collapses 1 um step"
+            );
+
+            let pt_step = [ox + 2.5, oy + 5.0, oz + 10.001];
+            let pt_base = [ox + 7.5, oy + 5.0, oz + 10.000];
+
+            // Test 4 distinct views: Front Perspective, Front Orthographic, Oblique 3D, Far Isometric
+            let views = [
+                (
+                    "FrontPersp",
+                    ProjectionMode::Perspective,
+                    0.0_f32,
+                    0.0_f32,
+                    35.0_f32,
+                    true,
+                ),
+                (
+                    "FrontOrtho",
+                    ProjectionMode::Orthographic,
+                    0.0,
+                    0.0,
+                    35.0,
+                    true,
+                ),
+                (
+                    "Oblique3D",
+                    ProjectionMode::Perspective,
+                    0.42,
+                    0.31,
+                    45.0,
+                    false,
+                ),
+                (
+                    "FarIso",
+                    ProjectionMode::Perspective,
+                    0.785,
+                    0.615,
+                    220.0,
+                    false,
+                ),
+            ];
+            for (vlabel, mode, yaw, pitch, dist, is_front_z) in views {
+                let mut cam = OrbitCamera::default();
+                cam.projection = mode;
+                cam.yaw = yaw;
+                cam.pitch = pitch;
+                cam.distance = dist;
+                cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+
+                let (u_s, v_s) = cam
+                    .project_world_f64_to_uv(pt_step, aspect)
+                    .expect("project step pt");
+                let (u_b, v_b) = cam
+                    .project_world_f64_to_uv(pt_base, aspect)
+                    .expect("project base pt");
+
+                let p_s = pick_mesh_bvh(
+                    &mesh,
+                    &bvh,
+                    &cam,
+                    u_s,
+                    v_s,
+                    w,
+                    h,
+                    false,
+                    SelectionFilter::FacesOnly,
+                )
+                .unwrap_or_else(|| panic!("{label}/{vlabel}: step pick failed"));
+                let p_b = pick_mesh_bvh(
+                    &mesh,
+                    &bvh,
+                    &cam,
+                    u_b,
+                    v_b,
+                    w,
+                    h,
+                    false,
+                    SelectionFilter::FacesOnly,
+                )
+                .unwrap_or_else(|| panic!("{label}/{vlabel}: base pick failed"));
+
+                assert_ne!(
+                    p_s.face_id, p_b.face_id,
+                    "{label}/{vlabel}: distinct faces required for 1 um step"
+                );
+                assert_eq!(p_s.precision, PickPrecision::FloatingOriginF64);
+                assert_eq!(p_b.precision, PickPrecision::FloatingOriginF64);
+
+                let dz_hit = p_s.hit_point_mm_f64[2] - p_b.hit_point_mm_f64[2];
+                assert!(
+                    (dz_hit - 0.001).abs() < 1e-5,
+                    "{label}/{vlabel}: hit_point_mm_f64 Z delta expected 0.001 mm, got {dz_hit:.8} mm"
+                );
+                if is_front_z {
+                    let dt = p_b.hit_t_mm - p_s.hit_t_mm;
+                    assert!(
+                        (dt - 0.001).abs() < 1e-5,
+                        "{label}/{vlabel}: hit_t_mm depth delta expected 0.001 mm, got {dt:.8} mm"
+                    );
+                }
+
+                // End-to-end production measurement path (`build_measure_pick` + `measure_picks_delta_mm`)
+                let mp_s = HainbuchCadApp::build_measure_pick(
+                    &mesh,
+                    p_s.face_id,
+                    None,
+                    p_s.hit_point_mm_f64,
+                    p_s.precision,
+                )
+                .expect("step measure pick");
+                let mp_b = HainbuchCadApp::build_measure_pick(
+                    &mesh,
+                    p_b.face_id,
+                    None,
+                    p_b.hit_point_mm_f64,
+                    p_b.precision,
+                )
+                .expect("base measure pick");
+                assert_eq!(mp_s.precision, PickPrecision::FloatingOriginF64);
+                assert_eq!(mp_b.precision, PickPrecision::FloatingOriginF64);
+                let (delta_xyz, _euclid) = measure_picks_delta_mm(&mp_b, &mp_s);
+                assert!(
+                    (delta_xyz[2] - 0.001).abs() < 1e-5,
+                    "{label}/{vlabel}: measured dZ expected 0.001 mm, got {:.8} mm",
+                    delta_xyz[2]
+                );
+                let formatted = UnitSystem::Mm.format_length_measure(delta_xyz[2].abs());
+                assert!(
+                    formatted.contains("0.0010 mm") && formatted.contains("1.00 um"),
+                    "{label}/{vlabel}: measure formatter must display 1 um accurately, got '{formatted}'"
+                );
+            }
+
+            // End-to-end Edge Picking + exact f64 EdgeInfo::midpoint_world_f64() measurement!
+            // Pick the left outer vertical-Y edge on the 1 um step (X=ox, Z=oz+10.001) and the
+            // right outer vertical-Y edge on the base (X=ox+10, Z=oz+10.000).
+            let e_step = mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - ox).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz + 10.001)).abs() < 1e-4
+                })
+                .unwrap_or_else(|| panic!("{label}: missing step top-left edge"));
+            let e_base = mesh
+                .edges
+                .iter()
+                .find(|e| {
+                    let m = e.midpoint_world_f64();
+                    (m[0] - (ox + 10.0)).abs() < 0.05
+                        && (m[1] - (oy + 5.0)).abs() < 0.05
+                        && (m[2] - (oz + 10.000)).abs() < 1e-4
+                })
+                .unwrap_or_else(|| panic!("{label}: missing base top-right edge"));
+            assert!(e_step.has_exact_midpoint_f64());
+            assert!(e_base.has_exact_midpoint_f64());
+
+            let mut cam = OrbitCamera::default();
+            cam.set_standard_view(StandardView::Front);
+            cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+            cam.distance = 35.0;
+
+            let (ue_s, ve_s) = cam
+                .project_world_f64_to_uv(e_step.midpoint_world_f64(), aspect)
+                .expect("project step edge");
+            let (ue_b, ve_b) = cam
+                .project_world_f64_to_uv(e_base.midpoint_world_f64(), aspect)
+                .expect("project base edge");
+
+            let pe_s = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                ue_s,
+                ve_s,
+                w,
+                h,
+                true,
+                SelectionFilter::EdgesOnly,
+            )
+            .expect("pick step edge");
+            let pe_b = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                ue_b,
+                ve_b,
+                w,
+                h,
+                true,
+                SelectionFilter::EdgesOnly,
+            )
+            .expect("pick base edge");
+            assert_eq!(pe_s.edge_id, Some(e_step.id));
+            assert_eq!(pe_b.edge_id, Some(e_base.id));
+            assert_eq!(pe_s.precision, PickPrecision::FloatingOriginF64);
+            assert_eq!(pe_b.precision, PickPrecision::FloatingOriginF64);
+            assert!(
+                ((pe_s.hit_point_mm_f64[2] - pe_b.hit_point_mm_f64[2]) - 0.001).abs() < 1e-5,
+                "{label}: edge RayPick hit_point_mm_f64 Z delta expected 0.001 mm"
+            );
+
+            let me_s = HainbuchCadApp::build_measure_pick(
+                &mesh,
+                pe_s.face_id,
+                pe_s.edge_id,
+                pe_s.hit_point_mm_f64,
+                pe_s.precision,
+            )
+            .expect("measure step edge");
+            let me_b = HainbuchCadApp::build_measure_pick(
+                &mesh,
+                pe_b.face_id,
+                pe_b.edge_id,
+                pe_b.hit_point_mm_f64,
+                pe_b.precision,
+            )
+            .expect("measure base edge");
+            let (ed_xyz, _) = measure_picks_delta_mm(&me_b, &me_s);
+            assert!(
+                (ed_xyz[2] - 0.001).abs() < 1e-6,
+                "{label}: edge midpoint measurement dZ expected 0.001 mm, got {:.8} mm",
+                ed_xyz[2]
+            );
+        }
+    }
+
+    #[test]
+    fn ref_planes_and_marquee_preserve_1um_precision_at_250m_and_750m() {
+        use hainbuch_kernel::{BrepSolid, PlaneFrame};
+
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let aspect = w / h;
+
+        for (label, origin) in [
+            ("250m", [250_000.0_f64, 250_000.0, -250_000.0]),
+            ("750m", [500_000.0_f64, 900_000.0, -750_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+
+            // Two parallel work planes separated by exact 1 um at 250 m / 750 m
+            let plane_front = ResolvedRefPlane {
+                feature_id: Some(101),
+                base_plane: None,
+                name: "Front_1um".into(),
+                frame: PlaneFrame {
+                    origin: [ox + 5.0, oy + 5.0, oz + 10.001],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                },
+                visible: true,
+                color: [0.3, 0.6, 0.9],
+                is_standard: false,
+            };
+            let plane_back = ResolvedRefPlane {
+                feature_id: Some(102),
+                base_plane: None,
+                name: "Back_0um".into(),
+                frame: PlaneFrame {
+                    origin: [ox + 5.0, oy + 5.0, oz + 10.000],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                },
+                visible: true,
+                color: [0.3, 0.6, 0.9],
+                is_standard: false,
+            };
+            let planes = [plane_back, plane_front];
+
+            for (mode, yaw, pitch) in [
+                (ProjectionMode::Perspective, 0.0_f32, 0.0_f32),
+                (ProjectionMode::Orthographic, 0.0, 0.0),
+                (ProjectionMode::Perspective, 0.35, 0.25),
+            ] {
+                let mut cam = OrbitCamera::default();
+                cam.projection = mode;
+                cam.yaw = yaw;
+                cam.pitch = pitch;
+                cam.distance = 40.0;
+                cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+
+                let hits = pick_ref_planes_all(&planes, 12.0, &cam, 0.5, 0.5, w, h, true);
+                assert_eq!(
+                    hits.len(),
+                    2,
+                    "{label}/{mode:?}: both parallel planes must hit"
+                );
+                assert_eq!(
+                    hits[0].target,
+                    PlaneTarget::Feature(101),
+                    "{label}/{mode:?}: nearer +1 um plane must sort ahead of 0 um plane"
+                );
+                assert_eq!(hits[1].target, PlaneTarget::Feature(102));
+                assert!(
+                    hits[1].t_mm > hits[0].t_mm,
+                    "{label}/{mode:?}: strict f64 depth separation required"
+                );
+                let dz = hits[0].hit_point_mm_f64[2] - hits[1].hit_point_mm_f64[2];
+                assert!(
+                    (dz - 0.001).abs() < 1e-6,
+                    "{label}/{mode:?}: plane f64 hit Z delta expected 0.001 mm, got {dz:.9} mm"
+                );
+                if yaw == 0.0 && pitch == 0.0 {
+                    let dt = hits[1].t_mm - hits[0].t_mm;
+                    assert!(
+                        (dt - 0.001).abs() < 1e-6,
+                        "{label}/{mode:?}: plane t_mm delta expected 0.001 mm, got {dt:.9} mm"
+                    );
+                }
+            }
+
+            // Marquee (Window + Crossing) at 250 m / 750 m using floating-origin projection:
+            let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+            let step = BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("step");
+            let solid = base.fuse(&step).expect("fuse");
+            let mesh = solid.tessellate(0.05, 0.25);
+            let bvh = MeshBvh::build(&mesh, 1);
+
+            let mut cam = OrbitCamera::default();
+            cam.set_standard_view(StandardView::Front);
+            cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+            cam.distance = 35.0;
+
+            let (u_s, v_s) = cam
+                .project_world_f64_to_uv([ox + 2.5, oy + 5.0, oz + 10.001], aspect)
+                .expect("step uv");
+            let (u_b, v_b) = cam
+                .project_world_f64_to_uv([ox + 7.5, oy + 5.0, oz + 10.000], aspect)
+                .expect("base uv");
+            let step_fid = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                u_s,
+                v_s,
+                w,
+                h,
+                false,
+                SelectionFilter::FacesOnly,
+            )
+            .and_then(|p| p.face_id)
+            .expect("step face");
+            let base_fid = pick_mesh_bvh(
+                &mesh,
+                &bvh,
+                &cam,
+                u_b,
+                v_b,
+                w,
+                h,
+                false,
+                SelectionFilter::FacesOnly,
+            )
+            .and_then(|p| p.face_id)
+            .expect("base face");
+
+            // Window marquee tightly enclosing ONLY the left half (step face, X in [ox-0.2, ox+5.2])
+            let (u0, v0) = cam
+                .project_world_f64_to_uv([ox - 0.2, oy + 10.2, oz + 10.001], aspect)
+                .expect("tl");
+            let (u1, v1) = cam
+                .project_world_f64_to_uv([ox + 5.2, oy - 0.2, oz + 10.001], aspect)
+                .expect("br");
+            let bmin = Vec2::new((u0 * w).min(u1 * w), (v0 * h).min(v1 * h));
+            let bmax = Vec2::new((u0 * w).max(u1 * w), (v0 * h).max(v1 * h));
+            let (win_faces, win_edges) =
+                pick_marquee(&mesh, &cam, w, h, bmin, bmax, MarqueeMode::Window);
+            assert!(
+                win_faces.contains(&step_fid),
+                "{label}: Window marquee at large world offset must select enclosed step face {step_fid}, got {win_faces:?}"
+            );
+            assert!(
+                !win_faces.contains(&base_fid),
+                "{label}: Window marquee over step half must NOT select base face {base_fid}"
+            );
+            assert!(
+                !win_edges.is_empty(),
+                "{label}: Window marquee over step half must select enclosed step edges"
+            );
+
+            // Crossing marquee across a tiny patch strictly inside the base face (X in [ox+6.5, ox+8.5])
+            let (cu0, cv0) = cam
+                .project_world_f64_to_uv([ox + 6.5, oy + 6.5, oz + 10.0], aspect)
+                .expect("c tl");
+            let (cu1, cv1) = cam
+                .project_world_f64_to_uv([ox + 8.5, oy + 3.5, oz + 10.0], aspect)
+                .expect("c br");
+            let cbmin = Vec2::new((cu0 * w).min(cu1 * w), (cv0 * h).min(cv1 * h));
+            let cbmax = Vec2::new((cu0 * w).max(cu1 * w), (cv0 * h).max(cv1 * h));
+            let (cross_faces, _cross_edges) =
+                pick_marquee(&mesh, &cam, w, h, cbmin, cbmax, MarqueeMode::Crossing);
+            assert!(
+                !cross_faces.contains(&step_fid),
+                "{label}: Crossing marquee on right half must not select step face {step_fid}"
+            );
+
+            // Sketch-plane hover depth tie-break at 250 m / 750 m: border of plane at Z=oz+10.001
+            // in front of base face at Z=oz+10.000 wins cleanly without f32 ray drift.
+            let border_plane = ResolvedRefPlane {
+                feature_id: Some(201),
+                base_plane: None,
+                name: "BorderPlane".into(),
+                frame: PlaneFrame {
+                    origin: [ox + 5.0, oy + 5.0, oz + 10.001],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                },
+                visible: true,
+                color: [0.3, 0.6, 0.9],
+                is_standard: false,
+            };
+            // Plane half_size = 5.0 -> border starts at 0.78 * 5.0 = 3.9 mm from center (X = ox + 5 + 4.4 = ox + 9.4)
+            let (ubp, vbp) = cam
+                .project_world_f64_to_uv([ox + 9.4, oy + 5.0, oz + 10.001], aspect)
+                .expect("border uv");
+            let (hover, cnt) = pick_sketch_plane_target(
+                &mesh,
+                &bvh,
+                &[border_plane],
+                5.0,
+                &cam,
+                ubp,
+                vbp,
+                w,
+                h,
+                0,
+                false,
+            );
+            assert_eq!(cnt, 1);
+            assert_eq!(
+                hover,
+                Some(SketchPlaneHover::Plane(PlaneTarget::Feature(201))),
+                "{label}: plane border in front of solid must win via f64 depth tie-break"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_f32_mesh_fallback_picks_safely_and_reports_degraded_precision() {
+        use crate::app::HainbuchCadApp;
+        use hainbuch_kernel::BrepSolid;
+
+        let ox = 250_000.0_f64;
+        let oy = 250_000.0_f64;
+        let oz = -250_000.0_f64;
+        let base = BrepSolid::make_box([10.0, 10.0, 10.0], [ox, oy, oz]).expect("base");
+        let step = BrepSolid::make_box([5.0, 10.0, 0.001], [ox, oy, oz + 10.0]).expect("step");
+        let solid = base.fuse(&step).expect("fuse");
+        let mut legacy = solid.tessellate(0.05, 0.25);
+
+        // Strip all floating-origin & f64 metadata to simulate a legacy global-f32 deserialized mesh
+        legacy.origin_offset_mm = [0.0; 3];
+        legacy.local_positions.clear();
+        legacy.local_edge_positions.clear();
+        for f in &mut legacy.faces {
+            f.centroid_f64 = None;
+            f.axis_origin_f64 = None;
+            f.bbox_min_f64 = None;
+            f.bbox_max_f64 = None;
+        }
+        for e in &mut legacy.edges {
+            e.midpoint_f64 = None;
+            e.bbox_min_f64 = None;
+            e.bbox_max_f64 = None;
+        }
+
+        assert!(!legacy.has_floating_origin_local());
+        assert!(!legacy.has_floating_origin_local_edges());
+        let bvh = MeshBvh::build(&legacy, 1);
+        assert!(!bvh.uses_local_positions());
+
+        let w = 800.0_f32;
+        let h = 600.0_f32;
+        let aspect = w / h;
+        let mut cam = OrbitCamera::default();
+        cam.set_standard_view(StandardView::Front);
+        cam.set_target_f64([ox + 5.0, oy + 5.0, oz + 10.0]);
+        cam.distance = 35.0;
+
+        let (u_s, v_s) = cam
+            .project_world_f64_to_uv([ox + 2.5, oy + 5.0, oz + 10.001], aspect)
+            .expect("step uv");
+        let (u_b, v_b) = cam
+            .project_world_f64_to_uv([ox + 7.5, oy + 5.0, oz + 10.000], aspect)
+            .expect("base uv");
+
+        let p_s = pick_mesh_bvh(
+            &legacy,
+            &bvh,
+            &cam,
+            u_s,
+            v_s,
+            w,
+            h,
+            false,
+            SelectionFilter::FacesOnly,
+        )
+        .expect("legacy mesh face pick must still work without panic");
+        let p_b = pick_mesh_bvh(
+            &legacy,
+            &bvh,
+            &cam,
+            u_b,
+            v_b,
+            w,
+            h,
+            false,
+            SelectionFilter::FacesOnly,
+        )
+        .expect("legacy mesh base pick must still work without panic");
+
+        // MUST honestly report LegacyWorldF32 rather than pretending FloatingOriginF64!
+        assert_eq!(p_s.precision, PickPrecision::LegacyWorldF32);
+        assert_eq!(p_b.precision, PickPrecision::LegacyWorldF32);
+
+        // Demonstrate the real legacy f32 quantization: the 1 um Z step collapsed to 0.0 mm in legacy f32!
+        assert!(
+            (p_s.hit_point_mm_f64[2] - p_b.hit_point_mm_f64[2]).abs() < 1e-9,
+            "legacy f32 mesh collapses 1 um Z step at 250 m (proving LegacyWorldF32 provenance is essential)"
+        );
+
+        let mp_face = HainbuchCadApp::build_measure_pick(
+            &legacy,
+            p_s.face_id,
+            None,
+            p_s.hit_point_mm_f64,
+            p_s.precision,
+        )
+        .expect("legacy measure face pick");
+        assert_eq!(mp_face.precision, PickPrecision::LegacyWorldF32);
+
+        let first_eid = legacy.edges.first().expect("at least one edge").id;
+        let mp_edge = HainbuchCadApp::build_measure_pick(
+            &legacy,
+            None,
+            Some(first_eid),
+            p_s.hit_point_mm_f64,
+            PickPrecision::FloatingOriginF64,
+        )
+        .expect("legacy measure edge pick");
+        assert_eq!(
+            mp_edge.precision,
+            PickPrecision::LegacyWorldF32,
+            "edge without midpoint_f64 must honestly report LegacyWorldF32"
+        );
+
+        // Marquee on legacy mesh must also execute cleanly without panic
+        let (mf, _me) = pick_marquee(
+            &legacy,
+            &cam,
+            w,
+            h,
+            Vec2::ZERO,
+            Vec2::new(w, h),
+            MarqueeMode::Crossing,
+        );
+        assert!(!mf.is_empty());
     }
 }

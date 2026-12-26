@@ -79,11 +79,11 @@ pub fn format_detected_thread_banner(
 }
 
 /// Formats live 3D cursor world coordinates for the status bar in the active unit system.
-pub fn format_cursor_coords_unit(cursor_world_pos: Option<[f32; 3]>, unit: UnitSystem) -> String {
+pub fn format_cursor_coords_unit(cursor_world_pos: Option<[f64; 3]>, unit: UnitSystem) -> String {
     let suffix = unit.length_suffix();
     if let Some([x, y, z]) = cursor_world_pos {
         let f = unit.factor_from_mm();
-        let (xv, yv, zv) = (x as f64 * f, y as f64 * f, z as f64 * f);
+        let (xv, yv, zv) = (x * f, y * f, z * f);
         match unit {
             UnitSystem::Mm => format!("X: {xv:>6.1}  Y: {yv:>6.1}  Z: {zv:>6.1} {suffix}"),
             UnitSystem::Inch => format!("X: {xv:>6.3}  Y: {yv:>6.3}  Z: {zv:>6.3} {suffix}"),
@@ -95,7 +95,7 @@ pub fn format_cursor_coords_unit(cursor_world_pos: Option<[f32; 3]>, unit: UnitS
 
 /// Formats live 3D cursor world coordinates for the status bar in millimeters.
 #[cfg(test)]
-pub fn format_cursor_coords(cursor_world_pos: Option<[f32; 3]>) -> String {
+pub fn format_cursor_coords(cursor_world_pos: Option<[f64; 3]>) -> String {
     format_cursor_coords_unit(cursor_world_pos, UnitSystem::Mm)
 }
 
@@ -111,7 +111,7 @@ pub fn draw_status_bar(
     selection: &SelectionEngine,
     selected_plane: Option<PlaneTarget>,
     selected_plane_label: Option<&str>,
-    cursor_world_pos: Option<[f32; 3]>,
+    cursor_world_pos: Option<[f64; 3]>,
     bvh: &MeshBvh,
     status_toast: &str,
     gpu_backend_name: &str,

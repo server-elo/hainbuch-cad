@@ -23,9 +23,9 @@ pub use gizmos::{
 };
 pub use heads_up::{draw_heads_up_toolbar, HeadsUpAction, HeadsUpState};
 pub use picking::{
-    effective_viewport_planes, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,
-    pick_sketch_plane_target, plane_target_of, project_world_to_viewport, PlaneTarget,
-    SketchPlaneHover,
+    effective_viewport_planes, intersect_plane_frame_f64, pick_marquee, pick_mesh_bvh,
+    pick_ref_planes_all, pick_sketch_plane_target, plane_target_of, project_world_f64_to_viewport,
+    project_world_to_viewport, PickPrecision, PlaneTarget, SketchPlaneHover,
 };
 pub use pmi_overlay::{build_3d_pmi_anchors_with_hints, draw_3d_pmi_overlay};
 pub use renderer::{

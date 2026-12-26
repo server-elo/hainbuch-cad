@@ -36,6 +36,9 @@ mod ffi {
         axis_ox: f32,
         axis_oy: f32,
         axis_oz: f32,
+        axis_ox_f64: f64,
+        axis_oy_f64: f64,
+        axis_oz_f64: f64,
         surface_type: u8,
         bmin_x: f32,
         bmin_y: f32,
@@ -43,6 +46,12 @@ mod ffi {
         bmax_x: f32,
         bmax_y: f32,
         bmax_z: f32,
+        bmin_x_f64: f64,
+        bmin_y_f64: f64,
+        bmin_z_f64: f64,
+        bmax_x_f64: f64,
+        bmax_y_f64: f64,
+        bmax_z_f64: f64,
         adjacency_hash: u64,
     }
 
@@ -53,6 +62,9 @@ mod ffi {
         mx: f32,
         my: f32,
         mz: f32,
+        mx_f64: f64,
+        my_f64: f64,
+        mz_f64: f64,
         is_circular: bool,
         radius: f64,
         curve_type: u8,
@@ -65,6 +77,12 @@ mod ffi {
         bmax_x: f32,
         bmax_y: f32,
         bmax_z: f32,
+        bmin_x_f64: f64,
+        bmin_y_f64: f64,
+        bmin_z_f64: f64,
+        bmax_x_f64: f64,
+        bmax_y_f64: f64,
+        bmax_z_f64: f64,
         face_a: u32,
         face_b: u32,
     }
@@ -1650,17 +1668,33 @@ pub struct FaceInfo {
     pub has_closed_circular_edge: bool,
     #[serde(default)]
     pub axis_origin: [f32; 3],
+    /// Exact `f64` cylindrical/conical axis origin (mm) from OCCT, immune to `f32` quantization.
+    #[serde(default)]
+    pub axis_origin_f64: Option<[f64; 3]>,
     #[serde(default)]
     pub surface_type: SurfaceKind,
     #[serde(default)]
     pub bbox_min: [f32; 3],
     #[serde(default)]
     pub bbox_max: [f32; 3],
+    /// Exact `f64` world-space face bounding box minimum (mm) from OCCT `BRepBndLib`.
+    #[serde(default)]
+    pub bbox_min_f64: Option<[f64; 3]>,
+    /// Exact `f64` world-space face bounding box maximum (mm) from OCCT `BRepBndLib`.
+    #[serde(default)]
+    pub bbox_max_f64: Option<[f64; 3]>,
     #[serde(default)]
     pub adjacency_hash: u64,
 }
 
 impl FaceInfo {
+    /// Returns `true` when exact `f64` OCCT face centroid metadata is present and finite.
+    pub fn has_exact_centroid_f64(&self) -> bool {
+        self.centroid_f64
+            .map(|c| c.iter().all(|v| v.is_finite()))
+            .unwrap_or(false)
+    }
+
     /// Returns the exact `f64` world-space face centroid (mm) when available from OCCT,
     /// falling back to `f64::from(self.centroid)` for legacy deserialized or synthetic faces.
     pub fn centroid_world_f64(&self) -> [f64; 3] {
@@ -1673,6 +1707,49 @@ impl FaceInfo {
             f64::from(self.centroid[0]),
             f64::from(self.centroid[1]),
             f64::from(self.centroid[2]),
+        ]
+    }
+
+    /// Returns the exact `f64` world-space axis origin (mm) when available from OCCT,
+    /// falling back to `f64::from(self.axis_origin)` for legacy deserialized or synthetic faces.
+    pub fn axis_origin_world_f64(&self) -> [f64; 3] {
+        if let Some(a) = self.axis_origin_f64 {
+            if a.iter().all(|v| v.is_finite()) {
+                return a;
+            }
+        }
+        [
+            f64::from(self.axis_origin[0]),
+            f64::from(self.axis_origin[1]),
+            f64::from(self.axis_origin[2]),
+        ]
+    }
+
+    /// Returns the exact `f64` world-space face bbox minimum (mm) when available from OCCT.
+    pub fn bbox_min_world_f64(&self) -> [f64; 3] {
+        if let Some(b) = self.bbox_min_f64 {
+            if b.iter().all(|v| v.is_finite()) {
+                return b;
+            }
+        }
+        [
+            f64::from(self.bbox_min[0]),
+            f64::from(self.bbox_min[1]),
+            f64::from(self.bbox_min[2]),
+        ]
+    }
+
+    /// Returns the exact `f64` world-space face bbox maximum (mm) when available from OCCT.
+    pub fn bbox_max_world_f64(&self) -> [f64; 3] {
+        if let Some(b) = self.bbox_max_f64 {
+            if b.iter().all(|v| v.is_finite()) {
+                return b;
+            }
+        }
+        [
+            f64::from(self.bbox_max[0]),
+            f64::from(self.bbox_max[1]),
+            f64::from(self.bbox_max[2]),
         ]
     }
 }
@@ -1877,11 +1954,15 @@ pub fn reset_occt_mutex_profile() {
     ffi::reset_occt_mutex_profile();
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EdgeInfo {
     pub id: u32,
     pub length_mm: f64,
     pub midpoint: [f32; 3],
+    /// Exact `f64` world-space curve midpoint (mm) from OCCT `BRepAdaptor_Curve::D1`,
+    /// immune to `f32` quantization at large world coordinates (`250,000+ mm`).
+    #[serde(default)]
+    pub midpoint_f64: Option<[f64; 3]>,
     pub is_circular: bool,
     pub radius_mm: f64,
     #[serde(default)]
@@ -1892,12 +1973,70 @@ pub struct EdgeInfo {
     pub bbox_min: [f32; 3],
     #[serde(default)]
     pub bbox_max: [f32; 3],
+    /// Exact `f64` world-space edge bounding box minimum (mm) from OCCT `BRepBndLib`.
+    #[serde(default)]
+    pub bbox_min_f64: Option<[f64; 3]>,
+    /// Exact `f64` world-space edge bounding box maximum (mm) from OCCT `BRepBndLib`.
+    #[serde(default)]
+    pub bbox_max_f64: Option<[f64; 3]>,
     #[serde(default)]
     pub face_ids: Vec<u32>,
     #[serde(default)]
     pub adjacent_normals: Vec<[f32; 3]>,
     #[serde(default)]
     pub adjacent_surface_types: Vec<SurfaceKind>,
+}
+
+impl EdgeInfo {
+    /// Returns `true` when exact `f64` OCCT edge midpoint metadata is present and finite.
+    pub fn has_exact_midpoint_f64(&self) -> bool {
+        self.midpoint_f64
+            .map(|m| m.iter().all(|v| v.is_finite()))
+            .unwrap_or(false)
+    }
+
+    /// Returns the exact `f64` world-space edge midpoint (mm) when available from OCCT,
+    /// falling back to `f64::from(self.midpoint)` for legacy deserialized or synthetic edges.
+    pub fn midpoint_world_f64(&self) -> [f64; 3] {
+        if let Some(m) = self.midpoint_f64 {
+            if m.iter().all(|v| v.is_finite()) {
+                return m;
+            }
+        }
+        [
+            f64::from(self.midpoint[0]),
+            f64::from(self.midpoint[1]),
+            f64::from(self.midpoint[2]),
+        ]
+    }
+
+    /// Returns the exact `f64` world-space edge bbox minimum (mm) when available from OCCT.
+    pub fn bbox_min_world_f64(&self) -> [f64; 3] {
+        if let Some(b) = self.bbox_min_f64 {
+            if b.iter().all(|v| v.is_finite()) {
+                return b;
+            }
+        }
+        [
+            f64::from(self.bbox_min[0]),
+            f64::from(self.bbox_min[1]),
+            f64::from(self.bbox_min[2]),
+        ]
+    }
+
+    /// Returns the exact `f64` world-space edge bbox maximum (mm) when available from OCCT.
+    pub fn bbox_max_world_f64(&self) -> [f64; 3] {
+        if let Some(b) = self.bbox_max_f64 {
+            if b.iter().all(|v| v.is_finite()) {
+                return b;
+            }
+        }
+        [
+            f64::from(self.bbox_max[0]),
+            f64::from(self.bbox_max[1]),
+            f64::from(self.bbox_max[2]),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2000,6 +2139,22 @@ impl RenderMesh {
                 (f64::from(wp[1]) - anchor_mm[1]) as f32,
                 (f64::from(wp[2]) - anchor_mm[2]) as f32,
             ])
+        }
+    }
+
+    /// Reconstructs the `f64` world-space coordinate of edge polyline endpoint `idx` using
+    /// `origin_offset_mm + local_edge_positions[idx]` when available, falling back to `edge_positions[idx]`.
+    pub fn edge_world_position_f64(&self, idx: usize) -> Option<[f64; 3]> {
+        if self.has_floating_origin_local_edges() {
+            let lp = *self.local_edge_positions.get(idx)?;
+            Some([
+                self.origin_offset_mm[0] + f64::from(lp[0]),
+                self.origin_offset_mm[1] + f64::from(lp[1]),
+                self.origin_offset_mm[2] + f64::from(lp[2]),
+            ])
+        } else {
+            let wp = *self.edge_positions.get(idx)?;
+            Some([f64::from(wp[0]), f64::from(wp[1]), f64::from(wp[2])])
         }
     }
 
@@ -3299,9 +3454,12 @@ impl BrepSolid {
                 cyl_v_span_mm: f.cyl_v_span_mm,
                 has_closed_circular_edge: f.has_closed_circular_edge,
                 axis_origin: [f.axis_ox, f.axis_oy, f.axis_oz],
+                axis_origin_f64: Some([f.axis_ox_f64, f.axis_oy_f64, f.axis_oz_f64]),
                 surface_type: SurfaceKind::from_u8(f.surface_type),
                 bbox_min: [f.bmin_x, f.bmin_y, f.bmin_z],
                 bbox_max: [f.bmax_x, f.bmax_y, f.bmax_z],
+                bbox_min_f64: Some([f.bmin_x_f64, f.bmin_y_f64, f.bmin_z_f64]),
+                bbox_max_f64: Some([f.bmax_x_f64, f.bmax_y_f64, f.bmax_z_f64]),
                 adjacency_hash: f.adjacency_hash,
             })
             .collect();
@@ -3325,12 +3483,15 @@ impl BrepSolid {
                     id: e.id,
                     length_mm: e.length,
                     midpoint: [e.mx, e.my, e.mz],
+                    midpoint_f64: Some([e.mx_f64, e.my_f64, e.mz_f64]),
                     is_circular: e.is_circular,
                     radius_mm: e.radius,
                     curve_type: CurveKind::from_u8(e.curve_type),
                     tangent: [e.tx, e.ty, e.tz],
                     bbox_min: [e.bmin_x, e.bmin_y, e.bmin_z],
                     bbox_max: [e.bmax_x, e.bmax_y, e.bmax_z],
+                    bbox_min_f64: Some([e.bmin_x_f64, e.bmin_y_f64, e.bmin_z_f64]),
+                    bbox_max_f64: Some([e.bmax_x_f64, e.bmax_y_f64, e.bmax_z_f64]),
                     face_ids,
                     adjacent_normals,
                     adjacent_surface_types,

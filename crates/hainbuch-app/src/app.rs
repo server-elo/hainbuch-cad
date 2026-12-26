@@ -27,13 +27,14 @@ use crate::ui::{CenterMode, LeftManagerTab, PanelVisibility, RibbonTab, Viewport
 use crate::viewport::{
     build_cosmetic_thread_rings, build_selection_breadcrumbs, draw_drag_gizmo,
     draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs, draw_triad_gizmo,
-    draw_view_cube, draw_viewport_error_callout, effective_viewport_planes, pick_marquee,
-    pick_mesh_bvh, pick_ref_planes_all, pick_sketch_plane_target, plane_target_of,
+    draw_view_cube, draw_viewport_error_callout, effective_viewport_planes,
+    intersect_plane_frame_f64, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,
+    pick_sketch_plane_target, plane_target_of, project_world_f64_to_viewport,
     project_world_to_viewport, resolve_pbr_params, BreadcrumbAction, CadGpuResources,
     CadViewportCallback, DisplayMode, DragGizmoSpec, GestureCommand, HeadsUpAction, HeadsUpState,
-    MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera, PlaneRenderItem, PlaneTarget,
-    SectionViewManager, SelectionEngine, SelectionFilter, SketchPlaneHover, StandardView,
-    TriadGizmoSpec, ViewportErrorCallout, VisualDiffState,
+    MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera, PickPrecision, PlaneRenderItem,
+    PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter, SketchPlaneHover,
+    StandardView, TriadGizmoSpec, ViewportErrorCallout, VisualDiffState,
 };
 use crate::workspaces::assembly::AssemblyUiAction;
 use crate::workspaces::calculix_lab::CalculixLabAction;
@@ -76,7 +77,7 @@ pub struct HainbuchCadApp {
     ribbon_tab: RibbonTab,
     center_mode: CenterMode,
     panels: PanelVisibility,
-    cursor_world_pos: Option<[f32; 3]>,
+    cursor_world_pos: Option<[f64; 3]>,
     active_sketch_id: Option<FeatureId>,
     active_sketch_is_new: bool,
     tool: ViewportTool,
@@ -1248,11 +1249,7 @@ impl HainbuchCadApp {
         let u = up_ref.cross(n).normalize_or_zero();
         let v = n.cross(u).normalize_or_zero();
         Some(hainbuch_kernel::PlaneFrame {
-            origin: [
-                f.centroid[0] as f64,
-                f.centroid[1] as f64,
-                f.centroid[2] as f64,
-            ],
+            origin: f.centroid_world_f64(),
             u_axis: u.to_array(),
             v_axis: v.to_array(),
             normal: n.to_array(),
@@ -1435,14 +1432,14 @@ impl HainbuchCadApp {
     fn focus_pivot_on_selection(&mut self, mesh: &hainbuch_kernel::RenderMesh) {
         if let Some(eid) = self.selection.selected_edges.last().copied() {
             if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
-                self.camera.focus_point(Vec3::from_array(e.midpoint));
+                self.camera.focus_point_f64(e.midpoint_world_f64());
                 self.status_toast = format!("Drehpunkt auf Kante #{eid} gesetzt");
                 return;
             }
         }
         if let Some(fid) = self.selection.selected_faces.last().copied() {
             if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
-                self.camera.focus_point(Vec3::from_array(f.centroid));
+                self.camera.focus_point_f64(f.centroid_world_f64());
                 self.status_toast = format!("Drehpunkt auf Flaeche #{fid} gesetzt");
                 return;
             }
@@ -1452,11 +1449,7 @@ impl HainbuchCadApp {
                 PlaneTarget::Standard(bp) => p.base_plane == Some(bp),
                 PlaneTarget::Feature(fid) => p.feature_id == Some(fid),
             }) {
-                self.camera.focus_point(Vec3::new(
-                    rp.frame.origin[0] as f32,
-                    rp.frame.origin[1] as f32,
-                    rp.frame.origin[2] as f32,
-                ));
+                self.camera.focus_point_f64(rp.frame.origin);
                 self.status_toast = format!("Drehpunkt auf '{}' gesetzt", rp.name);
                 return;
             }
@@ -3140,25 +3133,55 @@ impl HainbuchCadApp {
         }
     }
 
-    fn cursor_ray_world_fallback(&self, u: f32, v: f32, aspect: f32) -> [f32; 3] {
-        let (ro, rd) = self.camera.screen_ray(u, v, aspect);
+    fn cursor_ray_world_fallback(&self, u: f32, v: f32, aspect: f32) -> [f64; 3] {
+        let Some((origin_shift, ro_rel, rd)) = self.camera.screen_ray_rel_f64(u, v, aspect) else {
+            return self.camera.target_f64();
+        };
         // Prefer ground plane Y = 0 when ray is not nearly parallel to it
-        if rd.y.abs() > 0.08 {
-            let t = -ro.y / rd.y;
-            if t > 0.0 && t < 20_000.0 {
-                return (ro + rd * t).to_array();
+        let ro_y_world = origin_shift[1] + ro_rel[1];
+        if rd[1].abs() > 0.08 {
+            let t = -ro_y_world / rd[1];
+            if t.is_finite() && t > 0.0 && t < 20_000.0 {
+                return [
+                    origin_shift[0] + ro_rel[0] + rd[0] * t,
+                    origin_shift[1] + ro_rel[1] + rd[1] * t,
+                    origin_shift[2] + ro_rel[2] + rd[2] * t,
+                ];
             }
         }
-        // Fallback: view-facing plane through camera target
-        let view_dir = (self.camera.eye() - self.camera.target).normalize_or_zero();
-        let denom = rd.dot(view_dir);
-        if denom.abs() > 1e-4 {
-            let t = (self.camera.target - ro).dot(view_dir) / denom;
-            if t > 0.0 {
-                return (ro + rd * t).to_array();
+        // Fallback: view-facing plane through exact f64 camera target
+        let target_f64 = self.camera.target_f64();
+        let target_rel = [
+            target_f64[0] - origin_shift[0],
+            target_f64[1] - origin_shift[1],
+            target_f64[2] - origin_shift[2],
+        ];
+        let fo = self.camera.floating_origin_frame(aspect);
+        let vx = f64::from(fo.eye_rel.x) - target_rel[0];
+        let vy = f64::from(fo.eye_rel.y) - target_rel[1];
+        let vz = f64::from(fo.eye_rel.z) - target_rel[2];
+        let vlen = (vx * vx + vy * vy + vz * vz).sqrt();
+        if vlen > 1e-9 {
+            let view_dir = [vx / vlen, vy / vlen, vz / vlen];
+            let denom = rd[0] * view_dir[0] + rd[1] * view_dir[1] + rd[2] * view_dir[2];
+            if denom.abs() > 1e-4 {
+                let diff = [
+                    target_rel[0] - ro_rel[0],
+                    target_rel[1] - ro_rel[1],
+                    target_rel[2] - ro_rel[2],
+                ];
+                let t =
+                    (diff[0] * view_dir[0] + diff[1] * view_dir[1] + diff[2] * view_dir[2]) / denom;
+                if t.is_finite() && t > 0.0 {
+                    return [
+                        origin_shift[0] + ro_rel[0] + rd[0] * t,
+                        origin_shift[1] + ro_rel[1] + rd[1] * t,
+                        origin_shift[2] + ro_rel[2] + rd[2] * t,
+                    ];
+                }
             }
         }
-        self.camera.target.to_array()
+        target_f64
     }
 
     fn draw_viewport(&mut self, ctx: &egui::Context) {
@@ -3516,7 +3539,7 @@ impl HainbuchCadApp {
                                         cmd.hole_hover_world = None;
                                     }
                                     if let Some(hit) = mesh_hit {
-                                        self.cursor_world_pos = Some(hit.hit_point.to_array());
+                                        self.cursor_world_pos = Some(hit.hit_point_mm_f64);
                                         if let Some(dfid) = hit.face_id {
                                             if cap_faces.contains(&dfid)
                                                 || self.section.is_cap_face(dfid)
@@ -3545,7 +3568,7 @@ impl HainbuchCadApp {
                                                     &display_mesh,
                                                     &self.ctrl.mesh,
                                                     dfid,
-                                                    Some(hit.hit_point.to_array()),
+                                                    Some(hit.hit_point_mm_f64),
                                                 )
                                                 .and_then(|bfid| {
                                                     self.ctrl
@@ -3676,59 +3699,38 @@ impl HainbuchCadApp {
                                                 &display_mesh,
                                                 &self.ctrl.mesh,
                                                 dfid,
-                                                Some(h.hit_point.to_array()),
+                                                Some(h.hit_point_mm_f64),
                                             )
                                         })
                                     });
-                                    let hit_world: Option<[f32; 3]> =
+                                    let hit_world: Option<[f64; 3]> =
                                         if let Some(hit) = mesh_hit {
                                             if mapped_hit_fid == Some(face_id) {
-                                                Some(hit.hit_point.to_array())
+                                                Some(hit.hit_point_mm_f64)
                                             } else {
                                                 frame_opt.and_then(|fr| {
-                                                    let (ro, rd) = self
-                                                        .camera
-                                                        .screen_ray(u, v, aspect_hover);
-                                                    let n = Vec3::new(
-                                                        fr.normal[0] as f32,
-                                                        fr.normal[1] as f32,
-                                                        fr.normal[2] as f32,
-                                                    );
-                                                    let o = Vec3::new(
-                                                        fr.origin[0] as f32,
-                                                        fr.origin[1] as f32,
-                                                        fr.origin[2] as f32,
-                                                    );
-                                                    let denom = rd.dot(n);
-                                                    if denom.abs() > 1e-5 {
-                                                        let t = (o - ro).dot(n) / denom;
-                                                        (t > 0.0).then_some((ro + rd * t).to_array())
-                                                    } else {
-                                                        None
-                                                    }
+                                                    intersect_plane_frame_f64(
+                                                        &fr,
+                                                        &self.camera,
+                                                        u,
+                                                        v,
+                                                        aspect_hover,
+                                                        1e-5,
+                                                    )
+                                                    .map(|(_, pt_f64, _)| pt_f64)
                                                 })
                                             }
                                         } else {
                                             frame_opt.and_then(|fr| {
-                                                let (ro, rd) =
-                                                    self.camera.screen_ray(u, v, aspect_hover);
-                                                let n = Vec3::new(
-                                                    fr.normal[0] as f32,
-                                                    fr.normal[1] as f32,
-                                                    fr.normal[2] as f32,
-                                                );
-                                                let o = Vec3::new(
-                                                    fr.origin[0] as f32,
-                                                    fr.origin[1] as f32,
-                                                    fr.origin[2] as f32,
-                                                );
-                                                let denom = rd.dot(n);
-                                                if denom.abs() > 1e-5 {
-                                                    let t = (o - ro).dot(n) / denom;
-                                                    (t > 0.0).then_some((ro + rd * t).to_array())
-                                                } else {
-                                                    None
-                                                }
+                                                intersect_plane_frame_f64(
+                                                    &fr,
+                                                    &self.camera,
+                                                    u,
+                                                    v,
+                                                    aspect_hover,
+                                                    1e-5,
+                                                )
+                                                .map(|(_, pt_f64, _)| pt_f64)
                                             })
                                         };
 
@@ -3744,18 +3746,15 @@ impl HainbuchCadApp {
                                             .and_then(|c| c.project_hole_point_local(wpt, alt_mod));
                                         let snapped_world = match (frame_opt, snapped_local) {
                                             (Some(fr), Some((su, sv))) => [
-                                                (fr.origin[0]
+                                                fr.origin[0]
                                                     + su * fr.u_axis[0]
-                                                    + sv * fr.v_axis[0])
-                                                    as f32,
-                                                (fr.origin[1]
+                                                    + sv * fr.v_axis[0],
+                                                fr.origin[1]
                                                     + su * fr.u_axis[1]
-                                                    + sv * fr.v_axis[1])
-                                                    as f32,
-                                                (fr.origin[2]
+                                                    + sv * fr.v_axis[1],
+                                                fr.origin[2]
                                                     + su * fr.u_axis[2]
-                                                    + sv * fr.v_axis[2])
-                                                    as f32,
+                                                    + sv * fr.v_axis[2],
                                             ],
                                             _ => wpt,
                                         };
@@ -3867,18 +3866,14 @@ impl HainbuchCadApp {
                                 match (mesh_hit, plane_hit) {
                                     (None, Some(_)) => true,
                                     (Some(mh), Some(ph)) => {
-                                        let (ray_o, ray_d) =
-                                            self.camera.screen_ray(u, v, aspect_hover);
-                                        let mesh_t = (mh.hit_point - ray_o).dot(ray_d);
-                                        ph.on_border && ph.t <= mesh_t + 0.25
+                                        ph.on_border && ph.t_mm <= mh.hit_t_mm + 0.25
                                     }
                                     _ => false,
                                 }
                             };
 
                             if let Some(mut ph) = plane_hit.filter(|_| plane_wins) {
-                                let (ro, rd) = self.camera.screen_ray(u, v, aspect_hover);
-                                self.cursor_world_pos = Some((ro + rd * ph.t).to_array());
+                                self.cursor_world_pos = Some(ph.hit_point_mm_f64);
                                 self.selection.hover_face = 0;
                                 self.selection.hover_edge = 0;
                                 self.hover_plane = Some(ph.target);
@@ -3921,15 +3916,15 @@ impl HainbuchCadApp {
                                     }
                                 }
                             } else if let Some(hit) = mesh_hit {
-                                let hp = hit.hit_point.to_array();
-                                self.cursor_world_pos = Some(hp);
+                                let hp_f64 = hit.hit_point_mm_f64;
+                                self.cursor_world_pos = Some(hp_f64);
                                 self.hover_plane = None;
                                 let mapped_face = hit.face_id.and_then(|dfid| {
                                     self.section.map_picked_face(
                                         &display_mesh,
                                         &self.ctrl.mesh,
                                         dfid,
-                                        Some(hp),
+                                        Some(hp_f64),
                                     )
                                 });
                                 let mapped_edge = hit.edge_id.and_then(|deid| {
@@ -3937,7 +3932,7 @@ impl HainbuchCadApp {
                                         &display_mesh,
                                         &self.ctrl.mesh,
                                         deid,
-                                        Some(hp),
+                                        Some(hp_f64),
                                     )
                                 });
                                 self.selection.hover_face = mapped_face.unwrap_or(0);
@@ -3966,7 +3961,8 @@ impl HainbuchCadApp {
                                                 &base_mesh,
                                                 mapped_face,
                                                 mapped_edge,
-                                                hit.hit_point,
+                                                hp_f64,
+                                                hit.precision,
                                             );
                                         }
                                     }
@@ -4852,10 +4848,10 @@ impl HainbuchCadApp {
                         DragGizmoSpec {
                             base_world: plane_base,
                             axis_world: u_vec,
-                            value_mm: self.section.plane1.offset_mm as f64,
+                            value_mm: self.section.plane1.offset_mm,
                             label: format!(
                                 "Schnitt: {}",
-                                gizmo_unit.format_length(self.section.plane1.offset_mm as f64)
+                                gizmo_unit.format_length(self.section.plane1.offset_mm)
                             ),
                             color: HAINBUCH_RED,
                         },
@@ -4922,8 +4918,8 @@ impl HainbuchCadApp {
                             }
                             2 => {
                                 self.section.plane1.offset_mm =
-                                    (self.section.plane1.offset_mm + delta_mm as f32)
-                                        .clamp(-500.0, 500.0);
+                                    clean_val(self.section.plane1.offset_mm + delta_mm)
+                                        .clamp(-1_000_000.0, 1_000_000.0);
                             }
                             3 => {
                                 if let Some(ref mut cmd) = self.pending_cmd {
@@ -5540,8 +5536,11 @@ impl HainbuchCadApp {
                             HolePickStage::PlacePoint { .. } | HolePickStage::PointPlaced { .. }
                         ) {
                             let vp_painter = ui.painter_at(rect);
+                            let fo_hole = self
+                                .camera
+                                .floating_origin_frame(rect.width() / rect.height().max(1.0));
                             let draw_hole_target =
-                                |center_w: [f32; 3], col: Color32, draw_outer: bool| {
+                                |center_w: [f64; 3], col: Color32, draw_outer: bool| {
                                     let draw_ring = |radius_mm: f64, width: f32| {
                                         if radius_mm <= 0.1 {
                                             return;
@@ -5553,19 +5552,19 @@ impl HainbuchCadApp {
                                                 (i as f64 / segs as f64) * std::f64::consts::TAU;
                                             let ca = ang.cos() * radius_mm;
                                             let sa = ang.sin() * radius_mm;
-                                            let wpt = Vec3::new(
+                                            let wpt = [
                                                 center_w[0]
-                                                    + (ca * fr.u_axis[0] + sa * fr.v_axis[0])
-                                                        as f32,
+                                                    + ca * fr.u_axis[0]
+                                                    + sa * fr.v_axis[0],
                                                 center_w[1]
-                                                    + (ca * fr.u_axis[1] + sa * fr.v_axis[1])
-                                                        as f32,
+                                                    + ca * fr.u_axis[1]
+                                                    + sa * fr.v_axis[1],
                                                 center_w[2]
-                                                    + (ca * fr.u_axis[2] + sa * fr.v_axis[2])
-                                                        as f32,
-                                            );
-                                            if let Some(px) = project_world_to_viewport(
-                                                view_proj,
+                                                    + ca * fr.u_axis[2]
+                                                    + sa * fr.v_axis[2],
+                                            ];
+                                            if let Some(px) = project_world_f64_to_viewport(
+                                                &fo_hole,
                                                 wpt,
                                                 rect.width(),
                                                 rect.height(),
@@ -5590,25 +5589,25 @@ impl HainbuchCadApp {
                                     // 3D crosshair aligned with hole plane U/V axes
                                     let arm = (outer_d * 0.65).max(6.0);
                                     for axis in [fr.u_axis, fr.v_axis] {
-                                        let a = Vec3::new(
-                                            center_w[0] - (arm * axis[0]) as f32,
-                                            center_w[1] - (arm * axis[1]) as f32,
-                                            center_w[2] - (arm * axis[2]) as f32,
-                                        );
-                                        let b = Vec3::new(
-                                            center_w[0] + (arm * axis[0]) as f32,
-                                            center_w[1] + (arm * axis[1]) as f32,
-                                            center_w[2] + (arm * axis[2]) as f32,
-                                        );
+                                        let a = [
+                                            center_w[0] - arm * axis[0],
+                                            center_w[1] - arm * axis[1],
+                                            center_w[2] - arm * axis[2],
+                                        ];
+                                        let b = [
+                                            center_w[0] + arm * axis[0],
+                                            center_w[1] + arm * axis[1],
+                                            center_w[2] + arm * axis[2],
+                                        ];
                                         if let (Some(pa), Some(pb)) = (
-                                            project_world_to_viewport(
-                                                view_proj,
+                                            project_world_f64_to_viewport(
+                                                &fo_hole,
                                                 a,
                                                 rect.width(),
                                                 rect.height(),
                                             ),
-                                            project_world_to_viewport(
-                                                view_proj,
+                                            project_world_f64_to_viewport(
+                                                &fo_hole,
                                                 b,
                                                 rect.width(),
                                                 rect.height(),
@@ -5623,9 +5622,9 @@ impl HainbuchCadApp {
                                             );
                                         }
                                     }
-                                    if let Some(pc) = project_world_to_viewport(
-                                        view_proj,
-                                        Vec3::from_array(center_w),
+                                    if let Some(pc) = project_world_f64_to_viewport(
+                                        &fo_hole,
+                                        center_w,
                                         rect.width(),
                                         rect.height(),
                                     ) {
@@ -6397,17 +6396,14 @@ impl HainbuchCadApp {
             });
     }
 
-    fn record_measure_pick(
-        &mut self,
+    pub(crate) fn build_measure_pick(
         mesh: &hainbuch_kernel::RenderMesh,
         face_id: Option<u32>,
         edge_id: Option<u32>,
-        pt: Vec3,
-    ) {
+        pt_mm_f64: [f64; 3],
+        precision: PickPrecision,
+    ) -> Option<MeasurePick> {
         let unit = crate::ui::i18n::active_unit_system();
-        if self.measure_picks.len() >= 2 {
-            self.measure_picks.clear();
-        }
         if let Some(eid) = edge_id {
             if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
                 let extra = if e.is_circular {
@@ -6420,12 +6416,17 @@ impl HainbuchCadApp {
                 } else {
                     format!("Laenge {}", unit.format_length(e.length_mm))
                 };
-                self.measure_picks.push(MeasurePick {
+                let edge_prec = if e.has_exact_midpoint_f64() {
+                    PickPrecision::FloatingOriginF64
+                } else {
+                    PickPrecision::LegacyWorldF32
+                };
+                return Some(MeasurePick {
                     label: format!("Kante #{eid}"),
-                    point: Vec3::from_array(e.midpoint),
+                    point_mm_f64: e.midpoint_world_f64(),
+                    precision: edge_prec,
                     extra,
                 });
-                return;
             }
         }
         if let Some(fid) = face_id {
@@ -6441,12 +6442,30 @@ impl HainbuchCadApp {
                 } else {
                     format!("B-Rep Flaeche - {}", unit.format_area_mm2(f.area_mm2))
                 };
-                self.measure_picks.push(MeasurePick {
+                return Some(MeasurePick {
                     label: format!("Flaeche #{fid}"),
-                    point: pt,
+                    point_mm_f64: pt_mm_f64,
+                    precision,
                     extra,
                 });
             }
+        }
+        None
+    }
+
+    fn record_measure_pick(
+        &mut self,
+        mesh: &hainbuch_kernel::RenderMesh,
+        face_id: Option<u32>,
+        edge_id: Option<u32>,
+        pt_mm_f64: [f64; 3],
+        precision: PickPrecision,
+    ) {
+        if self.measure_picks.len() >= 2 {
+            self.measure_picks.clear();
+        }
+        if let Some(pick) = Self::build_measure_pick(mesh, face_id, edge_id, pt_mm_f64, precision) {
+            self.measure_picks.push(pick);
         }
     }
 

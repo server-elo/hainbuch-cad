@@ -1293,10 +1293,7 @@ fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
     });
     if section.plane1.enabled {
         ui.horizontal(|ui| {
-            let mut off = section.plane1.offset_mm as f64;
-            if crate::ui::i18n::drag_length_mm(ui, &mut off, 0.5, -120.0..=120.0).changed() {
-                section.plane1.offset_mm = off as f32;
-            }
+            crate::ui::i18n::drag_length_mm(ui, &mut section.plane1.offset_mm, 0.5, -120.0..=120.0);
             ui.checkbox(&mut section.plane1.flip, t("Umkehren", "Flip"));
         });
     }
@@ -1309,10 +1306,7 @@ fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
     });
     if section.plane2.enabled {
         ui.horizontal(|ui| {
-            let mut off = section.plane2.offset_mm as f64;
-            if crate::ui::i18n::drag_length_mm(ui, &mut off, 0.5, -120.0..=120.0).changed() {
-                section.plane2.offset_mm = off as f32;
-            }
+            crate::ui::i18n::drag_length_mm(ui, &mut section.plane2.offset_mm, 0.5, -120.0..=120.0);
             ui.checkbox(&mut section.plane2.flip, t("Umkehren", "Flip"));
         });
     }
@@ -4774,10 +4768,10 @@ pub fn map_selection_to_pre_fid(
         ));
     }
 
-    let dist3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
-        let dx = (a[0] - b[0]) as f64;
-        let dy = (a[1] - b[1]) as f64;
-        let dz = (a[2] - b[2]) as f64;
+    let dist3_f64 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
         (dx * dx + dy * dy + dz * dz).sqrt()
     };
     let dot3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
@@ -4819,8 +4813,8 @@ pub fn map_selection_to_pre_fid(
                     if cf.is_cylindrical && ndot.abs() < 0.90 {
                         continue;
                     }
-                    let score =
-                        dist3(pf.centroid, cf.centroid) + 0.5 * (pf.radius_mm - cf.radius_mm).abs();
+                    let score = dist3_f64(pf.centroid_world_f64(), cf.centroid_world_f64())
+                        + 0.5 * (pf.radius_mm - cf.radius_mm).abs();
                     if best.map(|b| score < b.0).unwrap_or(true) {
                         if let Some((prev_s, _)) = best {
                             second_best = second_best.min(prev_s);
@@ -4872,7 +4866,7 @@ pub fn map_selection_to_pre_fid(
                     if pe.curve_type != ce.curve_type && pe.is_circular != ce.is_circular {
                         continue;
                     }
-                    let score = dist3(pe.midpoint, ce.midpoint)
+                    let score = dist3_f64(pe.midpoint_world_f64(), ce.midpoint_world_f64())
                         + 0.2 * (pe.length_mm - ce.length_mm).abs()
                         + 0.5 * (pe.radius_mm - ce.radius_mm).abs();
                     if best.map(|b| score < b.0).unwrap_or(true) {
@@ -4921,10 +4915,10 @@ pub fn rebind_feature_topo_refs_pre_fid(
     pre_doc.rollback_count = Some(idx_of_fid);
     let pre_out = pre_doc.rebuild(0.18);
 
-    let dist3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
-        let dx = (a[0] - b[0]) as f64;
-        let dy = (a[1] - b[1]) as f64;
-        let dz = (a[2] - b[2]) as f64;
+    let dist3_f64 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
         (dx * dx + dy * dy + dz * dz).sqrt()
     };
     let dot3 = |a: [f32; 3], b: [f32; 3]| -> f64 {
@@ -4964,8 +4958,8 @@ pub fn rebind_feature_topo_refs_pre_fid(
                     if cf.is_cylindrical && ndot.abs() < 0.90 {
                         continue;
                     }
-                    let score =
-                        dist3(pf.centroid, cf.centroid) + 0.5 * (pf.radius_mm - cf.radius_mm).abs();
+                    let score = dist3_f64(pf.centroid_world_f64(), cf.centroid_world_f64())
+                        + 0.5 * (pf.radius_mm - cf.radius_mm).abs();
                     if best.map(|b| score < b.0).unwrap_or(true) {
                         best = Some((score, pf.id));
                     }
@@ -5003,7 +4997,7 @@ pub fn rebind_feature_topo_refs_pre_fid(
                     if pe.curve_type != ce.curve_type && pe.is_circular != ce.is_circular {
                         continue;
                     }
-                    let score = dist3(pe.midpoint, ce.midpoint)
+                    let score = dist3_f64(pe.midpoint_world_f64(), ce.midpoint_world_f64())
                         + 0.2 * (pe.length_mm - ce.length_mm).abs()
                         + 0.5 * (pe.radius_mm - ce.radius_mm).abs();
                     if best.map(|b| score < b.0).unwrap_or(true) {
