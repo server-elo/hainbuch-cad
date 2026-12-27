@@ -23,24 +23,109 @@ use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-/// Hard upper bound on previously-cancelled in-flight background worker threads kept alive
-/// simultaneously before a new submission joins the oldest cancelled handle for backpressure.
+/// Hard upper bound on simultaneously live background worker threads.
+/// When all slots are occupied by uncooperative cancelled jobs, a new submission is placed into
+/// the single latest-wins pending slot and dispatched automatically as soon as an in-flight
+/// worker finishes — never blocking the UI thread on `JoinHandle::join()` and never spawning
+/// unbounded OS threads.
 const MAX_IN_FLIGHT_CANCELLED_HANDLES: usize = 4;
 
-struct WorkerThreadGuard(Arc<AtomicUsize>);
-impl WorkerThreadGuard {
-    fn enter(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(counter))
+type JobClosure = Box<dyn FnOnce(&JobContext) -> Option<BackgroundResult> + Send + 'static>;
+
+struct QueuedJob {
+    job_gen: u64,
+    label: String,
+    job_ctx: JobContext,
+    tx: Sender<(u64, BackgroundResult)>,
+    work: JobClosure,
+}
+
+struct WorkerPoolInner {
+    active_slots: usize,
+    pending: Option<QueuedJob>,
+    shutting_down: bool,
+}
+
+fn lock_pool(mutex: &Mutex<WorkerPoolInner>) -> MutexGuard<'_, WorkerPoolInner> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
-impl Drop for WorkerThreadGuard {
+
+/// RAII guard for a reserved worker slot.
+/// Entered synchronously BEFORE `std::thread::Builder::spawn` so `active_thread_count()` is
+/// immediately `>= 1` and live OS threads stay strictly `<= MAX_IN_FLIGHT_CANCELLED_HANDLES`.
+/// Released atomically under `pool` mutex once no pending job remains (or on spawn error / panic).
+struct WorkerSlotGuard {
+    pool: Arc<Mutex<WorkerPoolInner>>,
+    pool_cvar: Arc<Condvar>,
+    live_threads: Arc<AtomicUsize>,
+    disarmed: bool,
+}
+
+impl WorkerSlotGuard {
+    fn new(
+        pool: Arc<Mutex<WorkerPoolInner>>,
+        pool_cvar: Arc<Condvar>,
+        live_threads: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            pool,
+            pool_cvar,
+            live_threads,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerSlotGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.disarmed {
+            return;
+        }
+        let mut inner = lock_pool(&self.pool);
+        self.live_threads.fetch_sub(1, Ordering::AcqRel);
+        inner.active_slots = inner.active_slots.saturating_sub(1);
+        self.pool_cvar.notify_all();
+    }
+}
+
+fn run_single_job(job: QueuedJob, gen_arc: &Arc<AtomicU64>) {
+    let QueuedJob {
+        job_gen,
+        label,
+        job_ctx,
+        tx,
+        work,
+    } = job;
+    let outcome = {
+        let _occt_cancel_guard =
+            hainbuch_kernel::ScopedOcctCancelGuard::bind(job_ctx.cancellation.kernel_flag());
+        if job_ctx.is_cancelled() || gen_arc.load(Ordering::Acquire) != job_gen {
+            drop(work);
+            return;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&job_ctx)))
+    };
+    if job_ctx.is_cancelled() || gen_arc.load(Ordering::Acquire) != job_gen {
+        return;
+    }
+    match outcome {
+        Ok(Some(res)) => {
+            let _ = tx.send((job_gen, res));
+        }
+        Ok(None) | Err(_) => {
+            let _ = tx.send((job_gen, BackgroundResult::WorkerAborted { label }));
+        }
     }
 }
 
@@ -121,6 +206,8 @@ pub struct BackgroundWorker {
     gen_counter: Arc<AtomicU64>,
     active_job: Option<JobContext>,
     live_threads: Arc<AtomicUsize>,
+    pool: Arc<Mutex<WorkerPoolInner>>,
+    pool_cvar: Arc<Condvar>,
     rx: Option<Receiver<(u64, BackgroundResult)>>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -133,6 +220,12 @@ impl Default for BackgroundWorker {
             gen_counter: Arc::new(AtomicU64::new(0)),
             active_job: None,
             live_threads: Arc::new(AtomicUsize::new(0)),
+            pool: Arc::new(Mutex::new(WorkerPoolInner {
+                active_slots: 0,
+                pending: None,
+                shutting_down: false,
+            })),
+            pool_cvar: Arc::new(Condvar::new()),
             rx: None,
             handles: Vec::new(),
         }
@@ -142,8 +235,26 @@ impl Default for BackgroundWorker {
 impl Drop for BackgroundWorker {
     fn drop(&mut self) {
         self.cancel_current();
+        let dropped_pending = {
+            let mut inner = lock_pool(&self.pool);
+            inner.shutting_down = true;
+            inner.pending.take()
+        };
+        if let Some(pending) = dropped_pending {
+            pending.job_ctx.cancel();
+            drop(pending);
+        }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
+        }
+        // Guarantee every slot (including any finished handle detached by non-blocking reap)
+        // has fully decremented `live_threads` and exited before Drop completes.
+        let mut inner = lock_pool(&self.pool);
+        while inner.active_slots > 0 {
+            inner = match self.pool_cvar.wait(inner) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
     }
 }
@@ -170,28 +281,13 @@ impl BackgroundWorker {
         self.live_threads.load(Ordering::Acquire)
     }
 
+    /// Non-blocking cleanup of already-exited `JoinHandle`s.
+    /// NEVER calls `.join()` on the UI thread; live handles stay tracked for `Drop`.
     fn reap_finished_handles(&mut self) {
-        let mut pending = Vec::with_capacity(self.handles.len());
-        for handle in self.handles.drain(..) {
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                pending.push(handle);
-            }
-        }
-        self.handles = pending;
+        self.handles.retain(|handle| !handle.is_finished());
     }
 
-    fn reap_and_bound_handles(&mut self) {
-        self.reap_finished_handles();
-        while self.handles.len() >= MAX_IN_FLIGHT_CANCELLED_HANDLES {
-            let oldest = self.handles.remove(0);
-            let _ = oldest.join();
-            self.reap_finished_handles();
-        }
-    }
-
-    fn next_job(&mut self) -> (u64, Arc<AtomicU64>, JobContext, Arc<AtomicUsize>) {
+    fn next_job(&mut self) -> (u64, Arc<AtomicU64>, JobContext) {
         if let Some(prev) = self.active_job.take() {
             prev.cancel();
         }
@@ -199,48 +295,90 @@ impl BackgroundWorker {
         self.active_gen = g;
         let job = JobContext::new();
         self.active_job = Some(job.clone());
-        (
-            g,
-            Arc::clone(&self.gen_counter),
-            job,
-            Arc::clone(&self.live_threads),
-        )
+        (g, Arc::clone(&self.gen_counter), job)
     }
 
-    /// Spawns a tracked background job with:
-    /// - Race-free `WorkerThreadGuard` entered BEFORE thread spawn (and dropped strictly AFTER
-    ///   closure-owned OCCT handles / RAII guards unwind),
-    /// - Thread-local `ScopedOcctCancelGuard` bound at thread entry so C++ `occt_is_cancelled()`
-    ///   observes user cancellation across HLR, voxel classification, FEM, STEP, and booleans,
-    /// - Bounded reaping of cancelled `JoinHandle`s to prevent unbounded detached OS threads.
+    /// Schedules a tracked background job with bounded asynchronous backpressure + latest-wins:
+    /// - NEVER calls `.join()` on the UI thread (sub-millisecond submit latency even when all
+    ///   slots are busy with uncooperative cancelled jobs),
+    /// - Strictly bounds live OS worker threads to `<= MAX_IN_FLIGHT_CANCELLED_HANDLES`,
+    /// - Places overflow submissions into a single latest-wins pending slot (immediately cancelling
+    ///   and dropping any older superseded pending closure) that is automatically dispatched by
+    ///   the first exiting worker thread without requiring constant UI polling,
+    /// - Binds `ScopedOcctCancelGuard` per job so C++ `occt_is_cancelled()` observes cancellation,
+    /// - Catches panics and propagates failures cleanly as `BackgroundResult::WorkerAborted` for
+    ///   the active winning generation while ignoring cancelled/superseded aborts.
     fn spawn_job<F>(&mut self, label: String, work: F) -> Result<(), String>
     where
         F: FnOnce(&JobContext) -> Option<BackgroundResult> + Send + 'static,
     {
-        self.reap_and_bound_handles();
-        let (job_gen, gen_arc, job_ctx, threads_arc) = self.next_job();
+        self.reap_finished_handles();
+        let (job_gen, gen_arc, job_ctx) = self.next_job();
         let (tx, rx) = mpsc::channel();
-        let thread_guard = WorkerThreadGuard::enter(&threads_arc);
+        let queued = QueuedJob {
+            job_gen,
+            label: label.clone(),
+            job_ctx,
+            tx,
+            work: Box::new(work),
+        };
+
+        let (slot_guard, superseded_pending) = {
+            let mut inner = lock_pool(&self.pool);
+            let old_pending = inner.pending.take();
+            if inner.active_slots >= MAX_IN_FLIGHT_CANCELLED_HANDLES {
+                inner.pending = Some(queued);
+                drop(inner);
+                if let Some(old) = old_pending {
+                    old.job_ctx.cancel();
+                    drop(old);
+                }
+                self.active_label = Some(label);
+                self.rx = Some(rx);
+                return Ok(());
+            }
+            inner.active_slots += 1;
+            self.live_threads.fetch_add(1, Ordering::AcqRel);
+            (
+                WorkerSlotGuard::new(
+                    Arc::clone(&self.pool),
+                    Arc::clone(&self.pool_cvar),
+                    Arc::clone(&self.live_threads),
+                ),
+                old_pending,
+            )
+        };
+
+        // Drop any superseded pending closure outside the pool mutex.
+        if let Some(old) = superseded_pending {
+            old.job_ctx.cancel();
+            drop(old);
+        }
+
+        let pool_arc = Arc::clone(&self.pool);
+        let cvar_arc = Arc::clone(&self.pool_cvar);
+        let live_arc = Arc::clone(&self.live_threads);
         let handle = std::thread::Builder::new()
             .name("hainbuch-bg-worker".to_string())
             .spawn(move || {
-                let _guard = thread_guard;
-                let work = work;
-                let maybe_result = {
-                    let _occt_cancel_guard = hainbuch_kernel::ScopedOcctCancelGuard::bind(
-                        job_ctx.cancellation.kernel_flag(),
-                    );
-                    if job_ctx.is_cancelled() || gen_arc.load(Ordering::Acquire) != job_gen {
-                        drop(work);
-                        None
-                    } else {
-                        work(&job_ctx)
+                let mut slot_guard = slot_guard;
+                let mut current = queued;
+                loop {
+                    run_single_job(current, &gen_arc);
+                    let mut inner = lock_pool(&pool_arc);
+                    if !inner.shutting_down {
+                        if let Some(next_job) = inner.pending.take() {
+                            current = next_job;
+                            continue;
+                        }
                     }
-                };
-                if let Some(res) = maybe_result {
-                    if !job_ctx.is_cancelled() && gen_arc.load(Ordering::Acquire) == job_gen {
-                        let _ = tx.send((job_gen, res));
-                    }
+                    // Release slot atomically inside the same critical section where `pending`
+                    // was observed empty so no pending job can ever be stranded without a worker.
+                    live_arc.fetch_sub(1, Ordering::AcqRel);
+                    inner.active_slots = inner.active_slots.saturating_sub(1);
+                    slot_guard.disarm();
+                    cvar_arc.notify_all();
+                    break;
                 }
             })
             .map_err(|e| {
@@ -302,7 +440,15 @@ impl BackgroundWorker {
                 WorkerFemInput::Bound(snap) => {
                     match run_fem_analysis_on_snapshot(&snap, &cfg, job_ctx) {
                         Ok(r) => r,
-                        Err(_) => return None,
+                        Err(e) => {
+                            return if job_ctx.is_cancelled() {
+                                None
+                            } else {
+                                Some(BackgroundResult::WorkerAborted {
+                                    label: format!("FEM-Analyse: {e}"),
+                                })
+                            };
+                        }
                     }
                 }
                 WorkerFemInput::Exploratory {
@@ -689,9 +835,9 @@ impl BackgroundWorker {
         })
     }
 
-    /// Signals real cooperative cancellation via [`JobContext::cancel`] to the active solver/subprocess
-    /// and atomically invalidates its generation so no stale results are accepted.
-    /// Non-blocking on the UI thread (reaps only already-finished handles).
+    /// Signals real cooperative cancellation via [`JobContext::cancel`] to the active solver/subprocess,
+    /// atomically invalidates its generation so no stale results are accepted, and immediately drops
+    /// any superseded pending job closure. Strictly non-blocking on the UI thread (zero `.join()`).
     pub fn cancel_current(&mut self) {
         if let Some(job) = self.active_job.take() {
             job.cancel();
@@ -699,10 +845,19 @@ impl BackgroundWorker {
         self.gen_counter.fetch_add(1, Ordering::AcqRel);
         self.rx = None;
         self.active_label = None;
+        let dropped_pending = {
+            let mut inner = lock_pool(&self.pool);
+            inner.pending.take()
+        };
+        if let Some(pending) = dropped_pending {
+            pending.job_ctx.cancel();
+            drop(pending);
+        }
         self.reap_finished_handles();
     }
 
     pub fn poll_result(&mut self) -> Option<BackgroundResult> {
+        self.reap_finished_handles();
         let rx = self.rx.as_ref()?;
         match rx.try_recv() {
             Ok((job_gen, res)) => {
@@ -1020,5 +1175,316 @@ mod tests {
         assert_eq!(after_cls, vec![true, false]);
         let after_hlr = solid.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25);
         assert!(!after_hlr.visible.is_empty());
+    }
+
+    #[test]
+    fn worker_uncooperative_jobs_never_block_ui_submit_and_dispatch_latest_wins() {
+        let mut worker = BackgroundWorker::default();
+        let live_counter = Arc::clone(&worker.live_threads);
+        let uncoop_sleep = std::time::Duration::from_millis(200);
+        let total_submits: usize = 8;
+        let mut submit_latencies_ms: Vec<f64> = Vec::with_capacity(total_submits);
+        let mut cancel_latencies_ms: Vec<f64> = Vec::with_capacity(total_submits);
+        let mut peak_live_threads: usize = 0;
+
+        let executed_ids = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let dropped_superseded = Arc::new(AtomicUsize::new(0));
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        for idx in 0..total_submits {
+            if idx > 0 {
+                let t_cancel = std::time::Instant::now();
+                worker.cancel_current();
+                cancel_latencies_ms.push(t_cancel.elapsed().as_secs_f64() * 1000.0);
+            }
+            let exec_ref = Arc::clone(&executed_ids);
+            let drop_guard = DropCounter(Arc::clone(&dropped_superseded));
+            let is_final = idx + 1 == total_submits;
+            let (entered_tx, entered_rx) = if idx < MAX_IN_FLIGHT_CANCELLED_HANDLES {
+                let (tx, rx) = mpsc::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let t_sub = std::time::Instant::now();
+            worker
+                .spawn_job(format!("UncoopJob-{idx}"), move |_job_ctx| {
+                    let _keep = drop_guard;
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Ok(mut g) = exec_ref.lock() {
+                        g.push(idx);
+                    }
+                    if !is_final {
+                        // Intentionally ignore cancellation to simulate an uncooperative C++/OCCT step.
+                        std::thread::sleep(uncoop_sleep);
+                        None
+                    } else {
+                        Some(BackgroundResult::Visual3dDiff {
+                            doc_name: format!("Winner-{idx}"),
+                            mesh_revision: 777,
+                            result: Err("intentional-test-error-payload".into()),
+                        })
+                    }
+                })
+                .expect("spawn uncooperative job");
+            submit_latencies_ms.push(t_sub.elapsed().as_secs_f64() * 1000.0);
+            peak_live_threads = peak_live_threads.max(worker.active_thread_count());
+
+            // Ensure the first MAX_IN_FLIGHT_CANCELLED_HANDLES jobs have genuinely entered their
+            // uncooperative blocking section before the user cancels and submits the next job.
+            if let Some(rx) = entered_rx {
+                rx.recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("uncooperative job entered blocking section");
+            }
+        }
+
+        let mut sorted = submit_latencies_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+        let max_ms = *sorted.last().expect("non-empty latencies");
+        let max_cancel_ms = cancel_latencies_ms.iter().copied().fold(0.0_f64, f64::max);
+
+        eprintln!(
+            "[WORKER_LATENCY_BENCH] submits={} sleep_ms={} per_submit_ms={:?} p50={:.3}ms p95={:.3}ms max={:.3}ms max_cancel={:.3}ms peak_live_threads={}",
+            total_submits,
+            uncoop_sleep.as_millis(),
+            submit_latencies_ms
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>(),
+            p50,
+            p95,
+            max_ms,
+            max_cancel_ms,
+            peak_live_threads
+        );
+
+        // Wait WITHOUT polling first to prove the winning pending job dispatches asynchronously
+        // as soon as an in-flight slot completes (not gated on UI poll_result()).
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        let mut winning_result = worker.poll_result();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while winning_result.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            winning_result = worker.poll_result();
+        }
+
+        assert!(
+            matches!(
+                winning_result,
+                Some(BackgroundResult::Visual3dDiff {
+                    mesh_revision: 777,
+                    result: Err(ref msg),
+                    ..
+                }) if msg == "intentional-test-error-payload"
+            ),
+            "winning latest job result/error must be delivered intact, got: {:?}",
+            winning_result.as_ref().map(|r| match r {
+                BackgroundResult::Visual3dDiff {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => format!(
+                    "Visual3dDiff({doc_name}, rev={mesh_revision}, err={})",
+                    result.is_err()
+                ),
+                BackgroundResult::WorkerAborted { label } => format!("WorkerAborted({label})"),
+                _ => "Other".into(),
+            })
+        );
+
+        assert!(
+            max_ms < 20.0,
+            "UI submit must NEVER block synchronously on oldest.join() (max={max_ms:.3} ms, per_submit={submit_latencies_ms:?})"
+        );
+        assert!(
+            max_cancel_ms < 5.0,
+            "cancel_current must remain non-blocking (max={max_cancel_ms:.3} ms)"
+        );
+        assert!(
+            peak_live_threads <= MAX_IN_FLIGHT_CANCELLED_HANDLES,
+            "peak live threads must stay strictly bounded <= {MAX_IN_FLIGHT_CANCELLED_HANDLES}, got {peak_live_threads}"
+        );
+
+        drop(worker);
+        assert_eq!(
+            live_counter.load(Ordering::Acquire),
+            0,
+            "all threads must cleanly exit on Drop"
+        );
+        assert_eq!(
+            dropped_superseded.load(Ordering::Acquire),
+            total_submits,
+            "every submitted job closure (including superseded pending ones) must be dropped cleanly with zero leaks"
+        );
+        // Verify latest-wins: intermediate overflow jobs (#4, #5, #6) were superseded before execution!
+        let ran = executed_ids.lock().expect("lock executed_ids").clone();
+        assert!(
+            ran.contains(&(total_submits - 1)),
+            "winning final job must execute, ran={ran:?}"
+        );
+        for skipped in MAX_IN_FLIGHT_CANCELLED_HANDLES..(total_submits - 1) {
+            assert!(
+                !ran.contains(&skipped),
+                "superseded overflow job #{skipped} must not execute, ran={ran:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_backpressure_distinguishes_superseded_panics_from_winning_job_failures() {
+        let mut worker = BackgroundWorker::default();
+        let live_counter = Arc::clone(&worker.live_threads);
+        let uncoop_sleep = std::time::Duration::from_millis(120);
+
+        // Helper to saturate all MAX_IN_FLIGHT_CANCELLED_HANDLES slots with uncooperative cancelled jobs
+        // (half panicking, half returning None) so the next submission MUST enter the pending slot.
+        let saturate_slots = |w: &mut BackgroundWorker| {
+            for i in 0..MAX_IN_FLIGHT_CANCELLED_HANDLES {
+                let (entered_tx, entered_rx) = mpsc::channel();
+                w.spawn_job(format!("CancelledSlot-{i}"), move |_ctx| {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(uncoop_sleep);
+                    if i % 2 == 0 {
+                        panic!("intentional panic inside cancelled slot {i}");
+                    }
+                    None
+                })
+                .expect("spawn saturated slot");
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("slot entered");
+                w.cancel_current();
+            }
+        };
+
+        // Case 1: Cancelled slots panic, superseded pending jobs drop cleanly, winning pending job succeeds!
+        saturate_slots(&mut worker);
+        let superseded_dropped = Arc::new(AtomicUsize::new(0));
+        struct DropFlag(Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let d1 = DropFlag(Arc::clone(&superseded_dropped));
+        let t_q1 = std::time::Instant::now();
+        worker
+            .spawn_job("SupersededPending1".into(), move |_ctx| {
+                let _d = d1;
+                panic!("superseded pending job 1 must never execute");
+            })
+            .expect("queue pending 1");
+        assert!(t_q1.elapsed() < std::time::Duration::from_millis(10));
+
+        // Directly supersede pending 1 with winning job (without calling cancel_current first)
+        let t_q2 = std::time::Instant::now();
+        worker
+            .spawn_job("WinningAfterSupersededPanics".into(), move |_ctx| {
+                Some(BackgroundResult::Visual3dDiff {
+                    doc_name: "CleanWin".into(),
+                    mesh_revision: 901,
+                    result: Err("explicit-winning-error".into()),
+                })
+            })
+            .expect("queue winning job");
+        assert!(t_q2.elapsed() < std::time::Duration::from_millis(10));
+        assert_eq!(
+            superseded_dropped.load(Ordering::Acquire),
+            1,
+            "superseded pending job closure must drop immediately upon replacement"
+        );
+        assert!(worker.active_thread_count() <= MAX_IN_FLIGHT_CANCELLED_HANDLES);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut res1 = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(r) = worker.poll_result() {
+                res1 = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                res1,
+                Some(BackgroundResult::Visual3dDiff {
+                    mesh_revision: 901,
+                    result: Err(ref msg),
+                    ..
+                }) if msg == "explicit-winning-error"
+            ),
+            "cancelled panics must not abort winning job; winning error must be delivered"
+        );
+
+        // Wait briefly for remaining cancelled slots to drain before Case 2
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while worker.active_thread_count() > 0 && std::time::Instant::now() < drain_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Case 2: Winning job queued in pending slot PANICS (uncancelled) -> MUST deliver WorkerAborted!
+        saturate_slots(&mut worker);
+        worker
+            .spawn_job("WinningPanicJob".into(), move |_ctx| {
+                panic!("simulated uncancelled solver panic");
+            })
+            .expect("queue winning panic job");
+
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut res2 = None;
+        while std::time::Instant::now() < deadline2 {
+            if let Some(r) = worker.poll_result() {
+                res2 = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                res2,
+                Some(BackgroundResult::WorkerAborted { ref label }) if label == "WinningPanicJob"
+            ),
+            "uncancelled winning job panic must NEVER be silently lost (must deliver WorkerAborted)"
+        );
+
+        // Case 3: Winning job queued in pending slot returns None (uncancelled) -> MUST deliver WorkerAborted!
+        let drain_deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while worker.active_thread_count() > 0 && std::time::Instant::now() < drain_deadline2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        saturate_slots(&mut worker);
+        worker
+            .spawn_job("WinningNoneAbortJob".into(), move |_ctx| None)
+            .expect("queue winning none-abort job");
+
+        let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut res3 = None;
+        while std::time::Instant::now() < deadline3 {
+            if let Some(r) = worker.poll_result() {
+                res3 = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                res3,
+                Some(BackgroundResult::WorkerAborted { ref label }) if label == "WinningNoneAbortJob"
+            ),
+            "uncancelled winning job returning None must NEVER be silently lost (must deliver WorkerAborted)"
+        );
+
+        drop(worker);
+        assert_eq!(live_counter.load(Ordering::Acquire), 0);
     }
 }

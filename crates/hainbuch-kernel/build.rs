@@ -175,6 +175,11 @@ fn main() {
         .flag_if_supported("/EHsc")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-deprecated-declarations");
+    // Prevent fatal MSVC COFF section limit (C1128) on the ~15k-line occt_bridge.cpp TU,
+    // especially during unoptimized Windows debug/test builds.
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/bigobj");
+    }
     build.compile("hainbuch-occt-bridge");
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());

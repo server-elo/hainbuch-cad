@@ -2525,8 +2525,9 @@ fn face_pick_flush_planar_concentric_coincident_non_redundant_flex_patterns_and_
     );
     assert!(asm.flip_mate_alignment(mid));
 
-    // 2. Concentric + Coincident share 2 rotational alignment rows (4 + 3 = 7 rows, rank 5)
-    //    and MUST solve as UnderConstrained(1) (Satisfied), NOT OverConstrained / Redundant!
+    // 2. Concentric + Coincident share 2 rotational alignment rows (4 + 3 = 7 active equations, rank 5, 1 DOF):
+    //    strict algebraic honesty flags BOTH mates as `PartiallyRedundant` and status as `OverConstrained`
+    //    identically in BOTH `[Concentric, Coincident]` and `[Coincident, Concentric]` orders!
     let mut cc_asm = AssemblyDocument::empty("ConcentricCoincident");
     let ca_id = cc_asm.add_part_component(
         "FlangeA",
@@ -2562,12 +2563,22 @@ fn face_pick_flush_planar_concentric_coincident_non_redundant_flex_patterns_and_
         },
     );
     let cc_out = cc_asm.solve_and_build(0.4);
-    assert_eq!(cc_out.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert_eq!(cc_out.solve_status, AssemblySolveStatus::OverConstrained);
     assert_eq!(cc_out.total_remaining_dof, 1);
-    assert!(cc_out
-        .mate_diagnostics
-        .iter()
-        .all(|d| d.status == MateStatus::Satisfied));
+    assert_eq!(
+        cc_out.mate_diagnostics[0].status,
+        MateStatus::PartiallyRedundant
+    );
+    assert_eq!(cc_out.mate_diagnostics[0].active_equation_count, 4);
+    assert_eq!(cc_out.mate_diagnostics[0].independent_rank_contribution, 2);
+    assert_eq!(cc_out.mate_diagnostics[0].redundant_equation_count, 2);
+    assert_eq!(
+        cc_out.mate_diagnostics[1].status,
+        MateStatus::PartiallyRedundant
+    );
+    assert_eq!(cc_out.mate_diagnostics[1].active_equation_count, 3);
+    assert_eq!(cc_out.mate_diagnostics[1].independent_rank_contribution, 1);
+    assert_eq!(cc_out.mate_diagnostics[1].redundant_equation_count, 2);
 
     // 3. Patterned flexible sub-assembly multiplies child circular pattern (2 × 6 = 12 bolts)
     //    AND rejects synthetic pattern component IDs in `add_mate_from_picked_faces`!
@@ -3216,5 +3227,1059 @@ fn v19_6_nested_subassembly_preserves_leaf_f64_transforms_edges_and_far_children
     assert_eq!(
         full_out.components[0].leaf_instances[1].component_path,
         ldr_out.components[0].leaf_instances[1].component_path
+    );
+}
+
+#[test]
+fn v19_9_perpendicular_parallel_antiparallel_mirrored_multiscale_and_deterministic() {
+    let dummy = PartDocument::empty("PerpNode");
+
+    let solve_perp_case = |label: &str,
+                           pos_a: [f64; 3],
+                           rot_a: [f64; 3],
+                           anc_a: Option<MateAnchor>,
+                           pos_b: [f64; 3],
+                           rot_b: [f64; 3],
+                           anc_b: Option<MateAnchor>,
+                           extra_mate: Option<MateKind>|
+     -> (AssemblyKinematicsSummary, f64, f64, [f64; 3], [f64; 3]) {
+        let mut asm = AssemblyDocument::empty(label);
+        let ca = asm.add_part_component("Base", "A", dummy.clone(), pos_a, rot_a, true, [0.6; 3]);
+        let cb =
+            asm.add_part_component("Bracket", "B", dummy.clone(), pos_b, rot_b, false, [0.8; 3]);
+        if let Some(mk) = extra_mate {
+            asm.add_geometric_mate("Extra", ca, cb, mk, anc_a, anc_b);
+        }
+        asm.add_geometric_mate(
+            "PerpY",
+            ca,
+            cb,
+            MateKind::Perpendicular { axis: MateAxis::Y },
+            anc_a,
+            anc_b,
+        );
+        let flattened = flatten_assembly_for_solve(&asm);
+        let mut diags = Vec::new();
+        let t0 = std::time::Instant::now();
+        let solved = asm.solve_flattened_kinematics(&flattened, &mut diags);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let qa = Quat::from_euler_xyz_deg(solved.rot[&ca]);
+        let qb = Quat::from_euler_xyz_deg(solved.rot[&cb]);
+        let ax_a = anc_a.map_or([0.0, 1.0, 0.0], |a| a.axis);
+        let ax_b = anc_b.map_or([0.0, 1.0, 0.0], |b| b.axis);
+        let wa_n = v3_norm(qa.rot_vec(ax_a));
+        let wb_n = v3_norm(qb.rot_vec(ax_b));
+        let dot = v3_dot(wa_n, wb_n);
+        let angle_deg = dot.clamp(-1.0, 1.0).acos().to_degrees();
+        let summary = AssemblyKinematicsSummary {
+            solve_status: solved.solve_status,
+            total_remaining_dof: solved.total_remaining_dof,
+            mate_residual_mm: solved.mate_residual_mm,
+            mate_angular_residual_deg: solved.mate_angular_residual_deg,
+            cluster_count: solved.cluster_count,
+            worker_threads_used: solved.worker_threads_used,
+            used_sparse_ldlt: solved.used_sparse_ldlt,
+            used_sparse_qr: solved.used_sparse_qr,
+            max_lm_iterations: solved.max_lm_iterations,
+            mate_diagnostics: solved.mate_diagnostics,
+            dof_status: solved.dof_status,
+            diagnostics: diags,
+            elapsed_ms,
+        };
+        eprintln!(
+            "[PERP {label}] status={:?} dof={} iters={} dot={:.3e} angle={:.6}deg ang_res={:.6}deg lin_res={:.3e}mm rot_b={:?} t={:.3}ms",
+            summary.solve_status,
+            summary.total_remaining_dof,
+            solved.max_lm_iterations,
+            dot,
+            angle_deg,
+            summary.mate_angular_residual_deg,
+            summary.mate_residual_mm,
+            solved.rot[&cb],
+            elapsed_ms
+        );
+        (summary, dot, angle_deg, solved.pos[&cb], solved.rot[&cb])
+    };
+
+    // 1. Parallel 0-deg identity start
+    let (s_par, dot_par, ang_par, pos_par, rot_par) = solve_perp_case(
+        "Parallel_0deg",
+        [0.0; 3],
+        [0.0; 3],
+        None,
+        [0.0, 50.0, 0.0],
+        [0.0; 3],
+        None,
+        None,
+    );
+
+    // 2. Antiparallel 180-deg start (rotated 180 deg)
+    let (s_anti, dot_anti, ang_anti, _, _) = solve_perp_case(
+        "Antiparallel_180deg",
+        [0.0; 3],
+        [0.0; 3],
+        None,
+        [0.0, 50.0, 0.0],
+        [180.0, 0.0, 0.0],
+        None,
+        None,
+    );
+
+    // 3. Mirrored / opposite anchor normals on tilted diagonal axis
+    let (s_mir, dot_mir, ang_mir, _, _) = solve_perp_case(
+        "Mirrored_OppositeNormals",
+        [0.0; 3],
+        [0.0; 3],
+        Some(MateAnchor::new([0.0; 3], [1.0, 1.0, 1.0])),
+        [20.0, 20.0, 20.0],
+        [0.0; 3],
+        Some(MateAnchor::new([0.0; 3], [-1.0, -1.0, -1.0])),
+        None,
+    );
+
+    // 4. Multi-scale: 10 mm small bracket mated to 1,000 mm large base frame (parallel start)
+    let (s_ms, dot_ms, ang_ms, _, _) = solve_perp_case(
+        "MultiScale_10mm_on_1000mm",
+        [0.0; 3],
+        [0.0; 3],
+        Some(MateAnchor::new([1000.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+        [1000.0, 5.0, 0.0],
+        [0.0; 3],
+        Some(MateAnchor::new([0.0, -5.0, 0.0], [0.0, 1.0, 0.0])),
+        Some(MateKind::Distance {
+            axis: MateAxis::X,
+            distance_mm: 0.0,
+        }),
+    );
+
+    // 5. Constrained axis: Revolute(X) locks canonical Z-kick axis -> must rotate around X!
+    let (s_rev, dot_rev, ang_rev, _, _) = {
+        let mut asm = AssemblyDocument::empty("RevoluteX_Plus_PerpY");
+        let ca = asm.add_part_component(
+            "Base",
+            "A",
+            dummy.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        let cb = asm.add_part_component(
+            "Arm",
+            "B",
+            dummy.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        asm.add_mate(
+            "RevX",
+            ca,
+            cb,
+            MateKind::Revolute {
+                axis: MateAxis::X,
+                axial_offset_mm: 0.0,
+            },
+        );
+        asm.add_mate(
+            "PerpY",
+            ca,
+            cb,
+            MateKind::Perpendicular { axis: MateAxis::Y },
+        );
+        let flattened = flatten_assembly_for_solve(&asm);
+        let mut diags = Vec::new();
+        let t0 = std::time::Instant::now();
+        let solved = asm.solve_flattened_kinematics(&flattened, &mut diags);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let qa = Quat::from_euler_xyz_deg(solved.rot[&ca]);
+        let qb = Quat::from_euler_xyz_deg(solved.rot[&cb]);
+        let dot = v3_dot(qa.rot_vec([0.0, 1.0, 0.0]), qb.rot_vec([0.0, 1.0, 0.0]));
+        let ang = dot.clamp(-1.0, 1.0).acos().to_degrees();
+        let summary = AssemblyKinematicsSummary {
+            solve_status: solved.solve_status,
+            total_remaining_dof: solved.total_remaining_dof,
+            mate_residual_mm: solved.mate_residual_mm,
+            mate_angular_residual_deg: solved.mate_angular_residual_deg,
+            cluster_count: solved.cluster_count,
+            worker_threads_used: solved.worker_threads_used,
+            used_sparse_ldlt: solved.used_sparse_ldlt,
+            used_sparse_qr: solved.used_sparse_qr,
+            max_lm_iterations: solved.max_lm_iterations,
+            mate_diagnostics: solved.mate_diagnostics,
+            dof_status: solved.dof_status,
+            diagnostics: diags,
+            elapsed_ms,
+        };
+        eprintln!(
+            "[PERP RevoluteX_Plus_PerpY] status={:?} dof={} iters={} dot={:.3e} angle={:.6}deg ang_res={:.6}deg lin_res={:.3e}mm rot_b={:?} t={:.3}ms",
+            summary.solve_status,
+            summary.total_remaining_dof,
+            solved.max_lm_iterations,
+            dot,
+            ang,
+            summary.mate_angular_residual_deg,
+            summary.mate_residual_mm,
+            solved.rot[&cb],
+            elapsed_ms
+        );
+        (summary, dot, ang, solved.pos[&cb], solved.rot[&cb])
+    };
+
+    // 6. Motion solver `solve_kinematic_poses_lm` parallel start
+    let lm_dot = {
+        let mate = AssemblyMate {
+            id: 1,
+            name: "PerpLM".into(),
+            comp_a: 1,
+            comp_b: 2,
+            kind: MateKind::Perpendicular { axis: MateAxis::Y },
+            anchor_a: None,
+            anchor_b: None,
+            suppressed: false,
+        };
+        let mut fixed = HashMap::new();
+        fixed.insert(
+            1,
+            Pose3D {
+                t: [0.0; 3],
+                q: Quat::IDENTITY,
+            },
+        );
+        let init_free = vec![Pose3D {
+            t: [0.0, 50.0, 0.0],
+            q: Quat::IDENTITY,
+        }];
+        let (poses, lin_r, ang_r) = solve_kinematic_poses_lm(&[&mate], &fixed, &[2], &init_free);
+        let dot = v3_dot([0.0, 1.0, 0.0], poses[0].q.rot_vec([0.0, 1.0, 0.0]));
+        eprintln!(
+            "[PERP MotionLM] dot={:.3e} angle={:.6}deg lin_res={:.3e}mm ang_res={:.6}deg",
+            dot,
+            dot.clamp(-1.0, 1.0).acos().to_degrees(),
+            lin_r,
+            ang_r
+        );
+        dot
+    };
+
+    // 7. Coupled Perpendicular + Rigid chain (tests saddle-point escape when single-body kick increases Rigid cost)
+    let (s_chain, dot_chain) = {
+        let mut asm = AssemblyDocument::empty("Perp_Plus_RigidChain");
+        let ca = asm.add_part_component(
+            "Base",
+            "A",
+            dummy.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        let cb = asm.add_part_component(
+            "Mid",
+            "B",
+            dummy.clone(),
+            [0.0, 20.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.7; 3],
+        );
+        let cc = asm.add_part_component(
+            "Tip",
+            "C",
+            dummy.clone(),
+            [0.0, 40.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        asm.add_mate(
+            "PerpAB",
+            ca,
+            cb,
+            MateKind::Perpendicular { axis: MateAxis::Y },
+        );
+        asm.add_mate(
+            "RigidBC",
+            cb,
+            cc,
+            MateKind::Rigid {
+                offset_mm: [0.0, 20.0, 0.0],
+            },
+        );
+        let flattened = flatten_assembly_for_solve(&asm);
+        let mut diags = Vec::new();
+        let solved = asm.solve_flattened_kinematics(&flattened, &mut diags);
+        let qa = Quat::from_euler_xyz_deg(solved.rot[&ca]);
+        let qb = Quat::from_euler_xyz_deg(solved.rot[&cb]);
+        let dot = v3_dot(qa.rot_vec([0.0, 1.0, 0.0]), qb.rot_vec([0.0, 1.0, 0.0]));
+        let summary = AssemblyKinematicsSummary {
+            solve_status: solved.solve_status,
+            total_remaining_dof: solved.total_remaining_dof,
+            mate_residual_mm: solved.mate_residual_mm,
+            mate_angular_residual_deg: solved.mate_angular_residual_deg,
+            cluster_count: solved.cluster_count,
+            worker_threads_used: solved.worker_threads_used,
+            used_sparse_ldlt: solved.used_sparse_ldlt,
+            used_sparse_qr: solved.used_sparse_qr,
+            max_lm_iterations: solved.max_lm_iterations,
+            mate_diagnostics: solved.mate_diagnostics,
+            dof_status: solved.dof_status,
+            diagnostics: diags,
+            elapsed_ms: 0.0,
+        };
+        eprintln!(
+            "[PERP CoupledChain] status={:?} dof={} iters={} dot={:.3e} lin_res={:.3e} ang_res={:.3e}",
+            summary.solve_status, summary.total_remaining_dof, solved.max_lm_iterations, dot, summary.mate_residual_mm, summary.mate_angular_residual_deg
+        );
+        (summary, dot)
+    };
+
+    // 8. Genuine conflict Parallel(Y) + Perpendicular(Y) must stay Inconsistent with exact 90-deg angle error
+    let s_conflict = {
+        let mut asm = AssemblyDocument::empty("ParY_PerpY_Conflict");
+        let ca = asm.add_part_component(
+            "Base",
+            "A",
+            dummy.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        let cb = asm.add_part_component(
+            "Part",
+            "B",
+            dummy.clone(),
+            [0.0, 20.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.7; 3],
+        );
+        asm.add_mate("ParY", ca, cb, MateKind::Parallel { axis: MateAxis::Y });
+        asm.add_mate(
+            "PerpY",
+            ca,
+            cb,
+            MateKind::Perpendicular { axis: MateAxis::Y },
+        );
+        asm.solve_kinematics_summary()
+    };
+
+    // 9. Determinism check across 5 repeated runs
+    for run in 0..5 {
+        let (_, _, _, p, r) = solve_perp_case(
+            "Determinism",
+            [0.0; 3],
+            [0.0; 3],
+            None,
+            [0.0, 50.0, 0.0],
+            [0.0; 3],
+            None,
+            None,
+        );
+        assert_eq!(
+            p, pos_par,
+            "run {run} position must be bit-exact deterministic"
+        );
+        assert_eq!(
+            r, rot_par,
+            "run {run} rotation must be bit-exact deterministic"
+        );
+    }
+
+    assert!(
+        dot_par.abs() < 1e-9,
+        "Parallel 0° failed: dot={dot_par:.3e} ang={ang_par:.4}°"
+    );
+    assert_eq!(s_par.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert_eq!(s_par.total_remaining_dof, 5);
+    assert!(
+        dot_anti.abs() < 1e-9,
+        "Antiparallel 180° failed: dot={dot_anti:.3e} ang={ang_anti:.4}°"
+    );
+    assert_eq!(s_anti.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert!(
+        dot_mir.abs() < 1e-9,
+        "Mirrored opposite normals failed: dot={dot_mir:.3e} ang={ang_mir:.4}°"
+    );
+    assert_eq!(s_mir.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert!(
+        dot_ms.abs() < 1e-9,
+        "Multi-scale 10mm/1000mm failed: dot={dot_ms:.3e} ang={ang_ms:.4}°"
+    );
+    assert_eq!(s_ms.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert!(
+        dot_rev.abs() < 1e-9,
+        "RevoluteX+PerpY failed: dot={dot_rev:.3e} ang={ang_rev:.4}°"
+    );
+    assert_eq!(s_rev.solve_status, AssemblySolveStatus::FullyConstrained);
+    assert_eq!(s_rev.total_remaining_dof, 0);
+    assert!(
+        dot_chain.abs() < 1e-9,
+        "Coupled Perp+Rigid chain failed: dot={dot_chain:.3e}"
+    );
+    assert_eq!(s_chain.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert_eq!(s_chain.total_remaining_dof, 5);
+    assert_eq!(s_conflict.solve_status, AssemblySolveStatus::Inconsistent);
+    assert!(s_conflict.mate_angular_residual_deg > 30.0);
+    assert!(
+        lm_dot.abs() < 1e-9,
+        "Motion LM parallel start failed: dot={lm_dot:.3e}"
+    );
+}
+
+#[test]
+fn v19_9_partial_redundancy_and_permutation_consistency_dense_and_sparse() {
+    let dummy = PartDocument::empty("PermNode");
+
+    // Helper: optionally appends a 22-part rigid tail (>120 free DOFs) so the EXACT SAME
+    // mate subset is tested on BOTH dense (<=120 DOFs) AND sparse QR (>120 DOFs) paths!
+    let eval_perm = |label: &str,
+                     sparse: bool,
+                     mates: &[(&str, MateKind, Option<MateAnchor>, Option<MateAnchor>)]|
+     -> AssemblyKinematicsSummary {
+        let mut asm = AssemblyDocument::empty(label);
+        let ca = asm.add_part_component(
+            "Base",
+            "A",
+            dummy.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        let cb = asm.add_part_component(
+            "PartB",
+            "B",
+            dummy.clone(),
+            [0.0, 20.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        for (name, kind, aa, ab) in mates {
+            asm.add_geometric_mate(*name, ca, cb, kind.clone(), *aa, *ab);
+        }
+        if sparse {
+            let mut prev = cb;
+            for k in 0..22usize {
+                let nxt = asm.add_part_component(
+                    format!("Tail_{k}"),
+                    "T",
+                    dummy.clone(),
+                    [(k + 1) as f64 * 10.0, 20.0, 0.0],
+                    [0.0; 3],
+                    false,
+                    [0.7; 3],
+                );
+                asm.add_mate(
+                    format!("TailRigid_{k}"),
+                    prev,
+                    nxt,
+                    MateKind::Rigid {
+                        offset_mm: [10.0, 0.0, 0.0],
+                    },
+                );
+                prev = nxt;
+            }
+        }
+        let s = asm.solve_kinematics_summary();
+        let statuses: Vec<(&str, MateStatus)> = s
+            .mate_diagnostics
+            .iter()
+            .take(mates.len())
+            .map(|d| (d.name.as_str(), d.status))
+            .collect();
+        eprintln!(
+            "[PERM {label} sparse={sparse}] used_sparse_qr={} status={:?} dof={} lin_res={:.3e} ang_res={:.3e} mates={:?}",
+            s.used_sparse_qr, s.solve_status, s.total_remaining_dof, s.mate_residual_mm, s.mate_angular_residual_deg, statuses
+        );
+        s
+    };
+
+    for sparse in [false, true] {
+        // 1. [Coincident, Revolute] vs [Revolute, Coincident]: 3 + 5 = 8 eqs, rank 5, dof 1
+        let m_coinc = (
+            "Coinc",
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 20.0,
+            },
+            None,
+            None,
+        );
+        let m_rev = (
+            "Rev",
+            MateKind::Revolute {
+                axis: MateAxis::Y,
+                axial_offset_mm: 20.0,
+            },
+            None,
+            None,
+        );
+        let s_cr = eval_perm("Coinc_Rev", sparse, &[m_coinc.clone(), m_rev.clone()]);
+        let s_rc = eval_perm("Rev_Coinc", sparse, &[m_rev, m_coinc]);
+
+        // 2. [Distance, Rigid] vs [Rigid, Distance]: 1 + 6 = 7 eqs, rank 6, dof 0
+        let m_dist = (
+            "Dist",
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 20.0,
+            },
+            None,
+            None,
+        );
+        let m_rigid = (
+            "Rigid",
+            MateKind::Rigid {
+                offset_mm: [0.0, 20.0, 0.0],
+            },
+            None,
+            None,
+        );
+        let s_dr = eval_perm("Dist_Rigid", sparse, &[m_dist.clone(), m_rigid.clone()]);
+        let s_rd = eval_perm("Rigid_Dist", sparse, &[m_rigid, m_dist]);
+
+        // 3. All 3! = 6 permutations of [Concentric(Y), Parallel(Y), Perpendicular(X)]: 4+2+1=7 eqs, rank 5, dof 1
+        let m_conc = (
+            "ConcY",
+            MateKind::Concentric { axis: MateAxis::Y },
+            None,
+            None,
+        );
+        let m_par = ("ParY", MateKind::Parallel { axis: MateAxis::Y }, None, None);
+        let m_perp = (
+            "PerpX",
+            MateKind::Perpendicular { axis: MateAxis::X },
+            Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+            Some(MateAnchor::new([0.0; 3], [1.0, 0.0, 0.0])),
+        );
+        let triple = [m_conc, m_par, m_perp];
+        let perms3: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut s_triple = Vec::new();
+        for p in perms3 {
+            let ordered = [
+                triple[p[0]].clone(),
+                triple[p[1]].clone(),
+                triple[p[2]].clone(),
+            ];
+            s_triple.push(eval_perm(
+                &format!("CPP_{}{}{}", p[0], p[1], p[2]),
+                sparse,
+                &ordered,
+            ));
+        }
+
+        // 4. All 3! = 6 permutations of conflicting + valid [Concentric(Y), Dist(Y, 40), Dist(Y, 80)]
+        let m_c_ok = (
+            "ConcY",
+            MateKind::Concentric { axis: MateAxis::Y },
+            None,
+            None,
+        );
+        let m_d40 = (
+            "Dist40",
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 40.0,
+            },
+            None,
+            None,
+        );
+        let m_d80 = (
+            "Dist80",
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 80.0,
+            },
+            None,
+            None,
+        );
+        let conf_triple = [m_c_ok, m_d40, m_d80];
+        let mut s_conf = Vec::new();
+        for p in perms3 {
+            let ordered = [
+                conf_triple[p[0]].clone(),
+                conf_triple[p[1]].clone(),
+                conf_triple[p[2]].clone(),
+            ];
+            s_conf.push(eval_perm(
+                &format!("Conf_{}{}{}", p[0], p[1], p[2]),
+                sparse,
+                &ordered,
+            ));
+        }
+
+        fn status_by_name<'a>(s: &'a AssemblyKinematicsSummary, name: &str) -> &'a MateDiagnostic {
+            s.mate_diagnostics
+                .iter()
+                .find(|d| d.name == name)
+                .expect("mate diagnostic by name")
+        }
+
+        assert_eq!(s_cr.used_sparse_qr, sparse);
+        assert_eq!(
+            s_cr.solve_status,
+            AssemblySolveStatus::OverConstrained,
+            "Coinc+Rev sparse={sparse}"
+        );
+        assert_eq!(
+            s_rc.solve_status,
+            AssemblySolveStatus::OverConstrained,
+            "Rev+Coinc sparse={sparse}"
+        );
+        assert_eq!(s_cr.total_remaining_dof, 1);
+        assert_eq!(s_rc.total_remaining_dof, 1);
+        // Exact leave-one-out permutation invariance: Coinc is ALWAYS Redundant (0/3), Rev is ALWAYS PartiallyRedundant (2/5)!
+        for s in [&s_cr, &s_rc] {
+            let d_coinc = status_by_name(s, "Coinc");
+            let d_rev = status_by_name(s, "Rev");
+            assert_eq!(d_coinc.status, MateStatus::Redundant);
+            assert_eq!(
+                (
+                    d_coinc.independent_rank_contribution,
+                    d_coinc.active_equation_count,
+                    d_coinc.redundant_equation_count
+                ),
+                (0, 3, 3)
+            );
+            assert_eq!(d_rev.status, MateStatus::PartiallyRedundant);
+            assert_eq!(
+                (
+                    d_rev.independent_rank_contribution,
+                    d_rev.active_equation_count,
+                    d_rev.redundant_equation_count
+                ),
+                (2, 5, 3)
+            );
+        }
+
+        assert_eq!(
+            s_dr.solve_status,
+            AssemblySolveStatus::OverConstrained,
+            "Dist+Rigid sparse={sparse}"
+        );
+        assert_eq!(
+            s_rd.solve_status,
+            AssemblySolveStatus::OverConstrained,
+            "Rigid+Dist sparse={sparse}"
+        );
+        assert_eq!(s_dr.total_remaining_dof, 0);
+        assert_eq!(s_rd.total_remaining_dof, 0);
+        // Exact leave-one-out permutation invariance: Dist is ALWAYS Redundant (0/1), Rigid is ALWAYS PartiallyRedundant (5/6)!
+        for s in [&s_dr, &s_rd] {
+            let d_dist = status_by_name(s, "Dist");
+            let d_rigid = status_by_name(s, "Rigid");
+            assert_eq!(d_dist.status, MateStatus::Redundant);
+            assert_eq!(
+                (
+                    d_dist.independent_rank_contribution,
+                    d_dist.active_equation_count,
+                    d_dist.redundant_equation_count
+                ),
+                (0, 1, 1)
+            );
+            assert_eq!(d_rigid.status, MateStatus::PartiallyRedundant);
+            assert_eq!(
+                (
+                    d_rigid.independent_rank_contribution,
+                    d_rigid.active_equation_count,
+                    d_rigid.redundant_equation_count
+                ),
+                (5, 6, 1)
+            );
+        }
+
+        // All 6 permutations of [Concentric(Y), Parallel(Y), Perpendicular(X)]:
+        // ConcY = PartiallyRedundant (2/4), ParY = Redundant (0/2), PerpX = Satisfied (1/1) in ALL 6 orders!
+        for (pi, st) in s_triple.iter().enumerate() {
+            assert_eq!(
+                st.solve_status,
+                AssemblySolveStatus::OverConstrained,
+                "CPP perm {pi} sparse={sparse}"
+            );
+            assert_eq!(
+                st.total_remaining_dof, 1,
+                "CPP perm {pi} dof sparse={sparse}"
+            );
+            assert_eq!(
+                status_by_name(st, "ConcY").status,
+                MateStatus::PartiallyRedundant,
+                "CPP perm {pi}"
+            );
+            assert_eq!(
+                status_by_name(st, "ParY").status,
+                MateStatus::Redundant,
+                "CPP perm {pi}"
+            );
+            assert_eq!(
+                status_by_name(st, "PerpX").status,
+                MateStatus::Satisfied,
+                "CPP perm {pi}"
+            );
+            let red_cnt = st
+                .mate_diagnostics
+                .iter()
+                .filter(|d| d.status == MateStatus::Redundant)
+                .count();
+            let part_cnt = st
+                .mate_diagnostics
+                .iter()
+                .filter(|d| d.status == MateStatus::PartiallyRedundant)
+                .count();
+            assert_eq!(
+                (red_cnt, part_cnt),
+                (1, 1),
+                "CPP perm {pi} counts must match identically across all 3! orders"
+            );
+        }
+        for (pi, st) in s_conf.iter().enumerate() {
+            assert_eq!(
+                st.solve_status,
+                AssemblySolveStatus::Inconsistent,
+                "Conf perm {pi} sparse={sparse}"
+            );
+            assert_eq!(
+                st.total_remaining_dof, 2,
+                "Conf perm {pi} must exclude conflicting rows so dof=2 (6-4), got {}",
+                st.total_remaining_dof
+            );
+            assert_eq!(
+                status_by_name(st, "ConcY").status,
+                MateStatus::Satisfied,
+                "Conf perm {pi}"
+            );
+            let conf_cnt = st
+                .mate_diagnostics
+                .iter()
+                .filter(|d| d.status == MateStatus::Conflicting)
+                .count();
+            assert_eq!(conf_cnt, 2, "Conf perm {pi} conflicting count");
+        }
+    }
+
+    // 5. Huge sparse cluster (> 64 mates) exercises sequential QR partial-redundancy fallback cleanly
+    for rev_order in [false, true] {
+        let mut asm = AssemblyDocument::empty("HugeSparseFallback68");
+        let ca = asm.add_part_component(
+            "Base",
+            "A",
+            dummy.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        let cb = asm.add_part_component(
+            "PartB",
+            "B",
+            dummy.clone(),
+            [0.0, 20.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        if !rev_order {
+            asm.add_mate(
+                "Dist",
+                ca,
+                cb,
+                MateKind::Distance {
+                    axis: MateAxis::Y,
+                    distance_mm: 20.0,
+                },
+            );
+            asm.add_mate(
+                "Rigid",
+                ca,
+                cb,
+                MateKind::Rigid {
+                    offset_mm: [0.0, 20.0, 0.0],
+                },
+            );
+        } else {
+            asm.add_mate(
+                "Rigid",
+                ca,
+                cb,
+                MateKind::Rigid {
+                    offset_mm: [0.0, 20.0, 0.0],
+                },
+            );
+            asm.add_mate(
+                "Dist",
+                ca,
+                cb,
+                MateKind::Distance {
+                    axis: MateAxis::Y,
+                    distance_mm: 20.0,
+                },
+            );
+        }
+        let mut prev = cb;
+        for k in 0..66usize {
+            let nxt = asm.add_part_component(
+                format!("H_{k}"),
+                "H",
+                dummy.clone(),
+                [(k + 1) as f64 * 10.0, 20.0, 0.0],
+                [0.0; 3],
+                false,
+                [0.7; 3],
+            );
+            asm.add_mate(
+                format!("HR_{k}"),
+                prev,
+                nxt,
+                MateKind::Rigid {
+                    offset_mm: [10.0, 0.0, 0.0],
+                },
+            );
+            prev = nxt;
+        }
+        let s = asm.solve_kinematics_summary();
+        eprintln!(
+            "[HUGE_SPARSE_68 rev={rev_order}] used_sparse_qr={} status={:?} dof={} m0={:?} m1={:?}",
+            s.used_sparse_qr,
+            s.solve_status,
+            s.total_remaining_dof,
+            s.mate_diagnostics[0].status,
+            s.mate_diagnostics[1].status
+        );
+        assert!(s.used_sparse_qr);
+        assert_eq!(s.solve_status, AssemblySolveStatus::OverConstrained);
+        assert_eq!(s.total_remaining_dof, 0);
+        if !rev_order {
+            assert_eq!(s.mate_diagnostics[1].status, MateStatus::PartiallyRedundant);
+            assert_eq!(s.mate_diagnostics[1].independent_rank_contribution, 5);
+            assert_eq!(s.mate_diagnostics[1].redundant_equation_count, 1);
+        } else {
+            assert_eq!(s.mate_diagnostics[1].status, MateStatus::Redundant);
+            assert_eq!(s.mate_diagnostics[1].independent_rank_contribution, 0);
+            assert_eq!(s.mate_diagnostics[1].redundant_equation_count, 1);
+        }
+    }
+}
+
+#[test]
+fn v19_9_fixed_only_mate_satisfied_is_redundant_not_satisfied() {
+    let dummy = PartDocument::empty("FixedNode");
+    let mut asm = AssemblyDocument::empty("FixedFixedRedundant");
+    let a = asm.add_part_component(
+        "FixA",
+        "A",
+        dummy.clone(),
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.6; 3],
+    );
+    let b = asm.add_part_component(
+        "FixB",
+        "B",
+        dummy,
+        [0.0, 20.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.7; 3],
+    );
+    asm.add_mate(
+        "FixDist20",
+        a,
+        b,
+        MateKind::Distance {
+            axis: MateAxis::Y,
+            distance_mm: 20.0,
+        },
+    );
+    let s = asm.solve_kinematics_summary();
+    eprintln!(
+        "[FIXED_FIXED] status={:?} dof={} mate0={:?}",
+        s.solve_status, s.total_remaining_dof, s.mate_diagnostics[0].status
+    );
+    assert_eq!(s.solve_status, AssemblySolveStatus::OverConstrained);
+    assert_eq!(s.mate_diagnostics[0].status, MateStatus::Redundant);
+}
+
+#[test]
+fn v19_9_scale_relative_rank_normalized_nullspace_and_sparse_qr_pivoting() {
+    // 1. dense_nullspace_subset must return orthonormal unit basis vectors (`||v_i||_2 == 1`, `v_i · v_j == 0`)
+    //    (Before fix: x0 + x1 + x2 = 0 gave unnormalized `[-1, 1, 0]` and `[-1, 0, 1]` with norm sqrt(2) and dot 1.0!)
+    let jac = vec![1.0_f64, 1.0_f64, 1.0_f64];
+    let (rk, nb) = dense_nullspace_subset(&jac, 3, &[0], 1e-6 * 3.0);
+    assert_eq!(rk, 1);
+    assert_eq!(nb.len(), 2);
+    for (i, v) in nb.iter().enumerate() {
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-12,
+            "nullspace vec {i} must be unit-normalized, got {norm}"
+        );
+        let res = v[0] + v[1] + v[2];
+        assert!(
+            res.abs() < 1e-12,
+            "nullspace vec {i} must satisfy J*v = 0, got {res}"
+        );
+    }
+    let cross_dot: f64 = nb[0].iter().zip(&nb[1]).map(|(a, b)| a * b).sum();
+    assert!(
+        cross_dot.abs() < 1e-12,
+        "nullspace basis vectors must be orthogonal, got dot={cross_dot}"
+    );
+    eprintln!("[NULLSPACE_ORTHO] rank={rk} norms=[1.0, 1.0] cross_dot={cross_dot:.3e}");
+
+    // 2. SparseGivensQr must NOT drop weak coupling (0, 1e-7) when inserting [(0, 1e-7), (1, 1.0)]
+    let mut qr = SparseGivensQr::new(2);
+    let inc = qr.insert_row(vec![(0, 1e-7), (1, 1.0)], 1e-6);
+    let mov = qr.movable_coordinates();
+    eprintln!(
+        "[SPARSE_QR_WEAK] inc={inc} rank={} movable={:?}",
+        qr.rank, mov
+    );
+    assert!(inc && qr.rank == 1);
+    assert_eq!(
+        mov,
+        vec![true, true],
+        "weak coupling 1e-7*x0 + x1 = 0 couples x1 to free x0 -> both movable"
+    );
+
+    // 3. Large-coordinate & large-span (1e6 mm) ungrounded sparse chain (>120 DOFs) with duplicate Distance mates:
+    //    scale-relative rank tolerance `1e-6 * ||J||_inf` prevents FD noise from inflating rank!
+    let dummy = PartDocument::empty("FarNode");
+    let mut asm = AssemblyDocument::empty("FarSparse1e6");
+    let mut ids = Vec::new();
+    for i in 0..22usize {
+        ids.push(asm.add_part_component(
+            format!("Far_{i}"),
+            "F",
+            dummy.clone(),
+            [1_000_000.0 + i as f64 * 15.0, 2_000_000.0, -500_000.0],
+            [0.0; 3],
+            false,
+            [0.7; 3],
+        ));
+    }
+    for i in 0..21usize {
+        asm.add_mate(
+            format!("DistX_{i}"),
+            ids[i],
+            ids[i + 1],
+            MateKind::Distance {
+                axis: MateAxis::X,
+                distance_mm: 15.0,
+            },
+        );
+    }
+    // Add an anchor at 1e6 mm offset + duplicate mate on the first link to force huge ||J||_inf
+    let mut asm_span = asm.clone();
+    asm_span.add_geometric_mate(
+        "FarLeverDist",
+        ids[0],
+        ids[1],
+        MateKind::Distance {
+            axis: MateAxis::Y,
+            distance_mm: 0.0,
+        },
+        Some(MateAnchor::new([0.0, 0.0, 1_000_000.0], [0.0, 1.0, 0.0])),
+        Some(MateAnchor::new([0.0, 0.0, 1_000_000.0], [0.0, 1.0, 0.0])),
+    );
+    asm_span.add_geometric_mate(
+        "FarLeverDistDup",
+        ids[0],
+        ids[1],
+        MateKind::Distance {
+            axis: MateAxis::Y,
+            distance_mm: 0.0,
+        },
+        Some(MateAnchor::new([0.0, 0.0, 1_000_000.0], [0.0, 1.0, 0.0])),
+        Some(MateAnchor::new([0.0, 0.0, 1_000_000.0], [0.0, 1.0, 0.0])),
+    );
+    let s = asm.solve_kinematics_summary();
+    let s_span = asm_span.solve_kinematics_summary();
+    eprintln!(
+        "[FAR_SPARSE_1E6] base_dof={} (exp {}) span_status={:?} span_dof={} (exp {})",
+        s.total_remaining_dof,
+        22 * 6 - 21,
+        s_span.solve_status,
+        s_span.total_remaining_dof,
+        22 * 6 - 22
+    );
+    assert!(s.used_sparse_qr);
+    assert_eq!(s.total_remaining_dof, 22 * 6 - 21);
+    assert_eq!(s.solve_status, AssemblySolveStatus::UnderConstrained);
+    assert!(s_span.used_sparse_qr);
+    assert_eq!(s_span.total_remaining_dof, 22 * 6 - 22);
+    assert_eq!(s_span.solve_status, AssemblySolveStatus::OverConstrained);
+}
+
+#[test]
+fn v19_9_flexible_subassembly_propagates_unverified_even_with_other_free_children() {
+    let dummy = PartDocument::empty("FlexChild");
+    let mut sub = AssemblyDocument::empty("LargeFlexSub");
+    let mut ids = Vec::with_capacity(26);
+    for i in 0..26usize {
+        ids.push(sub.add_part_component(
+            format!("Link_{i}"),
+            "L",
+            dummy.clone(),
+            [i as f64 * 12.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.6; 3],
+        ));
+    }
+    for i in 0..25usize {
+        sub.add_mate(
+            format!("Dist_{i}"),
+            ids[i],
+            ids[i + 1],
+            MateKind::Distance {
+                axis: MateAxis::X,
+                distance_mm: 12.0,
+            },
+        );
+    }
+    // Add an extra unmated free child inside the same flexible subassembly so `unmated_child_dof = 6 > 0`!
+    sub.add_part_component(
+        "UnmatedFree",
+        "U",
+        dummy.clone(),
+        [0.0, 50.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.8; 3],
+    );
+
+    let mut top = AssemblyDocument::empty("TopWithFlexUnverified");
+    let flex_id = top.add_flexible_subassembly_component(
+        "FlexChain",
+        "FS-1",
+        sub,
+        [0.0; 3],
+        [0.0; 3],
+        false,
+        [0.6; 3],
+    );
+    let s = top.solve_kinematics_summary();
+    eprintln!(
+        "[FLEX_UNVERIFIED] used_sparse_qr={} dof={} flex_status={:?}",
+        s.used_sparse_qr,
+        s.total_remaining_dof,
+        s.dof_status.get(&flex_id)
+    );
+    assert!(s.used_sparse_qr);
+    assert_eq!(
+        s.dof_status.get(&flex_id),
+        Some(&ComponentDofStatus::Unverified),
+        "Flexible subassembly with any Unverified child MUST report Unverified even when another child has free DOFs"
     );
 }

@@ -20,8 +20,9 @@ use hainbuch_core::{
         export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
     },
     fem::{run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp, FemConfig, FemSolveSnapshot},
-    import_cad_file, BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId,
-    FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
+    import_cad_file, BasePlane, CoreError, CurveKind, DependencyGraph, EdgeSignature,
+    FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache,
+    RebuildOutput, RefGeometry, RefPlaneDef,
 };
 use hainbuch_kernel::{BrepSolid, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SolveReport};
@@ -52,6 +53,7 @@ const MAX_HEADERS: usize = 100;
 const MAX_ACTIVE_CONNS: usize = 64;
 const MAX_ACTIVE_FEM: usize = 2;
 const MAX_ACTIVE_CAM: usize = 2;
+const MAX_SERVER_UNDO: usize = 50;
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_FEM: AtomicUsize = AtomicUsize::new(0);
@@ -440,6 +442,8 @@ impl Default for SectionConfig {
 
 struct ServerState {
     doc: PartDocument,
+    undo_stack: Vec<PartDocument>,
+    redo_stack: Vec<PartDocument>,
     last_build: RebuildOutput,
     cache: RebuildCache,
     section: SectionConfig,
@@ -456,6 +460,21 @@ struct ServerState {
     last_drawing: Option<DrawingOutput>,
     last_cam: Option<CamResult>,
     import_temp_dirs: Vec<PrivateTempDir>,
+}
+
+impl ServerState {
+    fn push_undo_snapshot(&mut self, snapshot: PartDocument) {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > MAX_SERVER_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn clear_undo_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
 }
 
 fn send_forbidden_step_path(stream: &mut TcpStream, cors_origin: &str) {
@@ -524,9 +543,8 @@ fn ensure_drawing_built(
     state: &Arc<Mutex<ServerState>>,
     custom_cfg: Option<DrawingDocument>,
 ) -> Result<DrawingOutput, String> {
-    let (rev, drw_seq, doc, solid_opt, mesh, mp, mass_g) = {
-        let mut guard = lock_state(state);
-        guard.drawing_seq += 1;
+    let (rev, base_drw_seq, doc, solid_opt, mesh, mp, mass_g) = {
+        let guard = lock_state(state);
         let copy = guard
             .last_build
             .solid
@@ -548,7 +566,8 @@ fn ensure_drawing_built(
     let cfg = custom_cfg.unwrap_or_else(|| DrawingDocument::for_part(&doc));
     let drw = generate_drawing(&doc, &solid, &mesh, &mp, mass_g, &cfg);
     let mut guard = lock_state(state);
-    if guard.doc_revision == rev && guard.drawing_seq == drw_seq {
+    if guard.doc_revision == rev && guard.drawing_seq == base_drw_seq {
+        guard.drawing_seq += 1;
         guard.last_drawing = Some(drw.clone());
     }
     Ok(drw)
@@ -599,6 +618,8 @@ struct SketchSolveResponse {
 struct ApiState<'a> {
     version: &'static str,
     revision: u64,
+    undo_depth: usize,
+    redo_depth: usize,
     doc: &'a PartDocument,
     section: SectionConfig,
     material_color: [f32; 3],
@@ -740,6 +761,8 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
     let payload = ApiState {
         version: VERSION,
         revision: st.doc_revision,
+        undo_depth: st.undo_stack.len(),
+        redo_depth: st.redo_stack.len(),
         doc: &st.doc,
         section: st.section,
         material_color: st.doc.material.base_color(),
@@ -775,18 +798,231 @@ fn json_error(stream: &mut TcpStream, cors_origin: &str, status: &str, code: &st
     send_response(stream, cors_origin, status, "application/json", "", &bytes);
 }
 
-fn reserve_build_slot(
+fn snapshot_build_context(
     state: &Mutex<ServerState>,
-    take_cache: bool,
-) -> (u64, SectionConfig, RebuildCache) {
-    let mut guard = lock_state(state);
-    guard.request_seq += 1;
-    let cache = if take_cache {
-        std::mem::take(&mut guard.cache)
-    } else {
-        RebuildCache::default()
-    };
-    (guard.request_seq, guard.section, cache)
+) -> (
+    u64,
+    SectionConfig,
+    u64,
+    hainbuch_core::evidence::ContentHash,
+) {
+    let guard = lock_state(state);
+    (
+        guard.doc_revision,
+        guard.section,
+        guard.section_seq,
+        hainbuch_core::evidence::ContentHash::from_json(&guard.doc),
+    )
+}
+
+fn validate_part_document_dag_and_refs(doc: &PartDocument) -> Result<(), (&'static str, String)> {
+    let mut pos_map: HashMap<FeatureId, usize> = HashMap::with_capacity(doc.features.len());
+    for (idx, feat) in doc.features.iter().enumerate() {
+        if feat.id == 0 || feat.id == u32::MAX {
+            return Err((
+                "invalid_document",
+                format!(
+                    "Feature '{}' besitzt ungültige Feature-ID {}",
+                    feat.name, feat.id
+                ),
+            ));
+        }
+        if pos_map.insert(feat.id, idx).is_some() {
+            return Err((
+                "invalid_document",
+                format!("Doppelte Feature-ID {} im Bauteil '{}'", feat.id, doc.name),
+            ));
+        }
+    }
+
+    let mut has_active_solid = false;
+    let mut has_any_solid = false;
+    for (idx, feat) in doc.features.iter().enumerate() {
+        let direct_refs: Vec<FeatureId> = match &feat.kind {
+            FeatureKind::Sketch {
+                plane_feature_id, ..
+            }
+            | FeatureKind::SplitFace {
+                plane_feature_id, ..
+            }
+            | FeatureKind::TextEngrave {
+                plane_feature_id, ..
+            } => plane_feature_id.iter().copied().collect(),
+            FeatureKind::RefPlane {
+                definition:
+                    Some(RefPlaneDef::OffsetAngle {
+                        parent_plane_id: Some(pid),
+                        ..
+                    }),
+                ..
+            } => vec![*pid],
+            FeatureKind::ExtrudeBoss { sketch_id, .. }
+            | FeatureKind::ExtrudeCut { sketch_id, .. }
+            | FeatureKind::RevolveBoss { sketch_id, .. }
+            | FeatureKind::RevolveCut { sketch_id, .. } => vec![*sketch_id],
+            FeatureKind::SweepPipe {
+                spine_sketch_3d_id, ..
+            } => spine_sketch_3d_id.iter().copied().collect(),
+            FeatureKind::SweepProfile {
+                sketch_id,
+                spine_sketch_3d_id,
+                ..
+            } => {
+                let mut refs = vec![*sketch_id];
+                if let Some(s3d_id) = spine_sketch_3d_id {
+                    refs.push(*s3d_id);
+                }
+                refs
+            }
+            FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.clone(),
+            FeatureKind::BooleanCombine {
+                secondary_sketch_id,
+                ..
+            } => vec![*secondary_sketch_id],
+            FeatureKind::CircularBodyPattern { axis_ref, .. } => axis_ref.iter().copied().collect(),
+            _ => Vec::new(),
+        };
+        for r in direct_refs {
+            match pos_map.get(&r) {
+                None => {
+                    return Err((
+                        "invalid_reference",
+                        format!(
+                            "Feature '{}' (#{}) referenziert nicht existierendes Feature #{r}",
+                            feat.name, feat.id
+                        ),
+                    ));
+                }
+                Some(&ref_pos) if ref_pos >= idx => {
+                    return Err((
+                        "dag_violation",
+                        format!(
+                            "DAG-Verletzung: '{}' (#{}) darf nicht vor seiner Referenz #{r} stehen",
+                            feat.name, feat.id
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        if DependencyGraph::requires_base_body(&feat.kind) {
+            if !feat.suppressed && !has_active_solid {
+                return Err((
+                    "dag_violation",
+                    format!(
+                        "DAG-Verletzung: '{}' (#{}) benötigt einen aktiven Grundkörper davor",
+                        feat.name, feat.id
+                    ),
+                ));
+            }
+            if feat.suppressed && !has_any_solid {
+                return Err((
+                    "dag_violation",
+                    format!(
+                        "DAG-Verletzung: unterdrücktes Feature '{}' (#{}) benötigt einen Grundkörper davor",
+                        feat.name, feat.id
+                    ),
+                ));
+            }
+        }
+        if DependencyGraph::creates_base_solid(&feat.kind) {
+            has_any_solid = true;
+            if !feat.suppressed {
+                has_active_solid = true;
+            }
+        }
+    }
+
+    for (&owner_fid, keys) in &doc.tnp_face_refs {
+        if let Some(&owner_pos) = pos_map.get(&owner_fid) {
+            for k in keys {
+                if k.feature_id != 0 {
+                    match pos_map.get(&k.feature_id) {
+                        None => {
+                            return Err((
+                                "invalid_reference",
+                                format!(
+                                    "TNP-Flächenreferenz von Feature #{owner_fid} zeigt auf fehlendes Feature #{}",
+                                    k.feature_id
+                                ),
+                            ));
+                        }
+                        Some(&p_pos) if p_pos >= owner_pos => {
+                            return Err((
+                                "dag_violation",
+                                format!(
+                                    "TNP-DAG-Verletzung: Feature #{owner_fid} referenziert nicht-vorgelagertes Feature #{}",
+                                    k.feature_id
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    for (&owner_fid, keys) in &doc.tnp_edge_refs {
+        if let Some(&owner_pos) = pos_map.get(&owner_fid) {
+            for k in keys {
+                for efid in [k.face_a.feature_id, k.face_b.feature_id] {
+                    if efid != 0 {
+                        match pos_map.get(&efid) {
+                            None => {
+                                return Err((
+                                    "invalid_reference",
+                                    format!(
+                                        "TNP-Kantenreferenz von Feature #{owner_fid} zeigt auf fehlendes Feature #{efid}"
+                                    ),
+                                ));
+                            }
+                            Some(&p_pos) if p_pos >= owner_pos => {
+                                return Err((
+                                    "dag_violation",
+                                    format!(
+                                        "TNP-DAG-Verletzung: Feature #{owner_fid} referenziert nicht-vorgelagertes Feature #{efid}"
+                                    ),
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dag =
+        DependencyGraph::build_with_tnp(&doc.features, &doc.tnp_face_refs, &doc.tnp_edge_refs);
+    let cycles = dag.detect_cycles();
+    if !cycles.is_empty() {
+        return Err((
+            "dag_violation",
+            format!("Zyklische Feature-Abhängigkeit erkannt: {:?}", cycles[0]),
+        ));
+    }
+
+    let (resolved, param_errs) = hainbuch_core::params::resolve_parameters(&doc.parameters);
+    if !param_errs.is_empty() {
+        let msg = param_errs
+            .into_iter()
+            .map(|(k, e)| format!("{k}: {e:?}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err((
+            "invalid_parameters",
+            format!("Ungültige Parameter-Ausdrücke: {msg}"),
+        ));
+    }
+    if let Some((bad_k, _)) = resolved.iter().find(|(_, v)| !v.is_finite()) {
+        return Err((
+            "invalid_parameters",
+            format!("Parameter '{bad_k}' liefert nicht-endlichen Wert"),
+        ));
+    }
+
+    Ok(())
 }
 
 fn clamp_rollback_count(doc: &mut PartDocument) {
@@ -800,28 +1036,48 @@ fn apply_build(
     stream: &mut TcpStream,
     cors_origin: &str,
     state: &Mutex<ServerState>,
-    seq: u64,
+    base_rev: u64,
+    sec_seq: u64,
     mut doc: PartDocument,
     rebuilt: RebuildOutput,
     cache: RebuildCache,
     sec_mesh: Option<RenderMesh>,
     reset_section: Option<SectionConfig>,
     purge_unreferenced_imports: bool,
+    record_undo: bool,
+    new_import_temp_dir: Option<PrivateTempDir>,
 ) {
     clamp_rollback_count(&mut doc);
+    let after_hash = hainbuch_core::evidence::ContentHash::from_json(&doc);
     let (json, stale) = {
         let mut guard = lock_state(state);
-        let stale = seq <= guard.doc_revision;
+        let stale = guard.doc_revision != base_rev;
         if !stale {
+            let before_hash = hainbuch_core::evidence::ContentHash::from_json(&guard.doc);
+            if let Some(dir) = new_import_temp_dir {
+                guard.import_temp_dirs.push(dir);
+            }
             if let Some(sec) = reset_section {
                 guard.section = sec;
                 guard.section_seq += 1;
             }
-            guard.doc_revision = seq;
-            guard.doc = doc;
+            let prev_doc = std::mem::replace(&mut guard.doc, doc);
+            if record_undo {
+                if before_hash != after_hash {
+                    guard.push_undo_snapshot(prev_doc);
+                }
+            } else {
+                guard.clear_undo_history();
+            }
+            guard.request_seq += 1;
+            guard.doc_revision = guard.request_seq;
+            if reset_section.is_some() || guard.section_seq == sec_seq {
+                guard.section_mesh = sec_mesh;
+            } else {
+                guard.section_mesh = compute_section_mesh(rebuilt.solid.as_ref(), guard.section);
+            }
             guard.last_build = rebuilt;
             guard.cache = cache;
-            guard.section_mesh = sec_mesh;
             // Invalidate derived caches so exports never serve stale drawings or G-code for a prior part
             guard.last_drawing = None;
             guard.last_cam = None;
@@ -1235,7 +1491,8 @@ fn handle_import(
         return;
     }
 
-    let (seq, sec, mut cache) = reserve_build_slot(state, false);
+    let (base_rev, sec, sec_seq, _) = snapshot_build_context(state);
+    let mut cache = RebuildCache::default();
     let mut doc = PartDocument::empty(&safe_stem);
     doc.push_feature(
         format!("CAD_Import_{safe_stem}"),
@@ -1253,21 +1510,20 @@ fn handle_import(
         return;
     }
     let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-    {
-        let mut guard = lock_state(state);
-        guard.import_temp_dirs.push(tmp_dir);
-    }
     apply_build(
         stream,
         cors_origin,
         state,
-        seq,
+        base_rev,
+        sec_seq,
         doc,
         rebuilt,
         cache,
         sec_mesh,
         None,
         true,
+        false,
+        Some(tmp_dir),
     );
 }
 
@@ -2024,14 +2280,22 @@ fn handle_client_with_timeout_and_token(
             }
         },
         ("POST", "/api/section") => match serde_json::from_slice::<SectionConfig>(&body) {
-            Ok(sec) => {
-                let (rev, sec_seq, solid_copy) = {
-                    let mut guard = lock_state(&state);
-                    guard.section_seq += 1;
-                    guard.section = sec;
-                    if !sec.enabled {
-                        guard.section_mesh = None;
-                    }
+            Ok(mut sec) => {
+                if !matches!(sec.axis, 'X' | 'x' | 'Y' | 'y' | 'Z' | 'z')
+                    || !sec.offset_mm.is_finite()
+                {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "400 Bad Request",
+                        "invalid_section",
+                        "Ungültige Schnitt-Achse (erlaubt: X, Y, Z) oder nicht-endlicher Versatz",
+                    );
+                    return;
+                }
+                sec.axis = sec.axis.to_ascii_uppercase();
+                let (rev, base_sec_seq, solid_copy) = {
+                    let guard = lock_state(&state);
                     let copy = if sec.enabled {
                         guard
                             .last_build
@@ -2043,10 +2307,16 @@ fn handle_client_with_timeout_and_token(
                     };
                     (guard.doc_revision, guard.section_seq, copy)
                 };
-                let sec_mesh = compute_section_mesh(solid_copy.as_ref(), sec);
+                let sec_mesh = if sec.enabled {
+                    compute_section_mesh(solid_copy.as_ref(), sec)
+                } else {
+                    None
+                };
                 let json = {
                     let mut guard = lock_state(&state);
-                    if guard.doc_revision == rev && guard.section_seq == sec_seq {
+                    if guard.doc_revision == rev && guard.section_seq == base_sec_seq {
+                        guard.section_seq += 1;
+                        guard.section = sec;
                         guard.section_mesh = sec_mesh;
                     }
                     serialize_state(&guard)
@@ -2063,6 +2333,120 @@ fn handle_client_with_timeout_and_token(
                 );
             }
         },
+        ("POST", "/api/undo") => {
+            let staged_opt = {
+                let guard = lock_state(&state);
+                guard.undo_stack.last().cloned().map(|target_doc| {
+                    (
+                        guard.doc_revision,
+                        guard.section,
+                        guard.section_seq,
+                        target_doc,
+                    )
+                })
+            };
+            let Some((base_rev, sec, sec_seq, target_doc)) = staged_opt else {
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "nothing_to_undo",
+                    "Keine Rückgängig-Schritte vorhanden",
+                );
+                return;
+            };
+            let mut stage_cache = RebuildCache::default();
+            let rebuilt = target_doc.rebuild_incremental(&mut stage_cache, 0.18);
+            let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            let (json, stale) = {
+                let mut guard = lock_state(&state);
+                let is_stale = guard.doc_revision != base_rev;
+                if !is_stale {
+                    let _ = guard.undo_stack.pop();
+                    let cur = std::mem::replace(&mut guard.doc, target_doc);
+                    guard.redo_stack.push(cur);
+                    if guard.redo_stack.len() > MAX_SERVER_UNDO {
+                        guard.redo_stack.remove(0);
+                    }
+                    guard.request_seq += 1;
+                    guard.doc_revision = guard.request_seq;
+                    if guard.section_seq == sec_seq {
+                        guard.section_mesh = sec_mesh;
+                    } else {
+                        guard.section_mesh =
+                            compute_section_mesh(rebuilt.solid.as_ref(), guard.section);
+                    }
+                    guard.last_build = rebuilt;
+                    guard.cache = stage_cache;
+                    guard.last_drawing = None;
+                    guard.last_cam = None;
+                }
+                (serialize_state(&guard), is_stale)
+            };
+            let extra = if stale {
+                format!("{cookie_extra}X-Hainbuch-Stale: 1\r\n")
+            } else {
+                cookie_extra.to_string()
+            };
+            send_response(&mut stream, co, "200 OK", "application/json", &extra, &json);
+        }
+        ("POST", "/api/redo") => {
+            let staged_opt = {
+                let guard = lock_state(&state);
+                guard.redo_stack.last().cloned().map(|target_doc| {
+                    (
+                        guard.doc_revision,
+                        guard.section,
+                        guard.section_seq,
+                        target_doc,
+                    )
+                })
+            };
+            let Some((base_rev, sec, sec_seq, target_doc)) = staged_opt else {
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "nothing_to_redo",
+                    "Keine Wiederholen-Schritte vorhanden",
+                );
+                return;
+            };
+            let mut stage_cache = RebuildCache::default();
+            let rebuilt = target_doc.rebuild_incremental(&mut stage_cache, 0.18);
+            let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            let (json, stale) = {
+                let mut guard = lock_state(&state);
+                let is_stale = guard.doc_revision != base_rev;
+                if !is_stale {
+                    let _ = guard.redo_stack.pop();
+                    let cur = std::mem::replace(&mut guard.doc, target_doc);
+                    guard.undo_stack.push(cur);
+                    if guard.undo_stack.len() > MAX_SERVER_UNDO {
+                        guard.undo_stack.remove(0);
+                    }
+                    guard.request_seq += 1;
+                    guard.doc_revision = guard.request_seq;
+                    if guard.section_seq == sec_seq {
+                        guard.section_mesh = sec_mesh;
+                    } else {
+                        guard.section_mesh =
+                            compute_section_mesh(rebuilt.solid.as_ref(), guard.section);
+                    }
+                    guard.last_build = rebuilt;
+                    guard.cache = stage_cache;
+                    guard.last_drawing = None;
+                    guard.last_cam = None;
+                }
+                (serialize_state(&guard), is_stale)
+            };
+            let extra = if stale {
+                format!("{cookie_extra}X-Hainbuch-Stale: 1\r\n")
+            } else {
+                cookie_extra.to_string()
+            };
+            send_response(&mut stream, co, "200 OK", "application/json", &extra, &json);
+        }
         ("POST", "/api/command") => {
             #[derive(Deserialize)]
             struct ApiCommandRequest {
@@ -2119,19 +2503,22 @@ fn handle_client_with_timeout_and_token(
                             }
                         }
                     } else {
-                        let (seq, sec, sec_seq, mut doc_copy, mut cache) = {
-                            let mut guard = lock_state(&state);
-                            guard.request_seq += 1;
-                            let seq = guard.request_seq;
-                            let sec = guard.section;
-                            let sec_seq = guard.section_seq;
-                            let doc_copy = guard.doc.clone();
-                            let cache = std::mem::take(&mut guard.cache);
-                            (seq, sec, sec_seq, doc_copy, cache)
+                        // Stage strictly off-lock with ZERO mutation to ServerState (including
+                        // `request_seq`, `doc_revision`, `undo_stack`, `redo_stack`, `cache`, and
+                        // `section_mesh`) until execution succeeds!
+                        let (base_rev, sec, sec_seq, mut doc_copy) = {
+                            let guard = lock_state(&state);
+                            (
+                                guard.doc_revision,
+                                guard.section,
+                                guard.section_seq,
+                                guard.doc.clone(),
+                            )
                         };
+                        let mut stage_cache = RebuildCache::default();
                         match hainbuch_core::command_engine::execute_domain_command_with_cache(
                             &mut doc_copy,
-                            &mut cache,
+                            &mut stage_cache,
                             &req.command,
                             &opts,
                         ) {
@@ -2139,27 +2526,31 @@ fn handle_client_with_timeout_and_token(
                                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
                                 let (stale, state_val): (bool, serde_json::Value) = {
                                     let mut guard = lock_state(&state);
-                                    let is_stale = seq <= guard.doc_revision;
+                                    let is_stale = guard.doc_revision != base_rev;
                                     if !is_stale {
-                                        guard.doc_revision = seq;
-                                        guard.doc = doc_copy;
-                                        if guard.section_seq == sec_seq {
-                                            guard.section_mesh = sec_mesh;
-                                        } else {
-                                            guard.section_mesh = compute_section_mesh(
-                                                rebuilt.solid.as_ref(),
-                                                guard.section,
-                                            );
+                                        if receipt.committed
+                                            && receipt.before_doc_hash != receipt.after_doc_hash
+                                        {
+                                            let prev_doc =
+                                                std::mem::replace(&mut guard.doc, doc_copy);
+                                            guard.push_undo_snapshot(prev_doc);
+                                            guard.request_seq += 1;
+                                            guard.doc_revision = guard.request_seq;
+                                            if guard.section_seq == sec_seq {
+                                                guard.section_mesh = sec_mesh;
+                                            } else {
+                                                guard.section_mesh = compute_section_mesh(
+                                                    rebuilt.solid.as_ref(),
+                                                    guard.section,
+                                                );
+                                            }
+                                            guard.last_build = rebuilt;
+                                            guard.cache = stage_cache;
+                                            guard.last_drawing = None;
+                                            guard.last_cam = None;
                                         }
-                                        guard.last_build = rebuilt;
-                                        guard.cache = cache;
-                                        guard.last_drawing = None;
-                                        guard.last_cam = None;
                                     } else {
                                         receipt.committed = false;
-                                        if guard.cache.is_empty() {
-                                            guard.cache = cache;
-                                        }
                                     }
                                     (
                                         is_stale,
@@ -2190,10 +2581,6 @@ fn handle_client_with_timeout_and_token(
                                 );
                             }
                             Err(cmd_err) => {
-                                let mut guard = lock_state(&state);
-                                if guard.cache.is_empty() {
-                                    guard.cache = cache;
-                                }
                                 json_error(
                                     &mut stream,
                                     co,
@@ -2222,34 +2609,40 @@ fn handle_client_with_timeout_and_token(
                     json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
                     return;
                 }
-                clamp_rollback_count(&mut new_doc);
                 let slot = {
-                    let mut guard = lock_state(&state);
+                    let guard = lock_state(&state);
                     if validate_part_external_paths(&new_doc, &guard).is_err() {
                         None
                     } else {
-                        guard.request_seq += 1;
-                        let cache = std::mem::take(&mut guard.cache);
-                        Some((guard.request_seq, guard.section, cache))
+                        Some((guard.doc_revision, guard.section, guard.section_seq))
                     }
                 };
-                let Some((seq, sec, mut cache)) = slot else {
+                let Some((base_rev, sec, sec_seq)) = slot else {
                     send_forbidden_step_path(&mut stream, co);
                     return;
                 };
+                if let Err((code, msg)) = validate_part_document_dag_and_refs(&new_doc) {
+                    json_error(&mut stream, co, "400 Bad Request", code, &msg);
+                    return;
+                }
+                clamp_rollback_count(&mut new_doc);
+                let mut cache = RebuildCache::default();
                 let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
                 apply_build(
                     &mut stream,
                     co,
                     &state,
-                    seq,
+                    base_rev,
+                    sec_seq,
                     new_doc,
                     rebuilt,
                     cache,
                     sec_mesh,
                     None,
                     false,
+                    true,
+                    None,
                 );
             }
             Err(err @ CoreError::UnsupportedVersion { .. }) => {
@@ -2272,7 +2665,8 @@ fn handle_client_with_timeout_and_token(
             }
         },
         ("POST", "/api/preset/empty") => {
-            let (seq, mut sec, mut cache) = reserve_build_slot(&state, false);
+            let (base_rev, mut sec, sec_seq, _) = snapshot_build_context(&state);
+            let mut cache = RebuildCache::default();
             sec.enabled = false;
             let doc = PartDocument::empty("Neues_Bauteil");
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
@@ -2280,17 +2674,21 @@ fn handle_client_with_timeout_and_token(
                 &mut stream,
                 co,
                 &state,
-                seq,
+                base_rev,
+                sec_seq,
                 doc,
                 rebuilt,
                 cache,
                 None,
                 Some(sec),
                 true,
+                false,
+                None,
             );
         }
         ("POST", "/api/preset/flange") => {
-            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
+            let (base_rev, sec, sec_seq, _) = snapshot_build_context(&state);
+            let mut cache = RebuildCache::default();
             let doc = PartDocument::sample_hainbuch_flange();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
@@ -2298,17 +2696,21 @@ fn handle_client_with_timeout_and_token(
                 &mut stream,
                 co,
                 &state,
-                seq,
+                base_rev,
+                sec_seq,
                 doc,
                 rebuilt,
                 cache,
                 sec_mesh,
                 None,
                 true,
+                false,
+                None,
             );
         }
         ("POST", "/api/preset/collet") => {
-            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
+            let (base_rev, sec, sec_seq, _) = snapshot_build_context(&state);
+            let mut cache = RebuildCache::default();
             let doc = preset_collet();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
@@ -2316,17 +2718,21 @@ fn handle_client_with_timeout_and_token(
                 &mut stream,
                 co,
                 &state,
-                seq,
+                base_rev,
+                sec_seq,
                 doc,
                 rebuilt,
                 cache,
                 sec_mesh,
                 None,
                 true,
+                false,
+                None,
             );
         }
         ("POST", "/api/preset/manifold") => {
-            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
+            let (base_rev, sec, sec_seq, _) = snapshot_build_context(&state);
+            let mut cache = RebuildCache::default();
             let doc = preset_manifold();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
@@ -2334,17 +2740,21 @@ fn handle_client_with_timeout_and_token(
                 &mut stream,
                 co,
                 &state,
-                seq,
+                base_rev,
+                sec_seq,
                 doc,
                 rebuilt,
                 cache,
                 sec_mesh,
                 None,
                 true,
+                false,
+                None,
             );
         }
         ("POST", "/api/preset/bracket") => {
-            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
+            let (base_rev, sec, sec_seq, _) = snapshot_build_context(&state);
+            let mut cache = RebuildCache::default();
             let doc = sample_hainbuch_bracket();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
@@ -2352,13 +2762,16 @@ fn handle_client_with_timeout_and_token(
                 &mut stream,
                 co,
                 &state,
-                seq,
+                base_rev,
+                sec_seq,
                 doc,
                 rebuilt,
                 cache,
                 sec_mesh,
                 None,
                 true,
+                false,
+                None,
             );
         }
         ("GET", "/api/export/step") => handle_export(&mut stream, co, cookie_extra, &state, "step"),
@@ -2393,24 +2806,34 @@ fn handle_client_with_timeout_and_token(
                     json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
                     return;
                 }
-                let seq_opt = {
-                    let mut guard = lock_state(&state);
+                let base_asm_opt = {
+                    let guard = lock_state(&state);
                     if validate_assembly_external_paths(&asm, &guard).is_err() {
                         None
                     } else {
-                        guard.asm_seq += 1;
-                        Some(guard.asm_seq)
+                        Some(guard.asm_revision)
                     }
                 };
-                let Some(seq) = seq_opt else {
+                let Some(base_asm_rev) = base_asm_opt else {
                     send_forbidden_step_path(&mut stream, co);
                     return;
                 };
+                if let Err(err) = asm.validate() {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "400 Bad Request",
+                        "invalid_assembly",
+                        &err.to_string(),
+                    );
+                    return;
+                }
                 let built = asm.solve_and_build(0.24);
                 let json = {
                     let mut guard = lock_state(&state);
-                    if seq > guard.asm_revision {
-                        guard.asm_revision = seq;
+                    if guard.asm_revision == base_asm_rev {
+                        guard.asm_seq += 1;
+                        guard.asm_revision = guard.asm_seq;
                         guard.assembly = asm;
                         let out_json = serialize_assembly(&guard.assembly, &built);
                         guard.last_assembly = Some(built);
@@ -2434,17 +2857,14 @@ fn handle_client_with_timeout_and_token(
             }
         },
         ("POST", "/api/assembly/preset/chuck") => {
-            let seq = {
-                let mut guard = lock_state(&state);
-                guard.asm_seq += 1;
-                guard.asm_seq
-            };
+            let base_asm_rev = lock_state(&state).asm_revision;
             let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
             let built = asm.solve_and_build(0.24);
             let json = {
                 let mut guard = lock_state(&state);
-                if seq > guard.asm_revision {
-                    guard.asm_revision = seq;
+                if guard.asm_revision == base_asm_rev {
+                    guard.asm_seq += 1;
+                    guard.asm_revision = guard.asm_seq;
                     guard.assembly = asm;
                     let out_json = serialize_assembly(&guard.assembly, &built);
                     guard.last_assembly = Some(built);
@@ -2459,7 +2879,7 @@ fn handle_client_with_timeout_and_token(
         }
         ("POST", "/api/assembly/add-current-part") => {
             let candidate = {
-                let mut guard = lock_state(&state);
+                let guard = lock_state(&state);
                 let mut a = guard.assembly.clone();
                 let part = guard.doc.clone();
                 let offset_x = (a.components.len() as f64) * 35.0;
@@ -2478,11 +2898,10 @@ fn handle_client_with_timeout_and_token(
                 if let Err(msg) = validate_assembly_dos_caps(&a) {
                     Err(msg)
                 } else {
-                    guard.asm_seq += 1;
-                    Ok((guard.asm_seq, a))
+                    Ok((guard.asm_revision, a))
                 }
             };
-            let (seq, mut asm) = match candidate {
+            let (base_asm_rev, mut asm) = match candidate {
                 Ok(v) => v,
                 Err(msg) => {
                     json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
@@ -2493,8 +2912,9 @@ fn handle_client_with_timeout_and_token(
             let built = asm.solve_and_build(0.24);
             let json = {
                 let mut guard = lock_state(&state);
-                if seq > guard.asm_revision {
-                    guard.asm_revision = seq;
+                if guard.asm_revision == base_asm_rev {
+                    guard.asm_seq += 1;
+                    guard.asm_revision = guard.asm_seq;
                     guard.assembly = asm;
                     let out_json = serialize_assembly(&guard.assembly, &built);
                     guard.last_assembly = Some(built);
@@ -3033,6 +3453,8 @@ fn build_initial_state() -> ServerState {
     let last_build = doc.rebuild_incremental(&mut cache, 0.18);
     ServerState {
         doc,
+        undo_stack: Vec::new(),
+        redo_stack: Vec::new(),
         last_build,
         cache,
         section: SectionConfig::default(),
@@ -4604,6 +5026,518 @@ mod tests {
                 .unwrap_or(99),
             0,
             "repaired Web CAD part must rebuild with 0 diagnostics"
+        );
+    }
+
+    #[test]
+    fn http_4xx_mutations_guarantee_zero_state_undo_revision_and_preview_mutation() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // Helper to snapshot full observable HTTP /api/state AND internal server counters
+        let snapshot = |st: &Arc<Mutex<ServerState>>| {
+            let resp = send_http(st, "GET", "/api/state", |_| String::new(), b"");
+            assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+            let state_json: serde_json::Value =
+                serde_json::from_slice(&resp.body).expect("valid /api/state json");
+            let guard = lock_state(st);
+            let doc_bytes = serde_json::to_vec(&guard.doc).expect("serialize doc");
+            let asm_bytes = serde_json::to_vec(&guard.assembly).expect("serialize assembly");
+            let sec_mesh_verts = guard.section_mesh.as_ref().map(|m| m.positions.len());
+            (
+                resp.body,
+                state_json,
+                doc_bytes,
+                asm_bytes,
+                guard.doc_revision,
+                guard.request_seq,
+                guard.section_seq,
+                guard.drawing_seq,
+                guard.asm_revision,
+                guard.asm_seq,
+                sec_mesh_verts,
+            )
+        };
+
+        // 1. Real multi-step HTTP edit sequence:
+        //    Step A: Rename feature via POST /api/command
+        let first_fid = { lock_state(&isolated).doc.features[0].id };
+        let rename_body = serde_json::to_vec(&serde_json::json!({
+            "command": {
+                "type": "rename_feature",
+                "feature_id": first_fid,
+                "new_name": "BasisSkizze_Rev1"
+            }
+        }))
+        .expect("rename json");
+        let r1 = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &rename_body,
+        );
+        assert_eq!(r1.status_line, "HTTP/1.1 200 OK");
+        let r1_v: serde_json::Value = serde_json::from_slice(&r1.body).expect("r1 json");
+        let rev_after_rename = r1_v["state"]["revision"].as_u64().expect("revision");
+        assert_eq!(rev_after_rename, 1);
+
+        //    Step B: Set material via POST /api/command
+        let mat_body = br#"{"command":{"type":"set_material","material":"TitaniumTi6Al4V"}}"#;
+        let r2 = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            mat_body,
+        );
+        assert_eq!(r2.status_line, "HTTP/1.1 200 OK");
+        let r2_v: serde_json::Value = serde_json::from_slice(&r2.body).expect("r2 json");
+        assert_eq!(r2_v["state"]["revision"].as_u64(), Some(2));
+
+        //    Step C: Enable section preview so preview state is non-trivial
+        let sec_ok = send_http(
+            &isolated,
+            "POST",
+            "/api/section",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            br#"{"enabled":true,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(sec_ok.status_line, "HTTP/1.1 200 OK");
+
+        //    Step C2: Dry-run preview via POST /api/command must NOT mutate doc/revision/undo
+        let pre_dry = snapshot(&isolated);
+        let dry_ok = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            br#"{"command":{"type":"set_material","material":"Aluminum6061"},"dry_run":true}"#,
+        );
+        assert_eq!(dry_ok.status_line, "HTTP/1.1 200 OK");
+        let post_dry = snapshot(&isolated);
+        assert_eq!(post_dry.0, pre_dry.0);
+        assert_eq!(post_dry.4, pre_dry.4);
+        assert_eq!(post_dry.5, pre_dry.5);
+
+        //    Step D: Undo ONE step via POST /api/undo so BOTH undo_depth > 0 AND redo_depth > 0!
+        let undo_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/undo",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"",
+        );
+        assert_eq!(
+            undo_resp.status_line, "HTTP/1.1 200 OK",
+            "POST /api/undo must succeed when undo history is non-empty"
+        );
+        let undo_v: serde_json::Value = serde_json::from_slice(&undo_resp.body).expect("undo json");
+        assert_eq!(undo_v["undo_depth"].as_u64(), Some(1));
+        assert_eq!(undo_v["redo_depth"].as_u64(), Some(1));
+
+        // Capture full authoritative pre-4xx baseline snapshot
+        let pre = snapshot(&isolated);
+        let live_doc: PartDocument =
+            serde_json::from_value(pre.1["doc"].clone()).expect("live doc");
+        let boss_idx = live_doc
+            .features
+            .iter()
+            .position(|f| matches!(f.kind, FeatureKind::ExtrudeBoss { .. }))
+            .expect("flange ExtrudeBoss");
+        let boss_id = live_doc.features[boss_idx].id;
+        let sketch_id = match live_doc.features[boss_idx].kind {
+            FeatureKind::ExtrudeBoss { sketch_id, .. } => sketch_id,
+            _ => unreachable!(),
+        };
+
+        // 2. Adversarial 4xx mutations across EVERY endpoint:
+        // 2a. POST /api/command: DAG violation (move ExtrudeBoss above its parent Sketch) -> 400
+        let bad_move = serde_json::to_vec(&serde_json::json!({
+            "command": { "type": "move_feature", "feature_id": boss_id, "target_index": 0 }
+        }))
+        .expect("bad move json");
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &bad_move,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
+
+        // 2b. POST /api/command: DAG violation (delete parent Sketch referenced by ExtrudeBoss) -> 400
+        let bad_del = serde_json::to_vec(&serde_json::json!({
+            "command": { "type": "delete_feature", "feature_id": sketch_id }
+        }))
+        .expect("bad del json");
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &bad_del,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
+
+        // 2c. POST /api/command: Broken TNP reference repair (non-existent face/edge ID) -> 400
+        let bad_tnp = serde_json::to_vec(&serde_json::json!({
+            "command": {
+                "type": "repair_tnp_reference",
+                "feature_id": boss_id,
+                "replacement_face_ids": [999_999],
+                "replacement_edge_ids": []
+            }
+        }))
+        .expect("bad tnp json");
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &bad_tnp,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
+
+        // 2d. POST /api/command: Invalid global parameter expression (NaN / syntax error) & invalid JSON -> 400
+        let bad_param = br#"{"command":{"type":"set_global_parameter","name":"BadP","expression":"NaN","unit":"mm"}}"#;
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            bad_param,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
+
+        let bad_json = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"{not-valid-json",
+        );
+        assert_eq!(bad_json.status_line, "HTTP/1.1 400 Bad Request");
+
+        // 2e. POST /api/doc: DAG ordering violation (move ExtrudeBoss BEFORE its parent Sketch) -> 400
+        let mut dag_broken = live_doc.clone();
+        let moved_boss = dag_broken.features.remove(boss_idx);
+        dag_broken.features.insert(0, moved_boss);
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&dag_broken).expect("dag_broken json"),
+        );
+        assert_eq!(
+            resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/doc with ExtrudeBoss placed before parent Sketch must return 400"
+        );
+
+        // 2f. POST /api/doc: Broken parent reference (ExtrudeBoss pointing to missing sketch_id 999999) -> 400
+        let mut ref_broken = live_doc.clone();
+        if let FeatureKind::ExtrudeBoss {
+            ref mut sketch_id, ..
+        } = ref_broken.features[boss_idx].kind
+        {
+            *sketch_id = 999_999;
+        }
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&ref_broken).expect("ref_broken json"),
+        );
+        assert_eq!(
+            resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/doc with broken sketch_id reference must return 400"
+        );
+
+        // 2g. POST /api/doc: Duplicate feature ID -> 400
+        let mut dup_id_doc = live_doc.clone();
+        dup_id_doc.features[1].id = dup_id_doc.features[0].id;
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&dup_id_doc).expect("dup_id json"),
+        );
+        assert_eq!(
+            resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/doc with duplicate feature ID must return 400"
+        );
+
+        // 2h. POST /api/doc: Cyclic parameter definition & broken TNP reference & malformed JSON -> 400
+        let mut cyc_param_doc = live_doc.clone();
+        cyc_param_doc.set_parameter("P_A", "P_B + 1", "mm", "");
+        cyc_param_doc.set_parameter("P_B", "P_A + 1", "mm", "");
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&cyc_param_doc).expect("cyc_param json"),
+        );
+        assert_eq!(
+            resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/doc with cyclic parameters must return 400"
+        );
+
+        let mut broken_tnp_doc = live_doc.clone();
+        let last_fid = broken_tnp_doc.features.last().expect("last feature").id;
+        broken_tnp_doc.tnp_face_refs.insert(
+            boss_id,
+            vec![hainbuch_core::tnp::TnpFaceKey {
+                feature_id: last_fid, // downstream reference -> TNP DAG violation!
+                role: hainbuch_core::tnp::TnpRole::CapTop,
+                local_index: 0,
+                split_index: 0,
+            }],
+        );
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&broken_tnp_doc).expect("broken_tnp json"),
+        );
+        assert_eq!(
+            resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/doc with downstream TNP reference must return 400"
+        );
+
+        let bad_doc_json = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"{\"corrupt\":",
+        );
+        assert_eq!(bad_doc_json.status_line, "HTTP/1.1 400 Bad Request");
+
+        let bad_import = send_http(
+            &isolated,
+            "POST",
+            "/api/import",
+            |_| "Content-Type: application/octet-stream\r\nX-Filename: bad.step\r\n".to_string(),
+            b"NOT A VALID STEP FILE",
+        );
+        assert_eq!(bad_import.status_line, "HTTP/1.1 400 Bad Request");
+
+        // 2i. POST /api/section: Invalid section axis -> 400
+        let bad_sec = send_http(
+            &isolated,
+            "POST",
+            "/api/section",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            br#"{"enabled":true,"axis":"Q","offset_mm":5.0}"#,
+        );
+        assert_eq!(
+            bad_sec.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/section with invalid axis must return 400"
+        );
+
+        // 2j. POST /api/assembly: Orphan mate referencing non-existent component -> 400
+        let mut bad_asm = AssemblyDocument::empty("BadMateAsm");
+        bad_asm.mates.push(hainbuch_core::assembly::AssemblyMate {
+            id: 1,
+            name: "OrphanMate".into(),
+            comp_a: 999,
+            comp_b: 888,
+            kind: hainbuch_core::assembly::MateKind::Rigid {
+                offset_mm: [0.0, 0.0, 0.0],
+            },
+            suppressed: false,
+            anchor_a: None,
+            anchor_b: None,
+        });
+        let bad_asm_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/assembly",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&bad_asm).expect("bad asm json"),
+        );
+        assert_eq!(
+            bad_asm_resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/assembly with invalid orphan mate must return 400"
+        );
+
+        // 3. Assert BIT-FOR-BIT INVARIANCE of doc, undo/redo depths, revision, request_seq,
+        //    section/preview state, and assembly state after ALL adversarial 4xx requests!
+        let post = snapshot(&isolated);
+        assert_eq!(
+            post.0, pre.0,
+            "GET /api/state JSON payload must be bit-for-bit identical after all 4xx failures"
+        );
+        assert_eq!(post.2, pre.2, "doc bytes must be bit-for-bit unchanged");
+        assert_eq!(
+            post.3, pre.3,
+            "assembly bytes must be bit-for-bit unchanged"
+        );
+        assert_eq!(post.4, pre.4, "doc_revision must be unchanged on 4xx");
+        assert_eq!(post.5, pre.5, "request_seq must be unchanged on 4xx");
+        assert_eq!(post.6, pre.6, "section_seq must be unchanged on 4xx");
+        assert_eq!(post.7, pre.7, "drawing_seq must be unchanged on 4xx");
+        assert_eq!(post.8, pre.8, "asm_revision must be unchanged on 4xx");
+        assert_eq!(post.9, pre.9, "asm_seq must be unchanged on 4xx");
+        assert_eq!(
+            post.10, pre.10,
+            "section preview mesh must be unchanged on 4xx"
+        );
+        assert_eq!(post.1["undo_depth"].as_u64(), Some(1));
+        assert_eq!(post.1["redo_depth"].as_u64(), Some(1));
+
+        // 4. Subsequent valid POST /api/redo must advance revision cleanly by +1 (no skipped revisions!)
+        let redo_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/redo",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"",
+        );
+        assert_eq!(redo_resp.status_line, "HTTP/1.1 200 OK");
+        let redo_v: serde_json::Value = serde_json::from_slice(&redo_resp.body).expect("redo json");
+        assert_eq!(
+            redo_v["revision"].as_u64(),
+            Some(pre.4 + 1),
+            "next valid commit after 4xx storm must advance revision by exactly +1"
+        );
+        assert_eq!(redo_v["undo_depth"].as_u64(), Some(2));
+        assert_eq!(redo_v["redo_depth"].as_u64(), Some(0));
+
+        // 5. Redo past empty -> 400 Bad Request, zero state/revision/undo mutation
+        let pre_empty_redo = snapshot(&isolated);
+        let empty_redo = send_http(
+            &isolated,
+            "POST",
+            "/api/redo",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"",
+        );
+        assert_eq!(empty_redo.status_line, "HTTP/1.1 400 Bad Request");
+        let post_empty_redo = snapshot(&isolated);
+        assert_eq!(post_empty_redo.0, pre_empty_redo.0);
+        assert_eq!(post_empty_redo.4, pre_empty_redo.4);
+        assert_eq!(post_empty_redo.5, pre_empty_redo.5);
+    }
+
+    #[test]
+    fn web_frontend_routes_tree_mutations_via_api_command_and_pushes_undo_only_after_2xx() {
+        // Feature-tree Suppress, Move Up/Down, Delete, Rename must route through POST /api/command
+        // (using DomainCommand::Batch for multi-select), never pre-pushing browser undo before 2xx
+        assert!(
+            INDEX_HTML.contains("type: 'rename_feature'"),
+            "Web frontend must route Rename through POST /api/command rename_feature"
+        );
+        assert!(
+            INDEX_HTML.contains("type: 'move_feature'"),
+            "Web frontend must route Move Up/Down & drag-drop through POST /api/command move_feature"
+        );
+        assert!(
+            INDEX_HTML.contains("type: 'delete_feature'"),
+            "Web frontend must route Delete through POST /api/command delete_feature"
+        );
+        assert!(
+            INDEX_HTML.contains("type: 'batch'"),
+            "Web frontend must route multi-select tree mutations through DomainCommand::Batch"
+        );
+        assert!(
+            !INDEX_HTML.contains(
+                "if (nm && nm !== f.name) { pushUndoSnapshot(); f.name = nm; pushDocNow(); }"
+            ),
+            "Rename must not bypass /api/command or pre-push undo before 2xx"
+        );
+        assert!(
+            !INDEX_HTML.contains("action: () => { pushUndoSnapshot(); targets.forEach(n => { n.suppressed = anyActive; }); pushDocNow(); }"),
+            "Context-menu Suppress must not bypass /api/command or pre-push undo before 2xx"
+        );
+        assert!(
+            !INDEX_HTML.contains("action: () => { pushUndoSnapshot(); const [m] = doc.features.splice(idx, 1); doc.features.splice(idx - 1, 0, m); pushDocNow(); }"),
+            "Move Up must not bypass /api/command"
+        );
+        assert!(
+            !INDEX_HTML.contains("action: () => { pushUndoSnapshot(); const [m] = doc.features.splice(idx, 1); doc.features.splice(idx + 1, 0, m); pushDocNow(); }"),
+            "Move Down must not bypass /api/command"
+        );
+        assert!(
+            INDEX_HTML.contains("async function commitDocMutation("),
+            "Raw /api/doc mutations must use commitDocMutation() that pushes undo ONLY after 2xx and reverts via fetchState on 4xx"
+        );
+        assert!(
+            !INDEX_HTML.contains("if (spec) {\n        pushUndoSnapshot();"),
+            "Manipulator drag start must capture preSnap without pushing docUndoStack before commit"
+        );
+    }
+
+    #[test]
+    fn http_4xx_command_doc_section_drawing_never_mutate_counters_or_accept_dag_cycle() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // 1. Failing POST /api/command (400) must NOT advance request_seq or cause revision jump
+        let seq_before = lock_state(&isolated).request_seq;
+        let bad_cmd = send_http(
+            &isolated,
+            "POST",
+            "/api/command",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            br#"{"command":{"type":"delete_feature","feature_id":999999}}"#,
+        );
+        assert_eq!(bad_cmd.status_line, "HTTP/1.1 400 Bad Request");
+        assert_eq!(
+            lock_state(&isolated).request_seq,
+            seq_before,
+            "400 POST /api/command must NOT mutate request_seq"
+        );
+
+        // 2. POST /api/doc with ExtrudeBoss moved above its parent Sketch must return 400 and leave doc/revision untouched
+        let (orig_doc, orig_rev) = {
+            let g = lock_state(&isolated);
+            (g.doc.clone(), g.doc_revision)
+        };
+        let mut dag_bad = orig_doc.clone();
+        let boss_idx = dag_bad
+            .features
+            .iter()
+            .position(|f| matches!(f.kind, FeatureKind::ExtrudeBoss { .. }))
+            .expect("ExtrudeBoss");
+        let moved = dag_bad.features.remove(boss_idx);
+        dag_bad.features.insert(0, moved);
+        let bad_doc_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &serde_json::to_vec(&dag_bad).expect("serialize dag_bad"),
+        );
+        assert_eq!(
+            bad_doc_resp.status_line, "HTTP/1.1 400 Bad Request",
+            "POST /api/doc with DAG violation must return 400 Bad Request"
+        );
+        assert_eq!(lock_state(&isolated).doc_revision, orig_rev);
+
+        // 3. POST /api/drawing/generate on an empty part (400) must NOT mutate drawing_seq
+        let empty_st = Arc::new(Mutex::new({
+            let mut st = build_initial_state();
+            st.doc = PartDocument::empty("EmptyForDrawing400");
+            st.last_build = st.doc.rebuild_incremental(&mut st.cache, 0.18);
+            st
+        }));
+        let drw_seq_before = lock_state(&empty_st).drawing_seq;
+        let drw_400 = send_http(
+            &empty_st,
+            "POST",
+            "/api/drawing/generate",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            b"",
+        );
+        assert_eq!(drw_400.status_line, "HTTP/1.1 400 Bad Request");
+        assert_eq!(
+            lock_state(&empty_st).drawing_seq,
+            drw_seq_before,
+            "400 POST /api/drawing/generate must NOT mutate drawing_seq"
         );
     }
 }

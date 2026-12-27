@@ -50,6 +50,7 @@ jobs:
             libocct-data-exchange-dev \
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \
+            libocct-ocaf-dev \
             libgtk-3-dev \
             gmsh \
             calculix-ccx
@@ -238,16 +239,21 @@ jobs:
               raise SystemExit('ERROR: dumpbin.exe not found under Visual Studio VC\\Tools\\MSVC')
           print('dumpbin:', dumpbin)
 
+          # Strict explicit allowlist of built-in Windows 10/11 OS system DLLs only
+          # (intentionally NOT a System32 glob so runner-specific DLLs cannot leak past packaging).
+          # DXCORE: built-in DirectX Core adapter enumeration (wgpu/DX12 alongside DXGI/D3D12).
+          # SHFOLDER: built-in Windows shell folder compatibility DLL (companion to SHELL32/SHLWAPI).
+          # WINMMBASE: built-in Windows multimedia base DLL (companion to WINMM).
           WIN_OS_DLLS = {
               'KERNEL32', 'KERNELBASE', 'NTDLL', 'USER32', 'GDI32', 'GDIPLUS', 'MSIMG32',
-              'SHELL32', 'SHLWAPI', 'SHCORE', 'ADVAPI32', 'SECHOST', 'RPCRT4',
+              'SHELL32', 'SHLWAPI', 'SHCORE', 'SHFOLDER', 'ADVAPI32', 'SECHOST', 'RPCRT4',
               'OLE32', 'OLEAUT32', 'COMBASE', 'COMDLG32', 'COMCTL32', 'IMM32',
               'UXTHEME', 'DWMAPI', 'WS2_32', 'WSOCK32', 'MSWSOCK', 'DNSAPI', 'WINHTTP',
               'WININET', 'CRYPT32', 'NCRYPT', 'SECUR32', 'BCRYPT', 'BCRYPTPRIMITIVES',
               'USERENV', 'AUTHZ', 'NETAPI32', 'NETUTILS', 'SAMCLI', 'SRVCLI', 'WKSCLI',
               'LOGONCLI', 'MPR', 'WINSPOOL', 'OLEACC', 'HID', 'WINUSB', 'IMAGEHLP',
               'SENSAPI', 'D3D9', 'D3D11', 'D3D12', 'MSVCRT',
-              'D3DCOMPILER_47', 'DXGI', 'OPENGL32', 'GLU32', 'WINMM', 'AVRT',
+              'D3DCOMPILER_47', 'DXGI', 'DXCORE', 'OPENGL32', 'GLU32', 'WINMM', 'WINMMBASE', 'AVRT',
               'MMDEVAPI', 'PROPSYS', 'SETUPAPI', 'CFGMGR32', 'POWRPROF', 'VERSION',
               'DBGHELP', 'PSAPI', 'IPHLPAPI', 'PDH', 'WTSAPI32', 'USP10',
               'DWRITE', 'D2D1', 'WINDOWSCODECS', 'WINTRUST', 'NORMALIZ',
@@ -445,17 +451,38 @@ jobs:
   build-macos:
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install OpenCASCADE, Gmsh & CalculiX via Homebrew
+      - name: Cache Homebrew bottles & downloads (macOS)
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-${{ runner.os }}-${{ runner.arch }}-occt-gmsh-v1
+          restore-keys: |
+            homebrew-${{ runner.os }}-${{ runner.arch }}-occt-
+
+      - name: Install OpenCASCADE & Gmsh via Homebrew
+        run: brew install opencascade gmsh
+
+      - name: Install CalculiX via Homebrew (optional, prebuilt bottle only)
+        timeout-minutes: 5
+        continue-on-error: true
         run: |
-          brew install opencascade gmsh
-          (brew tap costerwi/calculix \
-            && (brew trust --formula costerwi/calculix/calculix-ccx || true) \
-            && brew install costerwi/calculix/calculix-ccx) \
-            || echo "::warning::calculix-ccx Homebrew install skipped"
+          set -euo pipefail
+          brew tap costerwi/calculix
+          HAS_BOTTLE=$(brew info --json=v2 costerwi/calculix/calculix-ccx | python3 -c 'import sys, json; f = json.load(sys.stdin)["formulae"][0]; print("yes" if f.get("versions", {}).get("bottle") and f.get("bottle", {}).get("stable", {}).get("files") else "no")')
+          if [[ "$HAS_BOTTLE" == "yes" ]]; then
+            (brew trust --formula costerwi/calculix/calculix-ccx || true)
+            brew install --force-bottle costerwi/calculix/calculix-ccx
+          else
+            echo "::warning::Skipping costerwi/calculix/calculix-ccx on macOS release runner (no prebuilt Homebrew bottle available; source compilation of CalculiX/Fortran risks 60-minute runner timeout; CalculiX .inp export remains available)"
+          fi
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -871,6 +898,7 @@ jobs:
             libocct-data-exchange-dev \
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \
+            libocct-ocaf-dev \
             libgtk-3-dev \
             gmsh \
             calculix-ccx \
@@ -1289,12 +1317,11 @@ jobs:
   release:
     needs: [release-gate, build-windows, build-macos, build-linux]
     if: >-
-      always() &&
       startsWith(github.ref, 'refs/tags/v') &&
       needs.release-gate.result == 'success' &&
       needs.build-windows.result == 'success' &&
-      needs.build-linux.result == 'success' &&
-      (needs.build-macos.result == 'success' || needs.build-macos.result == 'cancelled')
+      needs.build-macos.result == 'success' &&
+      needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -1339,17 +1366,29 @@ jobs:
                   "macOS (arm64 DMG), Linux (x86_64 tar.gz + deb), and SHA256SUMS.txt.\n"
               )
 
-          has_macos = os.path.exists("release-assets/Hainbuch-CAD-macOS-arm64.dmg")
+          required_assets = [
+              "Hainbuch-CAD-Setup.exe",
+              "Hainbuch-CAD-Portable-Win64.zip",
+              "Hainbuch-CAD-macOS-arm64.dmg",
+              "Hainbuch-CAD-Linux-x86_64.tar.gz",
+              "Hainbuch-CAD-Linux-x86_64.deb",
+              "SHA256SUMS.txt",
+          ]
+          missing_assets = [
+              asset
+              for asset in required_assets
+              if not os.path.isfile(os.path.join("release-assets", asset))
+          ]
+          if missing_assets:
+              raise SystemExit(
+                  f"ERROR: Refusing to publish incomplete release; missing required assets: {missing_assets}"
+              )
+
           body += (
               "\n---\n\n"
               "### Release Assets\n"
               "- **Windows x64:** `Hainbuch-CAD-Setup.exe` & `Hainbuch-CAD-Portable-Win64.zip`\n"
-          )
-          if has_macos:
-              body += "- **macOS Apple Silicon:** `Hainbuch-CAD-macOS-arm64.dmg`\n"
-          else:
-              body += "- **macOS Apple Silicon:** *(hosted runner capacity unavailable during tag build — build locally with `./build-macos.sh`)*\n"
-          body += (
+              "- **macOS Apple Silicon:** `Hainbuch-CAD-macOS-arm64.dmg`\n"
               "- **Linux x86_64:** `Hainbuch-CAD-Linux-x86_64.tar.gz` & `Hainbuch-CAD-Linux-x86_64.deb`\n"
               "- **Checksums:** `SHA256SUMS.txt`\n"
           )

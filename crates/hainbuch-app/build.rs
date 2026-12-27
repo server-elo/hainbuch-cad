@@ -3,12 +3,12 @@ fn main() {
     println!("cargo:rerun-if-changed=../../assets/HainbuchCAD.ico");
     #[cfg(windows)]
     {
+        const ICON_PATH: &str = "../../assets/HainbuchCAD.ico";
         let pkg_ver = env!("CARGO_PKG_VERSION");
         let win_ver = format!("{pkg_ver}.0");
         let mut res = winresource::WindowsResource::new();
-        let ico = std::path::Path::new("../../assets/HainbuchCAD.ico");
-        if ico.exists() {
-            res.set_icon(ico.to_str().unwrap());
+        if std::path::Path::new(ICON_PATH).exists() {
+            res.set_icon(ICON_PATH);
         }
         res.set("ProductName", "Hainbuch CAD");
         res.set(
@@ -18,6 +18,11 @@ fn main() {
         res.set("CompanyName", "Hainbuch CAD");
         res.set("FileVersion", &win_ver);
         res.set("ProductVersion", &win_ver);
-        let _ = res.compile();
+        if let Err(err) = res.compile() {
+            eprintln!(
+                "error: failed to compile Windows executable resources for Hainbuch CAD: {err}"
+            );
+            std::process::exit(1);
+        }
     }
 }

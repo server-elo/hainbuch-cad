@@ -11,21 +11,48 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Phase 1: Cross-platform compile & strict static lint gate (Linux, macOS, Windows)
+  # Separated from runtime test execution so platform-conditional Clippy/compile regressions
+  # are caught immediately on all three OSes without waiting for heavy FEM/assembly test suites.
   lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Rust stable (clippy)
+      - name: Setup Rust stable (clippy & rustfmt)
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo dependencies & build artifacts
+      - name: Cache Cargo dependencies & lint build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-lint"
+
+      - name: Cache Homebrew bottles & downloads (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-${{ runner.os }}-${{ runner.arch }}-occt-v1
+          restore-keys: |
+            homebrew-${{ runner.os }}-${{ runner.arch }}-occt-
+
+      - name: Install OpenCASCADE (macOS)
+        if: runner.os == 'macOS'
+        run: brew install opencascade
 
       - name: Install OpenCASCADE & GTK3 (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -33,13 +60,44 @@ jobs:
             libocct-data-exchange-dev \
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \
+            libocct-ocaf-dev \
             libgtk-3-dev
 
+      - name: Install OpenCASCADE (Windows)
+        if: runner.os == 'Windows'
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: occt-env
+          create-args: >-
+            -c conda-forge
+            occt
+            tbb-devel
+
+      - name: Configure Windows OCCT PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $envRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env"
+          $occtRoot = Join-Path $envRoot "Library"
+          echo "OCCT_ROOT=$occtRoot" >> $env:GITHUB_ENV
+          foreach ($dir in @(
+            (Join-Path $occtRoot "bin"),
+            (Join-Path $occtRoot "mingw-w64\bin"),
+            (Join-Path $occtRoot "usr\bin"),
+            (Join-Path $envRoot "bin"),
+            (Join-Path $envRoot "Scripts")
+          )) {
+            if (Test-Path $dir) {
+              echo $dir >> $env:GITHUB_PATH
+            }
+          }
+
       - name: Check Rust Formatting (rustfmt)
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
-      - name: Check Workspace & Tests
-        run: cargo check --workspace --tests
+      - name: Check Workspace & All Targets (Compile Gate)
+        run: cargo check --workspace --all-targets
 
       - name: Run Strict Clippy across Workspace (-D warnings -D dead_code)
         run: >-
@@ -47,9 +105,11 @@ jobs:
           -D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unreachable_code
 
       - name: Verify Documentation, Version & 36-Tool MCP Consistency
+        if: runner.os == 'Linux'
         run: cargo test -p hainbuch-agent --test docs_consistency
 
       - name: Run Native C++17 ASan + UBSan Cancellation Safety Harness
+        if: runner.os == 'Linux'
         run: |
           g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
             crates/hainbuch-kernel/cpp/test_cancel_safety_asan.cpp \
@@ -57,19 +117,37 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             /tmp/test_cancel_safety_asan
 
-  build:
+  # Phase 2: Cross-platform runtime test execution (100% workspace tests + mandatory Gmsh)
+  # Runs in --release (opt-level=3, strict release benchmark thresholds) with parallel test-binary
+  # codegen and symbols retained for CI backtraces, isolated from production LTO release builds.
+  test:
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo dependencies & build artifacts
+      - name: Cache Cargo dependencies & test build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-test-release"
+
+      - name: Cache Homebrew bottles & downloads (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-${{ runner.os }}-${{ runner.arch }}-occt-gmsh-v1
+          restore-keys: |
+            homebrew-${{ runner.os }}-${{ runner.arch }}-occt-
 
       - name: Install OpenCASCADE & Gmsh (macOS)
         if: runner.os == 'macOS'
@@ -84,6 +162,7 @@ jobs:
             libocct-data-exchange-dev \
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \
+            libocct-ocaf-dev \
             libgtk-3-dev \
             gmsh \
             calculix-ccx
@@ -119,10 +198,88 @@ jobs:
             }
           }
 
-      - name: Run Workspace Tests (with mandatory Gmsh Tet4/Tet10 verification)
+      - name: Run Full Workspace Tests (--release, Mandatory Gmsh Tet4/Tet10)
         env:
           HAINBUCH_REQUIRE_GMSH: "1"
-        run: cargo test --workspace
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+        run: cargo test --release --workspace --no-fail-fast
+
+  # Phase 3: Cross-platform production release binary build verification (full LTO profile)
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & release build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-build-release"
+
+      - name: Cache Homebrew bottles & downloads (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-${{ runner.os }}-${{ runner.arch }}-occt-v1
+          restore-keys: |
+            homebrew-${{ runner.os }}-${{ runner.arch }}-occt-
+
+      - name: Install OpenCASCADE (macOS)
+        if: runner.os == 'macOS'
+        run: brew install opencascade
+
+      - name: Install OpenCASCADE & GTK3 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::="--force-confold" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
+            libocct-data-exchange-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-modeling-data-dev \
+            libocct-ocaf-dev \
+            libgtk-3-dev
+
+      - name: Install OpenCASCADE (Windows)
+        if: runner.os == 'Windows'
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: occt-env
+          create-args: >-
+            -c conda-forge
+            occt
+            tbb-devel
+
+      - name: Configure Windows OCCT PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $envRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env"
+          $occtRoot = Join-Path $envRoot "Library"
+          echo "OCCT_ROOT=$occtRoot" >> $env:GITHUB_ENV
+          foreach ($dir in @(
+            (Join-Path $occtRoot "bin"),
+            (Join-Path $occtRoot "mingw-w64\bin"),
+            (Join-Path $occtRoot "usr\bin"),
+            (Join-Path $envRoot "bin"),
+            (Join-Path $envRoot "Scripts")
+          )) {
+            if (Test-Path $dir) {
+              echo $dir >> $env:GITHUB_PATH
+            }
+          }
 
       - name: Build Release Binaries (Desktop + AI-Agent MCP/CLI + Web CAD)
         run: cargo build --release -p hainbuch-app -p hainbuch-agent -p hainbuch-web

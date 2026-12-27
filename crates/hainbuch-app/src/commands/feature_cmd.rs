@@ -2140,24 +2140,49 @@ impl PendingFeatureCmd {
         }
     }
 
-    /// Commits this pending command into `ctrl` with a single atomic Undo snapshot,
-    /// using the typed `PartDocument` builders for Direct Editing and Deep Heal.
+    /// Commits this pending command into `ctrl` atomically with a single Undo snapshot,
+    /// staging all feature creation, rollback-bar alignment, TNP binding, and OCCT B-Rep rebuild
+    /// on a cloned candidate document first so any rebuild failure rolls back with ZERO mutation
+    /// to `ctrl.doc`, `ctrl.undo`, `ctrl.redo_labels`, `ctrl.active_tx`, `ctrl.rebuild_cache`,
+    /// or `ctrl.mesh`.
     pub fn commit(mut self, ctrl: &mut DocumentController) -> Result<FeatureId, String> {
+        fn error_diag_identity(
+            d: &hainbuch_core::FeatureDiagnostic,
+        ) -> (FeatureId, String, Option<String>, String) {
+            (
+                d.feature_id,
+                format!("{:?}", d.code),
+                d.kernel_code.map(|kc| format!("{kc:?}")),
+                d.message.clone(),
+            )
+        }
+
         self.validate_before_commit()?;
         // Stop any active background preview worker BEFORE touching OCCT on commit so the worker
-        // never contends for `g_occt_kernel_mutex` during `ctrl.rebuild()`.
+        // never contends for `g_occt_kernel_mutex` during staged rebuild.
         self.cancel_preview();
 
-        ctrl.push_undo_labeled(format!("Feature: {}", self.name));
+        let prev_error_identities: std::collections::HashSet<_> = ctrl
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == hainbuch_core::eval::Severity::Error)
+            .map(error_diag_identity)
+            .collect();
+
+        let feature_label = format!("Feature: {}", self.name);
+        let feature_name_for_err = self.name.clone();
         let mesh_ref = (!ctrl.mesh.faces.is_empty()).then_some(ctrl.mesh.as_ref());
+        let mut candidate = ctrl.doc.clone();
+        let prev_len = candidate.features.len();
+
         let fid = match self.kind {
             FeatureKind::DeleteFace {
                 face_ids,
                 face_signatures,
             } => {
-                let id = ctrl.doc.add_delete_face(self.name, face_ids, mesh_ref);
+                let id = candidate.add_delete_face(self.name, face_ids, mesh_ref);
                 if !face_signatures.is_empty() {
-                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                    if let Some(node) = candidate.feature_mut(id) {
                         if let FeatureKind::DeleteFace {
                             face_signatures: ref mut sigs,
                             ..
@@ -2176,11 +2201,9 @@ impl PendingFeatureCmd {
                 face_signature,
                 offset_mm,
             } => {
-                let id = ctrl
-                    .doc
-                    .add_move_face(self.name, face_id, offset_mm, mesh_ref);
+                let id = candidate.add_move_face(self.name, face_id, offset_mm, mesh_ref);
                 if let Some(sig) = face_signature {
-                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                    if let Some(node) = candidate.feature_mut(id) {
                         if let FeatureKind::MoveFace {
                             face_signature: ref mut s,
                             ..
@@ -2200,8 +2223,8 @@ impl PendingFeatureCmd {
                 plane,
                 plane_feature_id,
             } => {
-                let id = ctrl.doc.add_split_face(self.name, face_id, plane, mesh_ref);
-                if let Some(node) = ctrl.doc.feature_mut(id) {
+                let id = candidate.add_split_face(self.name, face_id, plane, mesh_ref);
+                if let Some(node) = candidate.feature_mut(id) {
                     if let FeatureKind::SplitFace {
                         face_signature: ref mut s,
                         plane_feature_id: ref mut pfid,
@@ -2216,9 +2239,9 @@ impl PendingFeatureCmd {
                 }
                 id
             }
-            FeatureKind::DeepHeal => ctrl.doc.add_deep_heal(self.name),
-            FeatureKind::Sketch3D { sketch } => ctrl.doc.add_sketch_3d(self.name, sketch),
-            FeatureKind::SheetMetal { part } => ctrl.doc.add_sheet_metal(self.name, part),
+            FeatureKind::DeepHeal => candidate.add_deep_heal(self.name),
+            FeatureKind::Sketch3D { sketch } => candidate.add_sketch_3d(self.name, sketch),
+            FeatureKind::SheetMetal { part } => candidate.add_sheet_metal(self.name, part),
             FeatureKind::TextEngrave {
                 text,
                 plane,
@@ -2230,7 +2253,7 @@ impl PendingFeatureCmd {
                 spacing_mm,
                 emboss,
             } => {
-                let id = ctrl.doc.add_text_engrave(
+                let id = candidate.add_text_engrave(
                     self.name,
                     text,
                     plane,
@@ -2243,7 +2266,7 @@ impl PendingFeatureCmd {
                     mesh_ref,
                 );
                 if let Some(sig) = face_signature {
-                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                    if let Some(node) = candidate.feature_mut(id) {
                         if let FeatureKind::TextEngrave {
                             face_signature: ref mut s,
                             ..
@@ -2263,7 +2286,7 @@ impl PendingFeatureCmd {
                 thickness_mm,
                 both_sides,
             } => {
-                let id = ctrl.doc.add_thicken_surface(
+                let id = candidate.add_thicken_surface(
                     self.name,
                     face_id,
                     thickness_mm,
@@ -2271,7 +2294,7 @@ impl PendingFeatureCmd {
                     mesh_ref,
                 );
                 if let Some(sig) = face_signature {
-                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                    if let Some(node) = candidate.feature_mut(id) {
                         if let FeatureKind::ThickenSurface {
                             face_signature: ref mut s,
                             ..
@@ -2288,38 +2311,30 @@ impl PendingFeatureCmd {
             FeatureKind::FillPatch {
                 boundary_3d,
                 thickness_mm,
-            } => ctrl
-                .doc
-                .add_fill_patch(self.name, boundary_3d, thickness_mm),
+            } => candidate.add_fill_patch(self.name, boundary_3d, thickness_mm),
             FeatureKind::SurfaceKnit { tolerance_mm } => {
-                ctrl.doc.add_surface_knit(self.name, tolerance_mm)
+                candidate.add_surface_knit(self.name, tolerance_mm)
             }
             FeatureKind::RuledSurface {
                 loop_a_3d,
                 loop_b_3d,
                 thickness_mm,
-            } => ctrl
-                .doc
-                .add_ruled_surface(self.name, loop_a_3d, loop_b_3d, thickness_mm),
+            } => candidate.add_ruled_surface(self.name, loop_a_3d, loop_b_3d, thickness_mm),
             FeatureKind::SurfaceTrim {
                 plane_origin_mm,
                 plane_normal,
-            } => ctrl
-                .doc
-                .add_surface_trim(self.name, plane_origin_mm, plane_normal),
+            } => candidate.add_surface_trim(self.name, plane_origin_mm, plane_normal),
             FeatureKind::SurfaceExtend {
                 face_id,
                 face_signature,
                 distance_mm,
-            } => ctrl
-                .doc
-                .add_surface_extend(self.name, face_id, face_signature, distance_mm),
+            } => candidate.add_surface_extend(self.name, face_id, face_signature, distance_mm),
             FeatureKind::BoundaryPatchG2 {
                 boundary_3d,
                 interior_guides_3d,
                 thickness_mm,
                 support_face_id,
-            } => ctrl.doc.push_feature(
+            } => candidate.push_feature(
                 self.name,
                 FeatureKind::BoundaryPatchG2 {
                     boundary_3d,
@@ -2334,7 +2349,7 @@ impl PendingFeatureCmd {
                 guide_curve_3d,
                 num_sections,
                 twist_deg,
-            } => ctrl.doc.add_guide_loft(
+            } => candidate.add_guide_loft(
                 self.name,
                 start_loop_3d,
                 end_loop_3d,
@@ -2346,26 +2361,48 @@ impl PendingFeatureCmd {
                 curve_3d,
                 count,
                 align_tangent,
-            } => ctrl
-                .doc
-                .add_curve_driven_pattern(self.name, curve_3d, count, align_tangent),
-            FeatureKind::WeldmentFrame { spec } => ctrl.doc.add_weldment_frame(self.name, spec),
-            FeatureKind::PipeRouting { spec } => ctrl.doc.add_pipe_routing(self.name, spec),
-            other => ctrl.doc.push_feature(self.name, other),
+            } => candidate.add_curve_driven_pattern(self.name, curve_3d, count, align_tangent),
+            FeatureKind::WeldmentFrame { spec } => candidate.add_weldment_frame(self.name, spec),
+            FeatureKind::PipeRouting { spec } => candidate.add_pipe_routing(self.name, spec),
+            other => candidate.push_feature(self.name, other),
         };
-        // Align committed insertion position with sync & async preview when rollback bar is active.
-        if let Some(rb) = ctrl.doc.rollback_count {
-            let insert_idx = rb.min(ctrl.doc.features.len().saturating_sub(1));
-            if let Some(cur_pos) = ctrl.doc.features.iter().position(|f| f.id == fid) {
+        // Align committed insertion position with sync & async preview when rollback bar is active:
+        // unconditionally advance `rollback_count = Some(insert_idx + 1)` whenever rolled back
+        // (including `rb == prev_len` end-of-tree and `rb == 0` on empty docs) so the newly
+        // committed feature is never silently hidden behind the rollback bar.
+        if let Some(rb) = candidate.rollback_count {
+            let insert_idx = rb.min(prev_len);
+            if let Some(cur_pos) = candidate.features.iter().position(|f| f.id == fid) {
                 if cur_pos > insert_idx {
-                    let node = ctrl.doc.features.remove(cur_pos);
-                    ctrl.doc.features.insert(insert_idx, node);
-                    ctrl.doc.rollback_count = Some(insert_idx + 1);
+                    let node = candidate.features.remove(cur_pos);
+                    candidate.features.insert(insert_idx, node);
                 }
+                candidate.rollback_count = Some(insert_idx + 1);
             }
         }
-        ctrl.doc.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);
-        ctrl.rebuild();
+        candidate.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);
+
+        let deflection = ctrl.mesh_quality_preset.deflection_mm();
+        let mut staged_cache = std::mem::take(&mut self.rebuild_cache);
+        let out = candidate.rebuild_incremental(&mut staged_cache, deflection);
+        let new_errors: Vec<String> = out
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.severity == hainbuch_core::eval::Severity::Error
+                    && (d.feature_id == fid
+                        || !prev_error_identities.contains(&error_diag_identity(d)))
+            })
+            .map(|d| format!("[{:?}] {}", d.code, d.message))
+            .collect();
+        if !new_errors.is_empty() {
+            return Err(format!(
+                "Feature '{feature_name_for_err}' konnte nicht uebernommen werden (atomarer Rollback): {}",
+                new_errors.join("; ")
+            ));
+        }
+
+        ctrl.commit_staged_document_with_undo(candidate, out, staged_cache, feature_label);
         Ok(fid)
     }
 }
@@ -3349,5 +3386,332 @@ mod tests {
                 wc[2]
             );
         }
+    }
+
+    #[test]
+    fn rollback_bar_end_of_tree_and_mid_tree_preview_commit_undo_redo_parity() {
+        let mut doc = PartDocument::empty("RollbackParityTest");
+        let mut sk = hainbuch_sketch::Sketch2D::default();
+        sk.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        // Case 1: Rollback bar explicitly parked at end-of-tree (Some(n) where n == features.len())
+        assert_eq!(doc.features.len(), 2);
+        doc.rollback_count = Some(2);
+
+        let mut ctrl = DocumentController::new(doc);
+        let base_vol = ctrl.mass_props.volume_mm3;
+        assert!(
+            (base_vol - 60.0 * 60.0 * 20.0).abs() < 10.0,
+            "unexpected base volume: {base_vol}"
+        );
+
+        let mut hole_cmd = PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        if let FeatureKind::HoleWizard {
+            x_mm,
+            y_mm,
+            diameter_mm,
+            depth_mm,
+            through_all,
+            counterbore_dia_mm,
+            counterbore_depth_mm,
+            ..
+        } = &mut hole_cmd.kind
+        {
+            *x_mm = 0.0;
+            *y_mm = 0.0;
+            *diameter_mm = 12.0;
+            *depth_mm = 30.0;
+            *through_all = true;
+            *counterbore_dia_mm = 0.0;
+            *counterbore_depth_mm = 0.0;
+        }
+        // Sync preview must show the new hole (rollback_count -> Some(3))
+        hole_cmd.preview_dirty = true;
+        hole_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(
+            hole_cmd.preview_error.is_none(),
+            "sync preview error: {:?}",
+            hole_cmd.preview_error
+        );
+        let sync_preview_faces = hole_cmd
+            .preview_mesh
+            .as_ref()
+            .expect("sync preview mesh")
+            .faces
+            .len();
+        assert!(
+            sync_preview_faces > ctrl.mesh.faces.len(),
+            "sync preview must show hole cylindrical face(s): preview={sync_preview_faces} vs base={}",
+            ctrl.mesh.faces.len()
+        );
+
+        // Async preview must also show the new hole
+        hole_cmd.preview_mesh = None;
+        hole_cmd.preview_dirty = true;
+        hole_cmd.has_initial_preview = false;
+        let dispatched = hole_cmd.poll_or_dispatch_async_preview(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(dispatched, "async preview must dispatch");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while std::time::Instant::now() < deadline {
+            let busy = hole_cmd.poll_or_dispatch_async_preview(
+                &ctrl.doc,
+                &ctrl.resolved_planes,
+                ctrl.solid.as_ref(),
+                Some(&ctrl.mesh),
+            );
+            if !busy && (hole_cmd.preview_mesh.is_some() || hole_cmd.preview_error.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(hole_cmd.preview_error.is_none());
+        let async_preview_faces = hole_cmd
+            .preview_mesh
+            .as_ref()
+            .expect("async preview mesh")
+            .faces
+            .len();
+        assert_eq!(async_preview_faces, sync_preview_faces);
+
+        // Commit MUST advance rollback_count from Some(2) -> Some(3) so the hole is NOT hidden!
+        let hole1_fid = hole_cmd.commit(&mut ctrl).expect("commit end-of-tree hole");
+        assert_eq!(ctrl.doc.features.len(), 3);
+        assert_eq!(
+            ctrl.doc.rollback_count,
+            Some(3),
+            "commit at end-of-tree rollback_count=Some(n) must advance rollback_count to Some(n+1)"
+        );
+        let expected_hole_vol = std::f64::consts::PI * 6.0 * 6.0 * 20.0;
+        let hole1_vol = ctrl.mass_props.volume_mm3;
+        assert!(
+            ((base_vol - hole1_vol) - expected_hole_vol).abs() < 15.0,
+            "committed hole must be active and match preview (removed {:.1}, expected {:.1})",
+            base_vol - hole1_vol,
+            expected_hole_vol
+        );
+        assert_eq!(ctrl.mesh.faces.len(), sync_preview_faces);
+
+        // Undo & Redo must preserve exact rollback_count & geometry
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.features.len(), 2);
+        assert_eq!(ctrl.doc.rollback_count, Some(2));
+        assert!((ctrl.mass_props.volume_mm3 - base_vol).abs() < 5.0);
+
+        assert!(ctrl.redo_step());
+        assert_eq!(ctrl.doc.features.len(), 3);
+        assert_eq!(ctrl.doc.rollback_count, Some(3));
+        assert!((ctrl.mass_props.volume_mm3 - hole1_vol).abs() < 5.0);
+
+        // Case 2: Mid-tree rollback bar (add a second hole at index 2 while rolled back to Some(2))
+        ctrl.doc.rollback_count = Some(2);
+        ctrl.rebuild_no_autosave();
+        assert!((ctrl.mass_props.volume_mm3 - base_vol).abs() < 5.0);
+
+        let mut hole2_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        hole2_cmd.name = "MidTreeHole".into();
+        if let FeatureKind::HoleWizard {
+            x_mm,
+            y_mm,
+            diameter_mm,
+            depth_mm,
+            through_all,
+            counterbore_dia_mm,
+            counterbore_depth_mm,
+            ..
+        } = &mut hole2_cmd.kind
+        {
+            *x_mm = 18.0;
+            *y_mm = 0.0;
+            *diameter_mm = 8.0;
+            *depth_mm = 30.0;
+            *through_all = true;
+            *counterbore_dia_mm = 0.0;
+            *counterbore_depth_mm = 0.0;
+        }
+        hole2_cmd.preview_dirty = true;
+        hole2_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(hole2_cmd.preview_error.is_none());
+        let hole2_fid = hole2_cmd.commit(&mut ctrl).expect("commit mid-tree hole");
+        assert_eq!(ctrl.doc.features.len(), 4);
+        assert_eq!(
+            ctrl.doc.features[2].id, hole2_fid,
+            "mid-tree committed feature must be inserted at rollback position 2"
+        );
+        assert_eq!(
+            ctrl.doc.features[3].id, hole1_fid,
+            "previously downstream feature must remain behind rollback bar at index 3"
+        );
+        assert_eq!(ctrl.doc.rollback_count, Some(3));
+        let expected_h2_vol = std::f64::consts::PI * 4.0 * 4.0 * 20.0;
+        assert!(
+            ((base_vol - ctrl.mass_props.volume_mm3) - expected_h2_vol).abs() < 15.0,
+            "only mid-tree hole2 should be active behind rollback_count=Some(3)"
+        );
+
+        // Undo mid-tree commit restores rollback_count=Some(2) & 3 features; Redo restores 4 features & Some(3)
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.features.len(), 3);
+        assert_eq!(ctrl.doc.rollback_count, Some(2));
+        assert!(ctrl.redo_step());
+        assert_eq!(ctrl.doc.features.len(), 4);
+        assert_eq!(ctrl.doc.rollback_count, Some(3));
+
+        // Rolling forward to end (None) evaluates BOTH holes cleanly
+        ctrl.doc.rollback_count = None;
+        ctrl.rebuild_no_autosave();
+        assert!(
+            ((base_vol - ctrl.mass_props.volume_mm3) - (expected_hole_vol + expected_h2_vol)).abs()
+                < 25.0,
+            "unrolling to end must evaluate both hole1 and hole2"
+        );
+
+        // Case 3: Empty document with rollback_count = Some(0)
+        let mut empty_doc = PartDocument::empty("EmptyRollbackZero");
+        empty_doc.rollback_count = Some(0);
+        let mut empty_ctrl = DocumentController::new(empty_doc);
+        let rp_cmd = PendingFeatureCmd::start_ref_plane_offset(BasePlane::Top, None, "Oben", 15.0);
+        let _rp_fid = rp_cmd
+            .commit(&mut empty_ctrl)
+            .expect("commit RefPlane at rollback_count=Some(0)");
+        assert_eq!(
+            empty_ctrl.doc.rollback_count,
+            Some(1),
+            "commit on empty doc with rollback_count=Some(0) must advance to Some(1)"
+        );
+    }
+
+    #[test]
+    fn failed_feature_commit_rolls_back_atomically_preserving_doc_undo_redo_and_solid() {
+        let mut doc = PartDocument::empty("AtomicCommitRollbackTest");
+        let mut sk = hainbuch_sketch::Sketch2D::default();
+        sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut ctrl = DocumentController::new(doc);
+
+        // Commit two valid features and undo one so BOTH undo & redo stacks are populated!
+        let rp1 = PendingFeatureCmd::start_ref_plane_offset(BasePlane::Top, None, "Oben", 10.0);
+        rp1.commit(&mut ctrl).expect("commit rp1");
+        let rp2 = PendingFeatureCmd::start_ref_plane_offset(BasePlane::Top, None, "Oben", 25.0);
+        rp2.commit(&mut ctrl).expect("commit rp2");
+        assert!(ctrl.undo_step());
+        assert!(ctrl.undo.can_undo());
+        assert!(ctrl.undo.can_redo());
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert_eq!(ctrl.redo_labels.len(), 1);
+
+        let before_doc_json = serde_json::to_string(&ctrl.doc).expect("before doc json");
+        let before_undo_labels = ctrl.undo_labels.clone();
+        let before_redo_labels = ctrl.redo_labels.clone();
+        let before_mesh_rev = ctrl.mesh_revision;
+        let before_vol = ctrl.mass_props.volume_mm3;
+        let before_diag_len = ctrl.diagnostics.len();
+        let first_edge = ctrl.mesh.edges[0].id;
+
+        // 1. Oversized Fillet (R=25 mm on 20 mm cube) must fail commit & roll back atomically!
+        let mut bad_fillet = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Fillet,
+            None,
+            &[first_edge],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        if let FeatureKind::Fillet { radius_mm, .. } = &mut bad_fillet.kind {
+            *radius_mm = 25.0;
+        }
+        let err1 = bad_fillet.commit(&mut ctrl);
+        assert!(
+            err1.is_err(),
+            "oversized Fillet commit must return Err and roll back atomically"
+        );
+
+        // 2. ExtrudeBoss referencing non-existent sketch ID must fail commit & roll back atomically!
+        let bad_extrude =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(999_999), &[], &[]);
+        let err2 = bad_extrude.commit(&mut ctrl);
+        assert!(
+            err2.is_err(),
+            "ExtrudeBoss with missing sketch_id must return Err and roll back atomically"
+        );
+
+        // 3. MoveFace referencing non-existent face ID must fail commit & roll back atomically!
+        let mut bad_move =
+            PendingFeatureCmd::start(PendingFeatureType::MoveFace, None, &[], &[999_999]);
+        if let FeatureKind::MoveFace {
+            face_id, offset_mm, ..
+        } = &mut bad_move.kind
+        {
+            *face_id = 999_999;
+            *offset_mm = 5.0;
+        }
+        let err3 = bad_move.commit(&mut ctrl);
+        assert!(
+            err3.is_err(),
+            "MoveFace with non-existent face_id must return Err and roll back atomically"
+        );
+
+        // Assert ZERO mutation to doc, undo stack, redo stack, mesh revision, volume, and diagnostics!
+        assert_eq!(
+            serde_json::to_string(&ctrl.doc).expect("after doc json"),
+            before_doc_json,
+            "failed feature commits must leave DocumentController.doc bit-for-bit unchanged"
+        );
+        assert_eq!(ctrl.undo_labels, before_undo_labels);
+        assert_eq!(ctrl.redo_labels, before_redo_labels);
+        assert!(ctrl.undo.can_undo());
+        assert!(
+            ctrl.undo.can_redo(),
+            "failed feature commit must NEVER clear redo history"
+        );
+        assert_eq!(ctrl.mesh_revision, before_mesh_rev);
+        assert!((ctrl.mass_props.volume_mm3 - before_vol).abs() < 1e-6);
+        assert_eq!(ctrl.diagnostics.len(), before_diag_len);
     }
 }

@@ -45,7 +45,7 @@ use crate::workspaces::optimize::OptimizeAction;
 use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::Vec3;
-use hainbuch_core::project::ProjectPackage;
+use hainbuch_core::project::{ProjectPackage, ProjectRecoverySource};
 use hainbuch_core::{
     BasePlane, FaceSignature, FeatureId, FeatureKind, PartDocument, PlaneRef, RefPlaneDef,
 };
@@ -122,8 +122,24 @@ pub struct HainbuchCadApp {
     allow_close_without_save: bool,
     active_project_temp_dir: Option<std::path::PathBuf>,
     retired_project_temp_dirs: Vec<std::path::PathBuf>,
+    project_open_notice: Option<ProjectOpenNotice>,
     status_toast: String,
     gpu_backend_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectOpenNoticeKind {
+    RecoveredFromBackup,
+    IntegrityOrOpenError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectOpenNotice {
+    kind: ProjectOpenNoticeKind,
+    title: String,
+    detail: String,
+    recovered_from: Option<std::path::PathBuf>,
+    cleaned_temp_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +415,7 @@ impl HainbuchCadApp {
             allow_close_without_save: false,
             active_project_temp_dir: None,
             retired_project_temp_dirs: Vec::new(),
+            project_open_notice: None,
             status_toast: initial_toast,
             gpu_backend_name,
         };
@@ -495,6 +512,7 @@ impl HainbuchCadApp {
             allow_close_without_save: false,
             active_project_temp_dir: None,
             retired_project_temp_dirs: Vec::new(),
+            project_open_notice: None,
             status_toast: String::new(),
             gpu_backend_name: "headless-test".to_string(),
         }
@@ -2011,8 +2029,8 @@ impl HainbuchCadApp {
         match StartupFileKind::from_path(path) {
             StartupFileKind::Project => {
                 let extract_dir = create_unique_project_extract_dir();
-                match ProjectPackage::open_hcproj(path, &extract_dir) {
-                    Ok(mut pkg) => {
+                match ProjectPackage::recover_and_open_hcproj(path, &extract_dir) {
+                    Ok((mut pkg, report)) => {
                         self.clear_analysis_overlays_keep_temp_dir();
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
@@ -2052,19 +2070,66 @@ impl HainbuchCadApp {
                         self.set_project_temp_dir(extract_dir);
                         self.camera
                             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                        self.status_toast = format!(
-                            "Projektpaket '{}' (SHA-256 geprueft) geladen",
-                            path.display()
-                        );
+                        let cleaned_temp_count = report.cleaned_temp_files.len();
+                        let temp_clause = if cleaned_temp_count > 0 {
+                            format!(", {cleaned_temp_count} verwaiste Temp-Datei(en) bereinigt")
+                        } else {
+                            String::new()
+                        };
+                        match report.source {
+                            ProjectRecoverySource::RestoredFromBackup => {
+                                let backup_label = report
+                                    .recovered_from
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| ".bak".to_string());
+                                self.project_open_notice = Some(ProjectOpenNotice {
+                                    kind: ProjectOpenNoticeKind::RecoveredFromBackup,
+                                    title: "Projektpaket aus Sicherung (.bak) wiederhergestellt"
+                                        .into(),
+                                    detail: format!(
+                                        "'{}' war nach einem abgebrochenen Speichervorgang unvollstaendig und wurde SHA-256-geprueft aus Backup '{}' wiederhergestellt{temp_clause}.",
+                                        path.display(),
+                                        backup_label
+                                    ),
+                                    recovered_from: report.recovered_from,
+                                    cleaned_temp_count,
+                                });
+                                self.status_toast = format!(
+                                    "WARNUNG: Projektpaket '{}' aus Backup '{}' wiederhergestellt (SHA-256 geprueft{temp_clause})",
+                                    path.display(),
+                                    backup_label
+                                );
+                            }
+                            ProjectRecoverySource::Primary => {
+                                self.project_open_notice = None;
+                                self.status_toast = format!(
+                                    "Projektpaket '{}' (SHA-256 geprueft{temp_clause}) geladen",
+                                    path.display()
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
                         let _ = std::fs::remove_dir_all(&extract_dir);
+                        self.project_open_notice = Some(ProjectOpenNotice {
+                            kind: ProjectOpenNoticeKind::IntegrityOrOpenError,
+                            title: "Projektpaket abgelehnt (Integritaets-/Dateifehler)".into(),
+                            detail: format!(
+                                "'{}' wurde aus Sicherheits-/Integritaetsgruenden nicht geladen: {e}",
+                                path.display()
+                            ),
+                            recovered_from: None,
+                            cleaned_temp_count: 0,
+                        });
                         self.status_toast = format!("Projektpaket-Fehler: {e}");
                     }
                 }
             }
             StartupFileKind::Part => match PartDocument::load_from_file(path) {
                 Ok(loaded) => {
+                    self.project_open_notice = None;
                     self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
@@ -2085,6 +2150,7 @@ impl HainbuchCadApp {
             StartupFileKind::Assembly => {
                 match hainbuch_core::assembly::AssemblyDocument::load_from_file(path) {
                     Ok(asm) => {
+                        self.project_open_notice = None;
                         self.clear_analysis_overlays_keep_temp_dir();
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
                         self.selection.clear();
@@ -2110,6 +2176,7 @@ impl HainbuchCadApp {
             StartupFileKind::Drawing => match std::fs::read_to_string(path) {
                 Ok(raw) => match hainbuch_core::drawing::DrawingDocument::from_json_str(&raw) {
                     Ok(drw) => {
+                        self.project_open_notice = None;
                         self.clear_analysis_overlays_keep_temp_dir();
                         let title = drw.title.clone();
                         self.ctrl.doc.pmi_datums = drw.datum_tags.clone();
@@ -2135,6 +2202,7 @@ impl HainbuchCadApp {
                     self.status_toast = format!("CAD-Datei nicht gefunden: {}", path.display());
                     return;
                 }
+                self.project_open_notice = None;
                 self.clear_analysis_overlays_keep_temp_dir();
                 let stem = path
                     .file_stem()
@@ -7322,6 +7390,42 @@ impl eframe::App for HainbuchCadApp {
             self.live_sync.sync_count,
         );
 
+        // 2b. Visible .hcproj crash-recovery / integrity-rejection banner (never silently hidden)
+        if let Some(notice) = self.project_open_notice.clone() {
+            let mut dismiss = false;
+            let (accent, bg) = match notice.kind {
+                ProjectOpenNoticeKind::RecoveredFromBackup => {
+                    (CAD_AMBER, Color32::from_rgb(255, 248, 225))
+                }
+                ProjectOpenNoticeKind::IntegrityOrOpenError => {
+                    (HAINBUCH_RED, Color32::from_rgb(254, 236, 236))
+                }
+            };
+            let banner_frame = egui::Frame::NONE
+                .fill(bg)
+                .stroke(Stroke::new(1.5_f32, accent))
+                .inner_margin(egui::Margin::symmetric(10, 6));
+            egui::TopBottomPanel::top("hcproj_recovery_notice_banner_v1")
+                .frame(banner_frame)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("[{}] {}", notice.title, notice.detail))
+                                .strong()
+                                .color(accent),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Schliessen").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.project_open_notice = None;
+            }
+        }
+
         // Auto-switch unified left Manager tab when pending_cmd transitions None <-> Some
         let pending_now = self.pending_cmd.is_some();
         if self.panels.unified_left_tabs {
@@ -8704,6 +8808,252 @@ mod tests {
             .contains("Nicht unterstuetztes Dateiformat"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn open_part_or_project_path_hcproj_recovery_and_tamper_rejection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_app_hcproj_recovery_repro_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp test dir");
+
+        let flange = PartDocument::sample_hainbuch_flange();
+        let expected_vol = flange.rebuild(0.25).mass_props.volume_mm3;
+        assert!(expected_vol > 1000.0, "sample flange must have real volume");
+
+        let hcproj_path = tmp.join("Hainbuch_Spannflansch.hcproj");
+        ProjectPackage::from_part(flange.clone(), None, None)
+            .save_hcproj(&hcproj_path)
+            .expect("save valid hcproj");
+        let valid_bytes = std::fs::read(&hcproj_path).expect("read valid hcproj");
+        let backup_path = ProjectPackage::backup_path_for(&hcproj_path);
+
+        // (a) Clean normal .hcproj opens cleanly without recovery warning
+        let mut app_clean = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Leer"));
+        app_clean.open_part_or_project_path(&hcproj_path);
+        assert_eq!(app_clean.ctrl.doc.name, flange.name);
+        assert!(app_clean.ctrl.solid.is_some());
+        assert!(
+            (app_clean.ctrl.mass_props.volume_mm3 - expected_vol).abs() < expected_vol * 0.02,
+            "clean open geometry volume mismatch: {} vs {}",
+            app_clean.ctrl.mass_props.volume_mm3,
+            expected_vol
+        );
+        assert_eq!(
+            app_clean.ctrl.current_project_file.as_deref(),
+            Some(hcproj_path.as_path())
+        );
+        assert!(
+            app_clean.project_open_notice.is_none(),
+            "clean normal .hcproj must not raise a recovery/error banner"
+        );
+        assert!(app_clean.status_toast.contains("SHA-256 geprueft"));
+
+        // (b1) Crashed 0-byte .hcproj + valid .bak + orphaned .tmp -> MUST recover via normal user path!
+        std::fs::write(&backup_path, &valid_bytes).expect("plant valid backup");
+        std::fs::write(&hcproj_path, b"").expect("truncate primary to 0 bytes");
+        let orphan_tmp = tmp.join(".Hainbuch_Spannflansch.hcproj.99999.deadbeef.tmp");
+        std::fs::write(&orphan_tmp, b"partial-write").expect("plant orphan tmp");
+
+        let mut app_rec_0b = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Leer"));
+        app_rec_0b.open_part_or_project_path(&hcproj_path);
+        assert_eq!(
+            app_rec_0b.ctrl.doc.name, flange.name,
+            "0-byte crashed .hcproj with valid .bak must recover through open_part_or_project_path (toast: {})",
+            app_rec_0b.status_toast
+        );
+        assert!(app_rec_0b.ctrl.solid.is_some());
+        assert!(
+            (app_rec_0b.ctrl.mass_props.volume_mm3 - expected_vol).abs() < expected_vol * 0.02,
+            "recovered 0-byte geometry volume mismatch"
+        );
+        let notice_0b = app_rec_0b
+            .project_open_notice
+            .as_ref()
+            .expect("visible recovery banner state must be populated after .bak restore");
+        assert_eq!(notice_0b.kind, ProjectOpenNoticeKind::RecoveredFromBackup);
+        assert_eq!(
+            notice_0b.recovered_from.as_deref(),
+            Some(backup_path.as_path())
+        );
+        assert_eq!(notice_0b.cleaned_temp_count, 1);
+        assert!(
+            notice_0b.detail.contains("1 verwaiste Temp-Datei"),
+            "recovery banner detail must mention cleaned temp file count, got: {}",
+            notice_0b.detail
+        );
+        assert!(
+            app_rec_0b.status_toast.contains("Backup")
+                && app_rec_0b.status_toast.contains("wiederhergestellt")
+                && app_rec_0b.status_toast.contains("1 verwaiste Temp-Datei"),
+            "recovery must surface unmistakable user notice in status_toast, got: {}",
+            app_rec_0b.status_toast
+        );
+        assert!(!orphan_tmp.exists(), "orphaned .tmp must be cleaned");
+        assert!(!backup_path.exists(), "consumed .bak must be cleaned");
+
+        // (b2) Crashed mid-ZIP truncated .hcproj + valid .bak -> MUST recover via normal user path!
+        std::fs::write(&backup_path, &valid_bytes).expect("plant valid backup for truncated");
+        std::fs::write(&hcproj_path, &valid_bytes[..valid_bytes.len() / 2])
+            .expect("write half-truncated zip");
+        let mut app_rec_trunc = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Leer"));
+        app_rec_trunc.open_part_or_project_path(&hcproj_path);
+        assert_eq!(
+            app_rec_trunc.ctrl.doc.name, flange.name,
+            "truncated .hcproj with valid .bak must recover through open_part_or_project_path (toast: {})",
+            app_rec_trunc.status_toast
+        );
+        assert!(
+            (app_rec_trunc.ctrl.mass_props.volume_mm3 - expected_vol).abs() < expected_vol * 0.02,
+            "recovered truncated geometry volume mismatch"
+        );
+        let notice_trunc = app_rec_trunc
+            .project_open_notice
+            .as_ref()
+            .expect("visible recovery banner state must be populated for truncated .hcproj");
+        assert_eq!(
+            notice_trunc.kind,
+            ProjectOpenNoticeKind::RecoveredFromBackup
+        );
+        assert_eq!(notice_trunc.cleaned_temp_count, 0);
+
+        // (c) SHA-256 tampered complete .hcproj + valid .bak -> MUST FAIL LOUDLY and load ZERO doc!
+        // Construct a structurally valid STORE ZIP with a bad SHA-256 in manifest.json.
+        let bad_part = PartDocument::empty("TamperedPart");
+        let bad_part_json = serde_json::to_vec_pretty(&bad_part).expect("part json");
+        let mut bad_inv = std::collections::BTreeMap::new();
+        bad_inv.insert("parts/TamperedPart.hcad".to_string(), "0".repeat(64));
+        let bad_manifest = hainbuch_core::project::ProjectManifest {
+            schema_version: hainbuch_core::project::PROJECT_PACKAGE_VERSION,
+            project_name: "TamperedPart".into(),
+            created_utc_epoch_s: 1_700_000_000,
+            active_part_entry: "parts/TamperedPart.hcad".into(),
+            drawing_entry: None,
+            assembly_entry: None,
+            sha256_inventory: bad_inv,
+        };
+        let bad_manifest_json = serde_json::to_vec_pretty(&bad_manifest).expect("manifest json");
+        let tampered_bytes = build_minimal_store_zip_for_test(&[
+            ("manifest.json", &bad_manifest_json),
+            ("parts/TamperedPart.hcad", &bad_part_json),
+        ]);
+        std::fs::write(&backup_path, &valid_bytes).expect("plant valid backup alongside tampered");
+        std::fs::write(&hcproj_path, &tampered_bytes).expect("write tampered primary");
+
+        let mut app_tampered = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Leer"));
+        app_tampered.open_part_or_project_path(&hcproj_path);
+        assert_eq!(
+            app_tampered.ctrl.doc.name, "Leer",
+            "SHA-256 tampered .hcproj MUST NOT load tampered or stale backup document!"
+        );
+        assert!(
+            app_tampered.ctrl.solid.is_none(),
+            "SHA-256 tampered .hcproj must leave zero loaded solid"
+        );
+        assert!(
+            app_tampered.ctrl.current_project_file.is_none(),
+            "SHA-256 tampered .hcproj must not bind current_project_file"
+        );
+        assert!(
+            app_tampered.active_project_temp_dir.is_none(),
+            "SHA-256 tampered .hcproj must not leave an active project temp dir"
+        );
+        let notice_err = app_tampered
+            .project_open_notice
+            .as_ref()
+            .expect("visible error banner state must be populated on SHA-256 tampering");
+        assert_eq!(notice_err.kind, ProjectOpenNoticeKind::IntegrityOrOpenError);
+        assert!(
+            notice_err.detail.contains("SHA-256"),
+            "error banner must expose explicit SHA-256 mismatch, got: {}",
+            notice_err.detail
+        );
+        assert!(
+            app_tampered.status_toast.contains("Projektpaket-Fehler")
+                && app_tampered.status_toast.contains("SHA-256"),
+            "tampered .hcproj must display explicit SHA-256 error in status_toast, got: {}",
+            app_tampered.status_toast
+        );
+        assert_eq!(
+            std::fs::read(&hcproj_path).expect("read tampered primary"),
+            tampered_bytes,
+            "tampered primary must NOT be silently overwritten with .bak"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn build_minimal_store_zip_for_test(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let nb = name.as_bytes();
+            let off = out.len() as u32;
+            let c = crc32(data);
+            let sz = data.len() as u32;
+            let nl = nb.len() as u16;
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x5421u16.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&nl.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0800u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0x5421u16.to_le_bytes());
+            cd.extend_from_slice(&c.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&nl.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_off = out.len() as u32;
+        let cd_sz = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
     }
 
     #[test]

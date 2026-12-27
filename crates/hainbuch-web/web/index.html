@@ -1953,7 +1953,7 @@ let rebuildTimer = null;
 const docUndoStack = [];
 const docRedoStack = [];
 const MAX_UNDO = 40;
-let sliderUndoCaptured = false;
+let sliderUndoPreSnap = null;
 
 let selectedWorkPlane = { base: 'Top', offset_mm: 0, angle_deg: 0, label: 'Ebene Oben (XZ)' };
 
@@ -2873,34 +2873,36 @@ async function commitSketchAndFeature(mode) {
     document.getElementById('pick-hud').textContent = 'Skizze widersprüchlich – bitte Maße korrigieren';
     return;
   }
-  pushUndoSnapshot();
+  const preSnap = JSON.stringify(currentState.doc);
   const depth = Math.max(1, parseFloat(document.getElementById('sk-depth').value) || 20);
   const symmetric = document.getElementById('sk-sym').checked;
   const through_all = document.getElementById('sk-through').checked;
   const reverse = document.getElementById('sk-rev').checked;
 
-  const doc = currentState.doc;
-  const skId = doc.next_id++;
-  const skCount = doc.features.filter(f => f.kind.Sketch).length + 1;
-  doc.features.push({
-    id: skId, name: `Skizze${skCount} (${sketchPlane.label})`, suppressed: false,
-    kind: { Sketch: { plane: { base: sketchPlane.base, offset_mm: sketchPlane.offset_mm || 0, angle_deg: sketchPlane.angle_deg || 0 }, sketch: sketchDoc } },
-  });
+  let featId = null;
+  const ok = await commitDocMutation(doc => {
+    const skId = doc.next_id++;
+    const skCount = doc.features.filter(f => f.kind.Sketch).length + 1;
+    doc.features.push({
+      id: skId, name: `Skizze${skCount} (${sketchPlane.label})`, suppressed: false,
+      kind: { Sketch: { plane: { base: sketchPlane.base, offset_mm: sketchPlane.offset_mm || 0, angle_deg: sketchPlane.angle_deg || 0 }, sketch: sketchDoc } },
+    });
 
-  const featId = doc.next_id++;
-  if (mode === 'boss') {
-    doc.features.push({ id: featId, name: `Austragen (${depth} mm)`, suppressed: false, kind: { ExtrudeBoss: { sketch_id: skId, depth_mm: depth, symmetric, reverse } } });
-  } else if (mode === 'revolve') {
-    doc.features.push({ id: featId, name: 'Rotation (360°)', suppressed: false, kind: { RevolveBoss: { sketch_id: skId, angle_deg: 360.0 } } });
-  } else {
-    doc.features.push({ id: featId, name: through_all ? 'Schnitt (Durch alles)' : `Schnitt (${depth} mm)`, suppressed: false, kind: { ExtrudeCut: { sketch_id: skId, depth_mm: depth, through_all, symmetric, reverse: !reverse } } });
-  }
+    featId = doc.next_id++;
+    if (mode === 'boss') {
+      doc.features.push({ id: featId, name: `Austragen (${depth} mm)`, suppressed: false, kind: { ExtrudeBoss: { sketch_id: skId, depth_mm: depth, symmetric, reverse } } });
+    } else if (mode === 'revolve') {
+      doc.features.push({ id: featId, name: 'Rotation (360°)', suppressed: false, kind: { RevolveBoss: { sketch_id: skId, angle_deg: 360.0 } } });
+    } else {
+      doc.features.push({ id: featId, name: through_all ? 'Schnitt (Durch alles)' : `Schnitt (${depth} mm)`, suppressed: false, kind: { ExtrudeCut: { sketch_id: skId, depth_mm: depth, through_all, symmetric, reverse: !reverse } } });
+    }
+  }, preSnap);
+  if (!ok) return;
 
   selectedFeatureId = featId;
   selectedFeatureIds.clear();
   selectedFeatureIds.add(featId);
   exitSketchMode();
-  await pushDocNow();
   setView(1, 0.78, 1); fitCamera();
 }
 
@@ -3163,6 +3165,7 @@ function updateScene(state, fit = false) {
   if (fit) fitCamera();
   renderUI();
   updateManipHandle();
+  updateUndoButtons();
 }
 
 function fitCamera() {
@@ -3199,12 +3202,30 @@ function pushUndoSnapshotRaw(snap) {
   docRedoStack.length = 0;
   updateUndoButtons();
 }
-function pushUndoSnapshot() {
-  if (!currentState?.doc) return;
-  pushUndoSnapshotRaw(JSON.stringify(currentState.doc));
-}
 async function undoDoc() {
-  if (!docUndoStack.length || !currentState?.doc) return;
+  if (!currentState?.doc) return;
+  if (!docUndoStack.length) {
+    if (!(currentState?.undo_depth > 0)) return;
+    const prevSnap = JSON.stringify(currentState.doc);
+    femReqSeq++;
+    const reqSeq = ++docReqSeq;
+    const r = await fetch('/api/undo', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+    if (!r.ok) {
+      try {
+        const err = await r.json();
+        const errMsg = err?.error || err?.message;
+        if (errMsg) document.getElementById('pick-hud').textContent = `Fehler: ${errMsg}`;
+      } catch {}
+      await fetchState(false);
+      return;
+    }
+    if (reqSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
+    const data = await r.json();
+    if (reqSeq !== docReqSeq) return;
+    docRedoStack.push(prevSnap);
+    updateScene(data, false);
+    return;
+  }
   const prevSnap = JSON.stringify(currentState.doc);
   const restoredSnap = docUndoStack.pop();
   docRedoStack.push(prevSnap);
@@ -3220,7 +3241,29 @@ async function undoDoc() {
   }
 }
 async function redoDoc() {
-  if (!docRedoStack.length || !currentState?.doc) return;
+  if (!currentState?.doc) return;
+  if (!docRedoStack.length) {
+    if (!(currentState?.redo_depth > 0)) return;
+    const prevSnap = JSON.stringify(currentState.doc);
+    femReqSeq++;
+    const reqSeq = ++docReqSeq;
+    const r = await fetch('/api/redo', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+    if (!r.ok) {
+      try {
+        const err = await r.json();
+        const errMsg = err?.error || err?.message;
+        if (errMsg) document.getElementById('pick-hud').textContent = `Fehler: ${errMsg}`;
+      } catch {}
+      await fetchState(false);
+      return;
+    }
+    if (reqSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
+    const data = await r.json();
+    if (reqSeq !== docReqSeq) return;
+    docUndoStack.push(prevSnap);
+    updateScene(data, false);
+    return;
+  }
   const prevSnap = JSON.stringify(currentState.doc);
   const restoredSnap = docRedoStack.pop();
   docUndoStack.push(prevSnap);
@@ -3236,14 +3279,32 @@ async function redoDoc() {
   }
 }
 
-async function fetchState(fit = false) { updateScene(await (await fetch('/api/state')).json(), fit); }
-function schedulePushDoc() { clearTimeout(rebuildTimer); rebuildTimer = setTimeout(pushDocNow, 110); }
+async function fetchState(fit = false) {
+  const r = await fetch('/api/state');
+  if (!r.ok) return false;
+  updateScene(await r.json(), fit);
+  return true;
+}
+function schedulePushDoc() {
+  clearTimeout(rebuildTimer);
+  rebuildTimer = setTimeout(async () => {
+    if (!(await pushDocNow())) {
+      try { await fetchState(false); } catch {}
+    }
+  }, 110);
+}
 async function pushDocNow() {
   if (!currentState) return false;
   clampRollbackCount(currentState.doc);
   femReqSeq++;
   const reqSeq = ++docReqSeq;
-  const r = await fetch('/api/doc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentState.doc) });
+  let r;
+  try {
+    r = await fetch('/api/doc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentState.doc) });
+  } catch (err) {
+    document.getElementById('pick-hud').textContent = `Verbindungsfehler: ${err?.message || err}`;
+    return false;
+  }
   if (!r.ok) {
     try {
       const err = await r.json();
@@ -3257,6 +3318,45 @@ async function pushDocNow() {
   if (reqSeq !== docReqSeq) return true;
   updateScene(data, false);
   return true;
+}
+
+// Strict transactional /api/doc wrapper: NEVER pushes browser docUndoStack before HTTP 2xx commit,
+// and on any 4xx failure reverts local UI currentState.doc & 3D preview from authoritative server state!
+async function commitDocMutation(mutator, preSnapOverride = null) {
+  if (!currentState?.doc) return false;
+  const preSnap = preSnapOverride || JSON.stringify(currentState.doc);
+  if (typeof mutator === 'function') mutator(currentState.doc);
+  const ok = await pushDocNow();
+  if (ok) {
+    if (preSnap && JSON.stringify(currentState.doc) !== preSnap) {
+      pushUndoSnapshotRaw(preSnap);
+    }
+    return true;
+  }
+  try {
+    await fetchState(false);
+  } catch {
+    currentState.doc = JSON.parse(preSnap);
+    renderUI();
+    updateManipHandle();
+  }
+  return false;
+}
+
+// Strict transactional /api/command wrapper: pushes browser docUndoStack ONLY on committed HTTP 2xx
+// state changes, and resyncs authoritative server state cleanly on any 4xx rejection!
+async function runCommandWithUndo(command, opts = {}) {
+  if (!currentState?.doc) return { ok: false, stale: false, receipt: null, error: 'Kein aktives Dokument' };
+  const preSnap = JSON.stringify(currentState.doc);
+  const res = await executeDomainCommand(command, opts);
+  if (res.ok && !res.stale && res.receipt?.committed && !opts.dry_run) {
+    if (res.receipt.before_doc_hash !== res.receipt.after_doc_hash) {
+      pushUndoSnapshotRaw(preSnap);
+    }
+  } else if (!res.ok && !res.stale && !opts.dry_run) {
+    try { await fetchState(false); } catch {}
+  }
+  return res;
 }
 
 async function executeDomainCommand(command, opts = {}) {
@@ -3394,12 +3494,19 @@ function renderUI() {
       const fcb = document.createElement('input');
       fcb.type = 'checkbox'; fcb.style.accentColor = '#c8102e';
       fcb.checked = runMembers.some(m => !m.suppressed);
-      fcb.onclick = (e) => {
+      fcb.onclick = async (e) => {
         e.stopPropagation();
-        pushUndoSnapshot();
         const nextSup = !fcb.checked;
-        runMembers.forEach(m => { m.suppressed = nextSup; });
-        pushDocNow();
+        const cmds = runMembers.map(m => ({
+          type: 'set_feature_suppressed',
+          feature_id: m.id,
+          suppressed: nextSup,
+        }));
+        const command = cmds.length === 1 ? cmds[0] : { type: 'batch', commands: cmds };
+        const res = await runCommandWithUndo(command);
+        if (!res.ok || res.stale || !res.receipt?.committed) {
+          fcb.checked = !nextSup;
+        }
       };
       const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       chev.setAttribute('viewBox', '0 0 24 24'); chev.setAttribute('class', 'folder-chevron');
@@ -3439,16 +3546,13 @@ function renderUI() {
     cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
     cb.onclick = async (e) => {
       e.stopPropagation();
-      const preSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
       const targetSup = !cb.checked;
-      const res = await executeDomainCommand({
+      const res = await runCommandWithUndo({
         type: 'set_feature_suppressed',
         feature_id: f.id,
         suppressed: targetSup,
       });
-      if (res.ok && !res.stale && res.receipt?.committed) {
-        if (preSnap) pushUndoSnapshotRaw(preSnap);
-      } else {
+      if (!res.ok || res.stale || !res.receipt?.committed) {
         cb.checked = !targetSup;
       }
     };
@@ -3456,20 +3560,21 @@ function renderUI() {
     const lbl = document.createElement('span'); lbl.textContent = f.name; lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
     lbl.ondblclick = (e) => {
       e.stopPropagation();
-      openInlineInput('Feature umbenennen:', f.name, raw => {
+      openInlineInput('Feature umbenennen:', f.name, async raw => {
         const nm = raw.trim();
-        if (nm && nm !== f.name) { pushUndoSnapshot(); f.name = nm; pushDocNow(); }
+        if (nm && nm !== f.name) {
+          await runCommandWithUndo({ type: 'rename_feature', feature_id: f.id, new_name: nm });
+        }
       });
     };
     const del = document.createElement('button'); del.className = 'feat-del'; del.textContent = '×';
-    del.onclick = (e) => {
+    del.onclick = async (e) => {
       e.stopPropagation();
-      pushUndoSnapshot();
-      doc.features = doc.features.filter(x => x.id !== f.id);
-      clampRollbackCount(doc);
-      selectedFeatureIds.delete(f.id);
-      if (selectedFeatureId === f.id) selectedFeatureId = null;
-      pushDocNow();
+      const res = await runCommandWithUndo({ type: 'delete_feature', feature_id: f.id });
+      if (res.ok && !res.stale && res.receipt?.committed) {
+        selectedFeatureIds.delete(f.id);
+        if (selectedFeatureId === f.id) selectedFeatureId = null;
+      }
     };
     row.append(grip, cb, code, lbl, del);
 
@@ -3560,23 +3665,27 @@ function renderUI() {
       row.classList.toggle('drop-below', !above);
     };
     row.ondragleave = () => row.classList.remove('drop-above', 'drop-below');
-    row.ondrop = (e) => {
+    row.ondrop = async (e) => {
       e.preventDefault();
       row.classList.remove('drop-above', 'drop-below');
       if (dragFeatureId === null || dragFeatureId === f.id) return;
-      const fromIdx = doc.features.findIndex(x => x.id === dragFeatureId);
+      const movedId = dragFeatureId;
+      dragFeatureId = null;
+      const fromIdx = doc.features.findIndex(x => x.id === movedId);
       const toIdxRaw = doc.features.findIndex(x => x.id === f.id);
       if (fromIdx < 0 || toIdxRaw < 0) return;
       const rect = row.getBoundingClientRect();
       const after = (e.clientY - rect.top) >= rect.height * 0.5;
-      pushUndoSnapshot();
-      const [moved] = doc.features.splice(fromIdx, 1);
-      const targetIdx = doc.features.findIndex(x => x.id === f.id) + (after ? 1 : 0);
-      moved.folder = f.folder || null;
-      doc.features.splice(targetIdx, 0, moved);
-      selectedFeatureId = moved.id;
-      dragFeatureId = null;
-      pushDocNow();
+      const baseIdx = fromIdx < toIdxRaw ? toIdxRaw - 1 : toIdxRaw;
+      const targetIdx = Math.max(0, Math.min(doc.features.length - 1, baseIdx + (after ? 1 : 0)));
+      const res = await runCommandWithUndo({
+        type: 'move_feature',
+        feature_id: movedId,
+        target_index: targetIdx,
+      });
+      if (res.ok && !res.stale && res.receipt?.committed) {
+        selectedFeatureId = movedId;
+      }
     };
 
     tree.appendChild(row);
@@ -3637,14 +3746,24 @@ function addParamControl(container, label, val, min, max, step, unit, onChange) 
 
   const rng = document.createElement('input');
   rng.type = 'range'; rng.min = min; rng.max = max; rng.step = step; rng.value = val;
-  rng.onpointerdown = () => { sliderUndoCaptured = false; };
+  rng.onpointerdown = () => {
+    sliderUndoPreSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
+  };
   rng.oninput = () => {
-    if (!sliderUndoCaptured) { pushUndoSnapshot(); sliderUndoCaptured = true; }
+    if (!sliderUndoPreSnap && currentState?.doc) sliderUndoPreSnap = JSON.stringify(currentState.doc);
     const v = parseFloat(rng.value); num.value = v.toFixed(step < 1 ? 1 : 0); onChange(v); schedulePushDoc();
   };
-  num.onchange = () => {
+  rng.onchange = async () => {
+    const preSnap = sliderUndoPreSnap;
+    sliderUndoPreSnap = null;
+    clearTimeout(rebuildTimer);
+    await commitDocMutation(null, preSnap);
+  };
+  num.onchange = async () => {
     const v = parseFloat(num.value);
-    if (!isNaN(v)) { pushUndoSnapshot(); rng.value = v; onChange(v); pushDocNow(); }
+    if (!isNaN(v)) {
+      await commitDocMutation(() => { rng.value = v; onChange(v); });
+    }
   };
 
   div.append(hdr, rng); container.appendChild(div);
@@ -3659,10 +3778,9 @@ function addCheckboxControl(container, label, checked, onChange) {
   const chk = document.createElement('input');
   chk.type = 'checkbox';
   chk.checked = Boolean(checked);
-  chk.onchange = () => {
-    pushUndoSnapshot();
-    onChange(chk.checked);
-    pushDocNow();
+  chk.onchange = async () => {
+    const ok = await commitDocMutation(() => { onChange(chk.checked); });
+    if (!ok) chk.checked = !chk.checked;
   };
   const sp = document.createElement('span');
   sp.textContent = label;
@@ -3688,17 +3806,19 @@ function renderEquationsSection(container) {
   addBtn.className = 'mini-btn';
   addBtn.textContent = '+ Gleichung';
   addBtn.onclick = () => {
-    openInlineInput('Gleichung (Name = Ausdruck):', `D${doc.parameters.length + 1} = 50`, raw => {
+    openInlineInput('Gleichung (Name = Ausdruck):', `D${doc.parameters.length + 1} = 50`, async raw => {
       const idxEq = raw.indexOf('=');
       if (idxEq <= 0) return;
       const name = raw.slice(0, idxEq).trim();
       const expr = raw.slice(idxEq + 1).trim();
       if (!name || !expr) return;
-      pushUndoSnapshot();
-      const existing = doc.parameters.find(p => p.name === name);
-      if (existing) existing.expr = expr;
-      else doc.parameters.push({ name, expr, unit: 'mm', comment: '' });
-      pushDocNow();
+      await runCommandWithUndo({
+        type: 'set_global_parameter',
+        name,
+        expression: expr,
+        unit: 'mm',
+        description: '',
+      });
     });
   };
   hdr.append(hTitle, addBtn);
@@ -3715,24 +3835,29 @@ function renderEquationsSection(container) {
     ex.className = 'num-input';
     ex.style.cssText = 'flex:1;width:auto;text-align:left';
     ex.value = param.expr;
-    ex.onchange = () => {
+    ex.onchange = async () => {
       const nextExpr = ex.value.trim();
       if (nextExpr && nextExpr !== param.expr) {
-        pushUndoSnapshot();
-        param.expr = nextExpr;
-        pushDocNow();
+        const res = await runCommandWithUndo({
+          type: 'set_global_parameter',
+          name: param.name,
+          expression: nextExpr,
+          unit: param.unit || 'mm',
+          description: param.comment || '',
+        });
+        if (!res.ok) ex.value = param.expr;
       }
     };
     const delBtn = document.createElement('button');
     delBtn.className = 'feat-del';
     delBtn.title = 'Gleichung löschen';
     delBtn.textContent = '×';
-    delBtn.onclick = () => {
-      pushUndoSnapshot();
+    delBtn.onclick = async () => {
       const removedName = param.name;
-      doc.parameters.splice(pIdx, 1);
-      doc.parameter_bindings = doc.parameter_bindings.filter(b => b.expr.trim() !== removedName);
-      pushDocNow();
+      await commitDocMutation(d => {
+        d.parameters.splice(pIdx, 1);
+        d.parameter_bindings = d.parameter_bindings.filter(b => b.expr.trim() !== removedName);
+      });
     };
     row.append(nm, ex, delBtn);
     wrap.appendChild(row);
@@ -3843,12 +3968,8 @@ function renderFailureReportCard(container, diag, compact) {
       btn.onclick = async () => {
         if (!hasProvenance) return;
         btn.disabled = true;
-        const preSnap = currentState?.doc ? JSON.stringify(currentState.doc) : null;
         try {
-          const res = await executeDomainCommand(repairPayload);
-          if (res.ok && !res.stale && res.receipt?.committed && preSnap) {
-            pushUndoSnapshotRaw(preSnap);
-          }
+          await runCommandWithUndo(repairPayload);
         } finally {
           btn.disabled = !hasProvenance;
         }
@@ -3930,7 +4051,32 @@ function renderProps() {
   box.appendChild(title);
   const featFailDiag = (currentState && currentState.diagnostics || []).find(d => d.feature_id === f.id && d.failure_report);
   if (featFailDiag) renderFailureReportCard(box, featFailDiag, false);
-  addCheckboxControl(box, 'Feature unterdrückt', f.suppressed, v => { f.suppressed = v; });
+  {
+    const supWrap = document.createElement('div');
+    supWrap.className = 'prop-field';
+    supWrap.style.marginBottom = '6px';
+    const supLbl = document.createElement('label');
+    supLbl.className = 'chk';
+    const supChk = document.createElement('input');
+    supChk.type = 'checkbox';
+    supChk.checked = Boolean(f.suppressed);
+    supChk.onchange = async () => {
+      const targetSup = supChk.checked;
+      const res = await runCommandWithUndo({
+        type: 'set_feature_suppressed',
+        feature_id: f.id,
+        suppressed: targetSup,
+      });
+      if (!res.ok || res.stale || !res.receipt?.committed) {
+        supChk.checked = !targetSup;
+      }
+    };
+    const supSp = document.createElement('span');
+    supSp.textContent = 'Feature unterdrückt';
+    supLbl.append(supChk, supSp);
+    supWrap.appendChild(supLbl);
+    box.appendChild(supWrap);
+  }
 
   if (kindKey === 'DeepHeal') {
     const info = document.createElement('div');
@@ -4003,18 +4149,18 @@ function renderProps() {
       k.thread_designation === mName || Math.abs(k.diameter_mm - clrD) < 0.05 || Math.abs(k.diameter_mm - tapD) < 0.05
     );
     sizeSel.value = matchedIso ? matchedIso[0] : '';
-    const applyHoleStandard = () => {
+    const applyHoleStandard = async () => {
       const entry = isoSizes.find(x => x[0] === sizeSel.value) || isoSizes[3];
-      pushUndoSnapshot();
-      if (stdSel.value === 'tap') {
-        k.diameter_mm = entry[2];
-        k.thread_designation = entry[0];
-      } else {
-        k.diameter_mm = entry[1];
-        k.thread_designation = null;
-        k.modeled_thread_3d = false;
-      }
-      pushDocNow();
+      await commitDocMutation(() => {
+        if (stdSel.value === 'tap') {
+          k.diameter_mm = entry[2];
+          k.thread_designation = entry[0];
+        } else {
+          k.diameter_mm = entry[1];
+          k.thread_designation = null;
+          k.modeled_thread_3d = false;
+        }
+      });
     };
     stdSel.onchange = applyHoleStandard;
     sizeSel.onchange = () => { if (sizeSel.value) applyHoleStandard(); };
@@ -4025,17 +4171,17 @@ function renderProps() {
     const presets = document.createElement('div'); presets.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px';
     [['M6', 6.6], ['M8', 9.0], ['M10', 11.0], ['M12', 13.5], ['M16', 17.5]].forEach(([lbl, d]) => {
       const b = document.createElement('button'); b.className = 'mini-btn'; b.textContent = lbl;
-      b.onclick = () => {
-        pushUndoSnapshot();
-        if (stdSel.value === 'tap') {
-          const entry = isoSizes.find(x => x[0] === lbl);
-          k.diameter_mm = entry ? entry[2] : d;
-          k.thread_designation = lbl;
-        } else {
-          k.diameter_mm = d;
-          k.thread_designation = null;
-        }
-        pushDocNow();
+      b.onclick = async () => {
+        await commitDocMutation(() => {
+          if (stdSel.value === 'tap') {
+            const entry = isoSizes.find(x => x[0] === lbl);
+            k.diameter_mm = entry ? entry[2] : d;
+            k.thread_designation = lbl;
+          } else {
+            k.diameter_mm = d;
+            k.thread_designation = null;
+          }
+        });
       };
       presets.appendChild(b);
     });
@@ -4070,19 +4216,19 @@ function renderProps() {
       const chips = document.createElement('div'); chips.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px';
       k.edge_ids.forEach((eid, idx) => {
         const sp = document.createElement('span'); sp.className = 'chip'; sp.textContent = `Kante #${eid} ×`;
-        sp.onclick = () => {
-          pushUndoSnapshot();
-          const synced = k.edge_signatures.length === k.edge_ids.length;
-          k.edge_ids.splice(idx, 1);
-          if (synced) k.edge_signatures.splice(idx, 1);
-          else syncFeatureEdgeSignatures(k);
-          pushDocNow();
+        sp.onclick = async () => {
+          await commitDocMutation(() => {
+            const synced = k.edge_signatures.length === k.edge_ids.length;
+            k.edge_ids.splice(idx, 1);
+            if (synced) k.edge_signatures.splice(idx, 1);
+            else syncFeatureEdgeSignatures(k);
+          });
         };
         chips.appendChild(sp);
       });
       box.appendChild(chips);
       const clr = document.createElement('button'); clr.className = 'mini-btn'; clr.textContent = 'Alle Kanten';
-      clr.onclick = () => { pushUndoSnapshot(); k.edge_ids = []; k.edge_signatures = []; pushDocNow(); };
+      clr.onclick = async () => { await commitDocMutation(() => { k.edge_ids = []; k.edge_signatures = []; }); };
       box.appendChild(clr);
     }
   } else if (kindKey === 'Shell') {
@@ -4096,19 +4242,19 @@ function renderProps() {
       const chips = document.createElement('div'); chips.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px';
       k.remove_face_ids.forEach((fid, idx) => {
         const sp = document.createElement('span'); sp.className = 'chip'; sp.textContent = `Fläche #${fid} ×`;
-        sp.onclick = () => {
-          pushUndoSnapshot();
-          const synced = k.face_signatures.length === k.remove_face_ids.length;
-          k.remove_face_ids.splice(idx, 1);
-          if (synced) k.face_signatures.splice(idx, 1);
-          else syncFeatureFaceSignatures(k);
-          pushDocNow();
+        sp.onclick = async () => {
+          await commitDocMutation(() => {
+            const synced = k.face_signatures.length === k.remove_face_ids.length;
+            k.remove_face_ids.splice(idx, 1);
+            if (synced) k.face_signatures.splice(idx, 1);
+            else syncFeatureFaceSignatures(k);
+          });
         };
         chips.appendChild(sp);
       });
       box.appendChild(chips);
       const clr = document.createElement('button'); clr.className = 'mini-btn'; clr.textContent = 'Alle Flächen entfernen';
-      clr.onclick = () => { pushUndoSnapshot(); k.remove_face_ids = []; k.face_signatures = []; pushDocNow(); };
+      clr.onclick = async () => { await commitDocMutation(() => { k.remove_face_ids = []; k.face_signatures = []; }); };
       box.appendChild(clr);
     }
   } else if (kindKey === 'LoftConic') {
@@ -4156,7 +4302,7 @@ function renderProps() {
       sel.appendChild(o);
     });
     sel.value = k.axis_ref ? String(k.axis_ref) : '';
-    sel.onchange = () => { pushUndoSnapshot(); k.axis_ref = sel.value ? Number(sel.value) : null; pushDocNow(); };
+    sel.onchange = async () => { await commitDocMutation(() => { k.axis_ref = sel.value ? Number(sel.value) : null; }); };
     selWrap.append(selLbl, sel); box.appendChild(selWrap);
     addParamControl(box, 'Anzahl', k.count, 2, 24, 1, 'Stk', v => k.count = Math.round(v));
     addParamControl(box, 'Winkel', k.total_angle_deg, 60, 360, 15, '°', v => k.total_angle_deg = v);
@@ -4169,7 +4315,7 @@ function renderProps() {
     [['Front','Vorne'],['Top','Oben'],['Right','Rechts']].forEach(([b, lbl]) => {
       const bt = document.createElement('button'); bt.className = 'mini-btn' + (k.plane.base === b ? ' red' : '');
       bt.textContent = lbl; bt.style.flex = '1';
-      bt.onclick = () => { pushUndoSnapshot(); k.plane.base = b; pushDocNow(); };
+      bt.onclick = async () => { await commitDocMutation(() => { k.plane.base = b; }); };
       row.appendChild(bt);
     });
     box.appendChild(row);
@@ -4188,7 +4334,7 @@ function renderProps() {
       const active = Math.abs(k.direction[0]-vec[0]) < 1e-3 && Math.abs(k.direction[1]-vec[1]) < 1e-3 && Math.abs(k.direction[2]-vec[2]) < 1e-3;
       const bt = document.createElement('button'); bt.className = 'mini-btn' + (active ? ' red' : '');
       bt.textContent = lbl; bt.style.flex = '1';
-      bt.onclick = () => { pushUndoSnapshot(); k.direction = [...vec]; pushDocNow(); };
+      bt.onclick = async () => { await commitDocMutation(() => { k.direction = [...vec]; }); };
       row.appendChild(bt);
     });
     box.appendChild(row);
@@ -4217,7 +4363,7 @@ function renderProps() {
     const txtInp = document.createElement('input');
     txtInp.type = 'text'; txtInp.value = k.text || ''; txtInp.maxLength = 64;
     txtInp.style.cssText = 'width:100%;height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text);font-size:12px';
-    txtInp.onchange = () => { pushUndoSnapshot(); k.text = txtInp.value; pushDocNow(); };
+    txtInp.onchange = async () => { await commitDocMutation(() => { k.text = txtInp.value; }); };
     txtWrap.append(txtLbl, txtInp); box.appendChild(txtWrap);
     addParamControl(box, 'Texthöhe', k.height_mm, 1, 100, 0.5, 'mm', v => k.height_mm = v);
     addParamControl(box, 'Tiefe / Höhe', k.depth_mm, 0.1, 20, 0.1, 'mm', v => k.depth_mm = v);
@@ -4342,62 +4488,111 @@ function openFeatureContextMenu(x, y, f, idx) {
     {
       label: 'Umbenennen…',
       disabled: targets.length > 1,
-      action: () => openInlineInput('Feature umbenennen:', f.name, raw => {
+      action: () => openInlineInput('Feature umbenennen:', f.name, async raw => {
         const nm = raw.trim();
-        if (nm && nm !== f.name) { pushUndoSnapshot(); f.name = nm; pushDocNow(); }
+        if (nm && nm !== f.name) {
+          await runCommandWithUndo({ type: 'rename_feature', feature_id: f.id, new_name: nm });
+        }
       }),
     },
     {
       label: anyActive ? 'Unterdrücken' : 'Aktivieren',
-      action: () => { pushUndoSnapshot(); targets.forEach(n => { n.suppressed = anyActive; }); pushDocNow(); },
+      action: async () => {
+        const cmds = targets.map(n => ({
+          type: 'set_feature_suppressed',
+          feature_id: n.id,
+          suppressed: anyActive,
+        }));
+        const command = cmds.length === 1 ? cmds[0] : { type: 'batch', commands: cmds };
+        await runCommandWithUndo(command);
+      },
     },
     {
       label: 'Hier zurückstellen',
       disabled: targets.length > 1,
-      action: () => { pushUndoSnapshot(); doc.rollback_count = (idx + 1 >= doc.features.length) ? null : (idx + 1); pushDocNow(); },
+      action: async () => {
+        await commitDocMutation(d => {
+          d.rollback_count = (idx + 1 >= d.features.length) ? null : (idx + 1);
+        });
+      },
     },
     { sep: true },
     {
       label: 'Nach oben',
       disabled: targets.length > 1 || idx === 0,
-      action: () => { pushUndoSnapshot(); const [m] = doc.features.splice(idx, 1); doc.features.splice(idx - 1, 0, m); pushDocNow(); },
+      action: async () => {
+        await runCommandWithUndo({
+          type: 'move_feature',
+          feature_id: f.id,
+          target_index: idx - 1,
+        });
+      },
     },
     {
       label: 'Nach unten',
       disabled: targets.length > 1 || idx >= doc.features.length - 1,
-      action: () => { pushUndoSnapshot(); const [m] = doc.features.splice(idx, 1); doc.features.splice(idx + 1, 0, m); pushDocNow(); },
+      action: async () => {
+        await runCommandWithUndo({
+          type: 'move_feature',
+          feature_id: f.id,
+          target_index: idx + 1,
+        });
+      },
     },
     {
       label: 'In Ordner verschieben…',
-      action: () => openInlineInput('Ordnername:', f.folder || 'Konstruktion', raw => {
+      action: () => openInlineInput('Ordnername:', f.folder || 'Konstruktion', async raw => {
         const nm = raw.trim();
         if (!nm) return;
-        pushUndoSnapshot();
-        targets.forEach(n => { n.folder = nm; });
-        pushDocNow();
+        const targetIds = new Set(targets.map(n => n.id));
+        await commitDocMutation(d => {
+          d.features.forEach(n => { if (targetIds.has(n.id)) n.folder = nm; });
+        });
       }),
     },
   ];
   if (targets.some(n => n.folder)) {
     items.push({
       label: 'Aus Ordner lösen',
-      action: () => { pushUndoSnapshot(); targets.forEach(n => { n.folder = null; }); pushDocNow(); },
+      action: async () => {
+        const targetIds = new Set(targets.map(n => n.id));
+        await commitDocMutation(d => {
+          d.features.forEach(n => { if (targetIds.has(n.id)) n.folder = null; });
+        });
+      },
     });
   }
   items.push({ sep: true }, {
     label: targets.length > 1 ? `${targets.length} Features löschen` : 'Löschen',
     key: 'Entf',
-    action: () => {
-      pushUndoSnapshot();
-      const delSet = new Set(targets.map(n => n.id));
-      doc.features = doc.features.filter(n => !delSet.has(n.id));
-      clampRollbackCount(doc);
-      for (const did of delSet) selectedFeatureIds.delete(did);
-      if (delSet.has(selectedFeatureId)) selectedFeatureId = null;
-      pushDocNow();
+    action: async () => {
+      // Delete in reverse FeatureManager order so selected children are removed before selected parents
+      const ordered = [...targets].reverse();
+      const cmds = ordered.map(n => ({ type: 'delete_feature', feature_id: n.id }));
+      const command = cmds.length === 1 ? cmds[0] : { type: 'batch', commands: cmds };
+      const res = await runCommandWithUndo(command);
+      if (res.ok && !res.stale && res.receipt?.committed) {
+        const delSet = new Set(ordered.map(n => n.id));
+        for (const did of delSet) selectedFeatureIds.delete(did);
+        if (delSet.has(selectedFeatureId)) selectedFeatureId = null;
+      }
     },
   });
   showContextMenu(x, y, title, items);
+}
+
+async function cancelActiveManipDrag() {
+  if (!activeManipDrag) return;
+  const drag = activeManipDrag;
+  activeManipDrag = null;
+  clearTimeout(rebuildTimer);
+  if (!sketchActive) controls.enabled = true;
+  if (drag.moved && drag.preSnap && currentState) {
+    currentState.doc = JSON.parse(drag.preSnap);
+    if (!(await pushDocNow())) {
+      try { await fetchState(false); } catch {}
+    }
+  }
 }
 
 // 3D Part, Edge, Face & Direct Manipulation Picking
@@ -4410,8 +4605,7 @@ renderer.domElement.addEventListener('pointerdown', e => {
     downPos = null;
     suppressNextPickUp = true;
     if (activeManipDrag) {
-      activeManipDrag = null;
-      if (!sketchActive) controls.enabled = true;
+      cancelActiveManipDrag();
     }
     return;
   }
@@ -4429,12 +4623,14 @@ renderer.domElement.addEventListener('pointerdown', e => {
     if (hits.length) {
       const spec = hits[0].object.userData.manipSpec;
       if (spec) {
-        pushUndoSnapshot();
         controls.enabled = false;
         activeManipDrag = {
           spec,
           startT: rayAxisParam(e.clientX, e.clientY, spec.axisOrigin, spec.axisDir),
           startParam: spec.startVal,
+          lastVal: spec.startVal,
+          preSnap: JSON.stringify(currentState.doc),
+          moved: false,
         };
         startedManip = true;
       }
@@ -4466,13 +4662,17 @@ renderer.domElement.addEventListener('pointermove', e => {
     const s = activeManipDrag.spec;
     const tNow = rayAxisParam(e.clientX, e.clientY, s.axisOrigin, s.axisDir);
     const val = Math.round((activeManipDrag.startParam + (tNow - activeManipDrag.startT)) * 2) * 0.5;
-    s.apply(val);
-    const actual = manipSpecForFeature(activeFeatureNode())?.startVal ?? val;
-    if (manipGroup.children.length) {
-      manipGroup.children[0].position.copy(s.axisOrigin).addScaledVector(s.axisDir, actual);
+    if (val !== activeManipDrag.lastVal) {
+      activeManipDrag.moved = true;
+      activeManipDrag.lastVal = val;
+      s.apply(val);
+      const actual = manipSpecForFeature(activeFeatureNode())?.startVal ?? val;
+      if (manipGroup.children.length) {
+        manipGroup.children[0].position.copy(s.axisOrigin).addScaledVector(s.axisDir, actual);
+      }
+      document.getElementById('pick-hud').textContent = `${s.label}: ${fmtDe(actual, 1)} mm`;
+      schedulePushDoc();
     }
-    document.getElementById('pick-hud').textContent = `${s.label}: ${fmtDe(actual, 1)} mm`;
-    schedulePushDoc();
     return;
   }
   if (sketchActive || pointerDownActive || !currentState || measureMode) return;
@@ -4496,19 +4696,21 @@ renderer.domElement.addEventListener('pointercancel', e => {
   clearVpLongPress();
   if (vpActivePointers.size === 0) pointerDownActive = false;
   downPos = null;
-  activeManipDrag = null;
-  if (!sketchActive) controls.enabled = true;
+  cancelActiveManipDrag();
 });
 
-renderer.domElement.addEventListener('pointerup', e => {
+renderer.domElement.addEventListener('pointerup', async e => {
   vpActivePointers.delete(e.pointerId);
   clearVpLongPress();
   if (vpActivePointers.size === 0) pointerDownActive = false;
   if (activeManipDrag) {
+    const drag = activeManipDrag;
     if (!sketchActive) controls.enabled = true;
     activeManipDrag = null;
     suppressNextPickUp = true;
-    pushDocNow();
+    clearTimeout(rebuildTimer);
+    if (!drag.moved) return;
+    await commitDocMutation(null, drag.preSnap);
     return;
   }
   if (vpActivePointers.size > 0) return;
@@ -4529,26 +4731,26 @@ renderer.domElement.addEventListener('pointerup', e => {
     updateHighlightedFaceMesh([...selectedFaceIds]);
     const em = currentState.mesh.edges.find(ed => ed.id === pickedEdge);
     if (activeKey === 'Fillet' || activeKey === 'Chamfer') {
-      pushUndoSnapshot();
-      const k = activeFeat.kind[activeKey];
-      k.edge_ids = Array.isArray(k.edge_ids) ? k.edge_ids : [];
-      k.edge_signatures = Array.isArray(k.edge_signatures) ? k.edge_signatures : [];
-      const hadSyncedSigs = k.edge_signatures.length === k.edge_ids.length;
-      const idx = k.edge_ids.indexOf(pickedEdge);
-      if (idx >= 0) {
-        k.edge_ids.splice(idx, 1);
-        if (hadSyncedSigs) k.edge_signatures.splice(idx, 1);
-        else syncFeatureEdgeSignatures(k);
-        selectedEdgeIds.delete(pickedEdge);
-        updateHighlightedEdgeMesh([...selectedEdgeIds]);
-        hud.textContent = `Kante #${pickedEdge} abgewählt (${k.edge_ids.length} aktiv)`;
-      } else {
-        k.edge_ids.push(pickedEdge);
-        if (hadSyncedSigs && em) k.edge_signatures.push(edgeSig(em));
-        else syncFeatureEdgeSignatures(k);
-        hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
-      }
-      pushDocNow();
+      await commitDocMutation(() => {
+        const k = activeFeat.kind[activeKey];
+        k.edge_ids = Array.isArray(k.edge_ids) ? k.edge_ids : [];
+        k.edge_signatures = Array.isArray(k.edge_signatures) ? k.edge_signatures : [];
+        const hadSyncedSigs = k.edge_signatures.length === k.edge_ids.length;
+        const idx = k.edge_ids.indexOf(pickedEdge);
+        if (idx >= 0) {
+          k.edge_ids.splice(idx, 1);
+          if (hadSyncedSigs) k.edge_signatures.splice(idx, 1);
+          else syncFeatureEdgeSignatures(k);
+          selectedEdgeIds.delete(pickedEdge);
+          updateHighlightedEdgeMesh([...selectedEdgeIds]);
+          hud.textContent = `Kante #${pickedEdge} abgewählt (${k.edge_ids.length} aktiv)`;
+        } else {
+          k.edge_ids.push(pickedEdge);
+          if (hadSyncedSigs && em) k.edge_signatures.push(edgeSig(em));
+          else syncFeatureEdgeSignatures(k);
+          hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
+        }
+      });
       return;
     } else if (selectedEdgeIds.size > 1) {
       hud.textContent = `${selectedEdgeIds.size} Kanten ausgewählt`;
@@ -4589,26 +4791,26 @@ renderer.domElement.addEventListener('pointerup', e => {
       updateHighlightedFaceMesh([...selectedFaceIds]);
 
       if (activeKey === 'Shell' && fmeta) {
-        pushUndoSnapshot();
-        const k = activeFeat.kind.Shell;
-        k.remove_face_ids = Array.isArray(k.remove_face_ids) ? k.remove_face_ids : [];
-        k.face_signatures = Array.isArray(k.face_signatures) ? k.face_signatures : [];
-        const hadSyncedSigs = k.face_signatures.length === k.remove_face_ids.length;
-        const idx = k.remove_face_ids.indexOf(fid);
-        if (idx >= 0) {
-          k.remove_face_ids.splice(idx, 1);
-          if (hadSyncedSigs) k.face_signatures.splice(idx, 1);
-          else syncFeatureFaceSignatures(k);
-          selectedFaceIds.delete(fid);
-          updateHighlightedFaceMesh([...selectedFaceIds]);
-          hud.textContent = `Fläche #${fid} abgewählt (${k.remove_face_ids.length} aktiv)`;
-        } else {
-          k.remove_face_ids.push(fid);
-          if (hadSyncedSigs) k.face_signatures.push(faceSig(fmeta));
-          else syncFeatureFaceSignatures(k);
-          hud.textContent = `Fläche #${fid} ausgewählt (${k.remove_face_ids.length} aktiv)`;
-        }
-        pushDocNow();
+        await commitDocMutation(() => {
+          const k = activeFeat.kind.Shell;
+          k.remove_face_ids = Array.isArray(k.remove_face_ids) ? k.remove_face_ids : [];
+          k.face_signatures = Array.isArray(k.face_signatures) ? k.face_signatures : [];
+          const hadSyncedSigs = k.face_signatures.length === k.remove_face_ids.length;
+          const idx = k.remove_face_ids.indexOf(fid);
+          if (idx >= 0) {
+            k.remove_face_ids.splice(idx, 1);
+            if (hadSyncedSigs) k.face_signatures.splice(idx, 1);
+            else syncFeatureFaceSignatures(k);
+            selectedFaceIds.delete(fid);
+            updateHighlightedFaceMesh([...selectedFaceIds]);
+            hud.textContent = `Fläche #${fid} abgewählt (${k.remove_face_ids.length} aktiv)`;
+          } else {
+            k.remove_face_ids.push(fid);
+            if (hadSyncedSigs) k.face_signatures.push(faceSig(fmeta));
+            else syncFeatureFaceSignatures(k);
+            hud.textContent = `Fläche #${fid} ausgewählt (${k.remove_face_ids.length} aktiv)`;
+          }
+        });
         return;
       }
       if (selectedFaceIds.size > 1) {
@@ -4854,19 +5056,23 @@ document.getElementById('sk-finish-cut').onclick = () => commitSketchAndFeature(
 document.getElementById('sk-finish-revolve').onclick = () => commitSketchAndFeature('revolve');
 document.getElementById('sk-cancel').onclick = exitSketchMode;
 
-document.getElementById('btn-rb-up').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur > 0) { pushUndoSnapshot(); currentState.doc.rollback_count = cur - 1; pushDocNow(); } };
-document.getElementById('btn-rb-down').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur < n) { pushUndoSnapshot(); currentState.doc.rollback_count = (cur + 1 >= n) ? null : (cur + 1); pushDocNow(); } };
-document.getElementById('btn-rb-end').onclick = () => { if (currentState.doc.rollback_count != null) { pushUndoSnapshot(); currentState.doc.rollback_count = null; pushDocNow(); } };
+document.getElementById('btn-rb-up').onclick = async () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur > 0) { await commitDocMutation(d => { d.rollback_count = cur - 1; }); } };
+document.getElementById('btn-rb-down').onclick = async () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur < n) { await commitDocMutation(d => { d.rollback_count = (cur + 1 >= n) ? null : (cur + 1); }); } };
+document.getElementById('btn-rb-end').onclick = async () => { if (currentState.doc.rollback_count != null) { await commitDocMutation(d => { d.rollback_count = null; }); } };
 
-function addFeature(name, kind) {
-  pushUndoSnapshot();
-  const id = currentState.doc.next_id++;
-  currentState.doc.features.push({ id, name, suppressed: false, kind });
+async function addFeature(name, kind) {
+  let id = null;
+  const ok = await commitDocMutation(d => {
+    id = d.next_id++;
+    d.features.push({ id, name, suppressed: false, kind });
+  });
+  if (!ok || id === null) return;
   selectedFeatureId = id;
   selectedFeatureIds.clear();
   selectedFeatureIds.add(id);
   sidebar.classList.remove('collapsed');
-  pushDocNow();
+  renderUI();
+  updateManipHandle();
 }
 
 document.getElementById('btn-undo').onclick = undoDoc;
@@ -4885,70 +5091,72 @@ document.getElementById('btn-group-folder').onclick = () => {
     document.getElementById('pick-hud').textContent = 'Zuerst ein oder mehrere Features im Modellbaum wählen';
     return;
   }
-  openInlineInput('Ordnername (leer zum Auflösen):', targets[0].folder || 'Bohrungen', raw => {
+  const targetIds = new Set(targets.map(t => t.id));
+  openInlineInput('Ordnername (leer zum Auflösen):', targets[0].folder || 'Bohrungen', async raw => {
     const clean = raw.trim() || null;
-    pushUndoSnapshot();
-    targets.forEach(t => { t.folder = clean; });
-    pushDocNow();
+    await commitDocMutation(d => {
+      d.features.forEach(t => { if (targetIds.has(t.id)) t.folder = clean; });
+    });
   });
 };
 
-document.getElementById('cfg-select').onchange = (e) => {
+document.getElementById('cfg-select').onchange = async (e) => {
   const name = e.target.value;
   if (!currentState?.doc) return;
-  pushUndoSnapshot();
-  const doc = currentState.doc;
-  if (!name) {
-    doc.active_configuration = null;
-  } else {
-    const cfg = (doc.configurations || []).find(c => c.name === name);
-    if (cfg) {
-      const supSet = new Set(cfg.suppressed_features || []);
-      doc.features.forEach(f => { f.suppressed = supSet.has(f.id); });
-      doc.active_configuration = cfg.name;
+  await commitDocMutation(doc => {
+    if (!name) {
+      doc.active_configuration = null;
+    } else {
+      const cfg = (doc.configurations || []).find(c => c.name === name);
+      if (cfg) {
+        const supSet = new Set(cfg.suppressed_features || []);
+        doc.features.forEach(f => { f.suppressed = supSet.has(f.id); });
+        doc.active_configuration = cfg.name;
+      }
     }
-  }
-  pushDocNow();
+  });
 };
 document.getElementById('btn-cfg-add').onclick = () => {
   if (!currentState?.doc) return;
   const nextN = (currentState.doc.configurations || []).length + 1;
-  openInlineInput('Name der Konfiguration:', `Konfig ${nextN}`, raw => {
+  openInlineInput('Name der Konfiguration:', `Konfig ${nextN}`, async raw => {
     const nm = raw.trim();
     if (!nm) return;
-    pushUndoSnapshot();
-    const doc = currentState.doc;
-    doc.configurations = doc.configurations || [];
-    const sup = doc.features.filter(f => f.suppressed).map(f => f.id);
-    const ex = doc.configurations.find(c => c.name === nm);
-    if (ex) ex.suppressed_features = sup;
-    else doc.configurations.push({ name: nm, suppressed_features: sup });
-    doc.active_configuration = nm;
-    pushDocNow();
+    await commitDocMutation(doc => {
+      doc.configurations = doc.configurations || [];
+      const sup = doc.features.filter(f => f.suppressed).map(f => f.id);
+      const ex = doc.configurations.find(c => c.name === nm);
+      if (ex) ex.suppressed_features = sup;
+      else doc.configurations.push({ name: nm, suppressed_features: sup });
+      doc.active_configuration = nm;
+    });
   });
 };
-document.getElementById('btn-cfg-save').onclick = () => {
+document.getElementById('btn-cfg-save').onclick = async () => {
   if (!currentState?.doc) return;
   const doc = currentState.doc;
   if (!doc.active_configuration) {
     document.getElementById('btn-cfg-add').click();
     return;
   }
-  const cfg = (doc.configurations || []).find(c => c.name === doc.active_configuration);
-  if (cfg) {
-    pushUndoSnapshot();
-    cfg.suppressed_features = doc.features.filter(f => f.suppressed).map(f => f.id);
-    document.getElementById('pick-hud').textContent = `Konfiguration „${cfg.name}“ gespeichert`;
-    pushDocNow();
+  const activeName = doc.active_configuration;
+  const hasCfg = (doc.configurations || []).some(c => c.name === activeName);
+  if (hasCfg) {
+    const ok = await commitDocMutation(d => {
+      const cfg = (d.configurations || []).find(c => c.name === activeName);
+      if (cfg) cfg.suppressed_features = d.features.filter(f => f.suppressed).map(f => f.id);
+    });
+    if (ok) document.getElementById('pick-hud').textContent = `Konfiguration „${activeName}“ gespeichert`;
   }
 };
-document.getElementById('btn-cfg-del').onclick = () => {
+document.getElementById('btn-cfg-del').onclick = async () => {
   const doc = currentState?.doc;
   if (!doc || !doc.active_configuration) return;
-  pushUndoSnapshot();
-  doc.configurations = (doc.configurations || []).filter(c => c.name !== doc.active_configuration);
-  doc.active_configuration = null;
-  pushDocNow();
+  const delName = doc.active_configuration;
+  await commitDocMutation(d => {
+    d.configurations = (d.configurations || []).filter(c => c.name !== delName);
+    d.active_configuration = null;
+  });
 };
 
 document.getElementById('btn-add-sweep').onclick = () => addFeature('3D-Sweep / Rohr', { SweepPipe: { spine_points: [[-55, 16, -8], [0, 16, 14], [55, 16, -8]], outer_dia_mm: 12, wall_mm: 2.0, cut: false } });
@@ -4987,16 +5195,16 @@ async function loadPreset(ep) {
   const myDocSeq = ++docReqSeq;
   sectionReqSeq++;
   femReqSeq++;
+  const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+  if (!r.ok || reqSeq !== presetReqSeq || myDocSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return false;
+  const data = await r.json();
+  if (reqSeq !== presetReqSeq || myDocSeq !== docReqSeq) return false;
   clearCamOverlay();
   currentCam = null;
   exitSketchMode(); hideContextMenu();
   selectedFeatureId = null; selectedFeatureIds.clear();
   clearGeometrySelection();
   docUndoStack.length = 0; docRedoStack.length = 0; updateUndoButtons();
-  const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
-  if (!r.ok || reqSeq !== presetReqSeq || myDocSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return false;
-  const data = await r.json();
-  if (reqSeq !== presetReqSeq || myDocSeq !== docReqSeq) return false;
   updateScene(data, true);
   setActiveRibbonTab('features');
   return true;
@@ -5125,16 +5333,18 @@ window.addEventListener('keydown', e => {
   else if (k === 'x') toggleSection();
   else if (k === 's' && !sketchActive) enterSketchMode(selectedWorkPlane);
   else if ((e.key === 'Delete' || e.key === 'Backspace') && !sketchActive && currentState?.doc) {
-    const delIds = selectedFeatureIds.size ? [...selectedFeatureIds] : (selectedFeatureId ? [selectedFeatureId] : []);
-    if (!delIds.length) return;
+    const delSet = new Set(selectedFeatureIds.size ? [...selectedFeatureIds] : (selectedFeatureId ? [selectedFeatureId] : []));
+    const ordered = currentState.doc.features.filter(x => delSet.has(x.id)).reverse();
+    if (!ordered.length) return;
     e.preventDefault();
-    pushUndoSnapshot();
-    const delSet = new Set(delIds);
-    currentState.doc.features = currentState.doc.features.filter(x => !delSet.has(x.id));
-    clampRollbackCount(currentState.doc);
-    selectedFeatureIds.clear();
-    selectedFeatureId = null;
-    pushDocNow();
+    const cmds = ordered.map(x => ({ type: 'delete_feature', feature_id: x.id }));
+    const command = cmds.length === 1 ? cmds[0] : { type: 'batch', commands: cmds };
+    runCommandWithUndo(command).then(res => {
+      if (res.ok && !res.stale && res.receipt?.committed) {
+        selectedFeatureIds.clear();
+        selectedFeatureId = null;
+      }
+    });
   }
 });
 

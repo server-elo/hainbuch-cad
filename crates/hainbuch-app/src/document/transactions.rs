@@ -264,6 +264,31 @@ impl DocumentController {
         self.push_undo_labeled("Modell-Aenderung");
     }
 
+    /// Atomically commits a pre-validated, pre-rebuilt staged document + incremental cache as ONE
+    /// Undo step. Callers stage and verify `new_doc` + `out` BEFORE invoking this method so any
+    /// failed feature commit leaves `doc`, `undo`, `redo_labels`, `active_tx`, `rebuild_cache`,
+    /// `dirty`, and `mesh` 100% untouched.
+    pub fn commit_staged_document_with_undo(
+        &mut self,
+        new_doc: PartDocument,
+        out: hainbuch_core::eval::RebuildOutput,
+        new_cache: RebuildCache,
+        label: impl Into<String>,
+    ) {
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
+        }
+        let pre_snapshot = self.doc.clone();
+        self.record_undo_entry(pre_snapshot, label.into());
+        self.dirty = true;
+        self.doc = new_doc;
+        self.rebuild_cache = new_cache;
+        self.apply_rebuild_output(out);
+        self.mark_autosave_dirty();
+    }
+
     /// Refreshes `RepairProvenance.doc_hash` on cached diagnostics after a non-rebuilding visual
     /// UI edit (plane visibility, saved views, material change) ONLY when the feature's parameter
     /// value and persistent TNP bindings still match verbatim.
@@ -363,7 +388,8 @@ impl DocumentController {
     }
 
     /// Deletes one or more features (in reverse FeatureManager order so selected children are deleted
-    /// before their selected parents) as ONE atomic Undo step.
+    /// before their selected parents) atomically through the unified Command Engine (`Batch`),
+    /// guaranteeing all-or-nothing rollback on any DAG violation or rebuild error with ONE Undo step.
     pub fn delete_features_checked_with_undo(
         &mut self,
         feat_ids: &[FeatureId],
@@ -384,57 +410,72 @@ impl DocumentController {
             return Err("Kein gueltiges Feature ausgewaehlt".into());
         }
 
-        let pre_snapshot = self.doc.clone();
-        let mut deleted = Vec::with_capacity(ordered.len());
-        let mut errors = Vec::new();
-        for (_, fid) in ordered {
-            match self.doc.delete_feature_checked(fid) {
-                Ok(()) => deleted.push(fid),
-                Err(msg) => errors.push(msg),
-            }
-        }
-        if deleted.is_empty() {
-            return Err(errors
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "Loeschen fehlgeschlagen".into()));
-        }
-        let label = if deleted.len() == 1 {
-            format!("Feature #{} loeschen", deleted[0])
+        let ids: Vec<FeatureId> = ordered.into_iter().map(|(_, fid)| fid).collect();
+        let cmd = if ids.len() == 1 {
+            hainbuch_core::command_engine::DomainCommand::DeleteFeature { feature_id: ids[0] }
         } else {
-            format!("{} Features loeschen", deleted.len())
+            hainbuch_core::command_engine::DomainCommand::Batch {
+                commands: ids
+                    .iter()
+                    .map(
+                        |&fid| hainbuch_core::command_engine::DomainCommand::DeleteFeature {
+                            feature_id: fid,
+                        },
+                    )
+                    .collect(),
+            }
         };
-        self.push_undo_snapshot_labeled(pre_snapshot, label);
-        Ok((deleted, errors))
+        let opts = hainbuch_core::command_engine::CommandExecutionOptions {
+            dry_run: false,
+            auto_rollback_on_error: true,
+            deflection_mm: self.mesh_quality_preset.deflection_mm(),
+        };
+        self.apply_domain_command(&cmd, &opts)
+            .map_err(|e| e.to_string())?;
+        Ok((ids, Vec::new()))
     }
 
-    /// Toggles feature suppression with DAG validation, pushing an Undo snapshot ONLY when it succeeds
-    /// and actually modifies at least one feature's suppression state.
+    /// Toggles feature suppression with DAG & rebuild validation through the unified Command Engine,
+    /// pushing an Undo snapshot ONLY when it commits cleanly and actually modifies state.
     pub fn set_feature_suppressed_checked_with_undo(
         &mut self,
         feat_id: FeatureId,
         suppressed: bool,
     ) -> Result<Vec<FeatureId>, String> {
-        let pre_snapshot = self.doc.clone();
-        match self.doc.set_feature_suppressed_checked(feat_id, suppressed) {
-            Ok(cascaded) => {
-                let changed = pre_snapshot
-                    .features
-                    .iter()
-                    .zip(self.doc.features.iter())
-                    .any(|(a, b)| a.suppressed != b.suppressed);
-                if changed {
-                    let lbl = if suppressed {
-                        format!("Feature #{feat_id} unterdruecken")
-                    } else {
-                        format!("Feature #{feat_id} aktivieren")
-                    };
-                    self.push_undo_snapshot_labeled(pre_snapshot, lbl);
-                }
-                Ok(cascaded)
-            }
-            Err(msg) => Err(msg),
-        }
+        let pre_suppressed: HashMap<FeatureId, bool> = self
+            .doc
+            .features
+            .iter()
+            .map(|f| (f.id, f.suppressed))
+            .collect();
+        let opts = hainbuch_core::command_engine::CommandExecutionOptions {
+            dry_run: false,
+            auto_rollback_on_error: true,
+            deflection_mm: self.mesh_quality_preset.deflection_mm(),
+        };
+        self.apply_domain_command(
+            &hainbuch_core::command_engine::DomainCommand::SetFeatureSuppressed {
+                feature_id: feat_id,
+                suppressed,
+            },
+            &opts,
+        )
+        .map_err(|e| e.to_string())?;
+        let cascaded = if suppressed {
+            self.doc
+                .features
+                .iter()
+                .filter(|f| {
+                    f.id != feat_id
+                        && f.suppressed
+                        && !pre_suppressed.get(&f.id).copied().unwrap_or(false)
+                })
+                .map(|f| f.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(cascaded)
     }
 
     /// Activates a named configuration, pushing an Undo snapshot ONLY when activation succeeds
@@ -1123,5 +1164,73 @@ mod tests {
         assert_eq!(ctrl.undo_labels.len(), 1);
         assert!(ctrl.undo_step());
         assert_eq!(ctrl.doc.material, orig_mat);
+    }
+
+    #[test]
+    fn multi_delete_and_suppress_enforce_all_or_nothing_atomic_rollback() {
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let orig_json = serde_json::to_string(&ctrl.doc).expect("orig json");
+        let orig_len = ctrl.doc.features.len();
+        let sketch_id = ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
+            .expect("parent sketch")
+            .id;
+        let leaf_id = ctrl.doc.features.last().expect("leaf feature").id;
+        assert_ne!(sketch_id, leaf_id);
+
+        // Selecting a deletable leaf TOGETHER with a DAG-blocked parent sketch must roll back
+        // ALL-OR-NOTHING (zero partial deletion of leaf_id, zero phantom undo, dirty stays false)!
+        let partial_res = ctrl.delete_features_checked_with_undo(&[leaf_id, sketch_id]);
+        assert!(
+            partial_res.is_err(),
+            "multi-delete containing a DAG-blocked parent must fail all-or-nothing"
+        );
+        assert_eq!(ctrl.doc.features.len(), orig_len);
+        assert!(
+            ctrl.doc.feature(leaf_id).is_some(),
+            "leaf feature must NOT be partially deleted when sibling parent delete fails"
+        );
+        assert_eq!(
+            serde_json::to_string(&ctrl.doc).expect("after json"),
+            orig_json
+        );
+        assert!(!ctrl.undo.can_undo());
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+
+        // Valid multi-delete of two independent leaf-compatible features (or child+parent) works in 1 Undo step
+        let mut two_doc = PartDocument::empty("AtomicMultiDeleteOk");
+        let mut sk = hainbuch_sketch::Sketch2D::default();
+        sk.add_rectangle(0.0, 0.0, 50.0, 50.0, false);
+        let s1 = two_doc.push_feature(
+            "Sk1",
+            FeatureKind::Sketch {
+                plane: hainbuch_core::PlaneRef::new(hainbuch_core::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let e1 = two_doc.push_feature(
+            "Boss1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut ctrl2 = DocumentController::new(two_doc);
+        let (deleted, errs) = ctrl2
+            .delete_features_checked_with_undo(&[s1, e1])
+            .expect("deleting parent+child together in one atomic batch must succeed");
+        assert!(errs.is_empty());
+        assert_eq!(deleted.len(), 2);
+        assert!(ctrl2.doc.features.is_empty());
+        assert_eq!(ctrl2.undo_labels.len(), 1);
+        assert!(ctrl2.undo_step());
+        assert_eq!(ctrl2.doc.features.len(), 2);
     }
 }

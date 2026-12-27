@@ -1253,6 +1253,7 @@ pub fn ui_assembly(
                         ui.label(&md.name);
                         let (ms, mc) = match md.status {
                             MateStatus::Satisfied => ("OK", CAD_GREEN),
+                            MateStatus::PartiallyRedundant => ("Teil-Redundant", CAD_AMBER),
                             MateStatus::Redundant => ("Redundant", CAD_AMBER),
                             MateStatus::Conflicting => ("Konflikt!", HAINBUCH_RED),
                         };

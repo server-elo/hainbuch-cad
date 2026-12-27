@@ -1404,11 +1404,38 @@ fn is_safe_import_filename(fname: &str) -> bool {
     !fname.is_empty() && !fname.contains('/') && validate_archive_entry_path(fname, false).is_ok()
 }
 
-/// Sorted Unicode canonical NFD + full case-fold lookup table for lowercase/caseless characters
-/// across Latin-1, Latin Extended-A/B/Additional, Greek, Cyrillic, and Japanese Kana.
-/// Combined with Rust `char::to_lowercase()`, algorithmic Hangul NFD decomposition, and UAX #15
-/// canonical combining class ordering, this detects cross-platform case + NFC/NFD collisions
-/// without adding external crate dependencies.
+/// Sorted lookup table of canonical NFD and case-fold expansions applied AFTER `char::to_lowercase()`.
+///
+/// # Covered Unicode Blocks (exact)
+/// - **Latin-1 Supplement** (`U+0080..=U+00FF`, including `µ` `U+00B5` and `ß` `U+00DF`)
+/// - **Latin Extended-A** (`U+0100..=U+017F`, including `ŉ` `U+0149` and `ſ` `U+017F`)
+/// - **Latin Extended-B** (`U+0180..=U+024F`)
+/// - **Latin Extended Additional** (`U+1E00..=U+1EFF`)
+/// - **Combining Diacritical Marks** canonical NFD decompositions (`U+0340`, `U+0341`, `U+0343`, `U+0344`)
+/// - **Greek and Coptic** (`U+0370..=U+03FF`; `U+0345` COMBINING GREEK YPOGEGRAMMENI is folded to `U+03B9`
+///   *after* UAX #15 canonical combining class ordering so CCC=240 sorting stays exact)
+/// - **Cyrillic** (`U+0400..=U+04FF`)
+/// - **Japanese Hiragana & Katakana** (`U+3040..=U+30FF` dakuten/handakuten voiced/semi-voiced kana)
+/// - Combined with `char::to_lowercase()`, Letterlike canonical/case equivalents (`U+2126` Ohm,
+///   `U+212A` Kelvin, `U+212B` Angstrom), `U+1E9E` Capital Sharp S, and `U+0130` (`İ`) are also covered,
+///   and [`push_hangul_or_canonical_nfd`] covers algorithmic Hangul syllables (`U+AC00..=U+D7A3`).
+///
+/// # Explicit Uncovered Boundaries (honest zero-dependency scope)
+/// Rust `std` does not provide Unicode NFD/NFC/NFKD normalization, and `unicode-normalization` is not
+/// in `Cargo.toml`/`Cargo.lock`. Accordingly, this table does **NOT** cover:
+/// - Polytonic **Greek Extended** (`U+1F00..=U+1FFF`, ~229 precomposed entries)
+/// - Non-European / rare scripts with canonical decompositions (Hebrew, Arabic, Devanagari and other
+///   Indic scripts, Tibetan, Myanmar, Balinese, musical symbols)
+/// - **CJK Compatibility Ideographs** (`U+F900..=U+FAFF`, `U+2F800..=U+2FA1F`) and negated
+///   mathematical/arrow operators (`U+219A..=U+22AF`)
+/// - Compatibility decompositions (NFKD/NFKC: typographic ligatures `U+FB00..=U+FB06`, fullwidth ASCII
+///   `U+FF00..=U+FFEF`, superscripts/subscripts) — intentionally not folded (neither APFS nor NTFS
+///   applies NFKD).
+///
+/// Full Unicode 15.1+ UCD NFD + `CaseFolding.txt` coverage across all scripts requires adding an
+/// external UCD crate such as `unicode-normalization`.
+///
+/// **Invariant:** Entries MUST remain strictly sorted by key (`char`) for `binary_search_by_key`.
 const CANONICAL_NFD_FOLD_TABLE: &[(char, &str)] = &[
     ('\u{00B5}', "\u{03BC}"),
     ('\u{00DF}', "ss"),
@@ -1540,7 +1567,10 @@ const CANONICAL_NFD_FOLD_TABLE: &[(char, &str)] = &[
     ('\u{022F}', "o\u{0307}"),
     ('\u{0231}', "o\u{0307}\u{0304}"),
     ('\u{0233}', "y\u{0304}"),
-    ('\u{0345}', "\u{03B9}"),
+    ('\u{0340}', "\u{0300}"),
+    ('\u{0341}', "\u{0301}"),
+    ('\u{0343}', "\u{0313}"),
+    ('\u{0344}', "\u{0308}\u{0301}"),
     ('\u{0374}', "\u{02B9}"),
     ('\u{037E}', ";"),
     ('\u{0385}', "\u{00A8}\u{0301}"),
@@ -1778,6 +1808,14 @@ const CANONICAL_NFD_FOLD_TABLE: &[(char, &str)] = &[
     ('\u{30FE}', "\u{30FD}\u{3099}"),
 ];
 
+/// Returns the UAX #15 Canonical Combining Class (CCC) for the covered combining-mark ranges:
+/// - **Combining Diacritical Marks** (`U+0300..=U+036F`, including `U+0345` = 240)
+/// - **Kana Voicing Marks** (`U+3099` dakuten, `U+309A` handakuten = 8)
+///
+/// **Boundary:** Combining marks outside `U+0300..=U+036F` and `U+3099..=U+309A` (e.g., Hebrew/Arabic/
+/// Indic combining marks, Combining Diacritical Marks Extended `U+1AB0..=U+1AFF`, Supplement
+/// `U+1DC0..=U+1DFF`) return `0` and are not canonically reordered. Full UCD CCC coverage requires
+/// `unicode-normalization` (or an embedded full UCD `DerivedCombiningClass.txt` table).
 fn canonical_combining_class(c: char) -> u8 {
     match c {
         '\u{0334}'..='\u{0338}' => 1,
@@ -1811,6 +1849,10 @@ fn canonical_combining_class(c: char) -> u8 {
     }
 }
 
+/// Expands a single lowercased scalar value via algorithmic Hangul syllable NFD (`U+AC00..=U+D7A3`,
+/// Unicode Standard §3.12) or [`CANONICAL_NFD_FOLD_TABLE`] lookup.
+///
+/// Code points outside Hangul syllables and [`CANONICAL_NFD_FOLD_TABLE`] are emitted verbatim.
 fn push_hangul_or_canonical_nfd(ch: char, out: &mut Vec<char>) {
     let cp = ch as u32;
     // Standard Unicode algorithmic Hangul syllable NFD decomposition (U+AC00..=U+D7A3).
@@ -1839,10 +1881,25 @@ fn push_hangul_or_canonical_nfd(ch: char, out: &mut Vec<char>) {
     }
 }
 
-/// Computes a cross-platform collision detection key by applying Unicode case folding,
-/// canonical NFD decomposition, and UAX #15 canonical combining class ordering.
-/// Any two archive paths that collide on case-insensitive or Unicode-normalizing filesystems
-/// (Windows NTFS, macOS APFS/HFS+, Linux) produce identical keys.
+/// Computes a best-effort cross-platform archive-path collision detection key using:
+/// 1. Rust `std` Unicode lowercase mapping (`char::to_lowercase()`),
+/// 2. Canonical NFD + case-fold expansion for the blocks covered by [`CANONICAL_NFD_FOLD_TABLE`]
+///    (Latin-1, Latin Extended-A/B/Additional, `U+0340`/`U+0341`/`U+0343`/`U+0344`, Greek & Coptic,
+///    Cyrillic, Japanese Hiragana/Katakana) plus algorithmic Hangul syllable NFD (`U+AC00..=U+D7A3`),
+/// 3. UAX #15 Canonical Ordering (stable sort of contiguous combining-mark runs by CCC) over
+///    `U+0300..=U+036F` and `U+3099..=U+309A`,
+/// 4. Post-ordering Unicode case fold of `U+0345` (COMBINING GREEK YPOGEGRAMMENI, CCC=240) to
+///    `U+03B9` (`ι`) so combining-mark order invariance is preserved before folding to a starter.
+///
+/// # Honest Coverage & Limitations
+/// Within the covered blocks above, archive paths that differ only by case, NFC/NFD composition,
+/// or combining-mark order (typical Windows NTFS / macOS APFS / HFS+ collisions) map to the same
+/// key and are rejected as duplicates. However, because `unicode-normalization` is not a workspace
+/// dependency, rare scripts outside those blocks (e.g., polytonic Greek Extended `U+1F00..=U+1FFF`,
+/// Hebrew/Arabic/Indic/Tibetan canonical decompositions, CJK Compatibility Ideographs
+/// `U+F900..=U+FAFF`, and non-`U+0300..=U+036F` combining marks) as well as NFKD compatibility
+/// equivalences are **NOT** normalized. Full Unicode 15.1+ UCD coverage would require adding
+/// `unicode-normalization` (and full UCD `CaseFolding.txt`).
 fn canonical_collision_key(path: &str) -> String {
     let mut chars: Vec<char> = Vec::with_capacity(path.len());
     for c in path.chars() {
@@ -1862,6 +1919,13 @@ fn canonical_collision_key(path: &str) -> String {
             i += 1;
         }
         chars[start..i].sort_by_key(|&ch| canonical_combining_class(ch));
+    }
+    // Fold U+0345 (CCC=240) -> U+03B9 AFTER canonical ordering so sequences like
+    // `α + U+0345 + U+0301` and `α + U+0301 + U+0345` reorder identically first.
+    for ch in &mut chars {
+        if *ch == '\u{0345}' {
+            *ch = '\u{03B9}';
+        }
     }
     chars.into_iter().collect()
 }
@@ -3073,5 +3137,92 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn unicode_canonical_collision_key_covers_combining_decompositions_and_ypogegrammeni_order() {
+        // 1. Canonical NFD decompositions inside Combining Diacritical Marks (U+0300..=U+036F)
+        assert_eq!(
+            canonical_collision_key("e\u{0340}"),
+            canonical_collision_key("\u{00E8}"),
+            "U+0340 COMBINING GRAVE TONE MARK must canonically decompose to U+0300"
+        );
+        assert_eq!(
+            canonical_collision_key("e\u{0341}"),
+            canonical_collision_key("\u{00E9}"),
+            "U+0341 COMBINING ACUTE TONE MARK must canonically decompose to U+0301"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{03B1}\u{0343}"),
+            canonical_collision_key("\u{03B1}\u{0313}"),
+            "U+0343 COMBINING GREEK KORONIS must canonically decompose to U+0313"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{03B9}\u{0344}"),
+            canonical_collision_key("\u{0390}"),
+            "U+0344 COMBINING GREEK DIALYTIKA TONOS must canonically decompose to U+0308 + U+0301"
+        );
+
+        // 2. UAX #15 canonical combining class ordering MUST run BEFORE U+0345 -> U+03B9 fold
+        //    (CCC(U+0345)=240 > CCC(U+0301)=230, so both inputs are canonically equivalent).
+        assert_eq!(
+            canonical_collision_key("\u{03B1}\u{0345}\u{0301}"),
+            canonical_collision_key("\u{03B1}\u{0301}\u{0345}"),
+            "U+0345 (CCC=240) and U+0301 (CCC=230) must canonically reorder before U+0345->U+03B9 case folding"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{03B1}\u{0345}\u{0341}"),
+            canonical_collision_key("\u{03AC}\u{0345}"),
+            "combined U+0341 decomposition + U+0345 CCC=240 ordering must match precomposed Greek alpha-tonos + ypogegrammeni"
+        );
+
+        // 3. Common cross-script / engineering symbols (Angstrom, Kelvin, Ohm, sharp S, Turkish I-dot)
+        assert_eq!(
+            canonical_collision_key("\u{212B}"),
+            canonical_collision_key("a\u{030A}"),
+            "U+212B ANGSTROM SIGN must fold identically to decomposed a + ring"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{212A}"),
+            canonical_collision_key("k"),
+            "U+212A KELVIN SIGN must fold identically to ASCII k"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{2126}"),
+            canonical_collision_key("\u{03C9}"),
+            "U+2126 OHM SIGN must fold identically to Greek omega"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{1E9E}"),
+            canonical_collision_key("ss"),
+            "U+1E9E CAPITAL SHARP S must fold identically to ss"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{0130}\u{0323}"),
+            canonical_collision_key("I\u{0323}\u{0307}"),
+            "U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE + combining dot below must reorder canonically"
+        );
+
+        // 4. Verify CANONICAL_NFD_FOLD_TABLE invariant: strictly sorted ascending for binary_search_by_key
+        for win in CANONICAL_NFD_FOLD_TABLE.windows(2) {
+            assert!(
+                win[0].0 < win[1].0,
+                "CANONICAL_NFD_FOLD_TABLE must remain strictly sorted: U+{:04X} >= U+{:04X}",
+                win[0].0 as u32,
+                win[1].0 as u32
+            );
+        }
+
+        // 5. Verify algorithmic Hangul NFD (U+AC00..=U+D7A3) and Kana dakuten/handakuten
+        assert_eq!(
+            canonical_collision_key("\u{AC00}"),
+            canonical_collision_key("\u{1100}\u{1161}"),
+            "Hangul syllable U+AC00 must decompose algorithmically to U+1100 + U+1161"
+        );
+        assert_eq!(
+            canonical_collision_key("\u{304C}"),
+            canonical_collision_key("\u{304B}\u{3099}"),
+            "Hiragana voiced GA must decompose to KA + dakuten"
+        );
     }
 }
