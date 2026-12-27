@@ -1302,6 +1302,7 @@ struct PreSolveFemProof {
 struct DiscreteSolveProof {
     volume_mesh_sha256: String,
     discrete_bc_sha256: String,
+    tet10_jacobian_cert: Option<Tet10MeshCertificationSummary>,
 }
 
 fn capture_presolve_fem_proof(
@@ -1420,6 +1421,11 @@ pub struct FemIntegrityCertificate {
     /// release-grade certification; `ColdExternalHeuristic` or `None` is exploratory only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_trust: Option<MeshProvenanceTrust>,
+    /// Whole-element cubic Bernstein + adaptive 8-child Bey subdivision Jacobian positivity
+    /// certificate for quadratic Tet10 meshes (`Some(...)` with `all_certified_positive() == true`
+    /// mandatory for `FemStatus::Valid` Tet10 solves; `None` for Tet4 / Hex8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tet10_jacobian_cert: Option<Tet10MeshCertificationSummary>,
     /// Canonical SHA-256 sealing every schema v3 provenance hash, discrete mesh/BC digest, scalar
     /// metric, 6-DOF equilibrium residual, mesh quality report, solver/OCCT version, and nodal field hash.
     pub certificate_sha256: String,
@@ -4422,6 +4428,7 @@ impl FemResult {
         discrete_bc_sha256: Option<&str>,
         field_payload_sha256: &str,
         provenance_trust: Option<MeshProvenanceTrust>,
+        tet10_jacobian_cert: Option<&Tet10MeshCertificationSummary>,
     ) -> Result<String, String> {
         #[derive(Serialize)]
         struct CanonicalFemSealV3<'a> {
@@ -4438,6 +4445,8 @@ impl FemResult {
             discrete_bc_sha256: Option<&'a str>,
             field_payload_sha256: &'a str,
             provenance_trust: Option<MeshProvenanceTrust>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tet10_jacobian_cert: Option<&'a Tet10MeshCertificationSummary>,
             status: FemStatus,
             mesher_used: &'a str,
             num_elements: usize,
@@ -4474,6 +4483,7 @@ impl FemResult {
             discrete_bc_sha256,
             field_payload_sha256,
             provenance_trust,
+            tet10_jacobian_cert,
             status: self.status,
             mesher_used: &self.mesher_used,
             num_elements: self.num_elements,
@@ -4519,9 +4529,13 @@ impl FemResult {
                 return;
             }
         };
-        let (volume_mesh_sha256, discrete_bc_sha256) = match discrete {
-            Some(d) => (Some(d.volume_mesh_sha256), Some(d.discrete_bc_sha256)),
-            None => (None, None),
+        let (volume_mesh_sha256, discrete_bc_sha256, tet10_jacobian_cert) = match discrete {
+            Some(d) => (
+                Some(d.volume_mesh_sha256),
+                Some(d.discrete_bc_sha256),
+                d.tet10_jacobian_cert,
+            ),
+            None => (None, None, None),
         };
         let engine_version = env!("CARGO_PKG_VERSION").to_string();
         let occt_version = hainbuch_kernel::occt_version().to_string();
@@ -4539,6 +4553,7 @@ impl FemResult {
             discrete_bc_sha256.as_deref(),
             &field_payload_sha256,
             Some(proof.provenance_trust),
+            tet10_jacobian_cert.as_ref(),
         ) {
             Ok(h) => h,
             Err(err) => {
@@ -4563,6 +4578,7 @@ impl FemResult {
             discrete_bc_sha256,
             field_payload_sha256,
             provenance_trust: Some(proof.provenance_trust),
+            tet10_jacobian_cert,
             certificate_sha256,
         });
     }
@@ -4749,6 +4765,40 @@ impl FemResult {
             Err(err) => errors.push(err),
         }
 
+        if let Some(ref t10_cert) = cert.tet10_jacobian_cert {
+            if !t10_cert.min_bernstein_lb.is_finite() || !t10_cert.min_sample_det.is_finite() {
+                errors.push(
+                    "TET10_JACOBIAN_CERT_FAILED: Nicht-endliche Bernstein-/Stichproben-Jacobian-Schranke im Zertifikat."
+                        .into(),
+                );
+            }
+            if t10_cert.certified_inverted_elements > 0
+                || t10_cert.inconclusive_elements > 0
+                || t10_cert.certified_positive_elements != t10_cert.total_elements
+                || (self.status == FemStatus::Valid && !t10_cert.all_certified_positive())
+            {
+                errors.push(format!(
+                    "TET10_JACOBIAN_CERT_FAILED: Ganzelement-Tet10-Jacobian-Zertifizierung nicht bestanden (certified_positive={}/{}, certified_inverted={}, inconclusive={}, min_bernstein_lb={:.3e}).",
+                    t10_cert.certified_positive_elements,
+                    t10_cert.total_elements,
+                    t10_cert.certified_inverted_elements,
+                    t10_cert.inconclusive_elements,
+                    t10_cert.min_bernstein_lb
+                ));
+            }
+            if self.status == FemStatus::Valid && t10_cert.total_elements != self.num_elements {
+                errors.push(format!(
+                    "TET10_JACOBIAN_CERT_FAILED: Elementanzahl im Zertifikat ({}) weicht von FemResult.num_elements ({}) ab.",
+                    t10_cert.total_elements, self.num_elements
+                ));
+            }
+        } else if self.status == FemStatus::Valid && self.mesher_used.contains("Tet10") {
+            errors.push(
+                "TET10_JACOBIAN_CERT_MISSING: Fehlendes Ganzelement-Bernstein-Jacobian-Zertifikat bei gueltigem Tet10-Solve."
+                    .into(),
+            );
+        }
+
         // Canonical v3 seal digest check (catches tampering of any sealed metadata, scalar, or hash)
         if cert.schema_version >= FEM_INTEGRITY_SCHEMA_VERSION {
             match self.compute_certificate_digest_v3(
@@ -4765,6 +4815,7 @@ impl FemResult {
                 cert.discrete_bc_sha256.as_deref(),
                 &cert.field_payload_sha256,
                 cert.provenance_trust,
+                cert.tet10_jacobian_cert.as_ref(),
             ) {
                 Ok(expected_cert) => {
                     if expected_cert != cert.certificate_sha256 {
@@ -7898,6 +7949,7 @@ fn run_conformal_tet4_gmsh(
     *discrete_out = Some(DiscreteSolveProof {
         volume_mesh_sha256,
         discrete_bc_sha256,
+        tet10_jacobian_cert: None,
     });
 
     let t_solve = Instant::now();
@@ -8350,32 +8402,911 @@ const TET10_DL: [[f64; 3]; 4] = [
     [0.0, 0.0, 1.0],
 ];
 
-/// Evaluates the quadratic Tet10 Jacobian determinant `det(J(L))` and Frobenius volume scale
-/// `(||J(L)||_F / sqrt(3))^3` at barycentric coordinates `l = [L0, L1, L2, L3]`.
+/// Conservative scale-relative floating-point rounding safety constant `C` in
+/// `eps_round = C * f64::EPSILON * (||DF||_max)^3`.
+///
+/// Rigorous worst-case error analysis over shifted coordinates `q_i = P_i - P_0`:
+/// - Corner Jacobian vectors `V[a][m]` (<= 4 terms, magnitude <= 4*M): <= 24 u M
+/// - 3x3 determinant `u . (v x w)`: <= 135 u M^3
+/// - Convex average of 1/3/6 determinants for `b_alpha`: <= 142 u M^3 = 71 * eps_mach * M^3
+/// - Up to 6 levels of exact dyadic-rational Bey 8-child subdivision (depth-3 balanced sum + exact
+///   `* 0.125` exponent shift): <= 48 u M^3 = 24 * eps_mach * M^3
+/// - Total rigorous bound: <= 95 * eps_mach * M^3; choosing `C = 512.0` provides > 5x safety margin.
+const TET10_BERNSTEIN_ROUND_C: f64 = 512.0;
+
+/// Maximum recursive 8-child tetrahedral Bey subdivision depth for cubic Bernstein certification.
+const TET10_CERT_MAX_DEPTH: u32 = 6;
+
+/// Maximum total child sub-tetrahedra budget per element during adaptive subdivision.
+const TET10_CERT_MAX_SUBTETS: usize = 512;
+
+/// Canonical ordering of the 20 degree-3 tetrahedral multi-indices `(i, j, k, l)` (`i+j+k+l = 3`):
+/// - `0..4`: corners `(3,0,0,0)`, `(0,3,0,0)`, `(0,0,3,0)`, `(0,0,0,3)`
+/// - `4..16`: 12 edge-interior coefficients matching `TET10_EDGE_PAIRS`
+/// - `16..20`: 4 face centers `(1,1,1,0)`, `(1,1,0,1)`, `(1,0,1,1)`, `(0,1,1,1)`
+const BERNSTEIN3_ALPHA: [[u8; 4]; 20] = [
+    [3, 0, 0, 0],
+    [0, 3, 0, 0],
+    [0, 0, 3, 0],
+    [0, 0, 0, 3],
+    [2, 1, 0, 0],
+    [1, 2, 0, 0],
+    [0, 2, 1, 0],
+    [0, 1, 2, 0],
+    [2, 0, 1, 0],
+    [1, 0, 2, 0],
+    [2, 0, 0, 1],
+    [1, 0, 0, 2],
+    [0, 0, 2, 1],
+    [0, 0, 1, 2],
+    [0, 2, 0, 1],
+    [0, 1, 0, 2],
+    [1, 1, 1, 0],
+    [1, 1, 0, 1],
+    [1, 0, 1, 1],
+    [0, 1, 1, 1],
+];
+
+const BERNSTEIN3_INV_MULT: [f64; 20] = [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 3.0,
+    1.0 / 6.0,
+    1.0 / 6.0,
+    1.0 / 6.0,
+    1.0 / 6.0,
+];
+
+/// Exact 8-child Bey tetrahedral red refinement: 4 corner sub-tets + 4 octahedral interior sub-tets
+/// sharing diagonal `(m01, m23)`. Every child has exact determinant `+1/8`, zero gaps, zero overlaps.
+/// Each vertex `(a, b)` denotes `0.5 * (v_a + v_b)` of the parent sub-tetrahedron.
+const BEY_CHILDREN_PAIRS: [[(usize, usize); 4]; 8] = [
+    [(0, 0), (0, 1), (0, 2), (0, 3)],
+    [(0, 1), (1, 1), (1, 2), (1, 3)],
+    [(0, 2), (1, 2), (2, 2), (2, 3)],
+    [(0, 3), (1, 3), (2, 3), (3, 3)],
+    [(0, 1), (2, 3), (1, 2), (0, 2)],
+    [(0, 1), (2, 3), (1, 3), (1, 2)],
+    [(0, 1), (2, 3), (0, 3), (1, 3)],
+    [(0, 1), (2, 3), (0, 2), (0, 3)],
+];
+
+const fn bernstein3_alpha_index(a: [u8; 4]) -> u8 {
+    let mut idx = 0usize;
+    while idx < 20 {
+        let cand = BERNSTEIN3_ALPHA[idx];
+        if cand[0] == a[0] && cand[1] == a[1] && cand[2] == a[2] && cand[3] == a[3] {
+            return idx as u8;
+        }
+        idx += 1;
+    }
+    0
+}
+
+const fn build_triple_to_alpha() -> [[[u8; 4]; 4]; 4] {
+    let mut tbl = [[[0u8; 4]; 4]; 4];
+    let mut m0 = 0usize;
+    while m0 < 4 {
+        let mut m1 = 0usize;
+        while m1 < 4 {
+            let mut m2 = 0usize;
+            while m2 < 4 {
+                let mut cnt = [0u8; 4];
+                cnt[m0] += 1;
+                cnt[m1] += 1;
+                cnt[m2] += 1;
+                tbl[m0][m1][m2] = bernstein3_alpha_index(cnt);
+                m2 += 1;
+            }
+            m1 += 1;
+        }
+        m0 += 1;
+    }
+    tbl
+}
+
+const fn build_bey_subdiv_idx() -> [[[u8; 8]; 20]; 8] {
+    let mut tbl = [[[0u8; 8]; 20]; 8];
+    let mut c = 0usize;
+    while c < 8 {
+        let pairs = BEY_CHILDREN_PAIRS[c];
+        let mut r = 0usize;
+        while r < 20 {
+            let alpha = BERNSTEIN3_ALPHA[r];
+            let mut args = [(0usize, 0usize); 3];
+            let mut pos = 0usize;
+            let mut q = 0usize;
+            while q < 4 {
+                let mut rep = 0u8;
+                while rep < alpha[q] {
+                    args[pos] = pairs[q];
+                    pos += 1;
+                    rep += 1;
+                }
+                q += 1;
+            }
+            let mut bits = 0usize;
+            while bits < 8 {
+                let i0 = if (bits & 1) == 0 {
+                    args[0].0
+                } else {
+                    args[0].1
+                };
+                let i1 = if (bits & 2) == 0 {
+                    args[1].0
+                } else {
+                    args[1].1
+                };
+                let i2 = if (bits & 4) == 0 {
+                    args[2].0
+                } else {
+                    args[2].1
+                };
+                let mut cnt = [0u8; 4];
+                cnt[i0] += 1;
+                cnt[i1] += 1;
+                cnt[i2] += 1;
+                tbl[c][r][bits] = bernstein3_alpha_index(cnt);
+                bits += 1;
+            }
+            r += 1;
+        }
+        c += 1;
+    }
+    tbl
+}
+
+const TRIPLE_TO_ALPHA: [[[u8; 4]; 4]; 4] = build_triple_to_alpha();
+const BEY_SUBDIV_IDX: [[[u8; 8]; 20]; 8] = build_bey_subdiv_idx();
+
+/// Certified whole-element positivity status of the exact cubic polynomial `det(DF(r,s,t))`
+/// over the closed reference tetrahedron `T_hat = {r,s,t >= 0, r+s+t <= 1}`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Tet10JacobianCert {
+    /// Mathematically proven `det(DF(r,s,t)) >= min_bernstein_lb > eps_round > 0` at EVERY point
+    /// `(r,s,t) in T_hat` (either via exact/perturbation-bounded affine path or full cubic
+    /// Bernstein positivity across a complete Bey partition of `T_hat`).
+    CertifiedPositive {
+        min_bernstein_lb: f64,
+        subdivisions: u32,
+    },
+    /// Concrete witness point `witness_rst = [r, s, t] in T_hat` where direct shifted Jacobian
+    /// evaluation yields `det < -eps_round` (or exact degenerate zero `det == 0.0`).
+    CertifiedInverted {
+        witness_rst: [f64; 3],
+        det_at_witness: f64,
+        subdivisions: u32,
+    },
+    /// Bounded adaptive 8-child Bey subdivision could not prove `det > +eps_round` everywhere nor
+    /// exhibit a witness `< -eps_round` (e.g. near-singular element with `0 < det_min <= eps_round`
+    /// or unresolved high curvature within depth/sub-tet budget). MUST FAIL CLOSED everywhere!
+    Inconclusive {
+        min_bernstein_lb: f64,
+        min_sample_det: f64,
+        subdivisions: u32,
+    },
+}
+
+impl Tet10JacobianCert {
+    #[inline]
+    pub const fn is_certified_positive(&self) -> bool {
+        matches!(self, Self::CertifiedPositive { .. })
+    }
+
+    #[inline]
+    pub const fn is_inverted(&self) -> bool {
+        matches!(self, Self::CertifiedInverted { .. })
+    }
+
+    #[inline]
+    pub const fn is_inconclusive(&self) -> bool {
+        matches!(self, Self::Inconclusive { .. })
+    }
+
+    #[inline]
+    pub const fn subdivisions(&self) -> u32 {
+        match *self {
+            Self::CertifiedPositive { subdivisions, .. }
+            | Self::CertifiedInverted { subdivisions, .. }
+            | Self::Inconclusive { subdivisions, .. } => subdivisions,
+        }
+    }
+}
+
+/// Whole-element cubic Bernstein Jacobian certification summary over a Tet10 volume mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Tet10MeshCertificationSummary {
+    pub total_elements: usize,
+    pub certified_positive_elements: usize,
+    pub certified_inverted_elements: usize,
+    pub inconclusive_elements: usize,
+    pub fast_affine_elements: usize,
+    pub subdivided_elements: usize,
+    pub max_subdivisions: u32,
+    pub min_bernstein_lb: f64,
+    pub min_sample_det: f64,
+}
+
+impl Tet10MeshCertificationSummary {
+    /// Returns `true` ONLY when the mesh is non-empty, every single element is strictly
+    /// `CertifiedPositive` (`certified_inverted_elements == 0` AND `inconclusive_elements == 0`),
+    /// and the global certified lower bound `min_bernstein_lb` is finite and strictly positive.
+    #[inline]
+    pub fn all_certified_positive(&self) -> bool {
+        self.total_elements > 0
+            && self.certified_positive_elements == self.total_elements
+            && self.certified_inverted_elements == 0
+            && self.inconclusive_elements == 0
+            && self.min_bernstein_lb.is_finite()
+            && self.min_bernstein_lb > 0.0
+    }
+}
+
 #[inline]
-fn tet10_jacobian_det_and_scale(pts: &[[f64; 3]; 10], l: [f64; 4]) -> (f64, f64) {
+fn det3_fem(u: [f64; 3], v: [f64; 3], w: [f64; 3]) -> f64 {
+    u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+        + u[2] * (v[0] * w[1] - v[1] * w[0])
+}
+
+#[inline]
+fn norm3_fem(u: [f64; 3]) -> f64 {
+    (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()
+}
+
+#[inline]
+fn tet10_jacobian_det_shifted(q: &[[f64; 3]; 10], rst: [f64; 3]) -> f64 {
+    let l = [1.0 - rst[0] - rst[1] - rst[2], rst[0], rst[1], rst[2]];
     let mut jac = [[0.0_f64; 3]; 3];
-    for i in 0..4 {
+    for i in 1..4 {
         let f = 4.0 * l[i] - 1.0;
         for a in 0..3 {
             let d_ia = f * TET10_DL[i][a];
-            jac[a][0] += d_ia * pts[i][0];
-            jac[a][1] += d_ia * pts[i][1];
-            jac[a][2] += d_ia * pts[i][2];
+            jac[a][0] += d_ia * q[i][0];
+            jac[a][1] += d_ia * q[i][1];
+            jac[a][2] += d_ia * q[i][2];
         }
     }
     for (e_idx, &(ea, eb)) in TET10_EDGE_PAIRS.iter().enumerate() {
         let k = 4 + e_idx;
         for a in 0..3 {
             let d_ka = 4.0 * (l[eb] * TET10_DL[ea][a] + l[ea] * TET10_DL[eb][a]);
-            jac[a][0] += d_ka * pts[k][0];
-            jac[a][1] += d_ka * pts[k][1];
-            jac[a][2] += d_ka * pts[k][2];
+            jac[a][0] += d_ka * q[k][0];
+            jac[a][1] += d_ka * q[k][1];
+            jac[a][2] += d_ka * q[k][2];
         }
     }
-    let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
-        - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
-        + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
+    det3_fem(jac[0], jac[1], jac[2])
+}
+
+#[inline]
+fn subdivide_bey_child(b: &[f64; 20], child_idx: usize) -> [f64; 20] {
+    let rows = &BEY_SUBDIV_IDX[child_idx];
+    let mut out = [0.0_f64; 20];
+    for r in 0..20 {
+        let idx = &rows[r];
+        let s0 =
+            (b[idx[0] as usize] + b[idx[1] as usize]) + (b[idx[2] as usize] + b[idx[3] as usize]);
+        let s1 =
+            (b[idx[4] as usize] + b[idx[5] as usize]) + (b[idx[6] as usize] + b[idx[7] as usize]);
+        out[r] = 0.125 * (s0 + s1);
+    }
+    out
+}
+
+#[inline]
+fn rst_is_strictly_interior(rst: [f64; 3]) -> bool {
+    let l0 = 1.0 - rst[0] - rst[1] - rst[2];
+    l0 > 1e-12 && rst[0] > 1e-12 && rst[1] > 1e-12 && rst[2] > 1e-12
+}
+
+/// Computes the exact 20 degree-3 tetrahedral Bernstein-Bézier coefficients of `det(DF(r,s,t))`
+/// over the reference tetrahedron `T_hat` (in canonical `BERNSTEIN3_ALPHA` order) together with
+/// the conservative scale-relative floating-point rounding bound `eps_round = C * eps_mach * M^3`.
+///
+/// Uses translation-invariant shifted coordinates `q_i = pts[i] - pts[0]` and exact multilinear
+/// expansion of the 3 affine Jacobian rows `v_a(L) = sum_m L_m V[a][m]` (zero matrix inversion).
+pub fn tet10_cubic_bernstein_coeffs(pts: &[[f64; 3]; 10]) -> ([f64; 20], f64) {
+    let p0 = pts[0];
+    let mut q = [[0.0_f64; 3]; 10];
+    let mut max_q_norm = 0.0_f64;
+    for i in 1..10 {
+        q[i] = [pts[i][0] - p0[0], pts[i][1] - p0[1], pts[i][2] - p0[2]];
+        let n = norm3_fem(q[i]);
+        if n > max_q_norm {
+            max_q_norm = n;
+        }
+    }
+    tet10_cubic_bernstein_coeffs_shifted(&q, max_q_norm)
+}
+
+fn tet10_cubic_bernstein_coeffs_shifted(q: &[[f64; 3]; 10], max_q_norm: f64) -> ([f64; 20], f64) {
+    // V[a][m] = dF/d(xi_a) evaluated at corner m (L = e_m), using shifted coordinates q[0] = 0
+    let mut v = [[[0.0_f64; 3]; 4]; 3];
+    for (m, &l) in TET10_CORNER_BARY.iter().enumerate() {
+        for i in 1..4 {
+            let f = 4.0 * l[i] - 1.0;
+            for a in 0..3 {
+                let d_ia = f * TET10_DL[i][a];
+                v[a][m][0] += d_ia * q[i][0];
+                v[a][m][1] += d_ia * q[i][1];
+                v[a][m][2] += d_ia * q[i][2];
+            }
+        }
+        for (e_idx, &(ea, eb)) in TET10_EDGE_PAIRS.iter().enumerate() {
+            let k = 4 + e_idx;
+            for a in 0..3 {
+                let d_ka = 4.0 * (l[eb] * TET10_DL[ea][a] + l[ea] * TET10_DL[eb][a]);
+                v[a][m][0] += d_ka * q[k][0];
+                v[a][m][1] += d_ka * q[k][1];
+                v[a][m][2] += d_ka * q[k][2];
+            }
+        }
+    }
+
+    let mut m_max = max_q_norm;
+    for row in &v {
+        for vec_m in row {
+            let n = norm3_fem(*vec_m);
+            if n > m_max {
+                m_max = n;
+            }
+        }
+    }
+    let eps_round = TET10_BERNSTEIN_ROUND_C * f64::EPSILON * m_max * m_max * m_max;
+
+    // Precompute the 16 cross products V[1][m1] x V[2][m2]
+    let mut cross12 = [[[0.0_f64; 3]; 4]; 4];
+    for m1 in 0..4 {
+        for m2 in 0..4 {
+            cross12[m1][m2] = cross3_fem(v[1][m1], v[2][m2]);
+        }
+    }
+
+    let mut sums = [0.0_f64; 20];
+    for m0 in 0..4 {
+        let v0 = v[0][m0];
+        for m1 in 0..4 {
+            for m2 in 0..4 {
+                let c12 = cross12[m1][m2];
+                let det = v0[0] * c12[0] + v0[1] * c12[1] + v0[2] * c12[2];
+                let idx = TRIPLE_TO_ALPHA[m0][m1][m2] as usize;
+                sums[idx] += det;
+            }
+        }
+    }
+    let mut b = [0.0_f64; 20];
+    for k in 0..20 {
+        b[k] = sums[k] * BERNSTEIN3_INV_MULT[k];
+    }
+    (b, eps_round)
+}
+
+/// Evaluates a degree-3 tetrahedral Bernstein polynomial `b` at barycentric coordinates `l`.
+#[cfg(test)]
+fn eval_cubic_bernstein(b: &[f64; 20], l: [f64; 4]) -> f64 {
+    let mut total = 0.0_f64;
+    for (idx, &a) in BERNSTEIN3_ALPHA.iter().enumerate() {
+        let mult = 1.0 / BERNSTEIN3_INV_MULT[idx];
+        let term = b[idx]
+            * mult
+            * l[0].powi(i32::from(a[0]))
+            * l[1].powi(i32::from(a[1]))
+            * l[2].powi(i32::from(a[2]))
+            * l[3].powi(i32::from(a[3]));
+        total += term;
+    }
+    total
+}
+
+/// Certifies whole-element positivity of `det(DF(r,s,t))` over the entire closed reference
+/// tetrahedron `T_hat` using:
+/// 1. Exact/perturbation-bounded fast affine path when all 6 mid-edge nodes lie within
+///    `1e-12 * max_edge_len` of exact corner midpoints,
+/// 2. Exact 20 degree-3 tetrahedral Bernstein-Bézier coefficients with conservative rounding bound
+///    `eps_round = 512 * eps_mach * (||DF||_max)^3`, and
+/// 3. Best-first adaptive 8-child Bey tetrahedral Bézier subdivision (depth <= 6, sub-tets <= 512).
+///
+/// Returns `(cert, used_fast_affine, min_sample_det)`.
+fn certify_tet10_jacobian_detailed(pts: &[[f64; 3]; 10]) -> (Tet10JacobianCert, bool, f64) {
+    for p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return (
+                Tet10JacobianCert::Inconclusive {
+                    min_bernstein_lb: f64::NAN,
+                    min_sample_det: f64::NAN,
+                    subdivisions: 0,
+                },
+                false,
+                f64::NAN,
+            );
+        }
+    }
+
+    let p0 = pts[0];
+    let mut q = [[0.0_f64; 3]; 10];
+    let mut max_q_norm = 0.0_f64;
+    for i in 1..10 {
+        q[i] = [pts[i][0] - p0[0], pts[i][1] - p0[1], pts[i][2] - p0[2]];
+        let n = norm3_fem(q[i]);
+        if !n.is_finite() {
+            return (
+                Tet10JacobianCert::Inconclusive {
+                    min_bernstein_lb: f64::NAN,
+                    min_sample_det: f64::NAN,
+                    subdivisions: 0,
+                },
+                false,
+                f64::NAN,
+            );
+        }
+        if n > max_q_norm {
+            max_q_norm = n;
+        }
+    }
+
+    // 1. Fast affine / near-affine path (zero Bernstein overhead on straight-sided elements)
+    let e01 = q[1];
+    let e02 = q[2];
+    let e03 = q[3];
+    let det_lin = det3_fem(e01, e02, e03);
+    let m_lin = norm3_fem(e01)
+        .max(norm3_fem(e02))
+        .max(norm3_fem(e03))
+        .max(max_q_norm);
+
+    let mut max_edge_len = 0.0_f64;
+    let mut max_mid_dev = 0.0_f64;
+    for (e_idx, &(ea, eb)) in TET10_EDGE_PAIRS.iter().enumerate() {
+        let edge_vec = [
+            q[eb][0] - q[ea][0],
+            q[eb][1] - q[ea][1],
+            q[eb][2] - q[ea][2],
+        ];
+        let elen = norm3_fem(edge_vec);
+        if elen > max_edge_len {
+            max_edge_len = elen;
+        }
+        let mid = [
+            0.5 * (q[ea][0] + q[eb][0]),
+            0.5 * (q[ea][1] + q[eb][1]),
+            0.5 * (q[ea][2] + q[eb][2]),
+        ];
+        let dev = norm3_fem([
+            q[4 + e_idx][0] - mid[0],
+            q[4 + e_idx][1] - mid[1],
+            q[4 + e_idx][2] - mid[2],
+        ]);
+        if dev > max_mid_dev {
+            max_mid_dev = dev;
+        }
+    }
+
+    if max_mid_dev == 0.0 {
+        let eps_round = TET10_BERNSTEIN_ROUND_C * f64::EPSILON * m_lin * m_lin * m_lin;
+        if !det_lin.is_finite() || !eps_round.is_finite() {
+            return (
+                Tet10JacobianCert::Inconclusive {
+                    min_bernstein_lb: f64::NAN,
+                    min_sample_det: f64::NAN,
+                    subdivisions: 0,
+                },
+                true,
+                f64::NAN,
+            );
+        }
+        if det_lin > eps_round {
+            return (
+                Tet10JacobianCert::CertifiedPositive {
+                    min_bernstein_lb: det_lin,
+                    subdivisions: 0,
+                },
+                true,
+                det_lin,
+            );
+        }
+        if det_lin < -eps_round || det_lin == 0.0 {
+            return (
+                Tet10JacobianCert::CertifiedInverted {
+                    witness_rst: [0.25, 0.25, 0.25],
+                    det_at_witness: det_lin,
+                    subdivisions: 0,
+                },
+                true,
+                det_lin,
+            );
+        }
+        return (
+            Tet10JacobianCert::Inconclusive {
+                min_bernstein_lb: det_lin,
+                min_sample_det: det_lin,
+                subdivisions: 0,
+            },
+            true,
+            det_lin,
+        );
+    } else if max_edge_len > 0.0 && max_mid_dev <= 1e-12 * max_edge_len {
+        // Provable Hadamard perturbation bound: ||Delta v_d(L)||_2 <= 8 * max_mid_dev
+        // => |det(DF(L)) - det_lin| <= (m_lin + eta)^3 - m_lin^3.
+        let eta = 8.0 * max_mid_dev;
+        let m_bound = m_lin + eta;
+        let delta_det_max = (m_bound * m_bound * m_bound) - (m_lin * m_lin * m_lin);
+        let eps_round = TET10_BERNSTEIN_ROUND_C * f64::EPSILON * m_bound * m_bound * m_bound;
+        let lb = det_lin - delta_det_max;
+        if lb.is_finite() && eps_round.is_finite() && lb > eps_round {
+            return (
+                Tet10JacobianCert::CertifiedPositive {
+                    min_bernstein_lb: lb,
+                    subdivisions: 0,
+                },
+                true,
+                det_lin,
+            );
+        }
+    }
+
+    // 2. Curved path: exact 20 degree-3 Bernstein coefficients
+    let (b0, eps_round) = tet10_cubic_bernstein_coeffs_shifted(&q, max_q_norm);
+    if !eps_round.is_finite() || b0.iter().any(|v| !v.is_finite()) {
+        return (
+            Tet10JacobianCert::Inconclusive {
+                min_bernstein_lb: f64::NAN,
+                min_sample_det: f64::NAN,
+                subdivisions: 0,
+            },
+            false,
+            f64::NAN,
+        );
+    }
+    if max_q_norm == 0.0 {
+        return (
+            Tet10JacobianCert::CertifiedInverted {
+                witness_rst: [0.25, 0.25, 0.25],
+                det_at_witness: 0.0,
+                subdivisions: 0,
+            },
+            false,
+            0.0,
+        );
+    }
+
+    let min_b0 = b0.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut min_sample_det = b0[0].min(b0[1]).min(b0[2]).min(b0[3]);
+    if min_b0 > eps_round {
+        return (
+            Tet10JacobianCert::CertifiedPositive {
+                min_bernstein_lb: min_b0,
+                subdivisions: 0,
+            },
+            false,
+            min_sample_det,
+        );
+    }
+
+    let update_witness =
+        |pt: [f64; 3], d: f64, min_s: &mut f64, best_w: &mut Option<([f64; 3], f64)>| {
+            if d < *min_s {
+                *min_s = d;
+            }
+            if d < -eps_round || d == 0.0 {
+                match *best_w {
+                    None => *best_w = Some((pt, d)),
+                    Some((bpt, bd)) => {
+                        let strictly_deeper = d < bd - 1e-14;
+                        let tie_prefer_interior = (d - bd).abs() <= 1e-14
+                            && rst_is_strictly_interior(pt)
+                            && !rst_is_strictly_interior(bpt);
+                        if strictly_deeper || tie_prefer_interior {
+                            *best_w = Some((pt, d));
+                        }
+                    }
+                }
+            }
+        };
+
+    let sample_subtet =
+        |verts: &[[f64; 3]; 4], min_s: &mut f64, best_w: &mut Option<([f64; 3], f64)>| {
+            let mut found_here = false;
+            let check_pt = |pt: [f64; 3],
+                            min_s: &mut f64,
+                            best_w: &mut Option<([f64; 3], f64)>,
+                            found: &mut bool| {
+                let d = tet10_jacobian_det_shifted(&q, pt);
+                if d < -eps_round || d == 0.0 {
+                    *found = true;
+                }
+                update_witness(pt, d, min_s, best_w);
+            };
+            // 4 corners
+            for &v in verts {
+                check_pt(v, min_s, best_w, &mut found_here);
+            }
+            // 4 face centroids
+            for skip in 0..4 {
+                let mut fc = [0.0_f64; 3];
+                for (idx, v) in verts.iter().enumerate() {
+                    if idx != skip {
+                        fc[0] += v[0];
+                        fc[1] += v[1];
+                        fc[2] += v[2];
+                    }
+                }
+                fc[0] /= 3.0;
+                fc[1] /= 3.0;
+                fc[2] /= 3.0;
+                check_pt(fc, min_s, best_w, &mut found_here);
+            }
+            // 1 volume centroid
+            let vc = [
+                0.25 * (verts[0][0] + verts[1][0] + verts[2][0] + verts[3][0]),
+                0.25 * (verts[0][1] + verts[1][1] + verts[2][1] + verts[3][1]),
+                0.25 * (verts[0][2] + verts[1][2] + verts[2][2] + verts[3][2]),
+            ];
+            check_pt(vc, min_s, best_w, &mut found_here);
+
+            // Once this sub-tet is already proven inverted/degenerate, also probe its 6 edge midpoints
+            // and 4 interior mid-corner centroids `(3*v_k + sum_{j!=k} v_j)/6` to report the deepest
+            // strictly interior witness point.
+            if found_here {
+                for &(ea, eb) in &TET10_EDGE_PAIRS {
+                    let em = [
+                        0.5 * (verts[ea][0] + verts[eb][0]),
+                        0.5 * (verts[ea][1] + verts[eb][1]),
+                        0.5 * (verts[ea][2] + verts[eb][2]),
+                    ];
+                    check_pt(em, min_s, best_w, &mut found_here);
+                }
+                let sum_v = [
+                    verts[0][0] + verts[1][0] + verts[2][0] + verts[3][0],
+                    verts[0][1] + verts[1][1] + verts[2][1] + verts[3][1],
+                    verts[0][2] + verts[1][2] + verts[2][2] + verts[3][2],
+                ];
+                for v in verts {
+                    let ic = [
+                        (sum_v[0] + 2.0 * v[0]) / 6.0,
+                        (sum_v[1] + 2.0 * v[1]) / 6.0,
+                        (sum_v[2] + 2.0 * v[2]) / 6.0,
+                    ];
+                    check_pt(ic, min_s, best_w, &mut found_here);
+                }
+            }
+        };
+
+    let root_verts: [[f64; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let mut best_witness: Option<([f64; 3], f64)> = None;
+    sample_subtet(&root_verts, &mut min_sample_det, &mut best_witness);
+    if let Some((witness_rst, det_at_witness)) = best_witness {
+        return (
+            Tet10JacobianCert::CertifiedInverted {
+                witness_rst,
+                det_at_witness,
+                subdivisions: 0,
+            },
+            false,
+            min_sample_det,
+        );
+    }
+
+    // 3. Best-first adaptive 8-child Bey tetrahedral Bézier subdivision
+    struct ActiveSubTet {
+        b: [f64; 20],
+        verts_rst: [[f64; 3]; 4],
+        min_b: f64,
+        depth: u32,
+    }
+    let mut active: Vec<ActiveSubTet> = Vec::with_capacity(64);
+    active.push(ActiveSubTet {
+        b: b0,
+        verts_rst: root_verts,
+        min_b: min_b0,
+        depth: 0,
+    });
+    let mut certified_leaf_min_lb = f64::INFINITY;
+    let mut subdivisions = 0u32;
+    let mut subtets_generated = 1usize;
+
+    while !active.is_empty() {
+        let mut worst_idx = 0usize;
+        for i in 1..active.len() {
+            if active[i].min_b < active[worst_idx].min_b {
+                worst_idx = i;
+            }
+        }
+        let node = active.swap_remove(worst_idx);
+        if node.depth >= TET10_CERT_MAX_DEPTH || subtets_generated + 8 > TET10_CERT_MAX_SUBTETS {
+            let mut worst_lb = certified_leaf_min_lb.min(node.min_b);
+            for rem in &active {
+                worst_lb = worst_lb.min(rem.min_b);
+            }
+            return (
+                Tet10JacobianCert::Inconclusive {
+                    min_bernstein_lb: worst_lb,
+                    min_sample_det,
+                    subdivisions,
+                },
+                false,
+                min_sample_det,
+            );
+        }
+
+        subdivisions += 1;
+        subtets_generated += 8;
+        let mut split_witness: Option<([f64; 3], f64)> = None;
+
+        for (c_idx, pairs) in BEY_CHILDREN_PAIRS.iter().enumerate() {
+            let b_child = subdivide_bey_child(&node.b, c_idx);
+            let min_bc = b_child.iter().copied().fold(f64::INFINITY, f64::min);
+            if min_bc > eps_round {
+                certified_leaf_min_lb = certified_leaf_min_lb.min(min_bc);
+                continue;
+            }
+            let mut verts_child = [[0.0_f64; 3]; 4];
+            for (q_idx, &(pa, pb)) in pairs.iter().enumerate() {
+                verts_child[q_idx] = [
+                    0.5 * (node.verts_rst[pa][0] + node.verts_rst[pb][0]),
+                    0.5 * (node.verts_rst[pa][1] + node.verts_rst[pb][1]),
+                    0.5 * (node.verts_rst[pa][2] + node.verts_rst[pb][2]),
+                ];
+            }
+            sample_subtet(&verts_child, &mut min_sample_det, &mut split_witness);
+            active.push(ActiveSubTet {
+                b: b_child,
+                verts_rst: verts_child,
+                min_b: min_bc,
+                depth: node.depth + 1,
+            });
+        }
+
+        if let Some((witness_rst, det_at_witness)) = split_witness {
+            return (
+                Tet10JacobianCert::CertifiedInverted {
+                    witness_rst,
+                    det_at_witness,
+                    subdivisions,
+                },
+                false,
+                min_sample_det,
+            );
+        }
+    }
+
+    (
+        Tet10JacobianCert::CertifiedPositive {
+            min_bernstein_lb: certified_leaf_min_lb,
+            subdivisions,
+        },
+        false,
+        min_sample_det,
+    )
+}
+
+/// Public whole-element cubic Bernstein + adaptive 8-child Bey subdivision Jacobian positivity
+/// certifier for a single quadratic 10-node tetrahedron (`Gmsh MSH2 type-11` node ordering).
+pub fn certify_tet10_jacobian(pts: &[[f64; 3]; 10]) -> Tet10JacobianCert {
+    certify_tet10_jacobian_detailed(pts).0
+}
+
+/// Certifies every element of a Tet10 volume mesh using exact cubic Bernstein polynomial bounds
+/// and adaptive 8-child Bey tetrahedral subdivision.
+pub fn certify_tet10_mesh(
+    node_coords: &[[f64; 3]],
+    tets: &[[usize; 10]],
+) -> Tet10MeshCertificationSummary {
+    let mut certified_positive = 0usize;
+    let mut certified_inverted = 0usize;
+    let mut inconclusive = 0usize;
+    let mut fast_affine = 0usize;
+    let mut subdivided = 0usize;
+    let mut max_subdivisions = 0u32;
+    let mut min_bernstein_lb = f64::INFINITY;
+    let mut min_sample_det = f64::INFINITY;
+
+    for tet in tets {
+        if tet.iter().any(|&nid| nid >= node_coords.len()) {
+            inconclusive += 1;
+            min_bernstein_lb = min_bernstein_lb.min(f64::NAN);
+            min_sample_det = min_sample_det.min(f64::NAN);
+            continue;
+        }
+        let mut pts = [[0.0_f64; 3]; 10];
+        for a in 0..10 {
+            pts[a] = node_coords[tet[a]];
+        }
+        let (cert, used_fast, elem_min_sample) = certify_tet10_jacobian_detailed(&pts);
+        if used_fast {
+            fast_affine += 1;
+        }
+        let subs = cert.subdivisions();
+        if subs > 0 {
+            subdivided += 1;
+            if subs > max_subdivisions {
+                max_subdivisions = subs;
+            }
+        }
+        min_sample_det = min_sample_det.min(elem_min_sample);
+        match cert {
+            Tet10JacobianCert::CertifiedPositive {
+                min_bernstein_lb: lb,
+                ..
+            } => {
+                certified_positive += 1;
+                min_bernstein_lb = min_bernstein_lb.min(lb);
+            }
+            Tet10JacobianCert::CertifiedInverted { det_at_witness, .. } => {
+                certified_inverted += 1;
+                min_bernstein_lb = min_bernstein_lb.min(det_at_witness);
+            }
+            Tet10JacobianCert::Inconclusive {
+                min_bernstein_lb: lb,
+                ..
+            } => {
+                inconclusive += 1;
+                min_bernstein_lb = min_bernstein_lb.min(lb);
+            }
+        }
+    }
+
+    Tet10MeshCertificationSummary {
+        total_elements: tets.len(),
+        certified_positive_elements: certified_positive,
+        certified_inverted_elements: certified_inverted,
+        inconclusive_elements: inconclusive,
+        fast_affine_elements: fast_affine,
+        subdivided_elements: subdivided,
+        max_subdivisions,
+        min_bernstein_lb: if tets.is_empty() {
+            0.0
+        } else {
+            min_bernstein_lb
+        },
+        min_sample_det: if tets.is_empty() { 0.0 } else { min_sample_det },
+    }
+}
+
+/// Evaluates the quadratic Tet10 Jacobian determinant `det(J(L))` and Frobenius volume scale
+/// `(||J(L)||_F / sqrt(3))^3` at barycentric coordinates `l = [L0, L1, L2, L3]`.
+#[inline]
+fn tet10_jacobian_det_and_scale(pts: &[[f64; 3]; 10], l: [f64; 4]) -> (f64, f64) {
+    let p0 = pts[0];
+    let mut jac = [[0.0_f64; 3]; 3];
+    for i in 1..4 {
+        let f = 4.0 * l[i] - 1.0;
+        let qi = [pts[i][0] - p0[0], pts[i][1] - p0[1], pts[i][2] - p0[2]];
+        for a in 0..3 {
+            let d_ia = f * TET10_DL[i][a];
+            jac[a][0] += d_ia * qi[0];
+            jac[a][1] += d_ia * qi[1];
+            jac[a][2] += d_ia * qi[2];
+        }
+    }
+    for (e_idx, &(ea, eb)) in TET10_EDGE_PAIRS.iter().enumerate() {
+        let k = 4 + e_idx;
+        let qk = [pts[k][0] - p0[0], pts[k][1] - p0[1], pts[k][2] - p0[2]];
+        for a in 0..3 {
+            let d_ka = 4.0 * (l[eb] * TET10_DL[ea][a] + l[ea] * TET10_DL[eb][a]);
+            jac[a][0] += d_ka * qk[0];
+            jac[a][1] += d_ka * qk[1];
+            jac[a][2] += d_ka * qk[2];
+        }
+    }
+    let det = det3_fem(jac[0], jac[1], jac[2]);
     let j_frob = (jac[0][0] * jac[0][0]
         + jac[0][1] * jac[0][1]
         + jac[0][2] * jac[0][2]
@@ -8390,18 +9321,42 @@ fn tet10_jacobian_det_and_scale(pts: &[[f64; 3]; 10], l: [f64; 4]) -> (f64, f64)
     (det, j_scale)
 }
 
-/// Summary of strict per-element linear + quadratic (4 Gauss points AND 4 corners) Jacobian audit
-/// over a 3D Tet10 mesh.
+/// Summary of strict per-element linear + quadratic (4 Gauss points AND 4 corners) + certified
+/// whole-element cubic Bernstein positivity audit over a 3D Tet10 mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tet10JacobianAuditSummary {
     pub total_elements: usize,
     pub inverted_linear_elements: usize,
     pub inverted_gauss_elements: usize,
     pub inverted_corner_elements: usize,
+    pub certified_positive_elements: usize,
+    pub certified_inverted_elements: usize,
+    pub inconclusive_elements: usize,
+    pub fast_affine_elements: usize,
+    pub subdivided_elements: usize,
+    pub max_subdivisions: u32,
     pub total_invalid_elements: usize,
     pub min_linear_scaled_jacobian: f64,
     pub min_quadratic_scaled_jacobian: f64,
+    pub min_bernstein_lb: f64,
+    pub min_sample_det: f64,
     pub volume_mm3: f64,
+}
+
+impl Tet10JacobianAuditSummary {
+    pub fn certification_summary(&self) -> Tet10MeshCertificationSummary {
+        Tet10MeshCertificationSummary {
+            total_elements: self.total_elements,
+            certified_positive_elements: self.certified_positive_elements,
+            certified_inverted_elements: self.certified_inverted_elements,
+            inconclusive_elements: self.inconclusive_elements,
+            fast_affine_elements: self.fast_affine_elements,
+            subdivided_elements: self.subdivided_elements,
+            max_subdivisions: self.max_subdivisions,
+            min_bernstein_lb: self.min_bernstein_lb,
+            min_sample_det: self.min_sample_det,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -8409,15 +9364,18 @@ struct Tet10ElemAudit {
     linear_ok: bool,
     gauss_ok: bool,
     corner_ok: bool,
+    cert: Tet10JacobianCert,
+    used_fast_affine: bool,
     lin_sj: f64,
     min_quad_sj: f64,
+    min_sample_det: f64,
     elem_vol: f64,
 }
 
 impl Tet10ElemAudit {
     #[inline]
     fn is_valid(self) -> bool {
-        self.linear_ok && self.gauss_ok && self.corner_ok
+        self.linear_ok && self.gauss_ok && self.corner_ok && self.cert.is_certified_positive()
     }
 }
 
@@ -8449,9 +9407,7 @@ fn audit_single_tet10(pts: &[[f64; 3]; 10]) -> Tet10ElemAudit {
         pts[3][1] - pts[0][1],
         pts[3][2] - pts[0][2],
     ];
-    let det_lin = e01[0] * (e02[1] * e03[2] - e02[2] * e03[1])
-        - e01[1] * (e02[0] * e03[2] - e02[2] * e03[0])
-        + e01[2] * (e02[0] * e03[1] - e02[1] * e03[0]);
+    let det_lin = det3_fem(e01, e02, e03);
     let linear_ok =
         !lin_inv && lin_sj.is_finite() && lin_sj > 0.0 && det_lin.is_finite() && det_lin > 0.0;
     let ref_sign = if det_lin.is_finite() && det_lin != 0.0 {
@@ -8459,6 +9415,8 @@ fn audit_single_tet10(pts: &[[f64; 3]; 10]) -> Tet10ElemAudit {
     } else {
         1.0
     };
+
+    let (cert, used_fast_affine, mut min_sample_det) = certify_tet10_jacobian_detailed(pts);
 
     let mut gauss_ok = true;
     let mut corner_ok = true;
@@ -8468,6 +9426,9 @@ fn audit_single_tet10(pts: &[[f64; 3]; 10]) -> Tet10ElemAudit {
 
     for (g_idx, &l) in gp_l.iter().enumerate() {
         let (det, j_scale) = tet10_jacobian_det_and_scale(pts, l);
+        if det.is_finite() {
+            min_sample_det = min_sample_det.min(det);
+        }
         let det_floor = (1e-11 * j_scale).max(1e-300);
         if !det.is_finite() || !j_scale.is_finite() || j_scale <= 0.0 || det.abs() <= det_floor {
             gauss_ok = false;
@@ -8494,6 +9455,9 @@ fn audit_single_tet10(pts: &[[f64; 3]; 10]) -> Tet10ElemAudit {
     };
     for &l in &TET10_CORNER_BARY {
         let (det, j_scale) = tet10_jacobian_det_and_scale(pts, l);
+        if det.is_finite() {
+            min_sample_det = min_sample_det.min(det);
+        }
         let det_floor = (1e-11 * j_scale).max(1e-300);
         if !det.is_finite() || !j_scale.is_finite() || j_scale <= 0.0 || det.abs() <= det_floor {
             corner_ok = false;
@@ -8507,12 +9471,19 @@ fn audit_single_tet10(pts: &[[f64; 3]; 10]) -> Tet10ElemAudit {
         }
     }
 
+    if !cert.is_certified_positive() {
+        min_quad_sj = min_quad_sj.min(-1.0);
+    }
+
     Tet10ElemAudit {
         linear_ok,
         gauss_ok,
         corner_ok,
+        cert,
+        used_fast_affine,
         lin_sj,
         min_quad_sj,
+        min_sample_det,
         elem_vol,
     }
 }
@@ -8524,8 +9495,16 @@ fn audit_tet10_mesh(
     let mut inverted_linear = 0usize;
     let mut inverted_gauss = 0usize;
     let mut inverted_corner = 0usize;
+    let mut certified_positive = 0usize;
+    let mut certified_inverted = 0usize;
+    let mut inconclusive = 0usize;
+    let mut fast_affine = 0usize;
+    let mut subdivided = 0usize;
+    let mut max_subdivisions = 0u32;
     let mut min_lin_sj = 1.0_f64;
     let mut min_quad_sj = 1.0_f64;
+    let mut min_bernstein_lb = f64::INFINITY;
+    let mut min_sample_det = f64::INFINITY;
     let mut volume_mm3 = 0.0_f64;
     let mut invalid_indices = Vec::new();
 
@@ -8534,8 +9513,11 @@ fn audit_tet10_mesh(
             inverted_linear += 1;
             inverted_gauss += 1;
             inverted_corner += 1;
+            inconclusive += 1;
             min_lin_sj = min_lin_sj.min(-1.0);
             min_quad_sj = min_quad_sj.min(-1.0);
+            min_bernstein_lb = min_bernstein_lb.min(-1.0);
+            min_sample_det = min_sample_det.min(-1.0);
             invalid_indices.push(ei);
             continue;
         }
@@ -8553,11 +9535,42 @@ fn audit_tet10_mesh(
         if !ea.corner_ok {
             inverted_corner += 1;
         }
+        if ea.used_fast_affine {
+            fast_affine += 1;
+        }
+        let subs = ea.cert.subdivisions();
+        if subs > 0 {
+            subdivided += 1;
+            if subs > max_subdivisions {
+                max_subdivisions = subs;
+            }
+        }
+        match ea.cert {
+            Tet10JacobianCert::CertifiedPositive {
+                min_bernstein_lb: lb,
+                ..
+            } => {
+                certified_positive += 1;
+                min_bernstein_lb = min_bernstein_lb.min(lb);
+            }
+            Tet10JacobianCert::CertifiedInverted { det_at_witness, .. } => {
+                certified_inverted += 1;
+                min_bernstein_lb = min_bernstein_lb.min(det_at_witness);
+            }
+            Tet10JacobianCert::Inconclusive {
+                min_bernstein_lb: lb,
+                ..
+            } => {
+                inconclusive += 1;
+                min_bernstein_lb = min_bernstein_lb.min(lb);
+            }
+        }
         if !ea.is_valid() {
             invalid_indices.push(ei);
         }
         min_lin_sj = min_lin_sj.min(ea.lin_sj);
         min_quad_sj = min_quad_sj.min(ea.min_quad_sj);
+        min_sample_det = min_sample_det.min(ea.min_sample_det);
         volume_mm3 += ea.elem_vol;
     }
 
@@ -8566,9 +9579,21 @@ fn audit_tet10_mesh(
         inverted_linear_elements: inverted_linear,
         inverted_gauss_elements: inverted_gauss,
         inverted_corner_elements: inverted_corner,
+        certified_positive_elements: certified_positive,
+        certified_inverted_elements: certified_inverted,
+        inconclusive_elements: inconclusive,
+        fast_affine_elements: fast_affine,
+        subdivided_elements: subdivided,
+        max_subdivisions,
         total_invalid_elements: invalid_indices.len(),
         min_linear_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_lin_sj },
         min_quadratic_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_quad_sj },
+        min_bernstein_lb: if tets.is_empty() {
+            0.0
+        } else {
+            min_bernstein_lb
+        },
+        min_sample_det: if tets.is_empty() { 0.0 } else { min_sample_det },
         volume_mm3,
     };
     (summary, invalid_indices)
@@ -8756,10 +9781,15 @@ fn try_untangle_curved_tet10_midnodes(
     let (after_audit, remaining) = audit_tet10_mesh(&cand, tets);
     if !remaining.is_empty()
         || after_audit.total_invalid_elements > 0
+        || after_audit.certified_inverted_elements > 0
+        || after_audit.inconclusive_elements > 0
+        || after_audit.certified_positive_elements != after_audit.total_elements
         || !after_audit.min_linear_scaled_jacobian.is_finite()
         || after_audit.min_linear_scaled_jacobian <= 0.0
         || !after_audit.min_quadratic_scaled_jacobian.is_finite()
         || after_audit.min_quadratic_scaled_jacobian <= 0.0
+        || !after_audit.min_bernstein_lb.is_finite()
+        || after_audit.min_bernstein_lb <= 0.0
     {
         return None;
     }
@@ -8879,15 +9909,22 @@ fn generate_validated_tet10_mesh(
         }
         let (audit, _) = audit_tet10_mesh(&node_coords, &tets);
         last_audit = Some(audit);
-        if audit.total_invalid_elements == 0 {
+        if audit.total_invalid_elements == 0
+            && audit.certified_inverted_elements == 0
+            && audit.inconclusive_elements == 0
+            && audit.certified_positive_elements == audit.total_elements
+        {
             if idx > 0 {
                 warnings.push(format!(
-                    "Kontrollierter Tet10-Retry erfolgreich via {} [{}] (0/{} invertiert, min_lin_sj={:.4}, min_quad_sj={:.4}) nach: {}",
+                    "Kontrollierter Tet10-Retry erfolgreich via {} [{}] (0/{} invertiert, certified_pos={}/{}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}) nach: {}",
                     strategy.label(),
                     ho_profile.label(),
                     audit.total_elements,
+                    audit.certified_positive_elements,
+                    audit.total_elements,
                     audit.min_linear_scaled_jacobian,
                     audit.min_quadratic_scaled_jacobian,
+                    audit.min_bernstein_lb,
                     attempt_logs.join(" | ")
                 ));
             }
@@ -8901,7 +9938,7 @@ fn generate_validated_tet10_mesh(
         }
 
         attempt_logs.push(format!(
-            "Versuch {} ({} / {}): {}/{} ungueltige Tet10-Elemente (lin={}, gp={}, corner={}, min_lin_sj={:.4}, min_quad_sj={:.4})",
+            "Versuch {} ({} / {}): {}/{} ungueltige Tet10-Elemente (lin={}, gp={}, corner={}, cert_pos={}, cert_inv={}, inconclusive={}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e})",
             idx + 1,
             strategy.label(),
             ho_profile.label(),
@@ -8910,8 +9947,12 @@ fn generate_validated_tet10_mesh(
             audit.inverted_linear_elements,
             audit.inverted_gauss_elements,
             audit.inverted_corner_elements,
+            audit.certified_positive_elements,
+            audit.certified_inverted_elements,
+            audit.inconclusive_elements,
             audit.min_linear_scaled_jacobian,
             audit.min_quadratic_scaled_jacobian,
+            audit.min_bernstein_lb,
         ));
 
         if audit.inverted_linear_elements == 0 {
@@ -8973,15 +10014,19 @@ fn generate_validated_tet10_mesh(
 
     let diag = match last_audit {
         Some(a) => format!(
-            "TET10_INVERTED_ELEMENTS_REJECTED: Kontrollierte Tet10-Vernetzung nach {} Versuchen abgebrochen — {}/{} ungueltige Tet10-Elemente (linear={}, gauss={}, corner={}, min_lin_sj={:.4}, min_quad_sj={:.4}); kein stilles Defeaturing erlaubt. Diagnose: {}",
+            "TET10_INVERTED_ELEMENTS_REJECTED: Kontrollierte Tet10-Vernetzung nach {} Versuchen abgebrochen — {}/{} ungueltige Tet10-Elemente (linear={}, gauss={}, corner={}, certified_pos={}, certified_inv={}, inconclusive={}, min_lin_sj={:.4}, min_quad_sj={:.4}, min_bernstein_lb={:.3e}); kein stilles Defeaturing erlaubt. Diagnose: {}",
             attempts.len(),
             a.total_invalid_elements,
             a.total_elements,
             a.inverted_linear_elements,
             a.inverted_gauss_elements,
             a.inverted_corner_elements,
+            a.certified_positive_elements,
+            a.certified_inverted_elements,
+            a.inconclusive_elements,
             a.min_linear_scaled_jacobian,
             a.min_quadratic_scaled_jacobian,
+            a.min_bernstein_lb,
             attempt_logs.join(" | ")
         ),
         None => format!(
@@ -8998,11 +10043,40 @@ type Tet10StiffnessData = ([[f64; 30]; 30], Tet10GaussPoints);
 
 /// Computes the 30x30 quadratic 10-node tetrahedral (C3D10 / Tet10) stiffness matrix `Ke` via
 /// 4-point Gauss quadrature (exact for quadratic elements, eliminating Tet4 shear locking)
+/// and returns `(cert, used_fast_affine, min_sample_det, Option<(Ke, gp_b_and_w)>)`.
+///
+/// Strictly rejects (fail-closed -> `None`) ANY element that is NOT `CertifiedPositive` under
+/// whole-element cubic Bernstein positivity + adaptive Bey subdivision (blocking BOTH
+/// `CertifiedInverted` AND `Inconclusive`), in addition to rejecting degenerate/sign-flipping
+/// Gauss-point or corner Jacobians.
+fn tet10_stiffness_and_gp_certified(
+    pts: &[[f64; 3]; 10],
+    dmat: &[[f64; 6]; 6],
+) -> (Tet10JacobianCert, bool, f64, Option<Tet10StiffnessData>) {
+    let (cert, used_fast_affine, min_sample_det) = certify_tet10_jacobian_detailed(pts);
+    if !cert.is_certified_positive() {
+        return (cert, used_fast_affine, min_sample_det, None);
+    }
+    let stiffness = tet10_stiffness_and_gp_inner(pts, dmat);
+    (cert, used_fast_affine, min_sample_det, stiffness)
+}
+
+/// Computes the 30x30 quadratic 10-node tetrahedral (C3D10 / Tet10) stiffness matrix `Ke` via
+/// 4-point Gauss quadrature (exact for quadratic elements, eliminating Tet4 shear locking)
 /// and returns `(Ke, gp_b_and_w)` where each of the 4 Gauss points carries `(B_6x30, weight_vol)`.
 ///
-/// Strictly rejects any element whose quadratic Jacobian is degenerate or flips sign across ANY
-/// of the 4 Gauss points OR ANY of the 4 corner vertices.
+/// Strictly enforces whole-element cubic Bernstein positivity (`CertifiedPositive` only; rejects
+/// BOTH `CertifiedInverted` AND `Inconclusive` fail-closed) plus all 4 Gauss-point and 4 corner
+/// Jacobian checks.
+#[cfg(test)]
 fn tet10_stiffness_and_gp(
+    pts: &[[f64; 3]; 10],
+    dmat: &[[f64; 6]; 6],
+) -> Option<Tet10StiffnessData> {
+    tet10_stiffness_and_gp_certified(pts, dmat).3
+}
+
+fn tet10_stiffness_and_gp_inner(
     pts: &[[f64; 3]; 10],
     dmat: &[[f64; 6]; 6],
 ) -> Option<Tet10StiffnessData> {
@@ -9183,10 +10257,16 @@ pub struct DiscreteTet10Problem {
 }
 
 impl DiscreteTet10Problem {
-    /// Audits ALL Tet10 elements at linear corners, all 4 Gauss points, and all 4 quadratic corners,
-    /// returning exact element inversion counts, minimum scaled Jacobians, and 4-pt Gauss volume.
+    /// Audits ALL Tet10 elements at linear corners, all 4 Gauss points, all 4 quadratic corners,
+    /// AND whole-element cubic Bernstein positivity + adaptive 8-child Bey subdivision.
     pub fn audit_jacobians(&self) -> Tet10JacobianAuditSummary {
         audit_tet10_mesh(&self.node_coords, &self.tets).0
+    }
+
+    /// Runs pure whole-element cubic Bernstein + adaptive 8-child Bey subdivision Jacobian
+    /// certification across ALL elements in this discrete Tet10 mesh.
+    pub fn certify_jacobians(&self) -> Tet10MeshCertificationSummary {
+        certify_tet10_mesh(&self.node_coords, &self.tets)
     }
 }
 
@@ -9220,6 +10300,7 @@ struct Tet10AssembledCsc {
     rhs: Vec<f64>,
     elem_gp: Vec<Option<Tet10GaussPoints>>,
     valid_tets: usize,
+    jacobian_cert: Tet10MeshCertificationSummary,
 }
 
 /// Zero-HashMap direct nodal-pattern assembly of the upper-triangular global Tet10 stiffness
@@ -9299,12 +10380,54 @@ fn assemble_tet10_upper_csc(
     // Assemble element stiffness matrices directly into CSC upper triangle (zero HashMap!)
     let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(problem.tets.len());
     let mut valid_tets = 0usize;
+    let mut certified_positive = 0usize;
+    let mut certified_inverted = 0usize;
+    let mut inconclusive = 0usize;
+    let mut fast_affine = 0usize;
+    let mut subdivided = 0usize;
+    let mut max_subdivisions = 0u32;
+    let mut min_bernstein_lb = f64::INFINITY;
+    let mut min_sample_det = f64::INFINITY;
+
     for tet in &problem.tets {
         let mut pts = [[0.0_f64; 3]; 10];
         for a in 0..10 {
             pts[a] = problem.node_coords[tet[a]];
         }
-        let Some((ke, gp_data)) = tet10_stiffness_and_gp(&pts, dmat) else {
+        let (cert, used_fast, elem_min_sample, stiffness_opt) =
+            tet10_stiffness_and_gp_certified(&pts, dmat);
+        if used_fast {
+            fast_affine += 1;
+        }
+        let subs = cert.subdivisions();
+        if subs > 0 {
+            subdivided += 1;
+            if subs > max_subdivisions {
+                max_subdivisions = subs;
+            }
+        }
+        min_sample_det = min_sample_det.min(elem_min_sample);
+        match cert {
+            Tet10JacobianCert::CertifiedPositive {
+                min_bernstein_lb: lb,
+                ..
+            } => {
+                certified_positive += 1;
+                min_bernstein_lb = min_bernstein_lb.min(lb);
+            }
+            Tet10JacobianCert::CertifiedInverted { det_at_witness, .. } => {
+                certified_inverted += 1;
+                min_bernstein_lb = min_bernstein_lb.min(det_at_witness);
+            }
+            Tet10JacobianCert::Inconclusive {
+                min_bernstein_lb: lb,
+                ..
+            } => {
+                inconclusive += 1;
+                min_bernstein_lb = min_bernstein_lb.min(lb);
+            }
+        }
+        let Some((ke, gp_data)) = stiffness_opt else {
             elem_gp.push(None);
             continue;
         };
@@ -9374,11 +10497,31 @@ fn assemble_tet10_upper_csc(
         }
     }
 
+    let jacobian_cert = Tet10MeshCertificationSummary {
+        total_elements: problem.tets.len(),
+        certified_positive_elements: certified_positive,
+        certified_inverted_elements: certified_inverted,
+        inconclusive_elements: inconclusive,
+        fast_affine_elements: fast_affine,
+        subdivided_elements: subdivided,
+        max_subdivisions,
+        min_bernstein_lb: if problem.tets.is_empty() {
+            0.0
+        } else {
+            min_bernstein_lb
+        },
+        min_sample_det: if problem.tets.is_empty() {
+            0.0
+        } else {
+            min_sample_det
+        },
+    };
+
     let mut rhs = problem.rhs.clone();
     for i in 0..ndof {
         if !free_dof_active[i] {
             rhs[i] = 0.0;
-        } else {
+        } else if valid_tets == problem.tets.len() && jacobian_cert.all_certified_positive() {
             // Diagonal entry is always the final row index in upper-triangular column `i`
             let diag = values[col_ptr[i + 1] - 1];
             if !diag.is_finite() || diag <= 0.0 {
@@ -9400,6 +10543,7 @@ fn assemble_tet10_upper_csc(
         rhs,
         elem_gp,
         valid_tets,
+        jacobian_cert,
     })
 }
 
@@ -9420,8 +10564,16 @@ pub fn assemble_discrete_tet10_linear_system(
     let t0 = Instant::now();
     let dmat = elasticity_matrix(problem.youngs_modulus_mpa, problem.poissons_ratio);
     let assembled = assemble_tet10_upper_csc(problem, &dmat)?;
-    if assembled.valid_tets < problem.tets.len() {
-        return Err("Degeneriertes oder invertiertes Tet10-Element bei Assemblierung".into());
+    if assembled.valid_tets < problem.tets.len()
+        || !assembled.jacobian_cert.all_certified_positive()
+    {
+        return Err(format!(
+            "TET10_JACOBIAN_CERT_FAILED: Degeneriertes, invertiertes oder ungeklaertes Tet10-Element bei Assemblierung (certified_pos={}/{}, certified_inv={}, inconclusive={}).",
+            assembled.jacobian_cert.certified_positive_elements,
+            assembled.jacobian_cert.total_elements,
+            assembled.jacobian_cert.certified_inverted_elements,
+            assembled.jacobian_cert.inconclusive_elements,
+        ));
     }
     let k_csr = crate::fem_direct::FlatSymCsr::from_upper_csc(&assembled.k_csc)?;
     let assembly_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -9787,7 +10939,12 @@ fn solve_discrete_tet10_problem_internal(
     t0: Instant,
     ctx: &crate::job::JobContext,
     probe_eval: Option<VolumeProbeEval<'_>>,
-) -> (FemResult, Vec<[f64; 3]>, LinearSolverStats) {
+) -> (
+    FemResult,
+    Vec<[f64; 3]>,
+    LinearSolverStats,
+    Option<Tet10MeshCertificationSummary>,
+) {
     let e_mpa = problem.youngs_modulus_mpa;
     let nu = problem.poissons_ratio;
     let sy_mpa = problem.yield_strength_mpa;
@@ -9803,6 +10960,7 @@ fn solve_discrete_tet10_problem_internal(
         rhs,
         elem_gp,
         valid_tets,
+        jacobian_cert,
     } = match assemble_tet10_upper_csc(problem, &dmat) {
         Ok(assembled) => assembled,
         Err(msg) => {
@@ -9820,11 +10978,12 @@ fn solve_discrete_tet10_problem_internal(
                 ),
                 Vec::new(),
                 LinearSolverStats::default(),
+                None,
             );
         }
     };
 
-    if valid_tets < problem.tets.len() {
+    if valid_tets < problem.tets.len() || !jacobian_cert.all_certified_positive() {
         return (
             fail_fem(
                 FemStatus::NotConverged,
@@ -9835,14 +10994,19 @@ fn solve_discrete_tet10_problem_internal(
                 mesh.positions.len(),
                 t0,
                 format!(
-                    "Abbruch: {} von {} Tet10-Elementen sind lokal invertiert oder degeneriert.",
+                    "TET10_JACOBIAN_CERT_FAILED: Abbruch — {} von {} Tet10-Elementen nicht ganzheitlich positiv zertifiziert (certified_positive={}, certified_inverted={}, inconclusive={}, min_bernstein_lb={:.3e}).",
                     problem.tets.len() - valid_tets,
-                    problem.tets.len()
+                    problem.tets.len(),
+                    jacobian_cert.certified_positive_elements,
+                    jacobian_cert.certified_inverted_elements,
+                    jacobian_cert.inconclusive_elements,
+                    jacobian_cert.min_bernstein_lb,
                 ),
                 warnings,
             ),
             Vec::new(),
             LinearSolverStats::default(),
+            Some(jacobian_cert),
         );
     }
     let assembly_ms = t_solve.elapsed().as_secs_f64() * 1000.0;
@@ -9863,6 +11027,7 @@ fn solve_discrete_tet10_problem_internal(
             ),
             Vec::new(),
             LinearSolverStats::default(),
+            Some(jacobian_cert),
         );
     }
 
@@ -9885,6 +11050,7 @@ fn solve_discrete_tet10_problem_internal(
                     ),
                     Vec::new(),
                     LinearSolverStats::default(),
+                    Some(jacobian_cert),
                 );
             }
             Err(PcgError::NotConverged(iters)) => {
@@ -9902,6 +11068,7 @@ fn solve_discrete_tet10_problem_internal(
                     ),
                     Vec::new(),
                     LinearSolverStats::default(),
+                    Some(jacobian_cert),
                 );
             }
         };
@@ -9926,6 +11093,7 @@ fn solve_discrete_tet10_problem_internal(
             ),
             Vec::new(),
             solver_stats,
+            Some(jacobian_cert),
         );
     }
     ctx.set_progress(0.85);
@@ -10142,6 +11310,7 @@ fn solve_discrete_tet10_problem_internal(
             ),
             Vec::new(),
             solver_stats,
+            Some(jacobian_cert),
         );
     }
 
@@ -10180,7 +11349,12 @@ fn solve_discrete_tet10_problem_internal(
         quality: Some(quality),
         integrity: None,
     };
-    (res, nodal_displacements_mm, solver_stats)
+    (
+        res,
+        nodal_displacements_mm,
+        solver_stats,
+        Some(jacobian_cert),
+    )
 }
 
 /// Builds a single-pass [`DiscreteTet10Problem`] by running Gmsh ONCE on `solid` and assembling
@@ -10236,7 +11410,7 @@ pub fn solve_discrete_tet10_problem(
         );
     }
     let t0 = Instant::now();
-    let (result, nodal_displacements_mm, solver_stats) =
+    let (result, nodal_displacements_mm, solver_stats, _tet10_cert) =
         solve_discrete_tet10_problem_internal(problem, mesh, t0, ctx, None);
     if result.status != FemStatus::Valid {
         return Err(format!(
@@ -10413,6 +11587,68 @@ pub fn export_discrete_tet10_to_calculix_inp(
     Ok(out)
 }
 
+/// Exports the exact nodes and quadratic Tet10 connectivity of a [`DiscreteTet10Problem`]
+/// (or post-repair Tet10 volume mesh) to Gmsh MSH 2.2 ASCII format (element type `11`) at full
+/// IEEE-754 `f64` round-trip precision (`{:.17e}`) for independent verification via live `gmsh`
+/// (`Plugin(AnalyseMeshQuality)` / `minDetJac`).
+pub fn export_discrete_tet10_to_gmsh_msh2(
+    problem: &DiscreteTet10Problem,
+) -> Result<String, String> {
+    export_tet10_mesh_to_gmsh_msh2(&problem.node_coords, &problem.tets)
+}
+
+/// Exports raw Tet10 node coordinates and Gmsh MSH2 type-11 connectivity to Gmsh MSH 2.2 ASCII
+/// format at full `{:.17e}` precision.
+pub fn export_tet10_mesh_to_gmsh_msh2(
+    node_coords: &[[f64; 3]],
+    tets: &[[usize; 10]],
+) -> Result<String, String> {
+    if tets.is_empty() || node_coords.len() < 10 {
+        return Err("Leeres Tet10-Netz kann nicht als Gmsh MSH2 exportiert werden.".into());
+    }
+    let mut out = String::with_capacity(node_coords.len() * 72 + tets.len() * 84 + 128);
+    let _ = writeln!(out, "$MeshFormat");
+    let _ = writeln!(out, "2.2 0 8");
+    let _ = writeln!(out, "$EndMeshFormat");
+    let _ = writeln!(out, "$Nodes");
+    let _ = writeln!(out, "{}", node_coords.len());
+    for (idx, p) in node_coords.iter().enumerate() {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return Err(format!(
+                "Nicht-endliche Knoten-Koordinate bei Index {idx} beim MSH2-Export."
+            ));
+        }
+        let _ = writeln!(out, "{} {:.17e} {:.17e} {:.17e}", idx + 1, p[0], p[1], p[2]);
+    }
+    let _ = writeln!(out, "$EndNodes");
+    let _ = writeln!(out, "$Elements");
+    let _ = writeln!(out, "{}", tets.len());
+    for (ei, tet) in tets.iter().enumerate() {
+        if tet.iter().any(|&nid| nid >= node_coords.len()) {
+            return Err(format!(
+                "Ungueltiger Knotenindex in Tet10-Element {ei} beim MSH2-Export."
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "{} 11 2 1 1 {} {} {} {} {} {} {} {} {} {}",
+            ei + 1,
+            tet[0] + 1,
+            tet[1] + 1,
+            tet[2] + 1,
+            tet[3] + 1,
+            tet[4] + 1,
+            tet[5] + 1,
+            tet[6] + 1,
+            tet[7] + 1,
+            tet[8] + 1,
+            tet[9] + 1
+        );
+    }
+    let _ = writeln!(out, "$EndElements");
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_conformal_tet10_gmsh(
     gmsh_bin: &Path,
@@ -10431,12 +11667,13 @@ fn run_conformal_tet10_gmsh(
         Tet10BuildOutcome::Ready(p) => *p,
         Tet10BuildOutcome::FailedResult(fr) => return Ok(*fr),
     };
+    let (res, _nodal_disp, _stats, tet10_cert) =
+        solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx, probe_eval);
     *discrete_out = Some(DiscreteSolveProof {
         volume_mesh_sha256: problem.volume_mesh_sha256.clone(),
         discrete_bc_sha256: problem.discrete_bc_sha256.clone(),
+        tet10_jacobian_cert: tet10_cert,
     });
-    let (res, _nodal_disp, _stats) =
-        solve_discrete_tet10_problem_internal(&problem, mesh, t0, ctx, probe_eval);
     Ok(res)
 }
 
@@ -11340,6 +12577,7 @@ fn run_fem_analysis_with_tnp_inner(
     *discrete_out = Some(DiscreteSolveProof {
         volume_mesh_sha256,
         discrete_bc_sha256,
+        tet10_jacobian_cert: None,
     });
 
     let meshing_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
@@ -13899,7 +15137,8 @@ fn assemble_modal_tet10(
         for a in 0..10 {
             pts[a] = node_coords[tet[a]];
         }
-        if let Some((ke, gp_data)) = tet10_stiffness_and_gp(&pts, &dmat) {
+        let (cert, _fast, _min_s, stiffness_opt) = tet10_stiffness_and_gp_certified(&pts, &dmat);
+        if let Some((ke, gp_data)) = stiffness_opt {
             valid_elems += 1;
             let elem_vol: f64 = gp_data.iter().map(|(_, w)| *w).sum();
             let elem_mass = rho_tonne_per_mm3 * elem_vol;
@@ -13939,8 +15178,9 @@ fn assemble_modal_tet10(
         } else {
             return Err((
                 FemStatus::MeshingFailed,
-                "TET10_INVERTED_ELEMENTS_REJECTED: Lokal invertiertes oder degeneriertes Tet10-Element bei Modal-Assemblierung abgelehnt."
-                    .into(),
+                format!(
+                    "TET10_INVERTED_ELEMENTS_REJECTED: Nicht ganzheitlich positiv zertifiziertes Tet10-Element bei Modal-Assemblierung abgelehnt ({cert:?})."
+                ),
                 warnings,
             ));
         }
@@ -14953,6 +16193,7 @@ fn run_modal_analysis_internal_bound(
     let discrete_proof = DiscreteSolveProof {
         volume_mesh_sha256: asm.discrete_volume_mesh_sha256.clone(),
         discrete_bc_sha256: asm.discrete_bc_sha256.clone(),
+        tet10_jacobian_cert: None,
     };
 
     let num_nodes = asm.node_coords.len();
@@ -15750,6 +16991,7 @@ fn run_thermal_analysis_internal_bound(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -15952,6 +17194,7 @@ fn run_buckling_analysis_internal_bound(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -16239,6 +17482,7 @@ fn run_thermomechanical_analysis_internal_bound(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -16469,6 +17713,7 @@ fn run_elastoplastic_analysis_internal_bound(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -16668,6 +17913,7 @@ pub fn run_multibody_contact_on_snapshot(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -16848,6 +18094,7 @@ pub fn run_nbody_contact_on_snapshot(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -17130,6 +18377,7 @@ fn run_nlgeom_analysis_internal_bound(
         Some(DiscreteSolveProof {
             volume_mesh_sha256,
             discrete_bc_sha256,
+            tet10_jacobian_cert: None,
         }),
         payload_sha,
     )?;
@@ -20333,5 +21581,346 @@ mod tests {
                 "solve_discrete_tet10_problem MUST reject foreign mesh_z paired with solid_x problem"
             );
         }
+    }
+
+    #[test]
+    fn tet10_cubic_bernstein_exact_identity_bey_subdivision_and_counterexample_fail_closed() {
+        // 1. Exact synthetic counterexample F(r,s,t) = (0.5 r^2 - 0.65 r, (r - 0.85) s, t)
+        //    Exact det(DF(r,s,t)) = (r - 0.65)(r - 0.85):
+        //    - Linear det = +0.1275 > 0
+        //    - Corner dets = {+0.5525, +0.0525, +0.5525, +0.5525} > 0
+        //    - 4-GP dets = {+0.3643034, +0.0170898, +0.3643034, +0.3643034} > 0 (min = +0.0170898)
+        //    - Baseline c216464 SILENTLY ACCEPTED this element (inverted == 0, assembled == true)!
+        //    - Yet interior point (r=0.75, s=0.075, t=0.075) has exact det = -0.01 < 0!
+        let ce_pts: [[f64; 3]; 10] = [
+            [0.0, 0.0, 0.0],
+            [-0.15, 0.0, 0.0],
+            [0.0, -0.85, 0.0],
+            [0.0, 0.0, 1.0],
+            [-0.2, 0.0, 0.0],
+            [-0.2, -0.175, 0.0],
+            [0.0, -0.425, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.0, -0.425, 0.5],
+            [-0.2, 0.0, 0.5],
+        ];
+        let (b_ce, eps_ce) = tet10_cubic_bernstein_coeffs(&ce_pts);
+        assert!(eps_ce > 0.0 && eps_ce < 1e-11);
+        // Verify cubic Bernstein polynomial matches analytical (r - 0.65)(r - 0.85) to < 1e-13!
+        for ir in 0..=5 {
+            for is in 0..=(5 - ir) {
+                for it in 0..=(5 - ir - is) {
+                    let r = (ir as f64) / 5.0;
+                    let s = (is as f64) / 5.0;
+                    let t = (it as f64) / 5.0;
+                    let l = [1.0 - r - s - t, r, s, t];
+                    let val_b = eval_cubic_bernstein(&b_ce, l);
+                    let val_exact = (r - 0.65) * (r - 0.85);
+                    assert!(
+                        (val_b - val_exact).abs() < 1e-13,
+                        "Bernstein polynomial mismatch at ({r},{s},{t}): {val_b} vs {val_exact}"
+                    );
+                }
+            }
+        }
+        // Verify exact Bey 8-child subdivision polynomial identity across all 8 children!
+        let ref_v: [[f64; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (c_idx, pairs) in BEY_CHILDREN_PAIRS.iter().enumerate() {
+            let b_child = subdivide_bey_child(&b_ce, c_idx);
+            let mut w = [[0.0_f64; 4]; 4];
+            for (q, &(pa, pb)) in pairs.iter().enumerate() {
+                for j in 0..4 {
+                    w[q][j] = 0.5 * (ref_v[pa][j] + ref_v[pb][j]);
+                }
+            }
+            for &(u, v, t) in &[
+                (0.25, 0.25, 0.25),
+                (0.1, 0.2, 0.3),
+                (0.6, 0.15, 0.15),
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+            ] {
+                let l_loc = [1.0 - u - v - t, u, v, t];
+                let mut l_par = [0.0_f64; 4];
+                for j in 0..4 {
+                    l_par[j] = l_loc[0] * w[0][j]
+                        + l_loc[1] * w[1][j]
+                        + l_loc[2] * w[2][j]
+                        + l_loc[3] * w[3][j];
+                }
+                let val_child = eval_cubic_bernstein(&b_child, l_loc);
+                let val_parent = eval_cubic_bernstein(&b_ce, l_par);
+                assert!(
+                    (val_child - val_parent).abs() < 1e-14,
+                    "Bey child {c_idx} subdivision mismatch: {val_child} vs {val_parent}"
+                );
+            }
+        }
+
+        // Candidate MUST classify synthetic counterexample as CertifiedInverted with negative
+        // interior witness (det <= -0.01 near r=0.75) and reject it in BOTH audit & assembly!
+        let ce_cert = certify_tet10_jacobian(&ce_pts);
+        match ce_cert {
+            Tet10JacobianCert::CertifiedInverted {
+                witness_rst,
+                det_at_witness,
+                subdivisions,
+            } => {
+                let l0 = 1.0 - witness_rst[0] - witness_rst[1] - witness_rst[2];
+                assert!(
+                    l0 > 0.0
+                        && witness_rst[0] > 0.0
+                        && witness_rst[1] > 0.0
+                        && witness_rst[2] > 0.0,
+                    "Expected strictly interior witness in T_hat, got {witness_rst:?} (L0={l0})"
+                );
+                assert!(
+                    (witness_rst[0] - 0.75).abs() < 0.05 && det_at_witness <= -0.01 + 1e-12,
+                    "Expected witness near r=0.75 with det <= -0.01, got rst={witness_rst:?}, det={det_at_witness}"
+                );
+                let (det_check, _) = tet10_jacobian_det_and_scale(
+                    &ce_pts,
+                    [l0, witness_rst[0], witness_rst[1], witness_rst[2]],
+                );
+                assert!((det_check - det_at_witness).abs() < 1e-13);
+                assert!(subdivisions >= 1);
+            }
+            other => {
+                panic!("Synthetic counterexample MUST return CertifiedInverted, got {other:?}")
+            }
+        }
+        let ce_tets = [[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9]];
+        let (ce_audit, ce_invalid) = audit_tet10_mesh(&ce_pts, &ce_tets);
+        assert_eq!(ce_audit.inverted_linear_elements, 0);
+        assert_eq!(ce_audit.inverted_gauss_elements, 0);
+        assert_eq!(ce_audit.inverted_corner_elements, 0);
+        assert_eq!(ce_audit.certified_positive_elements, 0);
+        assert_eq!(ce_audit.certified_inverted_elements, 1);
+        assert_eq!(ce_audit.inconclusive_elements, 0);
+        assert_eq!(ce_audit.total_invalid_elements, 1);
+        assert_eq!(ce_invalid, vec![0]);
+        let dmat = elasticity_matrix(210_000.0, 0.29);
+        assert!(
+            tet10_stiffness_and_gp(&ce_pts, &dmat).is_none(),
+            "Candidate tet10_stiffness_and_gp MUST reject synthetic interior-inverted counterexample!"
+        );
+
+        // 2. Fast affine positive control + floating-origin translation invariance (0 m, 250 m, 750 m)
+        for &offset_mm in &[0.0_f64, 250_000.0_f64, 750_000.0_f64] {
+            let aff_pts: [[f64; 3]; 10] = [
+                [offset_mm, 0.0, 0.0],
+                [offset_mm + 10.0, 0.0, 0.0],
+                [offset_mm, 10.0, 0.0],
+                [offset_mm, 0.0, 10.0],
+                [offset_mm + 5.0, 0.0, 0.0],
+                [offset_mm + 5.0, 5.0, 0.0],
+                [offset_mm, 5.0, 0.0],
+                [offset_mm, 0.0, 5.0],
+                [offset_mm, 5.0, 5.0],
+                [offset_mm + 5.0, 0.0, 5.0],
+            ];
+            let (cert, fast, _) = certify_tet10_jacobian_detailed(&aff_pts);
+            assert!(
+                fast,
+                "Affine Tet10 at offset={offset_mm} must hit fast affine path"
+            );
+            assert!(
+                matches!(cert, Tet10JacobianCert::CertifiedPositive { min_bernstein_lb, subdivisions: 0 } if (min_bernstein_lb - 1000.0).abs() < 1e-9),
+                "Affine Tet10 at offset={offset_mm} failed: {cert:?}"
+            );
+            assert!(tet10_stiffness_and_gp(&aff_pts, &dmat).is_some());
+        }
+
+        // 3. Curved valid positive controls:
+        //    (a) Curved cylindrical/fillet arc element certified at depth 0
+        let r_cyl = 20.0_f64;
+        let th = 0.25_f64; // ~14.3 deg arc
+        let cyl_pts: [[f64; 3]; 10] = [
+            [r_cyl, 0.0, 0.0],
+            [r_cyl * th.cos(), r_cyl * th.sin(), 0.0],
+            [r_cyl - 4.0, 2.0, 0.0],
+            [r_cyl - 2.0, 1.0, 6.0],
+            [r_cyl * (0.5 * th).cos(), r_cyl * (0.5 * th).sin(), 0.0], // curved outer arc mid-edge
+            [
+                0.5 * (r_cyl * th.cos() + r_cyl - 4.0),
+                0.5 * (r_cyl * th.sin() + 2.0),
+                0.0,
+            ],
+            [0.5 * (r_cyl + r_cyl - 4.0), 1.0, 0.0],
+            [r_cyl - 1.0, 0.5, 3.0],
+            [r_cyl - 3.0, 1.5, 3.0],
+            [
+                0.5 * (r_cyl * th.cos() + r_cyl - 2.0),
+                0.5 * (r_cyl * th.sin() + 1.0),
+                3.0,
+            ],
+        ];
+        let (cyl_cert, cyl_fast, _) = certify_tet10_jacobian_detailed(&cyl_pts);
+        assert!(
+            !cyl_fast,
+            "Curved cylinder Tet10 must use exact cubic Bernstein path"
+        );
+        assert!(
+            matches!(cyl_cert, Tet10JacobianCert::CertifiedPositive { min_bernstein_lb, subdivisions: 0 } if min_bernstein_lb > 0.0),
+            "Curved cylindrical Tet10 must certify positive at depth 0: {cyl_cert:?}"
+        );
+        assert!(tet10_stiffness_and_gp(&cyl_pts, &dmat).is_some());
+
+        //    (b) Tight curved valid positive element whose depth-0 min_b < 0 yet true min det = +0.005 > 0,
+        //        certified positive via adaptive 8-child Bey subdivision!
+        let node_rst: [(f64, f64, f64); 10] = [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.5, 0.0, 0.0),
+            (0.5, 0.5, 0.0),
+            (0.0, 0.5, 0.0),
+            (0.0, 0.0, 0.5),
+            (0.0, 0.5, 0.5),
+            (0.5, 0.0, 0.5),
+        ];
+        let mut subdiv_pos_pts = [[0.0_f64; 3]; 10];
+        for (i, &(r, s, t)) in node_rst.iter().enumerate() {
+            // det(DF) = (r - 0.75)^2 + 0.05*(s + 0.1) >= 0.005 everywhere on T_hat!
+            subdiv_pos_pts[i] = [
+                0.5 * r * r - 0.75 * r - 0.05 * s,
+                (r - 0.75) * s + 0.1 * r,
+                t,
+            ];
+        }
+        let (b_sp, _) = tet10_cubic_bernstein_coeffs(&subdiv_pos_pts);
+        assert!(
+            b_sp.iter().copied().fold(f64::INFINITY, f64::min) < 0.0,
+            "Test control must have negative depth-0 Bernstein lower bound to exercise subdivision"
+        );
+        let sp_cert = certify_tet10_jacobian(&subdiv_pos_pts);
+        assert!(
+            matches!(sp_cert, Tet10JacobianCert::CertifiedPositive { min_bernstein_lb, subdivisions } if subdivisions >= 1 && min_bernstein_lb > 0.0049 && min_bernstein_lb <= 0.005001),
+            "Tight curved valid Tet10 must certify positive via adaptive subdivision: {sp_cert:?}"
+        );
+        assert!(tet10_stiffness_and_gp(&subdiv_pos_pts, &dmat).is_some());
+
+        // 4. Zero-det degenerate element -> MUST fail closed!
+        let zero_pts: [[f64; 3]; 10] = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [5.0, 5.0, 0.0], // coplanar in z = 0!
+            [5.0, 0.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [2.5, 2.5, 0.0],
+            [2.5, 7.5, 0.0],
+            [7.5, 2.5, 0.0],
+        ];
+        let zero_cert = certify_tet10_jacobian(&zero_pts);
+        assert!(
+            matches!(zero_cert, Tet10JacobianCert::CertifiedInverted { det_at_witness, .. } if det_at_witness == 0.0),
+            "Zero-det degenerate element must return CertifiedInverted(det=0), got {zero_cert:?}"
+        );
+        assert!(tet10_stiffness_and_gp(&zero_pts, &dmat).is_none());
+
+        // 5. Near-singular elements hitting Inconclusive -> MUST fail closed!
+        //    (a) Affine near-singular det = 1e-15 (< eps_round ~ 1.14e-13)
+        let ns_aff_pts: [[f64; 3]; 10] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1e-15],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5e-15],
+            [0.0, 0.5, 0.5e-15],
+            [0.5, 0.0, 0.5e-15],
+        ];
+        let ns_aff_cert = certify_tet10_jacobian(&ns_aff_pts);
+        assert!(
+            ns_aff_cert.is_inconclusive(),
+            "Near-singular affine det=1e-15 MUST return Inconclusive, got {ns_aff_cert:?}"
+        );
+        let (ns_aff_audit, _) = audit_tet10_mesh(&ns_aff_pts, &ce_tets);
+        assert_eq!(ns_aff_audit.inconclusive_elements, 1);
+        assert_eq!(ns_aff_audit.total_invalid_elements, 1);
+        assert!(tet10_stiffness_and_gp(&ns_aff_pts, &dmat).is_none());
+
+        //    (b) Curved near-singular det_min = 1e-12 at non-dyadic r = 0.7 -> Inconclusive -> fail closed!
+        let mut ns_curv_pts = [[0.0_f64; 3]; 10];
+        for (i, &(r, s, t)) in node_rst.iter().enumerate() {
+            // det(DF) = (r - 0.7)^2 + 1e-6 * (s + 1e-6) >= 1e-12 > 0 everywhere, non-dyadic min!
+            ns_curv_pts[i] = [
+                0.5 * r * r - 0.7 * r - 1e-6 * s,
+                (r - 0.7) * s + 1e-6 * r,
+                t,
+            ];
+        }
+        let ns_curv_cert = certify_tet10_jacobian(&ns_curv_pts);
+        assert!(
+            ns_curv_cert.is_inconclusive(),
+            "Near-singular curved det_min=1e-12 at r=0.7 MUST return Inconclusive, got {ns_curv_cert:?}"
+        );
+        let (ns_curv_audit, _) = audit_tet10_mesh(&ns_curv_pts, &ce_tets);
+        assert_eq!(ns_curv_audit.inconclusive_elements, 1);
+        assert_eq!(ns_curv_audit.certified_positive_elements, 0);
+        assert_eq!(ns_curv_audit.total_invalid_elements, 1);
+        assert!(tet10_stiffness_and_gp(&ns_curv_pts, &dmat).is_none());
+
+        // 6. Measure per-element certification runtime (microseconds) across all 4 regimes!
+        let aff_bench: [[f64; 3]; 10] = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [5.0, 0.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 5.0, 5.0],
+            [5.0, 0.0, 5.0],
+        ];
+        let iters = 2_000usize;
+        let t_aff = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            if certify_tet10_jacobian(&aff_bench).is_certified_positive() {
+                sink += 1;
+            }
+        }
+        let us_aff = t_aff.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+        let t_cyl = Instant::now();
+        for _ in 0..iters {
+            if certify_tet10_jacobian(&cyl_pts).is_certified_positive() {
+                sink += 1;
+            }
+        }
+        let us_cyl = t_cyl.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+        let t_sub = Instant::now();
+        for _ in 0..iters {
+            if certify_tet10_jacobian(&subdiv_pos_pts).is_certified_positive() {
+                sink += 1;
+            }
+        }
+        let us_sub = t_sub.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+        let t_ce = Instant::now();
+        for _ in 0..iters {
+            if certify_tet10_jacobian(&ce_pts).is_inverted() {
+                sink += 1;
+            }
+        }
+        let us_ce = t_ce.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        assert_eq!(sink, 4 * iters);
+
+        eprintln!(
+            "[Tet10 Cert Unit Benchmarks] counterexample={ce_cert:?} | subdiv_pos={sp_cert:?} | ns_aff={ns_aff_cert:?} | ns_curv={ns_curv_cert:?} | per-elem runtime: affine={us_aff:.3} us, curved_d0={us_cyl:.3} us, curved_subdiv={us_sub:.3} us, counterex_inv={us_ce:.3} us"
+        );
     }
 }

@@ -94,8 +94,15 @@
 #include <Message_ProgressRange.hxx>
 #include <Standard_Version.hxx>
 #include <Quantity_Color.hxx>
+#include <STEPCAFControl_Reader.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Controller.hxx>
+#include <StepBasic_MeasureWithUnit.hxx>
+#include <StepBasic_SiUnit.hxx>
+#include <StepBasic_SiUnitAndPlaneAngleUnit.hxx>
+#include <StepData_StepModel.hxx>
+#include <StepDimTol_GeometricTolerance.hxx>
+#include <UnitsMethods_LengthUnit.hxx>
 #include <TColgp_Array1OfPnt.hxx>
 #include <TColgp_HArray1OfPnt.hxx>
 #include <TCollection_ExtendedString.hxx>
@@ -133,12 +140,15 @@
 #include <TopoDS_Wire.hxx>
 #include <XCAFApp_Application.hxx>
 #include <XCAFDimTolObjects_DatumObject.hxx>
+#include <XCAFDimTolObjects_DimensionObject.hxx>
+#include <XCAFDimTolObjects_DimensionType.hxx>
 #include <XCAFDimTolObjects_GeomToleranceObject.hxx>
 #include <XCAFDimTolObjects_GeomToleranceType.hxx>
 #include <XCAFDimTolObjects_GeomToleranceTypeValue.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_Datum.hxx>
 #include <XCAFDoc_DimTolTool.hxx>
+#include <XCAFDoc_Dimension.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_GeomTolerance.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
@@ -165,8 +175,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <iomanip>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -10722,6 +10736,9 @@ static void export_step_file_with_schema(
         if (doc.IsNull()) {
             throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
         }
+        // Explicitly declare millimeter length units on the XCAF document so XCAF PMI and
+        // geometry share a consistent millimeter unit basis.
+        XCAFDoc_DocumentTool::SetLengthUnit(doc, 1.0, UnitsMethods_LengthUnit_Millimeter);
         struct DocCloser {
             Handle(XCAFApp_Application) app;
             Handle(TDocStd_Document) doc;
@@ -10840,6 +10857,9 @@ void export_step_ap242_semantic_pmi_file(
         if (doc.IsNull()) {
             throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
         }
+        // Explicitly declare millimeter length units on the XCAF document so XCAF PMI and
+        // geometry share a consistent millimeter unit basis.
+        XCAFDoc_DocumentTool::SetLengthUnit(doc, 1.0, UnitsMethods_LengthUnit_Millimeter);
 
         struct DocCloser {
             Handle(XCAFApp_Application) app;
@@ -10909,14 +10929,39 @@ void export_step_ap242_semantic_pmi_file(
             return sub.IsNull() ? part_label : sub;
         };
 
-        // 1. Register semantic XCAF Datums (A, B, C...) attached to target B-Rep faces
-        std::map<std::string, TDF_Label> datum_labels;
+        // 1. Validate & map semantic XCAF Datums (A, B, C...) to target B-Rep face labels.
+        // OCCT STEPCAFControl_Writer only emits DATUM_REFERENCE_COMPARTMENT / DATUM_SYSTEM
+        // entries when XCAFDimTolObjects_DatumObject::SetPosition(1..N) is populated (1=primary,
+        // 2=secondary, 3=tertiary). We therefore allocate cached per-(letter, position) datum
+        // labels so arbitrary DRF orders (e.g. A|B|C and B|A in the same part) export cleanly
+        // without dropping orientation tolerances such as PERPENDICULARITY_TOLERANCE.
+        std::map<std::string, TDF_Label> datum_face_labels;
+        std::vector<std::string> datum_letter_order;
         for (const auto& d : datums) {
             std::string letter = trim_ascii(to_std_string(d.letter));
             if (letter.empty()) {
                 throw std::runtime_error("E_INVALID_INPUT|PMI datum letter cannot be empty");
             }
             TDF_Label flab = get_face_label(d.face_id);
+            if (datum_face_labels.find(letter) == datum_face_labels.end()) {
+                datum_letter_order.push_back(letter);
+            }
+            datum_face_labels[letter] = flab;
+        }
+
+        std::map<std::pair<std::string, int>, TDF_Label> datum_slot_labels;
+        std::set<std::string> registered_datum_letters;
+        auto get_or_create_datum_slot = [&](const std::string& letter, int pos) -> TDF_Label {
+            const auto key = std::make_pair(letter, pos);
+            auto it = datum_slot_labels.find(key);
+            if (it != datum_slot_labels.end()) {
+                return it->second;
+            }
+            auto fit = datum_face_labels.find(letter);
+            if (fit == datum_face_labels.end()) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI GD&T references unregistered datum '" + letter + "'");
+            }
             TDF_Label dat_lab = dimtol_tool->AddDatum();
             if (dat_lab.IsNull()) {
                 throw std::runtime_error("E_IO|OCCT XCAF AddDatum returned null label");
@@ -10924,15 +10969,18 @@ void export_step_ap242_semantic_pmi_file(
             Handle(XCAFDimTolObjects_DatumObject) dobj = new XCAFDimTolObjects_DatumObject();
             dobj->SetName(new TCollection_HAsciiString(letter.c_str()));
             dobj->SetSemanticName(new TCollection_HAsciiString(("Datum_" + letter).c_str()));
+            dobj->SetPosition(pos);
             Handle(XCAFDoc_Datum) dat_attr = XCAFDoc_Datum::Set(dat_lab);
             if (!dat_attr.IsNull()) {
                 dat_attr->SetObject(dobj);
             }
             TDF_LabelSequence seq;
-            seq.Append(flab);
+            seq.Append(fit->second);
             dimtol_tool->SetDatum(seq, dat_lab);
-            datum_labels[letter] = dat_lab;
-        }
+            datum_slot_labels[key] = dat_lab;
+            registered_datum_letters.insert(letter);
+            return dat_lab;
+        };
 
         // 2. Register semantic ISO-GPS Geometric Tolerances (GD&T) linked to faces and Datums
         for (const auto& g : gdts) {
@@ -10983,12 +11031,11 @@ void export_step_ap242_semantic_pmi_file(
 
             std::string dref = trim_ascii(to_std_string(g.datum_letter));
             if (!dref.empty()) {
-                auto exact = datum_labels.find(dref);
-                if (exact != datum_labels.end()) {
-                    dimtol_tool->SetDatumToGeomTol(exact->second, gt_lab);
+                std::vector<std::string> resolved_letters;
+                if (datum_face_labels.find(dref) != datum_face_labels.end()) {
+                    resolved_letters.push_back(dref);
                 } else {
                     // Support composite datum reference frames such as "A-B" or "A|B|C".
-                    std::vector<TDF_Label> resolved;
                     std::string tok;
                     auto flush_tok = [&]() {
                         std::string t = trim_ascii(tok);
@@ -10996,12 +11043,11 @@ void export_step_ap242_semantic_pmi_file(
                         if (t.empty()) {
                             return;
                         }
-                        auto dit = datum_labels.find(t);
-                        if (dit == datum_labels.end()) {
+                        if (datum_face_labels.find(t) == datum_face_labels.end()) {
                             throw std::runtime_error(
                                 "E_INVALID_INPUT|PMI GD&T references unregistered datum '" + dref + "'");
                         }
-                        resolved.push_back(dit->second);
+                        resolved_letters.push_back(t);
                     };
                     for (char ch : dref) {
                         if (ch == '-' || ch == '|' || ch == '/' || ch == ',' || ch == ' ') {
@@ -11011,14 +11057,24 @@ void export_step_ap242_semantic_pmi_file(
                         }
                     }
                     flush_tok();
-                    if (resolved.empty()) {
+                    if (resolved_letters.empty()) {
                         throw std::runtime_error(
                             "E_INVALID_INPUT|PMI GD&T references unregistered datum '" + dref + "'");
                     }
-                    for (const TDF_Label& dlab : resolved) {
-                        dimtol_tool->SetDatumToGeomTol(dlab, gt_lab);
-                    }
                 }
+                int pos = 1;
+                for (const std::string& letter : resolved_letters) {
+                    TDF_Label dlab = get_or_create_datum_slot(letter, pos);
+                    dimtol_tool->SetDatumToGeomTol(dlab, gt_lab);
+                    ++pos;
+                }
+            }
+        }
+
+        // Ensure standalone datums not referenced by any GD&T are still emitted as DATUM/DATUM_FEATURE.
+        for (const std::string& letter : datum_letter_order) {
+            if (registered_datum_letters.find(letter) == registered_datum_letters.end()) {
+                (void)get_or_create_datum_slot(letter, 1);
             }
         }
 
@@ -11031,6 +11087,39 @@ void export_step_ap242_semantic_pmi_file(
         if (!writer.Transfer(doc, STEPControl_AsIs)) {
             throw std::runtime_error("E_IO|OCCT STEPCAFControl_Writer AP242 PMI Transfer failed");
         }
+
+        // Work around OCCT 7.9 STEPCAFControl_Writer GDT unit defects before writing Part-21:
+        // 1. OCCT emits SI_UNIT($,.METRE.) instead of SI_UNIT(.MILLI.,.METRE.) on GeometricTolerance
+        //    LENGTH_MEASURE_WITH_UNIT magnitudes even when write.step.unit=MM and XCAF length unit=MM
+        //    (causing a 1000x tolerance inflation on readback).
+        // 2. OCCT emits PLANE_ANGLE_UNIT() SI_UNIT($,.METRE.) instead of SI_UNIT($,.RADIAN.) inside
+        //    RUNOUT_ZONE_ORIENTATION for cylindrical/diametral tolerance zones.
+        Handle(StepData_StepModel) step_model = writer.ChangeWriter().Model();
+        if (!step_model.IsNull()) {
+            const Standard_Integer nb_ents = step_model->NbEntities();
+            for (Standard_Integer idx = 1; idx <= nb_ents; ++idx) {
+                Handle(Standard_Transient) ent = step_model->Value(idx);
+                if (Handle(StepDimTol_GeometricTolerance) gt =
+                        Handle(StepDimTol_GeometricTolerance)::DownCast(ent)) {
+                    Handle(StepBasic_MeasureWithUnit) mwu = gt->Magnitude();
+                    if (!mwu.IsNull()) {
+                        Handle(StepBasic_SiUnit) si =
+                            Handle(StepBasic_SiUnit)::DownCast(mwu->UnitComponent().NamedUnit());
+                        if (!si.IsNull() && si->Name() == StepBasic_sunMetre && !si->HasPrefix()) {
+                            si->SetPrefix(StepBasic_spMilli);
+                        }
+                    }
+                }
+                if (Handle(StepBasic_SiUnitAndPlaneAngleUnit) pa =
+                        Handle(StepBasic_SiUnitAndPlaneAngleUnit)::DownCast(ent)) {
+                    if (pa->Name() == StepBasic_sunMetre) {
+                        pa->SetName(StepBasic_sunRadian);
+                        pa->UnSetPrefix();
+                    }
+                }
+            }
+        }
+
         IFSelect_ReturnStatus status = writer.Write(p.c_str());
         if (status != IFSelect_RetDone) {
             throw std::runtime_error("E_IO|OCCT STEPCAFControl_Writer AP242 PMI Write failed");
@@ -11115,6 +11204,9 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
         if (doc.IsNull()) {
             throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
         }
+        // Explicitly declare millimeter length units on the XCAF document so XCAF PMI and
+        // geometry share a consistent millimeter unit basis.
+        XCAFDoc_DocumentTool::SetLengthUnit(doc, 1.0, UnitsMethods_LengthUnit_Millimeter);
 
         struct DocCloser {
             Handle(XCAFApp_Application) app;
@@ -16740,4 +16832,367 @@ MeshBrepAuditFfi verify_mesh_against_brep_exhaustive(
     }
 }
 
+static void append_json_escaped(std::ostringstream& os, const std::string& s) {
+    os << '"';
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': os << "\\\""; break;
+            case '\\': os << "\\\\"; break;
+            case '\b': os << "\\b"; break;
+            case '\f': os << "\\f"; break;
+            case '\n': os << "\\n"; break;
+            case '\r': os << "\\r"; break;
+            case '\t': os << "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    os << "\\u00" << std::hex << std::setw(2) << std::setfill('0')
+                       << static_cast<int>(c) << std::dec;
+                } else {
+                    os << static_cast<char>(c);
+                }
+        }
+    }
+    os << '"';
+}
+
+static std::string xcaf_hstring_to_std(const Handle(TCollection_HAsciiString)& h) {
+    return h.IsNull() ? std::string() : std::string(h->ToCString());
+}
+
+static const char* xcaf_geom_tol_kind_name(XCAFDimTolObjects_GeomToleranceType t) {
+    switch (t) {
+        case XCAFDimTolObjects_GeomToleranceType_Angularity: return "angularity";
+        case XCAFDimTolObjects_GeomToleranceType_CircularRunout: return "circular_runout";
+        case XCAFDimTolObjects_GeomToleranceType_CircularityOrRoundness: return "circularity";
+        case XCAFDimTolObjects_GeomToleranceType_Coaxiality: return "coaxiality";
+        case XCAFDimTolObjects_GeomToleranceType_Concentricity: return "concentricity";
+        case XCAFDimTolObjects_GeomToleranceType_Cylindricity: return "cylindricity";
+        case XCAFDimTolObjects_GeomToleranceType_Flatness: return "flatness";
+        case XCAFDimTolObjects_GeomToleranceType_Parallelism: return "parallelism";
+        case XCAFDimTolObjects_GeomToleranceType_Perpendicularity: return "perpendicularity";
+        case XCAFDimTolObjects_GeomToleranceType_Position: return "position";
+        case XCAFDimTolObjects_GeomToleranceType_ProfileOfLine: return "profile_of_line";
+        case XCAFDimTolObjects_GeomToleranceType_ProfileOfSurface: return "profile_of_surface";
+        case XCAFDimTolObjects_GeomToleranceType_Straightness: return "straightness";
+        case XCAFDimTolObjects_GeomToleranceType_Symmetry: return "symmetry";
+        case XCAFDimTolObjects_GeomToleranceType_TotalRunout: return "total_runout";
+        default: return "none";
+    }
+}
+
+static const char* xcaf_dim_kind_name(XCAFDimTolObjects_DimensionType t) {
+    switch (t) {
+        case XCAFDimTolObjects_DimensionType_Location_CurvedDistance: return "curved_distance";
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromCenterToOuter:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromCenterToInner:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromOuterToCenter:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromOuterToOuter:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromOuterToInner:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromInnerToCenter:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromInnerToOuter:
+        case XCAFDimTolObjects_DimensionType_Location_LinearDistance_FromInnerToInner:
+            return "linear_distance";
+        case XCAFDimTolObjects_DimensionType_Location_Angular: return "location_angular";
+        case XCAFDimTolObjects_DimensionType_Location_Oriented: return "location_oriented";
+        case XCAFDimTolObjects_DimensionType_Location_WithPath: return "location_with_path";
+        case XCAFDimTolObjects_DimensionType_Size_CurveLength: return "curve_length";
+        case XCAFDimTolObjects_DimensionType_Size_Diameter: return "diameter";
+        case XCAFDimTolObjects_DimensionType_Size_SphericalDiameter: return "spherical_diameter";
+        case XCAFDimTolObjects_DimensionType_Size_Radius: return "radius";
+        case XCAFDimTolObjects_DimensionType_Size_SphericalRadius: return "spherical_radius";
+        case XCAFDimTolObjects_DimensionType_Size_Thickness: return "thickness";
+        case XCAFDimTolObjects_DimensionType_Size_Angular: return "size_angular";
+        case XCAFDimTolObjects_DimensionType_Size_WithPath: return "size_with_path";
+        case XCAFDimTolObjects_DimensionType_CommonLabel: return "common_label";
+        case XCAFDimTolObjects_DimensionType_DimensionPresentation: return "dimension_presentation";
+        default: return "other";
+    }
+}
+
+static char* dup_c_string(const std::string& s) {
+    char* buf = static_cast<char*>(std::malloc(s.size() + 1));
+    if (buf != nullptr) {
+        std::memcpy(buf, s.data(), s.size());
+        buf[s.size()] = '\0';
+    }
+    return buf;
+}
+
+static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
+    OcctScopedLock kernel_lock(g_occt_kernel_mutex, "InspectStepXcafPmi");
+    std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+    silence_occt_stdout();
+    STEPControl_Controller::Init();
+
+    Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+    if (app.IsNull()) {
+        throw std::runtime_error("E_IO|OCCT XCAFApp_Application returned null");
+    }
+    Handle(TDocStd_Document) doc;
+    app->NewDocument("MDTV-XCAF", doc);
+    if (doc.IsNull()) {
+        throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
+    }
+
+    struct DocCloser {
+        Handle(XCAFApp_Application) app;
+        Handle(TDocStd_Document) doc;
+        ~DocCloser() {
+            try {
+                if (!app.IsNull() && !doc.IsNull()) {
+                    app->Close(doc);
+                }
+                doc.Nullify();
+                app.Nullify();
+            } catch (...) {
+            }
+        }
+    } doc_guard{app, doc};
+
+    STEPCAFControl_Reader reader;
+    reader.SetGDTMode(Standard_True);
+    reader.SetPropsMode(Standard_True);
+    reader.SetNameMode(Standard_True);
+    reader.SetColorMode(Standard_True);
+
+    IFSelect_ReturnStatus status = reader.ReadFile(path.c_str());
+    if (status != IFSelect_RetDone) {
+        throw std::runtime_error("E_IO|OCCT STEPCAFControl_Reader ReadFile failed: " + path);
+    }
+    if (!reader.Transfer(doc)) {
+        throw std::runtime_error("E_IO|OCCT STEPCAFControl_Reader Transfer failed: " + path);
+    }
+
+    Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+    Handle(XCAFDoc_DimTolTool) dimtol_tool = XCAFDoc_DocumentTool::DimTolTool(doc->Main());
+    if (shape_tool.IsNull() || dimtol_tool.IsNull()) {
+        throw std::runtime_error("E_IO|OCCT XCAF ShapeTool or DimTolTool is null");
+    }
+
+    TDF_LabelSequence roots;
+    shape_tool->GetFreeShapes(roots);
+    TopTools_IndexedMapOfShape face_map;
+    if (roots.Length() == 1) {
+        TopoDS_Shape root_shape = shape_tool->GetShape(roots.Value(1));
+        if (!root_shape.IsNull()) {
+            TopExp::MapShapes(root_shape, TopAbs_FACE, face_map);
+        }
+    } else if (roots.Length() > 1) {
+        BRep_Builder builder;
+        TopoDS_Compound comp;
+        builder.MakeCompound(comp);
+        for (Standard_Integer i = 1; i <= roots.Length(); ++i) {
+            TopoDS_Shape s = shape_tool->GetShape(roots.Value(i));
+            if (!s.IsNull()) {
+                builder.Add(comp, s);
+            }
+        }
+        TopExp::MapShapes(comp, TopAbs_FACE, face_map);
+    }
+
+    auto collect_face_ids = [&](const TDF_LabelSequence& seq) -> std::vector<uint32_t> {
+        std::vector<uint32_t> ids;
+        std::set<uint32_t> seen;
+        for (Standard_Integer i = 1; i <= seq.Length(); ++i) {
+            TopoDS_Shape sh = shape_tool->GetShape(seq.Value(i));
+            if (sh.IsNull()) {
+                continue;
+            }
+            for (TopExp_Explorer ex(sh, TopAbs_FACE); ex.More(); ex.Next()) {
+                const Standard_Integer idx = face_map.FindIndex(ex.Current());
+                if (idx > 0) {
+                    const uint32_t u = static_cast<uint32_t>(idx);
+                    if (seen.insert(u).second) {
+                        ids.push_back(u);
+                    }
+                }
+            }
+        }
+        return ids;
+    };
+
+    auto write_u32_vec = [](std::ostringstream& os, const std::vector<uint32_t>& v) {
+        os << '[';
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) os << ',';
+            os << v[i];
+        }
+        os << ']';
+    };
+
+    auto finite_or_zero = [](double v) -> double {
+        return std::isfinite(v) ? v : 0.0;
+    };
+
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os << std::setprecision(12);
+    os << "{\"occt_version\":";
+    append_json_escaped(os, OCC_VERSION_COMPLETE);
+    os << ",\"root_count\":" << roots.Length()
+       << ",\"root_face_count\":" << face_map.Extent();
+
+    // Datums
+    TDF_LabelSequence datum_labels;
+    dimtol_tool->GetDatumLabels(datum_labels);
+    os << ",\"datums\":[";
+    bool first_datum = true;
+    for (Standard_Integer i = 1; i <= datum_labels.Length(); ++i) {
+        Handle(XCAFDoc_Datum) da;
+        if (!datum_labels.Value(i).FindAttribute(XCAFDoc_Datum::GetID(), da)) {
+            continue;
+        }
+        Handle(XCAFDimTolObjects_DatumObject) obj = da->GetObject();
+        TDF_LabelSequence f1, f2;
+        XCAFDoc_DimTolTool::GetRefShapeLabel(datum_labels.Value(i), f1, f2);
+        std::vector<uint32_t> fids = collect_face_ids(f1);
+        if (!first_datum) os << ',';
+        first_datum = false;
+        os << "{\"name\":";
+        append_json_escaped(os, obj.IsNull() ? std::string() : xcaf_hstring_to_std(obj->GetName()));
+        os << ",\"semantic_name\":";
+        append_json_escaped(os, obj.IsNull() ? std::string() : xcaf_hstring_to_std(obj->GetSemanticName()));
+        os << ",\"position\":" << (obj.IsNull() ? 0 : static_cast<int>(obj->GetPosition()))
+           << ",\"face_ids\":";
+        write_u32_vec(os, fids);
+        os << '}';
+    }
+    os << ']';
+
+    // Dimensions
+    TDF_LabelSequence dim_labels;
+    dimtol_tool->GetDimensionLabels(dim_labels);
+    os << ",\"dimensions\":[";
+    bool first_dim = true;
+    for (Standard_Integer i = 1; i <= dim_labels.Length(); ++i) {
+        Handle(XCAFDoc_Dimension) dm;
+        if (!dim_labels.Value(i).FindAttribute(XCAFDoc_Dimension::GetID(), dm)) {
+            continue;
+        }
+        Handle(XCAFDimTolObjects_DimensionObject) obj = dm->GetObject();
+        if (obj.IsNull()) {
+            continue;
+        }
+        TDF_LabelSequence f1, f2;
+        XCAFDoc_DimTolTool::GetRefShapeLabel(dim_labels.Value(i), f1, f2);
+        std::vector<uint32_t> fids1 = collect_face_ids(f1);
+        std::vector<uint32_t> fids2 = collect_face_ids(f2);
+        if (!first_dim) os << ',';
+        first_dim = false;
+        os << "{\"kind\":";
+        append_json_escaped(os, xcaf_dim_kind_name(obj->GetType()));
+        os << ",\"value\":" << finite_or_zero(obj->GetValue())
+           << ",\"is_plus_minus\":" << (obj->IsDimWithPlusMinusTolerance() ? "true" : "false")
+           << ",\"lower_tol\":" << finite_or_zero(obj->GetLowerTolValue())
+           << ",\"upper_tol\":" << finite_or_zero(obj->GetUpperTolValue())
+           << ",\"is_range\":" << (obj->IsDimWithRange() ? "true" : "false")
+           << ",\"lower_bound\":" << finite_or_zero(obj->GetLowerBound())
+           << ",\"upper_bound\":" << finite_or_zero(obj->GetUpperBound())
+           << ",\"semantic_name\":";
+        append_json_escaped(os, xcaf_hstring_to_std(obj->GetSemanticName()));
+        os << ",\"face_ids_first\":";
+        write_u32_vec(os, fids1);
+        os << ",\"face_ids_second\":";
+        write_u32_vec(os, fids2);
+        os << '}';
+    }
+    os << ']';
+
+    // Geometric Tolerances
+    TDF_LabelSequence gt_labels;
+    dimtol_tool->GetGeomToleranceLabels(gt_labels);
+    os << ",\"geom_tolerances\":[";
+    bool first_gt = true;
+    for (Standard_Integer i = 1; i <= gt_labels.Length(); ++i) {
+        Handle(XCAFDoc_GeomTolerance) gt;
+        if (!gt_labels.Value(i).FindAttribute(XCAFDoc_GeomTolerance::GetID(), gt)) {
+            continue;
+        }
+        Handle(XCAFDimTolObjects_GeomToleranceObject) obj = gt->GetObject();
+        if (obj.IsNull()) {
+            continue;
+        }
+        TDF_LabelSequence f1, f2;
+        XCAFDoc_DimTolTool::GetRefShapeLabel(gt_labels.Value(i), f1, f2);
+        std::vector<uint32_t> fids = collect_face_ids(f1);
+
+        TDF_LabelSequence dseq;
+        XCAFDoc_DimTolTool::GetDatumWithObjectOfTolerLabels(gt_labels.Value(i), dseq);
+        std::vector<std::pair<int, std::string>> ordered_datums;
+        for (Standard_Integer k = 1; k <= dseq.Length(); ++k) {
+            Handle(XCAFDoc_Datum) da;
+            if (dseq.Value(k).FindAttribute(XCAFDoc_Datum::GetID(), da) && !da->GetObject().IsNull()) {
+                ordered_datums.emplace_back(
+                    static_cast<int>(da->GetObject()->GetPosition()),
+                    xcaf_hstring_to_std(da->GetObject()->GetName()));
+            }
+        }
+        std::stable_sort(
+            ordered_datums.begin(),
+            ordered_datums.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        if (!first_gt) os << ',';
+        first_gt = false;
+        os << "{\"kind\":";
+        append_json_escaped(os, xcaf_geom_tol_kind_name(obj->GetType()));
+        os << ",\"value_mm\":" << finite_or_zero(obj->GetValue())
+           << ",\"is_diametral\":"
+           << (obj->GetTypeOfValue() == XCAFDimTolObjects_GeomToleranceTypeValue_Diameter ? "true" : "false")
+           << ",\"datum_letters\":[";
+        for (size_t k = 0; k < ordered_datums.size(); ++k) {
+            if (k > 0) os << ',';
+            append_json_escaped(os, ordered_datums[k].second);
+        }
+        os << "],\"semantic_name\":";
+        append_json_escaped(os, xcaf_hstring_to_std(obj->GetSemanticName()));
+        os << ",\"face_ids\":";
+        write_u32_vec(os, fids);
+        os << '}';
+    }
+    os << "]}";
+    return os.str();
+}
+
 } // namespace hainbuch
+
+extern "C" {
+
+char* hainbuch_inspect_step_xcaf_pmi_json(const char* path_utf8, char** err_out) {
+    if (err_out != nullptr) {
+        *err_out = nullptr;
+    }
+    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_INVALID_INPUT|STEP path cannot be empty");
+        }
+        return nullptr;
+    }
+    try {
+        std::string json = hainbuch::inspect_step_xcaf_pmi_json_impl(std::string(path_utf8));
+        return hainbuch::dup_c_string(json);
+    } catch (const Standard_Failure& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(
+                std::string("E_IO|OCCT XCAF PMI inspect error: ") + hainbuch::occt_err_msg(ex));
+        }
+        return nullptr;
+    } catch (const std::exception& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(ex.what());
+        }
+        return nullptr;
+    } catch (...) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_IO|Unknown C++ exception in hainbuch_inspect_step_xcaf_pmi_json");
+        }
+        return nullptr;
+    }
+}
+
+void hainbuch_free_c_string(char* ptr) {
+    std::free(ptr);
+}
+
+} // extern "C"

@@ -10,15 +10,18 @@ use hainbuch_core::evidence::{
 };
 use hainbuch_core::fem::{
     build_discrete_tet10_problem, capture_fem_model_binding, capture_fem_model_binding_from_parts,
-    compute_brep_solid_fingerprint_v3, compute_discrete_bc_fingerprint_v3,
-    compute_fem_bc_provenance_fingerprint_v2, compute_fem_geometry_fingerprint_v2,
-    compute_fem_material_fingerprint_v2, compute_fem_tnp_registry_fingerprint_v2,
-    compute_richardson_gci, compute_volume_mesh_fingerprint_v3,
-    export_discrete_tet10_to_calculix_inp, run_adaptive_mesh_convergence, run_fem_analysis,
-    run_fem_analysis_for_document, run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp,
-    solve_discrete_tet10_problem, AdaptiveConvergenceConfig, AdaptiveConvergenceStep, BoundarySide,
-    FemConfig, FemIntegrityCertificate, FemMesherKind, FemSolveSnapshot, FemStatus,
-    GciConvergenceStatus, FEM_INTEGRITY_SCHEMA_VERSION,
+    certify_tet10_jacobian, certify_tet10_mesh, compute_brep_solid_fingerprint_v3,
+    compute_discrete_bc_fingerprint_v3, compute_fem_bc_provenance_fingerprint_v2,
+    compute_fem_geometry_fingerprint_v2, compute_fem_material_fingerprint_v2,
+    compute_fem_tnp_registry_fingerprint_v2, compute_richardson_gci,
+    compute_volume_mesh_fingerprint_v3, export_discrete_tet10_to_calculix_inp,
+    export_discrete_tet10_to_gmsh_msh2, export_tet10_mesh_to_gmsh_msh2, find_gmsh_binary,
+    run_adaptive_mesh_convergence, run_fem_analysis, run_fem_analysis_for_document,
+    run_fem_analysis_on_snapshot, run_fem_analysis_with_tnp, run_modal_analysis_for_document,
+    solve_discrete_tet10_problem, tet10_cubic_bernstein_coeffs, AdaptiveConvergenceConfig,
+    AdaptiveConvergenceStep, BoundarySide, FemConfig, FemIntegrityCertificate, FemMesherKind,
+    FemSolveSnapshot, FemStatus, GciConvergenceStatus, ModalFemConfig, Tet10JacobianCert,
+    FEM_INTEGRITY_SCHEMA_VERSION,
 };
 use hainbuch_core::job::JobContext;
 use hainbuch_core::tnp::{TnpFaceKey, TnpRegistry, TnpRole, TnpSplitLink};
@@ -588,6 +591,7 @@ fn fem_v3_presolve_binding_attach_release_and_three_pillar_separation_fail_close
         discrete_bc_sha256: Some("0".repeat(64)),
         field_payload_sha256: "0".repeat(64),
         provenance_trust: None,
+        tet10_jacobian_cert: None,
         certificate_sha256: "0".repeat(64),
     });
     assert!(!bad_hex.verify_integrity());
@@ -4303,6 +4307,14 @@ fn hainbuch_spannflansch_dn110_original_r1_fillets_tet10_vs_calculix() {
         assert_eq!(audit.inverted_linear_elements, 0);
         assert_eq!(audit.inverted_gauss_elements, 0);
         assert_eq!(audit.inverted_corner_elements, 0);
+        assert_eq!(audit.certified_positive_elements, num_elems);
+        assert_eq!(audit.certified_inverted_elements, 0);
+        assert_eq!(audit.inconclusive_elements, 0);
+        assert!(
+            audit.min_bernstein_lb.is_finite() && audit.min_bernstein_lb > 0.0,
+            "DN110 R1.0 clmax={clmax_mm}: expected strictly positive certified Bernstein LB, got {:?}",
+            audit
+        );
         assert!(
             audit.min_linear_scaled_jacobian > 0.0 && audit.min_quadratic_scaled_jacobian > 0.0,
             "DN110 R1.0 clmax={clmax_mm}: expected strictly positive Jacobians, got {:?}",
@@ -4486,6 +4498,16 @@ fn hainbuch_spannflansch_dn110_original_r1_fillets_tet10_vs_calculix() {
         cert.provenance_trust,
         Some(hainbuch_kernel::MeshProvenanceTrust::AuthoritativeCoupled)
     );
+    let t10_cert = cert
+        .tet10_jacobian_cert
+        .as_ref()
+        .expect("Tet10 solve MUST seal whole-element Bernstein Jacobian certificate");
+    assert!(
+        t10_cert.all_certified_positive(),
+        "Document-bound DN110 R1.0 Tet10 MUST be 100% CertifiedPositive: {t10_cert:?}"
+    );
+    assert_eq!(t10_cert.certified_inverted_elements, 0);
+    assert_eq!(t10_cert.inconclusive_elements, 0);
     let q = doc_fem.quality.as_ref().expect("quality report");
     assert_eq!(q.inverted_elements, 0);
     assert!(q.min_scaled_jacobian > 0.0);
@@ -4883,4 +4905,842 @@ fn cold_external_provenance_exploratory_allowed_but_blocked_from_release_e2e() {
     eprintln!(
         "[Provenance Release Gate E2E] AuthoritativeCoupled => PASS (release_allowed=true) | ColdExternalHeuristic (0.10% curved sub-grid hole) => concept_design=ALLOWED, all 5 release presets + release_fem_policy => BLOCKED ({FEM_COLD_EXTERNAL_PROVENANCE_NOT_RELEASE_GRADE_CODE}) | Forged/Stripped => REJECTED"
     );
+}
+
+#[derive(Debug, Clone)]
+struct LiveGmshDetJacReport {
+    min_j_global: f64,
+    avg_j_global: f64,
+    max_j_global: f64,
+    worst_ratio_global: f64,
+    per_elem_min_over_max_j: Vec<(usize, f64)>,
+    wall_ms: f64,
+}
+
+fn resolve_gmsh_for_lab_test(test_name: &str) -> Option<std::path::PathBuf> {
+    let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
+    match find_gmsh_binary() {
+        Some(p) => Some(p),
+        None if require_gmsh => panic!(
+            "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found! ({test_name} cannot skip independent Gmsh minDetJac verification)"
+        ),
+        None => {
+            eprintln!("[SKIPPED_OPTIONAL_GMSH] {test_name}: gmsh binary not found (set HAINBUCH_REQUIRE_GMSH=1 to require).");
+            None
+        }
+    }
+}
+
+/// Invokes live `gmsh` `Plugin(AnalyseMeshQuality)` with `JacobianDeterminant = 1` (NOT `minSJ`!)
+/// on an exact exported Gmsh MSH 2.2 Tet10 file, returning BOTH Gmsh's global `minJ` (`minDetJac`)
+/// statistics AND per-element `minJ/maxJ` (`$ElementData`) across every single element.
+fn run_live_gmsh_mindetjac_audit(
+    gmsh_bin: &std::path::Path,
+    msh2_txt: &str,
+    stem: &str,
+) -> LiveGmshDetJacReport {
+    use std::process::Command;
+    use std::time::Instant;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hainbuch_gmsh_mindetjac_{}_{}",
+        std::process::id(),
+        stem
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create gmsh mindetjac tmp dir");
+    let msh_path = tmp_dir.join("mesh.msh");
+    let view_path = tmp_dir.join("detjac_view.msh");
+    let geo_path = tmp_dir.join("audit.geo");
+    std::fs::write(&msh_path, msh2_txt.as_bytes()).expect("write MSH2 mesh");
+
+    let msh_str = msh_path.to_string_lossy().replace('\\', "/");
+    let view_str = view_path.to_string_lossy().replace('\\', "/");
+    let geo_src = format!(
+        "Merge \"{msh_str}\";\n\
+         Plugin(AnalyseMeshQuality).ICNMeasure = 0;\n\
+         Plugin(AnalyseMeshQuality).IGEMeasure = 0;\n\
+         Plugin(AnalyseMeshQuality).JacobianDeterminant = 1;\n\
+         Plugin(AnalyseMeshQuality).CreateView = 1;\n\
+         Plugin(AnalyseMeshQuality).Run;\n\
+         Save View[0] \"{view_str}\";\n"
+    );
+    std::fs::write(&geo_path, geo_src.as_bytes()).expect("write gmsh audit geo");
+
+    let t0 = Instant::now();
+    let out = Command::new(gmsh_bin)
+        .arg("-")
+        .arg(&geo_path)
+        .arg("-v")
+        .arg("5")
+        .output()
+        .expect("invoke live gmsh AnalyseMeshQuality");
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "live gmsh AnalyseMeshQuality failed (status={:?}):\n{combined}",
+        out.status
+    );
+
+    let parse_triple_after_eq = |prefix: &str| -> Option<(f64, f64, f64)> {
+        for line in combined.lines() {
+            if let Some(pos) = line.find(prefix) {
+                let rest = &line[pos + prefix.len()..];
+                let eq_rest = rest.split('=').nth(1)?;
+                let before_paren = eq_rest.split('(').next()?.trim();
+                let vals: Vec<f64> = before_paren
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .collect();
+                if vals.len() >= 3 {
+                    return Some((vals[0], vals[1], vals[2]));
+                }
+            }
+        }
+        None
+    };
+
+    let (min_j_global, avg_j_global, max_j_global) = parse_triple_after_eq("minJ ")
+        .unwrap_or_else(|| panic!("Failed to parse Gmsh minJ line from output:\n{combined}"));
+    let (worst_ratio_global, _, _) = parse_triple_after_eq("minJ/maxJ")
+        .unwrap_or_else(|| panic!("Failed to parse Gmsh minJ/maxJ line from output:\n{combined}"));
+
+    let view_txt = std::fs::read_to_string(&view_path).expect("read Gmsh View[0] .msh");
+    let mut per_elem: Vec<(usize, f64)> = Vec::new();
+    let mut in_elem_data = false;
+    let mut header_phase = 0usize;
+    let mut skip_lines = 0usize;
+    for line in view_txt.lines() {
+        let t = line.trim();
+        if t == "$ElementData" {
+            in_elem_data = true;
+            header_phase = 1; // expect num_string_tags next
+            continue;
+        }
+        if t == "$EndElementData" {
+            break;
+        }
+        if !in_elem_data {
+            continue;
+        }
+        if skip_lines > 0 {
+            skip_lines -= 1;
+            continue;
+        }
+        match header_phase {
+            1 => {
+                // num string tags
+                skip_lines = t.parse::<usize>().expect("ElementData string tag count");
+                header_phase = 2;
+            }
+            2 => {
+                // num real tags
+                skip_lines = t.parse::<usize>().expect("ElementData real tag count");
+                header_phase = 3;
+            }
+            3 => {
+                // num integer tags (time step, num components, num entities, ...)
+                skip_lines = t.parse::<usize>().expect("ElementData int tag count");
+                header_phase = 4;
+            }
+            4 => {
+                let mut parts = t.split_whitespace();
+                if let (Some(eid_s), Some(val_s)) = (parts.next(), parts.next()) {
+                    if let (Ok(eid), Ok(val)) = (eid_s.parse::<usize>(), val_s.parse::<f64>()) {
+                        per_elem.push((eid, val));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    LiveGmshDetJacReport {
+        min_j_global,
+        avg_j_global,
+        max_j_global,
+        worst_ratio_global,
+        per_elem_min_over_max_j: per_elem,
+        wall_ms,
+    }
+}
+
+#[test]
+fn tet10_cubic_bernstein_certifier_counterexample_inconclusive_and_release_gate_fail_closed() {
+    // 1. Exact synthetic counterexample F(r,s,t) = (0.5 r^2 - 0.65 r, (r - 0.85) s, t)
+    //    Analytical det(DF) = (r - 0.65)(r - 0.85):
+    //    - Linear det = +0.1275, corner dets = {0.5525, 0.0525, 0.5525, 0.5525},
+    //      4-GP min det = +0.0170898034 > 0 -> Baseline c216464 SILENTLY ACCEPTED!
+    //    - Interior (r=0.75, s=0.075, t=0.075) has exact det = -0.01 < 0!
+    let ce_pts: [[f64; 3]; 10] = [
+        [0.0, 0.0, 0.0],
+        [-0.15, 0.0, 0.0],
+        [0.0, -0.85, 0.0],
+        [0.0, 0.0, 1.0],
+        [-0.2, 0.0, 0.0],
+        [-0.2, -0.175, 0.0],
+        [0.0, -0.425, 0.0],
+        [0.0, 0.0, 0.5],
+        [0.0, -0.425, 0.5],
+        [-0.2, 0.0, 0.5],
+    ];
+    let ce_tets = [[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9]];
+    let (b_ce, eps_ce) = tet10_cubic_bernstein_coeffs(&ce_pts);
+    let min_b0_ce = b_ce.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        min_b0_ce < -0.11 && eps_ce > 0.0,
+        "Depth-0 cubic Bernstein bound must immediately flag counterexample as potentially negative: min_b0={min_b0_ce}"
+    );
+    let ce_cert = certify_tet10_jacobian(&ce_pts);
+    match ce_cert {
+        Tet10JacobianCert::CertifiedInverted {
+            witness_rst,
+            det_at_witness,
+            subdivisions,
+        } => {
+            let l0 = 1.0 - witness_rst[0] - witness_rst[1] - witness_rst[2];
+            assert!(
+                l0 > 0.0 && witness_rst[0] > 0.0 && witness_rst[1] > 0.0 && witness_rst[2] > 0.0,
+                "Expected interior witness in T_hat, got {witness_rst:?}"
+            );
+            assert!(
+                (witness_rst[0] - 0.75).abs() < 0.05 && det_at_witness <= -0.01 + 1e-12,
+                "Expected witness near r=0.75 with det <= -0.01, got {witness_rst:?}, det={det_at_witness}"
+            );
+            assert!(subdivisions >= 1);
+        }
+        other => panic!("Expected CertifiedInverted on synthetic counterexample, got {other:?}"),
+    }
+    let ce_mesh_cert = certify_tet10_mesh(&ce_pts, &ce_tets);
+    assert!(!ce_mesh_cert.all_certified_positive());
+    assert_eq!(ce_mesh_cert.certified_positive_elements, 0);
+    assert_eq!(ce_mesh_cert.certified_inverted_elements, 1);
+    assert_eq!(ce_mesh_cert.inconclusive_elements, 0);
+
+    // Cross-verify synthetic counterexample against independent live Gmsh Plugin(AnalyseMeshQuality)!
+    let gmsh_bin = resolve_gmsh_for_lab_test(
+        "tet10_cubic_bernstein_certifier_counterexample_inconclusive_and_release_gate_fail_closed",
+    );
+    if let Some(ref gmsh) = gmsh_bin {
+        let ce_msh = export_tet10_mesh_to_gmsh_msh2(&ce_pts, &ce_tets).expect("export ce MSH2");
+        let gmsh_ce = run_live_gmsh_mindetjac_audit(gmsh, &ce_msh, "counterex");
+        assert_eq!(gmsh_ce.per_elem_min_over_max_j.len(), 1);
+        assert!(
+            (gmsh_ce.min_j_global - (-0.01)).abs() < 1e-3,
+            "Live Gmsh minDetJac on counterexample must be -0.01, got {}",
+            gmsh_ce.min_j_global
+        );
+        assert!(
+            gmsh_ce.per_elem_min_over_max_j[0].1 < -0.018,
+            "Live Gmsh minJ/maxJ on counterexample must be negative (~-0.0181), got {:?}",
+            gmsh_ce.per_elem_min_over_max_j[0]
+        );
+        eprintln!(
+            "[Counterexample vs Live Gmsh] Candidate={ce_cert:?} | Gmsh minJ={:.6} minJ/maxJ={:.6} ({:.2} ms)",
+            gmsh_ce.min_j_global, gmsh_ce.per_elem_min_over_max_j[0].1, gmsh_ce.wall_ms
+        );
+    }
+
+    // 2. Near-singular element (det_min = 1e-12 at non-dyadic r = 0.7 AND affine det = 1e-15) ->
+    //    MUST return Inconclusive and FAIL CLOSED everywhere!
+    let node_rst: [(f64, f64, f64); 10] = [
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (0.5, 0.0, 0.0),
+        (0.5, 0.5, 0.0),
+        (0.0, 0.5, 0.0),
+        (0.0, 0.0, 0.5),
+        (0.0, 0.5, 0.5),
+        (0.5, 0.0, 0.5),
+    ];
+    let mut ns_curv_pts = [[0.0_f64; 3]; 10];
+    for (i, &(r, s, t)) in node_rst.iter().enumerate() {
+        ns_curv_pts[i] = [
+            0.5 * r * r - 0.7 * r - 1e-6 * s,
+            (r - 0.7) * s + 1e-6 * r,
+            t,
+        ];
+    }
+    let ns_cert = certify_tet10_jacobian(&ns_curv_pts);
+    assert!(
+        ns_cert.is_inconclusive(),
+        "Near-singular curved element (det_min=1e-12 at r=0.7) MUST return Inconclusive, got {ns_cert:?}"
+    );
+    let ns_mesh = certify_tet10_mesh(&ns_curv_pts, &ce_tets);
+    assert!(!ns_mesh.all_certified_positive());
+    assert_eq!(ns_mesh.inconclusive_elements, 1);
+
+    // 3. E2E fail-closed gating across solve_discrete_tet10_problem, FemIntegrityCertificate,
+    //    EngineeringEvidenceGraph::attach_fem_evidence, evaluate_release, AND Modal Tet10!
+    if gmsh_bin.is_some() {
+        let doc = build_bench19_doc();
+        let build = doc.rebuild(0.25);
+        let solid = build.solid.as_ref().expect("bench19 solid");
+        let ctx = JobContext::new();
+        let cfg = FemConfig {
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet10Gmsh,
+            grid_resolution: 8,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [1_000.0, 0.0, 0.0],
+            ..FemConfig::default()
+        };
+
+        // 3a. Mutating a valid DiscreteTet10Problem to inject CertifiedInverted OR Inconclusive
+        //     element MUST fail closed inside solve_discrete_tet10_problem!
+        let base_prob = build_discrete_tet10_problem(
+            solid,
+            &build.mesh,
+            &build.mass_props,
+            &cfg,
+            Some(&build.tnp_registry),
+            Some(22.0),
+            &ctx,
+        )
+        .expect("build base bench19 Tet10 problem");
+        assert!(base_prob.certify_jacobians().all_certified_positive());
+
+        let mut prob_with_ce = base_prob.clone();
+        let base_n = prob_with_ce.node_coords.len();
+        prob_with_ce.node_coords.extend_from_slice(&ce_pts);
+        prob_with_ce
+            .fixed_dof
+            .extend(std::iter::repeat_n(false, 30));
+        prob_with_ce.rhs.extend(std::iter::repeat_n(0.0, 30));
+        prob_with_ce.tets.push([
+            base_n,
+            base_n + 1,
+            base_n + 2,
+            base_n + 3,
+            base_n + 4,
+            base_n + 5,
+            base_n + 6,
+            base_n + 7,
+            base_n + 8,
+            base_n + 9,
+        ]);
+        let err_ce = solve_discrete_tet10_problem(&prob_with_ce, &build.mesh, &ctx).expect_err(
+            "DiscreteTet10Problem containing synthetic counterexample MUST fail closed",
+        );
+        assert!(
+            err_ce.contains("TET10_JACOBIAN_CERT_FAILED")
+                && err_ce.contains("certified_inverted=1"),
+            "Expected explicit TET10_JACOBIAN_CERT_FAILED with certified_inverted=1, got: {err_ce}"
+        );
+
+        let mut prob_with_inc = base_prob.clone();
+        prob_with_inc.node_coords.extend_from_slice(&ns_curv_pts);
+        prob_with_inc
+            .fixed_dof
+            .extend(std::iter::repeat_n(false, 30));
+        prob_with_inc.rhs.extend(std::iter::repeat_n(0.0, 30));
+        prob_with_inc.tets.push([
+            base_n,
+            base_n + 1,
+            base_n + 2,
+            base_n + 3,
+            base_n + 4,
+            base_n + 5,
+            base_n + 6,
+            base_n + 7,
+            base_n + 8,
+            base_n + 9,
+        ]);
+        let err_inc = solve_discrete_tet10_problem(&prob_with_inc, &build.mesh, &ctx)
+            .expect_err("DiscreteTet10Problem containing Inconclusive Tet10 MUST fail closed");
+        assert!(
+            err_inc.contains("TET10_JACOBIAN_CERT_FAILED") && err_inc.contains("inconclusive=1"),
+            "Expected explicit TET10_JACOBIAN_CERT_FAILED with inconclusive=1, got: {err_inc}"
+        );
+
+        // 3b. Genuine document-bound Tet10 solve seals Tet10MeshCertificationSummary into
+        //     FemIntegrityCertificate, passing attach & release; tampering inverted, inconclusive,
+        //     or stripping tet10_jacobian_cert MUST fail closed in integrity, attach, and release!
+        let valid_fem = run_fem_analysis_for_document(&doc, &build, &cfg, &ctx)
+            .expect("document-bound Tet10 solve");
+        assert_eq!(valid_fem.status, FemStatus::Valid);
+        assert!(valid_fem.verify_integrity());
+        let cert = valid_fem.integrity.as_ref().expect("v3 cert");
+        let t10 = cert
+            .tet10_jacobian_cert
+            .as_ref()
+            .expect("sealed tet10_jacobian_cert");
+        assert!(t10.all_certified_positive());
+        assert_eq!(t10.total_elements, valid_fem.num_elements);
+
+        let sc = EngineeringScenario::default();
+        let mut graph = EngineeringEvidenceGraph::build(&doc, &build, &sc);
+        graph
+            .attach_fem_evidence(&doc, &build, &valid_fem, &cfg, 1.0)
+            .expect("attach certified Tet10 FEM");
+        let mut pol = ValidationPolicy::concept_design();
+        pol.require_verified_fem = true;
+        pol.forbid_voxel_fem_fallback = true;
+        assert!(
+            graph.evaluate_release(&pol).release_allowed,
+            "Certified Tet10 FEM must pass release gate"
+        );
+
+        // Tamper 1: certified_inverted_elements = 1
+        let mut inv_fem = valid_fem.clone();
+        if let Some(ref mut c) = inv_fem.integrity {
+            if let Some(ref mut t) = c.tet10_jacobian_cert {
+                t.certified_inverted_elements = 1;
+                t.certified_positive_elements = t.certified_positive_elements.saturating_sub(1);
+            }
+        }
+        assert!(!inv_fem.verify_integrity());
+        assert!(graph
+            .attach_fem_evidence(&doc, &build, &inv_fem, &cfg, 1.0)
+            .is_err());
+        let mut g_inv = graph.clone();
+        g_inv.artifacts.structural_fem.as_mut().unwrap().result = inv_fem;
+        g_inv.recompute_certificate();
+        assert!(!g_inv.evaluate_release(&pol).release_allowed);
+
+        // Tamper 2: inconclusive_elements = 1
+        let mut inc_fem = valid_fem.clone();
+        if let Some(ref mut c) = inc_fem.integrity {
+            if let Some(ref mut t) = c.tet10_jacobian_cert {
+                t.inconclusive_elements = 1;
+                t.certified_positive_elements = t.certified_positive_elements.saturating_sub(1);
+            }
+        }
+        assert!(!inc_fem.verify_integrity());
+        assert!(graph
+            .attach_fem_evidence(&doc, &build, &inc_fem, &cfg, 1.0)
+            .is_err());
+        let mut g_inc = graph.clone();
+        g_inc.artifacts.structural_fem.as_mut().unwrap().result = inc_fem;
+        g_inc.recompute_certificate();
+        assert!(!g_inc.evaluate_release(&pol).release_allowed);
+
+        // Tamper 3: strip tet10_jacobian_cert = None on valid Conformal Tet10 result
+        let mut stripped_fem = valid_fem.clone();
+        if let Some(ref mut c) = stripped_fem.integrity {
+            c.tet10_jacobian_cert = None;
+        }
+        let rep_stripped = stripped_fem.verify_integrity_detailed();
+        assert!(!rep_stripped.valid);
+        assert!(rep_stripped
+            .errors
+            .iter()
+            .any(|e| e.contains("TET10_JACOBIAN_CERT_MISSING")));
+        let mut g_strip = graph.clone();
+        g_strip.artifacts.structural_fem.as_mut().unwrap().result = stripped_fem;
+        g_strip.recompute_certificate();
+        assert!(!g_strip.evaluate_release(&pol).release_allowed);
+
+        // 3c. Modal Tet10 assembly works cleanly with whole-element Bernstein certification gate!
+        let modal_cfg = ModalFemConfig::from_fem_config(cfg.clone(), 2);
+        let modal = run_modal_analysis_for_document(&doc, &build, &modal_cfg, &ctx)
+            .expect("document-bound Tet10 modal solve");
+        assert_eq!(modal.status, FemStatus::Valid);
+        assert!(!modal.modes.is_empty() && modal.modes[0].frequency_hz > 100.0);
+    }
+}
+
+#[test]
+fn hainbuch_spannflansch_dn110_r1_tet10_certified_vs_independent_gmsh_mindetjac() {
+    use std::time::Instant;
+
+    let Some(gmsh_bin) = resolve_gmsh_for_lab_test(
+        "hainbuch_spannflansch_dn110_r1_tet10_certified_vs_independent_gmsh_mindetjac",
+    ) else {
+        return;
+    };
+
+    // Exact ORIGINAL un-defeatured Hainbuch_Spannflansch_DN110 WITH Verrundung1 (R1.0 mm) intact!
+    let doc_r1 = PartDocument::sample_hainbuch_flange();
+    let out_r1 = doc_r1.rebuild(0.25);
+    assert!(out_r1.solid.is_some() && !out_r1.geometry_stale);
+    assert_eq!(out_r1.mass_props.num_faces, 54);
+    let solid_r1 = out_r1.solid.as_ref().expect("DN110 R1.0 solid");
+
+    let ctx = JobContext::new();
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [4_000.0, -6_000.0, 2_000.0],
+        ..FemConfig::default()
+    };
+
+    for &clmax_mm in &[16.0_f64, 20.0_f64] {
+        let problem = build_discrete_tet10_problem(
+            solid_r1,
+            &out_r1.mesh,
+            &out_r1.mass_props,
+            &cfg,
+            Some(&out_r1.tnp_registry),
+            Some(clmax_mm),
+            &ctx,
+        )
+        .unwrap_or_else(|e| panic!("DN110 R1.0 Tet10 build failed at clmax={clmax_mm}: {e}"));
+        let num_elems = problem.tets.len();
+        let num_nodes = problem.node_coords.len();
+
+        // 1. Measure our pure cubic Bernstein whole-mesh certification runtime & full audit
+        let t_cert = Instant::now();
+        let cert_sum = problem.certify_jacobians();
+        let cert_ms = t_cert.elapsed().as_secs_f64() * 1000.0;
+        let cert_us_per_elem = cert_ms * 1000.0 / (num_elems as f64);
+
+        let audit = problem.audit_jacobians();
+        assert_eq!(cert_sum.total_elements, num_elems);
+        assert_eq!(cert_sum.certified_positive_elements, num_elems);
+        assert_eq!(cert_sum.certified_inverted_elements, 0);
+        assert_eq!(cert_sum.inconclusive_elements, 0);
+        assert!(cert_sum.all_certified_positive());
+        assert_eq!(audit.total_invalid_elements, 0);
+
+        // 2. Export the EXACT same post-repair nodes & connectivity to Gmsh MSH 2.2 and invoke
+        //    independent live Gmsh `Plugin(AnalyseMeshQuality)` with `JacobianDeterminant = 1`!
+        let msh2_txt =
+            export_discrete_tet10_to_gmsh_msh2(&problem).expect("export DN110 R1.0 MSH2");
+        let gmsh_rep = run_live_gmsh_mindetjac_audit(
+            &gmsh_bin,
+            &msh2_txt,
+            &format!("dn110_r1_clmax_{}", clmax_mm as u32),
+        );
+        assert_eq!(
+            gmsh_rep.per_elem_min_over_max_j.len(),
+            num_elems,
+            "Gmsh AnalyseMeshQuality must report minJ/maxJ for EVERY single Tet10 element"
+        );
+
+        let mut gmsh_inverted_count = 0usize;
+        let mut gmsh_tight_lt_0_1 = 0usize;
+        let mut gmsh_min_ratio = f64::INFINITY;
+        let mut gmsh_worst_elem_idx = 0usize;
+        for &(eid_1based, ratio) in &gmsh_rep.per_elem_min_over_max_j {
+            if ratio <= 0.0 {
+                gmsh_inverted_count += 1;
+            }
+            if ratio < 0.1 {
+                gmsh_tight_lt_0_1 += 1;
+            }
+            if ratio < gmsh_min_ratio {
+                gmsh_min_ratio = ratio;
+                gmsh_worst_elem_idx = eid_1based.saturating_sub(1);
+            }
+        }
+
+        // Check per-element lower-bound / ratio consistency on the worst element identified by Gmsh!
+        let mut worst_pts = [[0.0_f64; 3]; 10];
+        for a in 0..10 {
+            worst_pts[a] = problem.node_coords[problem.tets[gmsh_worst_elem_idx][a]];
+        }
+        let worst_cert = certify_tet10_jacobian(&worst_pts);
+        let (worst_b, _) = tet10_cubic_bernstein_coeffs(&worst_pts);
+        let worst_b_max = worst_b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let worst_lb = match worst_cert {
+            Tet10JacobianCert::CertifiedPositive {
+                min_bernstein_lb, ..
+            } => min_bernstein_lb,
+            other => panic!("Worst Gmsh element must be CertifiedPositive, got {other:?}"),
+        };
+        let our_worst_ratio_lb = worst_lb / worst_b_max.max(1e-300);
+
+        eprintln!(
+            "\n=== EXACT POST-REPAIR DN110 R1.0 (clmax={clmax_mm:.1} mm): CUBIC BERNSTEIN CERT vs LIVE GMSH minDetJac ==="
+        );
+        eprintln!(
+            "Mesh: {num_elems} Tet10 elems | {num_nodes} nodes ({} DOFs) | warnings={:?}",
+            num_nodes * 3,
+            problem.warnings
+        );
+        eprintln!(
+            "Hainbuch Bernstein Cert: pos={}/{} inv={} inconcl={} | fast_affine={} ({:.1}%) | subdivided={} (max_subdiv={}) | min_bernstein_lb={:.6e} | min_sample_det={:.6e} | runtime={cert_ms:.3} ms ({cert_us_per_elem:.3} us/elem)",
+            cert_sum.certified_positive_elements,
+            cert_sum.total_elements,
+            cert_sum.certified_inverted_elements,
+            cert_sum.inconclusive_elements,
+            cert_sum.fast_affine_elements,
+            cert_sum.fast_affine_elements as f64 / num_elems as f64 * 100.0,
+            cert_sum.subdivided_elements,
+            cert_sum.max_subdivisions,
+            cert_sum.min_bernstein_lb,
+            cert_sum.min_sample_det,
+        );
+        eprintln!(
+            "Independent Live Gmsh (Plugin AnalyseMeshQuality JacobianDeterminant=1): minJ={:.6e} avgJ={:.6e} maxJ={:.6e} | worst minJ/maxJ={:.6} (elem #{gmsh_worst_elem_idx}, our_lb/max_b={our_worst_ratio_lb:.6}, our_elem_cert={worst_cert:?}) | gmsh_inv={gmsh_inverted_count} | tight(minJ/maxJ<0.1)={gmsh_tight_lt_0_1} | gmsh_wall={:.2} ms",
+            gmsh_rep.min_j_global,
+            gmsh_rep.avg_j_global,
+            gmsh_rep.max_j_global,
+            gmsh_min_ratio,
+            gmsh_rep.wall_ms,
+        );
+
+        // Both our whole-element cubic Bernstein certifier AND independent live Gmsh minDetJac
+        // must agree on 0 inverted elements and strictly positive minDetJac sandwich inequality!
+        assert_eq!(
+            gmsh_inverted_count, 0,
+            "Independent live Gmsh found {gmsh_inverted_count} elements with minJ/maxJ <= 0 on DN110 R1.0 clmax={clmax_mm}!"
+        );
+        assert!(
+            gmsh_rep.min_j_global > 0.0,
+            "Independent live Gmsh minJ must be strictly positive on DN110 R1.0 clmax={clmax_mm}, got {}",
+            gmsh_rep.min_j_global
+        );
+        // Mathematically guaranteed lower bound (allowing 2% slack solely for Gmsh stdout %8.3g 3-sig-fig rounding!)
+        assert!(
+            cert_sum.min_bernstein_lb <= gmsh_rep.min_j_global * 1.02,
+            "Certified Bernstein lower bound ({:.6e}) must NOT exceed independent Gmsh minJ ({:.6e})",
+            cert_sum.min_bernstein_lb,
+            gmsh_rep.min_j_global
+        );
+        assert!(
+            gmsh_rep.min_j_global <= cert_sum.min_sample_det * 1.02,
+            "Independent Gmsh minJ ({:.6e}) must NOT exceed our min evaluated sample det ({:.6e})",
+            gmsh_rep.min_j_global,
+            cert_sum.min_sample_det
+        );
+        assert!(
+            (gmsh_rep.worst_ratio_global - gmsh_min_ratio).abs() < 1e-3,
+            "Gmsh stdout worst minJ/maxJ ({}) must agree with View[0] per-element minimum ({})",
+            gmsh_rep.worst_ratio_global,
+            gmsh_min_ratio
+        );
+        assert!(
+            our_worst_ratio_lb <= gmsh_min_ratio + 1e-6,
+            "Our Bernstein ratio LB ({our_worst_ratio_lb:.6}) must be <= Gmsh exact minJ/maxJ ({gmsh_min_ratio:.6}) on worst element #{gmsh_worst_elem_idx}"
+        );
+    }
+}
+
+#[test]
+fn hainbuch_spannflansch_dn110_r1_tet10_gt_100k_dofs_same_mesh_vs_calculix() {
+    use std::time::Instant;
+
+    let Some(_gmsh_bin) = resolve_gmsh_for_lab_test(
+        "hainbuch_spannflansch_dn110_r1_tet10_gt_100k_dofs_same_mesh_vs_calculix",
+    ) else {
+        return;
+    };
+    let ccx_bin = resolve_ccx_for_lab_test(
+        "hainbuch_spannflansch_dn110_r1_tet10_gt_100k_dofs_same_mesh_vs_calculix",
+    );
+
+    // Real > 100k DOF Tet10 benchmark on ORIGINAL un-defeatured Hainbuch_Spannflansch_DN110 (R1.0 intact, 54 faces)
+    let doc_r1 = PartDocument::sample_hainbuch_flange();
+    let out_r1 = doc_r1.rebuild(0.25);
+    assert!(out_r1.solid.is_some() && !out_r1.geometry_stale);
+    assert_eq!(out_r1.mass_props.num_faces, 54);
+    let solid_r1 = out_r1.solid.as_ref().expect("DN110 R1.0 solid");
+
+    let ctx = JobContext::new();
+    let applied_force_n = [4_000.0_f64, -6_000.0_f64, 2_000.0_f64];
+    let applied_norm =
+        (applied_force_n[0].powi(2) + applied_force_n[1].powi(2) + applied_force_n[2].powi(2))
+            .sqrt();
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: applied_force_n,
+        ..FemConfig::default()
+    };
+
+    let clmax_mm = 13.5_f64;
+    let t_total = Instant::now();
+    let rss_before_kib = current_process_rss_kib();
+    let problem = build_discrete_tet10_problem(
+        solid_r1,
+        &out_r1.mesh,
+        &out_r1.mass_props,
+        &cfg,
+        Some(&out_r1.tnp_registry),
+        Some(clmax_mm),
+        &ctx,
+    )
+    .unwrap_or_else(|e| panic!("DN110 R1.0 >100k DOF build failed at clmax={clmax_mm}: {e}"));
+
+    let num_elems = problem.tets.len();
+    let num_nodes = problem.node_coords.len();
+    let num_dofs = num_nodes * 3;
+    assert!(
+        num_dofs > 100_000,
+        "Expected > 100,000 DOFs on DN110 R1.0 at clmax={clmax_mm}, got {num_dofs} DOFs ({num_elems} elems, {num_nodes} nodes)"
+    );
+
+    let t_cert = Instant::now();
+    let cert_sum = problem.certify_jacobians();
+    let cert_ms = t_cert.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        cert_sum.all_certified_positive(),
+        ">100k DOF DN110 R1.0 Tet10 mesh MUST be 100% CertifiedPositive: {cert_sum:?}"
+    );
+    assert_eq!(cert_sum.certified_inverted_elements, 0);
+    assert_eq!(cert_sum.inconclusive_elements, 0);
+
+    let rss_pre_solve_kib = current_process_rss_kib();
+    let t_hb_wall = Instant::now();
+    let hb_sol = solve_discrete_tet10_problem(&problem, &out_r1.mesh, &ctx)
+        .unwrap_or_else(|e| panic!("DN110 R1.0 >100k DOF solve failed: {e}"));
+    let hb_wall_ms = t_hb_wall.elapsed().as_secs_f64() * 1000.0;
+    let rss_post_solve_kib = current_process_rss_kib();
+
+    assert_eq!(hb_sol.result.status, FemStatus::Valid);
+    assert!(hb_sol.result.converged);
+    assert!(
+        hb_sol.solver_stats.relative_residual.is_finite()
+            && hb_sol.solver_stats.relative_residual <= 1e-10,
+        ">100k DOF linear residual exceeded 1e-10: {:.3e}",
+        hb_sol.solver_stats.relative_residual
+    );
+    assert!(
+        hb_sol.result.equilibrium_error_rel < 1e-4
+            && hb_sol.result.moment_equilibrium_error_rel < 1e-4,
+        ">100k DOF 6-DOF equilibrium failed: force={:.3e}, moment={:.3e}",
+        hb_sol.result.equilibrium_error_rel,
+        hb_sol.result.moment_equilibrium_error_rel
+    );
+
+    let hb_energy_mj = 0.5
+        * (0..num_nodes)
+            .map(|nid| {
+                let u = hb_sol.nodal_displacements_mm[nid];
+                problem.rhs[3 * nid] * u[0]
+                    + problem.rhs[3 * nid + 1] * u[1]
+                    + problem.rhs[3 * nid + 2] * u[2]
+            })
+            .sum::<f64>()
+            .abs();
+
+    let rss_delta_mib = match (rss_pre_solve_kib, rss_post_solve_kib) {
+        (Some(a), Some(b)) => Some((b as f64 - a as f64) / 1024.0),
+        _ => None,
+    };
+    let rss_total_mib = rss_post_solve_kib.map(|k| k as f64 / 1024.0);
+    let rss_before_mib = rss_before_kib.map(|k| k as f64 / 1024.0);
+
+    eprintln!(
+        "\n=== >100k DOF TET10 SAME-MESH BENCHMARK: ORIGINAL DN110 R1.0 (clmax={clmax_mm:.1} mm) ==="
+    );
+    eprintln!(
+        "Mesh: {num_elems} Tet10 elems | {num_nodes} nodes | {num_dofs} DOFs | Gmsh={:.2} ms | BernsteinCert={cert_ms:.3} ms ({:.3} us/elem, min_lb={:.6e}, subdiv={})",
+        problem.meshing_ms,
+        cert_ms * 1000.0 / (num_elems as f64),
+        cert_sum.min_bernstein_lb,
+        cert_sum.subdivided_elements,
+    );
+    eprintln!(
+        "Hainbuch: solver={} (iters={}, lin_res={:.2e}) | solve={:.2} ms (wall={hb_wall_ms:.2} ms, asm={:.2}/lin={:.2}/post={:.2}) | fac_mem={:.2} MiB | RSS before={:?} MiB post={:?} MiB delta={:?} MiB | max||u||={:.6} mm | max_vm={:.2} MPa | U={hb_energy_mj:.6} mJ | ForceEq={:.2e} | MomentEq={:.2e}",
+        hb_sol.solver_stats.solver_name,
+        hb_sol.solver_stats.iterations,
+        hb_sol.solver_stats.relative_residual,
+        hb_sol.result.solve_ms,
+        hb_sol.solver_stats.assembly_ms,
+        hb_sol.solver_stats.linear_solve_ms,
+        hb_sol.solver_stats.post_ms,
+        hb_sol.solver_stats.factor_memory_bytes as f64 / (1024.0 * 1024.0),
+        rss_before_mib,
+        rss_total_mib,
+        rss_delta_mib,
+        hb_sol.result.max_displacement_mm,
+        hb_sol.result.max_von_mises_mpa,
+        hb_sol.result.equilibrium_error_rel,
+        hb_sol.result.moment_equilibrium_error_rel,
+    );
+
+    if ccx_bin.is_some() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hainbuch_dn110_r1_gt100k_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create >100k ccx temp dir");
+        let inp_src =
+            export_discrete_tet10_to_calculix_inp(&problem).expect("export >100k C3D10 .inp");
+        let inp_path = tmp_dir.join("dn110_r1_100k.inp");
+        std::fs::write(&inp_path, inp_src.as_bytes()).expect("write >100k .inp");
+
+        let t_ccx = Instant::now();
+        let ccx = hainbuch_core::tolerance_scan::run_calculix_solver(&inp_path, 240)
+            .expect("run live ccx on >100k DOF DN110 R1.0");
+        let ccx_wall_ms = t_ccx.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            ccx.converged && ccx.exit_code == 0,
+            "ccx failed on >100k DOF DN110 R1.0: exit={}, tail={}",
+            ccx.exit_code,
+            ccx.stdout_tail
+        );
+        let frd_txt =
+            std::fs::read_to_string(inp_path.with_extension("frd")).expect("read >100k .frd");
+        let dat_txt =
+            std::fs::read_to_string(inp_path.with_extension("dat")).expect("read >100k .dat");
+        let disp_map =
+            hainbuch_core::tolerance_scan::parse_calculix_frd_nodal_displacements(&frd_txt);
+        let rf_ccx =
+            hainbuch_core::tolerance_scan::parse_calculix_dat_total_reaction_force(&dat_txt)
+                .expect("ccx >100k RF");
+        let ccx_int_ms =
+            hainbuch_core::tolerance_scan::parse_calculix_stdout_total_time_s(&ccx.stdout_tail)
+                .map(|s| s * 1000.0)
+                .unwrap_or(ccx_wall_ms);
+
+        assert_eq!(disp_map.len(), num_nodes);
+        let mut ccx_max_u = 0.0_f64;
+        let mut max_nodal_diff_mm = 0.0_f64;
+        let mut ccx_energy_sum = 0.0_f64;
+        for nid in 0..num_nodes {
+            let u_ccx = disp_map
+                .get(&(nid + 1))
+                .copied()
+                .expect("missing node in >100k .frd");
+            let d = (u_ccx[0].powi(2) + u_ccx[1].powi(2) + u_ccx[2].powi(2)).sqrt();
+            if d > ccx_max_u {
+                ccx_max_u = d;
+            }
+            let u_hb = hb_sol.nodal_displacements_mm[nid];
+            let diff = ((u_hb[0] - u_ccx[0]).powi(2)
+                + (u_hb[1] - u_ccx[1]).powi(2)
+                + (u_hb[2] - u_ccx[2]).powi(2))
+            .sqrt();
+            if diff > max_nodal_diff_mm {
+                max_nodal_diff_mm = diff;
+            }
+            ccx_energy_sum += problem.rhs[3 * nid] * u_ccx[0]
+                + problem.rhs[3 * nid + 1] * u_ccx[1]
+                + problem.rhs[3 * nid + 2] * u_ccx[2];
+        }
+        let ccx_energy_mj = 0.5 * ccx_energy_sum.abs();
+        let ccx_force_eq = ((rf_ccx[0] + applied_force_n[0]).powi(2)
+            + (rf_ccx[1] + applied_force_n[1]).powi(2)
+            + (rf_ccx[2] + applied_force_n[2]).powi(2))
+        .sqrt()
+            / applied_norm;
+        let du_pct = (hb_sol.result.max_displacement_mm - ccx_max_u) / ccx_max_u * 100.0;
+        let denergy_pct = (hb_energy_mj - ccx_energy_mj) / ccx_energy_mj * 100.0;
+        let max_nodal_diff_pct = max_nodal_diff_mm / ccx_max_u.max(1e-12) * 100.0;
+
+        eprintln!(
+            "CalculiX ccx_2.23 (>100k): wall={ccx_wall_ms:.2} ms | int={ccx_int_ms:.2} ms | max||u||={ccx_max_u:.6} mm | U={ccx_energy_mj:.6} mJ | ForceEq={ccx_force_eq:.2e}"
+        );
+        eprintln!(
+            "Delta HB vs CCX (>100k, {num_dofs} DOFs): d_u={du_pct:+.5}% | max_nodal_diff={max_nodal_diff_mm:.3e} mm ({max_nodal_diff_pct:.5}%) | d_U={denergy_pct:+.5}% | total_test_wall={:.2} s",
+            t_total.elapsed().as_secs_f64()
+        );
+        assert!(
+            du_pct.abs() < 0.05 && denergy_pct.abs() < 0.05 && max_nodal_diff_pct < 0.05,
+            ">100k DOF DN110 R1.0 vs CalculiX discrepancy exceeded 0.05%: d_u={du_pct:+.5}%, max_nodal={max_nodal_diff_pct:.5}%, d_U={denergy_pct:+.5}%"
+        );
+        assert!(
+            ccx_force_eq < 1e-4,
+            "CalculiX >100k force equilibrium residual too high: {ccx_force_eq:.3e}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

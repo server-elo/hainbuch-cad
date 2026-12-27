@@ -5062,6 +5062,63 @@ impl BrepSolid {
         Self::from_raw(ffi::import_step_file(&s)?)
     }
 
+    /// Independently inspects ISO 10303-242 semantic PMI inside a STEP file via OpenCASCADE
+    /// `STEPCAFControl_Reader` (`SetGDTMode(true)`) + `XCAFDoc_DimTolTool`, returning a structured
+    /// JSON payload containing OCCT-read Datums, Dimensions, Geometric Tolerances, and linked
+    /// 1-based B-Rep face indices.
+    pub fn inspect_step_xcaf_pmi_json(path: &Path) -> Result<String, KernelError> {
+        extern "C" {
+            fn hainbuch_inspect_step_xcaf_pmi_json(
+                path_utf8: *const std::ffi::c_char,
+                err_out: *mut *mut std::ffi::c_char,
+            ) -> *mut std::ffi::c_char;
+            fn hainbuch_free_c_string(ptr: *mut std::ffi::c_char);
+        }
+
+        struct CStrGuard(*mut std::ffi::c_char);
+        impl Drop for CStrGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Pointer was allocated by `hainbuch::dup_c_string` via `std::malloc`
+                    // and is freed exactly once by `hainbuch_free_c_string`.
+                    unsafe {
+                        hainbuch_free_c_string(self.0);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+
+        let s = path.to_string_lossy();
+        let c_path = std::ffi::CString::new(s.as_ref()).map_err(|_| KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "STEP file path contains interior NUL byte".into(),
+        })?;
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string; `err_ptr` is a valid out-pointer.
+        let out_ptr = unsafe { hainbuch_inspect_step_xcaf_pmi_json(c_path.as_ptr(), &mut err_ptr) };
+        let _err_guard = CStrGuard(err_ptr);
+        let _out_guard = CStrGuard(out_ptr);
+
+        if out_ptr.is_null() {
+            let msg = if err_ptr.is_null() {
+                "OCCT XCAF PMI inspection returned null without error message".to_string()
+            } else {
+                // SAFETY: `err_ptr` is non-null and NUL-terminated for the lifetime of `_err_guard`.
+                unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(parse_kernel_message(&msg));
+        }
+
+        // SAFETY: `out_ptr` is non-null and NUL-terminated for the lifetime of `_out_guard`.
+        let json = unsafe { std::ffi::CStr::from_ptr(out_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(json)
+    }
+
     pub fn import_iges(path: &Path) -> Result<Self, KernelError> {
         let s = path.to_string_lossy();
         Self::from_raw(ffi::import_iges_shape(&s)?)
@@ -7813,16 +7870,32 @@ mod tests {
             text.contains("AP242") || text.contains("MANAGED_MODEL_BASED_3D_ENGINEERING"),
             "Expected AP242 schema in semantic PMI STEP"
         );
-        // Verify REAL ISO 10303-242 semantic PMI entities exist in STEP DATA section!
+        // Verify REAL ISO 10303-242 semantic PMI entities exist in STEP DATA section, including
+        // millimeter tolerance units and datum-linked PERPENDICULARITY_TOLERANCE + DATUM_SYSTEM.
         assert!(
-            text.contains("FLATNESS_TOLERANCE") || text.contains("GEOMETRIC_TOLERANCE"),
-            "Expected native ISO 10303-242 FLATNESS_TOLERANCE / GEOMETRIC_TOLERANCE entity in STEP DATA"
+            text.contains("FLATNESS_TOLERANCE"),
+            "Expected native ISO 10303-242 FLATNESS_TOLERANCE entity in STEP DATA"
         );
         assert!(
-            text.contains("PERPENDICULARITY_TOLERANCE")
-                || text.contains("DATUM_SYSTEM")
-                || text.contains("DATUM("),
-            "Expected native ISO 10303-242 PERPENDICULARITY_TOLERANCE / DATUM entity in STEP DATA"
+            text.contains("PERPENDICULARITY_TOLERANCE") && text.contains("DATUM_SYSTEM"),
+            "Expected native ISO 10303-242 PERPENDICULARITY_TOLERANCE + DATUM_SYSTEM entity in STEP DATA"
+        );
+        assert!(
+            text.contains("SI_UNIT(.MILLI.,.METRE.)"),
+            "Expected millimeter SI_UNIT on exported AP242 semantic PMI"
+        );
+        // Verify independent OCCT STEPCAFControl_Reader XCAF round-trip readback!
+        let xcaf_json =
+            BrepSolid::inspect_step_xcaf_pmi_json(&tmp).expect("OCCT XCAF PMI readback");
+        assert!(
+            xcaf_json.contains("\"kind\":\"flatness\"") && xcaf_json.contains("\"value_mm\":0.02"),
+            "Expected OCCT XCAF readback of flatness 0.02 mm, got: {xcaf_json}"
+        );
+        assert!(
+            xcaf_json.contains("\"kind\":\"perpendicularity\"")
+                && xcaf_json.contains("\"value_mm\":0.05")
+                && xcaf_json.contains("\"datum_letters\":[\"A\"]"),
+            "Expected OCCT XCAF readback of perpendicularity 0.05 mm wrt Datum A, got: {xcaf_json}"
         );
         let imported = BrepSolid::import_step(&tmp).expect("re-import semantic PMI AP242 STEP");
         let _ = std::fs::remove_file(&tmp);

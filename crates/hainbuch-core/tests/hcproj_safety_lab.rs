@@ -1401,3 +1401,169 @@ fn save_hcproj_sanitizes_windows_reserved_project_and_step_names_cleanly() {
         .expect("reopen sanitized reserved project archive");
     assert_eq!(opened.project_name, "CON");
 }
+
+#[test]
+fn rejects_unverified_unicode_blocks_and_cyrillic_ccc_collisions_while_accepting_verified_scripts()
+{
+    let root = CleanupDir(fresh_lab_dir("unicode_domain_completeness"));
+    let part = PartDocument::empty("UnicodeDomainPart");
+    let part_bytes = serde_json::to_vec_pretty(&part).expect("part json");
+
+    // 1. Adversarial entries outside the UCD-16-verified 34,157-scalar archive domain MUST fail
+    //    closed BEFORE creating extract_dir or writing a single byte to disk.
+    let out_of_domain_cases: &[(&str, &str)] = &[
+        ("greek_extended_1f00", "imports/\u{1F00}lpha.step"),
+        ("greek_extended_1f80", "imports/\u{1F80}mega.step"),
+        ("cjk_compat_f900", "imports/\u{F900}.step"),
+        ("cjk_compat_supp_2f800", "imports/\u{2F800}.step"),
+        ("hebrew_combining", "imports/\u{05D0}\u{05B0}.step"),
+        ("arabic_combining", "imports/\u{0627}\u{0653}.step"),
+        ("devanagari_script", "imports/\u{0915}\u{093C}.step"),
+        ("rare_combining_1ab0", "imports/part\u{1AB0}.step"),
+        ("rare_combining_1dc0", "imports/part\u{1DC0}.step"),
+        ("rare_combining_fe20", "imports/part\u{FE20}.step"),
+        ("compat_ligature_fb01", "imports/\u{FB01}lange.step"),
+        ("fullwidth_ff21", "imports/\u{FF21}bc.step"),
+    ];
+
+    for (label, entry_name) in out_of_domain_cases {
+        let zip = build_manifest_zip(
+            "parts/UnicodeDomainPart.hcad",
+            part_bytes.clone(),
+            PROJECT_PACKAGE_VERSION,
+            vec![CustomZipEntry::store(*entry_name, b"STEP_DATA".to_vec())],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let archive = root.0.join(format!("{label}.hcproj"));
+        std::fs::write(&archive, &zip).expect("write out-of-domain archive");
+        let ext = root.0.join(format!("ext_{label}"));
+        assert!(
+            ProjectPackage::open_hcproj(&archive, &ext).is_err(),
+            "case '{label}' must fail closed on out-of-domain Unicode entry '{entry_name}'"
+        );
+        assert_dir_untouched(&ext, false);
+    }
+
+    // 2. Cyrillic combining marks U+0483..=U+0487 (CCC=230) vs U+0323 (CCC=220) collision MUST
+    //    be caught and rejected fail-closed.
+    let cyr_col_zip = build_manifest_zip(
+        "parts/UnicodeDomainPart.hcad",
+        part_bytes.clone(),
+        PROJECT_PACKAGE_VERSION,
+        vec![
+            CustomZipEntry::store("imports/\u{0430}\u{0483}\u{0323}.step", b"CYR_A".to_vec()),
+            CustomZipEntry::store("imports/\u{0430}\u{0323}\u{0483}.step", b"CYR_B".to_vec()),
+        ],
+        vec![],
+        None,
+        None,
+        None,
+    );
+    let cyr_col_path = root.0.join("cyrillic_ccc_collision.hcproj");
+    std::fs::write(&cyr_col_path, &cyr_col_zip).expect("write cyrillic collision");
+    let ext_cyr_col = root.0.join("ext_cyr_col");
+    assert!(
+        ProjectPackage::open_hcproj(&cyr_col_path, &ext_cyr_col).is_err(),
+        "must reject Cyrillic CCC=230 vs CCC=220 combining-order collision"
+    );
+    assert_dir_untouched(&ext_cyr_col, false);
+
+    // 3. Legitimate international filenames across ALL verified blocks remain 100% supported.
+    let verified_entries = [
+        "imports/Spannh\u{00FC}lse_Ma\u{00DF}.step",
+        "imports/Pi\u{00E8}ce_\u{00E9}talon.step",
+        "imports/\u{03A6}\u{03BB}\u{03AC}\u{03BD}\u{03C4}\u{03B6}\u{03B1}.step",
+        "imports/\u{0412}\u{0442}\u{0443}\u{043B}\u{043A}\u{0430}_65.step",
+        "imports/\u{30AF}\u{30E9}\u{30F3}\u{30D7}_\u{30AC}.step",
+        "imports/\u{CC99}_\u{AC00}\u{ACF5}.step",
+        "imports/\u{5939}\u{5177}_65.step",
+    ];
+    let zip_ok = build_manifest_zip(
+        "parts/UnicodeDomainPart.hcad",
+        part_bytes,
+        PROJECT_PACKAGE_VERSION,
+        verified_entries
+            .iter()
+            .map(|name| CustomZipEntry::store(*name, b"ISO-10303-21;".to_vec()))
+            .collect(),
+        vec![],
+        None,
+        None,
+        None,
+    );
+    let ok_path = root.0.join("verified_international.hcproj");
+    std::fs::write(&ok_path, &zip_ok).expect("write verified international archive");
+    let ext_ok = root.0.join("ext_verified_international");
+    let loaded = ProjectPackage::open_hcproj(&ok_path, &ext_ok)
+        .expect("verified international archive must open cleanly");
+    assert_eq!(loaded.project_name, "Hainbuch_Spannflansch_DN110");
+    for entry in verified_entries {
+        let fname = entry.strip_prefix("imports/").expect("imports prefix");
+        assert!(
+            ext_ok.join("imports").join(fname).exists(),
+            "expected extracted file '{fname}'"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_deep_grandparent_symlink_and_nondir_ancestors_without_touching_victim() {
+    use std::os::unix::fs::symlink;
+
+    let root = CleanupDir(fresh_lab_dir("deep_ancestor_symlink"));
+    let step_path = root.0.join("bushing.step");
+    let _ = export_sample_step(&step_path, [18.0, 12.0, 18.0]);
+
+    let mut part = PartDocument::sample_hainbuch_flange();
+    part.push_feature(
+        "Bushing",
+        FeatureKind::ImportedStep {
+            path: step_path.clone(),
+        },
+    );
+    let archive = root.0.join("flange_deep.hcproj");
+    ProjectPackage::from_part(part, None, None)
+        .save_hcproj(&archive)
+        .expect("save archive");
+
+    let victim = root.0.join("victim_root");
+    let victim_child = victim.join("existing_child");
+    std::fs::create_dir_all(&victim_child).expect("mkdir victim_child");
+
+    let link_gp = root.0.join("link_gp");
+    symlink(&victim, &link_gp).expect("symlink grandparent");
+
+    // 1. Grandparent symlink with existing immediate parent directory inside victim
+    let ext_gp = link_gp.join("existing_child").join("out");
+    assert!(
+        ProjectPackage::open_hcproj(&archive, &ext_gp).is_err(),
+        "must reject grandparent symlink even when immediate parent exists"
+    );
+    assert!(
+        !victim_child.join("out").exists(),
+        "victim_child/out must NOT be created"
+    );
+
+    // 2. Great-grandparent symlink with existing child + non-existent intermediate parent
+    let ext_ggp = link_gp.join("existing_child").join("new_mid").join("out");
+    assert!(
+        ProjectPackage::open_hcproj(&archive, &ext_ggp).is_err(),
+        "must reject great-grandparent symlink before creating intermediate directories"
+    );
+    assert!(
+        !victim_child.join("new_mid").exists(),
+        "victim_child/new_mid must NOT be created"
+    );
+
+    // 3. Regular file ancestor component
+    let blocker = root.0.join("file_ancestor");
+    std::fs::write(&blocker, b"NOT_A_DIR").expect("write blocker");
+    assert!(
+        ProjectPackage::open_hcproj(&archive, &blocker.join("mid").join("out")).is_err(),
+        "must reject non-directory ancestor component"
+    );
+}

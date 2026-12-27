@@ -1,0 +1,514 @@
+//! Fastener Specification Provenance & Release-Gate Safety Lab (Priority 3A).
+//!
+//! Verifies elimination of silent release-grade fastener promotion from unthreaded nominal hole
+//! diameters (`tolerance_scan.rs`):
+//! 1. Real part reproduction (`examples/futterkoerper_toplus_mini_65_ap140_10000747.hcad`, READ-ONLY):
+//!    Feature `F24` (`AP140_Spindellochkreis_LK104_8_6xM10_Kern`, plain `CircularHolePattern`,
+//!    `Ø8.5 mm` 6× on `LK Ø104.8 mm`, an `M10×1.5` DIN 336 tap-drill diameter) was silently
+//!    misclassified in Baseline `c216464` as `"M8 12.9"` (`21,000 N` preload).
+//!    Candidate classifies it explicitly as `UNKNOWN / Exploratory`, lists `M10×1.5 tap-drill`
+//!    and `M8` clearance ambiguity, sets `release_grade_fastener_verified = false`, and BLOCKS
+//!    release approval fail-closed (`FASTENER_SPEC_UNVERIFIED` + `AMBIGUOUS_HOLE_DIAMETER`).
+//! 2. Complete M8 / M10 / M12 nominal-bore ambiguity matrix (`Ø6.8`, `Ø7.0`, `Ø8.5`, `Ø9.0`,
+//!    `Ø10.2`, `Ø11.0`, non-standard, legacy JSON without provenance).
+//! 3. Explicit verified ISO 898-1 / VDI 2230 `M10 12.9` & `M8 12.9` specifications with thread,
+//!    strength class, and interface role PASS cleanly while tampered/inconsistent specs fail closed.
+
+use hainbuch_core::assembly::AssemblyDocument;
+use hainbuch_core::tolerance_scan::{
+    classify_nominal_hole_diameter_mm, compute_vdi2230_verified_preload_n,
+    default_chuck_tolerance_specs, export_calculix_inp, infer_scan_params_from_assembly,
+    infer_scan_params_from_part, run_assembly_tolerance_scan, run_release_grade_tolerance_scan,
+    validate_tolerance_scan_release_readiness, BoltPreloadSpec, CalculixExportConfig,
+    FastenerSpecProvenance, ScanLoadCase, AMBIGUOUS_HOLE_DIAMETER_CODE,
+    FASTENER_SPEC_INCONSISTENT_CODE, FASTENER_SPEC_MISSING_CODE, FASTENER_SPEC_UNVERIFIED_CODE,
+    UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N,
+};
+use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+use std::path::PathBuf;
+
+fn make_part_with_hole_pattern(
+    name: &str,
+    bolt_circle_dia_mm: f64,
+    hole_dia_mm: f64,
+    count: u32,
+) -> PartDocument {
+    let mut doc = PartDocument::empty(name);
+    doc.push_feature(
+        format!("HoleCircle_{count}xD{hole_dia_mm}_LK{bolt_circle_dia_mm}"),
+        FeatureKind::CircularHolePattern {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            bolt_circle_dia_mm,
+            hole_dia_mm,
+            count,
+            start_angle_deg: 0.0,
+            depth_mm: 20.0,
+            through_all: false,
+        },
+    );
+    doc
+}
+
+#[test]
+fn test_01_real_10000747_f24_stops_silent_m8_promotion_and_blocks_release() {
+    let part_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/futterkoerper_toplus_mini_65_ap140_10000747.hcad");
+    assert!(
+        part_path.is_file(),
+        "Required real part fixture missing at {}",
+        part_path.display()
+    );
+    let part = PartDocument::load_from_file(&part_path).expect("load real 10000747.hcad");
+
+    // Verify F24 geometry directly (read-only check; never modifies examples/*)
+    let f24 = part
+        .features
+        .iter()
+        .find(|f| f.id == 24)
+        .expect("Feature F24 in 10000747.hcad");
+    assert_eq!(f24.name, "AP140_Spindellochkreis_LK104_8_6xM10_Kern");
+    if let FeatureKind::CircularHolePattern {
+        bolt_circle_dia_mm,
+        hole_dia_mm,
+        count,
+        ..
+    } = f24.kind
+    {
+        assert!((bolt_circle_dia_mm - 104.8).abs() < 1e-6);
+        assert!((hole_dia_mm - 8.5).abs() < 1e-6);
+        assert_eq!(count, 6);
+    } else {
+        panic!("Expected F24 to be CircularHolePattern, got {:?}", f24.kind);
+    }
+
+    // 1. Part-level inference (`infer_scan_params_from_part`)
+    let (lc_part, specs_part) = infer_scan_params_from_part(&part);
+    assert_eq!(lc_part.bolts.len(), 1);
+    let b0 = &lc_part.bolts[0];
+    assert_eq!(b0.bolt_count, 6);
+    assert!((b0.bolt_circle_dia_mm - 104.8).abs() < 1e-6);
+
+    // Baseline c216464 silently promoted F24 (Ø8.5 mm) -> "M8 12.9" with 21,000 N!
+    // Candidate MUST NEVER promote it to M8 12.9 or 21 kN (or M10 12.9 / 32 kN)!
+    assert_ne!(
+        b0.bolt_size_label, "M8 12.9",
+        "Regression: Ø8.5 mm F24 must NEVER be silently promoted to M8 12.9"
+    );
+    assert!(
+        (b0.preload_per_bolt_n - 21_000.0).abs() > 1_000.0,
+        "Regression: Ø8.5 mm F24 must NEVER receive silent 21,000 N M8 12.9 preload"
+    );
+    assert_eq!(
+        b0.preload_per_bolt_n,
+        UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N
+    );
+    assert!(
+        b0.bolt_size_label.starts_with("UNKNOWN (Ø8.5 mm"),
+        "Expected explicit UNKNOWN (Ø8.5 mm ...) label, got '{}'",
+        b0.bolt_size_label
+    );
+    assert!(
+        b0.bolt_size_label.contains("M10×1.5 tap-drill"),
+        "Expected M10×1.5 tap-drill ambiguity in label, got '{}'",
+        b0.bolt_size_label
+    );
+    assert!(!b0.is_release_grade_verified());
+
+    match &b0.provenance {
+        FastenerSpecProvenance::UnknownExploratory {
+            nominal_hole_dia_mm,
+            candidate_interpretations,
+            reason,
+        } => {
+            assert!((*nominal_hole_dia_mm - 8.5).abs() < 1e-9);
+            assert!(
+                candidate_interpretations
+                    .iter()
+                    .any(|c| c.contains("M10×1.5")
+                        && c.contains("tap-drill")
+                        && c.contains("8.50")),
+                "Must list M10×1.5 DIN 336 tap-drill Ø8.50 mm: {candidate_interpretations:?}"
+            );
+            assert!(
+                candidate_interpretations
+                    .iter()
+                    .any(|c| c.contains("M8") && c.contains("clearance")),
+                "Must list M8 ISO 273 clearance ambiguity: {candidate_interpretations:?}"
+            );
+            assert!(
+                reason.contains("8.50") && reason.contains("release-grade"),
+                "Reason must explain Ø8.50 mm ambiguity: {reason}"
+            );
+        }
+        other => panic!("Expected UnknownExploratory provenance for F24, got {other:?}"),
+    }
+
+    // Fail-closed release gate MUST BLOCK F24 with FASTENER_SPEC_UNVERIFIED + AMBIGUOUS_HOLE_DIAMETER
+    let gate_errs = validate_tolerance_scan_release_readiness(&lc_part)
+        .expect_err("Unverified F24 Ø8.5 mm bore MUST fail closed at release gate");
+    assert!(
+        gate_errs
+            .iter()
+            .any(|e| e.contains(FASTENER_SPEC_UNVERIFIED_CODE)
+                && e.contains(AMBIGUOUS_HOLE_DIAMETER_CODE)),
+        "Expected FASTENER_SPEC_UNVERIFIED + AMBIGUOUS_HOLE_DIAMETER diagnostics, got {gate_errs:?}"
+    );
+    let release_err = run_release_grade_tolerance_scan(&part.name, &lc_part, &specs_part, 64)
+        .expect_err("run_release_grade_tolerance_scan MUST block F24 fail-closed");
+    assert_eq!(release_err, gate_errs);
+
+    // Exploratory scan still runs cleanly for screening, but marks report unverified with diagnostics
+    let exploratory_rep = run_assembly_tolerance_scan(&part.name, &lc_part, &specs_part, 64);
+    assert!(!exploratory_rep.release_grade_fastener_verified);
+    assert!(
+        exploratory_rep
+            .fastener_spec_diagnostics
+            .iter()
+            .any(|d| d.contains(FASTENER_SPEC_UNVERIFIED_CODE)
+                && d.contains(AMBIGUOUS_HOLE_DIAMETER_CODE)),
+        "Exploratory report must carry fastener_spec_diagnostics: {:?}",
+        exploratory_rep.fastener_spec_diagnostics
+    );
+
+    // 2. Assembly-level inference on real `hainbuch_toplus_mini_65_ap140_10000747.hcasm`
+    let asm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/hainbuch_toplus_mini_65_ap140_10000747.hcasm");
+    assert!(asm_path.is_file(), "Missing {}", asm_path.display());
+    let asm = AssemblyDocument::load_from_file(&asm_path).expect("load real 10000747.hcasm");
+    let (lc_asm, specs_asm) = infer_scan_params_from_assembly(&asm, None);
+    assert_eq!(lc_asm.bolts[0].bolt_count, 6);
+    assert!((lc_asm.bolts[0].bolt_circle_dia_mm - 104.8).abs() < 1e-6);
+    assert!(lc_asm.bolts[0]
+        .bolt_size_label
+        .starts_with("UNKNOWN (Ø8.5 mm"));
+    assert!(validate_tolerance_scan_release_readiness(&lc_asm).is_err());
+    let asm_rep = run_assembly_tolerance_scan(&asm.name, &lc_asm, &specs_asm, 64);
+    assert!(!asm_rep.release_grade_fastener_verified);
+
+    // 3. CalculiX export on unverified F24 load case MUST log FASTENER_SPEC_UNVERIFIED warning
+    let tmp_inp = std::env::temp_dir().join(format!(
+        "hainbuch_f24_unverified_warn_{}.inp",
+        std::process::id()
+    ));
+    let flange = PartDocument::sample_hainbuch_flange();
+    let ccx_cfg = CalculixExportConfig {
+        grid_resolution: 4,
+        ..CalculixExportConfig::default()
+    };
+    let ccx_rep =
+        export_calculix_inp(&flange, &lc_part, &ccx_cfg, &tmp_inp).expect("exploratory ccx export");
+    let _ = std::fs::remove_file(&tmp_inp);
+    assert!(
+        ccx_rep
+            .export_warnings
+            .iter()
+            .any(|w| w.contains(FASTENER_SPEC_UNVERIFIED_CODE)),
+        "CalculiX export with unverified F24 bolts must record FASTENER_SPEC_UNVERIFIED warning: {:?}",
+        ccx_rep.export_warnings
+    );
+
+    eprintln!(
+        "[F24 CANDIDATE] label='{}' preload={:.1}N verified={} gate_diags={}",
+        b0.bolt_size_label,
+        b0.preload_per_bolt_n,
+        exploratory_rep.release_grade_fastener_verified,
+        gate_errs.len()
+    );
+}
+
+#[test]
+fn test_02_complete_m8_m10_ambiguous_nominal_bore_matrix() {
+    // Full matrix covering M8 tap/clearance, M10 tap/clearance, and ambiguous cross-size bores
+    let cases: &[(&str, f64, &[&str])] = &[
+        ("M8_TapDrill_6_8", 6.8, &["M8×1.25", "tap-drill", "6.80"]),
+        (
+            "M8_ClearanceMed_9_0",
+            9.0,
+            &["M8×1.25", "medium clearance", "9.00"],
+        ),
+        ("M10_TapDrill_8_5", 8.5, &["M10×1.5", "tap-drill", "8.50"]),
+        (
+            "M10_ClearanceMed_11_0",
+            11.0,
+            &["M10×1.5", "medium clearance", "11.00"],
+        ),
+        (
+            "Ambiguous_7_0_M6Clear_vs_M8Tap",
+            7.0,
+            &["M6×1.0", "M8×1.25"],
+        ),
+        (
+            "Ambiguous_10_2_M12Tap_vs_M10Clear",
+            10.2,
+            &["M12×1.75", "tap-drill", "M10×1.5"],
+        ),
+    ];
+
+    for &(case_name, hole_d, expected_tokens) in cases {
+        let part = make_part_with_hole_pattern(case_name, 104.8, hole_d, 6);
+        let (lc, specs) = infer_scan_params_from_part(&part);
+        let b0 = &lc.bolts[0];
+
+        // NEVER silently promoted to any release-grade "M* 12.9" string!
+        assert!(
+            b0.bolt_size_label.starts_with("UNKNOWN ("),
+            "{case_name} (Ø{hole_d} mm): must classify as UNKNOWN, got '{}'",
+            b0.bolt_size_label
+        );
+        assert_eq!(
+            b0.preload_per_bolt_n, UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N,
+            "{case_name}: must not silently promote preload"
+        );
+        assert!(!b0.is_release_grade_verified());
+
+        match &b0.provenance {
+            FastenerSpecProvenance::UnknownExploratory {
+                nominal_hole_dia_mm,
+                candidate_interpretations,
+                ..
+            } => {
+                assert!((*nominal_hole_dia_mm - hole_d).abs() < 1e-9);
+                let joined = candidate_interpretations.join(" | ");
+                for token in expected_tokens {
+                    assert!(
+                        joined.contains(token),
+                        "{case_name} (Ø{hole_d} mm): missing expected candidate token '{token}' in [{joined}]"
+                    );
+                }
+            }
+            other => panic!("{case_name}: expected UnknownExploratory, got {other:?}"),
+        }
+
+        // Release gate MUST fail closed on EVERY plain nominal bore
+        let errs = validate_tolerance_scan_release_readiness(&lc)
+            .expect_err(&format!("{case_name}: must fail closed"));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(FASTENER_SPEC_UNVERIFIED_CODE)
+                    && e.contains(AMBIGUOUS_HOLE_DIAMETER_CODE)),
+            "{case_name}: unexpected diagnostics {errs:?}"
+        );
+        assert!(run_release_grade_tolerance_scan(case_name, &lc, &specs, 32).is_err());
+
+        // Assembly path MUST match part path identically
+        let mut asm = AssemblyDocument::empty(case_name);
+        asm.add_part_component(
+            case_name,
+            "C1",
+            part,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        let (lc_asm, _) = infer_scan_params_from_assembly(&asm, None);
+        assert_eq!(lc_asm.bolts[0].bolt_size_label, b0.bolt_size_label);
+        assert!(validate_tolerance_scan_release_readiness(&lc_asm).is_err());
+
+        eprintln!(
+            "[BORE MATRIX] {case_name} (Ø{hole_d:.1} mm) -> '{}'",
+            b0.bolt_size_label
+        );
+    }
+
+    // Non-standard & invalid bores must also classify fail-closed as UnknownExploratory
+    for &bad_d in &[0.0, -5.0, f64::NAN, f64::INFINITY, 19.7] {
+        let prov = classify_nominal_hole_diameter_mm(bad_d);
+        assert!(
+            matches!(prov, FastenerSpecProvenance::UnknownExploratory { .. }),
+            "Ø{bad_d} must classify as UnknownExploratory, got {prov:?}"
+        );
+    }
+
+    // Legacy JSON without `provenance` field MUST deserialize fail-closed to UnknownExploratory!
+    let legacy_json = r#"{
+        "name": "LegacyFlange",
+        "bolt_count": 6,
+        "bolt_size_label": "M8 12.9",
+        "bolt_circle_dia_mm": 104.8,
+        "preload_per_bolt_n": 21000.0,
+        "bolt_stiffness_n_per_mm": 450000.0,
+        "flange_stiffness_n_per_mm": 1800000.0
+    }"#;
+    let legacy_bolt: BoltPreloadSpec =
+        serde_json::from_str(legacy_json).expect("deserialize legacy BoltPreloadSpec");
+    assert!(
+        matches!(
+            legacy_bolt.provenance,
+            FastenerSpecProvenance::UnknownExploratory { .. }
+        ),
+        "Legacy BoltPreloadSpec JSON without provenance MUST deserialize fail-closed as UnknownExploratory"
+    );
+    let legacy_lc = ScanLoadCase {
+        bolts: vec![legacy_bolt],
+        ..ScanLoadCase::default()
+    };
+    let legacy_errs = validate_tolerance_scan_release_readiness(&legacy_lc)
+        .expect_err("Legacy BoltPreloadSpec without provenance MUST block release");
+    assert!(legacy_errs
+        .iter()
+        .any(|e| e.contains(FASTENER_SPEC_UNVERIFIED_CODE)));
+}
+
+#[test]
+fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
+    // 1. Verify VDI 2230 ISO 898-1 physics across M8/M10 & classes 8.8/10.9/12.9
+    let m10_129 = compute_vdi2230_verified_preload_n("M10", "12.9").expect("M10 12.9");
+    let m10_109 = compute_vdi2230_verified_preload_n("M10", "10.9").expect("M10 10.9");
+    let m10_88 = compute_vdi2230_verified_preload_n("M10", "8.8").expect("M10 8.8");
+    let m8_129 = compute_vdi2230_verified_preload_n("M8", "12.9").expect("M8 12.9");
+
+    // ISO 898-1 stress areas: M10 = 58.0 mm^2, M8 = 36.6 mm^2
+    assert!((m10_129.stress_area_mm2 - 58.0).abs() < 0.2);
+    assert!((m8_129.stress_area_mm2 - 36.6).abs() < 0.2);
+    // VDI 2230 Table A7 F_M,zul (mu_G=0.12, nu=0.90): M10 12.9 ~44.3 kN, M8 12.9 ~27.9 kN
+    assert!((m10_129.max_permissible_preload_n - 44_300.0).abs() < 500.0);
+    assert!((m8_129.max_permissible_preload_n - 27_900.0).abs() < 500.0);
+    // VDI 2230 F_M,min (alpha_A = 1.4): M10 12.9 ~31.7 kN vs M8 12.9 ~20.0 kN (+58.6%!)
+    assert!(m10_129.min_assembly_preload_n > m10_109.min_assembly_preload_n);
+    assert!(m10_109.min_assembly_preload_n > m10_88.min_assembly_preload_n);
+    assert!(m10_129.min_assembly_preload_n > m8_129.min_assembly_preload_n * 1.55);
+
+    // Reject invalid threads / pipe threads / unsupported strength classes
+    assert!(compute_vdi2230_verified_preload_n("G1/4", "12.9").is_err());
+    assert!(compute_vdi2230_verified_preload_n("M99", "12.9").is_err());
+    assert!(compute_vdi2230_verified_preload_n("M10", "4.6").is_err());
+
+    // 2. Explicit verified M10 12.9 and M8 12.9 BoltPreloadSpecs PASS cleanly
+    let bolt_m10 = BoltPreloadSpec::explicit_verified(
+        "AP140_SpindleFlange_6xM10_12.9",
+        6,
+        104.8,
+        "M10",
+        "12.9",
+        "AP140_SpindleMountingFlange",
+        1_800_000.0,
+    )
+    .expect("verified M10 12.9");
+    let bolt_m8 = BoltPreloadSpec::explicit_verified(
+        "FrontEndstop_6xM8_12.9",
+        6,
+        112.0,
+        "M8",
+        "12.9",
+        "FrontEndstopFlange",
+        1_500_000.0,
+    )
+    .expect("verified M8 12.9");
+    assert!(bolt_m10.is_release_grade_verified());
+    assert!(bolt_m8.is_release_grade_verified());
+    assert_eq!(bolt_m10.bolt_size_label, "M10 12.9");
+    assert_eq!(bolt_m8.bolt_size_label, "M8 12.9");
+
+    let lc_verified = ScanLoadCase {
+        bolts: vec![bolt_m10.clone(), bolt_m8.clone()],
+        ..ScanLoadCase::default()
+    };
+    assert!(validate_tolerance_scan_release_readiness(&lc_verified).is_ok());
+    let specs = default_chuck_tolerance_specs();
+    let rep_ok = run_release_grade_tolerance_scan("Verified_AP140_Joint", &lc_verified, &specs, 64)
+        .expect("explicit verified M10 12.9 + M8 12.9 MUST pass release-grade tolerance scan");
+    assert!(rep_ok.release_grade_fastener_verified);
+    assert!(rep_ok.fastener_spec_diagnostics.is_empty());
+
+    // CalculiX export on verified load case emits ZERO fastener warnings
+    let tmp_inp = std::env::temp_dir().join(format!(
+        "hainbuch_verified_m10_clean_{}.inp",
+        std::process::id()
+    ));
+    let flange = PartDocument::sample_hainbuch_flange();
+    let ccx_cfg = CalculixExportConfig {
+        grid_resolution: 4,
+        ..CalculixExportConfig::default()
+    };
+    let ccx_rep =
+        export_calculix_inp(&flange, &lc_verified, &ccx_cfg, &tmp_inp).expect("verified export");
+    let _ = std::fs::remove_file(&tmp_inp);
+    assert!(
+        ccx_rep.export_warnings.is_empty(),
+        "Explicit verified bolts should emit zero export_warnings, got {:?}",
+        ccx_rep.export_warnings
+    );
+
+    // 3. Negative tamper / inconsistency fail-closed traps
+    // (a) Empty bolts
+    let empty_lc = ScanLoadCase {
+        bolts: Vec::new(),
+        ..ScanLoadCase::default()
+    };
+    let empty_errs = validate_tolerance_scan_release_readiness(&empty_lc).expect_err("empty bolts");
+    assert!(empty_errs
+        .iter()
+        .any(|e| e.contains(FASTENER_SPEC_MISSING_CODE)));
+
+    // (b) Missing interface_role
+    assert!(BoltPreloadSpec::explicit_verified(
+        "NoRole",
+        6,
+        104.8,
+        "M10",
+        "12.9",
+        "   ",
+        1_800_000.0
+    )
+    .is_err());
+
+    // (c) Label/provenance spoofing (M8 label stamped over M10 provenance)
+    let mut spoof_label = bolt_m10.clone();
+    spoof_label.bolt_size_label = "M8 12.9".into();
+    let spoof_errs = validate_tolerance_scan_release_readiness(&ScanLoadCase {
+        bolts: vec![spoof_label],
+        ..ScanLoadCase::default()
+    })
+    .expect_err("spoofed label must fail closed");
+    assert!(spoof_errs
+        .iter()
+        .any(|e| e.contains(FASTENER_SPEC_INCONSISTENT_CODE)));
+
+    // (d) Pitch mismatch
+    let mut bad_pitch = bolt_m10.clone();
+    bad_pitch.provenance = FastenerSpecProvenance::ExplicitVerified {
+        thread_designation: "M10".into(),
+        pitch_mm: 1.0, // coarse M10 is 1.5 mm, not 1.0 mm!
+        strength_class: "12.9".into(),
+        interface_role: "AP140_SpindleMountingFlange".into(),
+    };
+    assert!(validate_tolerance_scan_release_readiness(&ScanLoadCase {
+        bolts: vec![bad_pitch],
+        ..ScanLoadCase::default()
+    })
+    .is_err());
+
+    // (e) Out-of-envelope preload (e.g. 90 kN > 1.05 * 44.3 kN for M10 12.9)
+    let mut over_preload = bolt_m10.clone();
+    over_preload.preload_per_bolt_n = 90_000.0;
+    assert!(validate_tolerance_scan_release_readiness(&ScanLoadCase {
+        bolts: vec![over_preload],
+        ..ScanLoadCase::default()
+    })
+    .is_err());
+
+    // (f) Mixed rings: 1 verified + 1 UnknownExploratory MUST fail closed!
+    let mixed_lc = ScanLoadCase {
+        bolts: vec![
+            bolt_m10,
+            BoltPreloadSpec::unknown_from_nominal_hole("UnverifiedRing", 6, 104.8, 8.5),
+        ],
+        ..ScanLoadCase::default()
+    };
+    let mixed_errs = validate_tolerance_scan_release_readiness(&mixed_lc)
+        .expect_err("mixed verified + unverified ring must block release");
+    assert!(mixed_errs
+        .iter()
+        .any(|e| e.contains(FASTENER_SPEC_UNVERIFIED_CODE)));
+
+    eprintln!(
+        "[VERIFIED VDI 2230] M10 12.9: As={:.2}mm2 F_Mzul={:.0}N F_Mmin={:.0}N | M8 12.9: As={:.2}mm2 F_Mzul={:.0}N F_Mmin={:.0}N",
+        m10_129.stress_area_mm2,
+        m10_129.max_permissible_preload_n,
+        m10_129.min_assembly_preload_n,
+        m8_129.stress_area_mm2,
+        m8_129.max_permissible_preload_n,
+        m8_129.min_assembly_preload_n
+    );
+}

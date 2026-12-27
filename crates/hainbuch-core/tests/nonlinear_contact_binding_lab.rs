@@ -51,8 +51,12 @@ use hainbuch_core::fem::{
 };
 use hainbuch_core::fem_physics::{
     solve_elastoplastic_fem, solve_elastoplastic_fem_with_schedule, solve_multibody_contact_fem,
-    solve_nbody_contact_fem, solve_nlgeom_fem, ContactBodyMesh, ContactMode, ElastoplasticInput,
-    MultiBodyContactInput, NBodyContactInput, NlgeomInput,
+    solve_multibody_contact_fem_incremental, solve_multibody_contact_fem_with_diagnostics,
+    solve_nbody_contact_fem, solve_nbody_contact_fem_incremental,
+    solve_nbody_contact_fem_with_diagnostics, solve_nlgeom_fem, ContactBodyMesh,
+    ContactFrictionFormulation, ContactLoadStep, ContactMode, ElastoplasticInput,
+    MultiBodyContactInput, NBodyContactInput, NlgeomInput, ASM_CONTACT_REGULARIZED_MONOTONIC,
+    CONTACT_COULOMB_NEAR_SLIP_THRESHOLD, CONTACT_COULOMB_SLIDING_THRESHOLD,
 };
 use hainbuch_core::job::JobContext;
 use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
@@ -2630,6 +2634,927 @@ fn test_04_nlgeom_honest_live_ccx_audit_and_evidence_e2e() {
             .iter()
             .any(|a| a.id == "ASM-NLGEOM-SVK-DEADLOAD"),
         "NLGEOM evidence node must explicitly document SVK/dead-load assumptions"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+/// Builds a strictly conformal `Tet4` mesh for Body B = `[0,20]x[10,16]x[0,20]` slider block
+/// monolithically joined on `x=20` to an elastic axial flexure bar `[20,100]x[12,14]x[8,12]`
+/// (`A = 8 mm^2`, `L = 80 mm`, analytical axial stiffness `k_bar = EA/L = 21,000 N/mm`).
+/// All nodes at `x=20, y in [12,14], z in [8,12]` are shared 1:1 (zero hanging nodes, all det > 0).
+fn make_flexure_restrained_slider_mesh() -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+    let xs_b = [0.0_f64, 10.0, 20.0];
+    let ys_b = [10.0_f64, 12.0, 14.0, 16.0];
+    let zs_b = [0.0_f64, 8.0, 12.0, 20.0];
+    let (nx, ny, nz) = (xs_b.len() - 1, ys_b.len() - 1, zs_b.len() - 1);
+
+    let mut nodes: Vec<[f64; 3]> = Vec::new();
+    for &z in &zs_b {
+        for &y in &ys_b {
+            for &x in &xs_b {
+                nodes.push([x, y, z]);
+            }
+        }
+    }
+    let idx_b = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
+
+    let push_hex_tets = |nodes: &[[f64; 3]],
+                         tets: &mut Vec<[usize; 4]>,
+                         n000: usize,
+                         n100: usize,
+                         n110: usize,
+                         n010: usize,
+                         n001: usize,
+                         n101: usize,
+                         n111: usize,
+                         n011: usize| {
+        for mut tet in [
+            [n000, n100, n110, n111],
+            [n000, n110, n010, n111],
+            [n000, n010, n011, n111],
+            [n000, n011, n001, n111],
+            [n000, n001, n101, n111],
+            [n000, n101, n100, n111],
+        ] {
+            let p0 = nodes[tet[0]];
+            let p1 = nodes[tet[1]];
+            let p2 = nodes[tet[2]];
+            let p3 = nodes[tet[3]];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+            let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+                + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
+                + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+            if det < 0.0 {
+                tet.swap(1, 2);
+            }
+            tets.push(tet);
+        }
+    };
+
+    let mut tets: Vec<[usize; 4]> = Vec::new();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                push_hex_tets(
+                    &nodes,
+                    &mut tets,
+                    idx_b(i, j, k),
+                    idx_b(i + 1, j, k),
+                    idx_b(i + 1, j + 1, k),
+                    idx_b(i, j + 1, k),
+                    idx_b(i, j, k + 1),
+                    idx_b(i + 1, j, k + 1),
+                    idx_b(i + 1, j + 1, k + 1),
+                    idx_b(i, j + 1, k + 1),
+                );
+            }
+        }
+    }
+
+    // Flexure bar stations x = 20, 40, 60, 80, 100 along (y in [12,14], z in [8,12])
+    let mut ring_prev = [
+        idx_b(2, 1, 1),
+        idx_b(2, 2, 1),
+        idx_b(2, 1, 2),
+        idx_b(2, 2, 2),
+    ];
+    for &x_bar in &[40.0_f64, 60.0, 80.0, 100.0] {
+        let base_id = nodes.len();
+        nodes.push([x_bar, 12.0, 8.0]);
+        nodes.push([x_bar, 14.0, 8.0]);
+        nodes.push([x_bar, 12.0, 12.0]);
+        nodes.push([x_bar, 14.0, 12.0]);
+        let ring_cur = [base_id, base_id + 1, base_id + 2, base_id + 3];
+        push_hex_tets(
+            &nodes,
+            &mut tets,
+            ring_prev[0],
+            ring_cur[0],
+            ring_cur[1],
+            ring_prev[1],
+            ring_prev[2],
+            ring_cur[2],
+            ring_cur[3],
+            ring_prev[3],
+        );
+        ring_prev = ring_cur;
+    }
+
+    (nodes, tets)
+}
+
+type CcxMultiStepOutput = (Vec<BTreeMap<usize, [f64; 3]>>, Vec<[f64; 3]>);
+
+/// Parses the step-end `(displacements, reactions)` blocks at integer step times `t = 1.0..=n_steps`
+/// from a multi-step CalculiX `.dat` file (ignoring intermediate sub-increments like `t = 0.25`).
+fn parse_ccx_multistep_dat(dat: &str, n_steps: usize) -> CcxMultiStepOutput {
+    let mut disp_by_step: Vec<BTreeMap<usize, [f64; 3]>> = vec![BTreeMap::new(); n_steps];
+    let mut rf_by_step: Vec<[f64; 3]> = vec![[0.0; 3]; n_steps];
+    let mut mode = 0u8; // 0 = none, 1 = U, 2 = RF
+    let mut cur_step: Option<usize> = None;
+
+    let parse_step_index = |header: &str| -> Option<usize> {
+        let t_str = header.split("and time").nth(1)?.trim();
+        let t = t_str.parse::<f64>().ok()?;
+        let rounded = t.round();
+        if (t - rounded).abs() < 1e-4 && rounded >= 1.0 && (rounded as usize) <= n_steps {
+            Some((rounded as usize) - 1)
+        } else {
+            None
+        }
+    };
+
+    for line in dat.lines() {
+        let trim = line.trim();
+        if trim.starts_with("displacements (vx,vy,vz)") {
+            cur_step = parse_step_index(trim);
+            if let Some(si) = cur_step {
+                disp_by_step[si].clear();
+                mode = 1;
+            } else {
+                mode = 0;
+            }
+            continue;
+        }
+        if trim.starts_with("forces (fx,fy,fz)") {
+            cur_step = parse_step_index(trim);
+            if let Some(si) = cur_step {
+                rf_by_step[si] = [0.0; 3];
+                mode = 2;
+            } else {
+                mode = 0;
+            }
+            continue;
+        }
+        if mode == 0 || trim.is_empty() {
+            continue;
+        }
+        let Some(si) = cur_step else {
+            mode = 0;
+            continue;
+        };
+        let parts: Vec<&str> = trim.split_whitespace().collect();
+        if parts.len() == 4 {
+            if let (Ok(nid), Ok(v0), Ok(v1), Ok(v2)) = (
+                parts[0].parse::<usize>(),
+                parts[1].parse::<f64>(),
+                parts[2].parse::<f64>(),
+                parts[3].parse::<f64>(),
+            ) {
+                if mode == 1 {
+                    disp_by_step[si].insert(nid - 1, [v0, v1, v2]);
+                } else if mode == 2 {
+                    rf_by_step[si][0] += v0;
+                    rf_by_step[si][1] += v1;
+                    rf_by_step[si][2] += v2;
+                }
+            } else {
+                mode = 0;
+            }
+        } else {
+            mode = 0;
+        }
+    }
+    (disp_by_step, rf_by_step)
+}
+
+#[test]
+fn test_05_coulomb_975_boundary_sweep_unloading_and_live_ccx_audit() {
+    let ccx_opt = resolve_ccx_optional();
+    let work_dir =
+        std::env::temp_dir().join(format!("hainbuch_contact_975_audit_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&work_dir);
+
+    let mk_steel = |name: &str, nodes: Vec<[f64; 3]>, tets: Vec<[usize; 4]>| ContactBodyMesh {
+        name: name.into(),
+        nodes_mm: nodes,
+        tets,
+        youngs_modulus_mpa: 210_000.0,
+        poissons_ratio: 0.30,
+        yield_strength_mpa: 650.0,
+    };
+
+    // =========================================================================
+    // PART 1: Systematic 9-Point Tangential-to-Normal Load Ratio Sweep
+    //   eta = Fx / (mu * Fn) in {0.50, 0.85, 0.92, 0.96, 0.98, 0.995, 1.00, 1.02, 1.10}
+    // Comparing:
+    //   (a) Monotonic Regularized 2-Body & N-Body (`0.975` threshold + ContactCoulombDiagnostics)
+    //   (b) Exact Incremental Coulomb Return-Mapping 2-Body & N-Body (no 0.975 heuristic!)
+    //   (c) Same-Mesh Live CalculiX `ccx_2.23` (`*CONTACT PAIR`, `*SURFACE INTERACTION`, `*FRICTION`)
+    // =========================================================================
+    let (na, ta) = make_structured_tet4_box([0.0, 0.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+    let (nb, tb) = make_structured_tet4_box([0.0, 10.0, 0.0], [20.0, 4.0, 20.0], [2, 1, 2]);
+    let fix_a: Vec<usize> = na
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1] < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let top_b: Vec<usize> = nb
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[1] - 14.0).abs() < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let fn_total = 10_000.0_f64;
+    let mu = 0.25_f64;
+    let f_lim = mu * fn_total; // 2,500 N
+
+    eprintln!(
+        "\n=== [CONTACT 97.5% AUDIT] 9-POINT ETA SWEEP (2-Body & N-Body vs Live ccx_2.23) ==="
+    );
+    let mut rm_max_u_diff_vs_ccx_pct = 0.0_f64;
+    let mut reg_max_u_diff_vs_ccx_pct = 0.0_f64;
+
+    for &eta in &[0.50, 0.85, 0.92, 0.96, 0.98, 0.995, 1.00, 1.02, 1.10] {
+        let fx = eta * f_lim;
+        let loads: Vec<(usize, [f64; 3])> = top_b
+            .iter()
+            .map(|&i| {
+                (
+                    i,
+                    [
+                        fx / (top_b.len() as f64),
+                        -fn_total / (top_b.len() as f64),
+                        0.0,
+                    ],
+                )
+            })
+            .collect();
+
+        let mb_input = MultiBodyContactInput {
+            body_a: mk_steel("BaseA", na.clone(), ta.clone()),
+            body_b: mk_steel("PadB", nb.clone(), tb.clone()),
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: mu },
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 400.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fix_a.clone(),
+            fixed_dofs_a: vec![],
+            fixed_dofs_b: vec![],
+            nodal_forces_b_n: loads.clone(),
+        };
+        let nb_input = NBodyContactInput {
+            bodies: vec![
+                mk_steel("BaseA", na.clone(), ta.clone()),
+                mk_steel("PadB", nb.clone(), tb.clone()),
+            ],
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: mu },
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_a.clone(),
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: loads.clone(),
+            bolt_pretension_n: 0.0,
+        };
+
+        let (r2, d2) =
+            solve_multibody_contact_fem_with_diagnostics(&mb_input, 200.0).expect("2B reg diag");
+        let (rn, dn) =
+            solve_nbody_contact_fem_with_diagnostics(&nb_input, None, 200.0).expect("NB reg diag");
+
+        // Structural diagnostic invariants on monotonic regularized solver
+        assert_eq!(
+            d2.stick_pairs + d2.near_slip_pairs + d2.sliding_pairs,
+            d2.active_pairs
+        );
+        assert_eq!(
+            dn.stick_pairs + dn.near_slip_pairs + dn.sliding_pairs,
+            dn.active_pairs
+        );
+        assert_eq!(d2.sliding_pairs, r2.sliding_contact_pairs);
+        assert_eq!(dn.sliding_pairs, rn.total_sliding_pairs);
+        assert!(d2.max_coulomb_utilization <= 1.0 + 1e-12);
+        assert!(dn.max_coulomb_utilization <= 1.0 + 1e-12);
+        assert!(
+            d2.assumption_caveats
+                .iter()
+                .any(|c| c.id == ASM_CONTACT_REGULARIZED_MONOTONIC),
+            "Regularized monotonic 2B solver must emit ASM-CONTACT-REGULARIZED-MONOTONIC caveat"
+        );
+        assert!(
+            dn.assumption_caveats
+                .iter()
+                .any(|c| c.id == ASM_CONTACT_REGULARIZED_MONOTONIC),
+            "Regularized monotonic NB solver must emit ASM-CONTACT-REGULARIZED-MONOTONIC caveat"
+        );
+        assert_eq!(
+            d2.formulation,
+            ContactFrictionFormulation::RegularizedMonotonicReversible {
+                eps_t_mm: 1e-4,
+                near_slip_threshold: CONTACT_COULOMB_NEAR_SLIP_THRESHOLD,
+                sliding_threshold: CONTACT_COULOMB_SLIDING_THRESHOLD,
+            }
+        );
+
+        // Exact Incremental Return-Mapping 2-Body & N-Body (preload -> target shear)
+        let rm_steps = vec![
+            ContactLoadStep {
+                label: "Preload".into(),
+                nodal_forces_n: top_b
+                    .iter()
+                    .map(|&i| (i, [0.0, -fn_total / (top_b.len() as f64), 0.0]))
+                    .collect(),
+                bolt_pretension_n: 0.0,
+            },
+            ContactLoadStep {
+                label: format!("Shear_eta_{eta:.3}"),
+                nodal_forces_n: loads.clone(),
+                bolt_pretension_n: 0.0,
+            },
+        ];
+        let rm2 = solve_multibody_contact_fem_incremental(&mb_input, &rm_steps, 200.0)
+            .expect("2B return-mapping");
+        let rmn = solve_nbody_contact_fem_incremental(&nb_input, &rm_steps, 200.0)
+            .expect("NB return-mapping");
+        let rm2_s = &rm2.steps[1];
+        let rmn_s = &rmn.steps[1];
+
+        if eta <= 0.995 {
+            assert!(r2.converged && rn.converged);
+            assert!(rm2.all_steps_converged && rmn.all_steps_converged);
+            assert!(rm2_s.result.verify_numerical_invariants().is_ok());
+            assert!(rmn_s.result.verify_numerical_invariants().is_ok());
+            assert!(
+                (rm2_s.result.max_displacement_mm - rmn_s.result.max_displacement_mm).abs() < 1e-6,
+                "2B and NB return-mapping must agree identically at eta={eta}"
+            );
+            if eta <= 0.85 {
+                assert_eq!(d2.sliding_pairs, 0);
+            }
+            if eta <= 0.50 {
+                assert!(
+                    rm2_s.diagnostics.sliding_pairs <= 1,
+                    "At eta=0.50, at most localized corner micro-slip expected"
+                );
+            }
+            assert!(
+                (rm2_s.result.transmitted_tangential_force_n - fx).abs() < 1.0,
+                "Return-mapping equilibrium shear mismatch at eta={eta}"
+            );
+        } else {
+            assert!(r2.transmitted_tangential_force_n <= f_lim + 1.0);
+            assert!(rn.total_transmitted_tangential_force_n <= f_lim + 1.0);
+            assert!(rm2_s.result.transmitted_tangential_force_n <= f_lim + 1.0);
+        }
+
+        // Cross-check eta <= 0.995 against live same-mesh CalculiX `ccx_2.23`
+        let ccx_note = if let Some(ref ccx_bin) = ccx_opt {
+            if eta <= 0.995 {
+                let off_b = na.len();
+                let off_e = ta.len();
+                let mut inp = String::new();
+                let _ = writeln!(inp, "*NODE, NSET=NALL");
+                for (i, p) in na.iter().enumerate() {
+                    let _ = writeln!(
+                        inp,
+                        "{}, {:.11e}, {:.11e}, {:.11e}",
+                        i + 1,
+                        p[0],
+                        p[1],
+                        p[2]
+                    );
+                }
+                for (i, p) in nb.iter().enumerate() {
+                    let _ = writeln!(
+                        inp,
+                        "{}, {:.11e}, {:.11e}, {:.11e}",
+                        off_b + i + 1,
+                        p[0],
+                        p[1],
+                        p[2]
+                    );
+                }
+                let _ = writeln!(inp, "*ELEMENT, TYPE=C3D4, ELSET=EA");
+                for (e, t) in ta.iter().enumerate() {
+                    let _ = writeln!(
+                        inp,
+                        "{}, {}, {}, {}, {}",
+                        e + 1,
+                        t[0] + 1,
+                        t[1] + 1,
+                        t[2] + 1,
+                        t[3] + 1
+                    );
+                }
+                let _ = writeln!(inp, "*ELEMENT, TYPE=C3D4, ELSET=EB");
+                for (e, t) in tb.iter().enumerate() {
+                    let _ = writeln!(
+                        inp,
+                        "{}, {}, {}, {}, {}",
+                        off_e + e + 1,
+                        off_b + t[0] + 1,
+                        off_b + t[1] + 1,
+                        off_b + t[2] + 1,
+                        off_b + t[3] + 1
+                    );
+                }
+                let _ = writeln!(inp, "*ELSET, ELSET=EALL\nEA, EB");
+                let c3d4_faces = [
+                    ([0, 1, 2], "S1"),
+                    ([0, 3, 1], "S2"),
+                    ([1, 3, 2], "S3"),
+                    ([2, 3, 0], "S4"),
+                ];
+                let _ = writeln!(inp, "*SURFACE, NAME=SURF_A, TYPE=ELEMENT");
+                for (e, t) in ta.iter().enumerate() {
+                    for (loc, sname) in c3d4_faces {
+                        if loc.iter().all(|&k| (na[t[k]][1] - 10.0).abs() < 1e-6) {
+                            let _ = writeln!(inp, "{}, {sname}", e + 1);
+                        }
+                    }
+                }
+                let _ = writeln!(inp, "*SURFACE, NAME=SURF_B, TYPE=ELEMENT");
+                for (e, t) in tb.iter().enumerate() {
+                    for (loc, sname) in c3d4_faces {
+                        if loc.iter().all(|&k| (nb[t[k]][1] - 10.0).abs() < 1e-6) {
+                            let _ = writeln!(inp, "{}, {sname}", off_e + e + 1);
+                        }
+                    }
+                }
+                let _ = writeln!(inp, "*NSET, NSET=NFIX");
+                for &nid in &fix_a {
+                    let _ = writeln!(inp, "{}", nid + 1);
+                }
+                let _ = writeln!(
+                    inp,
+                    "*MATERIAL, NAME=STEEL\n*ELASTIC\n2.100000e5, 0.30\n*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL"
+                );
+                let _ = writeln!(
+                    inp,
+                    "*SURFACE INTERACTION, NAME=INT1\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.0e7\n*FRICTION\n{mu:.6}, 5.0e6"
+                );
+                let _ = writeln!(
+                    inp,
+                    "*CONTACT PAIR, INTERACTION=INT1, TYPE=SURFACE TO SURFACE\nSURF_B, SURF_A"
+                );
+                let _ = writeln!(inp, "*BOUNDARY\nNFIX, 1, 3");
+                let _ = writeln!(inp, "*STEP, INC=40\n*STATIC\n0.5, 1.0, 1e-4, 1.0\n*CLOAD");
+                for &(nid, f) in &loads {
+                    let _ = writeln!(inp, "{}, 1, {:.11e}", off_b + nid + 1, f[0]);
+                    let _ = writeln!(inp, "{}, 2, {:.11e}", off_b + nid + 1, f[1]);
+                }
+                let _ = writeln!(
+                    inp,
+                    "*NODE PRINT, NSET=NALL\nU\n*NODE PRINT, NSET=NFIX\nRF\n*END STEP"
+                );
+                let stem = format!("audit_sw_{}", (eta * 1000.0).round() as u32);
+                let dat = run_raw_ccx(ccx_bin, &work_dir, &stem, &inp);
+                let ccx_u = parse_ccx_displacements(&dat);
+                let ccx_max_u = ccx_u
+                    .values()
+                    .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+                    .fold(0.0_f64, f64::max);
+                let reg_diff = (r2.max_displacement_mm - ccx_max_u).abs() / ccx_max_u * 100.0;
+                let rm_diff =
+                    (rm2_s.result.max_displacement_mm - ccx_max_u).abs() / ccx_max_u * 100.0;
+                reg_max_u_diff_vs_ccx_pct = reg_max_u_diff_vs_ccx_pct.max(reg_diff);
+                rm_max_u_diff_vs_ccx_pct = rm_max_u_diff_vs_ccx_pct.max(rm_diff);
+                let rm_limit_pct = if eta <= 0.98 { 1.0 } else { 4.5 };
+                assert!(
+                    rm_diff < rm_limit_pct,
+                    "Return-mapping max_u diff vs CCX at eta={eta} is {rm_diff:.2}% (limit {rm_limit_pct:.1}%; HB_rm={:.6}, CCX={ccx_max_u:.6})",
+                    rm2_s.result.max_displacement_mm
+                );
+                assert!(
+                    rm_diff < reg_diff,
+                    "Return-mapping error ({rm_diff:.2}%) must beat regularized eps_t error ({reg_diff:.2}%) vs CCX at eta={eta}"
+                );
+                format!("CCX_u={ccx_max_u:.6} (reg_err={reg_diff:+.2}%, rm_err={rm_diff:+.2}%)")
+            } else {
+                "CCX: unconstrained_slip (no static equilibrium for eta >= 1.0)".into()
+            }
+        } else {
+            "CCX: skipped".into()
+        };
+
+        eprintln!(
+            "eta={eta:5.3} | REG(stk/near/slp)={}/{}/{} max_u={:.6} util_max={:.4} | RM(stk/near/slp)={}/{}/{} max_u={:.6} util_max={:.4} up_max={:.6} | {}",
+            d2.stick_pairs,
+            d2.near_slip_pairs,
+            d2.sliding_pairs,
+            r2.max_displacement_mm,
+            d2.max_coulomb_utilization,
+            rm2_s.diagnostics.stick_pairs,
+            rm2_s.diagnostics.near_slip_pairs,
+            rm2_s.diagnostics.sliding_pairs,
+            rm2_s.result.max_displacement_mm,
+            rm2_s.diagnostics.max_coulomb_utilization,
+            rm2_s.diagnostics.max_plastic_slip_mm,
+            ccx_note
+        );
+    }
+
+    if ccx_opt.is_some() {
+        assert!(
+            rm_max_u_diff_vs_ccx_pct < reg_max_u_diff_vs_ccx_pct,
+            "Exact return-mapping max error vs CCX ({rm_max_u_diff_vs_ccx_pct:.2}%) must beat regularized eps_t softening ({reg_max_u_diff_vs_ccx_pct:.2}%)"
+        );
+    }
+
+    // =========================================================================
+    // PART 2: Multi-Step Loading -> Controlled Slip -> Partial Unloading -> Full Unloading -> Reverse Shear
+    // =========================================================================
+    let (fb_nodes, fb_tets) = make_flexure_restrained_slider_mesh();
+    let fb_top_pad: Vec<usize> = fb_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[1] - 16.0).abs() < 1e-6 && p[0] <= 20.0 + 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let fb_bar_end_x_dofs: Vec<(usize, usize)> = fb_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[0] - 100.0).abs() < 1e-6)
+        .map(|(i, _)| (i, 0))
+        .collect();
+    assert_eq!(fb_bar_end_x_dofs.len(), 4);
+
+    let make_pad_loads = |fx_total: f64| -> Vec<(usize, [f64; 3])> {
+        let inv = 1.0 / (fb_top_pad.len() as f64);
+        fb_top_pad
+            .iter()
+            .map(|&nid| (nid, [fx_total * inv, -fn_total * inv, 0.0]))
+            .collect()
+    };
+
+    let cycle_fx: &[(&str, f64)] = &[
+        ("Step1_Stick_+1500N", 1_500.0),
+        ("Step2_Slip_+4000N", 4_000.0),
+        ("Step3_PartialUnload_+1500N", 1_500.0),
+        ("Step4_FullUnload_0N", 0.0),
+        ("Step5_ReverseShear_-2000N", -2_000.0),
+    ];
+    let cycle_steps: Vec<ContactLoadStep> = cycle_fx
+        .iter()
+        .map(|&(lbl, fx)| ContactLoadStep {
+            label: lbl.into(),
+            nodal_forces_n: make_pad_loads(fx),
+            bolt_pretension_n: 0.0,
+        })
+        .collect();
+
+    let flex_mb_input = MultiBodyContactInput {
+        body_a: mk_steel("BaseA", na.clone(), ta.clone()),
+        body_b: mk_steel("FlexSliderB", fb_nodes.clone(), fb_tets.clone()),
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: mu },
+        contact_normal_a_to_b: [0.0, 1.0, 0.0],
+        contact_tolerance_mm: 0.1,
+        contact_area_mm2: 400.0,
+        bolt_pretension_n: 0.0,
+        fixed_nodes_a: fix_a.clone(),
+        fixed_dofs_a: vec![],
+        fixed_dofs_b: fb_bar_end_x_dofs.clone(),
+        nodal_forces_b_n: vec![],
+    };
+    let flex_nb_input = NBodyContactInput {
+        bodies: vec![
+            mk_steel("BaseA", na.clone(), ta.clone()),
+            mk_steel("FlexSliderB", fb_nodes.clone(), fb_tets.clone()),
+        ],
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: mu },
+        contact_tolerance_mm: 0.1,
+        fixed_body_index: 0,
+        fixed_nodes: fix_a.clone(),
+        fixed_dofs: fb_bar_end_x_dofs
+            .iter()
+            .map(|&(nid, ax)| (1, nid, ax))
+            .collect(),
+        loaded_body_index: 1,
+        nodal_forces_n: vec![],
+        bolt_pretension_n: 0.0,
+    };
+
+    let inc_2b = solve_multibody_contact_fem_incremental(&flex_mb_input, &cycle_steps, 200.0)
+        .expect("2B incremental loading/unloading/reverse cycle");
+    let inc_nb = solve_nbody_contact_fem_incremental(&flex_nb_input, &cycle_steps, 200.0)
+        .expect("NB incremental loading/unloading/reverse cycle");
+    assert!(
+        inc_2b.all_steps_converged,
+        "All 5 2B incremental steps must converge"
+    );
+    assert!(
+        inc_nb.all_steps_converged,
+        "All 5 NB incremental steps must converge"
+    );
+    assert!(inc_2b.cumulative_frictional_dissipation_mj > 100.0);
+    assert!(inc_2b.max_residual_plastic_slip_mm > 0.015);
+
+    // Compare against reversible monotonic regularized solver at Step 4 (Full Unload Fx=0N)
+    let mut reg_unload_input = flex_mb_input.clone();
+    reg_unload_input.nodal_forces_b_n = make_pad_loads(0.0);
+    let (reg_unload, reg_unload_diag) =
+        solve_multibody_contact_fem_with_diagnostics(&reg_unload_input, 200.0)
+            .expect("reg full unload");
+    assert!(
+        reg_unload.transmitted_tangential_force_n < 25.0,
+        "Monotonic regularized solver is reversible: Fx=0 yields only tiny Poisson bar reaction (< 25 N, no ~1500 N locked-in slip shear), got {:.2} N",
+        reg_unload.transmitted_tangential_force_n
+    );
+    assert_eq!(reg_unload_diag.max_plastic_slip_mm, 0.0);
+
+    // Exact same 5-step multi-step `*STATIC` cycle on live CalculiX `ccx_2.23`
+    let ccx_cycle_data = ccx_opt.as_ref().map(|ccx_bin| {
+        let off_b = na.len();
+        let off_e = ta.len();
+        let mut inp = String::new();
+        let _ = writeln!(inp, "*NODE, NSET=NALL");
+        for (i, p) in na.iter().enumerate() {
+            let _ = writeln!(
+                inp,
+                "{}, {:.11e}, {:.11e}, {:.11e}",
+                i + 1,
+                p[0],
+                p[1],
+                p[2]
+            );
+        }
+        for (i, p) in fb_nodes.iter().enumerate() {
+            let _ = writeln!(
+                inp,
+                "{}, {:.11e}, {:.11e}, {:.11e}",
+                off_b + i + 1,
+                p[0],
+                p[1],
+                p[2]
+            );
+        }
+        let _ = writeln!(inp, "*ELEMENT, TYPE=C3D4, ELSET=EA");
+        for (e, t) in ta.iter().enumerate() {
+            let _ = writeln!(
+                inp,
+                "{}, {}, {}, {}, {}",
+                e + 1,
+                t[0] + 1,
+                t[1] + 1,
+                t[2] + 1,
+                t[3] + 1
+            );
+        }
+        let _ = writeln!(inp, "*ELEMENT, TYPE=C3D4, ELSET=EB");
+        for (e, t) in fb_tets.iter().enumerate() {
+            let _ = writeln!(
+                inp,
+                "{}, {}, {}, {}, {}",
+                off_e + e + 1,
+                off_b + t[0] + 1,
+                off_b + t[1] + 1,
+                off_b + t[2] + 1,
+                off_b + t[3] + 1
+            );
+        }
+        let _ = writeln!(inp, "*ELSET, ELSET=EALL\nEA, EB");
+        let c3d4_faces = [
+            ([0, 1, 2], "S1"),
+            ([0, 3, 1], "S2"),
+            ([1, 3, 2], "S3"),
+            ([2, 3, 0], "S4"),
+        ];
+        let _ = writeln!(inp, "*SURFACE, NAME=SURF_A, TYPE=ELEMENT");
+        for (e, t) in ta.iter().enumerate() {
+            for (loc, sname) in c3d4_faces {
+                if loc.iter().all(|&k| (na[t[k]][1] - 10.0).abs() < 1e-6) {
+                    let _ = writeln!(inp, "{}, {sname}", e + 1);
+                }
+            }
+        }
+        let _ = writeln!(inp, "*SURFACE, NAME=SURF_B, TYPE=ELEMENT");
+        for (e, t) in fb_tets.iter().enumerate() {
+            for (loc, sname) in c3d4_faces {
+                if loc.iter().all(|&k| {
+                    (fb_nodes[t[k]][1] - 10.0).abs() < 1e-6 && fb_nodes[t[k]][0] <= 20.0 + 1e-6
+                }) {
+                    let _ = writeln!(inp, "{}, {sname}", off_e + e + 1);
+                }
+            }
+        }
+        let _ = writeln!(inp, "*NSET, NSET=NFIX_A");
+        for &nid in &fix_a {
+            let _ = writeln!(inp, "{}", nid + 1);
+        }
+        let _ = writeln!(
+            inp,
+            "*MATERIAL, NAME=STEEL\n*ELASTIC\n2.100000e5, 0.30\n*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL"
+        );
+        let _ = writeln!(
+            inp,
+            "*SURFACE INTERACTION, NAME=INT1\n*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR\n1.0e7\n*FRICTION\n{mu:.6}, 5.0e6"
+        );
+        let _ = writeln!(
+            inp,
+            "*CONTACT PAIR, INTERACTION=INT1, TYPE=SURFACE TO SURFACE\nSURF_B, SURF_A"
+        );
+        let _ = writeln!(inp, "*BOUNDARY\nNFIX_A, 1, 3");
+        for &(nid, _) in &fb_bar_end_x_dofs {
+            let _ = writeln!(inp, "{}, 1, 1", off_b + nid + 1);
+        }
+        for &(_, fx) in cycle_fx {
+            let loads = make_pad_loads(fx);
+            let _ = writeln!(
+                inp,
+                "*STEP, INC=60\n*STATIC\n0.25, 1.0, 1e-4, 1.0\n*CLOAD, OP=NEW"
+            );
+            for &(nid, f) in &loads {
+                let _ = writeln!(inp, "{}, 1, {:.11e}", off_b + nid + 1, f[0]);
+                let _ = writeln!(inp, "{}, 2, {:.11e}", off_b + nid + 1, f[1]);
+            }
+            let _ = writeln!(
+                inp,
+                "*NODE PRINT, NSET=NALL\nU\n*NODE PRINT, NSET=NFIX_A\nRF\n*END STEP"
+            );
+        }
+        let dat = run_raw_ccx(ccx_bin, &work_dir, "audit_5step_cycle", &inp);
+        parse_ccx_multistep_dat(&dat, cycle_fx.len())
+    });
+
+    eprintln!(
+        "\n=== [CONTACT HYSTERESIS AUDIT] 5-STEP LOAD / SLIP / UNLOAD / REVERSE SHEAR vs LIVE CCX ==="
+    );
+    let pad_center_idx = fb_nodes
+        .iter()
+        .enumerate()
+        .find(|(_, p)| {
+            (p[0] - 10.0).abs() < 1e-6 && (p[1] - 10.0).abs() < 1e-6 && (p[2] - 8.0).abs() < 1e-6
+        })
+        .map(|(i, _)| i)
+        .expect("pad contact node");
+
+    for (si, step2) in inc_2b.steps.iter().enumerate() {
+        let stepn = &inc_nb.steps[si];
+        assert!(
+            step2.result.verify_numerical_invariants().is_ok(),
+            "2B incremental step {} failed Pillar 2: {:?}",
+            step2.label,
+            step2.result.verify_numerical_invariants()
+        );
+        assert!(
+            stepn.result.verify_numerical_invariants().is_ok(),
+            "NB incremental step {} failed Pillar 2: {:?}",
+            stepn.label,
+            stepn.result.verify_numerical_invariants()
+        );
+        let ux_hb = step2.displacements_mm[na.len() + pad_center_idx][0];
+        let ux_nb = stepn.displacements_mm[na.len() + pad_center_idx][0];
+        assert!(
+            (ux_hb - ux_nb).abs() < 1e-5,
+            "2B vs NB incremental slip displacement mismatch on {}: {ux_hb:.6} vs {ux_nb:.6}",
+            step2.label
+        );
+        assert!(
+            (step2.signed_tangential_force_n[0] - stepn.signed_tangential_force_n[0]).abs() < 2.0,
+            "2B vs NB incremental signed Ft mismatch on {}",
+            step2.label
+        );
+        assert!(
+            step2.diagnostics.step_frictional_dissipation_mj >= 0.0,
+            "2nd Law violation: negative frictional dissipation"
+        );
+
+        let ccx_check = ccx_cycle_data.as_ref().map(|(disp_steps, rf_steps)| {
+            let ccx_ux = disp_steps[si][&(na.len() + pad_center_idx)][0];
+            let ccx_ft_x = -rf_steps[si][0];
+            let ccx_fn_y = rf_steps[si][1];
+            let ux_abs_err = (ux_hb - ccx_ux).abs();
+            let ft_abs_err = (step2.signed_tangential_force_n[0] - ccx_ft_x).abs();
+            (ccx_ux, ccx_ft_x, ccx_fn_y, ux_abs_err, ft_abs_err)
+        });
+        let ccx_str = if let Some((ccx_ux, ccx_ft_x, _, ux_abs_err, ft_abs_err)) = ccx_check {
+            format!(
+                "CCX: ux={ccx_ux:+.6}mm Ft_x={ccx_ft_x:+7.1}N | err=(du={ux_abs_err:.6}mm, dFt={ft_abs_err:.1}N)"
+            )
+        } else {
+            "CCX: skipped".into()
+        };
+
+        eprintln!(
+            "  {:<26} | HB_RM: ux={ux_hb:+.6}mm up_max={:.6}mm Ft_x={:+7.1}N slp={} Wf={:6.2}mJ | {}",
+            step2.label,
+            step2.diagnostics.max_plastic_slip_mm,
+            step2.signed_tangential_force_n[0],
+            step2.diagnostics.sliding_pairs,
+            step2.diagnostics.cumulative_frictional_dissipation_mj,
+            ccx_str
+        );
+
+        if let Some((ccx_ux, ccx_ft_x, ccx_fn_y, ux_abs_err, ft_abs_err)) = ccx_check {
+            assert!(
+                ux_abs_err < 0.0025,
+                "Step {} ux mismatch vs CCX: HB={ux_hb:.6} mm vs CCX={ccx_ux:.6} mm (err={ux_abs_err:.6} mm)",
+                step2.label
+            );
+            assert!(
+                ft_abs_err < 55.0,
+                "Step {} signed Ft_x mismatch vs CCX: HB={:.1} N vs CCX={ccx_ft_x:.1} N (err={ft_abs_err:.1} N)",
+                step2.label,
+                step2.signed_tangential_force_n[0]
+            );
+            assert!((ccx_fn_y - fn_total).abs() < 5.0);
+        }
+    }
+
+    let s1 = &inc_2b.steps[0];
+    let s2 = &inc_2b.steps[1];
+    let s3 = &inc_2b.steps[2];
+    let s4 = &inc_2b.steps[3];
+    let s5 = &inc_2b.steps[4];
+    let ux_s2 = s2.displacements_mm[na.len() + pad_center_idx][0];
+    let ux_s3 = s3.displacements_mm[na.len() + pad_center_idx][0];
+    let ux_s4 = s4.displacements_mm[na.len() + pad_center_idx][0];
+    let ux_s5 = s5.displacements_mm[na.len() + pad_center_idx][0];
+
+    // Step 1 (+1500 N): stick-dominated (at most tiny localized corner micro-slip < 0.001 mm, Wf < 0.5 mJ)
+    assert!(
+        s1.diagnostics.sliding_pairs < s1.diagnostics.active_pairs / 2
+            && s1.diagnostics.max_plastic_slip_mm < 1e-3
+            && s1.diagnostics.step_frictional_dissipation_mj < 0.5,
+        "Step 1 must be stick-dominated, got slp={}/{}, up={:.6}, Wf={:.4}",
+        s1.diagnostics.sliding_pairs,
+        s1.diagnostics.active_pairs,
+        s1.diagnostics.max_plastic_slip_mm,
+        s1.diagnostics.step_frictional_dissipation_mj
+    );
+    // Step 2 (+4000 N): full gross Coulomb slip (12/12 pairs) saturating at +2500 N
+    assert_eq!(
+        s2.diagnostics.sliding_pairs, s2.diagnostics.active_pairs,
+        "Step 2 must undergo full-interface Coulomb slip"
+    );
+    assert!(
+        (s2.signed_tangential_force_n[0] - f_lim).abs() < 5.0,
+        "Step 2 must saturate at +2500 N, got {:.1}",
+        s2.signed_tangential_force_n[0]
+    );
+    assert!(
+        ux_s2 > 0.055,
+        "Step 2 controlled slip must exceed 0.055 mm, got {ux_s2:.5}"
+    );
+    // Step 3 (+1500 N partial unload): 100% locked stick with zero extra dissipation and Ft near 0 N
+    assert_eq!(
+        s3.diagnostics.sliding_pairs, 0,
+        "Step 3 partial unload must re-stick completely"
+    );
+    assert!(
+        s3.diagnostics.step_frictional_dissipation_mj < 1e-9,
+        "Step 3 partial unload stick must dissipate zero frictional work"
+    );
+    assert!(
+        (ux_s3 - ux_s2).abs() < 0.004,
+        "Step 3 must retain locked slip"
+    );
+    assert!(
+        s3.signed_tangential_force_n[0].abs() < 150.0,
+        "Step 3 partial unload shear should drop near ~0 N, got {:.1}",
+        s3.signed_tangential_force_n[0]
+    );
+    // Step 4 (0 N full unload): locked permanent slip (> 0.065 mm) + reversed locked-in residual shear (~ -1452 N)!
+    assert!(
+        s4.diagnostics.sliding_pairs < s4.diagnostics.active_pairs / 2
+            && s4.diagnostics.step_frictional_dissipation_mj < 0.5,
+        "Step 4 full unload must stay locked in stick-dominated equilibrium, got slp={}/{}, dWf={:.4}",
+        s4.diagnostics.sliding_pairs,
+        s4.diagnostics.active_pairs,
+        s4.diagnostics.step_frictional_dissipation_mj
+    );
+    assert!(
+        ux_s4 > 0.065,
+        "Step 4 full unload MUST retain permanent plastic slip (> 0.065 mm), got {ux_s4:.5}"
+    );
+    assert!(
+        s4.signed_tangential_force_n[0] < -1_400.0,
+        "Step 4 full unload MUST show reversed locked-in residual shear (< -1400 N), got {:.1}",
+        s4.signed_tangential_force_n[0]
+    );
+    // Step 5 (-2000 N reverse shear): full-interface reverse Coulomb slip (-2500 N), unwinding slip & adding dissipation
+    assert_eq!(
+        s5.diagnostics.sliding_pairs, s5.diagnostics.active_pairs,
+        "Step 5 reverse shear must trigger full-interface reverse Coulomb slip"
+    );
+    assert!(
+        (s5.signed_tangential_force_n[0] + f_lim).abs() < 5.0,
+        "Step 5 reverse slip must saturate at -2500 N, got {:.1}",
+        s5.signed_tangential_force_n[0]
+    );
+    assert!(
+        ux_s5 < ux_s4 - 0.030 && ux_s5 > 0.010,
+        "Step 5 reverse slip must partially unwind slip from {ux_s4:.5} to ~0.024 mm, got {ux_s5:.5}"
+    );
+    assert!(
+        s5.diagnostics.cumulative_frictional_dissipation_mj
+            > s2.diagnostics.cumulative_frictional_dissipation_mj + 50.0,
+        "Reverse slip must strictly increase cumulative frictional dissipation (2nd Law)"
+    );
+
+    eprintln!(
+        "[MONOTONIC REG vs INCREMENTAL AT FULL UNLOAD Fx=0N] Monotonic Reg: Ft={:.1}N up={:.5}mm (REVERSIBLE) | Incremental RM: Ft_x={:+.1}N ux={:+.5}mm up={:.5}mm (PERMANENT SLIP + REVERSED SHEAR)",
+        reg_unload.transmitted_tangential_force_n,
+        reg_unload_diag.max_plastic_slip_mm,
+        s4.signed_tangential_force_n[0],
+        ux_s4,
+        s4.diagnostics.max_plastic_slip_mm
     );
 
     let _ = std::fs::remove_dir_all(&work_dir);

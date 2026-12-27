@@ -1267,6 +1267,150 @@ pub fn solve_elastoplastic_fem_with_schedule(
 // 5. MULTI-BODY ASSEMBLY CONTACT FEM (BONDED / COMPRESSION-ONLY + PRETENSION)
 // ============================================================================
 
+/// Lower bound of the near-slip incipient Coulomb yield-cone warning band (`||f_t|| / (mu * p_n) in [0.90, 0.975)`).
+pub const CONTACT_COULOMB_NEAR_SLIP_THRESHOLD: f64 = 0.90;
+
+/// Yield-cone saturation threshold (`||f_t|| / (mu * p_n) >= 0.975`) used by the monotonic
+/// regularized Coulomb solver (`eps_t = 1e-4 mm`, where tangential tangent stiffness drops to
+/// `(1 - 0.975^2)^(3/2) = 1.10%` of initial slope and `||u_t|| = 4.388 * eps_t`).
+pub const CONTACT_COULOMB_SLIDING_THRESHOLD: f64 = 0.975;
+
+/// Explicit assumption/caveat identifier documenting that single-shot displacement-regularized
+/// Coulomb friction (`f_t = mu * p_n * u_t / sqrt(||u_t||^2 + eps_t^2)`) is monotonic and
+/// path-independent/reversible upon unloading (use [`solve_multibody_contact_fem_incremental`] or
+/// [`solve_nbody_contact_fem_incremental`] for irreversible Coulomb slip hysteresis and unloading).
+pub const ASM_CONTACT_REGULARIZED_MONOTONIC: &str = "ASM-CONTACT-REGULARIZED-MONOTONIC";
+
+/// Constitutive friction formulation used in a multi-body contact solve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ContactFrictionFormulation {
+    /// Single-shot smooth regularized Coulomb potential `f_t = mu * p_n * u_t / sqrt(||u_t||^2 + eps_t^2)`.
+    /// Strictly monotonic and path-independent/reversible on unloading (`u_t^p = 0`).
+    RegularizedMonotonicReversible {
+        eps_t_mm: f64,
+        near_slip_threshold: f64,
+        sliding_threshold: f64,
+    },
+    /// Path-dependent incremental elastic-plastic Coulomb return-mapping
+    /// `f_t^trial = k_t * (u_t - u_t^p)`, exact yield criterion `||f_t^trial|| > mu * p_n`,
+    /// retaining permanent plastic slip `u_t^p` and non-negative frictional work across unloading.
+    IncrementalCoulombReturnMapping { tangent_penalty_k_t_n_per_mm: f64 },
+    /// Bonded or frictionless contact without a Coulomb friction cone.
+    NoCoulombFriction,
+}
+
+/// Explicit engineering assumption / physical model-limit caveat emitted by a contact solve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactAssumptionCaveat {
+    pub id: String,
+    pub summary: String,
+}
+
+/// Granular Coulomb traction-utilization & stick/near-slip/sliding regime diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContactCoulombDiagnostics {
+    pub formulation: ContactFrictionFormulation,
+    pub total_candidate_pairs: usize,
+    pub active_pairs: usize,
+    pub open_pairs: usize,
+    /// Active pairs strictly in stick (`utilization < 0.90`).
+    pub stick_pairs: usize,
+    /// Active pairs approaching the Coulomb yield cone (`0.90 <= utilization < 0.975` for
+    /// regularized friction; `0.90 <= ||f_t^trial||/(mu*p_n) <= 1.0` in stick for return-mapping).
+    pub near_slip_pairs: usize,
+    /// Active pairs in Coulomb slip (`utilization >= 0.975` for regularized; exact `||f_t^trial|| > mu*p_n` for return-mapping).
+    pub sliding_pairs: usize,
+    /// Peak local pair Coulomb utilization `max_i (||f_{t,i}|| / (mu * p_{n,i}))` over active pairs.
+    pub max_coulomb_utilization: f64,
+    /// Mean local pair Coulomb utilization over active pairs.
+    pub mean_coulomb_utilization: f64,
+    /// Global resultant Coulomb utilization `||sum f_t|| / (mu * sum p_n)`.
+    pub global_coulomb_utilization: f64,
+    /// Peak relative tangential displacement `max_i ||u_{t,i}||` across active pairs (mm).
+    pub max_tangential_slip_mm: f64,
+    /// Peak committed irreversible plastic slip `max_i ||u_{t,i}^p||` (mm; `0.0` for reversible regularized solves).
+    pub max_plastic_slip_mm: f64,
+    /// Frictional dissipation accumulated during this step (mJ = N*mm; `0.0` for reversible regularized solves).
+    pub step_frictional_dissipation_mj: f64,
+    /// Cumulative frictional dissipation across all committed steps (mJ = N*mm).
+    pub cumulative_frictional_dissipation_mj: f64,
+    /// Explicit engineering assumption caveats (including `ASM-CONTACT-REGULARIZED-MONOTONIC`
+    /// whenever the monotonic reversible regularized solver is used).
+    pub assumption_caveats: Vec<ContactAssumptionCaveat>,
+}
+
+/// Single load step for path-dependent incremental multi-step Coulomb contact return-mapping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactLoadStep {
+    pub label: String,
+    /// External nodal forces on the loaded body for this step `(node_idx, [fx, fy, fz] in N)`.
+    pub nodal_forces_n: Vec<(usize, [f64; 3])>,
+    /// Bolt pretension clamping force active during this step (N, `>= 0`).
+    #[serde(default)]
+    pub bolt_pretension_n: f64,
+}
+
+/// Committed equilibrium state at one step of an incremental 2-body Coulomb return-mapping solve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalContactStepResult {
+    pub step_index: usize,
+    pub label: String,
+    pub result: MultiBodyContactResult,
+    pub diagnostics: ContactCoulombDiagnostics,
+    /// Total nodal displacements `[Body A..., Body B...]` at the end of this step (mm).
+    pub displacements_mm: Vec<[f64; 3]>,
+    /// Signed 3D resultant tangential shear force transmitted from Body B into Body A (N);
+    /// matches external shear direction during loading and reverses sign under elastic snapback on unloading.
+    pub signed_tangential_force_n: [f64; 3],
+}
+
+/// Complete multi-step 2-body incremental Coulomb return-mapping contact result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalMultiBodyContactResult {
+    pub steps: Vec<IncrementalContactStepResult>,
+    pub all_steps_converged: bool,
+    pub cumulative_frictional_dissipation_mj: f64,
+    pub max_residual_plastic_slip_mm: f64,
+}
+
+/// Committed equilibrium state at one step of an incremental N-body Coulomb return-mapping solve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalNBodyContactStepResult {
+    pub step_index: usize,
+    pub label: String,
+    pub result: NBodyContactResult,
+    pub diagnostics: ContactCoulombDiagnostics,
+    /// Total nodal displacements across all bodies concatenated in body order (mm).
+    pub displacements_mm: Vec<[f64; 3]>,
+    /// Signed 3D resultant tangential shear force summed across discovered interfaces (N).
+    pub signed_tangential_force_n: [f64; 3],
+}
+
+/// Complete multi-step N-body incremental Coulomb return-mapping contact result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncrementalNBodyContactResult {
+    pub steps: Vec<IncrementalNBodyContactStepResult>,
+    pub all_steps_converged: bool,
+    pub cumulative_frictional_dissipation_mj: f64,
+    pub max_residual_plastic_slip_mm: f64,
+}
+
+fn regularized_monotonic_caveats(mu: f64, eps_t_mm: f64) -> Vec<ContactAssumptionCaveat> {
+    if mu > 0.0 {
+        vec![ContactAssumptionCaveat {
+            id: ASM_CONTACT_REGULARIZED_MONOTONIC.to_string(),
+            summary: format!(
+                "Single-shot contact uses smooth displacement-based Coulomb regularization f_t = mu*p_n*u_t/sqrt(||u_t||^2 + eps_t^2) (eps_t={eps_t_mm:.1e} mm, near-slip [{:.2}, {:.3}), sliding >= {:.3}). This formulation is path-independent/reversible under unloading (zero retained plastic slip u_t^p) and introduces ~4.39*eps_t regularization compliance at 97.5% saturation; use solve_multibody_contact_fem_incremental / solve_nbody_contact_fem_incremental for unloading hysteresis, permanent slip, and reverse shear.",
+                CONTACT_COULOMB_NEAR_SLIP_THRESHOLD,
+                CONTACT_COULOMB_SLIDING_THRESHOLD,
+                CONTACT_COULOMB_SLIDING_THRESHOLD
+            ),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Contact interface formulation between mating bodies in a multi-body FEM solve.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ContactMode {
@@ -1329,7 +1473,8 @@ pub struct MultiBodyContactResult {
     /// Total tangential friction/shear force transmitted across the contact interface (N, >= 0).
     #[serde(default)]
     pub transmitted_tangential_force_n: f64,
-    /// Number of active contact pairs currently in Coulomb slip (`|f_t| >= 0.89 * mu * f_n`).
+    /// Number of active contact pairs currently in Coulomb slip (`||f_t|| >= 0.975 * mu * f_n`
+    /// for monotonic regularized friction; exact `||f_t^trial|| > mu * f_n` for incremental return-mapping).
     #[serde(default)]
     pub sliding_contact_pairs: usize,
     /// Mean contact pressure across the interface (MPa).
@@ -1503,6 +1648,17 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
     input: &MultiBodyContactInput,
     penalty_scale: f64,
 ) -> Result<MultiBodyContactResult, String> {
+    solve_multibody_contact_fem_with_diagnostics(input, penalty_scale).map(|(res, _)| res)
+}
+
+/// Solves 2-body contact FEM with explicit `penalty_scale` and returns BOTH the
+/// [`MultiBodyContactResult`] and granular [`ContactCoulombDiagnostics`] (stick, near-slip
+/// `[0.90, 0.975)`, sliding `>= 0.975`, peak/mean/global Coulomb utilization, max tangential
+/// slip, and `ASM-CONTACT-REGULARIZED-MONOTONIC` model-limit caveat).
+pub fn solve_multibody_contact_fem_with_diagnostics(
+    input: &MultiBodyContactInput,
+    penalty_scale: f64,
+) -> Result<(MultiBodyContactResult, ContactCoulombDiagnostics), String> {
     if !penalty_scale.is_finite() || !(10.0..=1e6).contains(&penalty_scale) {
         return Err("Contact penalty_scale must be finite and in [10.0, 1e6]".into());
     }
@@ -2037,7 +2193,7 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
                 let coulomb_saturation = ut_mag / (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
                 // Physical Coulomb yield-cone saturation: classify as sliding only when tangential
                 // traction reaches >= 97.5% of the local Coulomb limit `mu * pn` (not at 89.4%).
-                sliding[pi] = coulomb_saturation >= 0.975;
+                sliding[pi] = coulomb_saturation >= CONTACT_COULOMB_SLIDING_THRESHOLD;
             } else {
                 sliding[pi] = false;
             }
@@ -2073,7 +2229,12 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
     let mut transmitted_normal_force_n = 0.0_f64;
     let mut ft_vec_sum = [0.0_f64; 3];
     let mut active_pairs = 0usize;
+    let mut stick_pairs = 0usize;
+    let mut near_slip_pairs = 0usize;
     let mut sliding_pairs = 0usize;
+    let mut max_coulomb_utilization = 0.0_f64;
+    let mut sum_coulomb_utilization = 0.0_f64;
+    let mut max_tangential_slip_mm = 0.0_f64;
     let mut max_contact_pressure_mpa = 0.0_f64;
     let mut max_coulomb_violation_n = 0.0_f64;
     let max_tension_contact_force_n = 0.0_f64;
@@ -2092,6 +2253,8 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
         let mut fc_stab_b = [0.0_f64; 3];
         if is_bonded {
             active_pairs += 1;
+            stick_pairs += 1;
+            max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
             let fn_comp = (-k_pen * du_n).max(0.0);
             transmitted_normal_force_n += fn_comp;
             let a_trib = slave_node_tributary_area_mm2(&surf_b, pair.slave_node, nc)
@@ -2112,6 +2275,7 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
             let g = pair.g0 + du_n;
             if g < 0.0 {
                 active_pairs += 1;
+                max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
                 let pn = -k_pen * g;
                 transmitted_normal_force_n += pn;
                 let a_trib = slave_node_tributary_area_mm2(&surf_b, pair.slave_node, nc)
@@ -2125,6 +2289,9 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
                     let r_reg = (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
                     let scale = (mu * pn) / r_reg;
                     let ft_pair_mag = scale * ut_mag;
+                    let util = ut_mag / r_reg;
+                    max_coulomb_utilization = max_coulomb_utilization.max(util);
+                    sum_coulomb_utilization += util;
                     max_coulomb_violation_n = max_coulomb_violation_n.max(ft_pair_mag - mu * pn);
                     for axis in 0..3 {
                         let ft_c = scale * ut[axis];
@@ -2133,7 +2300,13 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
                     }
                     if sliding[pi] {
                         sliding_pairs += 1;
+                    } else if util >= CONTACT_COULOMB_NEAR_SLIP_THRESHOLD {
+                        near_slip_pairs += 1;
+                    } else {
+                        stick_pairs += 1;
                     }
+                } else {
+                    stick_pairs += 1;
                 }
             }
         }
@@ -2226,26 +2399,941 @@ pub fn solve_multibody_contact_fem_with_penalty_scale(
         max_vm = max_vm.max(vm);
     }
 
-    Ok(MultiBodyContactResult {
+    let mean_coulomb_utilization = if active_pairs > 0 && mu > 0.0 {
+        sum_coulomb_utilization / (active_pairs as f64)
+    } else {
+        0.0
+    };
+    let global_coulomb_utilization = if mu > 0.0 && transmitted_normal_force_n > 1e-12 {
+        transmitted_tangential_force_n / (mu * transmitted_normal_force_n)
+    } else {
+        0.0
+    };
+    let diagnostics = ContactCoulombDiagnostics {
+        formulation: if !is_bonded && mu > 0.0 {
+            ContactFrictionFormulation::RegularizedMonotonicReversible {
+                eps_t_mm: EPS_T_MM,
+                near_slip_threshold: CONTACT_COULOMB_NEAR_SLIP_THRESHOLD,
+                sliding_threshold: CONTACT_COULOMB_SLIDING_THRESHOLD,
+            }
+        } else {
+            ContactFrictionFormulation::NoCoulombFriction
+        },
         total_candidate_pairs: pairs.len(),
-        active_contact_pairs: active_pairs,
-        active_set_iterations: as_iters,
-        converged,
-        transmitted_normal_force_n,
-        transmitted_tangential_force_n,
-        sliding_contact_pairs: sliding_pairs,
-        mean_contact_pressure_mpa: transmitted_normal_force_n / area_est,
-        max_displacement_mm: max_disp,
-        max_von_mises_mpa: max_vm,
-        dof_count: n_dof,
-        open_contact_pairs,
-        max_contact_pressure_mpa,
-        equilibrium_error_rel,
-        solver_residual_rel,
-        max_coulomb_violation_n,
-        max_tension_contact_force_n,
-        strain_energy_mj,
-        integrity: None,
+        active_pairs,
+        open_pairs: open_contact_pairs,
+        stick_pairs,
+        near_slip_pairs,
+        sliding_pairs,
+        max_coulomb_utilization,
+        mean_coulomb_utilization,
+        global_coulomb_utilization,
+        max_tangential_slip_mm,
+        max_plastic_slip_mm: 0.0,
+        step_frictional_dissipation_mj: 0.0,
+        cumulative_frictional_dissipation_mj: 0.0,
+        assumption_caveats: if is_bonded {
+            Vec::new()
+        } else {
+            regularized_monotonic_caveats(mu, EPS_T_MM)
+        },
+    };
+
+    Ok((
+        MultiBodyContactResult {
+            total_candidate_pairs: pairs.len(),
+            active_contact_pairs: active_pairs,
+            active_set_iterations: as_iters,
+            converged,
+            transmitted_normal_force_n,
+            transmitted_tangential_force_n,
+            sliding_contact_pairs: sliding_pairs,
+            mean_contact_pressure_mpa: transmitted_normal_force_n / area_est,
+            max_displacement_mm: max_disp,
+            max_von_mises_mpa: max_vm,
+            dof_count: n_dof,
+            open_contact_pairs,
+            max_contact_pressure_mpa,
+            equilibrium_error_rel,
+            solver_residual_rel,
+            max_coulomb_violation_n,
+            max_tension_contact_force_n,
+            strain_energy_mj,
+            integrity: None,
+        },
+        diagnostics,
+    ))
+}
+
+/// Solves path-dependent multi-step 2-body contact FEM using **exact incremental elastic-plastic
+/// Coulomb return-mapping** (`f_t^trial = k_t * (u_t - u_t^p)`, exact yield criterion
+/// `||f_t^trial|| > mu * p_n`, zero arbitrary `0.975` saturation threshold) with committed
+/// per-pair plastic slip history `u_t^p` across loading, partial unloading, full unloading, and
+/// reverse shear.
+pub fn solve_multibody_contact_fem_incremental(
+    input: &MultiBodyContactInput,
+    steps: &[ContactLoadStep],
+    penalty_scale: f64,
+) -> Result<IncrementalMultiBodyContactResult, String> {
+    if steps.is_empty() {
+        return Err("Incremental contact solve requires at least one ContactLoadStep".into());
+    }
+    if !penalty_scale.is_finite() || !(10.0..=1e6).contains(&penalty_scale) {
+        return Err("Contact penalty_scale must be finite and in [10.0, 1e6]".into());
+    }
+    let na = input.body_a.nodes_mm.len();
+    let nb = input.body_b.nodes_mm.len();
+    if na < 4 || nb < 4 || input.body_a.tets.is_empty() || input.body_b.tets.is_empty() {
+        return Err("Incremental contact FEM requires valid Tet4 meshes for both bodies".into());
+    }
+    let n_len = (input.contact_normal_a_to_b[0].powi(2)
+        + input.contact_normal_a_to_b[1].powi(2)
+        + input.contact_normal_a_to_b[2].powi(2))
+    .sqrt();
+    if !n_len.is_finite() || n_len < 1e-9 {
+        return Err("Contact normal must be finite and non-zero".into());
+    }
+    if let ContactMode::FrictionalCompressionOnly { friction_mu } = input.contact_mode {
+        if !friction_mu.is_finite() || friction_mu < 0.0 {
+            return Err("Coulomb friction coefficient friction_mu must be finite and >= 0".into());
+        }
+    }
+    if !input.contact_tolerance_mm.is_finite() || input.contact_tolerance_mm <= 0.0 {
+        return Err("Contact tolerance must be finite and positive".into());
+    }
+    let nc = [
+        input.contact_normal_a_to_b[0] / n_len,
+        input.contact_normal_a_to_b[1] / n_len,
+        input.contact_normal_a_to_b[2] / n_len,
+    ];
+    let tol = input.contact_tolerance_mm;
+    let tol_sq = tol * tol;
+
+    let surf_a = extract_body_exterior_surface(&input.body_a);
+    let surf_b = extract_body_exterior_surface(&input.body_b);
+    let mut pairs: Vec<NtsContactPair> = Vec::new();
+    for (ib, pb) in input.body_b.nodes_mm.iter().enumerate() {
+        if !surf_b.is_surface[ib] {
+            continue;
+        }
+        let opposes_nc = surf_b.incident_facets[ib]
+            .iter()
+            .any(|&(nfb, _)| nfb[0] * nc[0] + nfb[1] * nc[1] + nfb[2] * nc[2] < -0.35);
+        if !opposes_nc {
+            continue;
+        }
+        let mut best_d2 = tol_sq;
+        let mut best_hit: Option<([usize; 3], [f64; 3], [f64; 3])> = None;
+        for tri in &surf_a.triangles {
+            if tri.normal[0] * nc[0] + tri.normal[1] * nc[1] + tri.normal[2] * nc[2] <= 0.35 {
+                continue;
+            }
+            if pb[0] < tri.bmin[0] - tol
+                || pb[0] > tri.bmax[0] + tol
+                || pb[1] < tri.bmin[1] - tol
+                || pb[1] > tri.bmax[1] + tol
+                || pb[2] < tri.bmin[2] - tol
+                || pb[2] > tri.bmax[2] + tol
+            {
+                continue;
+            }
+            let pa0 = input.body_a.nodes_mm[tri.verts[0]];
+            let pa1 = input.body_a.nodes_mm[tri.verts[1]];
+            let pa2 = input.body_a.nodes_mm[tri.verts[2]];
+            let (q, w, d2) = closest_point_on_triangle(*pb, pa0, pa1, pa2);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_hit = Some((tri.verts, w, q));
+            }
+        }
+        if let Some((verts, raw_w, q)) = best_hit {
+            let weights = clean_barycentric_weights(raw_w);
+            let raw_g0 = (pb[0] - q[0]) * nc[0] + (pb[1] - q[1]) * nc[1] + (pb[2] - q[2]) * nc[2];
+            let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
+            pairs.push(NtsContactPair {
+                master_nodes: verts,
+                master_weights: weights,
+                slave_node: ib,
+                n_pair: nc,
+                g0,
+            });
+        }
+    }
+    if pairs.is_empty() {
+        return Err(format!(
+            "No mating contact node pairs found within {:.4} mm tolerance",
+            tol
+        ));
+    }
+
+    let total_nodes = na + nb;
+    let n_dof = total_nodes * 3;
+    let mut fixed_dof_set: HashSet<usize> = HashSet::new();
+    for &nid in &input.fixed_nodes_a {
+        if nid >= na {
+            return Err(format!(
+                "Contact Body A fixed node {nid} out of bounds (na={na})"
+            ));
+        }
+        fixed_dof_set.insert(3 * nid);
+        fixed_dof_set.insert(3 * nid + 1);
+        fixed_dof_set.insert(3 * nid + 2);
+    }
+    for &(nid, axis) in &input.fixed_dofs_a {
+        if nid >= na || axis >= 3 {
+            return Err(format!(
+                "Contact Body A fixed DOF ({nid}, {axis}) out of bounds"
+            ));
+        }
+        fixed_dof_set.insert(3 * nid + axis);
+    }
+    for &(nid, axis) in &input.fixed_dofs_b {
+        if nid >= nb || axis >= 3 {
+            return Err(format!(
+                "Contact Body B fixed DOF ({nid}, {axis}) out of bounds"
+            ));
+        }
+        fixed_dof_set.insert(3 * (na + nid) + axis);
+    }
+    if fixed_dof_set.len() < 6 {
+        return Err("Incremental contact FEM requires at least 6 constrained DOFs".into());
+    }
+
+    struct ElemInfo {
+        dofs: [usize; 12],
+        b: [[f64; 12]; 6],
+        d_mat: [[f64; 6]; 6],
+    }
+    let mut base_triplets: Vec<(usize, usize, f64)> = Vec::new();
+    let mut all_elems: Vec<ElemInfo> =
+        Vec::with_capacity(input.body_a.tets.len() + input.body_b.tets.len());
+    let mut max_diag_k = 0.0_f64;
+
+    for (body, node_offset) in [(&input.body_a, 0usize), (&input.body_b, na)] {
+        if !body.youngs_modulus_mpa.is_finite()
+            || body.youngs_modulus_mpa <= 0.0
+            || !body.poissons_ratio.is_finite()
+            || body.poissons_ratio <= -0.95
+            || body.poissons_ratio >= 0.495
+        {
+            return Err(format!(
+                "Invalid elastic constants (E, nu) on body '{}'",
+                body.name
+            ));
+        }
+        let n_body = body.nodes_mm.len();
+        let d_mat = isotropic_d_matrix(body.youngs_modulus_mpa, body.poissons_ratio);
+        for &tet in &body.tets {
+            if tet.iter().any(|&id| id >= n_body) {
+                return Err(format!(
+                    "Tet4 node index out of bounds on body '{}'",
+                    body.name
+                ));
+            }
+            let pts = [
+                body.nodes_mm[tet[0]],
+                body.nodes_mm[tet[1]],
+                body.nodes_mm[tet[2]],
+                body.nodes_mm[tet[3]],
+            ];
+            let (vol, grads) = tet4_vol_and_grads_strict(pts).map_err(|reason| {
+                format!(
+                    "Invalid Tet4 element {:?} on body '{}' in incremental contact FEM: {reason}",
+                    tet, body.name
+                )
+            })?;
+            let b = tet4_b_matrix(&grads);
+            let mut db = [[0.0_f64; 12]; 6];
+            for i in 0..6 {
+                for j in 0..12 {
+                    let mut s = 0.0;
+                    for m in 0..6 {
+                        s += d_mat[i][m] * b[m][j];
+                    }
+                    db[i][j] = s;
+                }
+            }
+            let dofs = [
+                3 * (node_offset + tet[0]),
+                3 * (node_offset + tet[0]) + 1,
+                3 * (node_offset + tet[0]) + 2,
+                3 * (node_offset + tet[1]),
+                3 * (node_offset + tet[1]) + 1,
+                3 * (node_offset + tet[1]) + 2,
+                3 * (node_offset + tet[2]),
+                3 * (node_offset + tet[2]) + 1,
+                3 * (node_offset + tet[2]) + 2,
+                3 * (node_offset + tet[3]),
+                3 * (node_offset + tet[3]) + 1,
+                3 * (node_offset + tet[3]) + 2,
+            ];
+            for i in 0..12 {
+                if fixed_dof_set.contains(&dofs[i]) {
+                    continue;
+                }
+                for j in i..12 {
+                    if fixed_dof_set.contains(&dofs[j]) {
+                        continue;
+                    }
+                    let mut ke = 0.0;
+                    for m in 0..6 {
+                        ke += b[m][i] * db[m][j];
+                    }
+                    ke *= vol;
+                    if i == j {
+                        max_diag_k = max_diag_k.max(ke);
+                    }
+                    if ke.abs() > 0.0 {
+                        base_triplets.push((dofs[i], dofs[j], ke));
+                    }
+                }
+            }
+            all_elems.push(ElemInfo { dofs, b, d_mat });
+        }
+    }
+    for &fd in &fixed_dof_set {
+        base_triplets.push((fd, fd, 1.0));
+    }
+    let k_elastic = SparseSymCsc::try_from_triplets(n_dof, &base_triplets)?;
+
+    let k_pen = (max_diag_k * penalty_scale).max(1e6);
+    let k_t = 0.5 * k_pen;
+    let k_stab = (max_diag_k * 1e-6).max(1e-2);
+    let is_bonded = matches!(input.contact_mode, ContactMode::Bonded);
+    let mu = match input.contact_mode {
+        ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
+        _ => 0.0,
+    };
+
+    let area_est = if input.contact_area_mm2 > 1e-6 {
+        input.contact_area_mm2
+    } else {
+        let mut umin = f64::INFINITY;
+        let mut umax = f64::NEG_INFINITY;
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        let (t1, t2) = orthonormal_tangent_basis(nc);
+        for pair in &pairs {
+            let p = input.body_b.nodes_mm[pair.slave_node];
+            let u = p[0] * t1[0] + p[1] * t1[1] + p[2] * t1[2];
+            let v = p[0] * t2[0] + p[1] * t2[1] + p[2] * t2[2];
+            umin = umin.min(u);
+            umax = umax.max(u);
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+        }
+        ((umax - umin) * (vmax - vmin)).max(1.0)
+    };
+    let min_trib_floor = (area_est / (pairs.len().max(1) as f64)) * 0.1;
+
+    let mut contact_nodes_a: HashSet<usize> = HashSet::new();
+    let mut contact_nodes_b: HashSet<usize> = HashSet::new();
+    let mut contact_points: Vec<[f64; 3]> = Vec::with_capacity(pairs.len());
+    for pair in &pairs {
+        contact_nodes_b.insert(pair.slave_node);
+        contact_points.push(input.body_b.nodes_mm[pair.slave_node]);
+        for k in 0..3 {
+            if pair.master_weights[k] > 0.0 {
+                contact_nodes_a.insert(pair.master_nodes[k]);
+            }
+        }
+    }
+
+    // Committed plastic slip vector u_t^p per pair (strictly orthogonal to nc)
+    let mut u_p_committed: Vec<[f64; 3]> = vec![[0.0; 3]; pairs.len()];
+    let mut u_vec = vec![0.0_f64; n_dof];
+    let mut cumulative_frictional_dissipation_mj = 0.0_f64;
+    let mut step_results: Vec<IncrementalContactStepResult> = Vec::with_capacity(steps.len());
+    let mut all_steps_converged = true;
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        if !step.bolt_pretension_n.is_finite() || step.bolt_pretension_n < 0.0 {
+            return Err(format!(
+                "Incremental contact step {} ('{}') has invalid bolt_pretension_n={}",
+                step_idx, step.label, step.bolt_pretension_n
+            ));
+        }
+        let mut f_vec = vec![0.0_f64; n_dof];
+        for &(nid, f) in &step.nodal_forces_n {
+            if nid >= nb {
+                return Err(format!(
+                    "Incremental contact step {} force node {nid} out of bounds (nb={nb})",
+                    step_idx
+                ));
+            }
+            for (axis, &fc) in f.iter().enumerate() {
+                if !fc.is_finite() {
+                    return Err(format!(
+                        "Non-finite incremental contact force on step {} node {nid} axis {axis}",
+                        step_idx
+                    ));
+                }
+                let d = 3 * (na + nid) + axis;
+                if !fixed_dof_set.contains(&d) {
+                    f_vec[d] += fc;
+                }
+            }
+        }
+        if step.bolt_pretension_n > 0.0 {
+            apply_outer_face_bolt_pretension(
+                &mut f_vec,
+                &fixed_dof_set,
+                &input.body_a,
+                &surf_a,
+                0,
+                &input.body_b,
+                &surf_b,
+                na,
+                &contact_nodes_a,
+                &contact_nodes_b,
+                &contact_points,
+                nc,
+                step.bolt_pretension_n,
+            )?;
+        }
+
+        let f_ext_norm = f_vec
+            .iter()
+            .enumerate()
+            .filter(|(d, _)| !fixed_dof_set.contains(d))
+            .map(|(_, v)| v * v)
+            .sum::<f64>()
+            .sqrt();
+        let max_press_fit_force = pairs
+            .iter()
+            .filter(|p| p.g0 < 0.0)
+            .map(|p| -k_pen * p.g0)
+            .fold(0.0_f64, f64::max);
+        let f_ref = f_ext_norm.max(max_press_fit_force).max(1.0);
+
+        let u_step_start = u_vec.clone();
+        let mut as_iters = 0usize;
+        let mut step_converged = false;
+
+        if is_bonded {
+            as_iters = 1;
+            let mut triplets = base_triplets.clone();
+            let c_bonded = [[k_pen, 0.0, 0.0], [0.0, k_pen, 0.0], [0.0, 0.0, k_pen]];
+            for pair in &pairs {
+                push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &c_bonded);
+            }
+            let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+            let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
+            u_vec = u_sol;
+            step_converged = true;
+        } else {
+            // Warm-start Stage 1 Signorini active-set predictor on initial step (handles flush g0 == 0
+            // without launching unpenalized rigid-body overshoot on iteration 0).
+            if step_idx == 0 {
+                let mut pred_active: Vec<bool> = pairs.iter().map(|p| p.g0 <= 0.0).collect();
+                for _pred_it in 0..6 {
+                    let mut triplets = base_triplets.clone();
+                    let mut rhs = f_vec.clone();
+                    for (pi, pair) in pairs.iter().enumerate() {
+                        let (kn, kt_p) = if pred_active[pi] {
+                            (k_pen, if mu > 0.0 { k_t } else { k_stab })
+                        } else {
+                            (k_stab, k_stab)
+                        };
+                        let mut kc = [[0.0_f64; 3]; 3];
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                let nn = nc[r] * nc[c];
+                                let delta = if r == c { 1.0 } else { 0.0 };
+                                kc[r][c] = kn * nn + kt_p * (delta - nn);
+                            }
+                        }
+                        push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &kc);
+                        if pred_active[pi] && pair.g0.abs() > 0.0 {
+                            scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, 0, na, k_pen);
+                        }
+                    }
+                    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+                    let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+                    u_vec = u_sol;
+                    let mut changed = false;
+                    for (pi, pair) in pairs.iter().enumerate() {
+                        let du = nts_pair_du(pair, 0, na, &u_vec);
+                        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                        let now_act = (pair.g0 + du_n) < 0.0;
+                        if now_act != pred_active[pi] {
+                            pred_active[pi] = now_act;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+
+            // Exact incremental return-mapping residual evaluator at fixed u_p_committed
+            let eval_rm_residual = |u: &[f64]| -> (Vec<f64>, f64) {
+                let mut f_int = k_elastic.matvec(u);
+                for (pi, pair) in pairs.iter().enumerate() {
+                    let du = nts_pair_du(pair, 0, na, u);
+                    let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                    let g = pair.g0 + du_n;
+                    let mut fc_on_b = [k_stab * du[0], k_stab * du[1], k_stab * du[2]];
+                    if g < 0.0 {
+                        let pn = -k_pen * g;
+                        for axis in 0..3 {
+                            fc_on_b[axis] -= pn * nc[axis];
+                        }
+                        if mu > 0.0 {
+                            let ut = [
+                                du[0] - du_n * nc[0],
+                                du[1] - du_n * nc[1],
+                                du[2] - du_n * nc[2],
+                            ];
+                            let up = u_p_committed[pi];
+                            let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                            let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
+                            let e_tr = [
+                                raw_e[0] - en * nc[0],
+                                raw_e[1] - en * nc[1],
+                                raw_e[2] - en * nc[2],
+                            ];
+                            let f_tr = [k_t * e_tr[0], k_t * e_tr[1], k_t * e_tr[2]];
+                            let f_tr_mag =
+                                (f_tr[0] * f_tr[0] + f_tr[1] * f_tr[1] + f_tr[2] * f_tr[2]).sqrt();
+                            let lim = mu * pn;
+                            if f_tr_mag <= lim {
+                                for axis in 0..3 {
+                                    fc_on_b[axis] += f_tr[axis];
+                                }
+                            } else if f_tr_mag > 1e-18 {
+                                let scale = lim / f_tr_mag;
+                                for axis in 0..3 {
+                                    fc_on_b[axis] += scale * f_tr[axis];
+                                }
+                            }
+                        }
+                    }
+                    let db = 3 * (na + pair.slave_node);
+                    for (axis, &fc) in fc_on_b.iter().enumerate() {
+                        f_int[db + axis] += fc;
+                        for k in 0..3 {
+                            let w = pair.master_weights[k];
+                            if w > 0.0 {
+                                let da = 3 * pair.master_nodes[k];
+                                f_int[da + axis] -= w * fc;
+                            }
+                        }
+                    }
+                }
+                let mut res = vec![0.0_f64; n_dof];
+                let mut norm_sq = 0.0_f64;
+                for d in 0..n_dof {
+                    if !fixed_dof_set.contains(&d) {
+                        let r = f_vec[d] - f_int[d];
+                        res[d] = r;
+                        norm_sq += r * r;
+                    }
+                }
+                (res, norm_sq.sqrt())
+            };
+
+            let mut use_secant_fallback = false;
+            for _it in 0..64 {
+                as_iters += 1;
+                let (rhs, r0) = eval_rm_residual(&u_vec);
+                if r0 <= 1e-6 * f_ref {
+                    step_converged = true;
+                    break;
+                }
+
+                let mut triplets = base_triplets.clone();
+                for (pi, pair) in pairs.iter().enumerate() {
+                    let du = nts_pair_du(pair, 0, na, &u_vec);
+                    let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                    let g = pair.g0 + du_n;
+                    let mut c_blk = [[k_stab, 0.0, 0.0], [0.0, k_stab, 0.0], [0.0, 0.0, k_stab]];
+                    if g < 0.0 {
+                        let pn = -k_pen * g;
+                        let ut = [
+                            du[0] - du_n * nc[0],
+                            du[1] - du_n * nc[1],
+                            du[2] - du_n * nc[2],
+                        ];
+                        let up = u_p_committed[pi];
+                        let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                        let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
+                        let e_tr = [
+                            raw_e[0] - en * nc[0],
+                            raw_e[1] - en * nc[1],
+                            raw_e[2] - en * nc[2],
+                        ];
+                        let e_mag =
+                            (e_tr[0] * e_tr[0] + e_tr[1] * e_tr[1] + e_tr[2] * e_tr[2]).sqrt();
+                        let lim = mu * pn;
+                        let in_slip = mu > 0.0 && k_t * e_mag > lim && e_mag > 1e-18;
+                        let t_hat = if in_slip {
+                            [e_tr[0] / e_mag, e_tr[1] / e_mag, e_tr[2] / e_mag]
+                        } else {
+                            [0.0; 3]
+                        };
+                        let k_sec = if in_slip { (lim / e_mag).min(k_t) } else { k_t };
+                        for (r, row) in c_blk.iter_mut().enumerate() {
+                            for (c, cell) in row.iter_mut().enumerate() {
+                                let nn = nc[r] * nc[c];
+                                *cell += k_pen * nn;
+                                if mu > 0.0 {
+                                    let p_t = (if r == c { 1.0 } else { 0.0 }) - nn;
+                                    if !in_slip {
+                                        *cell += k_t * p_t;
+                                    } else if use_secant_fallback {
+                                        *cell += k_sec * p_t;
+                                    } else {
+                                        *cell += k_sec * (p_t - t_hat[r] * t_hat[c]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &c_blk);
+                }
+
+                let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+                let (du_step, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+                let max_du = du_step
+                    .iter()
+                    .enumerate()
+                    .filter(|(d, _)| !fixed_dof_set.contains(d))
+                    .map(|(_, v)| v.abs())
+                    .fold(0.0_f64, f64::max);
+                if max_du <= 1e-12 && r0 <= 1e-4 * f_ref {
+                    step_converged = true;
+                    break;
+                }
+
+                let mut alpha = 1.0_f64;
+                let mut best_u: Option<(f64, Vec<f64>)> = None;
+                let mut accepted = false;
+                for _ls in 0..12 {
+                    let mut u_try = u_vec.clone();
+                    for d in 0..n_dof {
+                        if !fixed_dof_set.contains(&d) {
+                            u_try[d] += alpha * du_step[d];
+                        }
+                    }
+                    let (_, r_try) = eval_rm_residual(&u_try);
+                    if r_try.is_finite() {
+                        if r_try <= (1.0 - 1e-4 * alpha) * r0 || r_try <= 1e-6 * f_ref {
+                            u_vec = u_try;
+                            if r_try <= 1e-6 * f_ref {
+                                step_converged = true;
+                            }
+                            accepted = true;
+                            use_secant_fallback = false;
+                            break;
+                        }
+                        if best_u.as_ref().is_none_or(|(b, _)| r_try < *b) {
+                            best_u = Some((r_try, u_try));
+                        }
+                    }
+                    alpha *= 0.5;
+                }
+                if step_converged {
+                    break;
+                }
+                if !accepted {
+                    use_secant_fallback = !use_secant_fallback;
+                    if let Some((r_best, u_best)) = best_u {
+                        if r_best < r0 * 1.05 {
+                            u_vec = u_best;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Evaluate post-solve forces, commit plastic slip u_t^p if converged, and compute diagnostics
+        let mut f_int_phys = k_elastic.matvec(&u_vec);
+        let mut f_int_full = f_int_phys.clone();
+        let mut transmitted_normal_force_n = 0.0_f64;
+        let mut ft_vec_sum = [0.0_f64; 3];
+        let mut active_pairs = 0usize;
+        let mut stick_pairs = 0usize;
+        let mut near_slip_pairs = 0usize;
+        let mut sliding_pairs = 0usize;
+        let mut max_coulomb_utilization = 0.0_f64;
+        let mut sum_coulomb_utilization = 0.0_f64;
+        let mut max_tangential_slip_mm = 0.0_f64;
+        let mut max_plastic_slip_mm = 0.0_f64;
+        let mut step_frictional_dissipation_mj = 0.0_f64;
+        let mut max_contact_pressure_mpa = 0.0_f64;
+        let mut max_coulomb_violation_n = 0.0_f64;
+        let max_tension_contact_force_n = 0.0_f64;
+        let mut u_p_next = u_p_committed.clone();
+
+        for (pi, pair) in pairs.iter().enumerate() {
+            let du = nts_pair_du(pair, 0, na, &u_vec);
+            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+            let ut = [
+                du[0] - du_n * nc[0],
+                du[1] - du_n * nc[1],
+                du[2] - du_n * nc[2],
+            ];
+            let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+            let mut fc_phys_b = [0.0_f64; 3];
+            let mut fc_stab_b = [0.0_f64; 3];
+            if is_bonded {
+                active_pairs += 1;
+                stick_pairs += 1;
+                max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
+                let fn_comp = (-k_pen * du_n).max(0.0);
+                transmitted_normal_force_n += fn_comp;
+                let a_trib = slave_node_tributary_area_mm2(&surf_b, pair.slave_node, nc)
+                    .max(min_trib_floor)
+                    .max(1e-6);
+                max_contact_pressure_mpa = max_contact_pressure_mpa.max(fn_comp / a_trib);
+                for axis in 0..3 {
+                    fc_phys_b[axis] = k_pen * du[axis];
+                    ft_vec_sum[axis] += k_pen * ut[axis];
+                }
+            } else {
+                for axis in 0..3 {
+                    fc_stab_b[axis] = k_stab * du[axis];
+                }
+                let g = pair.g0 + du_n;
+                if g < 0.0 {
+                    active_pairs += 1;
+                    max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
+                    let pn = -k_pen * g;
+                    transmitted_normal_force_n += pn;
+                    let a_trib = slave_node_tributary_area_mm2(&surf_b, pair.slave_node, nc)
+                        .max(min_trib_floor)
+                        .max(1e-6);
+                    max_contact_pressure_mpa = max_contact_pressure_mpa.max(pn / a_trib);
+                    for axis in 0..3 {
+                        fc_phys_b[axis] -= pn * nc[axis];
+                    }
+                    if mu > 0.0 {
+                        let up = u_p_committed[pi];
+                        let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                        let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
+                        let e_tr = [
+                            raw_e[0] - en * nc[0],
+                            raw_e[1] - en * nc[1],
+                            raw_e[2] - en * nc[2],
+                        ];
+                        let f_tr = [k_t * e_tr[0], k_t * e_tr[1], k_t * e_tr[2]];
+                        let f_tr_mag =
+                            (f_tr[0] * f_tr[0] + f_tr[1] * f_tr[1] + f_tr[2] * f_tr[2]).sqrt();
+                        let lim = mu * pn;
+                        let (ft_vec, pair_slipped, util) = if f_tr_mag <= lim {
+                            let u_ratio = if lim > 1e-12 { f_tr_mag / lim } else { 0.0 };
+                            (f_tr, false, u_ratio)
+                        } else if f_tr_mag > 1e-18 {
+                            let t_hat =
+                                [f_tr[0] / f_tr_mag, f_tr[1] / f_tr_mag, f_tr[2] / f_tr_mag];
+                            let du_p_mag = (f_tr_mag - lim) / k_t;
+                            u_p_next[pi] = [
+                                up[0] + du_p_mag * t_hat[0],
+                                up[1] + du_p_mag * t_hat[1],
+                                up[2] + du_p_mag * t_hat[2],
+                            ];
+                            step_frictional_dissipation_mj += lim * du_p_mag;
+                            ([lim * t_hat[0], lim * t_hat[1], lim * t_hat[2]], true, 1.0)
+                        } else {
+                            ([0.0; 3], false, 0.0)
+                        };
+                        let ft_mag =
+                            (ft_vec[0] * ft_vec[0] + ft_vec[1] * ft_vec[1] + ft_vec[2] * ft_vec[2])
+                                .sqrt();
+                        max_coulomb_violation_n = max_coulomb_violation_n.max(ft_mag - lim);
+                        max_coulomb_utilization = max_coulomb_utilization.max(util);
+                        sum_coulomb_utilization += util;
+                        for axis in 0..3 {
+                            fc_phys_b[axis] += ft_vec[axis];
+                            ft_vec_sum[axis] += ft_vec[axis];
+                        }
+                        if pair_slipped {
+                            sliding_pairs += 1;
+                        } else if util >= CONTACT_COULOMB_NEAR_SLIP_THRESHOLD {
+                            near_slip_pairs += 1;
+                        } else {
+                            stick_pairs += 1;
+                        }
+                    } else {
+                        stick_pairs += 1;
+                    }
+                } else {
+                    // Gap opened: reset slip origin to current tangential offset so re-contact is traction-free
+                    u_p_next[pi] = ut;
+                }
+            }
+            let up_mag = (u_p_next[pi][0] * u_p_next[pi][0]
+                + u_p_next[pi][1] * u_p_next[pi][1]
+                + u_p_next[pi][2] * u_p_next[pi][2])
+                .sqrt();
+            max_plastic_slip_mm = max_plastic_slip_mm.max(up_mag);
+
+            let db = 3 * (na + pair.slave_node);
+            for axis in 0..3 {
+                let fp = fc_phys_b[axis];
+                let ff = fp + fc_stab_b[axis];
+                f_int_phys[db + axis] += fp;
+                f_int_full[db + axis] += ff;
+                for k in 0..3 {
+                    let w = pair.master_weights[k];
+                    if w > 0.0 {
+                        let da = 3 * pair.master_nodes[k];
+                        f_int_phys[da + axis] -= w * fp;
+                        f_int_full[da + axis] -= w * ff;
+                    }
+                }
+            }
+        }
+
+        if step_converged {
+            u_p_committed = u_p_next;
+            cumulative_frictional_dissipation_mj += step_frictional_dissipation_mj;
+        } else {
+            all_steps_converged = false;
+            u_vec = u_step_start;
+        }
+
+        let transmitted_tangential_force_n = (ft_vec_sum[0] * ft_vec_sum[0]
+            + ft_vec_sum[1] * ft_vec_sum[1]
+            + ft_vec_sum[2] * ft_vec_sum[2])
+            .sqrt();
+        let open_contact_pairs = pairs.len().saturating_sub(active_pairs);
+
+        let mut res_phys_sq = 0.0_f64;
+        let mut res_full_sq = 0.0_f64;
+        for d in 0..n_dof {
+            if !fixed_dof_set.contains(&d) {
+                let rp = f_vec[d] - f_int_phys[d];
+                let rf = f_vec[d] - f_int_full[d];
+                res_phys_sq += rp * rp;
+                res_full_sq += rf * rf;
+            }
+        }
+        let equilibrium_error_rel = res_phys_sq.sqrt() / f_ref;
+        let solver_residual_rel = res_full_sq.sqrt() / f_ref;
+        let ku_el = k_elastic.matvec(&u_vec);
+        let mut strain_energy_mj = 0.0_f64;
+        for d in 0..n_dof {
+            if !fixed_dof_set.contains(&d) {
+                strain_energy_mj += 0.5 * u_vec[d] * ku_el[d];
+            }
+        }
+        if strain_energy_mj < 0.0 && strain_energy_mj > -1e-12 {
+            strain_energy_mj = 0.0;
+        }
+
+        let mut displacements_mm = Vec::with_capacity(total_nodes);
+        let mut max_disp = 0.0_f64;
+        for i in 0..total_nodes {
+            let u = [u_vec[3 * i], u_vec[3 * i + 1], u_vec[3 * i + 2]];
+            max_disp = max_disp.max((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+            displacements_mm.push(u);
+        }
+        let mut max_vm = 0.0_f64;
+        for el in &all_elems {
+            let mut eps = [0.0_f64; 6];
+            for i in 0..6 {
+                let mut s = 0.0;
+                for j in 0..12 {
+                    s += el.b[i][j] * u_vec[el.dofs[j]];
+                }
+                eps[i] = s;
+            }
+            let mut sig = [0.0_f64; 6];
+            for i in 0..6 {
+                let mut s = 0.0;
+                for j in 0..6 {
+                    s += el.d_mat[i][j] * eps[j];
+                }
+                sig[i] = s;
+            }
+            let d01 = sig[0] - sig[1];
+            let d12 = sig[1] - sig[2];
+            let d20 = sig[2] - sig[0];
+            let vm = (0.5
+                * (d01 * d01
+                    + d12 * d12
+                    + d20 * d20
+                    + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])))
+                .sqrt();
+            max_vm = max_vm.max(vm);
+        }
+
+        let mean_coulomb_utilization = if active_pairs > 0 && mu > 0.0 {
+            sum_coulomb_utilization / (active_pairs as f64)
+        } else {
+            0.0
+        };
+        let global_coulomb_utilization = if mu > 0.0 && transmitted_normal_force_n > 1e-12 {
+            transmitted_tangential_force_n / (mu * transmitted_normal_force_n)
+        } else {
+            0.0
+        };
+
+        step_results.push(IncrementalContactStepResult {
+            step_index: step_idx,
+            label: step.label.clone(),
+            result: MultiBodyContactResult {
+                total_candidate_pairs: pairs.len(),
+                active_contact_pairs: active_pairs,
+                active_set_iterations: as_iters,
+                converged: step_converged,
+                transmitted_normal_force_n,
+                transmitted_tangential_force_n,
+                sliding_contact_pairs: sliding_pairs,
+                mean_contact_pressure_mpa: transmitted_normal_force_n / area_est,
+                max_displacement_mm: max_disp,
+                max_von_mises_mpa: max_vm,
+                dof_count: n_dof,
+                open_contact_pairs,
+                max_contact_pressure_mpa,
+                equilibrium_error_rel,
+                solver_residual_rel,
+                max_coulomb_violation_n,
+                max_tension_contact_force_n,
+                strain_energy_mj,
+                integrity: None,
+            },
+            diagnostics: ContactCoulombDiagnostics {
+                formulation: if !is_bonded && mu > 0.0 {
+                    ContactFrictionFormulation::IncrementalCoulombReturnMapping {
+                        tangent_penalty_k_t_n_per_mm: k_t,
+                    }
+                } else {
+                    ContactFrictionFormulation::NoCoulombFriction
+                },
+                total_candidate_pairs: pairs.len(),
+                active_pairs,
+                open_pairs: open_contact_pairs,
+                stick_pairs,
+                near_slip_pairs,
+                sliding_pairs,
+                max_coulomb_utilization,
+                mean_coulomb_utilization,
+                global_coulomb_utilization,
+                max_tangential_slip_mm,
+                max_plastic_slip_mm,
+                step_frictional_dissipation_mj,
+                cumulative_frictional_dissipation_mj,
+                assumption_caveats: Vec::new(),
+            },
+            displacements_mm,
+            signed_tangential_force_n: ft_vec_sum,
+        });
+    }
+
+    let max_residual_plastic_slip_mm = u_p_committed
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+        .fold(0.0_f64, f64::max);
+
+    Ok(IncrementalMultiBodyContactResult {
+        steps: step_results,
+        all_steps_converged,
+        cumulative_frictional_dissipation_mj,
+        max_residual_plastic_slip_mm,
     })
 }
 
@@ -2690,7 +3778,7 @@ fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) 
 /// unique collinear stack path between `fixed_body_index` and `loaded_body_index`) and applied
 /// across outer bearing faces — NEVER blindly applied to unrelated interfaces.
 pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContactResult, String> {
-    solve_nbody_contact_fem_impl(input, None, 200.0)
+    solve_nbody_contact_fem_impl(input, None, 200.0).map(|(res, _)| res)
 }
 
 /// Solves N-body assembly contact FEM with explicit per-interface bolt pretension targets.
@@ -2702,7 +3790,7 @@ pub fn solve_nbody_contact_fem_with_pretensions(
     input: &NBodyContactInput,
     interface_pretensions: &[InterfaceBoltPretension],
 ) -> Result<NBodyContactResult, String> {
-    solve_nbody_contact_fem_impl(input, Some(interface_pretensions), 200.0)
+    solve_nbody_contact_fem_impl(input, Some(interface_pretensions), 200.0).map(|(res, _)| res)
 }
 
 /// Solves N-body assembly contact FEM with optional explicit per-interface pretensions and
@@ -2712,6 +3800,18 @@ pub fn solve_nbody_contact_fem_with_options(
     explicit_pretensions: Option<&[InterfaceBoltPretension]>,
     penalty_scale: f64,
 ) -> Result<NBodyContactResult, String> {
+    solve_nbody_contact_fem_with_diagnostics(input, explicit_pretensions, penalty_scale)
+        .map(|(res, _)| res)
+}
+
+/// Solves N-body assembly contact FEM and returns BOTH the [`NBodyContactResult`] and granular
+/// [`ContactCoulombDiagnostics`] (stick, near-slip `[0.90, 0.975)`, sliding `>= 0.975`, peak/mean/
+/// global Coulomb utilization, max tangential slip, and `ASM-CONTACT-REGULARIZED-MONOTONIC` caveat).
+pub fn solve_nbody_contact_fem_with_diagnostics(
+    input: &NBodyContactInput,
+    explicit_pretensions: Option<&[InterfaceBoltPretension]>,
+    penalty_scale: f64,
+) -> Result<(NBodyContactResult, ContactCoulombDiagnostics), String> {
     solve_nbody_contact_fem_impl(input, explicit_pretensions, penalty_scale)
 }
 
@@ -2719,7 +3819,7 @@ fn solve_nbody_contact_fem_impl(
     input: &NBodyContactInput,
     explicit_pretensions: Option<&[InterfaceBoltPretension]>,
     penalty_scale: f64,
-) -> Result<NBodyContactResult, String> {
+) -> Result<(NBodyContactResult, ContactCoulombDiagnostics), String> {
     if !penalty_scale.is_finite() || !(10.0..=1e6).contains(&penalty_scale) {
         return Err("N-body contact penalty_scale must be finite and in [10.0, 1e6]".into());
     }
@@ -3488,7 +4588,7 @@ fn solve_nbody_contact_fem_impl(
             let mut alpha = 1.0_f64;
             let mut best_u: Option<(f64, Vec<f64>, Vec<bool>)> = None;
             let mut accepted = false;
-            for _ls in 0..8 {
+            for _ls in 0..10 {
                 let mut u_try = u_vec.clone();
                 for d in 0..n_dof {
                     if !fixed_dof_set.contains(&d) {
@@ -3497,10 +4597,10 @@ fn solve_nbody_contact_fem_impl(
                 }
                 let (_, r_try, act_try) = eval_contact_residual(&u_try);
                 if r_try.is_finite() {
-                    if r_try <= (1.0 - 1e-4 * alpha) * r0 || r_try <= 1e-5 * f_ref {
+                    if r_try <= (1.0 - 1e-4 * alpha) * r0 || r_try <= 1e-6 * f_ref {
                         u_vec = u_try;
                         active = act_try;
-                        if r_try <= 1e-5 * f_ref {
+                        if r_try <= 1e-6 * f_ref {
                             converged = true;
                         }
                         accepted = true;
@@ -3545,7 +4645,7 @@ fn solve_nbody_contact_fem_impl(
                         ut_mag / (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
                     // Physical Coulomb yield-cone saturation: classify as sliding only when
                     // tangential traction reaches >= 97.5% of the local Coulomb limit `mu * pn`.
-                    sliding[gp] = coulomb_saturation >= 0.975;
+                    sliding[gp] = coulomb_saturation >= CONTACT_COULOMB_SLIDING_THRESHOLD;
                 } else {
                     sliding[gp] = false;
                 }
@@ -3562,7 +4662,12 @@ fn solve_nbody_contact_fem_impl(
     let mut f_int_full = f_int_phys.clone();
     let mut summaries = Vec::with_capacity(interfaces_raw.len());
     let mut total_active = 0usize;
+    let mut total_stick = 0usize;
+    let mut total_near_slip = 0usize;
     let mut total_sliding = 0usize;
+    let mut max_coulomb_utilization = 0.0_f64;
+    let mut sum_coulomb_utilization = 0.0_f64;
+    let mut max_tangential_slip_mm = 0.0_f64;
     let mut total_fn = 0.0_f64;
     let mut total_ft = 0.0_f64;
     let mut max_contact_pressure_mpa = 0.0_f64;
@@ -3594,6 +4699,8 @@ fn solve_nbody_contact_fem_impl(
             match input.contact_mode {
                 ContactMode::Bonded => {
                     act += 1;
+                    total_stick += 1;
+                    max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
                     let fn_c = (-k_pen * du_n).max(0.0);
                     fn_sum += fn_c;
                     let a_trib =
@@ -3615,6 +4722,7 @@ fn solve_nbody_contact_fem_impl(
                     let g = g0 + du_n;
                     if g < 0.0 {
                         act += 1;
+                        max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
                         let pn = -k_pen * g;
                         fn_sum += pn;
                         let a_trib =
@@ -3627,6 +4735,9 @@ fn solve_nbody_contact_fem_impl(
                             let r_reg = (ut_mag * ut_mag + EPS_T_MM * EPS_T_MM).sqrt();
                             let scale = (mu_report * pn) / r_reg;
                             let ft_pair_mag = scale * ut_mag;
+                            let util = ut_mag / r_reg;
+                            max_coulomb_utilization = max_coulomb_utilization.max(util);
+                            sum_coulomb_utilization += util;
                             max_coulomb_violation_n =
                                 max_coulomb_violation_n.max(ft_pair_mag - mu_report * pn);
                             for axis in 0..3 {
@@ -3634,9 +4745,15 @@ fn solve_nbody_contact_fem_impl(
                                 fc_phys_j[axis] += ft_c;
                                 ft_vec_sum[axis] += ft_c;
                             }
-                        }
-                        if sliding[gp] {
-                            slp += 1;
+                            if sliding[gp] {
+                                slp += 1;
+                            } else if util >= CONTACT_COULOMB_NEAR_SLIP_THRESHOLD {
+                                total_near_slip += 1;
+                            } else {
+                                total_stick += 1;
+                            }
+                        } else {
+                            total_stick += 1;
                         }
                     }
                 }
@@ -3747,28 +4864,1103 @@ fn solve_nbody_contact_fem_impl(
         max_vm = max_vm.max(vm);
     }
 
-    Ok(NBodyContactResult {
-        body_count: n_bodies,
-        interface_count: summaries.len(),
-        interfaces: summaries,
-        total_active_pairs: total_active,
-        total_sliding_pairs: total_sliding,
-        total_transmitted_normal_force_n: total_fn,
-        total_transmitted_tangential_force_n: total_ft,
-        max_displacement_mm: max_disp,
-        max_von_mises_mpa: max_vm,
-        active_set_iterations: as_iters,
-        converged,
-        dof_count: n_dof,
+    let is_bonded_n = matches!(input.contact_mode, ContactMode::Bonded);
+    let mean_coulomb_utilization = if total_active > 0 && mu_report > 0.0 {
+        sum_coulomb_utilization / (total_active as f64)
+    } else {
+        0.0
+    };
+    let global_coulomb_utilization = if mu_report > 0.0 && total_fn > 1e-12 {
+        total_ft / (mu_report * total_fn)
+    } else {
+        0.0
+    };
+    let diagnostics = ContactCoulombDiagnostics {
+        formulation: if !is_bonded_n && mu_report > 0.0 {
+            ContactFrictionFormulation::RegularizedMonotonicReversible {
+                eps_t_mm: EPS_T_MM,
+                near_slip_threshold: CONTACT_COULOMB_NEAR_SLIP_THRESHOLD,
+                sliding_threshold: CONTACT_COULOMB_SLIDING_THRESHOLD,
+            }
+        } else {
+            ContactFrictionFormulation::NoCoulombFriction
+        },
         total_candidate_pairs: total_pair_count,
-        total_open_pairs,
-        max_contact_pressure_mpa,
-        equilibrium_error_rel,
-        solver_residual_rel,
-        max_coulomb_violation_n,
-        max_tension_contact_force_n,
-        strain_energy_mj,
-        integrity: None,
+        active_pairs: total_active,
+        open_pairs: total_open_pairs,
+        stick_pairs: total_stick,
+        near_slip_pairs: total_near_slip,
+        sliding_pairs: total_sliding,
+        max_coulomb_utilization,
+        mean_coulomb_utilization,
+        global_coulomb_utilization,
+        max_tangential_slip_mm,
+        max_plastic_slip_mm: 0.0,
+        step_frictional_dissipation_mj: 0.0,
+        cumulative_frictional_dissipation_mj: 0.0,
+        assumption_caveats: if is_bonded_n {
+            Vec::new()
+        } else {
+            regularized_monotonic_caveats(mu_report, EPS_T_MM)
+        },
+    };
+
+    Ok((
+        NBodyContactResult {
+            body_count: n_bodies,
+            interface_count: summaries.len(),
+            interfaces: summaries,
+            total_active_pairs: total_active,
+            total_sliding_pairs: total_sliding,
+            total_transmitted_normal_force_n: total_fn,
+            total_transmitted_tangential_force_n: total_ft,
+            max_displacement_mm: max_disp,
+            max_von_mises_mpa: max_vm,
+            active_set_iterations: as_iters,
+            converged,
+            dof_count: n_dof,
+            total_candidate_pairs: total_pair_count,
+            total_open_pairs,
+            max_contact_pressure_mpa,
+            equilibrium_error_rel,
+            solver_residual_rel,
+            max_coulomb_violation_n,
+            max_tension_contact_force_n,
+            strain_energy_mj,
+            integrity: None,
+        },
+        diagnostics,
+    ))
+}
+
+/// Solves path-dependent multi-step N-body assembly contact FEM using **exact incremental
+/// elastic-plastic Coulomb return-mapping** (`f_t^trial = k_t * (u_t - u_t^p)`, exact yield
+/// criterion `||f_t^trial|| > mu * p_n`) with committed per-pair plastic slip history across
+/// loading, partial unloading, full unloading, and reverse shear.
+pub fn solve_nbody_contact_fem_incremental(
+    input: &NBodyContactInput,
+    steps: &[ContactLoadStep],
+    penalty_scale: f64,
+) -> Result<IncrementalNBodyContactResult, String> {
+    if steps.is_empty() {
+        return Err(
+            "Incremental N-body contact solve requires at least one ContactLoadStep".into(),
+        );
+    }
+    if !penalty_scale.is_finite() || !(10.0..=1e6).contains(&penalty_scale) {
+        return Err("N-body contact penalty_scale must be finite and in [10.0, 1e6]".into());
+    }
+    let n_bodies = input.bodies.len();
+    if n_bodies < 2 {
+        return Err("N-body incremental contact FEM requires at least 2 bodies".into());
+    }
+    if input.fixed_body_index >= n_bodies || input.loaded_body_index >= n_bodies {
+        return Err("fixed_body_index or loaded_body_index out of bounds".into());
+    }
+    if let ContactMode::FrictionalCompressionOnly { friction_mu } = input.contact_mode {
+        if !friction_mu.is_finite() || friction_mu < 0.0 {
+            return Err("Coulomb friction coefficient friction_mu must be finite and >= 0".into());
+        }
+    }
+    if !input.contact_tolerance_mm.is_finite() || input.contact_tolerance_mm <= 0.0 {
+        return Err("Contact tolerance must be finite and positive".into());
+    }
+
+    let mut node_offsets = Vec::with_capacity(n_bodies);
+    let mut total_nodes = 0usize;
+    let mut bboxes = Vec::with_capacity(n_bodies);
+    let mut body_surfaces = Vec::with_capacity(n_bodies);
+    for (bi, b) in input.bodies.iter().enumerate() {
+        if b.nodes_mm.len() < 4 || b.tets.is_empty() {
+            return Err(format!(
+                "Body {} ('{}') has an invalid Tet4 mesh",
+                bi, b.name
+            ));
+        }
+        if !b.youngs_modulus_mpa.is_finite()
+            || b.youngs_modulus_mpa <= 0.0
+            || !b.poissons_ratio.is_finite()
+            || b.poissons_ratio <= -0.95
+            || b.poissons_ratio >= 0.495
+        {
+            return Err(format!(
+                "Body {} ('{}') has invalid elastic constants (E, nu)",
+                bi, b.name
+            ));
+        }
+        let nb_nodes = b.nodes_mm.len();
+        if b.tets.iter().any(|t| t.iter().any(|&id| id >= nb_nodes)) {
+            return Err(format!(
+                "Body {} ('{}') has Tet4 node index out of bounds",
+                bi, b.name
+            ));
+        }
+        node_offsets.push(total_nodes);
+        total_nodes += b.nodes_mm.len();
+        bboxes.push(body_bbox_and_centroid(&b.nodes_mm));
+        body_surfaces.push(extract_body_exterior_surface(b));
+    }
+
+    let tol = input.contact_tolerance_mm;
+    let tol_sq = tol * tol;
+    struct DiscoveredInterface {
+        bi: usize,
+        bj: usize,
+        normal: [f64; 3],
+        pairs: Vec<NtsContactPair>,
+    }
+
+    let mut interfaces_raw: Vec<DiscoveredInterface> = Vec::new();
+    for bi in 0..n_bodies {
+        for bj in (bi + 1)..n_bodies {
+            let (min_i, max_i, ci) = bboxes[bi];
+            let (min_j, max_j, cj) = bboxes[bj];
+            if max_i[0] + tol < min_j[0]
+                || max_j[0] + tol < min_i[0]
+                || max_i[1] + tol < min_j[1]
+                || max_j[1] + tol < min_i[1]
+                || max_i[2] + tol < min_j[2]
+                || max_j[2] + tol < min_i[2]
+            {
+                continue;
+            }
+            let surf_i = &body_surfaces[bi];
+            let surf_j = &body_surfaces[bj];
+            let mut pairs: Vec<NtsContactPair> = Vec::new();
+            let mut sum_n = [0.0_f64; 3];
+            for (nj, pj) in input.bodies[bj].nodes_mm.iter().enumerate() {
+                if !surf_j.is_surface[nj] {
+                    continue;
+                }
+                let mut best_d2 = tol_sq;
+                let mut best_cand: Option<BestNtsCandidate> = None;
+                for tri in &surf_i.triangles {
+                    if pj[0] < tri.bmin[0] - tol
+                        || pj[0] > tri.bmax[0] + tol
+                        || pj[1] < tri.bmin[1] - tol
+                        || pj[1] > tri.bmax[1] + tol
+                        || pj[2] < tri.bmin[2] - tol
+                        || pj[2] > tri.bmax[2] + tol
+                    {
+                        continue;
+                    }
+                    let pi0 = input.bodies[bi].nodes_mm[tri.verts[0]];
+                    let pi1 = input.bodies[bi].nodes_mm[tri.verts[1]];
+                    let pi2 = input.bodies[bi].nodes_mm[tri.verts[2]];
+                    let (_q, raw_w, d2) = closest_point_on_triangle(*pj, pi0, pi1, pi2);
+                    if d2 <= best_d2 {
+                        let weights = clean_barycentric_weights(raw_w);
+                        if let Some((n_pair, na_verts, nb, spread)) = compute_nts_opposing_normal(
+                            tri,
+                            weights,
+                            surf_i,
+                            &surf_j.incident_facets[nj],
+                        ) {
+                            best_d2 = d2;
+                            best_cand = Some((tri.verts, weights, n_pair, na_verts, nb, spread));
+                        }
+                    }
+                }
+                if let Some((master_nodes, master_weights, n_pair, na_verts, nb, spread)) =
+                    best_cand
+                {
+                    let xj = *pj;
+                    let mut g_i = 0.0_f64;
+                    let mut g_j = 0.0_f64;
+                    let mut t_off_weighted = 0.0_f64;
+                    for k in 0..3 {
+                        let w = master_weights[k];
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let xi = input.bodies[bi].nodes_mm[master_nodes[k]];
+                        let dx = [xj[0] - xi[0], xj[1] - xi[1], xj[2] - xi[2]];
+                        g_i += w
+                            * (dx[0] * na_verts[k][0]
+                                + dx[1] * na_verts[k][1]
+                                + dx[2] * na_verts[k][2]);
+                        g_j += w * (-(dx[0] * nb[0] + dx[1] * nb[1] + dx[2] * nb[2]));
+                        let g_proj = dx[0] * n_pair[0] + dx[1] * n_pair[1] + dx[2] * n_pair[2];
+                        let dt = [
+                            dx[0] - g_proj * n_pair[0],
+                            dx[1] - g_proj * n_pair[1],
+                            dx[2] - g_proj * n_pair[2],
+                        ];
+                        t_off_weighted +=
+                            w * (dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2]).sqrt();
+                    }
+                    let raw_g0 = 0.5 * (g_i + g_j) + 0.25 * t_off_weighted * spread;
+                    let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 };
+                    sum_n[0] += n_pair[0];
+                    sum_n[1] += n_pair[1];
+                    sum_n[2] += n_pair[2];
+                    pairs.push(NtsContactPair {
+                        master_nodes,
+                        master_weights,
+                        slave_node: nj,
+                        n_pair,
+                        g0,
+                    });
+                }
+            }
+            if !pairs.is_empty() {
+                let nl = (sum_n[0] * sum_n[0] + sum_n[1] * sum_n[1] + sum_n[2] * sum_n[2]).sqrt();
+                let normal = if nl > 1e-6 {
+                    [sum_n[0] / nl, sum_n[1] / nl, sum_n[2] / nl]
+                } else {
+                    let d = [cj[0] - ci[0], cj[1] - ci[1], cj[2] - ci[2]];
+                    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    if dl > 1e-9 {
+                        [d[0] / dl, d[1] / dl, d[2] / dl]
+                    } else {
+                        pairs[0].n_pair
+                    }
+                };
+                interfaces_raw.push(DiscoveredInterface {
+                    bi,
+                    bj,
+                    normal,
+                    pairs,
+                });
+            }
+        }
+    }
+    if interfaces_raw.is_empty() {
+        return Err(format!(
+            "No mating contact interfaces discovered among {} bodies within {:.4} mm tolerance",
+            n_bodies, tol
+        ));
+    }
+
+    let n_dof = total_nodes * 3;
+    let mut fixed_dof_set: HashSet<usize> = HashSet::new();
+    let fix_off = node_offsets[input.fixed_body_index];
+    let fix_n = input.bodies[input.fixed_body_index].nodes_mm.len();
+    for &nid in &input.fixed_nodes {
+        if nid >= fix_n {
+            return Err(format!(
+                "N-body incremental contact fixed node {nid} out of bounds (fix_n={fix_n})"
+            ));
+        }
+        fixed_dof_set.insert(3 * (fix_off + nid));
+        fixed_dof_set.insert(3 * (fix_off + nid) + 1);
+        fixed_dof_set.insert(3 * (fix_off + nid) + 2);
+    }
+    for &(bi, nid, axis) in &input.fixed_dofs {
+        if bi >= n_bodies || nid >= input.bodies[bi].nodes_mm.len() || axis >= 3 {
+            return Err(format!(
+                "N-body incremental contact fixed DOF ({bi}, {nid}, {axis}) out of bounds"
+            ));
+        }
+        fixed_dof_set.insert(3 * (node_offsets[bi] + nid) + axis);
+    }
+    if fixed_dof_set.len() < 6 {
+        return Err("N-body incremental contact FEM requires at least 6 constrained DOFs".into());
+    }
+
+    struct ElemInfo {
+        dofs: [usize; 12],
+        b: [[f64; 12]; 6],
+        d_mat: [[f64; 6]; 6],
+    }
+    let mut base_triplets: Vec<(usize, usize, f64)> = Vec::new();
+    let mut all_elems: Vec<ElemInfo> = Vec::new();
+    let mut max_diag_k = 0.0_f64;
+    for (bi, body) in input.bodies.iter().enumerate() {
+        let off = node_offsets[bi];
+        let d_mat = isotropic_d_matrix(body.youngs_modulus_mpa, body.poissons_ratio);
+        for &tet in &body.tets {
+            let pts = [
+                body.nodes_mm[tet[0]],
+                body.nodes_mm[tet[1]],
+                body.nodes_mm[tet[2]],
+                body.nodes_mm[tet[3]],
+            ];
+            let (vol, grads) = tet4_vol_and_grads_strict(pts).map_err(|reason| {
+                format!(
+                    "Invalid Tet4 element {:?} on body {} ('{}') in N-body incremental contact FEM: {reason}",
+                    tet, bi, body.name
+                )
+            })?;
+            let b = tet4_b_matrix(&grads);
+            let mut db = [[0.0_f64; 12]; 6];
+            for i in 0..6 {
+                for j in 0..12 {
+                    let mut s = 0.0;
+                    for m in 0..6 {
+                        s += d_mat[i][m] * b[m][j];
+                    }
+                    db[i][j] = s;
+                }
+            }
+            let dofs = [
+                3 * (off + tet[0]),
+                3 * (off + tet[0]) + 1,
+                3 * (off + tet[0]) + 2,
+                3 * (off + tet[1]),
+                3 * (off + tet[1]) + 1,
+                3 * (off + tet[1]) + 2,
+                3 * (off + tet[2]),
+                3 * (off + tet[2]) + 1,
+                3 * (off + tet[2]) + 2,
+                3 * (off + tet[3]),
+                3 * (off + tet[3]) + 1,
+                3 * (off + tet[3]) + 2,
+            ];
+            for i in 0..12 {
+                if fixed_dof_set.contains(&dofs[i]) {
+                    continue;
+                }
+                for j in i..12 {
+                    if fixed_dof_set.contains(&dofs[j]) {
+                        continue;
+                    }
+                    let mut ke = 0.0;
+                    for m in 0..6 {
+                        ke += b[m][i] * db[m][j];
+                    }
+                    ke *= vol;
+                    if i == j {
+                        max_diag_k = max_diag_k.max(ke);
+                    }
+                    if ke.abs() > 0.0 {
+                        let (lo, hi) = if dofs[i] <= dofs[j] {
+                            (dofs[i], dofs[j])
+                        } else {
+                            (dofs[j], dofs[i])
+                        };
+                        base_triplets.push((lo, hi, ke));
+                    }
+                }
+            }
+            all_elems.push(ElemInfo { dofs, b, d_mat });
+        }
+    }
+    for &fd in &fixed_dof_set {
+        base_triplets.push((fd, fd, 1.0));
+    }
+    let k_elastic = SparseSymCsc::try_from_triplets(n_dof, &base_triplets)?;
+
+    let k_pen = (max_diag_k * penalty_scale).max(1e6);
+    let k_t = 0.5 * k_pen;
+    let k_stab = (max_diag_k * 1e-6).max(1e-2);
+    let is_bonded = matches!(input.contact_mode, ContactMode::Bonded);
+    let mu = match input.contact_mode {
+        ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
+        _ => 0.0,
+    };
+    let total_pair_count: usize = interfaces_raw.iter().map(|it| it.pairs.len()).sum();
+    let mut u_p_committed: Vec<[f64; 3]> = vec![[0.0; 3]; total_pair_count];
+    let mut u_vec = vec![0.0_f64; n_dof];
+    let mut cumulative_frictional_dissipation_mj = 0.0_f64;
+    let mut step_results: Vec<IncrementalNBodyContactStepResult> = Vec::with_capacity(steps.len());
+    let mut all_steps_converged = true;
+
+    let load_off = node_offsets[input.loaded_body_index];
+    let load_n = input.bodies[input.loaded_body_index].nodes_mm.len();
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        if !step.bolt_pretension_n.is_finite() || step.bolt_pretension_n < 0.0 {
+            return Err(format!(
+                "N-body incremental step {} ('{}') has invalid bolt_pretension_n={}",
+                step_idx, step.label, step.bolt_pretension_n
+            ));
+        }
+        let mut f_vec = vec![0.0_f64; n_dof];
+        for &(nid, f) in &step.nodal_forces_n {
+            if nid >= load_n {
+                return Err(format!(
+                    "N-body incremental step {} force node {nid} out of bounds (load_n={load_n})",
+                    step_idx
+                ));
+            }
+            for (axis, &fc) in f.iter().enumerate() {
+                if !fc.is_finite() {
+                    return Err(format!(
+                        "Non-finite N-body incremental force on step {} node {nid} axis {axis}",
+                        step_idx
+                    ));
+                }
+                let d = 3 * (load_off + nid) + axis;
+                if !fixed_dof_set.contains(&d) {
+                    f_vec[d] += fc;
+                }
+            }
+        }
+        if step.bolt_pretension_n > 0.0 {
+            if interfaces_raw.len() == 1 {
+                let iface = &interfaces_raw[0];
+                let mut contact_nodes_a: HashSet<usize> = HashSet::new();
+                let mut contact_nodes_b: HashSet<usize> = HashSet::new();
+                let mut contact_points: Vec<[f64; 3]> = Vec::with_capacity(iface.pairs.len());
+                for pair in &iface.pairs {
+                    contact_nodes_b.insert(pair.slave_node);
+                    contact_points.push(input.bodies[iface.bj].nodes_mm[pair.slave_node]);
+                    for k in 0..3 {
+                        if pair.master_weights[k] > 0.0 {
+                            contact_nodes_a.insert(pair.master_nodes[k]);
+                        }
+                    }
+                }
+                apply_outer_face_bolt_pretension(
+                    &mut f_vec,
+                    &fixed_dof_set,
+                    &input.bodies[iface.bi],
+                    &body_surfaces[iface.bi],
+                    node_offsets[iface.bi],
+                    &input.bodies[iface.bj],
+                    &body_surfaces[iface.bj],
+                    node_offsets[iface.bj],
+                    &contact_nodes_a,
+                    &contact_nodes_b,
+                    &contact_points,
+                    iface.normal,
+                    step.bolt_pretension_n,
+                )?;
+            } else {
+                return Err(
+                    "N-body incremental pretension with multiple interfaces requires explicit interface binding or nodal forces"
+                        .into(),
+                );
+            }
+        }
+
+        let f_ext_norm = f_vec
+            .iter()
+            .enumerate()
+            .filter(|(d, _)| !fixed_dof_set.contains(d))
+            .map(|(_, v)| v * v)
+            .sum::<f64>()
+            .sqrt();
+        let max_press_fit_force = interfaces_raw
+            .iter()
+            .flat_map(|it| it.pairs.iter())
+            .filter(|p| p.g0 < 0.0)
+            .map(|p| -k_pen * p.g0)
+            .fold(0.0_f64, f64::max);
+        let f_ref = f_ext_norm.max(max_press_fit_force).max(1.0);
+
+        let u_step_start = u_vec.clone();
+        let mut as_iters = 0usize;
+        let mut step_converged = false;
+
+        if is_bonded {
+            as_iters = 1;
+            let mut triplets = base_triplets.clone();
+            let c_bonded = [[k_pen, 0.0, 0.0], [0.0, k_pen, 0.0], [0.0, 0.0, k_pen]];
+            for iface in &interfaces_raw {
+                let off_i = node_offsets[iface.bi];
+                let off_j = node_offsets[iface.bj];
+                for pair in &iface.pairs {
+                    push_nts_pair_block(
+                        &mut triplets,
+                        &fixed_dof_set,
+                        pair,
+                        off_i,
+                        off_j,
+                        &c_bonded,
+                    );
+                }
+            }
+            let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+            let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
+            u_vec = u_sol;
+            step_converged = true;
+        } else {
+            if step_idx == 0 {
+                let mut pred_active: Vec<bool> = interfaces_raw
+                    .iter()
+                    .flat_map(|it| it.pairs.iter().map(|p| p.g0 <= 0.0))
+                    .collect();
+                for _pred_it in 0..6 {
+                    let mut triplets = base_triplets.clone();
+                    let mut rhs = f_vec.clone();
+                    let mut gp = 0usize;
+                    for iface in &interfaces_raw {
+                        let off_i = node_offsets[iface.bi];
+                        let off_j = node_offsets[iface.bj];
+                        for pair in &iface.pairs {
+                            let nc = pair.n_pair;
+                            let (kn, kt_p) = if pred_active[gp] {
+                                (k_pen, if mu > 0.0 { k_t } else { k_stab })
+                            } else {
+                                (k_stab, k_stab)
+                            };
+                            let mut c_blk = [[0.0_f64; 3]; 3];
+                            for (r, row) in c_blk.iter_mut().enumerate() {
+                                for (c, cell) in row.iter_mut().enumerate() {
+                                    let nn = nc[r] * nc[c];
+                                    let delta = if r == c { 1.0 } else { 0.0 };
+                                    *cell = kn * nn + kt_p * (delta - nn);
+                                }
+                            }
+                            push_nts_pair_block(
+                                &mut triplets,
+                                &fixed_dof_set,
+                                pair,
+                                off_i,
+                                off_j,
+                                &c_blk,
+                            );
+                            if pred_active[gp] && pair.g0.abs() > 0.0 {
+                                scatter_nts_gap_rhs(
+                                    &mut rhs,
+                                    &fixed_dof_set,
+                                    pair,
+                                    off_i,
+                                    off_j,
+                                    k_pen,
+                                );
+                            }
+                            gp += 1;
+                        }
+                    }
+                    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+                    let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+                    u_vec = u_sol;
+                    let mut changed = false;
+                    let mut gp = 0usize;
+                    for iface in &interfaces_raw {
+                        let off_i = node_offsets[iface.bi];
+                        let off_j = node_offsets[iface.bj];
+                        for pair in &iface.pairs {
+                            let nc = pair.n_pair;
+                            let du = nts_pair_du(pair, off_i, off_j, &u_vec);
+                            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                            let now_act = (pair.g0 + du_n) < 0.0;
+                            if now_act != pred_active[gp] {
+                                pred_active[gp] = now_act;
+                                changed = true;
+                            }
+                            gp += 1;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+
+            let eval_rm_residual = |u: &[f64]| -> (Vec<f64>, f64) {
+                let mut f_int = k_elastic.matvec(u);
+                let mut gp = 0usize;
+                for iface in &interfaces_raw {
+                    let off_i = node_offsets[iface.bi];
+                    let off_j = node_offsets[iface.bj];
+                    for pair in &iface.pairs {
+                        let nc = pair.n_pair;
+                        let du = nts_pair_du(pair, off_i, off_j, u);
+                        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                        let g = pair.g0 + du_n;
+                        let mut fc_on_j = [k_stab * du[0], k_stab * du[1], k_stab * du[2]];
+                        if g < 0.0 {
+                            let pn = -k_pen * g;
+                            for axis in 0..3 {
+                                fc_on_j[axis] -= pn * nc[axis];
+                            }
+                            if mu > 0.0 {
+                                let ut = [
+                                    du[0] - du_n * nc[0],
+                                    du[1] - du_n * nc[1],
+                                    du[2] - du_n * nc[2],
+                                ];
+                                let up = u_p_committed[gp];
+                                let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                                let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
+                                let e_tr = [
+                                    raw_e[0] - en * nc[0],
+                                    raw_e[1] - en * nc[1],
+                                    raw_e[2] - en * nc[2],
+                                ];
+                                let f_tr = [k_t * e_tr[0], k_t * e_tr[1], k_t * e_tr[2]];
+                                let f_tr_mag =
+                                    (f_tr[0] * f_tr[0] + f_tr[1] * f_tr[1] + f_tr[2] * f_tr[2])
+                                        .sqrt();
+                                let lim = mu * pn;
+                                if f_tr_mag <= lim {
+                                    for axis in 0..3 {
+                                        fc_on_j[axis] += f_tr[axis];
+                                    }
+                                } else if f_tr_mag > 1e-18 {
+                                    let scale = lim / f_tr_mag;
+                                    for axis in 0..3 {
+                                        fc_on_j[axis] += scale * f_tr[axis];
+                                    }
+                                }
+                            }
+                        }
+                        let db = 3 * (off_j + pair.slave_node);
+                        for (axis, &fc) in fc_on_j.iter().enumerate() {
+                            f_int[db + axis] += fc;
+                            for k in 0..3 {
+                                let w = pair.master_weights[k];
+                                if w > 0.0 {
+                                    let da = 3 * (off_i + pair.master_nodes[k]);
+                                    f_int[da + axis] -= w * fc;
+                                }
+                            }
+                        }
+                        gp += 1;
+                    }
+                }
+                let mut res = vec![0.0_f64; n_dof];
+                let mut norm_sq = 0.0_f64;
+                for d in 0..n_dof {
+                    if !fixed_dof_set.contains(&d) {
+                        let r = f_vec[d] - f_int[d];
+                        res[d] = r;
+                        norm_sq += r * r;
+                    }
+                }
+                (res, norm_sq.sqrt())
+            };
+
+            let mut use_secant_fallback = false;
+            for _it in 0..64 {
+                as_iters += 1;
+                let (rhs, r0) = eval_rm_residual(&u_vec);
+                if r0 <= 1e-6 * f_ref {
+                    step_converged = true;
+                    break;
+                }
+
+                let mut triplets = base_triplets.clone();
+                let mut gp = 0usize;
+                for iface in &interfaces_raw {
+                    let off_i = node_offsets[iface.bi];
+                    let off_j = node_offsets[iface.bj];
+                    for pair in &iface.pairs {
+                        let nc = pair.n_pair;
+                        let du = nts_pair_du(pair, off_i, off_j, &u_vec);
+                        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                        let g = pair.g0 + du_n;
+                        let mut c_blk =
+                            [[k_stab, 0.0, 0.0], [0.0, k_stab, 0.0], [0.0, 0.0, k_stab]];
+                        if g < 0.0 {
+                            let pn = -k_pen * g;
+                            let ut = [
+                                du[0] - du_n * nc[0],
+                                du[1] - du_n * nc[1],
+                                du[2] - du_n * nc[2],
+                            ];
+                            let up = u_p_committed[gp];
+                            let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                            let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
+                            let e_tr = [
+                                raw_e[0] - en * nc[0],
+                                raw_e[1] - en * nc[1],
+                                raw_e[2] - en * nc[2],
+                            ];
+                            let e_mag =
+                                (e_tr[0] * e_tr[0] + e_tr[1] * e_tr[1] + e_tr[2] * e_tr[2]).sqrt();
+                            let lim = mu * pn;
+                            let in_slip = mu > 0.0 && k_t * e_mag > lim && e_mag > 1e-18;
+                            let t_hat = if in_slip {
+                                [e_tr[0] / e_mag, e_tr[1] / e_mag, e_tr[2] / e_mag]
+                            } else {
+                                [0.0; 3]
+                            };
+                            let k_sec = if in_slip { (lim / e_mag).min(k_t) } else { k_t };
+                            for (r, row) in c_blk.iter_mut().enumerate() {
+                                for (c, cell) in row.iter_mut().enumerate() {
+                                    let nn = nc[r] * nc[c];
+                                    *cell += k_pen * nn;
+                                    if mu > 0.0 {
+                                        let p_t = (if r == c { 1.0 } else { 0.0 }) - nn;
+                                        if !in_slip {
+                                            *cell += k_t * p_t;
+                                        } else if use_secant_fallback {
+                                            *cell += k_sec * p_t;
+                                        } else {
+                                            *cell += k_sec * (p_t - t_hat[r] * t_hat[c]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        push_nts_pair_block(
+                            &mut triplets,
+                            &fixed_dof_set,
+                            pair,
+                            off_i,
+                            off_j,
+                            &c_blk,
+                        );
+                        gp += 1;
+                    }
+                }
+
+                let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+                let (du_step, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+                let max_du = du_step
+                    .iter()
+                    .enumerate()
+                    .filter(|(d, _)| !fixed_dof_set.contains(d))
+                    .map(|(_, v)| v.abs())
+                    .fold(0.0_f64, f64::max);
+                if max_du <= 1e-12 && r0 <= 1e-4 * f_ref {
+                    step_converged = true;
+                    break;
+                }
+
+                let mut alpha = 1.0_f64;
+                let mut best_u: Option<(f64, Vec<f64>)> = None;
+                let mut accepted = false;
+                for _ls in 0..12 {
+                    let mut u_try = u_vec.clone();
+                    for d in 0..n_dof {
+                        if !fixed_dof_set.contains(&d) {
+                            u_try[d] += alpha * du_step[d];
+                        }
+                    }
+                    let (_, r_try) = eval_rm_residual(&u_try);
+                    if r_try.is_finite() {
+                        if r_try <= (1.0 - 1e-4 * alpha) * r0 || r_try <= 1e-6 * f_ref {
+                            u_vec = u_try;
+                            if r_try <= 1e-6 * f_ref {
+                                step_converged = true;
+                            }
+                            accepted = true;
+                            use_secant_fallback = false;
+                            break;
+                        }
+                        if best_u.as_ref().is_none_or(|(b, _)| r_try < *b) {
+                            best_u = Some((r_try, u_try));
+                        }
+                    }
+                    alpha *= 0.5;
+                }
+                if step_converged {
+                    break;
+                }
+                if !accepted {
+                    use_secant_fallback = !use_secant_fallback;
+                    if let Some((r_best, u_best)) = best_u {
+                        if r_best < r0 * 1.05 {
+                            u_vec = u_best;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut f_int_phys = k_elastic.matvec(&u_vec);
+        let mut f_int_full = f_int_phys.clone();
+        let mut summaries = Vec::with_capacity(interfaces_raw.len());
+        let mut total_active = 0usize;
+        let mut total_stick = 0usize;
+        let mut total_near_slip = 0usize;
+        let mut total_sliding = 0usize;
+        let mut max_coulomb_utilization = 0.0_f64;
+        let mut sum_coulomb_utilization = 0.0_f64;
+        let mut max_tangential_slip_mm = 0.0_f64;
+        let mut max_plastic_slip_mm = 0.0_f64;
+        let mut step_frictional_dissipation_mj = 0.0_f64;
+        let mut total_fn = 0.0_f64;
+        let mut total_ft = 0.0_f64;
+        let mut total_signed_ft = [0.0_f64; 3];
+        let mut max_contact_pressure_mpa = 0.0_f64;
+        let mut max_coulomb_violation_n = 0.0_f64;
+        let max_tension_contact_force_n = 0.0_f64;
+        let mut u_p_next = u_p_committed.clone();
+        let mut gp = 0usize;
+
+        for iface in &interfaces_raw {
+            let off_i = node_offsets[iface.bi];
+            let off_j = node_offsets[iface.bj];
+            let surf_j = &body_surfaces[iface.bj];
+            let mut act = 0usize;
+            let mut slp = 0usize;
+            let mut fn_sum = 0.0_f64;
+            let mut ft_vec_sum = [0.0_f64; 3];
+            for pair in &iface.pairs {
+                let nc = pair.n_pair;
+                let du = nts_pair_du(pair, off_i, off_j, &u_vec);
+                let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                let ut = [
+                    du[0] - du_n * nc[0],
+                    du[1] - du_n * nc[1],
+                    du[2] - du_n * nc[2],
+                ];
+                let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+                let mut fc_phys_j = [0.0_f64; 3];
+                let mut fc_stab_j = [0.0_f64; 3];
+                if is_bonded {
+                    act += 1;
+                    total_stick += 1;
+                    max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
+                    let fn_c = (-k_pen * du_n).max(0.0);
+                    fn_sum += fn_c;
+                    let a_trib =
+                        slave_node_tributary_area_mm2(surf_j, pair.slave_node, nc).max(1e-2);
+                    max_contact_pressure_mpa = max_contact_pressure_mpa.max(fn_c / a_trib);
+                    for axis in 0..3 {
+                        fc_phys_j[axis] = k_pen * du[axis];
+                        ft_vec_sum[axis] += k_pen * ut[axis];
+                    }
+                } else {
+                    for axis in 0..3 {
+                        fc_stab_j[axis] = k_stab * du[axis];
+                    }
+                    let g = pair.g0 + du_n;
+                    if g < 0.0 {
+                        act += 1;
+                        max_tangential_slip_mm = max_tangential_slip_mm.max(ut_mag);
+                        let pn = -k_pen * g;
+                        fn_sum += pn;
+                        let a_trib =
+                            slave_node_tributary_area_mm2(surf_j, pair.slave_node, nc).max(1e-2);
+                        max_contact_pressure_mpa = max_contact_pressure_mpa.max(pn / a_trib);
+                        for axis in 0..3 {
+                            fc_phys_j[axis] -= pn * nc[axis];
+                        }
+                        if mu > 0.0 {
+                            let up = u_p_committed[gp];
+                            let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                            let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
+                            let e_tr = [
+                                raw_e[0] - en * nc[0],
+                                raw_e[1] - en * nc[1],
+                                raw_e[2] - en * nc[2],
+                            ];
+                            let f_tr = [k_t * e_tr[0], k_t * e_tr[1], k_t * e_tr[2]];
+                            let f_tr_mag =
+                                (f_tr[0] * f_tr[0] + f_tr[1] * f_tr[1] + f_tr[2] * f_tr[2]).sqrt();
+                            let lim = mu * pn;
+                            let (ft_vec, pair_slipped, util) = if f_tr_mag <= lim {
+                                let u_ratio = if lim > 1e-12 { f_tr_mag / lim } else { 0.0 };
+                                (f_tr, false, u_ratio)
+                            } else if f_tr_mag > 1e-18 {
+                                let t_hat =
+                                    [f_tr[0] / f_tr_mag, f_tr[1] / f_tr_mag, f_tr[2] / f_tr_mag];
+                                let du_p_mag = (f_tr_mag - lim) / k_t;
+                                u_p_next[gp] = [
+                                    up[0] + du_p_mag * t_hat[0],
+                                    up[1] + du_p_mag * t_hat[1],
+                                    up[2] + du_p_mag * t_hat[2],
+                                ];
+                                step_frictional_dissipation_mj += lim * du_p_mag;
+                                ([lim * t_hat[0], lim * t_hat[1], lim * t_hat[2]], true, 1.0)
+                            } else {
+                                ([0.0; 3], false, 0.0)
+                            };
+                            let ft_mag = (ft_vec[0] * ft_vec[0]
+                                + ft_vec[1] * ft_vec[1]
+                                + ft_vec[2] * ft_vec[2])
+                                .sqrt();
+                            max_coulomb_violation_n = max_coulomb_violation_n.max(ft_mag - lim);
+                            max_coulomb_utilization = max_coulomb_utilization.max(util);
+                            sum_coulomb_utilization += util;
+                            for axis in 0..3 {
+                                fc_phys_j[axis] += ft_vec[axis];
+                                ft_vec_sum[axis] += ft_vec[axis];
+                            }
+                            if pair_slipped {
+                                slp += 1;
+                            } else if util >= CONTACT_COULOMB_NEAR_SLIP_THRESHOLD {
+                                total_near_slip += 1;
+                            } else {
+                                total_stick += 1;
+                            }
+                        } else {
+                            total_stick += 1;
+                        }
+                    } else {
+                        u_p_next[gp] = ut;
+                    }
+                }
+                let up_mag = (u_p_next[gp][0] * u_p_next[gp][0]
+                    + u_p_next[gp][1] * u_p_next[gp][1]
+                    + u_p_next[gp][2] * u_p_next[gp][2])
+                    .sqrt();
+                max_plastic_slip_mm = max_plastic_slip_mm.max(up_mag);
+
+                let db = 3 * (off_j + pair.slave_node);
+                for axis in 0..3 {
+                    let fp = fc_phys_j[axis];
+                    let ff = fp + fc_stab_j[axis];
+                    f_int_phys[db + axis] += fp;
+                    f_int_full[db + axis] += ff;
+                    for k in 0..3 {
+                        let w = pair.master_weights[k];
+                        if w > 0.0 {
+                            let da = 3 * (off_i + pair.master_nodes[k]);
+                            f_int_phys[da + axis] -= w * fp;
+                            f_int_full[da + axis] -= w * ff;
+                        }
+                    }
+                }
+                gp += 1;
+            }
+            let ft_sum = (ft_vec_sum[0] * ft_vec_sum[0]
+                + ft_vec_sum[1] * ft_vec_sum[1]
+                + ft_vec_sum[2] * ft_vec_sum[2])
+                .sqrt();
+            total_active += act;
+            total_sliding += slp;
+            total_fn += fn_sum;
+            total_ft += ft_sum;
+            for axis in 0..3 {
+                total_signed_ft[axis] += ft_vec_sum[axis];
+            }
+            summaries.push(NBodyContactPairSummary {
+                body_a_index: iface.bi,
+                body_b_index: iface.bj,
+                body_a_name: input.bodies[iface.bi].name.clone(),
+                body_b_name: input.bodies[iface.bj].name.clone(),
+                normal_a_to_b: iface.normal,
+                candidate_pairs: iface.pairs.len(),
+                active_pairs: act,
+                sliding_pairs: slp,
+                normal_force_n: fn_sum,
+                tangential_force_n: ft_sum,
+            });
+        }
+
+        if step_converged {
+            u_p_committed = u_p_next;
+            cumulative_frictional_dissipation_mj += step_frictional_dissipation_mj;
+        } else {
+            all_steps_converged = false;
+            u_vec = u_step_start;
+        }
+
+        let total_open_pairs = total_pair_count.saturating_sub(total_active);
+        let mut res_phys_sq = 0.0_f64;
+        let mut res_full_sq = 0.0_f64;
+        for d in 0..n_dof {
+            if !fixed_dof_set.contains(&d) {
+                let rp = f_vec[d] - f_int_phys[d];
+                let rf = f_vec[d] - f_int_full[d];
+                res_phys_sq += rp * rp;
+                res_full_sq += rf * rf;
+            }
+        }
+        let equilibrium_error_rel = res_phys_sq.sqrt() / f_ref;
+        let solver_residual_rel = res_full_sq.sqrt() / f_ref;
+        let ku_el = k_elastic.matvec(&u_vec);
+        let mut strain_energy_mj = 0.0_f64;
+        for d in 0..n_dof {
+            if !fixed_dof_set.contains(&d) {
+                strain_energy_mj += 0.5 * u_vec[d] * ku_el[d];
+            }
+        }
+        if strain_energy_mj < 0.0 && strain_energy_mj > -1e-12 {
+            strain_energy_mj = 0.0;
+        }
+
+        let mut displacements_mm = Vec::with_capacity(total_nodes);
+        let mut max_disp = 0.0_f64;
+        for i in 0..total_nodes {
+            let u = [u_vec[3 * i], u_vec[3 * i + 1], u_vec[3 * i + 2]];
+            max_disp = max_disp.max((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+            displacements_mm.push(u);
+        }
+        let mut max_vm = 0.0_f64;
+        for el in &all_elems {
+            let mut eps = [0.0_f64; 6];
+            for i in 0..6 {
+                let mut s = 0.0;
+                for j in 0..12 {
+                    s += el.b[i][j] * u_vec[el.dofs[j]];
+                }
+                eps[i] = s;
+            }
+            let mut sig = [0.0_f64; 6];
+            for i in 0..6 {
+                let mut s = 0.0;
+                for j in 0..6 {
+                    s += el.d_mat[i][j] * eps[j];
+                }
+                sig[i] = s;
+            }
+            let d01 = sig[0] - sig[1];
+            let d12 = sig[1] - sig[2];
+            let d20 = sig[2] - sig[0];
+            let vm = (0.5
+                * (d01 * d01
+                    + d12 * d12
+                    + d20 * d20
+                    + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])))
+                .sqrt();
+            max_vm = max_vm.max(vm);
+        }
+
+        let mean_coulomb_utilization = if total_active > 0 && mu > 0.0 {
+            sum_coulomb_utilization / (total_active as f64)
+        } else {
+            0.0
+        };
+        let global_coulomb_utilization = if mu > 0.0 && total_fn > 1e-12 {
+            total_ft / (mu * total_fn)
+        } else {
+            0.0
+        };
+
+        step_results.push(IncrementalNBodyContactStepResult {
+            step_index: step_idx,
+            label: step.label.clone(),
+            result: NBodyContactResult {
+                body_count: n_bodies,
+                interface_count: summaries.len(),
+                interfaces: summaries,
+                total_active_pairs: total_active,
+                total_sliding_pairs: total_sliding,
+                total_transmitted_normal_force_n: total_fn,
+                total_transmitted_tangential_force_n: total_ft,
+                max_displacement_mm: max_disp,
+                max_von_mises_mpa: max_vm,
+                active_set_iterations: as_iters,
+                converged: step_converged,
+                dof_count: n_dof,
+                total_candidate_pairs: total_pair_count,
+                total_open_pairs,
+                max_contact_pressure_mpa,
+                equilibrium_error_rel,
+                solver_residual_rel,
+                max_coulomb_violation_n,
+                max_tension_contact_force_n,
+                strain_energy_mj,
+                integrity: None,
+            },
+            diagnostics: ContactCoulombDiagnostics {
+                formulation: if !is_bonded && mu > 0.0 {
+                    ContactFrictionFormulation::IncrementalCoulombReturnMapping {
+                        tangent_penalty_k_t_n_per_mm: k_t,
+                    }
+                } else {
+                    ContactFrictionFormulation::NoCoulombFriction
+                },
+                total_candidate_pairs: total_pair_count,
+                active_pairs: total_active,
+                open_pairs: total_open_pairs,
+                stick_pairs: total_stick,
+                near_slip_pairs: total_near_slip,
+                sliding_pairs: total_sliding,
+                max_coulomb_utilization,
+                mean_coulomb_utilization,
+                global_coulomb_utilization,
+                max_tangential_slip_mm,
+                max_plastic_slip_mm,
+                step_frictional_dissipation_mj,
+                cumulative_frictional_dissipation_mj,
+                assumption_caveats: Vec::new(),
+            },
+            displacements_mm,
+            signed_tangential_force_n: total_signed_ft,
+        });
+    }
+
+    let max_residual_plastic_slip_mm = u_p_committed
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+        .fold(0.0_f64, f64::max);
+
+    Ok(IncrementalNBodyContactResult {
+        steps: step_results,
+        all_steps_converged,
+        cumulative_frictional_dissipation_mj,
+        max_residual_plastic_slip_mm,
     })
 }
 

@@ -1412,6 +1412,1367 @@ pub fn inject_step_validation_properties(
     Ok(out)
 }
 
+// ============================================================================
+// ISO 10303-242 Semantic PMI Extractor, Part-21 Entity-Graph Auditor & XCAF Readback
+// ============================================================================
+
+/// Surface classification extracted directly from a STEP Part-21 `ADVANCED_FACE` entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepPmiFaceSurfaceKind {
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    BSpline,
+    Other,
+}
+
+/// Target B-Rep face metadata resolved from an AP242 `SHAPE_ASPECT` / `DATUM_FEATURE`
+/// via `GEOMETRIC_ITEM_SPECIFIC_USAGE`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepTargetFaceInfo {
+    pub entity_id: u64,
+    pub name: String,
+    pub surface_kind: StepPmiFaceSurfaceKind,
+    pub cylinder_diameter_mm: Option<f64>,
+    pub plane_origin_mm: Option<[f64; 3]>,
+    pub plane_normal: Option<[f64; 3]>,
+}
+
+/// Semantic ISO 10303-242 Datum feature record (`DATUM` + `DATUM_FEATURE` + target faces).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPmiDatumRecord {
+    pub datum_entity_id: u64,
+    pub letter: String,
+    pub datum_feature_entity_id: Option<u64>,
+    pub target_face_entity_ids: Vec<u64>,
+    pub target_faces: Vec<StepTargetFaceInfo>,
+}
+
+/// Kind of ISO 10303-242 semantic dimensional characteristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepPmiDimensionKind {
+    Size,
+    Location,
+}
+
+/// Semantic ISO 10303-242 Dimension (`DIMENSIONAL_SIZE` or `DIMENSIONAL_LOCATION`) with nominal,
+/// limits/tolerances in both native STEP units and normalized millimetres, plus target faces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPmiDimensionRecord {
+    pub entity_id: u64,
+    pub kind: StepPmiDimensionKind,
+    pub name: String,
+    pub nominal_native: Option<f64>,
+    pub nominal_mm: Option<f64>,
+    pub unit_name: String,
+    pub lower_tol_native: Option<f64>,
+    pub lower_tol_mm: Option<f64>,
+    pub upper_tol_native: Option<f64>,
+    pub upper_tol_mm: Option<f64>,
+    pub lower_limit_native: Option<f64>,
+    pub lower_limit_mm: Option<f64>,
+    pub upper_limit_native: Option<f64>,
+    pub upper_limit_mm: Option<f64>,
+    pub target_face_entity_ids: Vec<u64>,
+    pub secondary_face_entity_ids: Vec<u64>,
+    pub target_faces: Vec<StepTargetFaceInfo>,
+}
+
+/// ISO 10303-242 Geometric Tolerance characteristic type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepPmiGeomTolKind {
+    Flatness,
+    Straightness,
+    Circularity,
+    Cylindricity,
+    ProfileOfLine,
+    ProfileOfSurface,
+    Parallelism,
+    Perpendicularity,
+    Angularity,
+    Position,
+    Concentricity,
+    Coaxiality,
+    Symmetry,
+    CircularRunout,
+    TotalRunout,
+    Unknown,
+}
+
+/// Semantic ISO 10303-242 Geometric Tolerance (`GEOMETRIC_TOLERANCE` and subtypes) with value,
+/// unit, diametral zone flag, ordered datum reference frame, modifiers, and target faces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPmiGeomToleranceRecord {
+    pub entity_id: u64,
+    pub kind: StepPmiGeomTolKind,
+    pub name: String,
+    pub value_native: f64,
+    pub value_mm: f64,
+    pub unit_name: String,
+    pub is_diametral: bool,
+    pub datum_letters: Vec<String>,
+    pub modifiers: Vec<String>,
+    pub applies_to_product_shape: bool,
+    pub target_face_entity_ids: Vec<u64>,
+    pub target_faces: Vec<StepTargetFaceInfo>,
+}
+
+/// Complete ISO 10303-242 semantic PMI report extracted directly from Part-21 STEP text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepAp242PmiReport {
+    pub schema_names: Vec<String>,
+    pub is_ap242: bool,
+    pub is_ap203: bool,
+    pub is_ap214: bool,
+    pub file_unit_name: String,
+    pub file_length_scale_mm: Option<f64>,
+    pub datums: Vec<StepPmiDatumRecord>,
+    pub dimensions: Vec<StepPmiDimensionRecord>,
+    pub geom_tolerances: Vec<StepPmiGeomToleranceRecord>,
+    pub warnings: Vec<String>,
+}
+
+/// Strict ISO 10303-21 / AP242 Part-21 structural and entity-graph verification report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepPart21GraphAudit {
+    pub has_iso_envelope: bool,
+    pub has_header_section: bool,
+    pub has_data_section: bool,
+    pub schema_names: Vec<String>,
+    pub is_ap242_mim_lf: bool,
+    pub total_entities: usize,
+    pub duplicate_entity_ids: Vec<u64>,
+    pub dangling_refs: Vec<(u64, u64)>,
+    pub invalid_unit_entities: Vec<u64>,
+    pub solid_count: usize,
+    pub closed_shell_count: usize,
+    pub open_shell_count: usize,
+    pub advanced_face_count: usize,
+    pub datum_count: usize,
+    pub datum_feature_count: usize,
+    pub datum_system_count: usize,
+    pub dimensional_size_count: usize,
+    pub dimensional_location_count: usize,
+    pub geom_tolerance_count: usize,
+    pub draughting_model_count: usize,
+    pub gvp_property_count: usize,
+    pub pmi_aspects_with_valid_faces: usize,
+    pub pmi_aspects_without_faces: usize,
+    pub issues: Vec<String>,
+}
+
+/// Datum record read back independently by OpenCASCADE `STEPCAFControl_Reader` (`XCAFDoc_DimTolTool`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XcafPmiDatum {
+    pub name: String,
+    pub semantic_name: String,
+    pub position: i32,
+    pub face_ids: Vec<u32>,
+}
+
+/// Dimension record read back independently by OpenCASCADE `STEPCAFControl_Reader` (`XCAFDoc_DimTolTool`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XcafPmiDimension {
+    pub kind: String,
+    pub value: f64,
+    pub is_plus_minus: bool,
+    pub lower_tol: f64,
+    pub upper_tol: f64,
+    pub is_range: bool,
+    pub lower_bound: f64,
+    pub upper_bound: f64,
+    pub semantic_name: String,
+    pub face_ids_first: Vec<u32>,
+    pub face_ids_second: Vec<u32>,
+}
+
+/// Geometric tolerance record read back independently by OpenCASCADE `STEPCAFControl_Reader` (`XCAFDoc_DimTolTool`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XcafPmiGeomTolerance {
+    pub kind: String,
+    pub value_mm: f64,
+    pub is_diametral: bool,
+    pub datum_letters: Vec<String>,
+    pub semantic_name: String,
+    pub face_ids: Vec<u32>,
+}
+
+/// Independent OpenCASCADE `STEPCAFControl_Reader` + `XCAFDoc_DimTolTool` semantic PMI readback report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepXcafPmiReport {
+    pub occt_version: String,
+    pub root_count: usize,
+    pub root_face_count: usize,
+    pub datums: Vec<XcafPmiDatum>,
+    pub dimensions: Vec<XcafPmiDimension>,
+    pub geom_tolerances: Vec<XcafPmiGeomTolerance>,
+}
+
+/// Independently inspects semantic AP242 PMI inside a STEP file using OpenCASCADE
+/// `STEPCAFControl_Reader` (`SetGDTMode(true)`) + `XCAFDoc_DimTolTool`.
+pub fn inspect_step_xcaf_pmi(path: &std::path::Path) -> Result<StepXcafPmiReport, String> {
+    let json = hainbuch_kernel::BrepSolid::inspect_step_xcaf_pmi_json(path)
+        .map_err(|e| format!("OCCT XCAF PMI readback failed: {e}"))?;
+    serde_json::from_str(&json)
+        .map_err(|e| format!("OCCT XCAF PMI JSON deserialization failed: {e}"))
+}
+
+fn extract_header_file_schemas(step_text: &str) -> Vec<String> {
+    let clean = strip_p21_comments(step_text);
+    let Some((_, hdr_start)) = find_p21_section_marker_outside_strings(&clean, "HEADER", 0) else {
+        return Vec::new();
+    };
+    let hdr_end = find_p21_section_marker_outside_strings(&clean, "ENDSEC", hdr_start)
+        .map_or(clean.len(), |(pos, _)| pos);
+    let hdr = &clean[hdr_start..hdr_end];
+    let Some(outer) = extract_clause_paren_inner(hdr, "FILE_SCHEMA") else {
+        return Vec::new();
+    };
+    let trimmed = outer.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    split_p21_args(inner)
+        .into_iter()
+        .filter_map(|tok| parse_p21_string(&tok))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn extract_signed_measure_with_unit_args(mwu: &P21Entity) -> Option<(f64, u64)> {
+    let raw = if mwu.kind == "__COMPLEX__" {
+        extract_clause_paren_inner(&mwu.args_raw, "MEASURE_WITH_UNIT")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                extract_clause_paren_inner(&mwu.args_raw, "LENGTH_MEASURE_WITH_UNIT")
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                extract_clause_paren_inner(&mwu.args_raw, "PLANE_ANGLE_MEASURE_WITH_UNIT")
+                    .filter(|s| !s.trim().is_empty())
+            })?
+    } else {
+        mwu.args_raw.as_str()
+    };
+    let margs = split_p21_args(raw);
+    let val = margs.first().and_then(|a| parse_p21_f64(a))?;
+    let unit_ref = margs.get(1).and_then(|a| parse_p21_ref(a))?;
+    val.is_finite().then_some((val, unit_ref))
+}
+
+fn resolve_unit_display_name(entities: &BTreeMap<u64, P21Entity>, unit_id: u64) -> String {
+    let Some(ent) = entities.get(&unit_id) else {
+        return format!("unknown(#{unit_id})");
+    };
+    let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+    if up.contains("CONVERSION_BASED_UNIT") {
+        let raw = if ent.kind == "CONVERSION_BASED_UNIT" {
+            ent.args_raw.as_str()
+        } else {
+            extract_clause_paren_inner(&ent.args_raw, "CONVERSION_BASED_UNIT")
+                .unwrap_or(ent.args_raw.as_str())
+        };
+        if let Some(name) = split_p21_args(raw)
+            .first()
+            .and_then(|a| parse_p21_string(a))
+        {
+            let clean = name.trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+    }
+    if up.contains("SI_UNIT") {
+        if let Some((mult, uname)) = parse_si_unit_args(&up) {
+            if uname == ".METRE." {
+                return if (mult - 1e-3).abs() < 1e-12 {
+                    "mm".into()
+                } else if (mult - 1.0).abs() < 1e-12 {
+                    "m".into()
+                } else if (mult - 1e-2).abs() < 1e-12 {
+                    "cm".into()
+                } else if (mult - 1e-6).abs() < 1e-12 {
+                    "um".into()
+                } else {
+                    format!("{mult:e} m")
+                };
+            }
+            if uname == ".RADIAN." {
+                return "rad".into();
+            }
+            return uname;
+        }
+    }
+    let refs = extract_global_unit_refs(ent);
+    for uid in refs {
+        if let Some(u_ent) = entities.get(&uid) {
+            let u_up = format!("{}({})", u_ent.kind, u_ent.args_raw).to_ascii_uppercase();
+            if !is_non_length_unit_entity(&u_up) {
+                return resolve_unit_display_name(entities, uid);
+            }
+        }
+    }
+    ent.kind.clone()
+}
+
+fn parse_p21_vec3(token: &str) -> Option<[f64; 3]> {
+    let t = token.trim();
+    let inner = t
+        .strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or(t);
+    let parts = split_p21_args(inner);
+    if parts.len() != 3 {
+        return None;
+    }
+    let x = parse_p21_f64(&parts[0])?;
+    let y = parse_p21_f64(&parts[1])?;
+    let z = parse_p21_f64(&parts[2])?;
+    Some([x, y, z])
+}
+
+fn inspect_advanced_face_info(
+    entities: &BTreeMap<u64, P21Entity>,
+    face_id: u64,
+    length_scale_mm: f64,
+) -> Option<StepTargetFaceInfo> {
+    let face = entities.get(&face_id)?;
+    if face.kind != "ADVANCED_FACE" {
+        return None;
+    }
+    let fargs = split_p21_args(&face.args_raw);
+    let name = fargs
+        .first()
+        .and_then(|a| parse_p21_string(a))
+        .unwrap_or_default();
+    let surf_id = fargs.get(2).and_then(|a| parse_p21_ref(a));
+    let mut surface_kind = StepPmiFaceSurfaceKind::Other;
+    let mut cylinder_diameter_mm = None;
+    let mut plane_origin_mm = None;
+    let mut plane_normal = None;
+
+    if let Some(sid) = surf_id {
+        if let Some(surf) = entities.get(&sid) {
+            let sargs = split_p21_args(&surf.args_raw);
+            let axis_id = sargs.get(1).and_then(|a| parse_p21_ref(a));
+            let axis_origin_normal = axis_id.and_then(|aid| {
+                let ax = entities.get(&aid)?;
+                if ax.kind != "AXIS2_PLACEMENT_3D" {
+                    return None;
+                }
+                let aargs = split_p21_args(&ax.args_raw);
+                let orig = aargs
+                    .get(1)
+                    .and_then(|a| parse_p21_ref(a))
+                    .and_then(|pid| entities.get(&pid))
+                    .filter(|p| p.kind == "CARTESIAN_POINT")
+                    .and_then(|p| {
+                        let pa = split_p21_args(&p.args_raw);
+                        pa.get(1).and_then(|c| parse_p21_vec3(c))
+                    })
+                    .map(|p| {
+                        [
+                            p[0] * length_scale_mm,
+                            p[1] * length_scale_mm,
+                            p[2] * length_scale_mm,
+                        ]
+                    });
+                let norm = aargs
+                    .get(2)
+                    .and_then(|a| parse_p21_ref(a))
+                    .and_then(|did| entities.get(&did))
+                    .filter(|d| d.kind == "DIRECTION")
+                    .and_then(|d| {
+                        let da = split_p21_args(&d.args_raw);
+                        da.get(1).and_then(|c| parse_p21_vec3(c))
+                    });
+                Some((orig, norm))
+            });
+
+            match surf.kind.as_str() {
+                "PLANE" => {
+                    surface_kind = StepPmiFaceSurfaceKind::Plane;
+                    if let Some((orig, norm)) = axis_origin_normal {
+                        plane_origin_mm = orig;
+                        plane_normal = norm;
+                    }
+                }
+                "CYLINDRICAL_SURFACE" => {
+                    surface_kind = StepPmiFaceSurfaceKind::Cylinder;
+                    if let Some(r_native) = sargs.get(2).and_then(|a| parse_p21_f64(a)) {
+                        let d_mm = 2.0 * r_native * length_scale_mm;
+                        if d_mm.is_finite() && d_mm > 0.0 {
+                            cylinder_diameter_mm = Some(d_mm);
+                        }
+                    }
+                    if let Some((orig, norm)) = axis_origin_normal {
+                        plane_origin_mm = orig;
+                        plane_normal = norm;
+                    }
+                }
+                "CONICAL_SURFACE" => surface_kind = StepPmiFaceSurfaceKind::Cone,
+                "SPHERICAL_SURFACE" => surface_kind = StepPmiFaceSurfaceKind::Sphere,
+                "TOROIDAL_SURFACE" => surface_kind = StepPmiFaceSurfaceKind::Torus,
+                "B_SPLINE_SURFACE_WITH_KNOTS"
+                | "B_SPLINE_SURFACE"
+                | "RATIONAL_B_SPLINE_SURFACE" => {
+                    surface_kind = StepPmiFaceSurfaceKind::BSpline;
+                }
+                "__COMPLEX__"
+                    if surf
+                        .args_raw
+                        .to_ascii_uppercase()
+                        .contains("B_SPLINE_SURFACE") =>
+                {
+                    surface_kind = StepPmiFaceSurfaceKind::BSpline;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(StepTargetFaceInfo {
+        entity_id: face_id,
+        name,
+        surface_kind,
+        cylinder_diameter_mm,
+        plane_origin_mm,
+        plane_normal,
+    })
+}
+
+fn entity_has_clause(ent: &P21Entity, clause_up: &str) -> bool {
+    if ent.kind == clause_up {
+        return true;
+    }
+    if ent.kind == "__COMPLEX__" {
+        return extract_clause_paren_inner(&ent.args_raw, clause_up).is_some();
+    }
+    false
+}
+
+fn classify_geom_tol_kind(ent: &P21Entity) -> Option<StepPmiGeomTolKind> {
+    let checks: &[(&str, StepPmiGeomTolKind)] = &[
+        ("FLATNESS_TOLERANCE", StepPmiGeomTolKind::Flatness),
+        ("STRAIGHTNESS_TOLERANCE", StepPmiGeomTolKind::Straightness),
+        ("ROUNDNESS_TOLERANCE", StepPmiGeomTolKind::Circularity),
+        ("CIRCULARITY_TOLERANCE", StepPmiGeomTolKind::Circularity),
+        ("CYLINDRICITY_TOLERANCE", StepPmiGeomTolKind::Cylindricity),
+        ("LINE_PROFILE_TOLERANCE", StepPmiGeomTolKind::ProfileOfLine),
+        (
+            "SURFACE_PROFILE_TOLERANCE",
+            StepPmiGeomTolKind::ProfileOfSurface,
+        ),
+        ("PARALLELISM_TOLERANCE", StepPmiGeomTolKind::Parallelism),
+        (
+            "PERPENDICULARITY_TOLERANCE",
+            StepPmiGeomTolKind::Perpendicularity,
+        ),
+        ("ANGULARITY_TOLERANCE", StepPmiGeomTolKind::Angularity),
+        ("POSITION_TOLERANCE", StepPmiGeomTolKind::Position),
+        ("CONCENTRICITY_TOLERANCE", StepPmiGeomTolKind::Concentricity),
+        ("COAXIALITY_TOLERANCE", StepPmiGeomTolKind::Coaxiality),
+        ("SYMMETRY_TOLERANCE", StepPmiGeomTolKind::Symmetry),
+        (
+            "CIRCULAR_RUNOUT_TOLERANCE",
+            StepPmiGeomTolKind::CircularRunout,
+        ),
+        ("TOTAL_RUNOUT_TOLERANCE", StepPmiGeomTolKind::TotalRunout),
+    ];
+    for &(kw, kind) in checks {
+        if entity_has_clause(ent, kw) {
+            return Some(kind);
+        }
+    }
+    if entity_has_clause(ent, "GEOMETRIC_TOLERANCE") {
+        return Some(StepPmiGeomTolKind::Unknown);
+    }
+    None
+}
+
+fn collect_datum_letters_from_ref(
+    entities: &BTreeMap<u64, P21Entity>,
+    ref_id: u64,
+    visited: &mut BTreeSet<u64>,
+    out: &mut Vec<String>,
+) {
+    if visited.len() >= MAX_STEP_UNIT_RECURSION_DEPTH || !visited.insert(ref_id) {
+        return;
+    }
+    if let Some(ent) = entities.get(&ref_id) {
+        match ent.kind.as_str() {
+            "DATUM" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let Some(letter) = args.get(4).and_then(|a| parse_p21_string(a)) {
+                    let clean = letter.trim().to_string();
+                    if !clean.is_empty() {
+                        out.push(clean);
+                    }
+                }
+            }
+            "DATUM_SYSTEM" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let Some(constituents_raw) = args.get(4) {
+                    for cid in parse_p21_ref_list(constituents_raw) {
+                        collect_datum_letters_from_ref(entities, cid, visited, out);
+                    }
+                }
+            }
+            "DATUM_REFERENCE_COMPARTMENT" | "DATUM_REFERENCE_ELEMENT" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let Some(base_raw) = args.get(4) {
+                    if let Some(bid) = parse_p21_ref(base_raw) {
+                        collect_datum_letters_from_ref(entities, bid, visited, out);
+                    } else {
+                        for bid in parse_p21_ref_list(base_raw) {
+                            collect_datum_letters_from_ref(entities, bid, visited, out);
+                        }
+                    }
+                }
+            }
+            "DATUM_REFERENCE" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let Some(did) = args.get(1).and_then(|a| parse_p21_ref(a)) {
+                    collect_datum_letters_from_ref(entities, did, visited, out);
+                }
+            }
+            "__COMPLEX__" => {
+                if let Some(inner) = extract_clause_paren_inner(&ent.args_raw, "DATUM") {
+                    let args = split_p21_args(inner);
+                    if let Some(letter) = args.last().and_then(|a| parse_p21_string(a)) {
+                        let clean = letter.trim().to_string();
+                        if !clean.is_empty() {
+                            out.push(clean);
+                        }
+                    }
+                }
+                if let Some(inner) =
+                    extract_clause_paren_inner(&ent.args_raw, "DATUM_REFERENCE_COMPARTMENT")
+                        .or_else(|| {
+                            extract_clause_paren_inner(&ent.args_raw, "DATUM_REFERENCE_ELEMENT")
+                        })
+                {
+                    for bid in parse_p21_ref_list(inner) {
+                        collect_datum_letters_from_ref(entities, bid, visited, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    visited.remove(&ref_id);
+}
+
+/// Extracts all ISO 10303-242 semantic PMI entities (Datums, Dimensions, Geometric Tolerances,
+/// and their linked target `ADVANCED_FACE` geometry) directly from STEP Part-21 exchange text.
+pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
+    let schema_names = extract_header_file_schemas(step_text);
+    let schema_up: Vec<String> = schema_names
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    let is_ap242 = schema_up
+        .iter()
+        .any(|s| s.contains("AP242") || s.contains("MANAGED_MODEL_BASED_3D_ENGINEERING"));
+    let is_ap203 = schema_up
+        .iter()
+        .any(|s| s.contains("CONFIG_CONTROL_DESIGN") || s.contains("AP203"));
+    let is_ap214 = schema_up
+        .iter()
+        .any(|s| s.contains("AUTOMOTIVE_DESIGN") || s.contains("AP214"));
+
+    let entities = parse_p21_entities(step_text);
+    let mut warnings = Vec::new();
+
+    // Locate the primary 3D GEOMETRIC_REPRESENTATION_CONTEXT for file length units.
+    let file_ctx_id = entities
+        .values()
+        .find(|e| {
+            e.kind == "__COMPLEX__" && {
+                let up = e.args_raw.to_ascii_uppercase();
+                up.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                    && up.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+            }
+        })
+        .or_else(|| {
+            entities
+                .values()
+                .find(|e| entity_has_clause(e, "GLOBAL_UNIT_ASSIGNED_CONTEXT"))
+        })
+        .map(|e| e.id);
+
+    let (file_unit_name, file_length_scale_mm) = match file_ctx_id {
+        Some(cid) => {
+            let uname = resolve_unit_display_name(&entities, cid);
+            match resolve_length_scale_mm_checked(&entities, cid, &mut BTreeSet::new()) {
+                Ok(scale) => (uname, Some(scale)),
+                Err(e) => {
+                    warnings.push(format!("Datei-Laengeneinheit nicht aufloesbar: {e}"));
+                    (uname, None)
+                }
+            }
+        }
+        None => ("unknown".into(), None),
+    };
+    let geom_scale_mm = file_length_scale_mm.unwrap_or(1.0);
+
+    // Build SHAPE_ASPECT -> target ADVANCED_FACE graph via GEOMETRIC_ITEM_SPECIFIC_USAGE
+    // and SHAPE_ASPECT_RELATIONSHIP (composite/group aspects).
+    let mut gisu_faces_by_aspect: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut aspect_children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut datum_to_feature: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut dim_char_reps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut plus_minus_by_dim: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut diametral_gt_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut tol_zone_to_gts: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut projected_gt_ids: BTreeSet<u64> = BTreeSet::new();
+
+    for ent in entities.values() {
+        match ent.kind.as_str() {
+            "GEOMETRIC_ITEM_SPECIFIC_USAGE" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let (Some(sa_id), Some(item_id)) = (
+                    args.get(2).and_then(|a| parse_p21_ref(a)),
+                    args.get(4).and_then(|a| parse_p21_ref(a)),
+                ) {
+                    if entities
+                        .get(&item_id)
+                        .is_some_and(|e| e.kind == "ADVANCED_FACE")
+                    {
+                        gisu_faces_by_aspect.entry(sa_id).or_default().push(item_id);
+                    }
+                }
+            }
+            "SHAPE_ASPECT_RELATIONSHIP" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let (Some(relating_id), Some(related_id)) = (
+                    args.get(2).and_then(|a| parse_p21_ref(a)),
+                    args.get(3).and_then(|a| parse_p21_ref(a)),
+                ) {
+                    let relating_is_datum = entities
+                        .get(&relating_id)
+                        .is_some_and(|e| entity_has_clause(e, "DATUM"));
+                    let related_is_datum = entities
+                        .get(&related_id)
+                        .is_some_and(|e| entity_has_clause(e, "DATUM"));
+                    let relating_is_df = entities
+                        .get(&relating_id)
+                        .is_some_and(|e| entity_has_clause(e, "DATUM_FEATURE"));
+                    let related_is_df = entities
+                        .get(&related_id)
+                        .is_some_and(|e| entity_has_clause(e, "DATUM_FEATURE"));
+
+                    if related_is_datum && (relating_is_df || !relating_is_datum) {
+                        datum_to_feature.entry(related_id).or_insert(relating_id);
+                    } else if relating_is_datum && related_is_df {
+                        datum_to_feature.entry(relating_id).or_insert(related_id);
+                    } else if !related_is_datum {
+                        aspect_children
+                            .entry(relating_id)
+                            .or_default()
+                            .push(related_id);
+                    }
+                }
+            }
+            "DIMENSIONAL_CHARACTERISTIC_REPRESENTATION" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let (Some(dim_id), Some(rep_id)) = (
+                    args.first().and_then(|a| parse_p21_ref(a)),
+                    args.get(1).and_then(|a| parse_p21_ref(a)),
+                ) {
+                    dim_char_reps.entry(dim_id).or_default().push(rep_id);
+                }
+            }
+            "PLUS_MINUS_TOLERANCE" => {
+                let args = split_p21_args(&ent.args_raw);
+                if let (Some(tv_id), Some(dim_id)) = (
+                    args.first().and_then(|a| parse_p21_ref(a)),
+                    args.get(1).and_then(|a| parse_p21_ref(a)),
+                ) {
+                    plus_minus_by_dim.entry(dim_id).or_default().push(tv_id);
+                }
+            }
+            "TOLERANCE_ZONE" => {
+                let args = split_p21_args(&ent.args_raw);
+                let gts = args
+                    .get(4)
+                    .map(|a| parse_p21_ref_list(a))
+                    .unwrap_or_default();
+                let form_is_diametral = args
+                    .get(5)
+                    .and_then(|a| parse_p21_ref(a))
+                    .and_then(|fid| entities.get(&fid))
+                    .is_some_and(|f| {
+                        let low = f.args_raw.to_ascii_lowercase();
+                        low.contains("cylindrical")
+                            || low.contains("circular")
+                            || low.contains("spherical")
+                            || low.contains("diameter")
+                    });
+                if form_is_diametral {
+                    for &gid in &gts {
+                        diametral_gt_ids.insert(gid);
+                    }
+                }
+                tol_zone_to_gts.insert(ent.id, gts);
+            }
+            _ => {}
+        }
+    }
+
+    for ent in entities.values() {
+        if ent.kind == "PROJECTED_ZONE_DEFINITION" {
+            let args = split_p21_args(&ent.args_raw);
+            if let Some(tz_id) = args.first().and_then(|a| parse_p21_ref(a)) {
+                if let Some(gts) = tol_zone_to_gts.get(&tz_id) {
+                    for &gid in gts {
+                        projected_gt_ids.insert(gid);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_aspect_faces = |root_sa: u64| -> Vec<u64> {
+        let mut faces = Vec::new();
+        let mut seen_faces: BTreeSet<u64> = BTreeSet::new();
+        let mut seen_sa: BTreeSet<u64> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<(u64, usize)> = std::collections::VecDeque::new();
+        seen_sa.insert(root_sa);
+        queue.push_back((root_sa, 0));
+        while let Some((sa, depth)) = queue.pop_front() {
+            if let Some(direct) = gisu_faces_by_aspect.get(&sa) {
+                for &fid in direct {
+                    if seen_faces.insert(fid) {
+                        faces.push(fid);
+                    }
+                }
+            }
+            if depth < 32 {
+                if let Some(kids) = aspect_children.get(&sa) {
+                    for &kid in kids {
+                        if seen_sa.insert(kid) {
+                            queue.push_back((kid, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        faces
+    };
+
+    let build_face_infos = |face_ids: &[u64]| -> Vec<StepTargetFaceInfo> {
+        face_ids
+            .iter()
+            .filter_map(|&fid| inspect_advanced_face_info(&entities, fid, geom_scale_mm))
+            .collect()
+    };
+
+    // 1. Extract Datums
+    let mut datums = Vec::new();
+    for ent in entities.values() {
+        if ent.kind != "DATUM" {
+            continue;
+        }
+        let args = split_p21_args(&ent.args_raw);
+        let letter = args
+            .get(4)
+            .and_then(|a| parse_p21_string(a))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if letter.is_empty() {
+            continue;
+        }
+        let df_id = datum_to_feature.get(&ent.id).copied();
+        let face_ids = df_id.map_or_else(Vec::new, &resolve_aspect_faces);
+        let target_faces = build_face_infos(&face_ids);
+        datums.push(StepPmiDatumRecord {
+            datum_entity_id: ent.id,
+            letter,
+            datum_feature_entity_id: df_id,
+            target_face_entity_ids: face_ids,
+            target_faces,
+        });
+    }
+
+    // 2. Extract Semantic Dimensions (DIMENSIONAL_SIZE + DIMENSIONAL_LOCATION)
+    let mut dimensions = Vec::new();
+    for ent in entities.values() {
+        let (kind, name, primary_sa, secondary_sa) = match ent.kind.as_str() {
+            "DIMENSIONAL_SIZE" => {
+                let args = split_p21_args(&ent.args_raw);
+                let sa = args.first().and_then(|a| parse_p21_ref(a));
+                let nm = args
+                    .get(1)
+                    .and_then(|a| parse_p21_string(a))
+                    .unwrap_or_default();
+                (StepPmiDimensionKind::Size, nm, sa, None)
+            }
+            "DIMENSIONAL_LOCATION" => {
+                let args = split_p21_args(&ent.args_raw);
+                let nm = args
+                    .first()
+                    .and_then(|a| parse_p21_string(a))
+                    .unwrap_or_default();
+                let sa1 = args.get(2).and_then(|a| parse_p21_ref(a));
+                let sa2 = args.get(3).and_then(|a| parse_p21_ref(a));
+                (StepPmiDimensionKind::Location, nm, sa1, sa2)
+            }
+            _ => continue,
+        };
+
+        let mut nominal_native = None;
+        let mut nominal_mm = None;
+        let mut lower_limit_native = None;
+        let mut lower_limit_mm = None;
+        let mut upper_limit_native = None;
+        let mut upper_limit_mm = None;
+        let mut unit_name = file_unit_name.clone();
+
+        if let Some(rep_ids) = dim_char_reps.get(&ent.id) {
+            for &rep_id in rep_ids {
+                let Some(rep) = entities.get(&rep_id) else {
+                    continue;
+                };
+                let rargs = split_p21_args(&rep.args_raw);
+                let item_ids = rargs
+                    .get(1)
+                    .map(|a| parse_p21_ref_list(a))
+                    .unwrap_or_default();
+                for item_id in item_ids {
+                    let Some(item) = entities.get(&item_id) else {
+                        continue;
+                    };
+                    let Some((val_native, uid)) = extract_signed_measure_with_unit_args(item)
+                    else {
+                        continue;
+                    };
+                    let uname = resolve_unit_display_name(&entities, uid);
+                    let scale_res =
+                        resolve_length_scale_mm_checked(&entities, uid, &mut BTreeSet::new());
+                    let val_mm = match scale_res {
+                        Ok(s) if (val_native * s).is_finite() => Some(val_native * s),
+                        Ok(_) => None,
+                        Err(e) => {
+                            warnings.push(format!(
+                                "Dimension #{} Item #{item_id} Einheit nicht aufloesbar: {e}",
+                                ent.id
+                            ));
+                            None
+                        }
+                    };
+                    unit_name = uname;
+
+                    let item_label = if item.kind == "__COMPLEX__" {
+                        extract_clause_paren_inner(&item.args_raw, "REPRESENTATION_ITEM")
+                            .and_then(parse_p21_string)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                    } else {
+                        split_p21_args(&item.args_raw)
+                            .first()
+                            .and_then(|a| parse_p21_string(a))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                    };
+
+                    if item_label.contains("lower") {
+                        lower_limit_native = Some(val_native);
+                        lower_limit_mm = val_mm;
+                    } else if item_label.contains("upper") {
+                        upper_limit_native = Some(val_native);
+                        upper_limit_mm = val_mm;
+                    } else {
+                        nominal_native = Some(val_native);
+                        nominal_mm = val_mm;
+                    }
+                }
+            }
+        }
+
+        let mut lower_tol_native = None;
+        let mut lower_tol_mm = None;
+        let mut upper_tol_native = None;
+        let mut upper_tol_mm = None;
+
+        if let Some(tv_ids) = plus_minus_by_dim.get(&ent.id) {
+            for &tv_id in tv_ids {
+                let Some(tv) = entities.get(&tv_id) else {
+                    continue;
+                };
+                if tv.kind != "TOLERANCE_VALUE" {
+                    continue;
+                }
+                let targs = split_p21_args(&tv.args_raw);
+                if let Some(lo_id) = targs.first().and_then(|a| parse_p21_ref(a)) {
+                    if let Some(lo_ent) = entities.get(&lo_id) {
+                        if let Some((v, uid)) = extract_signed_measure_with_unit_args(lo_ent) {
+                            lower_tol_native = Some(v);
+                            if let Ok(s) = resolve_length_scale_mm_checked(
+                                &entities,
+                                uid,
+                                &mut BTreeSet::new(),
+                            ) {
+                                lower_tol_mm = Some(v * s);
+                            }
+                        }
+                    }
+                }
+                if let Some(hi_id) = targs.get(1).and_then(|a| parse_p21_ref(a)) {
+                    if let Some(hi_ent) = entities.get(&hi_id) {
+                        if let Some((v, uid)) = extract_signed_measure_with_unit_args(hi_ent) {
+                            upper_tol_native = Some(v);
+                            if let Ok(s) = resolve_length_scale_mm_checked(
+                                &entities,
+                                uid,
+                                &mut BTreeSet::new(),
+                            ) {
+                                upper_tol_mm = Some(v * s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let target_face_entity_ids = primary_sa.map_or_else(Vec::new, &resolve_aspect_faces);
+        let secondary_face_entity_ids = secondary_sa.map_or_else(Vec::new, &resolve_aspect_faces);
+        let target_faces = build_face_infos(&target_face_entity_ids);
+
+        dimensions.push(StepPmiDimensionRecord {
+            entity_id: ent.id,
+            kind,
+            name,
+            nominal_native,
+            nominal_mm,
+            unit_name,
+            lower_tol_native,
+            lower_tol_mm,
+            upper_tol_native,
+            upper_tol_mm,
+            lower_limit_native,
+            lower_limit_mm,
+            upper_limit_native,
+            upper_limit_mm,
+            target_face_entity_ids,
+            secondary_face_entity_ids,
+            target_faces,
+        });
+    }
+
+    // 3. Extract Semantic Geometric Tolerances (simple + complex ISO 10303-242 forms)
+    let mut geom_tolerances = Vec::new();
+    for ent in entities.values() {
+        let Some(kind) = classify_geom_tol_kind(ent) else {
+            continue;
+        };
+        let (name, mag_id, target_sa_id, datum_ref_ids, mut modifiers) = if ent.kind
+            == "__COMPLEX__"
+        {
+            let Some(gt_inner) = extract_clause_paren_inner(&ent.args_raw, "GEOMETRIC_TOLERANCE")
+            else {
+                continue;
+            };
+            let gargs = split_p21_args(gt_inner);
+            let nm = gargs
+                .first()
+                .and_then(|a| parse_p21_string(a))
+                .unwrap_or_default();
+            let mid = gargs.get(2).and_then(|a| parse_p21_ref(a));
+            let tid = gargs.get(3).and_then(|a| parse_p21_ref(a));
+            let drefs = extract_clause_paren_inner(
+                &ent.args_raw,
+                "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE",
+            )
+            .map(parse_p21_ref_list)
+            .unwrap_or_default();
+
+            let mut mods = Vec::new();
+            if let Some(m_inner) =
+                extract_clause_paren_inner(&ent.args_raw, "GEOMETRIC_TOLERANCE_WITH_MODIFIERS")
+            {
+                let trimmed = m_inner.trim();
+                let inner = trimmed
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(trimmed);
+                for tok in split_p21_args(inner) {
+                    let clean = tok.trim().trim_matches('.').to_string();
+                    if !clean.is_empty() {
+                        mods.push(clean);
+                    }
+                }
+            }
+            if extract_clause_paren_inner(
+                &ent.args_raw,
+                "GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT",
+            )
+            .is_some()
+            {
+                mods.push("DEFINED_AREA_UNIT".into());
+            }
+            (nm, mid, tid, drefs, mods)
+        } else {
+            let gargs = split_p21_args(&ent.args_raw);
+            let nm = gargs
+                .first()
+                .and_then(|a| parse_p21_string(a))
+                .unwrap_or_default();
+            let mid = gargs.get(2).and_then(|a| parse_p21_ref(a));
+            let tid = gargs.get(3).and_then(|a| parse_p21_ref(a));
+            let drefs = gargs
+                .get(4)
+                .map(|a| parse_p21_ref_list(a))
+                .unwrap_or_default();
+            (nm, mid, tid, drefs, Vec::new())
+        };
+
+        if projected_gt_ids.contains(&ent.id) {
+            modifiers.push("PROJECTED_ZONE".into());
+        }
+
+        let Some(mag_eid) = mag_id else {
+            warnings.push(format!(
+                "GEOMETRIC_TOLERANCE #{} besitzt keine Magnitude-Referenz",
+                ent.id
+            ));
+            continue;
+        };
+        let Some(mag_ent) = entities.get(&mag_eid) else {
+            warnings.push(format!(
+                "GEOMETRIC_TOLERANCE #{} referenziert fehlende Magnitude #{mag_eid}",
+                ent.id
+            ));
+            continue;
+        };
+        let Some((val_native, uid)) = extract_signed_measure_with_unit_args(mag_ent) else {
+            warnings.push(format!(
+                "GEOMETRIC_TOLERANCE #{} besitzt ungueltige Magnitude #{mag_eid}",
+                ent.id
+            ));
+            continue;
+        };
+        let unit_name = resolve_unit_display_name(&entities, uid);
+        let value_mm = match resolve_length_scale_mm_checked(&entities, uid, &mut BTreeSet::new()) {
+            Ok(scale) if (val_native * scale).is_finite() => val_native * scale,
+            Ok(_) => {
+                warnings.push(format!(
+                    "GEOMETRIC_TOLERANCE #{} skalierter Wert nicht endlich",
+                    ent.id
+                ));
+                continue;
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "GEOMETRIC_TOLERANCE #{} Einheit #{uid} nicht aufloesbar: {e}",
+                    ent.id
+                ));
+                continue;
+            }
+        };
+
+        let mut datum_letters = Vec::new();
+        for did in datum_ref_ids {
+            collect_datum_letters_from_ref(
+                &entities,
+                did,
+                &mut BTreeSet::new(),
+                &mut datum_letters,
+            );
+        }
+
+        let applies_to_product_shape = target_sa_id
+            .and_then(|tid| entities.get(&tid))
+            .is_some_and(|t| t.kind == "PRODUCT_DEFINITION_SHAPE");
+        let target_face_entity_ids = target_sa_id.map_or_else(Vec::new, &resolve_aspect_faces);
+        let target_faces = build_face_infos(&target_face_entity_ids);
+
+        geom_tolerances.push(StepPmiGeomToleranceRecord {
+            entity_id: ent.id,
+            kind,
+            name,
+            value_native: val_native,
+            value_mm,
+            unit_name,
+            is_diametral: diametral_gt_ids.contains(&ent.id),
+            datum_letters,
+            modifiers,
+            applies_to_product_shape,
+            target_face_entity_ids,
+            target_faces,
+        });
+    }
+
+    StepAp242PmiReport {
+        schema_names,
+        is_ap242,
+        is_ap203,
+        is_ap214,
+        file_unit_name,
+        file_length_scale_mm,
+        datums,
+        dimensions,
+        geom_tolerances,
+        warnings,
+    }
+}
+
+/// Extracts all `#id` numeric references appearing strictly OUTSIDE single-quoted STEP string literals.
+fn extract_all_p21_refs_outside_strings(raw: &str) -> Vec<u64> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(id) = raw[start..j].parse::<u64>() {
+                    out.push(id);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Performs a strict ISO 10303-21 / AP242 Part-21 structural, schema, unit, and entity-graph
+/// reference integrity audit (checking zero dangling `#id` references, duplicate `#id`s, unit
+/// validity, and PMI `SHAPE_ASPECT`/`DATUM_FEATURE` -> `ADVANCED_FACE` target coverage).
+pub fn audit_step_part21_graph(step_text: &str) -> StepPart21GraphAudit {
+    let clean = strip_p21_comments(step_text);
+    let has_iso_envelope = clean.contains("ISO-10303-21;") && clean.contains("END-ISO-10303-21;");
+    let has_header_section = find_p21_section_marker_outside_strings(&clean, "HEADER", 0).is_some();
+    let data_marker = find_p21_section_marker_outside_strings(&clean, "DATA", 0);
+    let has_data_section = data_marker.is_some();
+    let schema_names = extract_header_file_schemas(&clean);
+    let is_ap242_mim_lf = schema_names.iter().any(|s| {
+        s.to_ascii_uppercase()
+            .contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF")
+    });
+
+    let mut duplicate_entity_ids = Vec::new();
+    let mut entities: BTreeMap<u64, P21Entity> = BTreeMap::new();
+    if let Some((_, data_start)) = data_marker {
+        let data_end = find_p21_section_marker_outside_strings(&clean, "ENDSEC", data_start)
+            .map_or(clean.len(), |(pos, _)| pos);
+        let section = &clean[data_start..data_end];
+        let mut stmt = String::new();
+        let mut in_str = false;
+        let chars: Vec<char> = section.chars().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            let ch = chars[idx];
+            if in_str {
+                stmt.push(ch);
+                if ch == '\'' {
+                    if idx + 1 < chars.len() && chars[idx + 1] == '\'' {
+                        stmt.push('\'');
+                        idx += 2;
+                        continue;
+                    }
+                    in_str = false;
+                }
+                idx += 1;
+                continue;
+            }
+            if ch == '\'' {
+                in_str = true;
+                stmt.push(ch);
+                idx += 1;
+                continue;
+            }
+            if ch == ';' {
+                if let Some(ent) = parse_single_p21_statement(&stmt) {
+                    if entities.insert(ent.id, ent.clone()).is_some() {
+                        duplicate_entity_ids.push(ent.id);
+                    }
+                }
+                stmt.clear();
+                idx += 1;
+                continue;
+            }
+            stmt.push(ch);
+            idx += 1;
+        }
+    }
+
+    let mut dangling_refs = Vec::new();
+    let mut invalid_unit_entities = Vec::new();
+    let mut solid_count = 0usize;
+    let mut closed_shell_count = 0usize;
+    let mut open_shell_count = 0usize;
+    let mut advanced_face_count = 0usize;
+    let mut datum_count = 0usize;
+    let mut datum_feature_count = 0usize;
+    let mut datum_system_count = 0usize;
+    let mut dimensional_size_count = 0usize;
+    let mut dimensional_location_count = 0usize;
+    let mut geom_tolerance_count = 0usize;
+    let mut draughting_model_count = 0usize;
+
+    for ent in entities.values() {
+        for target_id in extract_all_p21_refs_outside_strings(&ent.args_raw) {
+            if !entities.contains_key(&target_id) {
+                dangling_refs.push((ent.id, target_id));
+            }
+        }
+        let up = format!("{}({})", ent.kind, ent.args_raw).to_ascii_uppercase();
+        if up.contains("PLANE_ANGLE_UNIT") && up.contains(".METRE.") {
+            invalid_unit_entities.push(ent.id);
+        }
+        if ent.kind == "MANIFOLD_SOLID_BREP" {
+            solid_count += 1;
+        }
+        if ent.kind == "CLOSED_SHELL" {
+            closed_shell_count += 1;
+        }
+        if ent.kind == "OPEN_SHELL" {
+            open_shell_count += 1;
+        }
+        if ent.kind == "ADVANCED_FACE" {
+            advanced_face_count += 1;
+        }
+        if ent.kind == "DATUM" {
+            datum_count += 1;
+        }
+        if entity_has_clause(ent, "DATUM_FEATURE") {
+            datum_feature_count += 1;
+        }
+        if ent.kind == "DATUM_SYSTEM" {
+            datum_system_count += 1;
+        }
+        if ent.kind == "DIMENSIONAL_SIZE" {
+            dimensional_size_count += 1;
+        }
+        if ent.kind == "DIMENSIONAL_LOCATION" {
+            dimensional_location_count += 1;
+        }
+        if classify_geom_tol_kind(ent).is_some() {
+            geom_tolerance_count += 1;
+        }
+        if entity_has_clause(ent, "DRAUGHTING_MODEL") {
+            draughting_model_count += 1;
+        }
+    }
+
+    let pmi = parse_step_ap242_semantic_pmi(step_text);
+    let mut pmi_aspects_with_valid_faces = 0usize;
+    let mut pmi_aspects_without_faces = 0usize;
+    for d in &pmi.datums {
+        if d.target_face_entity_ids.is_empty() {
+            pmi_aspects_without_faces += 1;
+        } else {
+            pmi_aspects_with_valid_faces += 1;
+        }
+    }
+    for gt in &pmi.geom_tolerances {
+        if gt.applies_to_product_shape || !gt.target_face_entity_ids.is_empty() {
+            pmi_aspects_with_valid_faces += 1;
+        } else {
+            pmi_aspects_without_faces += 1;
+        }
+    }
+    for dim in &pmi.dimensions {
+        if !dim.target_face_entity_ids.is_empty() {
+            pmi_aspects_with_valid_faces += 1;
+        } else {
+            pmi_aspects_without_faces += 1;
+        }
+    }
+
+    let gvp_property_count = parse_step_validation_properties(step_text).len();
+
+    let mut issues = Vec::new();
+    if !has_iso_envelope {
+        issues.push("Missing ISO-10303-21; / END-ISO-10303-21; envelope".into());
+    }
+    if !has_header_section || !has_data_section {
+        issues.push("Missing HEADER; or DATA; section".into());
+    }
+    if !duplicate_entity_ids.is_empty() {
+        issues.push(format!(
+            "Duplicate Part-21 entity IDs detected ({})",
+            duplicate_entity_ids.len()
+        ));
+    }
+    if !dangling_refs.is_empty() {
+        issues.push(format!(
+            "Dangling Part-21 #id references detected ({})",
+            dangling_refs.len()
+        ));
+    }
+    if !invalid_unit_entities.is_empty() {
+        issues.push(format!(
+            "Invalid STEP unit entities (e.g. PLANE_ANGLE_UNIT with .METRE.) detected ({:?})",
+            invalid_unit_entities
+        ));
+    }
+    if pmi_aspects_without_faces > 0 {
+        issues.push(format!(
+            "{pmi_aspects_without_faces} semantic PMI entity/entities have no resolved ADVANCED_FACE target"
+        ));
+    }
+
+    StepPart21GraphAudit {
+        has_iso_envelope,
+        has_header_section,
+        has_data_section,
+        schema_names,
+        is_ap242_mim_lf,
+        total_entities: entities.len(),
+        duplicate_entity_ids,
+        dangling_refs,
+        invalid_unit_entities,
+        solid_count,
+        closed_shell_count,
+        open_shell_count,
+        advanced_face_count,
+        datum_count,
+        datum_feature_count,
+        datum_system_count,
+        dimensional_size_count,
+        dimensional_location_count,
+        geom_tolerance_count,
+        draughting_model_count,
+        gvp_property_count,
+        pmi_aspects_with_valid_faces,
+        pmi_aspects_without_faces,
+        issues,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,5 +2889,145 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             StepValidationStatus::Verified,
             "custom LENGTH_MEASURE_WITH_UNIT must scale accurately: {cm_rep:?}"
         );
+    }
+
+    #[test]
+    fn parse_ap242_semantic_pmi_inch_nist_schema_and_graph_audit() {
+        // Minimal self-contained ISO 10303-242 Ed.2 fixture mirroring NIST FTC-07's exact
+        // Part-21 encoding (INCH units, composite DATUM_FEATURE -> SHAPE_ASPECT_RELATIONSHIP
+        // -> GEOMETRIC_ITEM_SPECIFIC_USAGE -> ADVANCED_FACE, DIMENSIONAL_SIZE + PLUS_MINUS_TOLERANCE,
+        // and datum-linked PERPENDICULARITY_TOLERANCE + complex POSITION_TOLERANCE + FLATNESS_TOLERANCE).
+        let ap242 = "ISO-10303-21;\n\
+HEADER;\n\
+FILE_DESCRIPTION(('NIST-schema AP242 PMI unit test'),'2;1');\n\
+FILE_NAME('nist_schema_unit.stp','2026-01-01T00:00:00',(''),(''),'','','');\n\
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 3 1 4 }'));\n\
+ENDSEC;\n\
+DATA;\n\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) REPRESENTATION_CONTEXT('','3D') );\n\
+#5 = PRODUCT_DEFINITION_SHAPE('','',#6);\n\
+#6 = PRODUCT_DEFINITION('design','',#7,#8);\n\
+#7 = PRODUCT_DEFINITION_FORMATION('','',#9);\n\
+#8 = PRODUCT_DEFINITION_CONTEXT('part definition',#10,'design');\n\
+#9 = PRODUCT('FTC07_MINI','FTC07_MINI','',(#11));\n\
+#10 = APPLICATION_CONTEXT('managed model based 3d engineering');\n\
+#11 = PRODUCT_CONTEXT('',#10,'mechanical');\n\
+#12 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#13),#4);\n\
+#13 = MANIFOLD_SOLID_BREP('Solid1',#14);\n\
+#14 = CLOSED_SHELL('',(#20,#30));\n\
+#15 = CARTESIAN_POINT('',(0.0,0.5,0.0));\n\
+#16 = DIRECTION('',(0.0,1.0,0.0));\n\
+#17 = DIRECTION('',(0.0,0.0,1.0));\n\
+#18 = AXIS2_PLACEMENT_3D('',#15,#16,#17);\n\
+#19 = PLANE('',#18);\n\
+#20 = ADVANCED_FACE('DatumA_Plane',(),#19,.T.);\n\
+#25 = CARTESIAN_POINT('',(-5.625,0.35,3.875));\n\
+#26 = DIRECTION('',(0.0,1.0,0.0));\n\
+#27 = DIRECTION('',(1.0,0.0,0.0));\n\
+#28 = AXIS2_PLACEMENT_3D('',#25,#26,#27);\n\
+#29 = CYLINDRICAL_SURFACE('',#28,0.125);\n\
+#30 = ADVANCED_FACE('DatumB_Cyl',(),#29,.F.);\n\
+#40 = DATUM('',$,#5,.F.,'A');\n\
+#41 = ( COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('Simple Datum.1','',#5,.T.) );\n\
+#42 = SHAPE_ASPECT('F1.1',$,#5,.T.);\n\
+#43 = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#42,#12,#20);\n\
+#44 = SHAPE_ASPECT_RELATIONSHIP('Simple Datum.1','',#41,#42);\n\
+#45 = SHAPE_ASPECT_RELATIONSHIP('Simple Datum.1',$,#41,#40);\n\
+#50 = DATUM('',$,#5,.F.,'B');\n\
+#51 = ( COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('Simple Datum.2','',#5,.T.) );\n\
+#52 = SHAPE_ASPECT('F3',$,#5,.T.);\n\
+#53 = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#52,#12,#30);\n\
+#54 = SHAPE_ASPECT_RELATIONSHIP('Simple Datum.2','',#51,#52);\n\
+#55 = SHAPE_ASPECT_RELATIONSHIP('Simple Datum.2',$,#51,#50);\n\
+#60 = DATUM_REFERENCE_COMPARTMENT('',$,#5,.F.,#40,$);\n\
+#61 = DATUM_SYSTEM('',$,#5,.F.,(#60));\n\
+#62 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.015),#3);\n\
+#63 = PERPENDICULARITY_TOLERANCE('Perpendicularity.1','',#62,#51,(#61));\n\
+#64 = TOLERANCE_ZONE_FORM('cylindrical or circular');\n\
+#65 = TOLERANCE_ZONE('',$,#5,.F.,(#63),#64);\n\
+#70 = DIMENSIONAL_SIZE(#51,'diameter');\n\
+#71 = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(0.25),#3) REPRESENTATION_ITEM('nominal value') );\n\
+#72 = SHAPE_DIMENSION_REPRESENTATION('',(#71),#4);\n\
+#73 = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#70,#72);\n\
+#74 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0),#3);\n\
+#75 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.003),#3);\n\
+#76 = TOLERANCE_VALUE(#74,#75);\n\
+#77 = PLUS_MINUS_TOLERANCE(#76,#70);\n\
+#80 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01),#3);\n\
+#81 = ( FLATNESS_TOLERANCE() GEOMETRIC_TOLERANCE('Flatness.1','',#80,#42) GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.CIRCULAR.,$) );\n\
+ENDSEC;\n\
+END-ISO-10303-21;\n";
+
+        let audit = audit_step_part21_graph(ap242);
+        assert!(audit.has_iso_envelope && audit.is_ap242_mim_lf);
+        assert!(
+            audit.dangling_refs.is_empty(),
+            "unexpected dangling refs: {:?}",
+            audit.dangling_refs
+        );
+        assert!(
+            audit.issues.is_empty(),
+            "unexpected Part-21 audit issues: {:?}",
+            audit.issues
+        );
+
+        let pmi = parse_step_ap242_semantic_pmi(ap242);
+        assert!(pmi.is_ap242 && !pmi.is_ap203);
+        assert_eq!(pmi.file_unit_name, "INCH");
+        assert!((pmi.file_length_scale_mm.unwrap() - 25.4).abs() < 1e-9);
+        assert_eq!(pmi.datums.len(), 2);
+        let dat_b = pmi.datums.iter().find(|d| d.letter == "B").unwrap();
+        assert_eq!(dat_b.target_face_entity_ids, vec![30]);
+        assert_eq!(
+            dat_b.target_faces[0].surface_kind,
+            StepPmiFaceSurfaceKind::Cylinder
+        );
+        assert!((dat_b.target_faces[0].cylinder_diameter_mm.unwrap() - 6.35).abs() < 1e-6);
+
+        assert_eq!(pmi.dimensions.len(), 1);
+        let d1 = &pmi.dimensions[0];
+        assert_eq!(d1.kind, StepPmiDimensionKind::Size);
+        assert_eq!(d1.name, "diameter");
+        assert_eq!(d1.unit_name, "INCH");
+        assert!((d1.nominal_native.unwrap() - 0.25).abs() < 1e-9);
+        assert!((d1.nominal_mm.unwrap() - 6.35).abs() < 1e-6);
+        assert!((d1.lower_tol_native.unwrap() - 0.0).abs() < 1e-9);
+        assert!((d1.upper_tol_native.unwrap() - 0.003).abs() < 1e-9);
+        assert!((d1.upper_tol_mm.unwrap() - 0.0762).abs() < 1e-6);
+        assert_eq!(d1.target_face_entity_ids, vec![30]);
+
+        assert_eq!(pmi.geom_tolerances.len(), 2);
+        let perp = pmi
+            .geom_tolerances
+            .iter()
+            .find(|g| g.kind == StepPmiGeomTolKind::Perpendicularity)
+            .unwrap();
+        assert!((perp.value_native - 0.015).abs() < 1e-9);
+        assert!((perp.value_mm - 0.381).abs() < 1e-6);
+        assert_eq!(perp.unit_name, "INCH");
+        assert!(perp.is_diametral);
+        assert_eq!(perp.datum_letters, vec!["A".to_string()]);
+        assert_eq!(perp.target_face_entity_ids, vec![30]);
+
+        let flat = pmi
+            .geom_tolerances
+            .iter()
+            .find(|g| g.kind == StepPmiGeomTolKind::Flatness)
+            .unwrap();
+        assert!((flat.value_mm - 0.254).abs() < 1e-6);
+        assert!(flat.modifiers.iter().any(|m| m == "DEFINED_AREA_UNIT"));
+        assert_eq!(flat.target_face_entity_ids, vec![20]);
+
+        // Dangling reference must be caught by audit_step_part21_graph
+        let broken = ap242.replace(
+            "#63 = PERPENDICULARITY_TOLERANCE('Perpendicularity.1','',#62,#51,(#61));",
+            "#63 = PERPENDICULARITY_TOLERANCE('Perpendicularity.1','',#62,#99999,(#61));",
+        );
+        let bad_audit = audit_step_part21_graph(&broken);
+        assert!(bad_audit.dangling_refs.contains(&(63, 99999)));
+        assert!(!bad_audit.issues.is_empty());
     }
 }

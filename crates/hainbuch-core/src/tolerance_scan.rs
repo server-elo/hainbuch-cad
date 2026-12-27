@@ -261,6 +261,334 @@ pub enum ToleranceCategory {
     NonFunctionalPocket,
 }
 
+/// Diagnostic code emitted when any fastener specification lacks explicit verified thread,
+/// ISO 898-1 strength class, and structural interface provenance.
+pub const FASTENER_SPEC_UNVERIFIED_CODE: &str = "FASTENER_SPEC_UNVERIFIED";
+
+/// Diagnostic code emitted when a bolt specification originates from an unthreaded / ambiguous
+/// nominal hole diameter (e.g. `Ø8.5 mm` M10×1.5 tap-drill vs M8 clearance ambiguity).
+pub const AMBIGUOUS_HOLE_DIAMETER_CODE: &str = "AMBIGUOUS_HOLE_DIAMETER";
+
+/// Diagnostic code emitted when a release-grade tolerance scan has zero bolted joint definitions.
+pub const FASTENER_SPEC_MISSING_CODE: &str = "FASTENER_SPEC_MISSING";
+
+/// Diagnostic code emitted when a claimed `ExplicitVerified` fastener specification contains
+/// inconsistent thread, pitch, strength class, label, or out-of-envelope preload parameters.
+pub const FASTENER_SPEC_INCONSISTENT_CODE: &str = "FASTENER_SPEC_INCONSISTENT";
+
+/// Conservative unverified lower-bound exploratory screening preload (N) assigned to ambiguous
+/// nominal-bore `UnknownExploratory` bolt circles (`~M6 8.8` VDI 2230 minimum floor).
+///
+/// Strictly for non-release exploratory screening so numeric calculators remain finite without
+/// ever promoting an unthreaded nominal bore (e.g. `Ø8.5 mm`) to `"M8 12.9"` (`21 kN`) or
+/// `"M10 12.9"` (`32 kN`). Always blocked fail-closed by [`validate_tolerance_scan_release_readiness`].
+pub const UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N: f64 = 6_500.0;
+
+/// Explicit provenance of a [`BoltPreloadSpec`] separating release-grade verified fastener
+/// specifications from ambiguous or unthreaded nominal-bore exploratory estimates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FastenerSpecProvenance {
+    /// Explicitly specified, release-grade fastener definition with verified ISO 261/DIN 13
+    /// metric thread, pitch, ISO 898-1 strength class, and structural interface role.
+    ExplicitVerified {
+        thread_designation: String,
+        pitch_mm: f64,
+        strength_class: String,
+        interface_role: String,
+    },
+    /// Unverified / ambiguous nominal hole diameter (e.g. plain `CircularHolePattern` or
+    /// unthreaded bore lacking explicit thread designation, ISO 898-1 strength class, or
+    /// structural interface role). NEVER permitted to pass a release-grade approval gate.
+    UnknownExploratory {
+        nominal_hole_dia_mm: f64,
+        candidate_interpretations: Vec<String>,
+        reason: String,
+    },
+}
+
+fn default_unverified_fastener_provenance() -> FastenerSpecProvenance {
+    FastenerSpecProvenance::UnknownExploratory {
+        nominal_hole_dia_mm: 0.0,
+        candidate_interpretations: Vec::new(),
+        reason: "Fastener provenance missing (legacy or unspecified input); explicit ISO thread designation, ISO 898-1 strength class, and structural interface role required for release."
+            .into(),
+    }
+}
+
+/// Verified ISO 898-1 / VDI 2230 Blatt 1 metric fastener preload computation result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Vdi2230FastenerPreload {
+    pub thread_designation: String,
+    pub nominal_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub strength_class: String,
+    pub yield_strength_mpa: f64,
+    pub stress_area_mm2: f64,
+    /// Maximum permissible assembly preload `F_M,zul` (VDI 2230 Table A7, `nu = 0.90`, `mu_G = 0.12`).
+    pub max_permissible_preload_n: f64,
+    /// Minimum guaranteed assembly preload `F_M,min = F_M,zul / alpha_A` (`alpha_A = 1.4`).
+    pub min_assembly_preload_n: f64,
+    /// Estimated nominal bolt axial stiffness `k_s` (N/mm) at reference clamping length `l_k = 3 * d`.
+    pub estimated_bolt_stiffness_n_per_mm: f64,
+}
+
+fn iso898_yield_strength_mpa(strength_class: &str) -> Option<(&'static str, f64)> {
+    match strength_class.trim() {
+        "8.8" => Some(("8.8", 640.0)),
+        "10.9" => Some(("10.9", 900.0)),
+        "12.9" => Some(("12.9", 1_080.0)),
+        _ => None,
+    }
+}
+
+/// Computes exact ISO 898-1 / VDI 2230 Blatt 1 metric fastener assembly preload from an explicit
+/// ISO metric thread designation (e.g. `"M8"`, `"M10"`, `"M10x1.5"`) and ISO 898-1 strength class
+/// (`"8.8"`, `"10.9"`, or `"12.9"`).
+pub fn compute_vdi2230_verified_preload_n(
+    thread_designation: &str,
+    strength_class: &str,
+) -> Result<Vdi2230FastenerPreload, String> {
+    let spec = crate::threads::lookup_thread_spec(thread_designation).ok_or_else(|| {
+        format!(
+            "Unknown or unsupported ISO metric thread designation '{}' (explicit ISO 261 / DIN 13 thread required)",
+            thread_designation.trim()
+        )
+    })?;
+    if spec.is_pipe() {
+        return Err(format!(
+            "Pipe thread '{}' is not a valid structural ISO 898-1 metric fastener thread",
+            spec.designation
+        ));
+    }
+    let (canonical_class, rp02_mpa) = iso898_yield_strength_mpa(strength_class).ok_or_else(|| {
+        format!(
+            "Unsupported ISO 898-1 fastener strength class '{}' (expected '8.8', '10.9', or '12.9')",
+            strength_class.trim()
+        )
+    })?;
+
+    let d = spec.nominal_dia_mm;
+    let p = spec.pitch_mm;
+    let d2 = d - 0.649_519_052_838 * p;
+    let d3 = d - 1.226_869_321_978 * p;
+    let ds = 0.5 * (d2 + d3);
+    let stress_area_mm2 = 0.25 * PI * ds * ds;
+    let core_area_mm2 = 0.25 * PI * d3 * d3;
+
+    // VDI 2230 Blatt 1 Section 5.4.2 Eq. (171) / Table A7: combined axial + torsional tightening
+    // yield evaluated on minor/core cross-section A_0 = pi/4 * d_3^2 (nu = 0.90, mu_G = 0.12).
+    const NU_YIELD: f64 = 0.90;
+    const MU_THREAD: f64 = 0.12;
+    const ALPHA_A_TORQUE: f64 = 1.40;
+    let tan_phi_rho = p / (PI * d2) + 1.155 * MU_THREAD;
+    let torsion_term = 1.5 * (d2 / d3) * tan_phi_rho;
+    let von_mises_factor = (1.0 + 3.0 * torsion_term * torsion_term).sqrt();
+    let max_permissible_preload_n = core_area_mm2 * (NU_YIELD * rp02_mpa) / von_mises_factor;
+    let min_assembly_preload_n = max_permissible_preload_n / ALPHA_A_TORQUE;
+    let estimated_bolt_stiffness_n_per_mm = 210_000.0 * stress_area_mm2 / (3.0 * d).max(6.0);
+
+    Ok(Vdi2230FastenerPreload {
+        thread_designation: spec.designation.to_string(),
+        nominal_dia_mm: d,
+        pitch_mm: p,
+        strength_class: canonical_class.to_string(),
+        yield_strength_mpa: rp02_mpa,
+        stress_area_mm2,
+        max_permissible_preload_n,
+        min_assembly_preload_n,
+        estimated_bolt_stiffness_n_per_mm,
+    })
+}
+
+/// Standardized DIN 336 tap-drill & ISO 273 (DIN EN 20273) clearance-hole reference entry.
+struct IsoHoleReference {
+    thread_label: &'static str,
+    tap_drill_mm: f64,
+    clearance_fine_mm: f64,
+    clearance_medium_mm: f64,
+    clearance_coarse_mm: f64,
+}
+
+const ISO_HOLE_REFERENCES: &[IsoHoleReference] = &[
+    IsoHoleReference {
+        thread_label: "M4×0.7",
+        tap_drill_mm: 3.3,
+        clearance_fine_mm: 4.3,
+        clearance_medium_mm: 4.5,
+        clearance_coarse_mm: 4.8,
+    },
+    IsoHoleReference {
+        thread_label: "M5×0.8",
+        tap_drill_mm: 4.2,
+        clearance_fine_mm: 5.3,
+        clearance_medium_mm: 5.5,
+        clearance_coarse_mm: 5.8,
+    },
+    IsoHoleReference {
+        thread_label: "M6×1.0",
+        tap_drill_mm: 5.0,
+        clearance_fine_mm: 6.4,
+        clearance_medium_mm: 6.6,
+        clearance_coarse_mm: 7.0,
+    },
+    IsoHoleReference {
+        thread_label: "M8×1.25",
+        tap_drill_mm: 6.8,
+        clearance_fine_mm: 8.4,
+        clearance_medium_mm: 9.0,
+        clearance_coarse_mm: 10.0,
+    },
+    IsoHoleReference {
+        thread_label: "M10×1.5",
+        tap_drill_mm: 8.5,
+        clearance_fine_mm: 10.5,
+        clearance_medium_mm: 11.0,
+        clearance_coarse_mm: 12.0,
+    },
+    IsoHoleReference {
+        thread_label: "M12×1.75",
+        tap_drill_mm: 10.2,
+        clearance_fine_mm: 13.0,
+        clearance_medium_mm: 13.5,
+        clearance_coarse_mm: 14.5,
+    },
+    IsoHoleReference {
+        thread_label: "M14×2.0",
+        tap_drill_mm: 12.0,
+        clearance_fine_mm: 15.0,
+        clearance_medium_mm: 15.5,
+        clearance_coarse_mm: 16.5,
+    },
+    IsoHoleReference {
+        thread_label: "M16×2.0",
+        tap_drill_mm: 14.0,
+        clearance_fine_mm: 17.0,
+        clearance_medium_mm: 17.5,
+        clearance_coarse_mm: 18.5,
+    },
+    IsoHoleReference {
+        thread_label: "M18×2.5",
+        tap_drill_mm: 15.5,
+        clearance_fine_mm: 19.0,
+        clearance_medium_mm: 20.0,
+        clearance_coarse_mm: 21.0,
+    },
+    IsoHoleReference {
+        thread_label: "M20×2.5",
+        tap_drill_mm: 17.5,
+        clearance_fine_mm: 21.0,
+        clearance_medium_mm: 22.0,
+        clearance_coarse_mm: 24.0,
+    },
+    IsoHoleReference {
+        thread_label: "M24×3.0",
+        tap_drill_mm: 21.0,
+        clearance_fine_mm: 25.0,
+        clearance_medium_mm: 26.0,
+        clearance_coarse_mm: 28.0,
+    },
+];
+
+/// Classifies an unthreaded nominal bore diameter (mm) against DIN 336 tap-drill and ISO 273
+/// clearance-hole standards.
+///
+/// ALWAYS returns [`FastenerSpecProvenance::UnknownExploratory`]: a bare nominal bore diameter
+/// without explicit thread designation, ISO 898-1 strength class, and structural interface role
+/// is fundamentally ambiguous (e.g. `Ø8.5 mm` is the exact `M10×1.5` tap drill AND sits within
+/// `0.1 mm` of `M8` ISO 273 fine clearance `Ø8.4 mm`) and MUST NEVER be promoted to a release-grade
+/// fastener preload.
+pub fn classify_nominal_hole_diameter_mm(nominal_hole_dia_mm: f64) -> FastenerSpecProvenance {
+    if !nominal_hole_dia_mm.is_finite() || nominal_hole_dia_mm <= 0.0 {
+        return FastenerSpecProvenance::UnknownExploratory {
+            nominal_hole_dia_mm: 0.0,
+            candidate_interpretations: Vec::new(),
+            reason: "Non-finite or non-positive nominal hole diameter; explicit thread, strength class, and interface specification required."
+                .into(),
+        };
+    }
+
+    const MATCH_WINDOW_MM: f64 = 0.55;
+    let mut matches: Vec<(f64, u8, String)> = Vec::new();
+    for entry in ISO_HOLE_REFERENCES {
+        let roles: [(&str, &str, f64, u8); 4] = [
+            ("tap-drill", "DIN 336", entry.tap_drill_mm, 0),
+            ("fine clearance", "ISO 273", entry.clearance_fine_mm, 1),
+            ("medium clearance", "ISO 273", entry.clearance_medium_mm, 2),
+            ("coarse clearance", "ISO 273", entry.clearance_coarse_mm, 3),
+        ];
+        for (role, std_ref, ref_d, rank) in roles {
+            let delta = nominal_hole_dia_mm - ref_d;
+            if delta.abs() <= MATCH_WINDOW_MM {
+                let text = format!(
+                    "{} {} ({} Ø{:.2} mm, Δ={:+.2} mm)",
+                    entry.thread_label, role, std_ref, ref_d, delta
+                );
+                matches.push((delta.abs(), rank, text));
+            }
+        }
+    }
+
+    // Also inspect metric fine-pitch tap drills from ISO_THREAD_SPECS for exact overlaps (e.g. M10x1.0 Ø9.0, M12x1.0 Ø11.0)
+    for spec in crate::threads::ISO_THREAD_SPECS {
+        if !spec.is_fine || spec.is_pipe() {
+            continue;
+        }
+        let delta = nominal_hole_dia_mm - spec.core_drill_mm;
+        if delta.abs() <= 0.15 {
+            let text = format!(
+                "{} fine tap-drill (DIN 336 Ø{:.2} mm, Δ={:+.2} mm)",
+                spec.designation.replace('x', "×"),
+                spec.core_drill_mm,
+                delta
+            );
+            matches.push((delta.abs(), 4, text));
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let candidate_interpretations: Vec<String> = matches.into_iter().map(|(_, _, s)| s).collect();
+
+    let reason = if candidate_interpretations.is_empty() {
+        format!(
+            "Unthreaded nominal bore Ø{:.2} mm has no unambiguous ISO fastener mapping and lacks explicit thread designation, ISO 898-1 strength class, and structural interface role; cannot promote to release-grade preload.",
+            nominal_hole_dia_mm
+        )
+    } else {
+        format!(
+            "Unthreaded nominal bore Ø{:.2} mm is ambiguous across DIN 336 tap-drill / ISO 273 clearance-hole standards ({}) and lacks explicit thread designation, ISO 898-1 strength class, and structural interface role; cannot promote to release-grade preload.",
+            nominal_hole_dia_mm,
+            candidate_interpretations.join("; ")
+        )
+    };
+
+    FastenerSpecProvenance::UnknownExploratory {
+        nominal_hole_dia_mm,
+        candidate_interpretations,
+        reason,
+    }
+}
+
+/// Formats an explicit `UNKNOWN (...)` exploratory bolt label from a nominal hole diameter and its
+/// DIN 336 / ISO 273 candidate interpretations.
+pub fn format_unknown_exploratory_bolt_label(
+    nominal_hole_dia_mm: f64,
+    candidate_interpretations: &[String],
+) -> String {
+    let headline = candidate_interpretations
+        .first()
+        .map(|s| s.split(" (").next().unwrap_or(s.as_str()).trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unclassified bore");
+    format!(
+        "UNKNOWN (Ø{:.1} mm — {} / ambiguous; explicit thread & strength class required)",
+        nominal_hole_dia_mm, headline
+    )
+}
+
 /// 1D bolted flange joint preload specification (VDI 2230).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoltPreloadSpec {
@@ -271,6 +599,104 @@ pub struct BoltPreloadSpec {
     pub preload_per_bolt_n: f64,
     pub bolt_stiffness_n_per_mm: f64,
     pub flange_stiffness_n_per_mm: f64,
+    /// Explicit provenance distinguishing release-grade verified fastener specifications from
+    /// unverified/exploratory nominal-bore estimates. Deserializing legacy JSON without this field
+    /// defaults fail-closed to [`FastenerSpecProvenance::UnknownExploratory`].
+    #[serde(default = "default_unverified_fastener_provenance")]
+    pub provenance: FastenerSpecProvenance,
+}
+
+impl BoltPreloadSpec {
+    /// Constructs a release-grade verified [`BoltPreloadSpec`] from explicit ISO 261/DIN 13
+    /// thread designation, ISO 898-1 strength class (`"8.8"`, `"10.9"`, `"12.9"`), and structural
+    /// interface role, computing verified VDI 2230 minimum assembly preload (`F_M,min`).
+    pub fn explicit_verified(
+        name: impl Into<String>,
+        bolt_count: usize,
+        bolt_circle_dia_mm: f64,
+        thread_designation: &str,
+        strength_class: &str,
+        interface_role: impl Into<String>,
+        flange_stiffness_n_per_mm: f64,
+    ) -> Result<Self, String> {
+        if bolt_count < 3 {
+            return Err(format!(
+                "Bolted flange ring requires at least 3 bolts, got {bolt_count}"
+            ));
+        }
+        if !bolt_circle_dia_mm.is_finite() || bolt_circle_dia_mm <= 0.0 {
+            return Err(format!(
+                "Invalid bolt_circle_dia_mm ({bolt_circle_dia_mm}); must be finite and > 0"
+            ));
+        }
+        if !flange_stiffness_n_per_mm.is_finite() || flange_stiffness_n_per_mm <= 0.0 {
+            return Err(format!(
+                "Invalid flange_stiffness_n_per_mm ({flange_stiffness_n_per_mm}); must be finite and > 0"
+            ));
+        }
+        let role_str = interface_role.into();
+        if role_str.trim().is_empty() {
+            return Err(
+                "Explicit verified fastener specification requires a non-empty structural interface_role"
+                    .into(),
+            );
+        }
+        let vdi = compute_vdi2230_verified_preload_n(thread_designation, strength_class)?;
+        Ok(Self {
+            name: name.into(),
+            bolt_count,
+            bolt_size_label: format!("{} {}", vdi.thread_designation, vdi.strength_class),
+            bolt_circle_dia_mm,
+            preload_per_bolt_n: vdi.min_assembly_preload_n,
+            bolt_stiffness_n_per_mm: vdi.estimated_bolt_stiffness_n_per_mm,
+            flange_stiffness_n_per_mm,
+            provenance: FastenerSpecProvenance::ExplicitVerified {
+                thread_designation: vdi.thread_designation,
+                pitch_mm: vdi.pitch_mm,
+                strength_class: vdi.strength_class,
+                interface_role: role_str,
+            },
+        })
+    }
+
+    /// Constructs an explicitly unverified exploratory [`BoltPreloadSpec`] from a plain unthreaded
+    /// nominal bore diameter without ever promoting it to a release-grade bolt size or preload.
+    pub fn unknown_from_nominal_hole(
+        name: impl Into<String>,
+        bolt_count: usize,
+        bolt_circle_dia_mm: f64,
+        nominal_hole_dia_mm: f64,
+    ) -> Self {
+        let provenance = classify_nominal_hole_diameter_mm(nominal_hole_dia_mm);
+        let bolt_size_label = match &provenance {
+            FastenerSpecProvenance::UnknownExploratory {
+                candidate_interpretations,
+                ..
+            } => format_unknown_exploratory_bolt_label(
+                nominal_hole_dia_mm,
+                candidate_interpretations,
+            ),
+            FastenerSpecProvenance::ExplicitVerified { .. } => {
+                "UNKNOWN (unverified nominal hole)".into()
+            }
+        };
+        Self {
+            name: name.into(),
+            bolt_count,
+            bolt_size_label,
+            bolt_circle_dia_mm,
+            preload_per_bolt_n: UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N,
+            bolt_stiffness_n_per_mm: 450_000.0,
+            flange_stiffness_n_per_mm: 1_800_000.0,
+            provenance,
+        }
+    }
+
+    /// Returns `true` ONLY when this bolt specification carries [`FastenerSpecProvenance::ExplicitVerified`]
+    /// AND passes all structural consistency checks.
+    pub fn is_release_grade_verified(&self) -> bool {
+        validate_single_bolt_release_readiness(0, self).is_empty()
+    }
 }
 
 impl Default for BoltPreloadSpec {
@@ -283,6 +709,12 @@ impl Default for BoltPreloadSpec {
             preload_per_bolt_n: 32_000.0,
             bolt_stiffness_n_per_mm: 450_000.0,
             flange_stiffness_n_per_mm: 1_800_000.0,
+            provenance: FastenerSpecProvenance::ExplicitVerified {
+                thread_designation: "M10".into(),
+                pitch_mm: 1.5,
+                strength_class: "12.9".into(),
+                interface_role: "SpindleMountingFlange".into(),
+            },
         }
     }
 }
@@ -400,6 +832,16 @@ pub struct ToleranceScanReport {
     pub overconstraint_relief_um: f64,
     pub total_safe_cost_saving_pct: f64,
     pub items: Vec<ToleranceSensitivityItem>,
+    /// `true` ONLY when every bolted joint in the scan carries an explicit, release-grade verified
+    /// ISO thread + ISO 898-1 strength class + structural interface specification passing
+    /// [`validate_tolerance_scan_release_readiness`]. Always `false` for unverified / inferred
+    /// nominal-bore bolt circles.
+    #[serde(default)]
+    pub release_grade_fastener_verified: bool,
+    /// Structured fastener specification & release-gate diagnostics (empty when verified;
+    /// contains `FASTENER_SPEC_UNVERIFIED` / `AMBIGUOUS_HOLE_DIAMETER` codes when blocked).
+    #[serde(default)]
+    pub fastener_spec_diagnostics: Vec<String>,
 }
 
 /// Returns the 6 industrial clamping-chuck tolerance parameters audited by the Angst-Toleranzen scanner.
@@ -468,8 +910,241 @@ pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
     ]
 }
 
-/// Derives realistic `ScanLoadCase` geometry parameters (jaw/segment mass, CG radius, workpiece bore,
+fn validate_single_bolt_release_readiness(idx: usize, bolt: &BoltPreloadSpec) -> Vec<String> {
+    let mut errs = Vec::new();
+    if bolt.bolt_count < 3 {
+        errs.push(format!(
+            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') has bolt_count={} (< 3).",
+            bolt.name, bolt.bolt_count
+        ));
+    }
+    if !bolt.bolt_circle_dia_mm.is_finite() || bolt.bolt_circle_dia_mm <= 0.0 {
+        errs.push(format!(
+            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') has invalid bolt_circle_dia_mm={}.",
+            bolt.name, bolt.bolt_circle_dia_mm
+        ));
+    }
+    if !bolt.bolt_stiffness_n_per_mm.is_finite()
+        || bolt.bolt_stiffness_n_per_mm <= 0.0
+        || !bolt.flange_stiffness_n_per_mm.is_finite()
+        || bolt.flange_stiffness_n_per_mm <= 0.0
+    {
+        errs.push(format!(
+            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') has invalid stiffness values.",
+            bolt.name
+        ));
+    }
+
+    match &bolt.provenance {
+        FastenerSpecProvenance::UnknownExploratory {
+            nominal_hole_dia_mm,
+            candidate_interpretations,
+            reason,
+        } => {
+            let ambig_tag = if *nominal_hole_dia_mm > 0.0 {
+                format!(
+                    " | {AMBIGUOUS_HOLE_DIAMETER_CODE} (Ø{:.2} mm; candidates: [{}])",
+                    nominal_hole_dia_mm,
+                    candidate_interpretations.join("; ")
+                )
+            } else {
+                String::new()
+            };
+            errs.push(format!(
+                "{FASTENER_SPEC_UNVERIFIED_CODE}: Bolt ring #{idx} ('{}', label='{}') is unverified/exploratory and BLOCKS release approval{ambig_tag}. Reason: {reason}",
+                bolt.name, bolt.bolt_size_label
+            ));
+        }
+        FastenerSpecProvenance::ExplicitVerified {
+            thread_designation,
+            pitch_mm,
+            strength_class,
+            interface_role,
+        } => {
+            if interface_role.trim().is_empty() {
+                errs.push(format!(
+                    "{FASTENER_SPEC_UNVERIFIED_CODE}: Bolt ring #{idx} ('{}') is missing an explicit structural interface_role.",
+                    bolt.name
+                ));
+            }
+            if bolt
+                .bolt_size_label
+                .to_ascii_uppercase()
+                .contains("UNKNOWN")
+            {
+                errs.push(format!(
+                    "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') claims ExplicitVerified provenance but bolt_size_label '{}' is marked UNKNOWN.",
+                    bolt.name, bolt.bolt_size_label
+                ));
+            }
+            match compute_vdi2230_verified_preload_n(thread_designation, strength_class) {
+                Ok(vdi) => {
+                    if !pitch_mm.is_finite() || (pitch_mm - vdi.pitch_mm).abs() > 1e-3 {
+                        errs.push(format!(
+                            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') pitch_mm={pitch_mm} disagrees with ISO spec '{}' pitch={:.3} mm.",
+                            bolt.name, vdi.thread_designation, vdi.pitch_mm
+                        ));
+                    }
+                    let label_up = bolt.bolt_size_label.to_ascii_uppercase();
+                    let desig_up = vdi.thread_designation.to_ascii_uppercase();
+                    let class_up = vdi.strength_class.to_ascii_uppercase();
+                    if !label_up.contains(&desig_up) || !label_up.contains(&class_up) {
+                        errs.push(format!(
+                            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') bolt_size_label '{}' is inconsistent with verified provenance '{} {}'.",
+                            bolt.name, bolt.bolt_size_label, vdi.thread_designation, vdi.strength_class
+                        ));
+                    }
+                    let min_env = 0.25 * vdi.max_permissible_preload_n;
+                    let max_env = 1.05 * vdi.max_permissible_preload_n;
+                    if !bolt.preload_per_bolt_n.is_finite()
+                        || bolt.preload_per_bolt_n < min_env
+                        || bolt.preload_per_bolt_n > max_env
+                    {
+                        errs.push(format!(
+                            "{FASTENER_SPEC_INCONSISTENT_CODE}: Bolt ring #{idx} ('{}') preload_per_bolt_n={:.1} N is outside VDI 2230 admissible envelope [{:.1}, {:.1}] N for '{} {}'.",
+                            bolt.name,
+                            bolt.preload_per_bolt_n,
+                            min_env,
+                            max_env,
+                            vdi.thread_designation,
+                            vdi.strength_class
+                        ));
+                    }
+                }
+                Err(msg) => {
+                    errs.push(format!(
+                        "{FASTENER_SPEC_UNVERIFIED_CODE}: Bolt ring #{idx} ('{}') invalid ExplicitVerified spec: {msg}",
+                        bolt.name
+                    ));
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Fail-closed release-readiness gate verifying that every bolted joint in `load_case` carries an
+/// explicit, physically consistent ISO thread + ISO 898-1 strength class + structural interface
+/// provenance (NEVER allowing inferred/unthreaded nominal bore heuristics to pass release approval).
+pub fn validate_tolerance_scan_release_readiness(
+    load_case: &ScanLoadCase,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    if load_case.bolts.is_empty() {
+        errs.push(format!(
+            "{FASTENER_SPEC_MISSING_CODE}: {FASTENER_SPEC_UNVERIFIED_CODE}: No bolted joint specification provided; release approval requires explicit verified fastener provenance."
+        ));
+        return Err(errs);
+    }
+    for (idx, bolt) in load_case.bolts.iter().enumerate() {
+        errs.extend(validate_single_bolt_release_readiness(idx, bolt));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+struct InferredHoleCircleCandidate {
+    feature_id: u32,
+    feature_name: String,
+    count: usize,
+    bolt_circle_dia_mm: f64,
+    hole_dia_mm: f64,
+}
+
+fn find_largest_circular_hole_pattern_in_part(
+    part: &PartDocument,
+) -> Option<InferredHoleCircleCandidate> {
+    let mut best: Option<InferredHoleCircleCandidate> = None;
+    for feat in &part.features {
+        if feat.suppressed {
+            continue;
+        }
+        if let FeatureKind::CircularHolePattern {
+            bolt_circle_dia_mm,
+            hole_dia_mm,
+            count,
+            ..
+        } = &feat.kind
+        {
+            if *count >= 3 && *bolt_circle_dia_mm > 20.0 {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|prev| *bolt_circle_dia_mm > prev.bolt_circle_dia_mm);
+                if replace {
+                    best = Some(InferredHoleCircleCandidate {
+                        feature_id: feat.id,
+                        feature_name: feat.name.clone(),
+                        count: *count as usize,
+                        bolt_circle_dia_mm: *bolt_circle_dia_mm,
+                        hole_dia_mm: *hole_dia_mm,
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
+fn apply_inferred_hole_pattern_unverified(
+    lc: &mut ScanLoadCase,
+    cand: &InferredHoleCircleCandidate,
+) {
+    let spec = BoltPreloadSpec::unknown_from_nominal_hole(
+        format!(
+            "F{}: {} (unverified nominal hole circle)",
+            cand.feature_id, cand.feature_name
+        ),
+        cand.count,
+        cand.bolt_circle_dia_mm,
+        cand.hole_dia_mm,
+    );
+    if let Some(b0) = lc.bolts.first_mut() {
+        *b0 = spec;
+    } else {
+        lc.bolts.push(spec);
+    }
+}
+
+/// Derives exploratory `ScanLoadCase` geometry parameters from a single [`PartDocument`].
+///
+/// Plain unthreaded `CircularHolePattern` features (e.g. `F24` `Ø8.5 mm` on `LK Ø104.8 mm`) are
+/// NEVER silently promoted to `"M8 12.9"` or any other release-grade preload: they are classified
+/// explicitly as [`FastenerSpecProvenance::UnknownExploratory`] with all DIN 336 / ISO 273
+/// candidate interpretations so [`validate_tolerance_scan_release_readiness`] blocks release
+/// approval fail-closed until explicit thread + strength class + interface metadata are supplied.
+pub fn infer_scan_params_from_part(
+    part: &PartDocument,
+) -> (ScanLoadCase, Vec<ToleranceParameterSpec>) {
+    let mut lc = ScanLoadCase::default();
+    let specs = default_chuck_tolerance_specs();
+    if let Some(cand) = find_largest_circular_hole_pattern_in_part(part) {
+        apply_inferred_hole_pattern_unverified(&mut lc, &cand);
+    } else if let Some(b0) = lc.bolts.first_mut() {
+        b0.bolt_size_label =
+            "UNKNOWN (no bolted hole pattern found; explicit thread & strength class required)"
+                .into();
+        b0.preload_per_bolt_n = UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N;
+        b0.provenance = FastenerSpecProvenance::UnknownExploratory {
+            nominal_hole_dia_mm: 0.0,
+            candidate_interpretations: Vec::new(),
+            reason: format!(
+                "Part '{}' contains no verified bolted joint specification; explicit thread designation, ISO 898-1 strength class, and structural interface role are required.",
+                part.name
+            ),
+        };
+    }
+    (lc, specs)
+}
+
+/// Derives exploratory `ScanLoadCase` geometry parameters (jaw/segment mass, CG radius, workpiece bore,
 /// cone length, bolt ring diameter & count) from an `AssemblyDocument` and optional rebuilt output.
+///
+/// Plain `CircularHolePattern` bores are strictly classified as
+/// [`FastenerSpecProvenance::UnknownExploratory`] and NEVER promoted to release-grade fastener
+/// sizes or preloads from nominal hole diameter alone.
 pub fn infer_scan_params_from_assembly(
     asm: &AssemblyDocument,
     build: Option<&AssemblyBuildOutput>,
@@ -478,61 +1153,25 @@ pub fn infer_scan_params_from_assembly(
     let specs = default_chuck_tolerance_specs();
 
     // 1. Inspect parametric feature trees inside embedded components for bolt circles & bores
-    let mut best_bolt_circle: Option<(usize, f64, f64)> = None;
+    let mut best_bolt_circle: Option<InferredHoleCircleCandidate> = None;
     for comp in &asm.components {
         if comp.suppressed {
             continue;
         }
         if let ComponentSource::EmbeddedPart(part) = &comp.source {
-            for feat in &part.features {
-                if feat.suppressed {
-                    continue;
-                }
-                if let FeatureKind::CircularHolePattern {
-                    bolt_circle_dia_mm,
-                    hole_dia_mm,
-                    count,
-                    ..
-                } = &feat.kind
-                {
-                    if *count >= 3 && *bolt_circle_dia_mm > 20.0 {
-                        let replace = best_bolt_circle
-                            .is_none_or(|(_, prev_bcd, _)| *bolt_circle_dia_mm > prev_bcd);
-                        if replace {
-                            best_bolt_circle =
-                                Some((*count as usize, *bolt_circle_dia_mm, *hole_dia_mm));
-                        }
-                    }
+            if let Some(cand) = find_largest_circular_hole_pattern_in_part(part) {
+                let replace = best_bolt_circle
+                    .as_ref()
+                    .is_none_or(|prev| cand.bolt_circle_dia_mm > prev.bolt_circle_dia_mm);
+                if replace {
+                    best_bolt_circle = Some(cand);
                 }
             }
         }
     }
 
-    if let Some((count, bcd, hole_d)) = best_bolt_circle {
-        let bolt_label = if hole_d <= 7.0 {
-            "M6 12.9"
-        } else if hole_d <= 9.5 {
-            "M8 12.9"
-        } else if hole_d <= 11.5 {
-            "M10 12.9"
-        } else {
-            "M12 12.9"
-        };
-        let preload_n = if hole_d <= 7.0 {
-            11_000.0
-        } else if hole_d <= 9.5 {
-            21_000.0
-        } else if hole_d <= 11.5 {
-            32_000.0
-        } else {
-            47_000.0
-        };
-        if let Some(b0) = lc.bolts.first_mut() {
-            b0.bolt_count = count;
-            b0.bolt_circle_dia_mm = bcd;
-            b0.bolt_size_label = bolt_label.into();
-            b0.preload_per_bolt_n = preload_n;
-        }
+    if let Some(ref cand) = best_bolt_circle {
+        apply_inferred_hole_pattern_unverified(&mut lc, cand);
     }
 
     // 2. Refine from actual rebuilt 3D B-Rep geometry & mass properties when provided
@@ -611,6 +1250,18 @@ pub fn infer_scan_params_from_assembly(
             if best_bolt_circle.is_none() {
                 if let Some(b0) = lc.bolts.first_mut() {
                     b0.bolt_circle_dia_mm = (max_outer_r * 1.45).clamp(40.0, 400.0);
+                    b0.bolt_size_label =
+                        "UNKNOWN (BCD estimated from outer radius; explicit thread & strength class required)"
+                            .into();
+                    b0.preload_per_bolt_n = UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N;
+                    b0.provenance = FastenerSpecProvenance::UnknownExploratory {
+                        nominal_hole_dia_mm: 0.0,
+                        candidate_interpretations: Vec::new(),
+                        reason: format!(
+                            "Bolt circle diameter {:.1} mm estimated from outer radius on assembly '{}' without explicit fastener metadata.",
+                            b0.bolt_circle_dia_mm, asm.name
+                        ),
+                    };
                 }
             }
         }
@@ -620,6 +1271,23 @@ pub fn infer_scan_params_from_assembly(
     }
 
     (lc, specs)
+}
+
+/// Runs a release-grade 360° tolerance scan, **failing closed** if any bolt specification fails
+/// [`validate_tolerance_scan_release_readiness`] (e.g. unverified / ambiguous nominal hole bore).
+pub fn run_release_grade_tolerance_scan(
+    assembly_name: &str,
+    load_case: &ScanLoadCase,
+    specs: &[ToleranceParameterSpec],
+    sample_count: usize,
+) -> Result<ToleranceScanReport, Vec<String>> {
+    validate_tolerance_scan_release_readiness(load_case)?;
+    Ok(run_assembly_tolerance_scan(
+        assembly_name,
+        load_case,
+        specs,
+        sample_count,
+    ))
 }
 
 /// Runs a deterministic Halton quasi-Monte-Carlo 360° elastic vs. rigid tolerance sensitivity scan,
@@ -842,6 +1510,12 @@ pub fn run_assembly_tolerance_scan(
         .map(|it| it.estimated_cost_saving_pct)
         .sum();
 
+    let (release_grade_fastener_verified, fastener_spec_diagnostics) =
+        match validate_tolerance_scan_release_readiness(load_case) {
+            Ok(()) => (true, Vec::new()),
+            Err(diags) => (false, diags),
+        };
+
     ToleranceScanReport {
         assembly_name: assembly_name.to_string(),
         sample_count: n_samples,
@@ -861,6 +1535,8 @@ pub fn run_assembly_tolerance_scan(
         overconstraint_relief_um: max_overconstraint_relief_um,
         total_safe_cost_saving_pct,
         items,
+        release_grade_fastener_verified,
+        fastener_spec_diagnostics,
     }
 }
 
@@ -1595,20 +2271,55 @@ fn ensure_positive_tet4_jacobians(nodes: &[[f64; 3]], tets: &mut [[usize; 4]]) {
     }
 }
 
-fn parse_bolt_diameter_mm(label: &str) -> f64 {
-    let upper = label.to_ascii_uppercase();
-    if let Some(pos) = upper.find('M') {
-        let digits: String = upper[pos + 1..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        if let Ok(d) = digits.parse::<f64>() {
-            if d.is_finite() && (3.0..=36.0).contains(&d) {
-                return d;
+fn try_parse_bolt_diameter_mm(label: &str) -> Option<f64> {
+    if label.to_ascii_uppercase().contains("UNKNOWN") {
+        return None;
+    }
+    let bytes = label.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'M' || bytes[i] == b'm' {
+            if let Some(&next) = bytes.get(i + 1) {
+                if next.is_ascii_digit() {
+                    let digits: String = label[i + 1..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if let Ok(d) = digits.parse::<f64>() {
+                        if d.is_finite() && (3.0..=36.0).contains(&d) {
+                            return Some(d);
+                        }
+                    }
+                }
             }
         }
     }
-    10.0
+    None
+}
+
+fn resolve_b31_bolt_shank_diameter_mm(spec: &BoltPreloadSpec) -> f64 {
+    if let Some(d) = try_parse_bolt_diameter_mm(&spec.bolt_size_label) {
+        return d;
+    }
+    match &spec.provenance {
+        FastenerSpecProvenance::ExplicitVerified {
+            thread_designation, ..
+        } => {
+            if let Some(iso) = crate::threads::lookup_thread_spec(thread_designation) {
+                return iso.nominal_dia_mm.clamp(3.0, 36.0);
+            }
+            try_parse_bolt_diameter_mm(thread_designation).unwrap_or(10.0)
+        }
+        FastenerSpecProvenance::UnknownExploratory {
+            nominal_hole_dia_mm,
+            ..
+        } => {
+            if nominal_hole_dia_mm.is_finite() && *nominal_hole_dia_mm >= 3.0 {
+                nominal_hole_dia_mm.clamp(3.0, 36.0)
+            } else {
+                10.0
+            }
+        }
+    }
 }
 
 struct GeneratedBolt1D {
@@ -1730,7 +2441,7 @@ fn build_b31_pretension_bolts(
             r_max * 0.7
         };
         let r_bolt = raw_r_bolt.clamp(r_max * 0.25, r_max * 0.95);
-        let d_bolt = parse_bolt_diameter_mm(&spec.bolt_size_label);
+        let d_bolt = resolve_b31_bolt_shank_diameter_mm(spec);
         let preload_n = if spec.preload_per_bolt_n.is_finite() {
             spec.preload_per_bolt_n.clamp(100.0, 1.0e7)
         } else {
@@ -2264,6 +2975,13 @@ pub fn export_calculix_inp(
     let total_nodes = next_node_id - 1;
     let total_elems = next_elem_id - 1;
 
+    let mut single_export_warnings: Vec<String> = Vec::new();
+    if cfg.include_bolt_pretension {
+        if let Err(diags) = validate_tolerance_scan_release_readiness(load_case) {
+            single_export_warnings.extend(diags);
+        }
+    }
+
     Ok(CalculixExportReport {
         output_path: out_path.to_string_lossy().to_string(),
         node_count: total_nodes,
@@ -2273,7 +2991,7 @@ pub fn export_calculix_inp(
         mesher_used,
         file_size_bytes: inp.len(),
         omitted_components: Vec::new(),
-        export_warnings: Vec::new(),
+        export_warnings: single_export_warnings,
         contact_pairs_count: 0,
         contact_overlap_area_mm2: 0.0,
         body_bc_summary: vec![format!(
@@ -3186,6 +3904,9 @@ pub fn export_assembly_calculix_inp(
     bolt_excluded_nodes.extend(body1_master_contact_nodes.iter().copied());
     bolt_excluded_nodes.extend(all_slave_contact_nodes.iter().copied());
     let bolt_specs: Vec<BoltPreloadSpec> = if cfg.include_bolt_pretension {
+        if let Err(diags) = validate_tolerance_scan_release_readiness(load_case) {
+            export_warnings.extend(diags);
+        }
         if load_case.bolts.is_empty() {
             vec![BoltPreloadSpec::default()]
         } else {
@@ -5874,6 +6595,7 @@ mod tests {
             preload_per_bolt_n: 2_000.0,
             bolt_stiffness_n_per_mm: 200_000.0,
             flange_stiffness_n_per_mm: 200_000.0, // phi = 0.5 -> F_sep = 4000 N -> excess = 1000 N -> g = 5.0 um
+            ..BoltPreloadSpec::default()
         }];
         let (sf, gap_um) = evaluate_bolted_joint_gap(&lc);
         assert!((sf - 0.8).abs() < 1e-6, "expected SF=0.8, got {sf}");
