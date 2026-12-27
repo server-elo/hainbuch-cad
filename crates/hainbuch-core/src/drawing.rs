@@ -2157,6 +2157,15 @@ pub struct DrawingSignOff {
     /// Immutable SHA-256 fingerprint of drawing settings, tolerances, GD&T, revision & model.
     #[serde(default)]
     pub content_fingerprint: String,
+    /// Optional immutable canonical B-Rep SHA-256 captured when signed off via `DrawingStateIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brep_solid_sha256: Option<String>,
+    /// Optional immutable PMI SHA-256 captured when signed off via `DrawingStateIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi_sha256: Option<String>,
+    /// Optional immutable BOM/material/mass SHA-256 captured when signed off via `DrawingStateIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_sha256: Option<String>,
 }
 
 /// Validates a strict ISO-8601 calendar date (`YYYY-MM-DD`, including leap-year day counts).
@@ -2421,13 +2430,15 @@ pub fn compute_part_model_fingerprint(
         }
     }
 
-    // Hash exact analytical OpenCASCADE B-Rep serialization (curves, surfaces, vertices, topology)
+    // Hash exact analytical OpenCASCADE B-Rep serialization (cached canonical SHA-256, triangulations stripped)
     if let Some(s) = solid {
         payload.push_str("|BREP:");
-        match s.brep_ascii() {
-            Ok(brep_txt) => payload.push_str(&sha256_hex(brep_txt.as_bytes())),
+        match s.canonical_brep_sha256() {
+            Ok(brep_sha) => payload.push_str(&brep_sha),
             Err(_) => payload.push_str("BREP_ERR"),
         }
+    } else {
+        payload.push_str("|BREP:NONE");
     }
 
     // Canonical sorted quantized face descriptors (independent of topological ID numbering)
@@ -2528,6 +2539,895 @@ pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &st
         write_canonical_json_value(&val, &mut payload);
     }
     sha256_hex(payload.as_bytes())
+}
+
+/// Unmistakable watermark/header banner injected into explicit stale-draft exports (`ExplicitStaleDraft`).
+pub const STALE_DRAFT_BANNER_TEXT: &str = "VERALTETER ENTWURF / STALE DRAFT — NICHT AKTUELL";
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn canonical_json_sha256<T: Serialize>(value: &T) -> String {
+    crate::evidence::ContentHash::from_json(value).0
+}
+
+/// Canonicalizes `DrawingDocument` for `drawing_config_sha256` computation so that pre-HLR input
+/// config and post-HLR `DrawingOutput::config` yield the exact same hash while STILL binding all
+/// sheet, orientation, views, sections, title, part_number, revision, surface_finish,
+/// general_tolerance, manual/associative dimension specs, PMI, BOM, notes/template, and approval state.
+fn canonicalize_drawing_config_for_identity(
+    cfg: &DrawingDocument,
+    doc_name: &str,
+    default_part_number: &str,
+) -> DrawingDocument {
+    let mut clean = cfg.clone();
+    clean.title = if clean.title.trim().is_empty() {
+        doc_name.trim().to_string()
+    } else {
+        clean.title.trim().to_string()
+    };
+    clean.part_number = if clean.part_number.trim().is_empty() {
+        default_part_number.trim().to_string()
+    } else {
+        clean.part_number.trim().to_string()
+    };
+    clean.revision = clean.revision.trim().to_string();
+    clean.author = clean.author.trim().to_string();
+    clean.surface_finish = clean.surface_finish.trim().to_string();
+    clean.general_tolerance = clean.general_tolerance.trim().to_string();
+    for m in &mut clean.manual_dimensions {
+        m.tolerance_fit = m.tolerance_fit.trim().to_string();
+        if m.associative.is_some() {
+            m.x1_mm = 0.0;
+            m.y1_mm = 0.0;
+            m.x2_mm = 0.0;
+            m.y2_mm = 0.0;
+            m.text_x_mm = 0.0;
+            m.text_y_mm = 0.0;
+            m.value_text.clear();
+            m.orphaned = false;
+        } else {
+            m.value_text = m.value_text.trim().to_string();
+        }
+    }
+    clean
+}
+
+/// Leading immutable composite identity binding a generated 2D technical drawing to its exact
+/// source CAD document revision, analytical B-Rep solid, part model fingerprint, drawing
+/// configuration (including title/revision/views/sheet/manual dims/BOM/approval state), PMI, and BOM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawingStateIdentity {
+    pub doc_name: String,
+    pub model_revision_sha256: String,
+    pub brep_solid_sha256: String,
+    pub part_model_fingerprint: String,
+    pub drawing_config_sha256: String,
+    pub pmi_sha256: String,
+    pub bom_sha256: String,
+    pub combined_identity_sha256: String,
+}
+
+impl DrawingStateIdentity {
+    /// Computes the authoritative composite `DrawingStateIdentity` for a part document & solid.
+    pub fn for_part(
+        part_doc: &PartDocument,
+        solid: Option<&BrepSolid>,
+        mesh: &RenderMesh,
+        mass_props: &MassProperties,
+        mass_grams: f64,
+        config: &DrawingDocument,
+    ) -> Self {
+        compute_drawing_state_identity(part_doc, solid, mesh, mass_props, mass_grams, config)
+    }
+
+    /// Returns a 12-character hex prefix of `combined_identity_sha256` for compact display.
+    pub fn short_id(&self) -> String {
+        self.combined_identity_sha256.chars().take(12).collect()
+    }
+
+    /// Returns `true` iff `brep_solid_sha256` holds a valid 64-hex canonical B-Rep SHA-256 digest.
+    pub fn is_valid_brep(&self) -> bool {
+        is_valid_sha256_hex(&self.brep_solid_sha256)
+    }
+
+    fn recompute_combined_sha256(&self) -> String {
+        canonical_json_sha256(&(
+            &self.doc_name,
+            &self.model_revision_sha256,
+            &self.brep_solid_sha256,
+            &self.part_model_fingerprint,
+            &self.drawing_config_sha256,
+            &self.pmi_sha256,
+            &self.bom_sha256,
+        ))
+    }
+}
+
+/// Computes the authoritative immutable composite [`DrawingStateIdentity`] binding `part_doc`,
+/// `solid` (`canonical_brep_sha256`), `mesh`, `mass_props`, `mass_grams`, and `config`.
+pub fn compute_drawing_state_identity(
+    part_doc: &PartDocument,
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    mass_grams: f64,
+    config: &DrawingDocument,
+) -> DrawingStateIdentity {
+    let default_pn = DrawingDocument::for_part(part_doc).part_number;
+    let cfg_norm = canonicalize_drawing_config_for_identity(config, &part_doc.name, &default_pn);
+    let doc_name = part_doc.name.clone();
+    let model_revision_sha256 = crate::evidence::ContentHash::from_json(part_doc).0;
+    let brep_solid_sha256 = match solid {
+        Some(s) => match s.canonical_brep_sha256() {
+            Ok(sha) => sha,
+            Err(_) => "BREP_UNAVAILABLE".to_string(),
+        },
+        None => "BREP_MISSING".to_string(),
+    };
+    let part_model_fingerprint = compute_part_model_fingerprint(part_doc, solid, mass_props, mesh);
+    let drawing_config_sha256 = canonical_json_sha256(&cfg_norm);
+    let pmi_sha256 = canonical_json_sha256(&(
+        &part_doc.pmi_datums,
+        &part_doc.pmi_gdt,
+        &part_doc.pmi_dimensions,
+        &part_doc.pmi_datum_scopes,
+        &part_doc.pmi_gdt_scopes,
+        &part_doc.pmi_gdt_modifiers,
+        &part_doc.pmi_unsupported_or_complex,
+        &cfg_norm.datum_tags,
+        &cfg_norm.gdt_callouts,
+    ));
+    let mass_str = format!(
+        "{:.6}",
+        if mass_grams.is_finite() {
+            mass_grams
+        } else {
+            0.0
+        }
+    );
+    let bom_sha256 = canonical_json_sha256(&(
+        &cfg_norm.bom_items,
+        part_doc.material,
+        part_doc.material.name(),
+        &mass_str,
+        &cfg_norm.part_number,
+    ));
+    let mut id = DrawingStateIdentity {
+        doc_name,
+        model_revision_sha256,
+        brep_solid_sha256,
+        part_model_fingerprint,
+        drawing_config_sha256,
+        pmi_sha256,
+        bom_sha256,
+        combined_identity_sha256: String::new(),
+    };
+    id.combined_identity_sha256 = id.recompute_combined_sha256();
+    id
+}
+
+fn compute_assembly_model_fingerprint(
+    asm_name: &str,
+    asm_out: &AssemblyBuildOutput,
+    solid: Option<&BrepSolid>,
+    volume_mm3: f64,
+) -> String {
+    let mut fp_payload = String::with_capacity(2048);
+    let _ = write!(
+        fp_payload,
+        "ASM:{asm_name}|mass:{:.4}|vol:{:.4}",
+        asm_out.total_mass_grams, volume_mm3
+    );
+    if let Some(s) = solid {
+        fp_payload.push_str("|BREP:");
+        match s.canonical_brep_sha256() {
+            Ok(brep_sha) => fp_payload.push_str(&brep_sha),
+            Err(_) => fp_payload.push_str("BREP_ERR"),
+        }
+    } else {
+        fp_payload.push_str("|BREP:NONE");
+    }
+    for c in &asm_out.components {
+        let _ = write!(
+            fp_payload,
+            "|COMP:{}:{}:{:.3},{:.3},{:.3}:{:.3},{:.3},{:.3}:{:.3}",
+            c.id,
+            c.part_number,
+            c.translation_mm[0],
+            c.translation_mm[1],
+            c.translation_mm[2],
+            c.rotation_deg[0],
+            c.rotation_deg[1],
+            c.rotation_deg[2],
+            c.mass_grams
+        );
+    }
+    for b in &asm_out.bom {
+        let _ = write!(
+            fp_payload,
+            "|BOM:{}:{}:{}:{}:{}:{:.3}",
+            b.item_no, b.part_number, b.name, b.material, b.quantity, b.unit_mass_grams
+        );
+    }
+    sha256_hex(fp_payload.as_bytes())
+}
+
+/// Computes the authoritative immutable composite [`DrawingStateIdentity`] for an assembly drawing.
+pub fn compute_assembly_drawing_state_identity(
+    asm_name: &str,
+    asm_out: &AssemblyBuildOutput,
+    solid: Option<&BrepSolid>,
+    config: &DrawingDocument,
+) -> DrawingStateIdentity {
+    let dummy = PartDocument::empty(asm_name);
+    let default_pn = DrawingDocument::for_part(&dummy).part_number;
+    let mut cfg_with_bom = config.clone();
+    cfg_with_bom.title = asm_name.to_string();
+    cfg_with_bom.bom_items = asm_out.bom.clone();
+    if cfg_with_bom.exploded {
+        cfg_with_bom.include_section_view = false;
+    }
+    let cfg_norm = canonicalize_drawing_config_for_identity(&cfg_with_bom, asm_name, &default_pn);
+    let volume_mm3 = solid.map(|s| s.mass_properties().volume_mm3).unwrap_or(0.0);
+    let brep_solid_sha256 = match solid {
+        Some(s) => match s.canonical_brep_sha256() {
+            Ok(sha) => sha,
+            Err(_) => "BREP_UNAVAILABLE".to_string(),
+        },
+        None => "BREP_MISSING".to_string(),
+    };
+    let part_model_fingerprint =
+        compute_assembly_model_fingerprint(asm_name, asm_out, solid, volume_mm3);
+    #[derive(Serialize)]
+    struct AsmCompSummary<'a> {
+        name: &'a str,
+        part_number: &'a str,
+        translation_mm: [f64; 3],
+        rotation_deg: [f64; 3],
+        mass_grams: f64,
+    }
+    let comp_summary: Vec<AsmCompSummary<'_>> = asm_out
+        .components
+        .iter()
+        .map(|c| AsmCompSummary {
+            name: c.name.as_str(),
+            part_number: c.part_number.as_str(),
+            translation_mm: c.translation_mm,
+            rotation_deg: c.rotation_deg,
+            mass_grams: c.mass_grams,
+        })
+        .collect();
+    let model_revision_sha256 = canonical_json_sha256(&(
+        asm_name,
+        cfg_norm.exploded,
+        &comp_summary,
+        &asm_out.bom,
+        format!("{:.6}", asm_out.total_mass_grams),
+    ));
+    let drawing_config_sha256 = canonical_json_sha256(&cfg_norm);
+    let pmi_sha256 = canonical_json_sha256(&(&cfg_norm.datum_tags, &cfg_norm.gdt_callouts));
+    let mass_str = format!(
+        "{:.6}",
+        if asm_out.total_mass_grams.is_finite() {
+            asm_out.total_mass_grams
+        } else {
+            0.0
+        }
+    );
+    let bom_sha256 = canonical_json_sha256(&(&asm_out.bom, &mass_str, &cfg_norm.part_number));
+    let mut id = DrawingStateIdentity {
+        doc_name: asm_name.to_string(),
+        model_revision_sha256,
+        brep_solid_sha256,
+        part_model_fingerprint,
+        drawing_config_sha256,
+        pmi_sha256,
+        bom_sha256,
+        combined_identity_sha256: String::new(),
+    };
+    id.combined_identity_sha256 = id.recompute_combined_sha256();
+    id
+}
+
+/// Specific cause explaining why a cached [`DrawingOutput`] is stale or blocked from regular export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawingDriftCause {
+    DocumentSwitched,
+    ModelGeometryChanged,
+    BrepChanged,
+    DrawingConfigChanged,
+    PmiOrBomChanged,
+    MissingSourceIdentity,
+    IncompleteOrAmbiguousAssociation(String),
+}
+
+impl DrawingDriftCause {
+    pub fn label_de(&self) -> String {
+        match self {
+            DrawingDriftCause::DocumentSwitched => "Dokument gewechselt".to_string(),
+            DrawingDriftCause::ModelGeometryChanged => "3D-Modellgeometrie geaendert".to_string(),
+            DrawingDriftCause::BrepChanged => "3D-B-Rep-Koerper geaendert".to_string(),
+            DrawingDriftCause::DrawingConfigChanged => {
+                "Zeichnungskonfiguration / Schriftfeld / Freigabestatus geaendert".to_string()
+            }
+            DrawingDriftCause::PmiOrBomChanged => {
+                "PMI / GD&T / Werkstoff / Stueckliste geaendert".to_string()
+            }
+            DrawingDriftCause::MissingSourceIdentity => {
+                "Quell-Identitaet der Zeichnung fehlt (Altstand / unverifiziert)".to_string()
+            }
+            DrawingDriftCause::IncompleteOrAmbiguousAssociation(detail) => {
+                format!("Unvollstaendige oder mehrdeutige Assoziativitaet: {detail}")
+            }
+        }
+    }
+}
+
+/// Result of comparing a generated [`DrawingOutput`] against the live [`DrawingStateIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawingFreshnessReport {
+    /// `true` iff the drawing matches the live document, B-Rep, configuration, PMI, and BOM
+    /// (with valid `source_identity` and valid live B-Rep).
+    pub is_current: bool,
+    /// `true` iff `is_current` AND zero incomplete/ambiguous associative bindings exist.
+    pub is_exportable_regular: bool,
+    pub causes: Vec<DrawingDriftCause>,
+    pub summary_de: String,
+}
+
+/// Evaluates fail-closed whether `drw` is synchronized with `live_identity` and safe for regular export.
+pub fn evaluate_drawing_freshness(
+    drw: &DrawingOutput,
+    live_identity: &DrawingStateIdentity,
+) -> DrawingFreshnessReport {
+    let mut causes: Vec<DrawingDriftCause> = Vec::new();
+    let mut has_identity_drift = false;
+
+    if !live_identity.is_valid_brep() {
+        has_identity_drift = true;
+        causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+            "Kein gueltiger 3D-B-Rep-Koerper im aktiven Modellzustand".to_string(),
+        ));
+    }
+
+    match drw.source_identity.as_ref() {
+        None => {
+            has_identity_drift = true;
+            causes.push(DrawingDriftCause::MissingSourceIdentity);
+        }
+        Some(src) => {
+            if !src.is_valid_brep() {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+                    "Zeichnung enthaelt keine gueltige 3D-B-Rep-Identitaet".to_string(),
+                ));
+            }
+            if src.doc_name != live_identity.doc_name {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::DocumentSwitched);
+            }
+            if src.model_revision_sha256 != live_identity.model_revision_sha256
+                || src.part_model_fingerprint != live_identity.part_model_fingerprint
+            {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::ModelGeometryChanged);
+            }
+            if src.brep_solid_sha256 != live_identity.brep_solid_sha256 {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::BrepChanged);
+            }
+            if src.drawing_config_sha256 != live_identity.drawing_config_sha256 {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::DrawingConfigChanged);
+            }
+            if src.pmi_sha256 != live_identity.pmi_sha256
+                || src.bom_sha256 != live_identity.bom_sha256
+            {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::PmiOrBomChanged);
+            }
+            if src.combined_identity_sha256 != src.recompute_combined_sha256() {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+                    "Manipulierte oder inkonsistente Zeichnungs-Identitaet (combined_identity_sha256)"
+                        .to_string(),
+                ));
+            } else if !has_identity_drift
+                && src.combined_identity_sha256 != live_identity.combined_identity_sha256
+            {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::DrawingConfigChanged);
+            }
+            if drw.model_fingerprint != src.part_model_fingerprint {
+                has_identity_drift = true;
+                causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+                    "Inkonsistenter Modell-Fingerprint auf DrawingOutput".to_string(),
+                ));
+            }
+        }
+    }
+
+    if drw.views.is_empty() {
+        causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+            "Zeichnung enthaelt keine projizierten HLR-Ansichten".to_string(),
+        ));
+    }
+
+    for issue in &drw.association_issues {
+        causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+            issue.clone(),
+        ));
+    }
+
+    for m in &drw.config.manual_dimensions {
+        if m.orphaned {
+            let needle = format!("#{}", m.id);
+            let already = drw.association_issues.iter().any(|s| s.contains(&needle));
+            if !already {
+                causes.push(DrawingDriftCause::IncompleteOrAmbiguousAssociation(
+                    format!(
+                        "Assoziative Bemasung #{} ('{}') ist verwaist",
+                        m.id,
+                        m.formatted_label()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let is_current = !has_identity_drift;
+    let is_exportable_regular = is_current && causes.is_empty();
+    let summary_de = if is_exportable_regular {
+        format!(
+            "Aktuell (ID {} | B-Rep, Modell, Konfiguration, PMI & Stueckliste synchron)",
+            live_identity.short_id()
+        )
+    } else {
+        let prefix = if !is_current {
+            "VERALTET"
+        } else {
+            "BLOCKIERT (Assoziativitaet)"
+        };
+        let parts: Vec<String> = causes.iter().map(DrawingDriftCause::label_de).collect();
+        format!("{prefix}: {}", parts.join(" | "))
+    };
+
+    DrawingFreshnessReport {
+        is_current,
+        is_exportable_regular,
+        causes,
+        summary_de,
+    }
+}
+
+/// Supported file formats for atomic technical drawing export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawingExportFormat {
+    Svg,
+    Pdf,
+    Dxf,
+}
+
+impl DrawingExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            DrawingExportFormat::Svg => "svg",
+            DrawingExportFormat::Pdf => "pdf",
+            DrawingExportFormat::Dxf => "dxf",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DrawingExportFormat::Svg => "SVG",
+            DrawingExportFormat::Pdf => "PDF",
+            DrawingExportFormat::Dxf => "DXF",
+        }
+    }
+}
+
+/// Freshness enforcement policy for [`export_drawing_file_atomic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DrawingExportPolicy {
+    /// Standard production export: fails closed BEFORE touching disk whenever the drawing is
+    /// stale or carries any incomplete/ambiguous association issue.
+    #[default]
+    CurrentOnly,
+    /// Explicit conscious opt-in for exporting a stale preview draft with an unmistakable
+    /// `"VERALTETER ENTWURF / STALE DRAFT — NICHT AKTUELL"` banner & watermark across SVG/PDF/DXF.
+    ExplicitStaleDraft,
+}
+
+/// Verified audit receipt returned upon successful atomic drawing export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawingExportReceipt {
+    pub path: std::path::PathBuf,
+    pub format: DrawingExportFormat,
+    pub bytes_written: usize,
+    pub sha256: String,
+    pub identity_sha256: String,
+    pub is_stale_draft: bool,
+}
+
+/// Platform-safe atomic file write:
+/// - Rejects empty paths, symlinks, directory targets, and missing/non-directory parents cleanly.
+/// - Creates an exclusive (`create_new`) sibling temporary file in `path.parent()`.
+/// - Writes all bytes, calls `flush()` + `sync_all()`, closes the handle, and atomically renames
+///   over `path`, cleaning up the temp file on ANY write/sync/rename error so an existing target
+///   file is NEVER corrupted or truncated.
+fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), CoreError> {
+    if path.as_os_str().is_empty() {
+        return Err(CoreError::InvalidDocument(
+            "Leerer Zielpfad fuer Zeichnungsexport".to_string(),
+        ));
+    }
+    ensure_not_symlink(path).map_err(CoreError::InvalidDocument)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_dir() {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Zielpfad '{}' ist ein Verzeichnis", path.display()),
+            )));
+        }
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = std::fs::metadata(parent).map_err(|e| {
+        CoreError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "Zielverzeichnis '{}' existiert nicht oder ist nicht zugaenglich: {e}",
+                parent.display()
+            ),
+        ))
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "Uebergeordneter Pfad '{}' ist kein Verzeichnis",
+                parent.display()
+            ),
+        )));
+    }
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("drawing_export");
+
+    static EXPORT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut opened: Option<(std::path::PathBuf, std::fs::File)> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..64u32 {
+        let seq = EXPORT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.{pid}.{seq}.{attempt}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(last_err
+            .unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Konnte keine exklusive temporaere Exportdatei anlegen",
+                )
+            })
+            .into());
+    };
+
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write as _;
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Ok(dir_handle) = std::fs::File::open(parent) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Atomically exports a technical drawing (`SVG`, `PDF`, or `DXF`) with fail-closed freshness
+/// enforcement and zero risk of corrupting an existing target file on error.
+///
+/// - [`DrawingExportPolicy::CurrentOnly`]: evaluates [`evaluate_drawing_freshness`]; returns
+///   `Err(CoreError::InvalidDocument(...))` BEFORE touching or creating `path` whenever the
+///   drawing is stale or has incomplete/ambiguous associative bindings.
+/// - [`DrawingExportPolicy::ExplicitStaleDraft`]: embeds an unmistakable visible
+///   `"VERALTETER ENTWURF / STALE DRAFT — NICHT AKTUELL"` banner & watermark in the exported
+///   SVG, PDF, or DXF payload and marks `receipt.is_stale_draft = true`.
+pub fn export_drawing_file_atomic(
+    drw: &DrawingOutput,
+    live_identity: &DrawingStateIdentity,
+    format: DrawingExportFormat,
+    policy: DrawingExportPolicy,
+    path: &Path,
+) -> Result<DrawingExportReceipt, CoreError> {
+    let freshness = evaluate_drawing_freshness(drw, live_identity);
+    let is_stale_draft = match policy {
+        DrawingExportPolicy::CurrentOnly => {
+            if !freshness.is_exportable_regular {
+                return Err(CoreError::InvalidDocument(format!(
+                    "{}-Export blockiert (Zeichnung nicht aktuell/assoziativ): {}",
+                    format.label(),
+                    freshness.summary_de
+                )));
+            }
+            false
+        }
+        DrawingExportPolicy::ExplicitStaleDraft => true,
+    };
+
+    let stale_detail = if is_stale_draft {
+        Some(freshness.summary_de.as_str())
+    } else {
+        None
+    };
+
+    let bytes: Vec<u8> = match format {
+        DrawingExportFormat::Svg => {
+            render_drawing_svg_with_stale_banner(drw, stale_detail).into_bytes()
+        }
+        DrawingExportFormat::Pdf => export_drawing_pdf_with_stale_banner(drw, stale_detail),
+        DrawingExportFormat::Dxf => {
+            export_drawing_dxf_with_stale_banner(drw, stale_detail).into_bytes()
+        }
+    };
+
+    write_bytes_atomic(path, &bytes)?;
+
+    let sha256 = sha256_hex(&bytes);
+    let identity_sha256 = if is_stale_draft {
+        drw.source_identity
+            .as_ref()
+            .map(|s| s.combined_identity_sha256.clone())
+            .unwrap_or_else(|| drw.content_fingerprint.clone())
+    } else {
+        live_identity.combined_identity_sha256.clone()
+    };
+
+    Ok(DrawingExportReceipt {
+        path: path.to_path_buf(),
+        format,
+        bytes_written: bytes.len(),
+        sha256,
+        identity_sha256,
+        is_stale_draft,
+    })
+}
+
+/// Checks associative integrity across B-Rep solid, HLR views, associative dimensions, and PMI
+/// bindings, returning fail-closed issues whenever any required binding is incomplete or ambiguous.
+fn collect_drawing_association_issues(
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &DrawingDocument,
+    views: &[DrawingViewSheet],
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    match solid {
+        None => issues.push("Kein 3D-B-Rep-Koerper fuer Zeichnungsableitung vorhanden".to_string()),
+        Some(s) => {
+            if s.canonical_brep_sha256().is_err() {
+                issues.push(
+                    "Kanonische B-Rep-SHA-256-Identitaet des 3D-Koerpers konnte nicht berechnet werden"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if !mass_props.volume_mm3.is_finite() || mass_props.volume_mm3 <= 0.0 {
+        issues.push("3D-Volumen ist ungueltig oder leer (<= 0 mm^3)".to_string());
+    }
+    if views.is_empty() || views.iter().all(|v| v.hlr.visible.is_empty()) {
+        issues.push("HLR-Projektion erzeugte keine sichtbaren Ansichten".to_string());
+    }
+
+    for dim in &cfg.manual_dimensions {
+        if dim.orphaned {
+            issues.push(format!(
+                "Assoziative Bemasung #{} ('{}') konnte nicht eindeutig am 3D-B-Rep aufgeloest werden (verwaist)",
+                dim.id,
+                dim.formatted_label()
+            ));
+        } else if dim.associative.is_none() {
+            if let Some(ref key) = dim.tnp_face_key {
+                if let Some(reg) = tnp_registry.filter(|r| !r.face_id_to_key.is_empty()) {
+                    match reg
+                        .resolve_face_with_policy(key, crate::tnp::TnpResolutionPolicy::ExactOne)
+                    {
+                        crate::tnp::TnpResolutionOutcome::Resolved(ids) if ids.len() == 1 => {
+                            if !mesh.faces.iter().any(|f| f.id == ids[0]) {
+                                issues.push(format!(
+                                    "Manuelle Bemasung #{} TNP-Flaeche F#{} fehlt im Mesh",
+                                    dim.id, ids[0]
+                                ));
+                            }
+                        }
+                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(ids) => {
+                            issues.push(format!(
+                                "Manuelle Bemasung #{} hat mehrdeutige TNP-Flaechenbindung ({} Kandidaten)",
+                                dim.id,
+                                ids.len()
+                            ));
+                        }
+                        _ => {
+                            issues.push(format!(
+                                "Manuelle Bemasung #{} TNP-Flaechenbindung nicht aufloesbar",
+                                dim.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for d in &cfg.datum_tags {
+        let lbl = if d.letter.trim().is_empty() {
+            "?"
+        } else {
+            d.letter.trim()
+        };
+        let mut resolved_fid: Option<u32> = None;
+        if let Some(ref key) = d.tnp_face_key {
+            if let Some(reg) = tnp_registry.filter(|r| !r.face_id_to_key.is_empty()) {
+                match reg.resolve_face_with_policy(key, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                    crate::tnp::TnpResolutionOutcome::Resolved(ids) if ids.len() == 1 => {
+                        resolved_fid = Some(ids[0]);
+                    }
+                    crate::tnp::TnpResolutionOutcome::AmbiguousSplit(ids) => {
+                        issues.push(format!(
+                            "Bezugszeichen '{lbl}' hat mehrdeutige TNP-Flaechenbindung ({} Kandidaten)",
+                            ids.len()
+                        ));
+                        continue;
+                    }
+                    _ => {
+                        issues.push(format!(
+                            "Bezugszeichen '{lbl}' TNP-Flaechenbindung konnte nicht aufgeloest werden"
+                        ));
+                        continue;
+                    }
+                }
+            } else if d.target_face_id.is_none() {
+                issues.push(format!(
+                    "Bezugszeichen '{lbl}' besitzt TNP-Schluessel ohne aktive TNP-Registry"
+                ));
+                continue;
+            }
+        }
+        if let Some(fid) = resolved_fid.or(d.target_face_id) {
+            if let Some(face) = mesh.faces.iter().find(|f| f.id == fid) {
+                if let Some(ref sig) = d.target_face_signature {
+                    if sig.surface_type.is_some_and(|st| st != face.surface_type)
+                        || sig.is_planar != face.is_planar
+                        || sig.is_cylindrical != face.is_cylindrical
+                    {
+                        issues.push(format!(
+                            "Bezugszeichen '{lbl}' Signatur widerspricht gebundener Flaeche F#{fid}"
+                        ));
+                    }
+                }
+            } else {
+                issues.push(format!(
+                    "Bezugszeichen '{lbl}' verweist auf nicht vorhandene B-Rep-Flaeche F#{fid}"
+                ));
+            }
+        }
+    }
+
+    for g in &cfg.gdt_callouts {
+        let lbl = format!(
+            "{} {:.3} ({})",
+            g.symbol.ascii_code(),
+            g.tolerance_mm,
+            g.datum
+        );
+        let mut resolved_fid: Option<u32> = None;
+        if let Some(ref key) = g.tnp_face_key {
+            if let Some(reg) = tnp_registry.filter(|r| !r.face_id_to_key.is_empty()) {
+                match reg.resolve_face_with_policy(key, crate::tnp::TnpResolutionPolicy::ExactOne) {
+                    crate::tnp::TnpResolutionOutcome::Resolved(ids) if ids.len() == 1 => {
+                        resolved_fid = Some(ids[0]);
+                    }
+                    crate::tnp::TnpResolutionOutcome::AmbiguousSplit(ids) => {
+                        issues.push(format!(
+                            "GD&T '{lbl}' hat mehrdeutige TNP-Flaechenbindung ({} Kandidaten)",
+                            ids.len()
+                        ));
+                        continue;
+                    }
+                    _ => {
+                        issues.push(format!(
+                            "GD&T '{lbl}' TNP-Flaechenbindung konnte nicht aufgeloest werden"
+                        ));
+                        continue;
+                    }
+                }
+            } else if g.target_face_id.is_none() {
+                issues.push(format!(
+                    "GD&T '{lbl}' besitzt TNP-Schluessel ohne aktive TNP-Registry"
+                ));
+                continue;
+            }
+        }
+        if let Some(fid) = resolved_fid.or(g.target_face_id) {
+            if let Some(face) = mesh.faces.iter().find(|f| f.id == fid) {
+                if !gdt_surface_compatible(g.symbol, face) {
+                    issues.push(format!(
+                        "GD&T '{lbl}' ist mit Oberflaechentyp {:?} von Flaeche F#{fid} inkompatibel",
+                        face.surface_type
+                    ));
+                } else if let Some(ref sig) = g.target_face_signature {
+                    if sig.surface_type.is_some_and(|st| st != face.surface_type)
+                        || sig.is_planar != face.is_planar
+                        || sig.is_cylindrical != face.is_cylindrical
+                    {
+                        issues.push(format!(
+                            "GD&T '{lbl}' Signatur widerspricht gebundener Flaeche F#{fid}"
+                        ));
+                    }
+                }
+            } else {
+                issues.push(format!(
+                    "GD&T '{lbl}' verweist auf nicht vorhandene B-Rep-Flaeche F#{fid}"
+                ));
+            }
+        }
+    }
+
+    issues
+}
+
+/// Compact machine- and human-readable model identity footer line emitted across SVG, PDF, and DXF.
+fn drawing_identity_metadata_line(drw: &DrawingOutput) -> Option<String> {
+    if let Some(ref id) = drw.source_identity {
+        let id_short: String = id.combined_identity_sha256.chars().take(16).collect();
+        let brep_short: String = id.brep_solid_sha256.chars().take(16).collect();
+        let mod_short: String = id.part_model_fingerprint.chars().take(16).collect();
+        Some(format!(
+            "ID:{id_short} | BREP:{brep_short} | MOD:{mod_short} | Einheit: mm"
+        ))
+    } else if !drw.model_fingerprint.is_empty() {
+        let mod_short: String = drw.model_fingerprint.chars().take(16).collect();
+        let cfg_short: String = drw.content_fingerprint.chars().take(16).collect();
+        Some(format!("MOD:{mod_short} | CFG:{cfg_short} | Einheit: mm"))
+    } else {
+        None
+    }
 }
 
 fn default_revision() -> String {
@@ -2705,9 +3605,9 @@ impl DrawingDocument {
     }
 
     /// Returns `None` if and only if the recorded manufacturing sign-off is complete,
-    /// has a valid calendar date, matches the current revision, AND matches the immutable
-    /// SHA-256 fingerprint of BOTH the source 3D model and the current drawing configuration.
-    /// Otherwise returns a descriptive invalidation reason.
+    /// has a valid calendar date, matches the current revision, has zero orphaned associative
+    /// dimensions, AND matches the immutable SHA-256 fingerprint of BOTH the source 3D model
+    /// and the current drawing configuration. Otherwise returns a descriptive invalidation reason.
     pub fn approval_invalidation_reason(&self, current_model_fingerprint: &str) -> Option<String> {
         let Some(ref sign) = self.approval else {
             return Some("Keine Fertigungsfreigabe erteilt".into());
@@ -2724,19 +3624,31 @@ impl DrawingDocument {
         if !is_valid_iso_date(&sign.date_iso) {
             return Some(format!("Ungueltiges Freigabedatum '{}'", sign.date_iso));
         }
+        if self.title.trim().is_empty()
+            || self.part_number.trim().is_empty()
+            || self.revision.trim().is_empty()
+        {
+            return Some("Schriftfeld-Pflichtangaben (Titel/Art.-Nr./Rev.) fehlen".into());
+        }
         if sign.revision.trim() != self.revision.trim() {
             return Some(format!(
                 "Revisionsstand geaendert (Freigabe gilt fuer Rev. '{}', aktuell Rev. '{}')",
                 sign.revision, self.revision
             ));
         }
-        if current_model_fingerprint.is_empty()
+        if current_model_fingerprint.trim().len() < 16
+            || sign.model_fingerprint.trim().len() < 16
             || sign.model_fingerprint != current_model_fingerprint
         {
             return Some("3D-Modell nach Freigabe geaendert - Neupruefung erforderlich".into());
         }
+        if self.manual_dimensions.iter().any(|m| m.orphaned) {
+            return Some(
+                "Verwaiste assoziative Bemasung vorhanden - Neupruefung erforderlich".into(),
+            );
+        }
         let expected_fp = compute_drawing_fingerprint(self, current_model_fingerprint);
-        if sign.content_fingerprint != expected_fp {
+        if sign.content_fingerprint.trim().len() < 16 || sign.content_fingerprint != expected_fp {
             return Some(
                 "Zeichnung (Masse/Toleranzen/GD&T/Kopfdaten) nach Freigabe geaendert".into(),
             );
@@ -2744,9 +3656,57 @@ impl DrawingDocument {
         None
     }
 
+    /// Evaluates approval validity directly against the full composite [`DrawingStateIdentity`],
+    /// binding B-Rep, document revision, model fingerprint, drawing config, PMI, and BOM.
+    pub fn approval_invalidation_reason_for_identity(
+        &self,
+        live_identity: &DrawingStateIdentity,
+    ) -> Option<String> {
+        if !live_identity.is_valid_brep() {
+            return Some("Kein gueltiger 3D-B-Rep-Koerper fuer Freigabepruefung vorhanden".into());
+        }
+        if let Some(reason) =
+            self.approval_invalidation_reason(&live_identity.part_model_fingerprint)
+        {
+            return Some(reason);
+        }
+        if let Some(ref sign) = self.approval {
+            if let Some(ref signed_brep) = sign.brep_solid_sha256 {
+                if signed_brep != &live_identity.brep_solid_sha256 {
+                    return Some(
+                        "3D-B-Rep-Koerper nach Freigabe geaendert - Neupruefung erforderlich"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(ref signed_pmi) = sign.pmi_sha256 {
+                if signed_pmi != &live_identity.pmi_sha256 {
+                    return Some(
+                        "PMI / GD&T nach Freigabe geaendert - Neupruefung erforderlich".into(),
+                    );
+                }
+            }
+            if let Some(ref signed_bom) = sign.bom_sha256 {
+                if signed_bom != &live_identity.bom_sha256 {
+                    return Some(
+                        "Werkstoff / Masse / Stueckliste nach Freigabe geaendert - Neupruefung erforderlich"
+                            .into(),
+                    );
+                }
+            }
+        }
+        None
+    }
+
     /// Returns true ONLY when a complete, validated sign-off matches the exact current model & drawing fingerprint.
     pub fn is_approved_for_state(&self, current_model_fingerprint: &str) -> bool {
         self.approval_invalidation_reason(current_model_fingerprint)
+            .is_none()
+    }
+
+    /// Returns true ONLY when a complete, validated sign-off matches the live composite [`DrawingStateIdentity`].
+    pub fn is_approved_for_identity(&self, live_identity: &DrawingStateIdentity) -> bool {
+        self.approval_invalidation_reason_for_identity(live_identity)
             .is_none()
     }
 
@@ -2780,6 +3740,11 @@ impl DrawingDocument {
         if model_fingerprint.trim().len() < 16 {
             errs.push(
                 "Kein gueltiger 3D-Modell-Fingerprint vorhanden (Zeichnung zuerst ableiten)".into(),
+            );
+        }
+        if self.manual_dimensions.iter().any(|m| m.orphaned) {
+            errs.push(
+                "Verwaiste assoziative Bemasung vorhanden - vor Freigabe neu zuordnen".into(),
             );
         }
         if approver.trim().len() < 2 {
@@ -2817,6 +3782,9 @@ impl DrawingDocument {
             checklist,
             model_fingerprint: model_fingerprint.to_string(),
             content_fingerprint: content_fp.clone(),
+            brep_solid_sha256: None,
+            pmi_sha256: None,
+            bom_sha256: None,
         };
         let prev_hash = self
             .revision_history
@@ -2842,6 +3810,36 @@ impl DrawingDocument {
         entry.entry_hash = compute_audit_entry_hash(prev_hash, &entry);
         self.revision_history.push(entry);
         self.approval = Some(sign);
+        Ok(())
+    }
+
+    /// Records a manufacturing sign-off bound to the full composite [`DrawingStateIdentity`]
+    /// (document revision, canonical B-Rep SHA-256, model fingerprint, drawing config, PMI, and BOM).
+    pub fn approve_for_manufacturing_with_identity(
+        &mut self,
+        approver: &str,
+        date_iso: &str,
+        note: &str,
+        checklist: DrawingApprovalChecklist,
+        live_identity: &DrawingStateIdentity,
+    ) -> Result<(), Vec<String>> {
+        if !live_identity.is_valid_brep() {
+            return Err(vec![
+                "Kein gueltiger 3D-B-Rep-Koerper vorhanden (Zeichnung zuerst ableiten)".into(),
+            ]);
+        }
+        self.approve_for_manufacturing(
+            approver,
+            date_iso,
+            note,
+            checklist,
+            &live_identity.part_model_fingerprint,
+        )?;
+        if let Some(ref mut sign) = self.approval {
+            sign.brep_solid_sha256 = Some(live_identity.brep_solid_sha256.clone());
+            sign.pmi_sha256 = Some(live_identity.pmi_sha256.clone());
+            sign.bom_sha256 = Some(live_identity.bom_sha256.clone());
+        }
         Ok(())
     }
 
@@ -2967,6 +3965,12 @@ pub struct DrawingOutput {
     pub approval_valid: bool,
     #[serde(default)]
     pub approval_invalidation_reason: Option<String>,
+    /// Immutable composite identity captured at generation time (document, B-Rep, config, PMI, BOM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<DrawingStateIdentity>,
+    /// Fail-closed associative integrity diagnostics (non-empty blocks regular export).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub association_issues: Vec<String>,
     pub svg: String,
 }
 
@@ -3155,7 +4159,7 @@ pub fn generate_drawing(
     config: &DrawingDocument,
 ) -> DrawingOutput {
     let needs_tnp = !part_doc.features.is_empty()
-        && config.manual_dimensions.iter().any(|m| {
+        && (config.manual_dimensions.iter().any(|m| {
             m.tnp_face_key.is_some()
                 || matches!(
                     &m.associative,
@@ -3170,7 +4174,8 @@ pub fn generate_drawing(
                         ..
                     })
                 )
-        });
+        }) || config.datum_tags.iter().any(|d| d.tnp_face_key.is_some())
+            || config.gdt_callouts.iter().any(|g| g.tnp_face_key.is_some()));
     let owned_tnp = needs_tnp.then(|| part_doc.rebuild(0.5).tnp_registry);
     generate_drawing_with_tnp(
         part_doc,
@@ -3539,10 +4544,21 @@ pub fn generate_drawing_with_tnp(
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
     let hole_table = extract_hole_table(mesh, &detected_threads);
 
-    let model_fingerprint = compute_part_model_fingerprint(part_doc, Some(solid), mass_props, mesh);
+    let source_identity =
+        compute_drawing_state_identity(part_doc, Some(solid), mesh, mass_props, mass_grams, &cfg);
+    let model_fingerprint = source_identity.part_model_fingerprint.clone();
     let content_fingerprint = compute_drawing_fingerprint(&cfg, &model_fingerprint);
-    let approval_invalidation_reason = cfg.approval_invalidation_reason(&model_fingerprint);
+    let approval_invalidation_reason =
+        cfg.approval_invalidation_reason_for_identity(&source_identity);
     let approval_valid = approval_invalidation_reason.is_none();
+    let association_issues = collect_drawing_association_issues(
+        Some(solid),
+        mesh,
+        mass_props,
+        &cfg,
+        &views,
+        tnp_registry,
+    );
 
     let mut out = DrawingOutput {
         config: cfg,
@@ -3565,6 +4581,8 @@ pub fn generate_drawing_with_tnp(
         content_fingerprint,
         approval_valid,
         approval_invalidation_reason,
+        source_identity: Some(source_identity),
+        association_issues,
         svg: String::new(),
     };
     out.svg = render_drawing_svg(&out);
@@ -3734,8 +4752,8 @@ fn resolve_assoc_face_id(
     key_opt: Option<&crate::tnp::TnpFaceKey>,
     tnp_registry: Option<&crate::tnp::TnpRegistry>,
 ) -> Option<u32> {
-    if let (Some(key), Some(reg)) = (key_opt, tnp_registry) {
-        if !reg.face_id_to_key.is_empty() {
+    if let Some(key) = key_opt {
+        if let Some(reg) = tnp_registry.filter(|r| !r.face_id_to_key.is_empty()) {
             return match reg
                 .resolve_face_with_policy(key, crate::tnp::TnpResolutionPolicy::ExactOne)
             {
@@ -3743,8 +4761,15 @@ fn resolve_assoc_face_id(
                 _ => None,
             };
         }
+        if raw_id == 0 {
+            return None;
+        }
     }
-    Some(raw_id)
+    if raw_id == 0 {
+        None
+    } else {
+        Some(raw_id)
+    }
 }
 
 /// Recomputes 2D endpoints and numeric value text for all associative dimensions anchored to 3D B-Rep topology.
@@ -3769,6 +4794,12 @@ fn update_associative_dimensions(
                 };
                 let (bmin, bmax) = (mass_props.bbox_min, mass_props.bbox_max);
                 let (p1, p2, span_mm, is_vert) = match axis.trim().to_ascii_uppercase().as_str() {
+                    "X" => (
+                        [bmin[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
+                        [bmax[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
+                        (bmax[0] - bmin[0]).abs(),
+                        false,
+                    ),
                     "Y" => (
                         [bmax[0], bmin[1], 0.5 * (bmin[2] + bmax[2])],
                         [bmax[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
@@ -3781,13 +4812,15 @@ fn update_associative_dimensions(
                         (bmax[2] - bmin[2]).abs(),
                         false,
                     ),
-                    _ => (
-                        [bmin[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
-                        [bmax[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
-                        (bmax[0] - bmin[0]).abs(),
-                        false,
-                    ),
+                    _ => {
+                        dim.orphaned = true;
+                        continue;
+                    }
                 };
+                if !span_mm.is_finite() || span_mm <= 1e-6 {
+                    dim.orphaned = true;
+                    continue;
+                }
                 if let (Some(s1), Some(s2)) = (
                     project_model_pt_to_view_sheet_with_breaks(view, p1, broken_views),
                     project_model_pt_to_view_sheet_with_breaks(view, p2, broken_views),
@@ -3874,10 +4907,27 @@ fn update_associative_dimensions(
                     dim.orphaned = true;
                     continue;
                 };
+                if res_a == res_b {
+                    dim.orphaned = true;
+                    continue;
+                }
                 let fa = mesh.faces.iter().find(|f| f.id == res_a && f.is_planar);
                 let fb = mesh.faces.iter().find(|f| f.id == res_b && f.is_planar);
                 if let (Some(a), Some(b)) = (fa, fb) {
                     let na = [a.normal[0] as f64, a.normal[1] as f64, a.normal[2] as f64];
+                    let nb = [b.normal[0] as f64, b.normal[1] as f64, b.normal[2] as f64];
+                    let na_len = (na[0] * na[0] + na[1] * na[1] + na[2] * na[2]).sqrt();
+                    let nb_len = (nb[0] * nb[0] + nb[1] * nb[1] + nb[2] * nb[2]).sqrt();
+                    let dot_ab = if na_len > 1e-9 && nb_len > 1e-9 {
+                        ((na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]) / (na_len * nb_len)).abs()
+                    } else {
+                        0.0
+                    };
+                    if dot_ab < 0.99 {
+                        dim.orphaned = true;
+                        continue;
+                    }
+                    let na_u = [na[0] / na_len, na[1] / na_len, na[2] / na_len];
                     let ca = [
                         a.centroid[0] as f64,
                         a.centroid[1] as f64,
@@ -3888,9 +4938,9 @@ fn update_associative_dimensions(
                         b.centroid[1] as f64,
                         b.centroid[2] as f64,
                     ];
-                    let dist = ((cb[0] - ca[0]) * na[0]
-                        + (cb[1] - ca[1]) * na[1]
-                        + (cb[2] - ca[2]) * na[2])
+                    let dist = ((cb[0] - ca[0]) * na_u[0]
+                        + (cb[1] - ca[1]) * na_u[1]
+                        + (cb[2] - ca[2]) * na_u[2])
                         .abs();
                     if let (Some(s1), Some(s2)) = (
                         project_model_pt_to_view_sheet_with_breaks(view, ca, broken_views),
@@ -4144,45 +5194,16 @@ pub fn generate_assembly_drawing(
         _ => format!("Siehe Stueckliste ({})", unique_mats.join(", ")),
     };
 
-    // Compute true assembly fingerprint covering component poses, BOM materials/quantities & compound B-Rep
-    let mut fp_payload = String::with_capacity(2048);
-    let _ = write!(
-        fp_payload,
-        "ASM:{asm_name}|mass:{:.4}|vol:{:.4}",
-        asm_out.total_mass_grams, mp.volume_mm3
-    );
-    if let Ok(brep_txt) = solid.brep_ascii() {
-        fp_payload.push_str("|BREP:");
-        fp_payload.push_str(&sha256_hex(brep_txt.as_bytes()));
-    }
-    for c in &asm_out.components {
-        let _ = write!(
-            fp_payload,
-            "|COMP:{}:{}:{:.3},{:.3},{:.3}:{:.3},{:.3},{:.3}:{:.3}",
-            c.id,
-            c.part_number,
-            c.translation_mm[0],
-            c.translation_mm[1],
-            c.translation_mm[2],
-            c.rotation_deg[0],
-            c.rotation_deg[1],
-            c.rotation_deg[2],
-            c.mass_grams
-        );
-    }
-    for b in &asm_out.bom {
-        let _ = write!(
-            fp_payload,
-            "|BOM:{}:{}:{}:{}:{}:{:.3}",
-            b.item_no, b.part_number, b.name, b.material, b.quantity, b.unit_mass_grams
-        );
-    }
-    out.model_fingerprint = sha256_hex(fp_payload.as_bytes());
+    // Compute true assembly identity & fingerprint covering component poses, BOM materials/quantities & compound B-Rep
+    let asm_identity =
+        compute_assembly_drawing_state_identity(asm_name, asm_out, Some(solid), &out.config);
+    out.model_fingerprint = asm_identity.part_model_fingerprint.clone();
     out.content_fingerprint = compute_drawing_fingerprint(&out.config, &out.model_fingerprint);
     out.approval_invalidation_reason = out
         .config
-        .approval_invalidation_reason(&out.model_fingerprint);
+        .approval_invalidation_reason_for_identity(&asm_identity);
     out.approval_valid = out.approval_invalidation_reason.is_none();
+    out.source_identity = Some(asm_identity);
     out.svg = render_drawing_svg(&out);
     Some(out)
 }
@@ -4826,6 +5847,13 @@ fn escape_xml(s: &str) -> String {
 }
 
 pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
+    render_drawing_svg_with_stale_banner(drw, None)
+}
+
+fn render_drawing_svg_with_stale_banner(
+    drw: &DrawingOutput,
+    stale_banner_detail: Option<&str>,
+) -> String {
     let sw = drw.sheet_width_mm;
     let sh = drw.sheet_height_mm;
     let mut svg = String::with_capacity(32 * 1024);
@@ -4834,6 +5862,34 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         svg,
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {sw:.1} {sh:.1}" width="{sw:.1}mm" height="{sh:.1}mm" style="background:#ffffff;font-family:Arial,Helvetica,sans-serif">"##
     );
+    // Machine-readable model & drawing provenance metadata
+    if let Some(ref id) = drw.source_identity {
+        let _ = writeln!(
+            svg,
+            r##"<metadata data-doc="{}" data-revision="{}" data-scale="{}" data-units="mm" data-identity-sha256="{}" data-brep-sha256="{}" data-model-revision-sha256="{}" data-model-fingerprint="{}" data-config-sha256="{}" data-pmi-sha256="{}" data-bom-sha256="{}" data-stale-draft="{}"/>"##,
+            escape_xml(&id.doc_name),
+            escape_xml(&drw.config.revision),
+            escape_xml(&drw.scale_label),
+            escape_xml(&id.combined_identity_sha256),
+            escape_xml(&id.brep_solid_sha256),
+            escape_xml(&id.model_revision_sha256),
+            escape_xml(&id.part_model_fingerprint),
+            escape_xml(&id.drawing_config_sha256),
+            escape_xml(&id.pmi_sha256),
+            escape_xml(&id.bom_sha256),
+            stale_banner_detail.is_some()
+        );
+    } else if !drw.model_fingerprint.is_empty() {
+        let _ = writeln!(
+            svg,
+            r##"<metadata data-revision="{}" data-scale="{}" data-units="mm" data-model-fingerprint="{}" data-content-fingerprint="{}" data-stale-draft="{}"/>"##,
+            escape_xml(&drw.config.revision),
+            escape_xml(&drw.scale_label),
+            escape_xml(&drw.model_fingerprint),
+            escape_xml(&drw.content_fingerprint),
+            stale_banner_detail.is_some()
+        );
+    }
     // Sheet outer & ISO inner border (20mm left binding margin, 10mm other margins)
     let _ = writeln!(
         svg,
@@ -5501,16 +6557,26 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
     );
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="2.7" fill="#374151">Zeichn.-Nr.: {}  |  Maßstab: {}  |  Masse: {:.1} g  |  {}  |  {}  |  {}</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#374151">Zeichn.-Nr.: {}  |  Rev.: {}  |  Maßstab: {} (mm)  |  Masse: {:.1} g  |  {}  |  {}  |  {}</text>"##,
         tb_x + 3.0,
-        tb_y + 26.2,
+        tb_y + 25.5,
         escape_xml(&drw.config.part_number),
+        escape_xml(&drw.config.revision),
         escape_xml(&drw.scale_label),
         drw.mass_grams,
         escape_xml(&drw.config.general_tolerance),
         escape_xml(&drw.config.surface_finish),
         escape_xml(&sheet_lbl)
     );
+    if let Some(id_line) = drawing_identity_metadata_line(drw) {
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="1.9" fill="#6b7280">{}</text>"##,
+            tb_x + 3.0,
+            tb_y + 29.0,
+            escape_xml(&id_line)
+        );
+    }
     if !tb_extras.is_empty() {
         let _ = writeln!(
             svg,
@@ -5658,6 +6724,39 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         }
     }
 
+    if let Some(detail) = stale_banner_detail {
+        let banner_w = (bw - 6.0).max(160.0);
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{:.1}" y="{:.1}" width="{banner_w:.1}" height="12.5" fill="#fee2e2" stroke="#b91c1c" stroke-width="0.9"/>"##,
+            bx + 3.0,
+            by + 9.5
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="4.0" font-weight="bold" fill="#991b1b" text-anchor="middle">{}</text>"##,
+            bx + 3.0 + banner_w * 0.5,
+            by + 15.2,
+            escape_xml(STALE_DRAFT_BANNER_TEXT)
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#7f1d1d" text-anchor="middle">{}</text>"##,
+            bx + 3.0 + banner_w * 0.5,
+            by + 20.0,
+            escape_xml(detail)
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="13.5" font-weight="bold" fill="#b91c1c" fill-opacity="0.18" text-anchor="middle" transform="rotate(-24 {:.1} {:.1})">{}</text>"##,
+            sw * 0.5,
+            sh * 0.55,
+            sw * 0.5,
+            sh * 0.55,
+            escape_xml(STALE_DRAFT_BANNER_TEXT)
+        );
+    }
+
     let _ = writeln!(svg, "</svg>");
     svg
 }
@@ -5673,7 +6772,7 @@ fn pdf_escape(s: &str) -> String {
             'Ö' => "Oe",
             'Ü' => "Ue",
             'ß' => "ss",
-            '–' => "-",
+            '–' | '—' => "-",
             'Ø' => "D",
             '±' => "\\261",
             '°' => "\\260",
@@ -5698,8 +6797,21 @@ pub const MAX_DRAWING_SHEETS: usize = 32;
 /// When `drw.config.sheets` specifies multiple sheets, emits a true multi-page PDF 1.4 with
 /// per-sheet ISO `MediaBox` dimensions and `"Blatt n / N"` title blocks.
 pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
+    export_drawing_pdf_with_stale_banner(drw, None)
+}
+
+fn export_drawing_pdf_with_stale_banner(
+    drw: &DrawingOutput,
+    stale_banner_detail: Option<&str>,
+) -> Vec<u8> {
     if drw.config.sheets.len() <= 1 {
-        return export_drawing_pdf_sheets(std::slice::from_ref(drw));
+        const MM_TO_PT: f64 = 72.0 / 25.4;
+        let pages = vec![(
+            drw.sheet_width_mm * MM_TO_PT,
+            drw.sheet_height_mm * MM_TO_PT,
+            build_drawing_pdf_page_stream(drw, stale_banner_detail),
+        )];
+        return assemble_multipage_pdf(&pages);
     }
     let sheet_count = drw.config.sheets.len().min(MAX_DRAWING_SHEETS);
     let mut pages: Vec<(f64, f64, String)> = Vec::with_capacity(sheet_count);
@@ -5708,7 +6820,7 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     pages.push((
         drw.sheet_width_mm * MM_TO_PT,
         drw.sheet_height_mm * MM_TO_PT,
-        build_drawing_pdf_page_stream(drw),
+        build_drawing_pdf_page_stream(drw, stale_banner_detail),
     ));
     // Continuation pages 2..N with per-sheet ISO MediaBox, border, title block & continuation tables
     for (idx, spec) in drw
@@ -5722,7 +6834,15 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         let (sw, sh) = spec.size.dims_mm_with_orientation(spec.orientation);
         let pw = sw * MM_TO_PT;
         let ph = sh * MM_TO_PT;
-        let stream = build_continuation_pdf_page_stream(drw, spec, idx + 1, sheet_count, sw, sh);
+        let stream = build_continuation_pdf_page_stream(
+            drw,
+            spec,
+            idx + 1,
+            sheet_count,
+            sw,
+            sh,
+            stale_banner_detail,
+        );
         pages.push((pw, ph, stream));
     }
     assemble_multipage_pdf(&pages)
@@ -5738,7 +6858,7 @@ pub fn export_drawing_pdf_sheets(sheets: &[DrawingOutput]) -> Vec<u8> {
             (
                 drw.sheet_width_mm * MM_TO_PT,
                 drw.sheet_height_mm * MM_TO_PT,
-                build_drawing_pdf_page_stream(drw),
+                build_drawing_pdf_page_stream(drw, None),
             )
         })
         .collect();
@@ -5803,6 +6923,7 @@ fn build_continuation_pdf_page_stream(
     total_sheets: usize,
     sw: f64,
     sh: f64,
+    stale_banner_detail: Option<&str>,
 ) -> String {
     const MM_TO_PT: f64 = 72.0 / 25.4;
     let ph = sh * MM_TO_PT;
@@ -5943,17 +7064,46 @@ fn build_continuation_pdf_page_stream(
         x_pdf(tb_x + 4.0),
         y_pdf(tb_y + 15.0),
         pdf_escape(&format!(
-            "Blatt {} / {} | {} | {}",
+            "Blatt {} / {} | {} | {} (mm)",
             spec.sheet_number.max(sheet_idx_1based as u32),
             total_sheets,
             spec.size.label_with_orientation(spec.orientation),
             scale_txt
         ))
     );
+    if let Some(detail) = stale_banner_detail {
+        let banner_w = (bw - 6.0).max(120.0);
+        let _ = writeln!(
+            content,
+            "0.99 0.89 0.89 rg {:.2} {:.2} {:.2} {:.2} re f 0.72 0.11 0.11 RG 1.8 w {:.2} {:.2} {:.2} {:.2} re S",
+            x_pdf(bx + 3.0),
+            y_pdf(by + 21.0),
+            banner_w * MM_TO_PT,
+            11.0 * MM_TO_PT,
+            x_pdf(bx + 3.0),
+            y_pdf(by + 21.0),
+            banner_w * MM_TO_PT,
+            11.0 * MM_TO_PT
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 10.5 Tf 0.60 0.10 0.10 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(bx + 6.0),
+            y_pdf(by + 15.0),
+            pdf_escape(STALE_DRAFT_BANNER_TEXT)
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 6.5 Tf 0.50 0.10 0.10 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(bx + 6.0),
+            y_pdf(by + 19.5),
+            pdf_escape(detail)
+        );
+    }
     content
 }
 
-fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
+fn build_drawing_pdf_page_stream(drw: &DrawingOutput, stale_banner_detail: Option<&str>) -> String {
     const MM_TO_PT: f64 = 72.0 / 25.4;
     let ph = drw.sheet_height_mm * MM_TO_PT;
 
@@ -6478,14 +7628,26 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
     );
     let _ = writeln!(
         content,
-        "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Massstab: {} | Masse: {:.1} g | {}) Tj ET",
+        "BT /F1 6.8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Rev: {} | Massstab: {} (mm) | Masse: {:.1} g | {} | {} | {}) Tj ET",
         x_pdf(tb_x + 3.0),
-        y_pdf(tb_y + 25.5),
+        y_pdf(tb_y + 24.5),
         pdf_escape(&drw.config.part_number),
+        pdf_escape(&drw.config.revision),
         pdf_escape(&drw.scale_label),
         drw.mass_grams,
+        pdf_escape(&drw.config.general_tolerance),
+        pdf_escape(&drw.config.surface_finish),
         pdf_escape(&pdf_sheet_lbl)
     );
+    if let Some(id_line) = drawing_identity_metadata_line(drw) {
+        let _ = writeln!(
+            content,
+            "BT /F1 5.5 Tf 0.38 0.42 0.48 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(tb_x + 3.0),
+            y_pdf(tb_y + 28.8),
+            pdf_escape(&id_line)
+        );
+    }
     if !tb_extras.is_empty() {
         let extra_line = format_title_block_extras(&tb_extras);
         let _ = writeln!(
@@ -6742,6 +7904,43 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
         }
     }
 
+    if let Some(detail) = stale_banner_detail {
+        let banner_w = (bw - 6.0).max(160.0);
+        let _ = writeln!(
+            content,
+            "0.99 0.89 0.89 rg {:.2} {:.2} {:.2} {:.2} re f 0.72 0.11 0.11 RG 1.8 w {:.2} {:.2} {:.2} {:.2} re S",
+            x_pdf(bx + 3.0),
+            y_pdf(by + 21.5),
+            banner_w * MM_TO_PT,
+            12.0 * MM_TO_PT,
+            x_pdf(bx + 3.0),
+            y_pdf(by + 21.5),
+            banner_w * MM_TO_PT,
+            12.0 * MM_TO_PT
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 11.0 Tf 0.60 0.10 0.10 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(bx + 6.0),
+            y_pdf(by + 15.0),
+            pdf_escape(STALE_DRAFT_BANNER_TEXT)
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 6.8 Tf 0.50 0.10 0.10 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(bx + 6.0),
+            y_pdf(by + 19.8),
+            pdf_escape(detail)
+        );
+        let cx_pt = x_pdf(drw.sheet_width_mm * 0.22);
+        let cy_pt = y_pdf(drw.sheet_height_mm * 0.62);
+        let _ = writeln!(
+            content,
+            "q 0.9135 0.4067 -0.4067 0.9135 {cx_pt:.2} {cy_pt:.2} cm BT /F1 20 Tf 0.85 0.14 0.14 rg 0 0 Td ({}) Tj ET Q",
+            pdf_escape(STALE_DRAFT_BANNER_TEXT)
+        );
+    }
+
     content
 }
 
@@ -6756,7 +7955,7 @@ fn dxf_sanitize(s: &str) -> String {
             'Ö' => out.push_str("Oe"),
             'Ü' => out.push_str("Ue"),
             'ß' => out.push_str("ss"),
-            '–' => out.push('-'),
+            '–' | '—' => out.push('-'),
             'Ø' => out.push_str("%%c"),
             '±' => out.push_str("%%p"),
             '°' => out.push_str("%%d"),
@@ -6771,6 +7970,13 @@ fn dxf_sanitize(s: &str) -> String {
 /// Generates a clean AutoCAD DXF (R12 ASCII) with VISIBLE, HIDDEN, CENTER, HATCH,
 /// DIMENSIONS, DATUMS, GDT, BOM, BALLOONS, and BORDER layers (using LINE, CIRCLE & TEXT entities).
 pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
+    export_drawing_dxf_with_stale_banner(drw, None)
+}
+
+fn export_drawing_dxf_with_stale_banner(
+    drw: &DrawingOutput,
+    stale_banner_detail: Option<&str>,
+) -> String {
     let mut dxf = String::with_capacity(48 * 1024);
     dxf.push_str("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
     // Valid R12 TABLES section defining standard ISO linetypes (CONTINUOUS, DASHED, CENTER) & layers
@@ -6966,11 +8172,12 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         "BORDER",
         7,
         tb_x + 3.0,
-        tb_y + 26.0,
-        2.4,
+        tb_y + 25.0,
+        2.3,
         &format!(
-            "Nr: {} | {} | {:.1} g | {} | {} | {}",
+            "Nr: {} | Rev: {} | {} (mm) | {:.1} g | {} | {} | {}",
             drw.config.part_number,
+            drw.config.revision,
             drw.scale_label,
             drw.mass_grams,
             drw.config.general_tolerance,
@@ -6978,6 +8185,17 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             dxf_sheet_lbl
         ),
     );
+    if let Some(id_line) = drawing_identity_metadata_line(drw) {
+        emit_text(
+            &mut dxf,
+            "BORDER",
+            8,
+            tb_x + 3.0,
+            tb_y + 28.8,
+            1.8,
+            &id_line,
+        );
+    }
     if !tb_extras.is_empty() {
         emit_line(
             &mut dxf,
@@ -7553,6 +8771,28 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
                 &row_txt,
             );
         }
+    }
+
+    if let Some(detail) = stale_banner_detail {
+        let banner_w = (bw - 6.0).max(160.0);
+        emit_rect(&mut dxf, "BORDER", 1, bx + 3.0, by + 9.5, banner_w, 12.0);
+        emit_text(
+            &mut dxf,
+            "BORDER",
+            1,
+            bx + 6.0,
+            by + 15.0,
+            3.8,
+            STALE_DRAFT_BANNER_TEXT,
+        );
+        emit_text(&mut dxf, "BORDER", 1, bx + 6.0, by + 19.8, 2.2, detail);
+        let clean_wm = dxf_sanitize(STALE_DRAFT_BANNER_TEXT);
+        let _ = write!(
+            dxf,
+            "0\nTEXT\n8\nBORDER\n62\n1\n10\n{:.3}\n20\n{:.3}\n30\n0.0\n40\n9.50\n50\n24.0\n1\n{clean_wm}\n",
+            drw.sheet_width_mm * 0.18,
+            sh - drw.sheet_height_mm * 0.62
+        );
     }
 
     dxf.push_str("0\nENDSEC\n0\nEOF\n");

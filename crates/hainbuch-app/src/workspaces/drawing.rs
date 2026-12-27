@@ -4,17 +4,41 @@
 //! - Interactive 1-click placement of ISO Datum tags (A, B, C...)
 //! - Editable Title Block + Auto-Update on 3D changes + SHA-256 chained manufacturing sign-off + SVG/PDF/DXF export
 
-use crate::ui::theme::{CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::drawing::{
-    compute_part_model_fingerprint, export_drawing_dxf, export_drawing_pdf, generate_drawing,
+    compute_drawing_state_identity, evaluate_drawing_freshness, generate_drawing_with_tnp,
     AssociativeDimTarget, AuxiliaryViewSpec, BrokenViewSpec, DatumTag, DetailViewSpec,
-    DrawingApprovalChecklist, DrawingDocument, DrawingOutput, DrawingSheetSpec, GdtCallout,
-    GdtSymbol, ManualDimension, ManualDimensionKind, OffsetSectionSpec, SheetOrientation,
-    SheetSize, WeldSymbolCallout, WeldSymbolKind,
+    DrawingApprovalChecklist, DrawingDocument, DrawingExportFormat, DrawingExportPolicy,
+    DrawingExportReceipt, DrawingFreshnessReport, DrawingOutput, DrawingSheetSpec,
+    DrawingStateIdentity, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
+    OffsetSectionSpec, SheetOrientation, SheetSize, WeldSymbolCallout, WeldSymbolKind,
+    STALE_DRAFT_BANNER_TEXT,
 };
+use hainbuch_core::tnp::TnpRegistry;
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DrawingUiAction {
+    #[default]
+    None,
+    TriggerAsyncHlr,
+    CancelAsyncWorker,
+    Export {
+        format: DrawingExportFormat,
+        policy: DrawingExportPolicy,
+        auto_regen_if_stale: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawingUiOutcome {
+    pub pmi_mutated: bool,
+    pub cfg_mutated: bool,
+    pub regenerated: bool,
+    pub action: DrawingUiAction,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawingSheetTool {
@@ -69,6 +93,12 @@ pub struct DrawingWorkspaceState {
     pub drw_date_iso: String,
     pub drw_note: String,
     pub drw_checklist: DrawingApprovalChecklist,
+
+    pub last_freshness: Option<DrawingFreshnessReport>,
+    pub last_live_identity: Option<DrawingStateIdentity>,
+    pub last_export_error: Option<String>,
+    pub last_export_receipt: Option<DrawingExportReceipt>,
+    pub last_discarded_stale_job_notice: Option<String>,
 }
 
 impl Default for DrawingWorkspaceState {
@@ -99,8 +129,59 @@ impl Default for DrawingWorkspaceState {
             drw_date_iso: "2026-12-15".into(),
             drw_note: "Erstfreigabe".into(),
             drw_checklist: DrawingApprovalChecklist::default(),
+            last_freshness: None,
+            last_live_identity: None,
+            last_export_error: None,
+            last_export_receipt: None,
+            last_discarded_stale_job_notice: None,
         }
     }
+}
+
+/// Synchronously regenerates `state.drawing_out` against the authoritative live `PartDocument`,
+/// `BrepSolid`, `RenderMesh`, `MassProperties`, `TnpRegistry`, and `state.drawing_cfg`, updating
+/// `last_mesh_revision`, `last_live_identity`, and `last_freshness` atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn regenerate_drawing_for_state(
+    state: &mut DrawingWorkspaceState,
+    doc: &PartDocument,
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mesh_revision: u64,
+    mass_props: &MassProperties,
+    mass_grams: f64,
+    tnp_registry: Option<&TnpRegistry>,
+) -> Result<DrawingFreshnessReport, String> {
+    let Some(s) = solid else {
+        return Err("Kein gueltiger 3D-Volumenkoerper fuer HLR-Ableitung vorhanden".into());
+    };
+    if state.drawing_cfg.title.trim().is_empty() {
+        state.drawing_cfg.title = doc.name.clone();
+    }
+    let out = generate_drawing_with_tnp(
+        doc,
+        s,
+        mesh,
+        mass_props,
+        mass_grams,
+        &state.drawing_cfg,
+        tnp_registry,
+    );
+    let live_id = compute_drawing_state_identity(
+        doc,
+        Some(s),
+        mesh,
+        mass_props,
+        mass_grams,
+        &state.drawing_cfg,
+    );
+    let freshness = evaluate_drawing_freshness(&out, &live_id);
+    state.drawing_out = Some(out);
+    state.last_mesh_revision = mesh_revision;
+    state.last_live_identity = Some(live_id);
+    state.last_freshness = Some(freshness.clone());
+    state.last_export_error = None;
+    Ok(freshness)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,25 +190,297 @@ pub fn ui_drawing(
     ui: &mut egui::Ui,
     doc: &PartDocument,
     solid: Option<&BrepSolid>,
+    geometry_stale: bool,
     mesh: &RenderMesh,
     mesh_revision: u64,
     mass_props: &MassProperties,
     mass_grams: f64,
+    tnp_registry: Option<&TnpRegistry>,
+    worker_busy: bool,
+    worker_label: Option<&str>,
     status_toast: &mut String,
-) -> bool {
-    let mut pmi_mutated = false;
+) -> DrawingUiOutcome {
+    let mut outcome = DrawingUiOutcome::default();
     if state.drawing_cfg.title.trim().is_empty() {
         state.drawing_cfg.title = doc.name.clone();
     }
-    let mut need_regen = state.drawing_out.is_none()
-        || (state.auto_update_3d && state.last_mesh_revision != mesh_revision);
+
+    // Step 1: Compute authoritative live identity & evaluate freshness BEFORE rendering toolbar
+    // or export buttons so `Auto-Update 3D == true` NEVER leaks a frame-order stale export!
+    let mut live_identity = compute_drawing_state_identity(
+        doc,
+        solid,
+        mesh,
+        mass_props,
+        mass_grams,
+        &state.drawing_cfg,
+    );
+    let mut freshness = state
+        .drawing_out
+        .as_ref()
+        .map(|drw| evaluate_drawing_freshness(drw, &live_identity));
+
+    let should_auto_regen_before_toolbar = solid.is_some()
+        && !geometry_stale
+        && (state.drawing_out.is_none()
+            || (state.auto_update_3d && freshness.as_ref().is_some_and(|f| !f.is_current)));
+    if should_auto_regen_before_toolbar {
+        if let Ok(rep) = regenerate_drawing_for_state(
+            state,
+            doc,
+            solid,
+            mesh,
+            mesh_revision,
+            mass_props,
+            mass_grams,
+            tnp_registry,
+        ) {
+            outcome.regenerated = true;
+            if let Some(id) = state.last_live_identity.clone() {
+                live_identity = id;
+            }
+            freshness = Some(rep);
+        }
+    } else {
+        state.last_live_identity = Some(live_identity.clone());
+        state.last_freshness = freshness.clone();
+    }
+
+    let mut manual_regen_requested = false;
+    let mut cfg_mutated = false;
 
     ui.heading(
         RichText::new("Interaktive Technische 2D-Zeichnung (ISO HLR + Schnitt A-A + GD&T)")
             .color(HAINBUCH_RED),
     );
 
-    // Row 1: Sheet, Orientation, Multi-Sheet, Views, Title block fields & Export
+    // Top control bar: Async HLR worker & live freshness status pill
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                solid.is_some() && !geometry_stale && !worker_busy,
+                egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren"),
+            )
+            .clicked()
+        {
+            outcome.action = DrawingUiAction::TriggerAsyncHlr;
+        }
+        if worker_busy {
+            ui.label(format!(
+                "Worker aktiv: {}...",
+                worker_label.unwrap_or("HLR")
+            ));
+            if ui.small_button("Abbrechen").clicked() {
+                outcome.action = DrawingUiAction::CancelAsyncWorker;
+            }
+        }
+        ui.separator();
+        if solid.is_none() || geometry_stale {
+            ui.colored_label(
+                HAINBUCH_RED,
+                RichText::new("KEIN GUELTIGER 3D-KOERPER — EXPORT GESPERRT").strong(),
+            );
+        } else if freshness.as_ref().is_some_and(|f| f.is_exportable_regular) {
+            ui.colored_label(
+                CAD_GREEN,
+                RichText::new(format!(
+                    "AKTUELL & ASSOZIATIV (ID: {})",
+                    live_identity.short_id()
+                ))
+                .strong(),
+            );
+        } else if state.drawing_out.is_some() {
+            ui.colored_label(
+                HAINBUCH_RED,
+                RichText::new("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT").strong(),
+            );
+        } else {
+            ui.colored_label(
+                CAD_MUTED,
+                RichText::new("Noch keine 2D-Zeichnung abgeleitet").small(),
+            );
+        }
+    });
+
+    // Unmistakable Stale Deferred-Preview Banner (kept visible when `auto_update_3d == false` or drift detected)
+    if let Some(ref rep) = freshness {
+        if !rep.is_exportable_regular && state.drawing_out.is_some() {
+            let causes_text = if rep.causes.is_empty() {
+                rep.summary_de.clone()
+            } else {
+                rep.causes
+                    .iter()
+                    .map(|c| c.label_de())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            let banner_frame = egui::Frame::NONE
+                .fill(Color32::from_rgb(254, 242, 242))
+                .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                .inner_margin(egui::Margin::symmetric(8, 6));
+            banner_frame.show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT")
+                            .strong()
+                            .color(HAINBUCH_RED),
+                    );
+                    ui.label(
+                        RichText::new(format!("Ursache(n): {causes_text}"))
+                            .small()
+                            .color(Color32::from_rgb(127, 29, 29)),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            solid.is_some() && !geometry_stale,
+                            egui::Button::new(
+                                RichText::new("Jetzt aktualisieren (HLR)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(CAD_BLUE),
+                        )
+                        .clicked()
+                    {
+                        manual_regen_requested = true;
+                        *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
+                    }
+                    ui.separator();
+                    ui.strong("Aktualisieren & Exportieren:");
+                    for fmt in [
+                        DrawingExportFormat::Svg,
+                        DrawingExportFormat::Pdf,
+                        DrawingExportFormat::Dxf,
+                    ] {
+                        if ui
+                            .add_enabled(
+                                solid.is_some() && !geometry_stale,
+                                egui::Button::new(format!("Aktualisieren & {}", fmt.label())),
+                            )
+                            .on_hover_text(
+                                "Synchron neu ableiten, Aktualitaet pruefen und atomar exportieren",
+                            )
+                            .clicked()
+                        {
+                            outcome.action = DrawingUiAction::Export {
+                                format: fmt,
+                                policy: DrawingExportPolicy::CurrentOnly,
+                                auto_regen_if_stale: true,
+                            };
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Veralteten Entwurf exportieren (Wasserzeichen):")
+                            .small()
+                            .color(CAD_AMBER),
+                    );
+                    for fmt in [
+                        DrawingExportFormat::Svg,
+                        DrawingExportFormat::Pdf,
+                        DrawingExportFormat::Dxf,
+                    ] {
+                        if ui
+                            .small_button(format!("Entwurf {}", fmt.label()))
+                            .on_hover_text(
+                                "Bewusster Sonderexport des veralteten Entwurfs mit unuebersehbarem Wasserzeichen",
+                            )
+                            .clicked()
+                        {
+                            outcome.action = DrawingUiAction::Export {
+                                format: fmt,
+                                policy: DrawingExportPolicy::ExplicitStaleDraft,
+                                auto_regen_if_stale: false,
+                            };
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    // Inline discarded stale async HLR job notice
+    if let Some(notice) = state.last_discarded_stale_job_notice.clone() {
+        let mut dismiss_notice = false;
+        let notice_frame = egui::Frame::NONE
+            .fill(Color32::from_rgb(255, 248, 225))
+            .stroke(Stroke::new(1.0_f32, CAD_AMBER))
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        notice_frame.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("HLR-Schutz: {notice}"))
+                        .small()
+                        .strong()
+                        .color(CAD_AMBER),
+                );
+                if ui.small_button("OK").clicked() {
+                    dismiss_notice = true;
+                }
+            });
+        });
+        if dismiss_notice {
+            state.last_discarded_stale_job_notice = None;
+        }
+    }
+
+    // Inline export error banner (surfaces real I/O or freshness-block errors, never silently ignored)
+    if let Some(err) = state.last_export_error.clone() {
+        let mut dismiss_err = false;
+        let err_frame = egui::Frame::NONE
+            .fill(Color32::from_rgb(254, 236, 236))
+            .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        err_frame.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Export-Fehler: {err}"))
+                        .small()
+                        .strong()
+                        .color(HAINBUCH_RED),
+                );
+                if ui.small_button("Schliessen").clicked() {
+                    dismiss_err = true;
+                }
+            });
+        });
+        if dismiss_err {
+            state.last_export_error = None;
+        }
+    }
+
+    if let Some(ref rec) = state.last_export_receipt {
+        let short_sha = &rec.sha256[..rec.sha256.len().min(12)];
+        let (lbl, col) = if rec.is_stale_draft {
+            (
+                format!(
+                    "Letzter Export (VERALTETER ENTWURF / WASSERZEICHEN): {} ({} Bytes, SHA256:{}) -> {}",
+                    rec.format.label(),
+                    rec.bytes_written,
+                    short_sha,
+                    rec.path.display()
+                ),
+                CAD_AMBER,
+            )
+        } else {
+            (
+                format!(
+                    "Letzter Export (atomar, aktuell): {} ({} Bytes, SHA256:{}) -> {}",
+                    rec.format.label(),
+                    rec.bytes_written,
+                    short_sha,
+                    rec.path.display()
+                ),
+                CAD_GREEN,
+            )
+        };
+        ui.label(RichText::new(lbl).small().color(col));
+    }
+
+    // Row 1: Sheet, Orientation, Multi-Sheet, Views, Title block fields & Atomic Export
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("drw_sheet_cb_v3")
             .selected_text(
@@ -149,7 +502,7 @@ pub fn ui_drawing(
                         if let Some(first) = state.drawing_cfg.sheets.first_mut() {
                             first.size = sz;
                         }
-                        need_regen = true;
+                        cfg_mutated = true;
                     }
                 }
             });
@@ -167,7 +520,7 @@ pub fn ui_drawing(
             if let Some(first) = state.drawing_cfg.sheets.first_mut() {
                 first.orientation = state.drawing_cfg.orientation;
             }
-            need_regen = true;
+            cfg_mutated = true;
         }
         // Multi-Sheet controls (Blatt 1..N switcher, + Blatt, - Blatt & sheet count indicator)
         ui.label(
@@ -197,7 +550,7 @@ pub fn ui_drawing(
                     .clicked()
                     && switch_active_drawing_sheet(&mut state.drawing_cfg, sno)
                 {
-                    need_regen = true;
+                    cfg_mutated = true;
                     *status_toast = format!("Aktives Zeichnungsblatt: Blatt {sno}");
                 }
             }
@@ -231,7 +584,7 @@ pub fn ui_drawing(
                 orientation: state.drawing_cfg.orientation,
                 scale: 1.0,
             });
-            need_regen = true;
+            cfg_mutated = true;
             *status_toast = format!(
                 "Zeichnungsblatt #{next_no} hinzugefuegt (Gesamt: {} Blaetter)",
                 state.drawing_cfg.sheet_count()
@@ -263,84 +616,96 @@ pub fn ui_drawing(
                 state.drawing_cfg.sheet_size = first.size;
                 state.drawing_cfg.orientation = first.orientation;
             }
-            need_regen = true;
+            cfg_mutated = true;
         }
-        need_regen |= ui
+        cfg_mutated |= ui
             .checkbox(&mut state.drawing_cfg.show_hidden_lines, "Verdeckte")
             .changed();
-        need_regen |= ui
+        cfg_mutated |= ui
             .checkbox(&mut state.drawing_cfg.include_section_view, "Schnitt A-A")
             .changed();
-        need_regen |= ui
+        cfg_mutated |= ui
             .checkbox(
                 &mut state.drawing_cfg.show_hole_table,
                 "Bohrungstabelle anzeigen",
             )
             .changed();
-        need_regen |= ui
+        cfg_mutated |= ui
             .checkbox(&mut state.drawing_cfg.exploded, "Explosionsansicht")
             .changed();
-        ui.checkbox(&mut state.auto_update_3d, "Auto-Update 3D");
+        if ui
+            .checkbox(&mut state.auto_update_3d, "Auto-Update 3D")
+            .on_hover_text(
+                "Automatische 2D-Aktualisierung bei 3D-Aenderungen (aus = verzoegerter Entwurf mit Veraltet-Schutz)",
+            )
+            .changed()
+            && state.auto_update_3d
+            && freshness.as_ref().is_some_and(|f| !f.is_current)
+        {
+            manual_regen_requested = true;
+        }
         ui.label("Titel:");
-        need_regen |= ui
+        cfg_mutated |= ui
             .add(egui::TextEdit::singleline(&mut state.drawing_cfg.title).desired_width(96.0))
             .changed();
         ui.label("Zeichn.-Nr.:");
-        need_regen |= ui
+        cfg_mutated |= ui
             .add(egui::TextEdit::singleline(&mut state.drawing_cfg.part_number).desired_width(82.0))
             .changed();
         ui.label("Rauheit:");
-        need_regen |= ui
+        cfg_mutated |= ui
             .add(
                 egui::TextEdit::singleline(&mut state.drawing_cfg.surface_finish)
                     .desired_width(52.0),
             )
             .changed();
         ui.label("Tol.:");
-        need_regen |= ui
+        cfg_mutated |= ui
             .add(
                 egui::TextEdit::singleline(&mut state.drawing_cfg.general_tolerance)
                     .desired_width(82.0),
             )
             .changed();
         ui.label("Rev:");
-        need_regen |= ui
+        cfg_mutated |= ui
             .add(egui::TextEdit::singleline(&mut state.drawing_cfg.revision).desired_width(30.0))
             .changed();
 
-        if ui.button("Ableiten (HLR)").clicked() {
-            need_regen = true;
+        if ui
+            .add_enabled(
+                solid.is_some() && !geometry_stale,
+                egui::Button::new("Ableiten (HLR)"),
+            )
+            .clicked()
+        {
+            manual_regen_requested = true;
             *status_toast = "2D-Zeichnung ueber OpenCASCADE HLR aktualisiert".into();
         }
-        if let Some(ref drw) = state.drawing_out {
-            if ui.button("SVG").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.svg", doc.name))
-                    .add_filter("SVG", &["svg"])
-                    .save_file()
-                {
-                    let _ = std::fs::write(&p, &drw.svg);
-                    *status_toast = format!("SVG exportiert: {}", p.display());
-                }
-            }
-            if ui.button("PDF").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.pdf", doc.name))
-                    .add_filter("PDF", &["pdf"])
-                    .save_file()
-                {
-                    let _ = std::fs::write(&p, export_drawing_pdf(drw));
-                    *status_toast = format!("PDF exportiert: {}", p.display());
-                }
-            }
-            if ui.button("DXF").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.dxf", doc.name))
-                    .add_filter("DXF", &["dxf"])
-                    .save_file()
-                {
-                    let _ = std::fs::write(&p, export_drawing_dxf(drw));
-                    *status_toast = format!("DXF exportiert: {}", p.display());
+        if state.drawing_out.is_some() {
+            let regular_export_ready = solid.is_some()
+                && !geometry_stale
+                && !cfg_mutated
+                && freshness.as_ref().is_some_and(|f| f.is_exportable_regular);
+            for fmt in [
+                DrawingExportFormat::Svg,
+                DrawingExportFormat::Pdf,
+                DrawingExportFormat::Dxf,
+            ] {
+                let btn = ui
+                    .add_enabled(regular_export_ready, egui::Button::new(fmt.label()))
+                    .on_hover_text(format!(
+                        "Aktuelle 2D-Zeichnung atomar als {} exportieren",
+                        fmt.label()
+                    ))
+                    .on_disabled_hover_text(
+                        "Regulaerer Export blockiert: Zeichnung ist VERALTET / STALE — bitte zuerst 'Jetzt aktualisieren (HLR)' oder 'Aktualisieren & Exportieren' nutzen",
+                    );
+                if btn.clicked() {
+                    outcome.action = DrawingUiAction::Export {
+                        format: fmt,
+                        policy: DrawingExportPolicy::CurrentOnly,
+                        auto_regen_if_stale: false,
+                    };
                 }
             }
         }
@@ -385,20 +750,20 @@ pub fn ui_drawing(
             && ui.small_button("Letztes Mass entf.").clicked()
         {
             state.drawing_cfg.manual_dimensions.pop();
-            need_regen = true;
+            cfg_mutated = true;
         }
         if !state.drawing_cfg.datum_tags.is_empty()
             && ui.small_button("Letzten Bezug entf.").clicked()
         {
             state.drawing_cfg.datum_tags.pop();
-            pmi_mutated = true;
-            need_regen = true;
+            outcome.pmi_mutated = true;
+            cfg_mutated = true;
         }
         if !state.drawing_cfg.view_offsets_mm.is_empty()
             && ui.small_button("Ansichten zentrieren").clicked()
         {
             state.drawing_cfg.view_offsets_mm.clear();
-            need_regen = true;
+            cfg_mutated = true;
         }
         ui.separator();
         ui.label("Zoom:");
@@ -422,12 +787,12 @@ pub fn ui_drawing(
                 radius_mm: 20.0,
                 zoom_scale: 2.0,
             });
-            need_regen = true;
+            cfg_mutated = true;
             *status_toast = format!("Detailansicht {next_detail_char} (M 2:1) hinzugefuegt");
         }
         if !state.drawing_cfg.detail_views.is_empty() && ui.small_button("- Detail").clicked() {
             state.drawing_cfg.detail_views.pop();
-            need_regen = true;
+            cfg_mutated = true;
         }
         let next_aux_char = (b'B' + (state.drawing_cfg.auxiliary_views.len() as u8 % 25)) as char;
         if ui
@@ -441,14 +806,14 @@ pub fn ui_drawing(
                 label: next_aux_char.to_string(),
                 direction: [1.0, 0.6, 1.0],
             });
-            need_regen = true;
+            cfg_mutated = true;
             *status_toast = format!("Hilfsansicht {next_aux_char} (HLR) hinzugefuegt");
         }
         if !state.drawing_cfg.auxiliary_views.is_empty()
             && ui.small_button("- Hilfsansicht").clicked()
         {
             state.drawing_cfg.auxiliary_views.pop();
-            need_regen = true;
+            cfg_mutated = true;
         }
         if !state.drawing_cfg.detail_views.is_empty()
             || !state.drawing_cfg.auxiliary_views.is_empty()
@@ -505,15 +870,15 @@ pub fn ui_drawing(
                 note: state.new_gdt_note.clone(),
                 ..Default::default()
             });
-            pmi_mutated = true;
-            need_regen = true;
+            outcome.pmi_mutated = true;
+            cfg_mutated = true;
         }
         if !state.drawing_cfg.gdt_callouts.is_empty()
             && ui.small_button("Letztes GD&T entf.").clicked()
         {
             state.drawing_cfg.gdt_callouts.pop();
-            pmi_mutated = true;
-            need_regen = true;
+            outcome.pmi_mutated = true;
+            cfg_mutated = true;
         }
         ui.label(
             RichText::new(format!(
@@ -574,11 +939,11 @@ pub fn ui_drawing(
                 ref_x_mm: 112.0 + idx * 14.0,
                 ref_y_mm: 66.0,
             });
-            need_regen = true;
+            cfg_mutated = true;
         }
         if !state.drawing_cfg.weld_symbols.is_empty() && ui.small_button("- Naht").clicked() {
             state.drawing_cfg.weld_symbols.pop();
-            need_regen = true;
+            cfg_mutated = true;
         }
         ui.separator();
         ui.strong("3D-Assoziativ:");
@@ -610,12 +975,14 @@ pub fn ui_drawing(
                     }),
                     orphaned: false,
                 });
-                need_regen = true;
+                cfg_mutated = true;
             }
         }
         let orphan_cnt = state
-            .drawing_cfg
-            .manual_dimensions
+            .drawing_out
+            .as_ref()
+            .map(|d| &d.config.manual_dimensions)
+            .unwrap_or(&state.drawing_cfg.manual_dimensions)
             .iter()
             .filter(|d| d.orphaned)
             .count();
@@ -637,7 +1004,7 @@ pub fn ui_drawing(
                     axis: "Z".into(),
                 });
             }
-            need_regen = true;
+            cfg_mutated = true;
         }
         let has_broken = !state.drawing_cfg.broken_views.is_empty();
         if ui.selectable_label(has_broken, "Bruchansicht").clicked() {
@@ -654,15 +1021,24 @@ pub fn ui_drawing(
                     visual_gap_mm: 6.0,
                 });
             }
-            need_regen = true;
+            cfg_mutated = true;
         }
     });
 
-    // Row 4: Controlled Auditable SHA-256 Manufacturing Approval Workflow
-    let current_model_fp = compute_part_model_fingerprint(doc, solid, mass_props, mesh);
+    // Row 4: Controlled Auditable SHA-256 Manufacturing Approval Workflow (bound to live DrawingStateIdentity)
+    if cfg_mutated {
+        live_identity = compute_drawing_state_identity(
+            doc,
+            solid,
+            mesh,
+            mass_props,
+            mass_grams,
+            &state.drawing_cfg,
+        );
+    }
     let invalid_reason = state
         .drawing_cfg
-        .approval_invalidation_reason(&current_model_fp);
+        .approval_invalidation_reason_for_identity(&live_identity);
     let is_valid_now = invalid_reason.is_none();
     ui.horizontal_wrapped(|ui| {
         ui.strong("Freigabe:");
@@ -680,17 +1056,34 @@ pub fn ui_drawing(
                 .desired_width(78.0),
         );
         if !is_valid_now {
-            if ui.small_button("Fertigungsfreigabe erteilen").clicked() {
-                state.drawing_cfg.title = doc.name.clone();
-                match state.drawing_cfg.approve_for_manufacturing(
+            if ui
+                .add_enabled(
+                    solid.is_some() && !geometry_stale,
+                    egui::Button::new("Fertigungsfreigabe erteilen").small(),
+                )
+                .clicked()
+            {
+                if state.drawing_cfg.title.trim().is_empty() {
+                    state.drawing_cfg.title = doc.name.clone();
+                }
+                let approval_live_id = compute_drawing_state_identity(
+                    doc,
+                    solid,
+                    mesh,
+                    mass_props,
+                    mass_grams,
+                    &state.drawing_cfg,
+                );
+                match state.drawing_cfg.approve_for_manufacturing_with_identity(
                     &state.drw_approver,
                     &state.drw_date_iso,
                     &state.drw_note,
                     state.drw_checklist.clone(),
-                    &current_model_fp,
+                    &approval_live_id,
                 ) {
                     Ok(()) => {
-                        need_regen = true;
+                        cfg_mutated = true;
+                        manual_regen_requested = true;
                         *status_toast = format!(
                             "Fertigungsfreigabe Rev. {} (SHA-256 gebunden) erteilt",
                             state.drawing_cfg.revision
@@ -710,36 +1103,59 @@ pub fn ui_drawing(
             ui.colored_label(
                 CAD_GREEN,
                 format!(
-                    "FREIGEGEBEN (Rev. {}, SHA:{})",
+                    "FREIGEGEBEN (Rev. {}, ID:{})",
                     state.drawing_cfg.revision,
-                    &current_model_fp[..8.min(current_model_fp.len())]
+                    live_identity.short_id()
                 ),
             );
             if ui.small_button("Widerrufen").clicked() {
                 state.drawing_cfg.revoke_approval();
-                need_regen = true;
+                cfg_mutated = true;
+                manual_regen_requested = true;
                 *status_toast = "Freigabe widerrufen (zurueck auf ENTWURF)".into();
             }
         }
     });
     ui.separator();
 
-    if need_regen {
-        if let Some(s) = solid {
-            if state.drawing_cfg.title.trim().is_empty() {
-                state.drawing_cfg.title = doc.name.clone();
+    // Post-widget synchronous regeneration (manual trigger OR auto_update_3d config edit)
+    if (manual_regen_requested || (cfg_mutated && state.auto_update_3d))
+        && solid.is_some()
+        && !geometry_stale
+    {
+        if let Ok(rep) = regenerate_drawing_for_state(
+            state,
+            doc,
+            solid,
+            mesh,
+            mesh_revision,
+            mass_props,
+            mass_grams,
+            tnp_registry,
+        ) {
+            outcome.regenerated = true;
+            if let Some(id) = state.last_live_identity.clone() {
+                live_identity = id;
             }
-            state.drawing_out = Some(generate_drawing(
-                doc,
-                s,
-                mesh,
-                mass_props,
-                mass_grams,
-                &state.drawing_cfg,
-            ));
-            state.last_mesh_revision = mesh_revision;
+            freshness = Some(rep);
         }
+    } else if cfg_mutated {
+        live_identity = compute_drawing_state_identity(
+            doc,
+            solid,
+            mesh,
+            mass_props,
+            mass_grams,
+            &state.drawing_cfg,
+        );
+        freshness = state
+            .drawing_out
+            .as_ref()
+            .map(|drw| evaluate_drawing_freshness(drw, &live_identity));
+        state.last_live_identity = Some(live_identity.clone());
+        state.last_freshness = freshness.clone();
     }
+    let is_valid_now = state.drawing_cfg.is_approved_for_identity(&live_identity);
 
     // Optional extracted Hole Table panel when `show_hole_table` is enabled
     if state.drawing_cfg.show_hole_table {
@@ -875,7 +1291,7 @@ pub fn ui_drawing(
                     if resp.drag_stopped_by(egui::PointerButton::Primary) {
                         if let Some(prev_tgt) = state.drag_target.take() {
                             if matches!(prev_tgt, SheetDragTarget::Datum(_)) {
-                                pmi_mutated = true;
+                                outcome.pmi_mutated = true;
                             }
                             state.dragging_view = None;
                             sheet_changed = true;
@@ -966,7 +1382,7 @@ pub fn ui_drawing(
                                     y_mm: m[1],
                                     ..Default::default()
                                 });
-                                pmi_mutated = true;
+                                outcome.pmi_mutated = true;
                                 sheet_changed = true;
                             }
                         }
@@ -1450,8 +1866,25 @@ pub fn ui_drawing(
                 }
             }
 
-            // Draft Watermark Badge
-            if !drw.approval_valid {
+            // Stale / Draft Watermark Badge on 2D Sheet Canvas
+            let sheet_is_stale = freshness.as_ref().is_some_and(|f| !f.is_exportable_regular);
+            if sheet_is_stale {
+                let badge = Rect::from_min_max(mm_to_px(21.0, 10.5), mm_to_px(178.0, 19.0));
+                painter.rect_filled(badge, 2.0_f32, Color32::from_rgb(254, 226, 226));
+                painter.rect_stroke(
+                    badge,
+                    2.0_f32,
+                    Stroke::new(1.5_f32, HAINBUCH_RED),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    STALE_DRAFT_BANNER_TEXT,
+                    FontId::proportional(9.5),
+                    HAINBUCH_RED,
+                );
+            } else if !drw.approval_valid || !is_valid_now {
                 let badge = Rect::from_min_max(mm_to_px(21.0, 10.5), mm_to_px(148.0, 18.0));
                 painter.rect_filled(badge, 2.0_f32, Color32::from_rgb(254, 242, 242));
                 painter.rect_stroke(
@@ -1485,9 +1918,10 @@ pub fn ui_drawing(
                 tb.min + Vec2::new(6.0, 6.0),
                 egui::Align2::LEFT_TOP,
                 format!(
-                    "HAINBUCH | {} | {} | M {} | {} | {}",
+                    "HAINBUCH | {} | {} | Rev. {} | M {} | {} | {}",
                     drw.config.title,
                     drw.config.part_number,
+                    drw.config.revision,
                     drw.scale_label,
                     drw.config.general_tolerance,
                     drw.config.surface_finish
@@ -1499,21 +1933,41 @@ pub fn ui_drawing(
     }
 
     if sheet_changed {
-        if let Some(s) = solid {
-            if state.drawing_cfg.title.trim().is_empty() {
-                state.drawing_cfg.title = doc.name.clone();
-            }
-            state.drawing_out = Some(generate_drawing(
+        cfg_mutated = true;
+        let sheet_is_stale = freshness.as_ref().is_some_and(|f| !f.is_current);
+        if (state.auto_update_3d || !sheet_is_stale) && solid.is_some() && !geometry_stale {
+            if regenerate_drawing_for_state(
+                state,
                 doc,
-                s,
+                solid,
+                mesh,
+                mesh_revision,
+                mass_props,
+                mass_grams,
+                tnp_registry,
+            )
+            .is_ok()
+            {
+                outcome.regenerated = true;
+            }
+        } else {
+            let updated_id = compute_drawing_state_identity(
+                doc,
+                solid,
                 mesh,
                 mass_props,
                 mass_grams,
                 &state.drawing_cfg,
-            ));
+            );
+            state.last_freshness = state
+                .drawing_out
+                .as_ref()
+                .map(|drw| evaluate_drawing_freshness(drw, &updated_id));
+            state.last_live_identity = Some(updated_id);
         }
     }
-    pmi_mutated
+    outcome.cfg_mutated = cfg_mutated;
+    outcome
 }
 
 #[derive(Debug, Clone)]
@@ -1939,6 +2393,7 @@ pub fn snap_sheet_to_hlr_or_centerline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hainbuch_core::drawing::generate_drawing;
     use hainbuch_core::PartDocument;
 
     #[test]

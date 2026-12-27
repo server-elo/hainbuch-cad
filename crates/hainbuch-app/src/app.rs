@@ -38,6 +38,7 @@ use crate::viewport::{
 };
 use crate::workspaces::assembly::AssemblyUiAction;
 use crate::workspaces::calculix_lab::CalculixLabAction;
+use crate::workspaces::drawing::{regenerate_drawing_for_state, DrawingUiAction};
 use crate::workspaces::fem::{FemAction, FemWorkspaceIdentity};
 use crate::workspaces::metrology::MetrologyAction;
 use crate::workspaces::openfoam_lab::OpenFoamLabAction;
@@ -103,6 +104,9 @@ pub struct HainbuchCadApp {
     in_flight_fem_job: Option<InFlightFemJob>,
     cached_fem_binding: Option<CachedFemBinding>,
     last_fem_sync_watermark: (u64, hainbuch_core::MaterialKind, bool),
+    drawing_job_generation: u64,
+    in_flight_drawing_job: Option<InFlightDrawingJob>,
+    last_drawing_identity_sha256: Option<String>,
     live_sync: LiveSyncBridge,
     last_published_mesh_rev: u64,
     last_published_asm_rev: u64,
@@ -137,6 +141,12 @@ struct InFlightFemJob {
     generation: u64,
     identity: FemWorkspaceIdentity,
     cfg: hainbuch_core::fem::FemConfig,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightDrawingJob {
+    generation: u64,
+    identity: hainbuch_core::drawing::DrawingStateIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +431,9 @@ impl HainbuchCadApp {
                 hainbuch_core::MaterialKind::AlloySteel42CrMo4,
                 false,
             ),
+            drawing_job_generation: 0,
+            in_flight_drawing_job: None,
+            last_drawing_identity_sha256: None,
             live_sync,
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -526,6 +539,9 @@ impl HainbuchCadApp {
                 hainbuch_core::MaterialKind::AlloySteel42CrMo4,
                 false,
             ),
+            drawing_job_generation: 0,
+            in_flight_drawing_job: None,
+            last_drawing_identity_sha256: None,
             live_sync: LiveSyncBridge::noop_for_test(),
             last_published_mesh_rev,
             last_published_asm_rev,
@@ -615,6 +631,9 @@ impl HainbuchCadApp {
         self.fem_job_generation = self.fem_job_generation.wrapping_add(1).max(1);
         self.in_flight_fem_job = None;
         self.cached_fem_binding = None;
+        self.drawing_job_generation = self.drawing_job_generation.wrapping_add(1).max(1);
+        self.in_flight_drawing_job = None;
+        self.last_drawing_identity_sha256 = None;
         self.worker.cancel_current();
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
@@ -629,6 +648,11 @@ impl HainbuchCadApp {
         self.workspaces.cam.clear_results();
         self.workspaces.cam.cam_cfg.fixtures.clear();
         self.workspaces.drawing.drawing_out = None;
+        self.workspaces.drawing.last_freshness = None;
+        self.workspaces.drawing.last_live_identity = None;
+        self.workspaces.drawing.last_export_error = None;
+        self.workspaces.drawing.last_export_receipt = None;
+        self.workspaces.drawing.last_discarded_stale_job_notice = None;
         self.workspaces.sketch = crate::commands::SketchEditorState::default();
         self.tree_state = FeatureManagerState::default();
         self.dimxpert = DimXpertState::default();
@@ -658,12 +682,14 @@ impl HainbuchCadApp {
         self.last_published_asm_rev = self.workspaces.assembly.revision;
         self.dimxpert = DimXpertState::default();
         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+        self.sync_drawing_freshness();
     }
 
     pub(crate) fn sync_pmi_from_part_to_drawing(&mut self) {
         self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
         self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
-        self.workspaces.drawing.drawing_out = None;
+        self.bump_drawing_job_generation_and_cancel_if_active();
+        self.sync_drawing_freshness();
         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
     }
 
@@ -885,6 +911,7 @@ impl HainbuchCadApp {
             &self.ctrl.tnp_registry,
             self.ctrl.mesh_revision,
         );
+        self.sync_drawing_freshness();
 
         let has_graph = self.workspaces.optimize.evidence_graph.is_some();
         if !has_graph {
@@ -1060,6 +1087,421 @@ impl HainbuchCadApp {
             "3D-FEM-Analyse mit Fehler/Warnung beendet".into()
         };
         ok
+    }
+
+    fn effective_drawing_cfg_for_identity(&self) -> hainbuch_core::drawing::DrawingDocument {
+        let mut cfg = self.workspaces.drawing.drawing_cfg.clone();
+        if cfg.title.trim().is_empty() {
+            cfg.title = self.ctrl.doc.name.clone();
+        }
+        cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        cfg
+    }
+
+    /// Computes the authoritative live composite [`DrawingStateIdentity`] for the active Desktop
+    /// part document, B-Rep solid, mesh, mass properties, PMI, BOM, and drawing configuration.
+    /// Returns `None` when no valid current 3D solid is available.
+    pub(crate) fn live_drawing_identity(
+        &self,
+    ) -> Option<hainbuch_core::drawing::DrawingStateIdentity> {
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+            return None;
+        }
+        let cfg = self.effective_drawing_cfg_for_identity();
+        Some(hainbuch_core::drawing::compute_drawing_state_identity(
+            &self.ctrl.doc,
+            self.ctrl.solid.as_ref(),
+            &self.ctrl.mesh,
+            &self.ctrl.mass_props,
+            self.ctrl.mass_grams,
+            &cfg,
+        ))
+    }
+
+    fn bump_drawing_job_generation_and_cancel_if_active(&mut self) {
+        self.drawing_job_generation = self.drawing_job_generation.wrapping_add(1).max(1);
+        if self.in_flight_drawing_job.take().is_some() {
+            self.worker.cancel_current();
+        }
+    }
+
+    /// Re-evaluates cached 2D drawing freshness against the live composite `DrawingStateIdentity`
+    /// WITHOUT wiping `drawing_out` (preserving deferred stale preview when `auto_update_3d == false`),
+    /// and bumps `drawing_job_generation` + cancels any superseded in-flight async HLR job whenever
+    /// any identity component (geometry, B-Rep, material, title/rev/sheet/config, PMI, BOM, approval) drifts.
+    pub(crate) fn sync_drawing_freshness(&mut self) {
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let live_id = self.live_drawing_identity();
+        let live_sha = live_id
+            .as_ref()
+            .map(|id| id.combined_identity_sha256.clone());
+        let drifted_from_watermark = live_sha != self.last_drawing_identity_sha256;
+        let drifted_from_in_flight = self
+            .in_flight_drawing_job
+            .as_ref()
+            .is_some_and(|job| live_id.as_ref() != Some(&job.identity));
+        if drifted_from_watermark || drifted_from_in_flight {
+            self.last_drawing_identity_sha256 = live_sha;
+            self.bump_drawing_job_generation_and_cancel_if_active();
+        }
+        self.workspaces.drawing.last_live_identity = live_id.clone();
+        self.workspaces.drawing.last_freshness =
+            match (&self.workspaces.drawing.drawing_out, &live_id) {
+                (Some(drw), Some(id)) => {
+                    Some(hainbuch_core::drawing::evaluate_drawing_freshness(drw, id))
+                }
+                _ => None,
+            };
+    }
+
+    /// Submits a background OCCT HLR drawing generation job stamped with a monotonic
+    /// `drawing_job_generation` token and the exact captured composite `DrawingStateIdentity`.
+    pub(crate) fn submit_async_drawing_hlr(&mut self) -> Result<u64, String> {
+        if self.ctrl.solid.is_none() || self.ctrl.geometry_stale {
+            let msg = "Kein gueltiger aktueller 3D-Koerper fuer Async-HLR vorhanden".to_string();
+            self.status_toast = format!("Async-HLR Fehler: {msg}");
+            return Err(msg);
+        }
+        if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
+            self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
+        }
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let Some(captured_id) = self.live_drawing_identity() else {
+            let msg = "Live-Zeichnungsidentitaet konnte nicht berechnet werden".to_string();
+            self.status_toast = format!("Async-HLR Fehler: {msg}");
+            return Err(msg);
+        };
+        let Some(ref solid) = self.ctrl.solid else {
+            let msg = "Kein gueltiger 3D-Koerper fuer Async-HLR vorhanden".to_string();
+            self.status_toast = format!("Async-HLR Fehler: {msg}");
+            return Err(msg);
+        };
+        let next_gen = self.drawing_job_generation.wrapping_add(1).max(1);
+        let cfg = self.workspaces.drawing.drawing_cfg.clone();
+        match self.worker.submit_drawing_generation(
+            self.ctrl.doc.clone(),
+            self.ctrl.mesh_revision,
+            next_gen,
+            captured_id.clone(),
+            solid,
+            std::sync::Arc::clone(&self.ctrl.mesh),
+            self.ctrl.mass_props,
+            self.ctrl.mass_grams,
+            cfg,
+            Some(self.ctrl.tnp_registry.clone()),
+        ) {
+            Ok(()) => {
+                self.drawing_job_generation = next_gen;
+                self.last_drawing_identity_sha256 =
+                    Some(captured_id.combined_identity_sha256.clone());
+                self.in_flight_drawing_job = Some(InFlightDrawingJob {
+                    generation: next_gen,
+                    identity: captured_id,
+                });
+                self.status_toast =
+                    format!("2D-Zeichnung (OCCT HLR, Gen #{next_gen}) im Hintergrund gestartet...");
+                Ok(next_gen)
+            }
+            Err(e) => {
+                self.status_toast = format!("Async-HLR Fehler: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    /// Fail-closed delivery gate for completed async HLR drawing jobs.
+    /// Accepts and installs `output` ONLY when:
+    /// 1. `job_generation == self.drawing_job_generation`,
+    /// 2. `doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision`,
+    /// 3. `captured_identity == live_drawing_identity`, AND
+    /// 4. `evaluate_drawing_freshness(&output, &live_id).is_current`.
+    ///
+    /// Late or superseded results are rejected with an explicit notice and NEVER overwrite newer state.
+    pub(crate) fn deliver_drawing_generation_result(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        job_generation: u64,
+        captured_identity: hainbuch_core::drawing::DrawingStateIdentity,
+        output: hainbuch_core::drawing::DrawingOutput,
+    ) -> bool {
+        if self
+            .in_flight_drawing_job
+            .as_ref()
+            .is_some_and(|job| job.generation == job_generation)
+        {
+            self.in_flight_drawing_job = None;
+        }
+        if job_generation != self.drawing_job_generation {
+            let notice = format!(
+                "Veraltetes HLR-Zeichnungsergebnis (Job-Gen #{job_generation} != #{}) verworfen (ueberholt).",
+                self.drawing_job_generation
+            );
+            self.workspaces.drawing.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        if doc_name != self.ctrl.doc.name || mesh_revision != self.ctrl.mesh_revision {
+            let notice = format!(
+                "Veraltetes HLR-Zeichnungsergebnis ('{doc_name}' rev {mesh_revision} != '{}' rev {}) verworfen.",
+                self.ctrl.doc.name, self.ctrl.mesh_revision
+            );
+            self.workspaces.drawing.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let Some(live_id) = self.live_drawing_identity() else {
+            let notice = "HLR-Zeichnungsergebnis verworfen (kein gueltiger aktueller 3D-Koerper)."
+                .to_string();
+            self.workspaces.drawing.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        };
+        if captured_identity != live_id {
+            let notice = format!(
+                "Veraltetes HLR-Zeichnungsergebnis verworfen (Identitaet {} != live {}: Modell, Konfiguration, PMI oder Dokument geaendert).",
+                captured_identity.short_id(),
+                live_id.short_id()
+            );
+            self.workspaces.drawing.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        let freshness = hainbuch_core::drawing::evaluate_drawing_freshness(&output, &live_id);
+        if !freshness.is_current {
+            let notice = format!(
+                "HLR-Zeichnungsergebnis verworfen (Aktualitaetspruefung fehlgeschlagen: {}).",
+                freshness.summary_de
+            );
+            self.workspaces.drawing.last_discarded_stale_job_notice = Some(notice.clone());
+            self.status_toast = notice;
+            return false;
+        }
+        self.workspaces.drawing.drawing_out = Some(output);
+        self.workspaces.drawing.last_mesh_revision = mesh_revision;
+        self.workspaces.drawing.last_live_identity = Some(live_id.clone());
+        self.workspaces.drawing.last_freshness = Some(freshness);
+        self.workspaces.drawing.last_discarded_stale_job_notice = None;
+        self.workspaces.drawing.last_export_error = None;
+        self.status_toast = format!(
+            "2D-Zeichnung (OCCT HLR) im Hintergrund aktualisiert (ID: {})",
+            live_id.short_id()
+        );
+        true
+    }
+
+    /// Unified testable atomic drawing export path used by BOTH Desktop UI file-dialog handlers
+    /// and headless multi-frame egui tests.
+    ///
+    /// - `DrawingExportPolicy::CurrentOnly` + `auto_regen_if_stale == false`: refuses stale or
+    ///   missing drawings fail-closed BEFORE touching `path`.
+    /// - `DrawingExportPolicy::CurrentOnly` + `auto_regen_if_stale == true`: synchronously
+    ///   regenerates against the live 3D solid, verifies `is_exportable_regular == true`, and
+    ///   atomically writes the current file via [`hainbuch_core::drawing::export_drawing_file_atomic`].
+    /// - `DrawingExportPolicy::ExplicitStaleDraft`: explicit non-production opt-in writing the
+    ///   cached preview with an unmistakable stale-draft watermark banner.
+    pub(crate) fn export_drawing_to_path(
+        &mut self,
+        format: hainbuch_core::drawing::DrawingExportFormat,
+        policy: hainbuch_core::drawing::DrawingExportPolicy,
+        auto_regen_if_stale: bool,
+        path: &std::path::Path,
+    ) -> Result<hainbuch_core::drawing::DrawingExportReceipt, String> {
+        use hainbuch_core::drawing::{
+            evaluate_drawing_freshness, export_drawing_file_atomic, DrawingExportPolicy,
+        };
+
+        if self.workspaces.drawing.drawing_cfg.title.trim().is_empty() {
+            self.workspaces.drawing.drawing_cfg.title = self.ctrl.doc.name.clone();
+        }
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+
+        let Some(mut live_id) = self.live_drawing_identity() else {
+            let msg = format!(
+                "{}-Export blockiert: Kein gueltiger aktueller 3D-Koerper vorhanden",
+                format.label()
+            );
+            self.workspaces.drawing.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+
+        if policy == DrawingExportPolicy::CurrentOnly {
+            let currently_exportable = self
+                .workspaces
+                .drawing
+                .drawing_out
+                .as_ref()
+                .is_some_and(|drw| evaluate_drawing_freshness(drw, &live_id).is_exportable_regular);
+            if !currently_exportable && auto_regen_if_stale {
+                let rep = regenerate_drawing_for_state(
+                    &mut self.workspaces.drawing,
+                    &self.ctrl.doc,
+                    self.ctrl.solid.as_ref(),
+                    &self.ctrl.mesh,
+                    self.ctrl.mesh_revision,
+                    &self.ctrl.mass_props,
+                    self.ctrl.mass_grams,
+                    Some(&self.ctrl.tnp_registry),
+                )
+                .map_err(|e| {
+                    let msg = format!(
+                        "Aktualisieren vor {}-Export fehlgeschlagen: {e}",
+                        format.label()
+                    );
+                    self.workspaces.drawing.last_export_error = Some(msg.clone());
+                    self.status_toast = msg.clone();
+                    msg
+                })?;
+                self.bump_drawing_job_generation_and_cancel_if_active();
+                if let Some(updated_id) = self.live_drawing_identity() {
+                    self.last_drawing_identity_sha256 =
+                        Some(updated_id.combined_identity_sha256.clone());
+                    live_id = updated_id;
+                }
+                if !rep.is_exportable_regular {
+                    let msg = format!(
+                        "{}-Export nach Aktualisierung blockiert: {}",
+                        format.label(),
+                        rep.summary_de
+                    );
+                    self.workspaces.drawing.last_export_error = Some(msg.clone());
+                    self.status_toast = msg.clone();
+                    return Err(msg);
+                }
+            }
+        }
+
+        let Some(ref drw) = self.workspaces.drawing.drawing_out else {
+            let msg = format!(
+                "{}-Export blockiert: Keine abgeleitete 2D-Zeichnung vorhanden",
+                format.label()
+            );
+            self.workspaces.drawing.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        };
+
+        let freshness = evaluate_drawing_freshness(drw, &live_id);
+        self.workspaces.drawing.last_live_identity = Some(live_id.clone());
+        self.workspaces.drawing.last_freshness = Some(freshness.clone());
+
+        if policy == DrawingExportPolicy::CurrentOnly && !freshness.is_exportable_regular {
+            let msg = format!(
+                "{}-Export blockiert (VERALTET / STALE — keine Datei geschrieben): {}",
+                format.label(),
+                freshness.summary_de
+            );
+            self.workspaces.drawing.last_export_error = Some(msg.clone());
+            self.status_toast = msg.clone();
+            return Err(msg);
+        }
+
+        match export_drawing_file_atomic(drw, &live_id, format, policy, path) {
+            Ok(receipt) => {
+                self.workspaces.drawing.last_export_error = None;
+                self.workspaces.drawing.last_export_receipt = Some(receipt.clone());
+                let short_sha = &receipt.sha256[..receipt.sha256.len().min(12)];
+                self.status_toast = if receipt.is_stale_draft {
+                    format!(
+                        "{} (VERALTETER ENTWURF mit Wasserzeichen, {} Bytes, SHA:{}) exportiert: {}",
+                        format.label(),
+                        receipt.bytes_written,
+                        short_sha,
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "{} atomar exportiert ({} Bytes, SHA:{}): {}",
+                        format.label(),
+                        receipt.bytes_written,
+                        short_sha,
+                        path.display()
+                    )
+                };
+                Ok(receipt)
+            }
+            Err(err) => {
+                let msg = format!("{}-Export fehlgeschlagen: {err}", format.label());
+                self.workspaces.drawing.last_export_error = Some(msg.clone());
+                self.status_toast = msg.clone();
+                Err(msg)
+            }
+        }
+    }
+
+    fn show_drawing_panel(&mut self, ctx: &egui::Context) {
+        let pre_pmi_snap = self.ctrl.doc.clone();
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let mut outcome = crate::workspaces::drawing::DrawingUiOutcome::default();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            outcome = crate::workspaces::drawing::ui_drawing(
+                &mut self.workspaces.drawing,
+                ui,
+                &self.ctrl.doc,
+                self.ctrl.solid.as_ref(),
+                self.ctrl.geometry_stale,
+                &self.ctrl.mesh,
+                self.ctrl.mesh_revision,
+                &self.ctrl.mass_props,
+                self.ctrl.mass_grams,
+                Some(&self.ctrl.tnp_registry),
+                self.worker.is_busy(),
+                self.worker.active_label(),
+                &mut self.status_toast,
+            );
+        });
+        if outcome.pmi_mutated {
+            self.ctrl.doc.pmi_datums = self.workspaces.drawing.drawing_cfg.datum_tags.clone();
+            self.ctrl.doc.pmi_gdt = self.workspaces.drawing.drawing_cfg.gdt_callouts.clone();
+            self.ctrl
+                .push_undo_snapshot_labeled(pre_pmi_snap, "2D-Zeichnung PMI/GD&T");
+            self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+        }
+        if outcome.regenerated {
+            self.bump_drawing_job_generation_and_cancel_if_active();
+        }
+        if outcome.cfg_mutated || outcome.pmi_mutated || outcome.regenerated {
+            self.sync_drawing_freshness();
+        }
+        match outcome.action {
+            DrawingUiAction::None => {}
+            DrawingUiAction::TriggerAsyncHlr => {
+                let _ = self.submit_async_drawing_hlr();
+            }
+            DrawingUiAction::CancelAsyncWorker => {
+                self.bump_drawing_job_generation_and_cancel_if_active();
+                self.worker.cancel_current();
+            }
+            DrawingUiAction::Export {
+                format,
+                policy,
+                auto_regen_if_stale,
+            } => {
+                let suffix =
+                    if policy == hainbuch_core::drawing::DrawingExportPolicy::ExplicitStaleDraft {
+                        "_STALE_ENTWURF"
+                    } else {
+                        ""
+                    };
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!(
+                        "{}{suffix}.{}",
+                        self.ctrl.doc.name,
+                        format.extension()
+                    ))
+                    .add_filter(format.label(), &[format.extension()])
+                    .save_file()
+                {
+                    let _ = self.export_drawing_to_path(format, policy, auto_regen_if_stale, &p);
+                }
+            }
+        }
     }
 
     fn apply_parameter_action(&mut self, action: ParameterAction) -> bool {
@@ -2935,6 +3377,7 @@ impl HainbuchCadApp {
                         self.ctrl
                             .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+                        self.sync_drawing_freshness();
                         self.set_project_temp_dir(extract_dir);
                         self.camera
                             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -3058,6 +3501,7 @@ impl HainbuchCadApp {
                         self.workspaces.drawing.drawing_cfg = drw;
                         self.workspaces.drawing.drawing_out = None;
                         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+                        self.sync_drawing_freshness();
                         self.ribbon_tab = RibbonTab::Drawing;
                         self.center_mode = CenterMode::Drawing;
                         self.status_toast =
@@ -3899,6 +4343,7 @@ impl HainbuchCadApp {
                         self.workspaces.drawing.drawing_cfg = drw;
                         self.workspaces.drawing.drawing_out = None;
                     }
+                    self.sync_drawing_freshness();
                     self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
@@ -8204,14 +8649,17 @@ impl eframe::App for HainbuchCadApp {
                 BackgroundResult::DrawingGeneration {
                     doc_name,
                     mesh_revision,
+                    job_generation,
+                    captured_identity,
                     output,
                 } => {
-                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
-                        self.workspaces.drawing.drawing_out = Some(*output);
-                        self.workspaces.drawing.last_mesh_revision = mesh_revision;
-                        self.status_toast =
-                            "2D-Zeichnung (OCCT HLR) im Hintergrund aktualisiert".into();
-                    }
+                    let _ = self.deliver_drawing_generation_result(
+                        doc_name,
+                        mesh_revision,
+                        job_generation,
+                        captured_identity,
+                        *output,
+                    );
                 }
                 BackgroundResult::Visual3dDiff {
                     doc_name,
@@ -8749,77 +9197,7 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             CenterMode::Drawing => {
-                let mut trigger_async_hlr = false;
-                let mut pmi_mutated = false;
-                let pre_pmi_snap = self.ctrl.doc.clone();
-                self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-                self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.ctrl.solid.is_some() && !self.worker.is_busy(),
-                                egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren"),
-                            )
-                            .clicked()
-                        {
-                            trigger_async_hlr = true;
-                        }
-                        if self.worker.is_busy() {
-                            ui.label(format!(
-                                "Worker aktiv: {}...",
-                                self.worker.active_label().unwrap_or("HLR")
-                            ));
-                            if ui.small_button("Abbrechen").clicked() {
-                                self.worker.cancel_current();
-                            }
-                        }
-                    });
-                    pmi_mutated = crate::workspaces::drawing::ui_drawing(
-                        &mut self.workspaces.drawing,
-                        ui,
-                        &self.ctrl.doc,
-                        self.ctrl.solid.as_ref(),
-                        &self.ctrl.mesh,
-                        self.ctrl.mesh_revision,
-                        &self.ctrl.mass_props,
-                        self.ctrl.mass_grams,
-                        &mut self.status_toast,
-                    );
-                });
-                if pmi_mutated {
-                    self.ctrl.doc.pmi_datums =
-                        self.workspaces.drawing.drawing_cfg.datum_tags.clone();
-                    self.ctrl.doc.pmi_gdt =
-                        self.workspaces.drawing.drawing_cfg.gdt_callouts.clone();
-                    self.ctrl
-                        .push_undo_snapshot_labeled(pre_pmi_snap, "2D-Zeichnung PMI/GD&T");
-                    self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
-                }
-                if trigger_async_hlr {
-                    if let Some(ref solid) = self.ctrl.solid {
-                        let mut cfg = self.workspaces.drawing.drawing_cfg.clone();
-                        if cfg.title.trim().is_empty() {
-                            cfg.title = self.ctrl.doc.name.clone();
-                        }
-                        cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
-                        cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
-                        if let Err(e) = self.worker.submit_drawing_generation(
-                            self.ctrl.doc.clone(),
-                            self.ctrl.mesh_revision,
-                            solid,
-                            self.ctrl.mesh.clone(),
-                            self.ctrl.mass_props,
-                            self.ctrl.mass_grams,
-                            cfg,
-                        ) {
-                            self.status_toast = format!("Async-HLR Fehler: {e}");
-                        } else {
-                            self.status_toast =
-                                "2D-Zeichnung (OCCT HLR) im Hintergrund gestartet...".into();
-                        }
-                    }
-                }
+                self.show_drawing_panel(ctx);
             }
             CenterMode::Fem => {
                 self.show_fem_panel(ctx);
@@ -12319,6 +12697,1124 @@ mod tests {
         assert!(revs_redo
             .iter()
             .any(|r| r.key.model_hash == h18 && !r.is_active && r.status == EvidenceStatus::Stale));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn extract_svg_text_elements(svg: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = svg;
+        while let Some(start) = rest.find("<text") {
+            let after_tag = &rest[start..];
+            let Some(gt) = after_tag.find('>') else {
+                break;
+            };
+            let content_start = &after_tag[gt + 1..];
+            let Some(end) = content_start.find("</text>") else {
+                break;
+            };
+            out.push(content_start[..end].trim().to_string());
+            rest = &content_start[end + 7..];
+        }
+        out
+    }
+
+    fn extract_pdf_tj_strings(pdf_bytes: &[u8]) -> Vec<String> {
+        let raw = String::from_utf8_lossy(pdf_bytes);
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            if !line.contains(") Tj") {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'(' {
+                    let mut depth = 1usize;
+                    let mut j = i + 1;
+                    let mut buf = String::new();
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            match bytes[j + 1] {
+                                b'(' => buf.push('('),
+                                b')' => buf.push(')'),
+                                b'\\' => buf.push('\\'),
+                                other => {
+                                    buf.push('\\');
+                                    buf.push(other as char);
+                                }
+                            }
+                            j += 2;
+                        } else if bytes[j] == b'(' {
+                            depth += 1;
+                            buf.push('(');
+                            j += 1;
+                        } else if bytes[j] == b')' {
+                            depth -= 1;
+                            if depth > 0 {
+                                buf.push(')');
+                            }
+                            j += 1;
+                        } else {
+                            buf.push(bytes[j] as char);
+                            j += 1;
+                        }
+                    }
+                    if depth == 0 && line[j..].starts_with(" Tj") {
+                        out.push(buf);
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn extract_dxf_text_values(dxf: &str) -> Vec<String> {
+        let lines: Vec<&str> = dxf.lines().collect();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < lines.len() {
+            if lines[i].trim() == "0" && lines[i + 1].trim() == "TEXT" {
+                i += 2;
+                while i + 1 < lines.len() {
+                    let code = lines[i].trim();
+                    let val = lines[i + 1].trim();
+                    if code == "0" {
+                        break;
+                    }
+                    if code == "1" {
+                        out.push(val.to_string());
+                    }
+                    i += 2;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn find_painted_text_rect_containing(out: &egui::FullOutput, needle: &str) -> egui::Rect {
+        let texts = collect_painted_texts(out);
+        texts
+            .iter()
+            .find(|(t, _)| t.contains(needle))
+            .unwrap_or_else(|| {
+                let sample: Vec<&str> = texts.iter().take(40).map(|(t, _)| t.as_str()).collect();
+                panic!("painted text containing '{needle}' not found; sample={sample:?}")
+            })
+            .1
+    }
+
+    #[test]
+    fn p1_drawing_stale_auto_update_off_and_on_frame_race_and_atomic_export() {
+        use hainbuch_core::drawing::{
+            AssociativeDimTarget, DatumTag, DrawingDriftCause, DrawingExportFormat,
+            DrawingExportPolicy, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Startup"));
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        assert_eq!(app.ctrl.doc.name, "Hainbuch_Spannflansch_DN110");
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 18.0).abs() < 1e-9);
+
+        // Configure custom title, part number, revision, PMI, and 3D-associative Y bounding dimension
+        app.workspaces.drawing.drawing_cfg.title = "DN110_Spannflansch_Test".into();
+        app.workspaces.drawing.drawing_cfg.part_number = "HB-DN110-C12".into();
+        app.workspaces.drawing.drawing_cfg.revision = "A".into();
+        app.ctrl.doc.pmi_datums.push(DatumTag {
+            letter: "A".into(),
+            x_mm: 85.0,
+            y_mm: 55.0,
+            ..Default::default()
+        });
+        app.ctrl.doc.pmi_gdt.push(GdtCallout {
+            symbol: GdtSymbol::Flatness,
+            tolerance_mm: 0.02,
+            datum: "A".into(),
+            note: "Planflaeche_DN110".into(),
+            ..Default::default()
+        });
+        app.workspaces
+            .drawing
+            .drawing_cfg
+            .manual_dimensions
+            .push(ManualDimension {
+                id: 1,
+                kind: ManualDimensionKind::Linear,
+                x1_mm: 40.0,
+                y1_mm: 60.0,
+                x2_mm: 100.0,
+                y2_mm: 60.0,
+                text_x_mm: 70.0,
+                text_y_mm: 52.0,
+                value_text: "0.0".into(),
+                tolerance_fit: String::new(),
+                tnp_face_key: None,
+                associative: Some(AssociativeDimTarget::BboxSpan {
+                    view_name: "front".into(),
+                    axis: "Y".into(),
+                }),
+                orphaned: false,
+            });
+        app.sync_pmi_from_part_to_drawing();
+
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_cycle12_p1_drw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // 1. Initial Drawing frame on 18 mm -> 46.0 mm associative output
+        app.center_mode = CenterMode::Drawing;
+        let out_18 = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let texts_18: Vec<String> = collect_painted_texts(&out_18)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            texts_18.iter().any(|t| t.contains("AKTUELL & ASSOZIATIV")),
+            "18 mm fresh drawing must show green AKTUELL & ASSOZIATIV pill"
+        );
+        assert!(
+            !texts_18
+                .iter()
+                .any(|t| t.contains("VERALTETER ENTWURF / STALE")),
+            "18 mm fresh drawing must not show stale banner"
+        );
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_exportable_regular));
+
+        // Export & parse baseline 18 mm SVG, PDF, DXF
+        let svg_18_path = tmp.join("dn110_18mm.svg");
+        let pdf_18_path = tmp.join("dn110_18mm.pdf");
+        let dxf_18_path = tmp.join("dn110_18mm.dxf");
+        let rec_svg_18 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &svg_18_path,
+            )
+            .expect("export 18 mm svg");
+        let rec_pdf_18 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Pdf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &pdf_18_path,
+            )
+            .expect("export 18 mm pdf");
+        let rec_dxf_18 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Dxf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &dxf_18_path,
+            )
+            .expect("export 18 mm dxf");
+        let svg_18_texts =
+            extract_svg_text_elements(&std::fs::read_to_string(&svg_18_path).expect("read svg18"));
+        let pdf_18_texts =
+            extract_pdf_tj_strings(&std::fs::read(&pdf_18_path).expect("read pdf18"));
+        let dxf_18_texts =
+            extract_dxf_text_values(&std::fs::read_to_string(&dxf_18_path).expect("read dxf18"));
+        assert!(svg_18_texts.iter().any(|t| t == "(46.0) (REF)"));
+        assert!(svg_18_texts.iter().any(|t| t == "46.00"));
+        assert!(!svg_18_texts.iter().any(|t| t == "(48.0) (REF)"));
+        assert!(pdf_18_texts.iter().any(|t| t == "(46.0) (REF)"));
+        assert!(pdf_18_texts.iter().any(|t| t == "46.00"));
+        assert!(dxf_18_texts.iter().any(|t| t == "(46.0) (REF)"));
+        assert!(dxf_18_texts.iter().any(|t| t == "46.00"));
+        eprintln!(
+            "[CYCLE12_P1_18MM] svg={}B({}) pdf={}B({}) dxf={}B({})",
+            rec_svg_18.bytes_written,
+            &rec_svg_18.sha256[..12],
+            rec_pdf_18.bytes_written,
+            &rec_pdf_18.sha256[..12],
+            rec_dxf_18.bytes_written,
+            &rec_dxf_18.sha256[..12],
+        );
+
+        // 2. Turn Auto-Update 3D OFF via REAL egui click on the checkbox!
+        let out_before_cb = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let auto_cb_rect = find_painted_text_rect_containing(&out_before_cb, "Auto-Update 3D");
+        let _ = ctx.run(click_raw_input(auto_cb_rect.center()), |ctx| {
+            app.show_drawing_panel(ctx);
+        });
+        assert!(
+            !app.workspaces.drawing.auto_update_3d,
+            "clicking 'Auto-Update 3D' checkbox must toggle auto_update_3d to false"
+        );
+
+        // 3. Switch to Parameters & edit Flansch_H: 18 -> 20 mm (48 mm) via REAL multi-frame egui input!
+        app.center_mode = CenterMode::Parameters;
+        let (during_typing, _) =
+            drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert_eq!(during_typing, vec!["18".to_string(), "18".to_string()]);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        let bbox_y_20 = app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1];
+        assert!((bbox_y_20 - 48.0).abs() < 1e-3);
+
+        // 4. Switch back to Drawing -> old 46 mm deferred preview MUST stay intact & unmistakably STALE!
+        app.center_mode = CenterMode::Drawing;
+        let out_stale = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let texts_stale: Vec<String> = collect_painted_texts(&out_stale)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            texts_stale
+                .iter()
+                .any(|t| t.contains("VERALTETER ENTWURF / STALE — NICHT EXPORTBEREIT")),
+            "stale deferred drawing must render prominent VERALTETER ENTWURF / STALE banner"
+        );
+        assert!(
+            texts_stale
+                .iter()
+                .any(|t| t.contains("Jetzt aktualisieren (HLR)")),
+            "stale banner must offer prominent 'Jetzt aktualisieren (HLR)' button"
+        );
+        assert!(
+            texts_stale
+                .iter()
+                .any(|t| t.contains("VERALTETER ENTWURF / STALE DRAFT")),
+            "2D canvas must paint unmistakable stale watermark badge"
+        );
+        assert!(
+            !texts_stale
+                .iter()
+                .any(|t| t.contains("AKTUELL & ASSOZIATIV")),
+            "stale drawing must NEVER display green AKTUELL badge"
+        );
+        let cached_svg_stale = &app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("deferred 46 mm preview preserved")
+            .svg;
+        assert!(
+            cached_svg_stale.contains("(46.0) (REF)") && !cached_svg_stale.contains("(48.0) (REF)"),
+            "deferred preview with Auto-Update OFF must remain old 46 mm preview until updated"
+        );
+        let stale_rep = app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .expect("stale freshness report");
+        assert!(!stale_rep.is_current && !stale_rep.is_exportable_regular);
+        assert!(stale_rep
+            .causes
+            .contains(&DrawingDriftCause::ModelGeometryChanged));
+        assert!(stale_rep.causes.contains(&DrawingDriftCause::BrepChanged));
+
+        // 5. Regular SVG/PDF/DXF export MUST be BLOCKED fail-closed BEFORE touching disk!
+        for fmt in [
+            DrawingExportFormat::Svg,
+            DrawingExportFormat::Pdf,
+            DrawingExportFormat::Dxf,
+        ] {
+            let blocked_new = tmp.join(format!("blocked_new.{}", fmt.extension()));
+            let blocked_sentinel = tmp.join(format!("blocked_sentinel.{}", fmt.extension()));
+            let sentinel_bytes = b"EXISTING_SENTINEL_MUST_STAY_UNTOUCHED_12345";
+            std::fs::write(&blocked_sentinel, sentinel_bytes).expect("write sentinel");
+
+            assert!(
+                app.export_drawing_to_path(
+                    fmt,
+                    DrawingExportPolicy::CurrentOnly,
+                    false,
+                    &blocked_new
+                )
+                .is_err(),
+                "regular {:?} export must fail closed when stale",
+                fmt
+            );
+            assert!(
+                !blocked_new.exists(),
+                "blocked regular {:?} export must NOT create target file",
+                fmt
+            );
+            assert!(
+                app.export_drawing_to_path(
+                    fmt,
+                    DrawingExportPolicy::CurrentOnly,
+                    false,
+                    &blocked_sentinel
+                )
+                .is_err(),
+                "regular {:?} export over sentinel must fail closed",
+                fmt
+            );
+            assert_eq!(
+                std::fs::read(&blocked_sentinel).expect("read sentinel"),
+                sentinel_bytes,
+                "existing sentinel file must remain byte-identical on blocked export"
+            );
+        }
+
+        // 6. Explicit Stale-Draft Opt-In export writes unmistakable watermarked drafts for SVG/PDF/DXF
+        for fmt in [
+            DrawingExportFormat::Svg,
+            DrawingExportFormat::Pdf,
+            DrawingExportFormat::Dxf,
+        ] {
+            let draft_path = tmp.join(format!("explicit_stale_draft.{}", fmt.extension()));
+            let rec = app
+                .export_drawing_to_path(
+                    fmt,
+                    DrawingExportPolicy::ExplicitStaleDraft,
+                    false,
+                    &draft_path,
+                )
+                .expect("explicit stale draft export");
+            assert!(rec.is_stale_draft);
+            let raw_bytes = std::fs::read(&draft_path).expect("read stale draft");
+            let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+            assert!(
+                raw_lossy.contains("VERALTETER ENTWURF / STALE DRAFT"),
+                "{:?} stale draft must carry unmistakable watermark banner",
+                fmt
+            );
+        }
+
+        // 7. Update Title & Revision, then run atomic Update-and-Export (`auto_regen_if_stale = true`)
+        //    + manual `"Ableiten (HLR)"` click + export & independently parse SVG, PDF, and DXF!
+        app.workspaces.drawing.drawing_cfg.title = "DN110_Spannflansch_20mm".into();
+        app.workspaces.drawing.drawing_cfg.revision = "B".into();
+        let svg_20_path = tmp.join("dn110_20mm.svg");
+        let rec_svg_20 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                true,
+                &svg_20_path,
+            )
+            .expect("atomic update-and-export svg 20 mm");
+        assert!(!rec_svg_20.is_stale_draft);
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_exportable_regular));
+
+        // Also exercise manual `"Ableiten (HLR)"` click after changing part_number with Auto-Update OFF
+        app.workspaces.drawing.drawing_cfg.part_number = "HB-DN110-C12-R20".into();
+        app.sync_drawing_freshness();
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| !f.is_exportable_regular));
+        let out_before_hlr = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let hlr_btn_rect = find_button_rect(&out_before_hlr, "Ableiten (HLR)");
+        let _ = ctx.run(click_raw_input(hlr_btn_rect.center()), |ctx| {
+            app.show_drawing_panel(ctx);
+        });
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_exportable_regular));
+
+        // Re-export SVG, PDF, DXF for final 20 mm Rev B state & independently parse all 3 files
+        let rec_svg_20 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &svg_20_path,
+            )
+            .expect("export 20 mm svg");
+        let pdf_20_path = tmp.join("dn110_20mm.pdf");
+        let rec_pdf_20 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Pdf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &pdf_20_path,
+            )
+            .expect("export 20 mm pdf");
+        let dxf_20_path = tmp.join("dn110_20mm.dxf");
+        let rec_dxf_20 = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Dxf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &dxf_20_path,
+            )
+            .expect("export 20 mm dxf");
+        let live_id_20 = app.live_drawing_identity().expect("live id 20");
+        let short_id_20 = live_id_20.short_id();
+
+        let svg_20_raw = std::fs::read_to_string(&svg_20_path).expect("read svg 20");
+        let svg_20_texts = extract_svg_text_elements(&svg_20_raw);
+        assert!(svg_20_texts.iter().any(|t| t == "(48.0) (REF)"));
+        assert!(svg_20_texts.iter().any(|t| t == "48.00"));
+        assert!(!svg_20_texts.iter().any(|t| t == "(46.0) (REF)"));
+        assert!(!svg_20_texts.iter().any(|t| t == "46.00"));
+        assert!(svg_20_texts
+            .iter()
+            .any(|t| t.contains("DN110_Spannflansch_20mm")));
+        assert!(svg_20_texts.iter().any(|t| t.contains("Rev.: B")));
+        assert!(svg_20_texts.iter().any(|t| t.contains("HB-DN110-C12-R20")));
+        assert!(svg_20_texts.iter().any(|t| t == "A"));
+        assert!(svg_20_texts.iter().any(|t| t.contains("0.020")));
+        assert!(svg_20_texts
+            .iter()
+            .any(|t| t.contains(&format!("ID:{short_id_20}")) && t.contains("BREP:")));
+        assert!(!svg_20_raw.contains("STALE DRAFT"));
+
+        let pdf_20_bytes = std::fs::read(&pdf_20_path).expect("read pdf 20");
+        let pdf_20_texts = extract_pdf_tj_strings(&pdf_20_bytes);
+        assert!(pdf_20_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_20_texts.iter().any(|t| t == "(48.0) (REF)"));
+        assert!(pdf_20_texts.iter().any(|t| t == "48.00"));
+        assert!(!pdf_20_texts.iter().any(|t| t == "(46.0) (REF)"));
+        assert!(!pdf_20_texts.iter().any(|t| t == "46.00"));
+        assert!(pdf_20_texts
+            .iter()
+            .any(|t| t.contains("DN110_Spannflansch_20mm")));
+        assert!(pdf_20_texts.iter().any(|t| t.contains("Rev: B")));
+        assert!(pdf_20_texts.iter().any(|t| t.contains("HB-DN110-C12-R20")));
+        assert!(pdf_20_texts.iter().any(|t| t.contains("0.020")));
+        assert!(pdf_20_texts
+            .iter()
+            .any(|t| t.contains(&format!("ID:{short_id_20}")) && t.contains("BREP:")));
+        assert!(!pdf_20_texts.iter().any(|t| t.contains("STALE DRAFT")));
+
+        let dxf_20_raw = std::fs::read_to_string(&dxf_20_path).expect("read dxf 20");
+        let dxf_20_texts = extract_dxf_text_values(&dxf_20_raw);
+        assert!(dxf_20_raw.contains("$ACADVER"));
+        assert!(dxf_20_texts.iter().any(|t| t == "(48.0) (REF)"));
+        assert!(dxf_20_texts.iter().any(|t| t == "48.00"));
+        assert!(!dxf_20_texts.iter().any(|t| t == "(46.0) (REF)"));
+        assert!(!dxf_20_texts.iter().any(|t| t == "46.00"));
+        assert!(dxf_20_texts
+            .iter()
+            .any(|t| t.contains("DN110_Spannflansch_20mm")));
+        assert!(dxf_20_texts.iter().any(|t| t.contains("Rev: B")));
+        assert!(dxf_20_texts.iter().any(|t| t.contains("HB-DN110-C12-R20")));
+        assert!(dxf_20_texts.iter().any(|t| t == "A"));
+        assert!(dxf_20_texts.iter().any(|t| t.contains("0.020")));
+        assert!(dxf_20_texts
+            .iter()
+            .any(|t| t.contains(&format!("ID:{short_id_20}")) && t.contains("BREP:")));
+        assert!(!dxf_20_raw.contains("STALE DRAFT"));
+
+        eprintln!(
+            "[CYCLE12_P1_20MM] id={} svg={}B({}) pdf={}B({}) dxf={}B({})",
+            short_id_20,
+            rec_svg_20.bytes_written,
+            &rec_svg_20.sha256[..12],
+            rec_pdf_20.bytes_written,
+            &rec_pdf_20.sha256[..12],
+            rec_dxf_20.bytes_written,
+            &rec_dxf_20.sha256[..12],
+        );
+
+        // 8. Auto-Update 3D ON first-frame export (ZERO frame-order stale leak! Bug 1B fixed!)
+        let out_cur = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let auto_cb_rect2 = find_painted_text_rect_containing(&out_cur, "Auto-Update 3D");
+        let _ = ctx.run(click_raw_input(auto_cb_rect2.center()), |ctx| {
+            app.show_drawing_panel(ctx);
+        });
+        assert!(app.workspaces.drawing.auto_update_3d);
+
+        app.center_mode = CenterMode::Parameters;
+        let _ = drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "2"], "enter");
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 50.0).abs()
+                < 1e-3
+        );
+
+        // First frame back on Drawing MUST regenerate BEFORE Row 1 export buttons!
+        app.center_mode = CenterMode::Drawing;
+        let out_first_frame = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let texts_ff: Vec<String> = collect_painted_texts(&out_first_frame)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(texts_ff.iter().any(|t| t.contains("AKTUELL & ASSOZIATIV")));
+        let svg_22_path = tmp.join("dn110_22mm_first_frame.svg");
+        let _ = app
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &svg_22_path,
+            )
+            .expect("first-frame export with Auto-Update ON must succeed with fresh 50 mm drawing");
+        let svg_22_texts =
+            extract_svg_text_elements(&std::fs::read_to_string(&svg_22_path).expect("read svg 22"));
+        assert!(svg_22_texts.iter().any(|t| t == "(50.0) (REF)"));
+        assert!(svg_22_texts.iter().any(|t| t == "50.00"));
+        assert!(!svg_22_texts.iter().any(|t| t == "(48.0) (REF)"));
+
+        // 9. Write-failure safety (Bug 1C fixed!): directory target & unwritable dir fail cleanly
+        //    with inline error + toast and NEVER corrupt an existing destination file!
+        let dir_target = tmp.join("dir_as_file");
+        std::fs::create_dir_all(&dir_target).expect("create dir target");
+        let err_dir = app.export_drawing_to_path(
+            DrawingExportFormat::Svg,
+            DrawingExportPolicy::CurrentOnly,
+            false,
+            &dir_target,
+        );
+        assert!(
+            err_dir.is_err(),
+            "exporting to a directory path must return Err"
+        );
+        assert!(app.status_toast.contains("fehlgeschlagen"));
+        assert!(app.workspaces.drawing.last_export_error.is_some());
+
+        let missing_parent_target = tmp.join("does_not_exist_dir").join("out.pdf");
+        assert!(app
+            .export_drawing_to_path(
+                DrawingExportFormat::Pdf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &missing_parent_target,
+            )
+            .is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = tmp.join("readonly_dir");
+            std::fs::create_dir_all(&ro_dir).expect("create ro_dir");
+            let ro_existing = ro_dir.join("existing.dxf");
+            let orig_bytes = b"EXISTING_READONLY_DXF_SENTINEL_999";
+            std::fs::write(&ro_existing, orig_bytes).expect("write ro sentinel");
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555");
+            let ro_res = app.export_drawing_to_path(
+                DrawingExportFormat::Dxf,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &ro_existing,
+            );
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("restore chmod 0755");
+            assert!(
+                ro_res.is_err(),
+                "export into read-only directory must return Err"
+            );
+            assert_eq!(
+                std::fs::read(&ro_existing).expect("read ro sentinel"),
+                orig_bytes,
+                "existing file must stay byte-identical on write failure"
+            );
+            // Verify inline error banner paints on screen
+            let out_err = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+            let err_texts: Vec<String> = collect_painted_texts(&out_err)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(err_texts.iter().any(|t| t.contains("Export-Fehler:")));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_drawing_hlr_async_race_identity_and_generation_guard() {
+        use hainbuch_core::drawing::{
+            generate_drawing_with_tnp, DatumTag, DrawingOutput, SheetSize,
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Startup"));
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        app.workspaces.drawing.drawing_cfg.title = "JobA_Title".into();
+        app.workspaces.drawing.drawing_cfg.revision = "A".into();
+        app.workspaces.drawing.drawing_cfg.sheet_size = SheetSize::A4Landscape;
+        app.sync_drawing_freshness();
+
+        let doc_name_a = app.ctrl.doc.name.clone();
+        let mesh_rev_a = app.ctrl.mesh_revision;
+        let gen_a = app.drawing_job_generation;
+        let id_a = app.live_drawing_identity().expect("live id A");
+        let output_a: DrawingOutput = generate_drawing_with_tnp(
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref().expect("solid A"),
+            &app.ctrl.mesh,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            &app.workspaces.drawing.drawing_cfg,
+            Some(&app.ctrl.tnp_registry),
+        );
+
+        // (a) Mutate ONLY drawing_cfg (title/rev/sheet/PMI) — IDENTICAL doc_name & IDENTICAL mesh_revision!
+        app.workspaces.drawing.drawing_cfg.title = "JobB_Title".into();
+        app.workspaces.drawing.drawing_cfg.revision = "B".into();
+        app.workspaces.drawing.drawing_cfg.sheet_size = SheetSize::A3Landscape;
+        app.ctrl.doc.pmi_datums.push(DatumTag {
+            letter: "B".into(),
+            x_mm: 70.0,
+            y_mm: 45.0,
+            ..Default::default()
+        });
+        app.sync_drawing_freshness();
+
+        assert_eq!(app.ctrl.doc.name, doc_name_a);
+        assert_eq!(app.ctrl.mesh_revision, mesh_rev_a);
+        assert!(
+            app.drawing_job_generation > gen_a,
+            "drawing_cfg/PMI change must bump drawing_job_generation"
+        );
+        let gen_b = app.drawing_job_generation;
+        let id_b = app.live_drawing_identity().expect("live id B");
+        assert_ne!(id_a, id_b);
+
+        // Install valid State B
+        let output_b = generate_drawing_with_tnp(
+            &app.ctrl.doc,
+            app.ctrl.solid.as_ref().expect("solid B"),
+            &app.ctrl.mesh,
+            &app.ctrl.mass_props,
+            app.ctrl.mass_grams,
+            &app.workspaces.drawing.drawing_cfg,
+            Some(&app.ctrl.tnp_registry),
+        );
+        assert!(app.deliver_drawing_generation_result(
+            doc_name_a.clone(),
+            mesh_rev_a,
+            gen_b,
+            id_b.clone(),
+            output_b,
+        ));
+        assert_eq!(
+            app.workspaces
+                .drawing
+                .drawing_out
+                .as_ref()
+                .map(|d| (d.config.title.as_str(), d.config.revision.as_str())),
+            Some(("JobB_Title", "B"))
+        );
+
+        // Late Result A with old gen_a (same doc_name & mesh_revision!) MUST be rejected!
+        assert!(
+            !app.deliver_drawing_generation_result(
+                doc_name_a.clone(),
+                mesh_rev_a,
+                gen_a,
+                id_a.clone(),
+                output_a.clone(),
+            ),
+            "late Result A (old generation) MUST NOT overwrite State B"
+        );
+        // Even adversarially with current gen_b, mismatched captured_identity id_a MUST be rejected!
+        assert!(
+            !app.deliver_drawing_generation_result(
+                doc_name_a.clone(),
+                mesh_rev_a,
+                gen_b,
+                id_a.clone(),
+                output_a.clone(),
+            ),
+            "late Result A (same gen, stale DrawingStateIdentity) MUST NOT overwrite State B"
+        );
+        assert_eq!(
+            app.workspaces
+                .drawing
+                .drawing_out
+                .as_ref()
+                .map(|d| (d.config.title.as_str(), d.config.revision.as_str())),
+            Some(("JobB_Title", "B")),
+            "State B must remain completely untouched after rejecting late Result A"
+        );
+        assert!(app
+            .workspaces
+            .drawing
+            .last_discarded_stale_job_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("verworfen")));
+
+        // (b) Real async HLR job submitted on 18 mm -> model edit Flansch_H: 18 -> 20 mm cancels/supersedes it!
+        let gen_async_18 = app
+            .submit_async_drawing_hlr()
+            .expect("submit async HLR on 18 mm");
+        let id_async_18 = app.live_drawing_identity().expect("live id async 18");
+        assert!(app.worker.is_busy());
+
+        app.center_mode = CenterMode::Parameters;
+        let _ = drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert!(
+            app.drawing_job_generation > gen_async_18,
+            "model edit 18 -> 20 mm must bump drawing_job_generation"
+        );
+        assert!(
+            app.in_flight_drawing_job.is_none(),
+            "superseded in-flight drawing job must be cleared/cancelled on geometry edit"
+        );
+        assert!(
+            !app.deliver_drawing_generation_result(
+                doc_name_a.clone(),
+                mesh_rev_a,
+                gen_async_18,
+                id_async_18,
+                output_a.clone(),
+            ),
+            "late 18 mm HLR result after 20 mm edit must be rejected"
+        );
+
+        // (c) Real async HLR Job B on current 20 mm model completes & is accepted cleanly!
+        let gen_async_20 = app
+            .submit_async_drawing_hlr()
+            .expect("submit async HLR on 20 mm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut delivered = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(BackgroundResult::DrawingGeneration {
+                doc_name,
+                mesh_revision,
+                job_generation,
+                captured_identity,
+                output,
+            }) = app.worker.poll_result()
+            {
+                assert_eq!(job_generation, gen_async_20);
+                delivered = app.deliver_drawing_generation_result(
+                    doc_name,
+                    mesh_revision,
+                    job_generation,
+                    captured_identity,
+                    *output,
+                );
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            delivered,
+            "matching current 20 mm async HLR job must be accepted"
+        );
+        let drw_20 = app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .expect("accepted 20 mm drawing");
+        assert!(drw_20.svg.contains("(48.0) (REF)"));
+        assert_eq!(drw_20.config.title, "JobB_Title");
+        assert_eq!(drw_20.config.revision, "B");
+        assert!(app
+            .workspaces
+            .drawing
+            .last_freshness
+            .as_ref()
+            .is_some_and(|f| f.is_current && f.is_exportable_regular));
+
+        // (d) Late Result from previous document after file/template switch MUST be rejected!
+        let saved_gen_20 = app.drawing_job_generation;
+        let saved_id_20 = app.live_drawing_identity().expect("saved id 20");
+        let saved_out_20 = drw_20.clone();
+        app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert!(app.drawing_job_generation > saved_gen_20);
+        assert!(
+            !app.deliver_drawing_generation_result(
+                doc_name_a,
+                app.ctrl.mesh_revision,
+                saved_gen_20,
+                saved_id_20,
+                saved_out_20,
+            ),
+            "late HLR result from previous document after file switch MUST be rejected"
+        );
+        assert!(app.workspaces.drawing.drawing_out.is_none());
+    }
+
+    #[test]
+    fn p3_drawing_signoff_undo_redo_save_reopen_lifecycle() {
+        use hainbuch_core::drawing::{
+            DatumTag, DrawingExportFormat, DrawingExportPolicy, GdtCallout, GdtSymbol,
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Startup"));
+        app.handle_ribbon_action(&ctx, RibbonAction::LoadSampleFlange);
+        app.workspaces.drawing.drawing_cfg.title = "DN110_Freigabe_Test".into();
+        app.workspaces.drawing.drawing_cfg.part_number = "HB-110-SIGNOFF".into();
+        app.workspaces.drawing.drawing_cfg.revision = "A".into();
+        app.ctrl.doc.pmi_datums.push(DatumTag {
+            letter: "A".into(),
+            x_mm: 85.0,
+            y_mm: 55.0,
+            ..Default::default()
+        });
+        app.ctrl.doc.pmi_gdt.push(GdtCallout {
+            symbol: GdtSymbol::Flatness,
+            tolerance_mm: 0.015,
+            datum: "A".into(),
+            note: "Auflage".into(),
+            ..Default::default()
+        });
+        app.sync_pmi_from_part_to_drawing();
+
+        // 1. No-op frames on Drawing panel: ZERO undo entries, ZERO mesh_revision bumps
+        app.center_mode = CenterMode::Drawing;
+        let undo_before = app.ctrl.undo_labels.len();
+        let rev_before = app.ctrl.mesh_revision;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let out_noop = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before);
+        assert_eq!(app.ctrl.mesh_revision, rev_before);
+
+        // 2. Grant manufacturing signoff on 18 mm Rev A via REAL egui button click
+        app.workspaces.drawing.drw_checklist.dimensions_verified = true;
+        app.workspaces.drawing.drw_checklist.tolerances_verified = true;
+        app.workspaces.drawing.drw_checklist.material_verified = true;
+        app.workspaces.drawing.drw_approver = "Dr. M. Pruefer".into();
+        app.workspaces.drawing.drw_date_iso = "2026-12-27".into();
+        let approve_btn = find_button_rect(&out_noop, "Fertigungsfreigabe erteilen");
+        let _ = ctx.run(click_raw_input(approve_btn.center()), |ctx| {
+            app.show_drawing_panel(ctx);
+        });
+        let out_approved = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let texts_approved: Vec<String> = collect_painted_texts(&out_approved)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            app.workspaces.drawing.drawing_cfg.title, "DN110_Freigabe_Test",
+            "signoff click must preserve custom title (Bug 1E fixed)"
+        );
+        let id_18_a = app.live_drawing_identity().expect("live id 18 A");
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_18_a));
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .is_some_and(|d| d.approval_valid));
+        assert!(texts_approved
+            .iter()
+            .any(|t| t.contains("FREIGEGEBEN (Rev. A")));
+
+        // 3. Config / Revision / PMI edits IMMEDIATELY invalidate signoff!
+        app.workspaces.drawing.drawing_cfg.title = "DN110_Geaendert".into();
+        let id_title_edit = app.live_drawing_identity().expect("id title edit");
+        assert!(!app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_title_edit));
+        app.workspaces.drawing.drawing_cfg.title = "DN110_Freigabe_Test".into();
+
+        app.workspaces.drawing.drawing_cfg.revision = "B".into();
+        let id_rev_edit = app.live_drawing_identity().expect("id rev edit");
+        assert!(!app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_rev_edit));
+        app.workspaces.drawing.drawing_cfg.revision = "A".into();
+
+        app.ctrl.push_undo_labeled("PMI Test Edit");
+        app.ctrl.doc.pmi_datums.push(DatumTag {
+            letter: "C".into(),
+            x_mm: 60.0,
+            y_mm: 50.0,
+            ..Default::default()
+        });
+        app.sync_pmi_from_part_to_drawing();
+        let id_pmi_edit = app.live_drawing_identity().expect("id pmi edit");
+        assert!(!app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_pmi_edit));
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        let id_pmi_undone = app.live_drawing_identity().expect("id pmi undone");
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_pmi_undone));
+
+        // 4. Auto-Update OFF + Geometry Edit Flansch_H: 18 -> 20 mm -> IMMEDIATELY invalidates signoff!
+        app.workspaces.drawing.auto_update_3d = false;
+        app.center_mode = CenterMode::Parameters;
+        let _ = drive_multiframe_param_edit(&ctx, &mut app, "Flansch_H", &["2", "0"], "enter");
+        assert!(
+            ((app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1]) - 48.0).abs()
+                < 1e-3
+        );
+
+        app.center_mode = CenterMode::Drawing;
+        let out_invalid = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let texts_invalid: Vec<String> = collect_painted_texts(&out_invalid)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let id_20_a = app.live_drawing_identity().expect("id 20 A");
+        assert!(!app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_20_a));
+        assert!(
+            texts_invalid.iter().any(|t| t.contains("UNGUELTIG:")),
+            "edited 20 mm model must visibly paint UNGUELTIG signoff invalidation"
+        );
+        assert!(texts_invalid
+            .iter()
+            .any(|t| t.contains("VERALTETER ENTWURF / STALE")));
+
+        // 5. Undo (20 -> 18 mm): restores 18 mm geometry & original 18 mm Rev A signoff validity!
+        app.handle_ribbon_action(&ctx, RibbonAction::Undo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 18.0).abs() < 1e-9);
+        let id_18_restored = app.live_drawing_identity().expect("id 18 restored");
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_18_restored));
+
+        // 6. Redo (18 -> 20 mm): restores 20 mm geometry & invalidates 18 mm approval again!
+        app.handle_ribbon_action(&ctx, RibbonAction::Redo);
+        assert!((app.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        let id_20_redo = app.live_drawing_identity().expect("id 20 redo");
+        assert!(!app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_20_redo));
+
+        // Turn Auto-Update ON, bump revision to "B", approve 20 mm Rev B via UI click
+        app.workspaces.drawing.auto_update_3d = true;
+        app.workspaces.drawing.drawing_cfg.revision = "B".into();
+        let out_20_pre = ctx.run(egui::RawInput::default(), |ctx| app.show_drawing_panel(ctx));
+        let approve_btn_20 = find_button_rect(&out_20_pre, "Fertigungsfreigabe erteilen");
+        let _ = ctx.run(click_raw_input(approve_btn_20.center()), |ctx| {
+            app.show_drawing_panel(ctx);
+        });
+        let id_20_b = app.live_drawing_identity().expect("id 20 B");
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_cfg
+            .is_approved_for_identity(&id_20_b));
+        assert!(app
+            .workspaces
+            .drawing
+            .drawing_out
+            .as_ref()
+            .is_some_and(|d| d.approval_valid && d.svg.contains("(48.0) (REF)")));
+
+        // 7. Cold Save & Reopen `.hcproj` and `.hcad` preserving drawing config, PMI, signoff & 48 mm output
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_cycle12_p3_lifecycle_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let hcproj_path = tmp.join("dn110_20mm_revB.hcproj");
+        let hcad_path = tmp.join("dn110_20mm_revB.hcad");
+
+        app.save_hcproj_to_path(&hcproj_path).expect("save hcproj");
+        app.save_hcad_to_path(&hcad_path).expect("save hcad");
+
+        // Cold reopen .hcproj
+        let mut app_proj = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        app_proj.open_part_or_project_path(&hcproj_path);
+        assert!((app_proj.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert_eq!(
+            app_proj.workspaces.drawing.drawing_cfg.title,
+            "DN110_Freigabe_Test"
+        );
+        assert_eq!(
+            app_proj.workspaces.drawing.drawing_cfg.part_number,
+            "HB-110-SIGNOFF"
+        );
+        assert_eq!(app_proj.workspaces.drawing.drawing_cfg.revision, "B");
+        assert_eq!(app_proj.ctrl.doc.pmi_datums.len(), 1);
+        assert_eq!(app_proj.ctrl.doc.pmi_gdt.len(), 1);
+        let id_proj_reopened = app_proj
+            .live_drawing_identity()
+            .expect("reopened hcproj id");
+        assert!(
+            app_proj
+                .workspaces
+                .drawing
+                .drawing_cfg
+                .is_approved_for_identity(&id_proj_reopened),
+            "cold-reopened .hcproj must preserve valid SHA-256 signoff for 20 mm Rev B"
+        );
+        app_proj.center_mode = CenterMode::Drawing;
+        let out_proj = ctx.run(egui::RawInput::default(), |ctx| {
+            app_proj.show_drawing_panel(ctx)
+        });
+        let texts_proj: Vec<String> = collect_painted_texts(&out_proj)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(texts_proj
+            .iter()
+            .any(|t| t.contains("AKTUELL & ASSOZIATIV")));
+        assert!(texts_proj.iter().any(|t| t.contains("FREIGEGEBEN (Rev. B")));
+        let proj_svg = tmp.join("reopened_hcproj.svg");
+        app_proj
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &proj_svg,
+            )
+            .expect("export reopened hcproj svg");
+        let proj_svg_texts =
+            extract_svg_text_elements(&std::fs::read_to_string(&proj_svg).expect("read proj svg"));
+        assert!(proj_svg_texts.iter().any(|t| t == "(48.0) (REF)"));
+        assert!(proj_svg_texts
+            .iter()
+            .any(|t| t.contains("DN110_Freigabe_Test")));
+        assert!(proj_svg_texts.iter().any(|t| t.contains("Rev.: B")));
+
+        // Cold reopen .hcad
+        let mut app_hcad = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Empty"));
+        app_hcad.open_part_or_project_path(&hcad_path);
+        assert!((app_hcad.ctrl.resolved_parameters["Flansch_H"] - 20.0).abs() < 1e-9);
+        assert_eq!(app_hcad.ctrl.doc.pmi_datums.len(), 1);
+        assert_eq!(app_hcad.ctrl.doc.pmi_gdt.len(), 1);
+        assert_eq!(app_hcad.workspaces.drawing.drawing_cfg.datum_tags.len(), 1);
+        assert_eq!(
+            app_hcad.workspaces.drawing.drawing_cfg.gdt_callouts.len(),
+            1
+        );
+        app_hcad.center_mode = CenterMode::Drawing;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app_hcad.show_drawing_panel(ctx)
+        });
+        let hcad_svg = tmp.join("reopened_hcad.svg");
+        app_hcad
+            .export_drawing_to_path(
+                DrawingExportFormat::Svg,
+                DrawingExportPolicy::CurrentOnly,
+                false,
+                &hcad_svg,
+            )
+            .expect("export reopened hcad svg");
+        let hcad_svg_texts =
+            extract_svg_text_elements(&std::fs::read_to_string(&hcad_svg).expect("read hcad svg"));
+        assert!(hcad_svg_texts.iter().any(|t| t == "(48.0) (REF)"));
+        assert!(hcad_svg_texts.iter().any(|t| t.contains("0.015")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -3,7 +3,9 @@
 
 use crate::document::pdm::cleanup_pdm_temp_file;
 use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
-use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
+use hainbuch_core::drawing::{
+    generate_drawing_with_tnp, DrawingDocument, DrawingOutput, DrawingStateIdentity,
+};
 use hainbuch_core::fem::{
     run_adaptive_mesh_convergence, run_buckling_analysis_on_snapshot,
     run_buckling_analysis_with_context, run_elastoplastic_analysis_on_snapshot,
@@ -193,6 +195,8 @@ pub enum BackgroundResult {
     DrawingGeneration {
         doc_name: String,
         mesh_revision: u64,
+        job_generation: u64,
+        captured_identity: DrawingStateIdentity,
         output: Box<DrawingOutput>,
     },
     Visual3dDiff {
@@ -996,17 +1000,21 @@ impl BackgroundWorker {
         )
     }
 
-    /// Generates an ISO 216 technical drawing (OCCT HLR projection + SVG/DXF) off the UI thread.
+    /// Generates an ISO 216 technical drawing (OCCT HLR projection + SVG/DXF) off the UI thread,
+    /// stamped with a monotonic `job_generation` and immutable composite `DrawingStateIdentity`.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_drawing_generation(
         &mut self,
         doc: PartDocument,
         mesh_revision: u64,
+        job_generation: u64,
+        captured_identity: DrawingStateIdentity,
         solid: &BrepSolid,
         mesh: Arc<RenderMesh>,
         mass_props: MassProperties,
         mass_grams: f64,
         cfg: DrawingDocument,
+        tnp_registry: Option<TnpRegistry>,
     ) -> Result<(), String> {
         if self.is_busy() {
             return Err("Hintergrund-Berechnung laeuft bereits".into());
@@ -1014,10 +1022,20 @@ impl BackgroundWorker {
         let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
         let doc_name = doc.name.clone();
         self.spawn_job("2D-Zeichnung (OCCT HLR)".into(), move |_job_ctx| {
-            let output = generate_drawing(&doc, &solid_copy, &mesh, &mass_props, mass_grams, &cfg);
+            let output = generate_drawing_with_tnp(
+                &doc,
+                &solid_copy,
+                &mesh,
+                &mass_props,
+                mass_grams,
+                &cfg,
+                tnp_registry.as_ref(),
+            );
             Some(BackgroundResult::DrawingGeneration {
                 doc_name,
                 mesh_revision,
+                job_generation,
+                captured_identity,
                 output: Box::new(output),
             })
         })
@@ -1127,6 +1145,15 @@ mod tests {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.45);
         let solid = out.solid.as_ref().expect("solid");
+        let cfg = DrawingDocument::default();
+        let id = DrawingStateIdentity::for_part(
+            &doc,
+            Some(solid),
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
         let mut worker = BackgroundWorker::default();
 
         // 1. Submit an async HLR drawing job and immediately cancel -> must NOT be busy
@@ -1134,11 +1161,14 @@ mod tests {
             .submit_drawing_generation(
                 doc.clone(),
                 1,
+                11,
+                id.clone(),
                 solid,
                 Arc::new(out.mesh.clone()),
                 out.mass_props,
                 out.mass_grams,
-                DrawingDocument::default(),
+                cfg.clone(),
+                Some(out.tnp_registry.clone()),
             )
             .expect("submit drawing");
         assert!(worker.is_busy());
@@ -1151,11 +1181,14 @@ mod tests {
             .submit_drawing_generation(
                 doc,
                 2,
+                12,
+                id.clone(),
                 solid,
                 Arc::new(out.mesh),
                 out.mass_props,
                 out.mass_grams,
-                DrawingDocument::default(),
+                cfg,
+                Some(out.tnp_registry),
             )
             .expect("submit fresh drawing");
         let mut got = None;
@@ -1167,13 +1200,23 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        assert!(matches!(
-            got,
+        match got {
             Some(BackgroundResult::DrawingGeneration {
-                mesh_revision: 2,
+                mesh_revision,
+                job_generation,
+                captured_identity,
+                output,
                 ..
-            })
-        ));
+            }) => {
+                assert_eq!(mesh_revision, 2);
+                assert_eq!(job_generation, 12);
+                assert_eq!(captured_identity, id);
+                assert_eq!(output.source_identity.as_ref(), Some(&id));
+            }
+            _ => {
+                panic!("expected BackgroundResult::DrawingGeneration with matching gen & identity")
+            }
+        }
     }
 
     #[test]
