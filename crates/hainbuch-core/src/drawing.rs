@@ -569,14 +569,85 @@ pub struct StepPmiBindingEntry {
     pub reason: String,
 }
 
-/// Verification report returned by [`export_step_ap242_with_pmi_verified`].
+/// Semantic fidelity gate policy for ISO 10303-242 STEP + PMI export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StepAp242ExportFidelityPolicy {
+    /// Release-grade fail-closed policy: evaluates full semantic PMI fidelity BEFORE creating or
+    /// writing any byte to disk and returns `Err(...)` whenever ANY datum, GD&T callout, modifier,
+    /// dimensional tolerance, product-wide specification, or separated supplemental geometry
+    /// cannot be faithfully represented in native OCCT XCAF STEP AP242.
+    #[default]
+    StrictLossless,
+    /// Conscious opt-in exploratory export: permits writing a partial/degraded STEP AP242 file
+    /// while attaching a prominent, quantified [`StepAp242SemanticLossReport`] listing every
+    /// omitted or degraded specification (never presenting simplified tolerances as lossless).
+    ExploratoryAllowLoss,
+}
+
+/// Category of semantic PMI or supplemental-geometry loss detected prior to STEP AP242 export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepAp242SemanticLossCategory {
+    UnboundDatum,
+    UnboundGdt,
+    UnexportedDimension,
+    UnsupportedModifier,
+    ProductWideWithoutExplicitFaces,
+    CompositeFeatureControlFrame,
+    IncompleteHydrationReport,
+    SupplementalGeometryOmitted,
+}
+
+/// Itemized semantic-loss entry reported by [`StepAp242SemanticLossReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepAp242SemanticLossItem {
+    pub category: StepAp242SemanticLossCategory,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_entity_id: Option<u64>,
+    pub detail: String,
+}
+
+/// Quantified pre-export semantic fidelity audit returned by
+/// [`export_document_step_ap242_with_fidelity`] and [`export_step_ap242_with_pmi_verified`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepAp242SemanticLossReport {
+    pub policy: StepAp242ExportFidelityPolicy,
+    /// `true` ONLY when zero semantic PMI omissions, unsupported modifiers, unbound targets,
+    /// unexported dimensions, incomplete hydration flags, or omitted supplemental surfaces exist.
+    pub is_lossless: bool,
+    pub exported_datum_count: usize,
+    pub exported_gdt_count: usize,
+    pub exported_gdt_modifier_count: usize,
+    pub exported_dimension_count: usize,
+    pub unbound_datum_count: usize,
+    pub unbound_gdt_count: usize,
+    pub omitted_dimension_count: usize,
+    pub degraded_or_unsupported_modifier_count: usize,
+    pub omitted_product_wide_callout_count: usize,
+    pub omitted_composite_fcf_count: usize,
+    pub hydration_incomplete: bool,
+    #[serde(default)]
+    pub supplemental_geometry_omitted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loss_items: Vec<StepAp242SemanticLossItem>,
+    pub summary: String,
+}
+
+/// Verification report returned by [`export_step_ap242_with_pmi_verified`] and
+/// [`export_document_step_ap242_with_fidelity`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepPmiExportReport {
     pub bound_datum_count: usize,
     pub bound_gdt_count: usize,
+    #[serde(default)]
+    pub bound_gdt_modifier_count: usize,
+    #[serde(default)]
+    pub bound_dimension_count: usize,
     pub unbound_count: usize,
     pub bindings: Vec<StepPmiBindingEntry>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub semantic_loss_report: StepAp242SemanticLossReport,
 }
 
 fn parse_explicit_pmi_face_id(note: &str) -> Option<u32> {
@@ -646,6 +717,60 @@ fn gdt_symbol_to_pmi_kind(sym: GdtSymbol) -> hainbuch_kernel::PmiGdtKind {
 }
 
 /// Exports a STEP AP242 file with **native OCCT XCAF `XCAFDoc_DimTolTool` ISO 10303-242
+/// semantic PMI entities** (`GEOMETRIC_TOLERANCE` + verified modifiers, `DATUM`, and
+/// `DIMENSIONAL_SIZE` / `DIMENSIONAL_LOCATION` / `ANGULAR_*`) evaluated through a fail-closed
+/// pre-write semantic fidelity gate against `doc`.
+///
+/// - [`StepAp242ExportFidelityPolicy::StrictLossless`]: evaluates FULL semantic fidelity BEFORE
+///   creating or writing any byte to disk; aborts with itemized `Err(...)` whenever ANY unbound
+///   datum/GD&T, unexported dimension, unsupported modifier (e.g. `(P)`, `DefinedAreaUnit`,
+///   composite FCF), product-wide faceless callout (e.g. `T19`), incomplete hydration report, or
+///   omitted supplemental surface (`Fill.1`) is present.
+/// - [`StepAp242ExportFidelityPolicy::ExploratoryAllowLoss`]: requires explicit conscious opt-in,
+///   exports all natively representable entities (including `D1` and verified `(M)`/`(L)`/`<ST>`/
+///   `(F)`/`(T)` modifiers), and attaches a prominent, quantified [`StepAp242SemanticLossReport`].
+pub fn export_document_step_ap242_with_fidelity(
+    doc: &crate::PartDocument,
+    solid: &BrepSolid,
+    drw: &DrawingOutput,
+    path: &std::path::Path,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    strict_bindings: bool,
+    fidelity_policy: StepAp242ExportFidelityPolicy,
+) -> Result<StepPmiExportReport, String> {
+    export_step_ap242_internal(
+        Some(doc),
+        solid,
+        drw,
+        path,
+        tnp_registry,
+        strict_bindings,
+        fidelity_policy,
+    )
+}
+
+/// Evaluates [`StepAp242SemanticLossReport`] for `doc` + `drw` without writing any file to disk
+/// (used by Desktop UI / Agent diagnostics to inspect release-grade exportability upfront).
+pub fn evaluate_document_step_ap242_fidelity(
+    doc: &crate::PartDocument,
+    solid: &BrepSolid,
+    drw: &DrawingOutput,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    strict_bindings: bool,
+    fidelity_policy: StepAp242ExportFidelityPolicy,
+) -> StepAp242SemanticLossReport {
+    let prepared = prepare_step_ap242_pmi_payload(
+        Some(doc),
+        solid,
+        drw,
+        tnp_registry,
+        strict_bindings,
+        fidelity_policy,
+    );
+    prepared.report.semantic_loss_report
+}
+
+/// Exports a STEP AP242 file with **native OCCT XCAF `XCAFDoc_DimTolTool` ISO 10303-242
 /// semantic PMI entities** (`GEOMETRIC_TOLERANCE`, `DATUM`) bound deterministically to verified
 /// B-Rep faces — never using arbitrary round-robin indices or incompatible surface fallbacks.
 ///
@@ -662,18 +787,48 @@ pub fn export_step_ap242_with_pmi_verified(
     tnp_registry: Option<&crate::tnp::TnpRegistry>,
     strict_bindings: bool,
 ) -> Result<StepPmiExportReport, String> {
-    let pmi_json_path = path.with_extension("pmi.json");
-    ensure_not_symlink(path)?;
-    ensure_not_symlink(&pmi_json_path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty()
-            && parent != std::path::Path::new("/tmp")
-            && parent != std::path::Path::new("/var")
-        {
-            ensure_not_symlink(parent)?;
-        }
-    }
+    let policy = if strict_bindings {
+        StepAp242ExportFidelityPolicy::StrictLossless
+    } else {
+        StepAp242ExportFidelityPolicy::ExploratoryAllowLoss
+    };
+    export_step_ap242_internal(
+        None,
+        solid,
+        drw,
+        path,
+        tnp_registry,
+        strict_bindings,
+        policy,
+    )
+}
 
+struct PreparedStepAp242Payload {
+    report: StepPmiExportReport,
+    pmi_datums: Vec<hainbuch_kernel::PmiDatumSpec>,
+    pmi_gdts: Vec<hainbuch_kernel::PmiGdtSpec>,
+    pmi_dims: Vec<hainbuch_kernel::PmiDimensionSpec>,
+}
+
+fn parse_step_entity_id_from_note(note: &str) -> Option<u64> {
+    let idx = note.find("STEP #")?;
+    let rest = &note[idx + 6..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn prepare_step_ap242_pmi_payload(
+    doc_opt: Option<&crate::PartDocument>,
+    solid: &BrepSolid,
+    drw: &DrawingOutput,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    strict_bindings: bool,
+    fidelity_policy: StepAp242ExportFidelityPolicy,
+) -> PreparedStepAp242Payload {
     let mesh = solid.tessellate(0.4, 0.35);
     let char_len_mm = {
         let mut bmin = [f64::INFINITY; 3];
@@ -705,6 +860,10 @@ pub fn export_step_ap242_with_pmi_verified(
     };
 
     let mut report = StepPmiExportReport::default();
+    let mut loss = StepAp242SemanticLossReport {
+        policy: fidelity_policy,
+        ..StepAp242SemanticLossReport::default()
+    };
     let mut seen_datums: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut bound_datum_normals: Vec<[f32; 3]> = Vec::new();
     let mut bound_datum_letters: std::collections::BTreeSet<String> =
@@ -833,6 +992,13 @@ pub fn export_step_ap242_with_pmi_verified(
                 "Datum '{letter}' ohne gültige B-Rep-Flächenbindung (Unbound — nicht in XCAF STEP-PMI exportiert)"
             );
             report.warnings.push(msg.clone());
+            loss.unbound_datum_count += 1;
+            loss.loss_items.push(StepAp242SemanticLossItem {
+                category: StepAp242SemanticLossCategory::UnboundDatum,
+                label: format!("Datum {letter}"),
+                step_entity_id: None,
+                detail: msg.clone(),
+            });
             report.bindings.push(StepPmiBindingEntry {
                 entity_kind: "DATUM".into(),
                 label: letter,
@@ -844,9 +1010,10 @@ pub fn export_step_ap242_with_pmi_verified(
         }
     }
 
-    // 2. Resolve GD&T callouts with strict surface-type & datum-reference checks
+    // 2. Resolve GD&T callouts with strict surface-type, datum-reference & verified-modifier checks
     let mut pmi_gdts: Vec<hainbuch_kernel::PmiGdtSpec> = Vec::new();
-    for g in &drw.config.gdt_callouts {
+    let mut exported_gdt_modifier_count = 0usize;
+    for (g_idx, g) in drw.config.gdt_callouts.iter().enumerate() {
         if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
             continue;
         }
@@ -1038,12 +1205,30 @@ pub fn export_step_ap242_with_pmi_verified(
             .filter(|_| datum_refs_ok)
             .and_then(|(fid, src, reason)| face_by_id(fid).map(|f| (fid, f, src, reason)))
         {
+            let mut mods: Vec<hainbuch_kernel::PmiGdtModifier> = Vec::new();
+            if let Some(doc) = doc_opt {
+                let note_eid = parse_step_entity_id_from_note(&g.note);
+                let mut seen_mods: std::collections::BTreeSet<hainbuch_kernel::PmiGdtModifier> =
+                    std::collections::BTreeSet::new();
+                for gm in &doc.pmi_gdt_modifiers {
+                    let matched = if let (Some(neid), Some(geid)) = (note_eid, gm.step_entity_id) {
+                        neid == geid
+                    } else {
+                        gm.gdt_index == g_idx && drw.config.gdt_callouts.len() == doc.pmi_gdt.len()
+                    };
+                    if matched && seen_mods.insert(gm.modifier) {
+                        mods.push(gm.modifier);
+                    }
+                }
+            }
+            exported_gdt_modifier_count += mods.len();
             pmi_gdts.push(hainbuch_kernel::PmiGdtSpec {
                 gdt_type: gdt_symbol_to_pmi_kind(g.symbol),
                 tolerance_mm: g.tolerance_mm,
                 face_id: fid,
                 datum_letter: dref_raw,
                 note: g.note.clone(),
+                modifiers: mods,
             });
             report.bindings.push(StepPmiBindingEntry {
                 entity_kind: "GDT".into(),
@@ -1059,6 +1244,13 @@ pub fn export_step_ap242_with_pmi_verified(
                 g.note
             );
             report.warnings.push(msg.clone());
+            loss.unbound_gdt_count += 1;
+            loss.loss_items.push(StepAp242SemanticLossItem {
+                category: StepAp242SemanticLossCategory::UnboundGdt,
+                label: label.clone(),
+                step_entity_id: parse_step_entity_id_from_note(&g.note),
+                detail: msg.clone(),
+            });
             report.bindings.push(StepPmiBindingEntry {
                 entity_kind: "GDT".into(),
                 label,
@@ -1070,25 +1262,467 @@ pub fn export_step_ap242_with_pmi_verified(
         }
     }
 
+    // 3. Resolve hydrated ISO 10303-242 dimensional tolerances (D1..D17, angular, range)
+    //    for native OCCT XCAF `XCAFDimTolObjects_DimensionObject` export.
+    let mut pmi_dims: Vec<hainbuch_kernel::PmiDimensionSpec> = Vec::new();
+    let resolve_dim_face = |tnp_key: Option<&crate::tnp::TnpFaceKey>,
+                            fid_opt: Option<u32>,
+                            sig_opt: Option<&crate::FaceSignature>|
+     -> Option<(u32, StepPmiBindingSource)> {
+        if let Some(tk) = tnp_key {
+            if let Some(reg) = tnp_registry {
+                if let crate::tnp::TnpResolutionOutcome::Resolved(hits) =
+                    reg.resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne)
+                {
+                    if hits.len() == 1 && face_by_id(hits[0]).is_some() {
+                        return Some((hits[0], StepPmiBindingSource::ExplicitTnp));
+                    }
+                }
+            }
+        }
+        if let Some(fid) = fid_opt {
+            if let Some(f) = face_by_id(fid) {
+                if let Some(sig) = sig_opt {
+                    if sig.matches_live_face(f, char_len_mm) {
+                        return Some((fid, StepPmiBindingSource::VerifiedFaceSignature));
+                    }
+                } else if !strict_bindings {
+                    return Some((fid, StepPmiBindingSource::ExplicitFaceId));
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(doc) = doc_opt {
+        for dim in &doc.pmi_dimensions {
+            let mut first_ids: Vec<u32> = Vec::new();
+            let mut primary_source = StepPmiBindingSource::Unbound;
+            for fb in &dim.target_faces {
+                if let Some((fid, src)) = resolve_dim_face(
+                    fb.tnp_face_key.as_ref(),
+                    fb.target_face_id,
+                    fb.target_face_signature.as_ref(),
+                ) {
+                    if !first_ids.contains(&fid) {
+                        first_ids.push(fid);
+                        if primary_source == StepPmiBindingSource::Unbound {
+                            primary_source = src;
+                        }
+                    }
+                }
+            }
+            if first_ids.is_empty() {
+                if let Some((fid, src)) = resolve_dim_face(
+                    dim.tnp_face_key.as_ref(),
+                    dim.target_face_id,
+                    dim.target_face_signature.as_ref(),
+                ) {
+                    first_ids.push(fid);
+                    primary_source = src;
+                }
+            }
+
+            let mut second_ids: Vec<u32> = Vec::new();
+            for fb in &dim.secondary_faces {
+                if let Some((fid, _)) = resolve_dim_face(
+                    fb.tnp_face_key.as_ref(),
+                    fb.target_face_id,
+                    fb.target_face_signature.as_ref(),
+                ) {
+                    if !second_ids.contains(&fid) {
+                        second_ids.push(fid);
+                    }
+                }
+            }
+
+            let dim_kind = match (dim.kind, dim.is_angular) {
+                (crate::step_validation::StepPmiDimensionKind::Size, true) => {
+                    hainbuch_kernel::PmiDimensionKind::SizeAngular
+                }
+                (crate::step_validation::StepPmiDimensionKind::Location, true) => {
+                    hainbuch_kernel::PmiDimensionKind::LocationAngular
+                }
+                (crate::step_validation::StepPmiDimensionKind::Location, false) => {
+                    hainbuch_kernel::PmiDimensionKind::LocationLinearDistance
+                }
+                (crate::step_validation::StepPmiDimensionKind::Size, false) => {
+                    if dim.name.eq_ignore_ascii_case("diameter") {
+                        hainbuch_kernel::PmiDimensionKind::SizeDiameter
+                    } else if dim.name.eq_ignore_ascii_case("radius") {
+                        hainbuch_kernel::PmiDimensionKind::SizeRadius
+                    } else {
+                        hainbuch_kernel::PmiDimensionKind::SizeThickness
+                    }
+                }
+            };
+            let is_location = matches!(
+                dim_kind,
+                hainbuch_kernel::PmiDimensionKind::LocationLinearDistance
+                    | hainbuch_kernel::PmiDimensionKind::LocationAngular
+            );
+
+            let has_valid_range = match (dim.lower_limit_si, dim.upper_limit_si) {
+                (Some(lo), Some(hi)) => {
+                    lo.is_finite() && hi.is_finite() && lo <= hi && (is_location || lo > 0.0)
+                }
+                _ => false,
+            };
+            let has_valid_nominal = match dim.nominal_si {
+                Some(nom) => {
+                    let tol_ok = match (dim.lower_tol_si, dim.upper_tol_si) {
+                        (Some(lo), Some(hi)) => lo.is_finite() && hi.is_finite() && lo <= hi,
+                        (Some(lo), None) => lo.is_finite(),
+                        (None, Some(hi)) => hi.is_finite(),
+                        (None, None) => true,
+                    };
+                    nom.is_finite() && (is_location || nom > 0.0) && tol_ok
+                }
+                None => false,
+            };
+
+            let faces_ok = !first_ids.is_empty() && (!is_location || !second_ids.is_empty());
+            let values_ok = has_valid_range || has_valid_nominal;
+            let label = format!("STEP #{} {}", dim.step_entity_id, dim.formatted_si);
+
+            if faces_ok && values_ok {
+                let first_fid = first_ids[0];
+                let surf_kind = face_by_id(first_fid).map(|f| f.surface_type);
+                pmi_dims.push(hainbuch_kernel::PmiDimensionSpec {
+                    kind: dim_kind,
+                    name: dim.name.clone(),
+                    first_face_ids: first_ids,
+                    second_face_ids: if is_location { second_ids } else { Vec::new() },
+                    nominal_si: if has_valid_range {
+                        None
+                    } else {
+                        dim.nominal_si
+                    },
+                    lower_tol_si: if has_valid_range {
+                        None
+                    } else {
+                        dim.lower_tol_si
+                    },
+                    upper_tol_si: if has_valid_range {
+                        None
+                    } else {
+                        dim.upper_tol_si
+                    },
+                    lower_limit_si: if has_valid_range {
+                        dim.lower_limit_si
+                    } else {
+                        None
+                    },
+                    upper_limit_si: if has_valid_range {
+                        dim.upper_limit_si
+                    } else {
+                        None
+                    },
+                });
+                report.bindings.push(StepPmiBindingEntry {
+                    entity_kind: "DIMENSION".into(),
+                    label,
+                    face_id: Some(first_fid),
+                    surface_kind: surf_kind,
+                    binding_source: primary_source,
+                    reason: format!("Native XCAF Dimension ({dim_kind:?})"),
+                });
+            } else {
+                let detail = if first_ids.is_empty() {
+                    format!(
+                        "Dimension {label} ohne gültige B-Rep-Primärflächenbindung (nicht in XCAF STEP-PMI exportiert)"
+                    )
+                } else if is_location && second_ids.is_empty() {
+                    format!(
+                        "Lage-Dimension {label} ohne gültige Sekundärflächenbindung (nicht in XCAF STEP-PMI exportiert)"
+                    )
+                } else {
+                    format!(
+                        "Dimension {label} ohne gültige SI-Nenn-/Grenzwertdaten (nicht in XCAF STEP-PMI exportiert)"
+                    )
+                };
+                report.warnings.push(detail.clone());
+                loss.omitted_dimension_count += 1;
+                loss.loss_items.push(StepAp242SemanticLossItem {
+                    category: StepAp242SemanticLossCategory::UnexportedDimension,
+                    label: label.clone(),
+                    step_entity_id: Some(dim.step_entity_id),
+                    detail: detail.clone(),
+                });
+                report.bindings.push(StepPmiBindingEntry {
+                    entity_kind: "DIMENSION".into(),
+                    label,
+                    face_id: None,
+                    surface_kind: None,
+                    binding_source: StepPmiBindingSource::Unbound,
+                    reason: detail,
+                });
+            }
+        }
+
+        // 4. Audit all fail-closed unsupported/complex PMI records from PartDocument
+        for u in &doc.pmi_unsupported_or_complex {
+            use crate::step_validation::StepPmiUnsupportedKind as UK;
+            let cat = match u.kind {
+                UK::ProductWideWithoutExplicitFaces => {
+                    loss.omitted_product_wide_callout_count += 1;
+                    StepAp242SemanticLossCategory::ProductWideWithoutExplicitFaces
+                }
+                UK::CompositeFeatureControlFrame => {
+                    loss.omitted_composite_fcf_count += 1;
+                    StepAp242SemanticLossCategory::CompositeFeatureControlFrame
+                }
+                UK::ProjectedToleranceZone
+                | UK::MaterialConditionModifier
+                | UK::UnequalBilateralProfile
+                | UK::DefinedAreaUnit
+                | UK::OtherComplexModifier
+                | UK::UnsupportedToleranceType => {
+                    loss.degraded_or_unsupported_modifier_count += 1;
+                    StepAp242SemanticLossCategory::UnsupportedModifier
+                }
+                UK::UnresolvedTargetFace | UK::UnresolvableUnit => {
+                    if u.entity_kind == "DIMENSION" {
+                        loss.omitted_dimension_count += 1;
+                        StepAp242SemanticLossCategory::UnexportedDimension
+                    } else if u.entity_kind == "DATUM" {
+                        loss.unbound_datum_count += 1;
+                        StepAp242SemanticLossCategory::UnboundDatum
+                    } else {
+                        loss.unbound_gdt_count += 1;
+                        StepAp242SemanticLossCategory::UnboundGdt
+                    }
+                }
+            };
+            loss.loss_items.push(StepAp242SemanticLossItem {
+                category: cat,
+                label: u.label.clone(),
+                step_entity_id: Some(u.step_entity_id),
+                detail: u.detail.clone(),
+            });
+        }
+
+        if let Some(ref hrep) = doc.pmi_hydration_report {
+            if !hrep.is_release_grade_complete {
+                loss.hydration_incomplete = true;
+                if loss.loss_items.is_empty() {
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::IncompleteHydrationReport,
+                        label: "StepPmiHydrationReport".into(),
+                        step_entity_id: None,
+                        detail: format!(
+                            "PMI-Hydrierung aus '{}' meldet is_release_grade_complete=false (Warnungen: {}).",
+                            hrep.source_path,
+                            hrep.warnings.join("; ")
+                        ),
+                    });
+                }
+            }
+        }
+
+        for prov in &doc.step_import_provenance {
+            if prov.supplemental_geometry_omitted_from_primary_solid {
+                loss.supplemental_geometry_omitted = true;
+                let names = if prov.supplemental_entity_names.is_empty() {
+                    "unnamed".to_string()
+                } else {
+                    prov.supplemental_entity_names.join(", ")
+                };
+                loss.loss_items.push(StepAp242SemanticLossItem {
+                    category: StepAp242SemanticLossCategory::SupplementalGeometryOmitted,
+                    label: format!("Supplemental [{names}]"),
+                    step_entity_id: None,
+                    detail: format!(
+                        "{} abgetrennte Konstruktions-/Hilfs-Shell(s) ({} Flaeche(n), {:.2} mm², Namen: {names}) aus '{}' sind im Haupt-Volumenkoerper nicht enthalten.",
+                        prov.supplemental_shell_count,
+                        prov.supplemental_face_count,
+                        prov.supplemental_area_mm2,
+                        prov.source_path
+                    ),
+                });
+            }
+        }
+    }
+
     report.bound_datum_count = pmi_datums.len();
     report.bound_gdt_count = pmi_gdts.len();
+    report.bound_gdt_modifier_count = exported_gdt_modifier_count;
+    report.bound_dimension_count = pmi_dims.len();
     report.unbound_count = report
         .bindings
         .iter()
         .filter(|b| b.binding_source == StepPmiBindingSource::Unbound)
         .count();
 
-    if strict_bindings && report.unbound_count > 0 {
+    loss.exported_datum_count = report.bound_datum_count;
+    loss.exported_gdt_count = report.bound_gdt_count;
+    loss.exported_gdt_modifier_count = report.bound_gdt_modifier_count;
+    loss.exported_dimension_count = report.bound_dimension_count;
+    loss.is_lossless = loss.loss_items.is_empty()
+        && !loss.hydration_incomplete
+        && loss.unbound_datum_count == 0
+        && loss.unbound_gdt_count == 0
+        && loss.omitted_dimension_count == 0
+        && loss.degraded_or_unsupported_modifier_count == 0
+        && loss.omitted_product_wide_callout_count == 0
+        && loss.omitted_composite_fcf_count == 0
+        && !loss.supplemental_geometry_omitted;
+
+    loss.summary = if loss.is_lossless {
+        format!(
+            "Verlustfreier AP242-PMI-Export ({} Bezuege, {} GD&T [{} Modifikatoren], {} Dimensionen, 0 Verluste)",
+            loss.exported_datum_count,
+            loss.exported_gdt_count,
+            loss.exported_gdt_modifier_count,
+            loss.exported_dimension_count
+        )
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if loss.unbound_datum_count > 0 {
+            parts.push(format!("{} ungebundene Bezuege", loss.unbound_datum_count));
+        }
+        if loss.unbound_gdt_count > 0 {
+            parts.push(format!("{} ungebundene GD&T", loss.unbound_gdt_count));
+        }
+        if loss.omitted_dimension_count > 0 {
+            parts.push(format!(
+                "{} nicht exportierte Dimension(en)",
+                loss.omitted_dimension_count
+            ));
+        }
+        if loss.degraded_or_unsupported_modifier_count > 0 {
+            parts.push(format!(
+                "{} nicht nativ exportierbare Modifikator(en)",
+                loss.degraded_or_unsupported_modifier_count
+            ));
+        }
+        if loss.omitted_product_wide_callout_count > 0 {
+            parts.push(format!(
+                "{} produktweite Callout(s) ohne Flaeche",
+                loss.omitted_product_wide_callout_count
+            ));
+        }
+        if loss.omitted_composite_fcf_count > 0 {
+            parts.push(format!(
+                "{} Composite-FCF-Segment(e)",
+                loss.omitted_composite_fcf_count
+            ));
+        }
+        if loss.supplemental_geometry_omitted {
+            parts.push("abgetrennte Hilfsflaechen (z. B. Fill.1) nicht im Hauptkoerper".into());
+        }
+        if loss.hydration_incomplete && parts.is_empty() {
+            parts.push("unvollstaendige PMI-Hydrierung".into());
+        }
+        format!(
+            "SEMANTISCHER VERLUST ({} Positionen: {}) — exportiert: {} Bezuege, {} GD&T [{} Modifikatoren], {} Dimensionen",
+            loss.loss_items.len(),
+            parts.join(", "),
+            loss.exported_datum_count,
+            loss.exported_gdt_count,
+            loss.exported_gdt_modifier_count,
+            loss.exported_dimension_count
+        )
+    };
+
+    report.semantic_loss_report = loss;
+
+    PreparedStepAp242Payload {
+        report,
+        pmi_datums,
+        pmi_gdts,
+        pmi_dims,
+    }
+}
+
+fn export_step_ap242_internal(
+    doc_opt: Option<&crate::PartDocument>,
+    solid: &BrepSolid,
+    drw: &DrawingOutput,
+    path: &std::path::Path,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+    strict_bindings: bool,
+    fidelity_policy: StepAp242ExportFidelityPolicy,
+) -> Result<StepPmiExportReport, String> {
+    let pmi_json_path = path.with_extension("pmi.json");
+    ensure_not_symlink(path)?;
+    ensure_not_symlink(&pmi_json_path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && parent != std::path::Path::new("/tmp")
+            && parent != std::path::Path::new("/var")
+        {
+            ensure_not_symlink(parent)?;
+        }
+    }
+
+    let prepared = prepare_step_ap242_pmi_payload(
+        doc_opt,
+        solid,
+        drw,
+        tnp_registry,
+        strict_bindings,
+        fidelity_policy,
+    );
+    let report = prepared.report;
+    let pmi_datums = prepared.pmi_datums;
+    let pmi_gdts = prepared.pmi_gdts;
+    let pmi_dims = prepared.pmi_dims;
+
+    // FAIL-CLOSED GATE BEFORE CREATING OR WRITING ANY BYTE TO DISK!
+    let strict_unbound_count = if fidelity_policy == StepAp242ExportFidelityPolicy::StrictLossless {
+        report.unbound_count
+    } else {
+        // Under explicit ExploratoryAllowLoss, strict_bindings still forbids unbound Datums or
+        // GD&T callouts (zero heuristic fallback), while non-face-bound hydrated dimensions
+        // (e.g. EDGE_CURVE-targeted DIMENSIONAL_LOCATION) are omitted and itemized in
+        // `semantic_loss_report`.
+        report.semantic_loss_report.unbound_datum_count
+            + report.semantic_loss_report.unbound_gdt_count
+    };
+    if strict_bindings && strict_unbound_count > 0 {
         return Err(format!(
-            "Strikter STEP AP242 PMI-Export abgelehnt: {} PMI-Element(e) ohne gültige/kompatible B-Rep-Flächenbindung ({})",
-            report.unbound_count,
+            "Strikter STEP AP242 PMI-Export abgelehnt (keine Datei geschrieben): {} PMI-Element(e) ohne gültige/kompatible B-Rep-Flächenbindung ({})",
+            strict_unbound_count,
             report.warnings.join("; ")
         ));
     }
+    if fidelity_policy == StepAp242ExportFidelityPolicy::StrictLossless
+        && !report.semantic_loss_report.is_lossless
+    {
+        let preview_items: Vec<String> = report
+            .semantic_loss_report
+            .loss_items
+            .iter()
+            .take(6)
+            .map(|it| format!("[{:?}] {}: {}", it.category, it.label, it.detail))
+            .collect();
+        let more = report
+            .semantic_loss_report
+            .loss_items
+            .len()
+            .saturating_sub(preview_items.len());
+        let suffix = if more > 0 {
+            format!(" (+{more} weitere)")
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "Strikter STEP AP242 PMI-Export abgelehnt (keine Datei geschrieben): {} | Details: {}{suffix}",
+            report.semantic_loss_report.summary,
+            preview_items.join(" ; ")
+        ));
+    }
 
-    if !pmi_gdts.is_empty() || !pmi_datums.is_empty() {
+    if !pmi_gdts.is_empty() || !pmi_datums.is_empty() || !pmi_dims.is_empty() {
         solid
-            .export_step_ap242_semantic_pmi(path, &drw.config.title, &pmi_gdts, &pmi_datums)
+            .export_step_ap242_semantic_pmi_with_dimensions(
+                path,
+                &drw.config.title,
+                &pmi_gdts,
+                &pmi_datums,
+                &pmi_dims,
+            )
             .map_err(|e| format!("STEP AP242 Semantic PMI Export fehlgeschlagen: {e}"))?;
     } else {
         solid
@@ -1104,6 +1738,16 @@ pub fn export_step_ap242_with_pmi_verified(
     };
     let mut pmi = String::from("\n/* HAINBUCH_CAD_STEP_AP242_PMI_BEGIN\n");
     let _ = writeln!(pmi, "SCHEMA: AP242DIS (ISO 10303-242 / ISO 16792)");
+    let _ = writeln!(
+        pmi,
+        "FIDELITY_POLICY: {:?} | IS_LOSSLESS: {}",
+        report.semantic_loss_report.policy, report.semantic_loss_report.is_lossless
+    );
+    let _ = writeln!(
+        pmi,
+        "FIDELITY_SUMMARY: {}",
+        sanitize_step_comment(&report.semantic_loss_report.summary)
+    );
     let _ = writeln!(pmi, "PART: {}", sanitize_step_comment(&drw.config.title));
     let _ = writeln!(
         pmi,
@@ -1132,9 +1776,22 @@ pub fn export_step_ap242_with_pmi_verified(
     );
     let _ = writeln!(
         pmi,
-        "PMI_BINDING_SUMMARY: bound_datums={}, bound_gdt={}, unbound={}",
-        report.bound_datum_count, report.bound_gdt_count, report.unbound_count
+        "PMI_BINDING_SUMMARY: bound_datums={}, bound_gdt={}, bound_gdt_modifiers={}, bound_dims={}, unbound={}",
+        report.bound_datum_count,
+        report.bound_gdt_count,
+        report.bound_gdt_modifier_count,
+        report.bound_dimension_count,
+        report.unbound_count
     );
+    for item in &report.semantic_loss_report.loss_items {
+        let _ = writeln!(
+            pmi,
+            "SEMANTIC_LOSS: {:?} | {} | {}",
+            item.category,
+            sanitize_step_comment(&item.label),
+            sanitize_step_comment(&item.detail)
+        );
+    }
     for b in &report.bindings {
         let _ = writeln!(
             pmi,
@@ -1183,6 +1840,9 @@ pub fn export_step_ap242_with_pmi_verified(
     let sidecar = serde_json::json!({
         "schema": "AP242DIS",
         "pmi_standard": "ISO 16792",
+        "fidelity_policy": report.semantic_loss_report.policy,
+        "is_lossless_pmi": report.semantic_loss_report.is_lossless,
+        "semantic_loss_report": report.semantic_loss_report,
         "part_title": drw.config.title,
         "part_number": drw.config.part_number,
         "revision": drw.config.revision,
@@ -1191,9 +1851,14 @@ pub fn export_step_ap242_with_pmi_verified(
         "surface_finish": drw.config.surface_finish,
         "datum_tags": drw.config.datum_tags,
         "gdt_callouts": drw.config.gdt_callouts,
+        "bound_gdt_modifier_count": report.bound_gdt_modifier_count,
+        "bound_dimension_count": report.bound_dimension_count,
         "pmi_bindings": report.bindings,
         "unbound_pmi_count": report.unbound_count,
         "binding_warnings": report.warnings,
+        "hydrated_dimensions": doc_opt.map(|d| &d.pmi_dimensions),
+        "unsupported_or_complex": doc_opt.map(|d| &d.pmi_unsupported_or_complex),
+        "step_import_provenance": doc_opt.map(|d| &d.step_import_provenance),
         "dimensions": drw.config.manual_dimensions.iter().map(|m| m.formatted_label()).collect::<Vec<_>>(),
         "threads": drw.detected_threads.iter().map(|t| serde_json::json!({
             "designation": t.designation,

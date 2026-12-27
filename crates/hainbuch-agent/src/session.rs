@@ -1321,6 +1321,15 @@ impl AgentSession {
                     json!({ "diagnostics": diags }),
                 );
             }
+            self.doc
+                .record_step_import_provenance(&self.last_build.step_import_reports);
+            if matches!(ext.as_str(), "step" | "stp") {
+                let _ = self.doc.hydrate_step_semantic_pmi(
+                    &path,
+                    &self.last_build.mesh,
+                    &self.last_build.tnp_registry,
+                );
+            }
             self.history.push(prev_doc);
             self.clear_auxiliary_session_caches();
             return ToolResult::ok(self.state_summary_json());
@@ -2499,11 +2508,52 @@ impl AgentSession {
             Err(msg) => return ToolResult::err(msg, json!({ "type": ftype })),
         };
 
+        let imported_step_path = match &kind {
+            FeatureKind::ImportedStep { path }
+                if !dry_run
+                    && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp")
+                    }) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+
         match self.run_transactional(dry_run, auto_rollback, |doc| {
             let fid = doc.push_feature(name, kind);
             Ok((Some(fid), json!({ "type": ftype })))
         }) {
-            Ok((_fid, payload)) => ToolResult::ok(payload),
+            Ok((_fid, mut payload)) => {
+                if let Some(step_path) = imported_step_path {
+                    self.doc
+                        .record_step_import_provenance(&self.last_build.step_import_reports);
+                    if self.last_build.solid.is_some() && !self.last_build.mesh.faces.is_empty() {
+                        if let Ok(hyd_rep) = self.doc.hydrate_step_semantic_pmi(
+                            &step_path,
+                            &self.last_build.mesh,
+                            &self.last_build.tnp_registry,
+                        ) {
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert(
+                                    "pmi_hydration_report".into(),
+                                    serde_json::to_value(&hyd_rep).unwrap_or(Value::Null),
+                                );
+                            }
+                        }
+                    }
+                    if !self.doc.step_import_provenance.is_empty() {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert(
+                                "step_import_provenance".into(),
+                                serde_json::to_value(&self.doc.step_import_provenance)
+                                    .unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+                ToolResult::ok(payload)
+            }
             Err(err_res) => err_res,
         }
     }
@@ -8092,10 +8142,18 @@ impl AgentSession {
         }
 
         if format == "step_ap242" || format == "ap242" {
-            let drw_cfg = self
+            let mut drw_cfg = self
                 .last_drawing
                 .clone()
                 .unwrap_or_else(|| DrawingDocument::for_part(&self.doc));
+            // Keep hydrated document PMI synchronized into drawing config when no custom drawing
+            // annotations overrode them, so imported STEP AP242 PMI flows end-to-end into export.
+            if drw_cfg.datum_tags.is_empty() && !self.doc.pmi_datums.is_empty() {
+                drw_cfg.datum_tags = self.doc.pmi_datums.clone();
+            }
+            if drw_cfg.gdt_callouts.is_empty() && !self.doc.pmi_gdt.is_empty() {
+                drw_cfg.gdt_callouts = self.doc.pmi_gdt.clone();
+            }
             let drw_out = generate_drawing(
                 &self.doc,
                 solid,
@@ -8108,12 +8166,23 @@ impl AgentSession {
                 .get("strict_pmi_bindings")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            return match hainbuch_core::drawing::export_step_ap242_with_pmi_verified(
+            let allow_lossy = args
+                .get("allow_lossy_pmi_export")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let fidelity_policy = if allow_lossy {
+                hainbuch_core::drawing::StepAp242ExportFidelityPolicy::ExploratoryAllowLoss
+            } else {
+                hainbuch_core::drawing::StepAp242ExportFidelityPolicy::StrictLossless
+            };
+            return match hainbuch_core::drawing::export_document_step_ap242_with_fidelity(
+                &self.doc,
                 solid,
                 &drw_out,
                 &p,
                 Some(&self.last_build.tnp_registry),
                 strict_pmi,
+                fidelity_policy,
             ) {
                 Ok(pmi_rep) => {
                     let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
@@ -8125,8 +8194,13 @@ impl AgentSession {
                         "output_path": p.to_string_lossy(),
                         "pmi_sidecar_path": pmi_json_path.to_string_lossy(),
                         "bytes_written": size,
+                        "fidelity_policy": pmi_rep.semantic_loss_report.policy,
+                        "is_lossless_pmi": pmi_rep.semantic_loss_report.is_lossless,
+                        "semantic_loss_report": pmi_rep.semantic_loss_report,
                         "bound_datum_count": pmi_rep.bound_datum_count,
                         "bound_gdt_count": pmi_rep.bound_gdt_count,
+                        "bound_gdt_modifier_count": pmi_rep.bound_gdt_modifier_count,
+                        "bound_dimension_count": pmi_rep.bound_dimension_count,
                         "unbound_pmi_count": pmi_rep.unbound_count,
                         "pmi_bindings": pmi_rep.bindings,
                         "pmi_warnings": pmi_rep.warnings,
@@ -8134,7 +8208,27 @@ impl AgentSession {
                         "mass_properties": Self::mass_props_json(&self.last_build),
                     }))
                 }
-                Err(e) => ToolResult::err(format!("STEP AP242 PMI export failed: {e}"), json!({})),
+                Err(e) => {
+                    let loss_rep = hainbuch_core::drawing::evaluate_document_step_ap242_fidelity(
+                        &self.doc,
+                        solid,
+                        &drw_out,
+                        Some(&self.last_build.tnp_registry),
+                        strict_pmi,
+                        fidelity_policy,
+                    );
+                    ToolResult::err(
+                        format!("STEP AP242 PMI export failed: {e}"),
+                        json!({
+                            "format": "step_ap242",
+                            "fidelity_policy": fidelity_policy,
+                            "is_lossless_pmi": loss_rep.is_lossless,
+                            "semantic_loss_report": loss_rep,
+                            "file_written": false,
+                            "hint": "Set allow_lossy_pmi_export=true only for conscious exploratory (non-release) export."
+                        }),
+                    )
+                }
             };
         }
 

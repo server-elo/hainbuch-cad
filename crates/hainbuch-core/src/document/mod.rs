@@ -499,10 +499,18 @@ impl FeatureKind {
 
 /// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
 /// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch,
-/// returning structured STEP solid-vs-supplemental-surface classification metadata when importing STEP.
-pub fn import_cad_file_classified(
+/// returning structured STEP solid-vs-supplemental-surface classification metadata AND any
+/// separated supplemental surface B-Rep geometry (such as NIST FTC-07 `'Fill.1'` shells).
+pub fn import_cad_file_classified_with_supplemental(
     path: &Path,
-) -> Result<(BrepSolid, Option<hainbuch_kernel::StepImportClassification>), KernelError> {
+) -> Result<
+    (
+        BrepSolid,
+        Option<hainbuch_kernel::StepImportClassification>,
+        Option<BrepSolid>,
+    ),
+    KernelError,
+> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -510,12 +518,16 @@ pub fn import_cad_file_classified(
         .to_ascii_lowercase();
     match ext.as_str() {
         "step" | "stp" | "" => {
-            let (solid, cls) = BrepSolid::import_step_classified(path)?;
-            Ok((solid, Some(cls)))
+            let out = BrepSolid::import_step_classified_with_supplemental(path)?;
+            Ok((
+                out.primary_solid,
+                Some(out.classification),
+                out.supplemental_shape,
+            ))
         }
-        "iges" | "igs" => Ok((BrepSolid::import_iges(path)?, None)),
-        "brep" | "brp" => Ok((BrepSolid::import_brep(path)?, None)),
-        "stl" => Ok((BrepSolid::import_stl(path)?, None)),
+        "iges" | "igs" => Ok((BrepSolid::import_iges(path)?, None, None)),
+        "brep" | "brp" => Ok((BrepSolid::import_brep(path)?, None, None)),
+        "stl" => Ok((BrepSolid::import_stl(path)?, None, None)),
         other => Err(KernelError {
             code: KernelErrorCode::InvalidInput,
             message: format!(
@@ -523,6 +535,15 @@ pub fn import_cad_file_classified(
             ),
         }),
     }
+}
+
+/// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
+/// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch,
+/// returning structured STEP solid-vs-supplemental-surface classification metadata when importing STEP.
+pub fn import_cad_file_classified(
+    path: &Path,
+) -> Result<(BrepSolid, Option<hainbuch_kernel::StepImportClassification>), KernelError> {
+    import_cad_file_classified_with_supplemental(path).map(|(solid, cls, _)| (solid, cls))
 }
 
 /// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
@@ -668,6 +689,10 @@ pub struct PartDocument {
     /// Persistent 3D MBD / PMI GD&T feature control frames saved natively in `.hcad` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pmi_gdt: Vec<crate::drawing::GdtCallout>,
+    /// Persistent OCCT-XCAF-verified native GD&T modifiers (`(M)`, `(L)`, `<ST>`, `(F)`, `(T)`)
+    /// attached to `pmi_gdt` entries and saved natively in `.hcad` / `.hcproj` documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_gdt_modifiers: Vec<crate::step_validation::HydratedStepGdtModifier>,
     /// Persistent hydrated ISO 10303-242 dimensional tolerances (strict SI units: mm / rad)
     /// with TNP face bindings saved natively in `.hcad` / `.hcproj` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -679,6 +704,11 @@ pub struct PartDocument {
     /// Summary report from the most recent STEP AP242 semantic PMI hydration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi_hydration_report: Option<crate::step_validation::StepPmiHydrationReport>,
+    /// Persistent STEP import geometry provenance & separated supplemental-surface records
+    /// (e.g. NIST FTC-07 `'Fill.1'` construction shells, SHA-256, area, bbox, and BREP payload)
+    /// explicitly marking whether supplemental surfaces were omitted from the primary solid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_import_provenance: Vec<crate::step_validation::StepImportSupplementalProvenance>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -711,9 +741,11 @@ impl PartDocument {
             tnp_edge_refs: HashMap::new(),
             pmi_datums: Vec::new(),
             pmi_gdt: Vec::new(),
+            pmi_gdt_modifiers: Vec::new(),
             pmi_dimensions: Vec::new(),
             pmi_unsupported_or_complex: Vec::new(),
             pmi_hydration_report: None,
+            step_import_provenance: Vec::new(),
             next_id: 1,
         }
     }
@@ -828,12 +860,88 @@ impl PartDocument {
         }
     }
 
+    /// Records persistent STEP import geometry provenance (including SHA-256, separated
+    /// supplemental `'Fill.1'` shell counts/names/area/bbox, `supplemental_geometry_omitted_from_primary_solid`,
+    /// and embedded BREP payload when compact) directly from [`crate::RebuildOutput::step_import_reports`].
+    pub fn record_step_import_provenance(
+        &mut self,
+        reports: &HashMap<FeatureId, crate::step_validation::StepImportEvaluationReport>,
+    ) {
+        let mut keys: Vec<FeatureId> = reports.keys().copied().collect();
+        keys.sort_unstable();
+        for fid in keys {
+            if let Some(rep) = reports.get(&fid) {
+                let prov = rep.to_supplemental_provenance();
+                if let Some(existing) = self
+                    .step_import_provenance
+                    .iter_mut()
+                    .find(|p| p.source_path == prov.source_path)
+                {
+                    *existing = prov;
+                } else {
+                    self.step_import_provenance.push(prov);
+                }
+            }
+        }
+    }
+
+    /// Inspects a STEP file directly and records its [`crate::step_validation::StepImportSupplementalProvenance`]
+    /// on this document if not already recorded (useful for UI controllers that do not retain
+    /// [`crate::RebuildOutput::step_import_reports`]).
+    pub fn record_step_import_provenance_from_file(&mut self, path: &Path) {
+        let path_str = path.display().to_string();
+        if self
+            .step_import_provenance
+            .iter()
+            .any(|p| p.source_path == path_str)
+        {
+            return;
+        }
+        let Ok(out) = BrepSolid::import_step_classified_with_supplemental(path) else {
+            return;
+        };
+        let source_sha256 = std::fs::read(path)
+            .ok()
+            .map(|b| crate::drawing::sha256_hex(&b));
+        let (preview_tris, brep_ascii) = match out.supplemental_shape.as_ref() {
+            Some(supp) => {
+                let tris = supp.tessellate(0.5, 0.35).indices.len() / 3;
+                let brep = supp.brep_ascii().ok().filter(|s| {
+                    s.len() <= crate::step_validation::MAX_PERSISTED_SUPPLEMENTAL_BREP_BYTES
+                });
+                (tris, brep)
+            }
+            None => (0, None),
+        };
+        let cls = out.classification;
+        self.step_import_provenance.push(
+            crate::step_validation::StepImportSupplementalProvenance {
+                source_path: path_str,
+                source_sha256,
+                classification: cls.mixed_geometry_classification,
+                supplemental_geometry_omitted_from_primary_solid: cls
+                    .supplemental_geometry_omitted_from_primary_solid,
+                supplemental_shell_count: cls.supplemental_shell_count,
+                supplemental_open_shell_count: cls.supplemental_open_shell_count,
+                supplemental_closed_shell_count: cls.supplemental_closed_shell_count,
+                supplemental_face_count: cls.supplemental_face_count,
+                supplemental_area_mm2: cls.supplemental_area_mm2,
+                supplemental_entity_names: cls.supplemental_entity_names,
+                supplemental_bbox_min_mm: cls.supplemental_bbox_min_mm,
+                supplemental_bbox_max_mm: cls.supplemental_bbox_max_mm,
+                supplemental_preview_triangle_count: preview_tris,
+                supplemental_brep_ascii: brep_ascii,
+                ambiguity_reasons: cls.ambiguity_reasons,
+            },
+        );
+    }
+
     /// Hydrates ISO 10303-242 semantic PMI from a STEP file directly into this `PartDocument`
-    /// (`pmi_datums`, `pmi_gdt`, `pmi_dimensions`, `pmi_unsupported_or_complex`, and
-    /// `pmi_hydration_report`), resolving every target face via 3D geometric correspondence and
-    /// persistent TNP keys (`sync_pmi_bindings`). Reuses `parse_step_ap242_semantic_pmi` +
-    /// `inspect_step_xcaf_pmi` with strict SI (`mm` / `rad`) conversion and fail-closed handling
-    /// of unsupported/complex modifiers.
+    /// (`pmi_datums`, `pmi_gdt`, `pmi_gdt_modifiers`, `pmi_dimensions`, `pmi_unsupported_or_complex`,
+    /// `pmi_hydration_report`, and `step_import_provenance`), resolving every target face via 3D
+    /// geometric correspondence and persistent TNP keys (`sync_pmi_bindings`). Reuses
+    /// `parse_step_ap242_semantic_pmi` + `inspect_step_xcaf_pmi` with strict SI (`mm` / `rad`)
+    /// conversion and fail-closed handling of unsupported/complex modifiers.
     pub fn hydrate_step_semantic_pmi(
         &mut self,
         path: &Path,
@@ -853,11 +961,17 @@ impl PartDocument {
                 self.pmi_datums.push(dt);
             }
         }
+        let base_gdt_idx = self.pmi_gdt.len();
         self.pmi_gdt.extend(hydrated.gdt);
+        for mut gm in hydrated.gdt_modifiers {
+            gm.gdt_index += base_gdt_idx;
+            self.pmi_gdt_modifiers.push(gm);
+        }
         self.pmi_dimensions.extend(hydrated.dimensions);
         self.pmi_unsupported_or_complex
             .extend(hydrated.unsupported_or_complex);
         self.pmi_hydration_report = Some(hydrated.report.clone());
+        self.record_step_import_provenance_from_file(path);
         self.sync_pmi_bindings(mesh, tnp_registry);
         Ok(hydrated.report)
     }

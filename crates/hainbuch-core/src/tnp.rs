@@ -922,9 +922,16 @@ impl TnpRegistry {
         self.edge_fingerprints.clear();
 
         // Compute scale-invariant characteristic length L_char = solid bounding diagonal (mm).
+        // Prefer lossless floating-origin `local_positions` when present so L_char is immune to
+        // raw f32 world-coordinate quantization at 250 m / 750 m offsets.
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
-        for p in &mesh.positions {
+        let verts = if mesh.has_floating_origin_local() {
+            &mesh.local_positions
+        } else {
+            &mesh.positions
+        };
+        for p in verts {
             for k in 0..3 {
                 let v = f64::from(p[k]);
                 if v.is_finite() {
@@ -974,11 +981,7 @@ impl TnpRegistry {
                     surface_kind: f.surface_type,
                     adjacency_hash,
                     area_mm2: f.area_mm2,
-                    centroid_mm: [
-                        f64::from(f.centroid[0]),
-                        f64::from(f.centroid[1]),
-                        f64::from(f.centroid[2]),
-                    ],
+                    centroid_mm: f.centroid_world_f64(),
                     normal: [
                         f64::from(f.normal[0]),
                         f64::from(f.normal[1]),
@@ -997,26 +1000,14 @@ impl TnpRegistry {
                 TnpEdgeFingerprint {
                     curve_kind: e.curve_type,
                     length_mm: e.length_mm,
-                    midpoint_mm: [
-                        f64::from(e.midpoint[0]),
-                        f64::from(e.midpoint[1]),
-                        f64::from(e.midpoint[2]),
-                    ],
+                    midpoint_mm: e.midpoint_world_f64(),
                     tangent: [
                         f64::from(e.tangent[0]),
                         f64::from(e.tangent[1]),
                         f64::from(e.tangent[2]),
                     ],
-                    bbox_min_mm: [
-                        f64::from(e.bbox_min[0]),
-                        f64::from(e.bbox_min[1]),
-                        f64::from(e.bbox_min[2]),
-                    ],
-                    bbox_max_mm: [
-                        f64::from(e.bbox_max[0]),
-                        f64::from(e.bbox_max[1]),
-                        f64::from(e.bbox_max[2]),
-                    ],
+                    bbox_min_mm: e.bbox_min_world_f64(),
+                    bbox_max_mm: e.bbox_max_world_f64(),
                     is_circular: e.is_circular,
                     radius_mm: e.radius_mm,
                 },
@@ -1120,20 +1111,21 @@ impl TnpRegistry {
                         f.id, fp.surface_kind, f.surface_type
                     ));
                 }
+                let live_centroid = f.centroid_world_f64();
                 if !fp.centroid_mm.iter().all(|v| v.is_finite()) {
                     issues.push(format!(
                         "face_id {} fingerprint centroid contains non-finite coordinate ({:?})",
                         f.id, fp.centroid_mm
                     ));
-                } else if !f.centroid.iter().all(|v| v.is_finite()) {
+                } else if !live_centroid.iter().all(|v| v.is_finite()) {
                     issues.push(format!(
                         "face_id {} mesh centroid contains non-finite coordinate ({:?})",
-                        f.id, f.centroid
+                        f.id, live_centroid
                     ));
                 } else {
-                    let d = ((fp.centroid_mm[0] - f64::from(f.centroid[0])).powi(2)
-                        + (fp.centroid_mm[1] - f64::from(f.centroid[1])).powi(2)
-                        + (fp.centroid_mm[2] - f64::from(f.centroid[2])).powi(2))
+                    let d = ((fp.centroid_mm[0] - live_centroid[0]).powi(2)
+                        + (fp.centroid_mm[1] - live_centroid[1]).powi(2)
+                        + (fp.centroid_mm[2] - live_centroid[2]).powi(2))
                     .sqrt();
                     if !d.is_finite() || d > char_tol {
                         issues.push(format!(
@@ -1318,6 +1310,18 @@ impl TnpRegistry {
             return base;
         }
         let l_char = self.effective_char_length_mm(cands);
+        // Apply the adjacency_hash penalty ONLY when at least one candidate matches the caller's
+        // hint hash; otherwise (e.g. every split child gained a new cut-wall neighbor, or the hint
+        // carries OCCT's FaceInfo adjacency hash), adding a uniform +0.35 bias to all candidates
+        // provides zero discrimination while pushing best_score >= 0.35 above the 0.25 gate.
+        let adj_discriminates = hint_adjacency_hash.is_some_and(|hh| {
+            cands.iter().any(|fid| {
+                self.face_id_to_key
+                    .get(fid)
+                    .and_then(|fk| self.face_fingerprints.get(fk))
+                    .is_some_and(|fp| fp.adjacency_hash == hh)
+            })
+        });
         let mut scored: Vec<(f64, u32)> = Vec::with_capacity(cands.len());
         for &fid in cands {
             let Some(fk) = self.face_id_to_key.get(&fid) else {
@@ -1354,9 +1358,11 @@ impl TnpRegistry {
                 let denom = ha.abs().max(fp.area_mm2.abs()).max(1e-9);
                 score += 0.5 * ((ha - fp.area_mm2).abs() / denom);
             }
-            if let Some(hh) = hint_adjacency_hash {
-                if fp.adjacency_hash != hh {
-                    score += 0.35;
+            if adj_discriminates {
+                if let Some(hh) = hint_adjacency_hash {
+                    if fp.adjacency_hash != hh {
+                        score += 0.35;
+                    }
                 }
             }
             if score.is_finite() {

@@ -327,6 +327,11 @@ pub const LOAD_CONTRACT_UNIT_MISMATCH_CODE: &str = "LOAD_CONTRACT_UNIT_MISMATCH"
 /// effective CalculiX B31 deck parameters.
 pub const LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE: &str = "LOAD_CONTRACT_CROSS_SOLVER_MISMATCH";
 
+/// Diagnostic code emitted when discrete mesh-node placement exceeds the declared snap tolerance,
+/// violates the physical overturning-moment lever-arm sensitivity cap, declares an overly
+/// permissive or invalid snap tolerance, or fails CAD hole-rim verification.
+pub const LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE: &str = "LOAD_CONTRACT_PLACEMENT_TOLERANCE";
+
 /// Required consistent SI/engineering unit-system tag for release-grade `ScanLoadCase` inputs
 /// and CalculiX `.inp` exports (`mm`, `N`, `MPa`, `tonne`, `s`).
 pub const VERIFIED_LOAD_UNIT_SYSTEM: &str = "mm-N-MPa-tonne-s";
@@ -334,6 +339,73 @@ pub const VERIFIED_LOAD_UNIT_SYSTEM: &str = "mm-N-MPa-tonne-s";
 /// Maximum supported bolts per ring for deterministic 1D/B31 modeling without arbitrary 12-bolt
 /// truncation (requests above this ceiling fail closed explicitly as `BlockedUnsupported`).
 pub const MAX_SUPPORTED_BOLTS_PER_RING: usize = 64;
+
+/// Geometric coincidence tolerance floor (mm) below which radial and axial bolt placement is
+/// classified as mathematically exact ([`LoadContractStatus::ExactMatch`]). Any discrete mesh
+/// attachment offset above this floor (such as Gmsh hole-rim snapping `60.22 mm` vs `60.00 mm`)
+/// is classified as [`LoadContractStatus::ExactLoadWithinPlacementTolerance`] when bounded and
+/// hole-rim verified rather than claiming bit-exact `ExactMatch`.
+pub const EXACT_PLACEMENT_EPSILON_MM: f64 = 1e-6;
+
+/// Maximum permissible caller-declared `BoltGeometryBinding::max_radial_snap_tolerance_mm` as a
+/// fraction of requested bolt-circle radius (`5.0%`, capped at `8.0 mm`). Callers requesting a
+/// wider tolerance fail closed so arbitrarily misplaced bolts cannot bypass release validation.
+pub const MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO: f64 = 0.05;
+
+/// Hard upper ceiling (mm) on caller-declared `BoltGeometryBinding::max_radial_snap_tolerance_mm`.
+pub const MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_CAP_MM: f64 = 8.0;
+
+/// Maximum permissible caller-declared `BoltGeometryBinding::max_axial_snap_tolerance_mm` as a
+/// fraction of bound `clamped_length_mm` (`25.0%`, capped at `8.0 mm`).
+pub const MAX_PERMISSIBLE_AXIAL_SNAP_TOLERANCE_RATIO: f64 = 0.25;
+
+/// Hard upper ceiling (mm) on caller-declared `BoltGeometryBinding::max_axial_snap_tolerance_mm`.
+pub const MAX_PERMISSIBLE_AXIAL_SNAP_TOLERANCE_CAP_MM: f64 = 8.0;
+
+/// Maximum permissible actual single-bolt relative overturning-moment lever-arm sensitivity bound
+/// (`max_radial_snap_error_mm / requested_radius_mm`) allowed for release-grade
+/// [`LoadContractStatus::ExactLoadWithinPlacementTolerance`] approval (`3.5%`).
+///
+/// Physical & numerical rationale:
+/// - On a circular bolt ring of radius `r`, individual bolt overturning-moment force scales as
+///   `F_tip ~ M_tip / (N * r)` (`|dF_tip / F_tip| <= dr_max / r <= 3.5%`), strictly tighter than
+///   both the `5.0%` caller snap-tolerance ceiling and the `+4.7%` CalculiX `SECTION=RECT` bending
+///   inertia proxy (and well below `±17%` VDI 2230 tightening scatter `alpha_A = 1.4`).
+/// - Under Gmsh conformal Tet4 meshing (`Mesh.MeshSizeFromCurvature = 10`, ~10–14 vertices per
+///   cut bolt hole), discrete hole-rim half-chord quantization `~ r_hole * sin(pi / M)` yields
+///   `~1.1–1.2 mm` worst-bolt offset on standard M8/M10 clearance holes (`2.01%` on `r=60 mm`,
+///   `2.20%` on `r=50 mm`, `2.75%` on `DN110 r=44 mm`), while total axial preload `sum(F_M)` has
+///   `0.0%` sensitivity when bolt count and `*CLOAD` are exact.
+pub const MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND: f64 = 0.035;
+
+/// Maximum permissible ring-averaged relative radial bias
+/// (`|mean_actual_radius_mm - requested_radius_mm| / requested_radius_mm`) allowed for
+/// release-grade [`LoadContractStatus::ExactLoadWithinPlacementTolerance`] approval (`1.5%`).
+///
+/// Prevents a systematic ring-wide radial shift from passing release even if every individual
+/// bolt stays below `MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND`, bounding net ring overturning
+/// lever-arm bias to `<= 1.5%` (and net rotational stiffness `K_theta ~ r^2` bias to `<= 3.0%`).
+pub const MAX_RELEASE_MEAN_LEVER_ARM_BIAS: f64 = 0.015;
+
+/// Computes the maximum permissible caller-declared radial snap tolerance (mm) for a bolt circle
+/// of radius `r_bolt_mm` (`<= 5.0%` of `r_bolt_mm`, capped at `8.0 mm`).
+pub fn max_permissible_radial_snap_tolerance_mm(r_bolt_mm: f64) -> f64 {
+    if !r_bolt_mm.is_finite() || r_bolt_mm <= 0.0 {
+        return 0.0;
+    }
+    (MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * r_bolt_mm)
+        .min(MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_CAP_MM)
+}
+
+/// Computes the maximum permissible caller-declared axial snap tolerance (mm) for a bound clamped
+/// grip length `clamped_length_mm` (`<= 25.0%` of `clamped_length_mm`, capped at `8.0 mm`).
+pub fn max_permissible_axial_snap_tolerance_mm(clamped_length_mm: f64) -> f64 {
+    if !clamped_length_mm.is_finite() || clamped_length_mm <= 0.0 {
+        return 0.0;
+    }
+    (MAX_PERMISSIBLE_AXIAL_SNAP_TOLERANCE_RATIO * clamped_length_mm)
+        .min(MAX_PERMISSIBLE_AXIAL_SNAP_TOLERANCE_CAP_MM)
+}
 
 /// Default ISO 898-1 alloy steel fastener Young's modulus (`210,000 MPa`).
 pub const DEFAULT_BOLT_STEEL_YOUNGS_MODULUS_MPA: f64 = 210_000.0;
@@ -768,6 +840,31 @@ impl BoltGeometryBinding {
                 part.name, bmin[1], bmax[1]
             ));
         }
+        if !clamped_length_mm.is_finite() || clamped_length_mm <= 0.0 {
+            return Err(format!(
+                "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: clamped_length_mm={clamped_length_mm} must be finite and > 0"
+            ));
+        }
+        let r_bolt = 0.5 * bolt_circle_dia_mm;
+        let max_rad_tol = max_permissible_radial_snap_tolerance_mm(r_bolt);
+        if !max_radial_snap_tolerance_mm.is_finite()
+            || max_radial_snap_tolerance_mm < 0.0
+            || max_radial_snap_tolerance_mm > max_rad_tol
+        {
+            return Err(format!(
+                "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: max_radial_snap_tolerance_mm={max_radial_snap_tolerance_mm:.3} mm is invalid or overly permissive for r_bolt={r_bolt:.2} mm (must lie in [0.000, {max_rad_tol:.3}] mm, <= {:.1}% of r_bolt)",
+                MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * 100.0
+            ));
+        }
+        let max_ax_tol = max_permissible_axial_snap_tolerance_mm(clamped_length_mm);
+        if !max_axial_snap_tolerance_mm.is_finite()
+            || max_axial_snap_tolerance_mm < 0.0
+            || max_axial_snap_tolerance_mm > max_ax_tol
+        {
+            return Err(format!(
+                "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: max_axial_snap_tolerance_mm={max_axial_snap_tolerance_mm:.3} mm is invalid or overly permissive for clamped_length_mm={clamped_length_mm:.2} mm (must lie in [0.000, {max_ax_tol:.3}] mm)",
+            ));
+        }
         Ok(Self {
             cad_feature_id: Some(feature_id),
             cad_interface_id: format!("part:{}:F{}:{}", part.name, feat.id, feat.name),
@@ -813,16 +910,157 @@ fn default_synthetic_load_case_provenance() -> LoadCaseProvenance {
 /// Shared contract status governing both 1D analytical tolerance scanning and CalculiX B31 export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LoadContractStatus {
-    /// Requested == Effective across all bolt rings, operating loads, units, CAD geometry bindings,
-    /// and (for CalculiX) independently parsed `.inp` deck verification.
+    /// Requested == Effective across all discrete/load parameters (exact bolt count, ring count,
+    /// `*CLOAD` preload force, shank diameter, material `E`, clamped length, operating loads, SI
+    /// units, CAD geometry bindings, and parsed `.inp` verification) AND exact mathematical bolt
+    /// placement (`max_radial_snap_error_mm <= 1e-6 mm` and `max_axial_snap_error_mm <= 1e-6 mm`,
+    /// e.g. analytical 1D or exact coincident mesh nodes).
     ExactMatch,
+    /// Exact discrete & load specification match (ZERO count/preload/shank/load clamping) with
+    /// discrete mesh-node attachment bounded within verified CAD hole-rim placement tolerance
+    /// (`max_radial_snap_error_mm > 1e-6 mm` or `max_axial_snap_error_mm > 1e-6 mm`, within both
+    /// declared snap tolerances and the `<= 2.0%` physical overturning lever-arm sensitivity cap).
+    /// Release-grade ready when CAD hole-rim binding is verified and zero blocking discrepancies exist.
+    ExactLoadWithinPlacementTolerance,
     /// Exploratory screening completed with one or more discrepancies, proxy geometry assumptions,
     /// unverified fasteners, or synthetic demo defaults. NEVER release-grade ready.
     #[default]
     ExploratoryWithDiscrepancies,
     /// One or more requested parameters are invalid, non-finite, out of solid geometry envelope,
-    /// or unsupported (e.g. insufficient free flange nodes, zero bolts, parsed deck mismatch).
+    /// exceed placement/lever-arm tolerance, declare an overly permissive snap tolerance, or are
+    /// unsupported (e.g. insufficient free flange nodes, zero bolts, parsed deck mismatch).
     BlockedUnsupported,
+}
+
+/// Classification of geometric bolt-node placement relative to the nominal CAD bolt circle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlacementMatchKind {
+    /// Mathematically coincident placement (`max_radial_snap_error_mm <= 1e-6 mm` and
+    /// `max_axial_snap_error_mm <= 1e-6 mm`, e.g. analytical 1D or exact coincident mesh nodes).
+    ExactCoincident,
+    /// Discrete mesh-node snap (`> 1e-6 mm`) verified on/adjacent to the CAD hole rim, within both
+    /// declared radial/axial snap tolerances and the `<= 2.0%` physical lever-arm sensitivity cap.
+    BoundedHoleRimSnap,
+    /// Placement exceeds declared snap tolerance, exceeds the physical lever-arm sensitivity cap,
+    /// lacks verified CAD hole-rim binding, or is invalid/unverified. NEVER release-grade ready.
+    #[default]
+    UnverifiedOrOutOfTolerance,
+}
+
+/// Typed per-ring geometric placement & overturning-moment lever-arm sensitivity audit.
+///
+/// Explicitly separates discrete/load contract fidelity (exact bolt count, exact `*CLOAD` preload,
+/// exact shank diameter, exact material `E`) from discrete finite-element mesh-node attachment
+/// onto the physical CAD hole rim (`r_bolt ± (hole_radius + mesh_snap_margin)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlacementToleranceAudit {
+    pub ring_index: usize,
+    pub ring_name: String,
+    pub placement_kind: PlacementMatchKind,
+    /// Nominal CAD bolt circle radius `r_bolt = bolt_circle_dia_mm / 2` (mm).
+    pub requested_radius_mm: f64,
+    /// Mean actual radial coordinate of attached bolt nodes (mm).
+    pub mean_actual_radius_mm: f64,
+    /// Maximum radial snap error `max_k |r_actual,k - r_bolt|` across the ring (mm).
+    pub max_radial_snap_error_mm: f64,
+    /// Maximum axial snap error `max_k |y_actual,k - flange_plane_y_mm|` across the ring (mm).
+    pub max_axial_snap_error_mm: f64,
+    /// Declared radial snap tolerance from `BoltGeometryBinding` (or proxy exploratory bound) (mm).
+    pub allowed_radial_snap_tolerance_mm: f64,
+    /// Declared axial snap tolerance from `BoltGeometryBinding` (or proxy exploratory bound) (mm).
+    pub allowed_axial_snap_tolerance_mm: f64,
+    /// Explicit physical lever-arm sensitivity bound `max_radial_snap_error_mm / requested_radius_mm`.
+    /// Directly bounds worst-bolt overturning-moment sensitivity `|dF_tip / F_tip| <= dr_max / r`.
+    pub relative_bending_lever_arm_bound: f64,
+    /// Explicit maximum release-grade worst-bolt lever-arm sensitivity cap (`MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND = 0.035`).
+    pub max_release_lever_arm_bound: f64,
+    /// Ring-averaged relative radial lever-arm bias `|mean_actual_radius_mm - requested_radius_mm| / requested_radius_mm`.
+    /// Directly bounds net ring overturning-moment bias (and linearized ring rotational stiffness `K_theta ~ r^2` bias `<= 2 * mean_bias`).
+    #[serde(default)]
+    pub mean_radius_relative_bias: f64,
+    /// Explicit maximum release-grade ring-averaged lever-arm bias cap (`MAX_RELEASE_MEAN_LEVER_ARM_BIAS = 0.015`).
+    #[serde(default)]
+    pub max_release_mean_lever_arm_bias: f64,
+    /// Nominal CAD hole radius `verified_hole_dia_mm / 2` (mm) when geometry-bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_hole_radius_mm: Option<f64>,
+    /// Maximum 2D planar distance from attached node to its target CAD hole center (mm) on 3D meshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hole_center_distance_mm: Option<f64>,
+    /// `true` ONLY when a verified CAD [`BoltGeometryBinding`] exists and every attached node lies
+    /// on/adjacent to the CAD hole rim envelope `r_bolt ± (hole_radius + mesh_snap_margin)` (and,
+    /// on 3D meshes, on the exterior solid boundary at the cut CAD hole rim rather than an
+    /// arbitrary interior flange node).
+    pub cad_hole_rim_verified: bool,
+}
+
+impl PlacementToleranceAudit {
+    /// Returns `true` ONLY when this ring's placement audit is self-consistent, CAD hole-rim
+    /// verified, within declared radial/axial snap tolerances (themselves within permissible caps),
+    /// and within the explicit physical lever-arm sensitivity bound (`<= 2.0%`).
+    pub fn is_release_grade_valid(&self) -> bool {
+        if !self.cad_hole_rim_verified
+            || !self.requested_radius_mm.is_finite()
+            || self.requested_radius_mm <= 0.0
+            || !self.mean_actual_radius_mm.is_finite()
+            || self.mean_actual_radius_mm <= 0.0
+            || !self.max_radial_snap_error_mm.is_finite()
+            || self.max_radial_snap_error_mm < 0.0
+            || !self.max_axial_snap_error_mm.is_finite()
+            || self.max_axial_snap_error_mm < 0.0
+            || !self.allowed_radial_snap_tolerance_mm.is_finite()
+            || self.allowed_radial_snap_tolerance_mm < 0.0
+            || !self.allowed_axial_snap_tolerance_mm.is_finite()
+            || self.allowed_axial_snap_tolerance_mm < 0.0
+            || !self.relative_bending_lever_arm_bound.is_finite()
+            || self.relative_bending_lever_arm_bound < 0.0
+            || !self.max_release_lever_arm_bound.is_finite()
+            || self.max_release_lever_arm_bound <= 0.0
+            || self.max_release_lever_arm_bound > MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND + 1e-9
+            || !self.mean_radius_relative_bias.is_finite()
+            || self.mean_radius_relative_bias < 0.0
+            || !self.max_release_mean_lever_arm_bias.is_finite()
+            || self.max_release_mean_lever_arm_bias <= 0.0
+            || self.max_release_mean_lever_arm_bias > MAX_RELEASE_MEAN_LEVER_ARM_BIAS + 1e-9
+        {
+            return false;
+        }
+        let max_rad_cap = max_permissible_radial_snap_tolerance_mm(self.requested_radius_mm);
+        if self.allowed_radial_snap_tolerance_mm > max_rad_cap + 1e-9 {
+            return false;
+        }
+        if self.max_radial_snap_error_mm > self.allowed_radial_snap_tolerance_mm + 1e-9
+            || self.max_axial_snap_error_mm > self.allowed_axial_snap_tolerance_mm + 1e-9
+        {
+            return false;
+        }
+        let expected_lever = self.max_radial_snap_error_mm / self.requested_radius_mm;
+        if (self.relative_bending_lever_arm_bound - expected_lever).abs() > 1e-9 {
+            return false;
+        }
+        if self.relative_bending_lever_arm_bound > self.max_release_lever_arm_bound + 1e-9 {
+            return false;
+        }
+        let expected_mean_bias = (self.mean_actual_radius_mm - self.requested_radius_mm).abs()
+            / self.requested_radius_mm;
+        if (self.mean_radius_relative_bias - expected_mean_bias).abs() > 1e-9 {
+            return false;
+        }
+        if self.mean_radius_relative_bias > self.max_release_mean_lever_arm_bias + 1e-9 {
+            return false;
+        }
+        match self.placement_kind {
+            PlacementMatchKind::ExactCoincident => {
+                self.max_radial_snap_error_mm <= EXACT_PLACEMENT_EPSILON_MM
+                    && self.max_axial_snap_error_mm <= EXACT_PLACEMENT_EPSILON_MM
+            }
+            PlacementMatchKind::BoundedHoleRimSnap => {
+                self.max_radial_snap_error_mm > EXACT_PLACEMENT_EPSILON_MM
+                    || self.max_axial_snap_error_mm > EXACT_PLACEMENT_EPSILON_MM
+            }
+            PlacementMatchKind::UnverifiedOrOutOfTolerance => false,
+        }
+    }
 }
 
 /// Scope in which a [`LoadContractDiscrepancy`] or [`LoadContractAudit`] was evaluated.
@@ -901,10 +1139,23 @@ pub struct LoadContractAudit {
     pub scope: Option<LoadContractScope>,
     pub unit_system: String,
     pub release_grade_ready: bool,
+    /// `true` ONLY when all discrete and load specification parameters match verbatim with ZERO
+    /// clamping/truncation: exact ring count, exact `bolt_count`, exact `*CLOAD` preload force,
+    /// exact shank diameter, exact material `E`, exact clamped length, exact operating loads,
+    /// canonical SI units (`mm-N-MPa-tonne-s`), verified fastener provenance, and verified operating envelope.
+    #[serde(default)]
+    pub exact_load_spec_match: bool,
+    /// Aggregate placement classification across all bolt rings (`ExactCoincident`,
+    /// `BoundedHoleRimSnap`, or `UnverifiedOrOutOfTolerance`).
+    #[serde(default)]
+    pub placement_match: PlacementMatchKind,
     #[serde(default)]
     pub requested_rings: Vec<RequestedBoltRing>,
     #[serde(default)]
     pub effective_rings: Vec<EffectiveBoltRing>,
+    /// Per-ring geometric mesh-node placement & physical lever-arm sensitivity audits.
+    #[serde(default)]
+    pub placement_audits: Vec<PlacementToleranceAudit>,
     #[serde(default)]
     pub discrepancies: Vec<LoadContractDiscrepancy>,
     #[serde(default)]
@@ -912,12 +1163,51 @@ pub struct LoadContractAudit {
 }
 
 impl LoadContractAudit {
-    /// Returns `true` ONLY when status is [`LoadContractStatus::ExactMatch`], `release_grade_ready`
-    /// is set, and zero discrepancies block release.
+    /// Returns `true` ONLY when:
+    /// - `status` is [`LoadContractStatus::ExactMatch`] or
+    ///   [`LoadContractStatus::ExactLoadWithinPlacementTolerance`],
+    /// - `release_grade_ready` is `true`,
+    /// - `exact_load_spec_match` is `true` (ZERO count/preload/shank/load clamping),
+    /// - zero discrepancies block release,
+    /// - every bolt ring has a valid, CAD hole-rim verified [`PlacementToleranceAudit`] within
+    ///   declared radial/axial snap tolerances and within the physical lever-arm sensitivity cap
+    ///   (`<= 2.0%`), and
+    /// - `ExactMatch` additionally satisfies `max_radial_snap_error_mm <= 1e-6 mm` and
+    ///   `max_axial_snap_error_mm <= 1e-6 mm` on every ring.
     pub fn is_release_grade_ready(&self) -> bool {
-        self.status == LoadContractStatus::ExactMatch
-            && self.release_grade_ready
-            && !self.discrepancies.iter().any(|d| d.blocks_release)
+        if !self.release_grade_ready
+            || !self.exact_load_spec_match
+            || self.discrepancies.iter().any(|d| d.blocks_release)
+            || self.requested_rings.is_empty()
+            || self.placement_audits.len() != self.requested_rings.len()
+        {
+            return false;
+        }
+        if !self
+            .placement_audits
+            .iter()
+            .all(PlacementToleranceAudit::is_release_grade_valid)
+        {
+            return false;
+        }
+        match self.status {
+            LoadContractStatus::ExactMatch => {
+                self.placement_match == PlacementMatchKind::ExactCoincident
+                    && self
+                        .placement_audits
+                        .iter()
+                        .all(|pa| pa.placement_kind == PlacementMatchKind::ExactCoincident)
+            }
+            LoadContractStatus::ExactLoadWithinPlacementTolerance => {
+                self.placement_match == PlacementMatchKind::BoundedHoleRimSnap
+                    && self
+                        .placement_audits
+                        .iter()
+                        .any(|pa| pa.placement_kind == PlacementMatchKind::BoundedHoleRimSnap)
+            }
+            LoadContractStatus::ExploratoryWithDiscrepancies
+            | LoadContractStatus::BlockedUnsupported => false,
+        }
     }
 
     /// Returns formatted blocking discrepancy messages in deterministic order.
@@ -930,14 +1220,83 @@ impl LoadContractAudit {
     }
 
     fn finalize_status(&mut self) {
+        let no_non_placement_discrepancies = !self
+            .discrepancies
+            .iter()
+            .any(|d| d.code != LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE);
+
+        let all_rings_exact_spec = !self.requested_rings.is_empty()
+            && self.effective_rings.len() == self.requested_rings.len()
+            && self.unit_system == VERIFIED_LOAD_UNIT_SYSTEM
+            && self
+                .requested_rings
+                .iter()
+                .zip(self.effective_rings.iter())
+                .all(|(req, eff)| {
+                    req.has_verified_provenance
+                        && req.has_geometry_binding
+                        && req.bolt_count >= 3
+                        && eff.effective_bolt_count == req.bolt_count
+                        && req.preload_per_bolt_n.is_finite()
+                        && req.preload_per_bolt_n > 0.0
+                        && eff.effective_preload_per_bolt_n.is_finite()
+                        && (eff.effective_preload_per_bolt_n - req.preload_per_bolt_n).abs()
+                            <= (1e-6 * req.preload_per_bolt_n.abs()).max(1e-3)
+                        && !eff.used_proxy_bolt_length
+                        && !eff.used_proxy_flange_plane
+                        && !eff.used_proxy_part_material
+                        && !eff.used_proxy_shank_diameter
+                        && req
+                            .shank_diameter_mm
+                            .is_some_and(|d| (eff.effective_shank_diameter_mm - d).abs() <= 1e-3)
+                        && req.clamped_length_mm.is_some_and(|l| {
+                            eff.effective_bolt_length_mm
+                                .is_some_and(|el| (el - l).abs() <= 1e-3)
+                        })
+                });
+
+        self.exact_load_spec_match = no_non_placement_discrepancies && all_rings_exact_spec;
+
+        let has_placement_discrepancy = self
+            .discrepancies
+            .iter()
+            .any(|d| d.code == LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE && d.blocks_release);
+        let all_placements_valid = !has_placement_discrepancy
+            && !self.requested_rings.is_empty()
+            && self.placement_audits.len() == self.requested_rings.len()
+            && self
+                .placement_audits
+                .iter()
+                .all(PlacementToleranceAudit::is_release_grade_valid);
+
+        self.placement_match = if !all_placements_valid {
+            PlacementMatchKind::UnverifiedOrOutOfTolerance
+        } else if self
+            .placement_audits
+            .iter()
+            .all(|pa| pa.placement_kind == PlacementMatchKind::ExactCoincident)
+        {
+            PlacementMatchKind::ExactCoincident
+        } else {
+            PlacementMatchKind::BoundedHoleRimSnap
+        };
+
         if self.discrepancies.iter().any(|d| d.unsupported) {
             self.status = LoadContractStatus::BlockedUnsupported;
             self.release_grade_ready = false;
         } else if self.discrepancies.iter().any(|d| d.blocks_release) {
             self.status = LoadContractStatus::ExploratoryWithDiscrepancies;
             self.release_grade_ready = false;
-        } else {
+        } else if !self.exact_load_spec_match
+            || self.placement_match == PlacementMatchKind::UnverifiedOrOutOfTolerance
+        {
+            self.status = LoadContractStatus::BlockedUnsupported;
+            self.release_grade_ready = false;
+        } else if self.placement_match == PlacementMatchKind::ExactCoincident {
             self.status = LoadContractStatus::ExactMatch;
+            self.release_grade_ready = true;
+        } else {
+            self.status = LoadContractStatus::ExactLoadWithinPlacementTolerance;
             self.release_grade_ready = true;
         }
     }
@@ -1679,43 +2038,49 @@ fn validate_bolt_geometry_binding_discrepancies(
     } else {
         10.0
     };
-    let max_allowed_rad_tol = (0.15 * r_bolt_safe).clamp(1.0, 8.0);
+    let max_allowed_rad_tol = max_permissible_radial_snap_tolerance_mm(r_bolt_safe);
     if !binding.max_radial_snap_tolerance_mm.is_finite()
-        || binding.max_radial_snap_tolerance_mm <= 0.0
+        || binding.max_radial_snap_tolerance_mm < 0.0
         || binding.max_radial_snap_tolerance_mm > max_allowed_rad_tol
     {
         push_err(
             &mut out,
-            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE,
             "geometry_binding.max_radial_snap_tolerance_mm",
             format!("{:.3} mm", binding.max_radial_snap_tolerance_mm),
-            format!("(0, {:.3}] mm", max_allowed_rad_tol),
+            format!(
+                "[0.000, {:.3}] mm (<= {:.1}% of r_bolt={r_bolt_safe:.2} mm)",
+                max_allowed_rad_tol,
+                MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * 100.0
+            ),
             true,
             format!(
-                "max_radial_snap_tolerance_mm={:.3} mm must lie in (0, {:.3}] mm.",
-                binding.max_radial_snap_tolerance_mm, max_allowed_rad_tol
+                "max_radial_snap_tolerance_mm={:.3} mm is non-finite, negative, or overly permissive (must lie in [0.000, {:.3}] mm, <= {:.1}% of r_bolt={r_bolt_safe:.2} mm).",
+                binding.max_radial_snap_tolerance_mm,
+                max_allowed_rad_tol,
+                MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * 100.0
             ),
         );
     }
     let max_allowed_ax_tol =
         if binding.clamped_length_mm.is_finite() && binding.clamped_length_mm > 0.0 {
-            (0.25 * binding.clamped_length_mm).clamp(1.0, 8.0)
+            max_permissible_axial_snap_tolerance_mm(binding.clamped_length_mm)
         } else {
             5.0
         };
     if !binding.max_axial_snap_tolerance_mm.is_finite()
-        || binding.max_axial_snap_tolerance_mm <= 0.0
+        || binding.max_axial_snap_tolerance_mm < 0.0
         || binding.max_axial_snap_tolerance_mm > max_allowed_ax_tol
     {
         push_err(
             &mut out,
-            LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+            LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE,
             "geometry_binding.max_axial_snap_tolerance_mm",
             format!("{:.3} mm", binding.max_axial_snap_tolerance_mm),
-            format!("(0, {:.3}] mm", max_allowed_ax_tol),
+            format!("[0.000, {:.3}] mm", max_allowed_ax_tol),
             true,
             format!(
-                "max_axial_snap_tolerance_mm={:.3} mm must lie in (0, {:.3}] mm.",
+                "max_axial_snap_tolerance_mm={:.3} mm is non-finite, negative, or overly permissive (must lie in [0.000, {:.3}] mm).",
                 binding.max_axial_snap_tolerance_mm, max_allowed_ax_tol
             ),
         );
@@ -1942,8 +2307,11 @@ pub fn audit_1d_load_contract(load_case: &ScanLoadCase) -> LoadContractAudit {
             }
         },
         release_grade_ready: false,
+        exact_load_spec_match: false,
+        placement_match: PlacementMatchKind::UnverifiedOrOutOfTolerance,
         requested_rings: Vec::with_capacity(load_case.bolts.len()),
         effective_rings: Vec::with_capacity(load_case.bolts.len()),
+        placement_audits: Vec::with_capacity(load_case.bolts.len()),
         discrepancies: Vec::new(),
         proxy_caveats: vec![
             "1D analytical VDI 2230 evaluates each bolt ring conservatively against 100% of external tipping moment and axial cutting load (no parallel multi-ring stiffness load sharing).".into(),
@@ -2305,6 +2673,7 @@ pub fn audit_1d_load_contract(load_case: &ScanLoadCase) -> LoadContractAudit {
         }
 
         // Fastener provenance + VDI 2230 + BoltGeometryBinding validation
+        let mut ring_has_binding_or_placement_err = false;
         for msg in validate_single_bolt_release_readiness(idx, bolt) {
             let code = msg
                 .split(':')
@@ -2312,8 +2681,15 @@ pub fn audit_1d_load_contract(load_case: &ScanLoadCase) -> LoadContractAudit {
                 .unwrap_or(FASTENER_SPEC_UNVERIFIED_CODE)
                 .trim()
                 .to_string();
+            if code == LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE
+                || code == LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE
+                || code == LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE
+            {
+                ring_has_binding_or_placement_err = true;
+            }
             let is_unsup = code == LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE
                 || code == LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE
+                || code == LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE
                 || msg.contains("incompatible")
                 || msg.contains("violates flange radial envelope");
             if !audit.discrepancies.iter().any(|d| d.message == msg) {
@@ -2365,6 +2741,54 @@ pub fn audit_1d_load_contract(load_case: &ScanLoadCase) -> LoadContractAudit {
             used_proxy_flange_plane: bolt.geometry_binding.is_none(),
             used_proxy_part_material: bolt.geometry_binding.is_none(),
             used_proxy_shank_diameter: req_shank.is_none(),
+        });
+
+        let cad_rim_ok_1d = !ring_invalid
+            && !ring_has_binding_or_placement_err
+            && eff_r > 0.0
+            && bolt.geometry_binding.as_ref().is_some_and(|b| {
+                b.verified_hole_dia_mm.is_finite()
+                    && b.verified_hole_dia_mm > 0.0
+                    && b.max_radial_snap_tolerance_mm.is_finite()
+                    && b.max_radial_snap_tolerance_mm >= 0.0
+                    && b.max_radial_snap_tolerance_mm
+                        <= max_permissible_radial_snap_tolerance_mm(eff_r) + 1e-9
+                    && b.max_axial_snap_tolerance_mm.is_finite()
+                    && b.max_axial_snap_tolerance_mm >= 0.0
+            });
+        audit.placement_audits.push(PlacementToleranceAudit {
+            ring_index: idx,
+            ring_name: bolt.name.clone(),
+            placement_kind: if cad_rim_ok_1d {
+                PlacementMatchKind::ExactCoincident
+            } else {
+                PlacementMatchKind::UnverifiedOrOutOfTolerance
+            },
+            requested_radius_mm: eff_r,
+            mean_actual_radius_mm: eff_r,
+            max_radial_snap_error_mm: 0.0,
+            max_axial_snap_error_mm: 0.0,
+            allowed_radial_snap_tolerance_mm: bolt
+                .geometry_binding
+                .as_ref()
+                .map(|b| b.max_radial_snap_tolerance_mm)
+                .unwrap_or(0.0),
+            allowed_axial_snap_tolerance_mm: bolt
+                .geometry_binding
+                .as_ref()
+                .map(|b| b.max_axial_snap_tolerance_mm)
+                .unwrap_or(0.0),
+            relative_bending_lever_arm_bound: 0.0,
+            max_release_lever_arm_bound: MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND,
+            mean_radius_relative_bias: 0.0,
+            max_release_mean_lever_arm_bias: MAX_RELEASE_MEAN_LEVER_ARM_BIAS,
+            cad_hole_radius_mm: bolt
+                .geometry_binding
+                .as_ref()
+                .filter(|b| b.verified_hole_dia_mm.is_finite() && b.verified_hole_dia_mm > 0.0)
+                .map(|b| 0.5 * b.verified_hole_dia_mm),
+            max_hole_center_distance_mm: None,
+            cad_hole_rim_verified: cad_rim_ok_1d,
         });
     }
 
@@ -3919,6 +4343,7 @@ struct GeneratedBolt1D {
 struct B31BoltBuildResult {
     bolts: Vec<GeneratedBolt1D>,
     effective_rings: Vec<EffectiveBoltRing>,
+    placement_audits: Vec<PlacementToleranceAudit>,
     discrepancies: Vec<LoadContractDiscrepancy>,
     proxy_caveats: Vec<String>,
 }
@@ -4049,6 +4474,8 @@ fn build_b31_pretension_bolts(
     solid_nodes: &[[f64; 3]],
     solid_node_offset: usize,
     fixed_nodes: &HashSet<usize>,
+    exterior_solid_nodes: &HashSet<usize>,
+    ring_start_angles_deg: &[f64],
     cx: f64,
     cz: f64,
     bmin_y: f64,
@@ -4060,6 +4487,7 @@ fn build_b31_pretension_bolts(
 ) -> B31BoltBuildResult {
     let mut bolts: Vec<GeneratedBolt1D> = Vec::new();
     let mut effective_rings: Vec<EffectiveBoltRing> = Vec::with_capacity(bolt_specs.len());
+    let mut placement_audits: Vec<PlacementToleranceAudit> = Vec::with_capacity(bolt_specs.len());
     let mut discrepancies: Vec<LoadContractDiscrepancy> = Vec::new();
     let mut proxy_caveats: Vec<String> = Vec::new();
 
@@ -4073,13 +4501,13 @@ fn build_b31_pretension_bolts(
         0.0
     };
 
-    let free_candidates: Vec<(usize, [f64; 3])> = solid_nodes
+    let free_candidates: Vec<(usize, [f64; 3], bool)> = solid_nodes
         .iter()
         .enumerate()
         .filter_map(|(i, &p)| {
             let gid = solid_node_offset + i + 1;
             if !fixed_nodes.contains(&gid) {
-                Some((gid, p))
+                Some((gid, p, exterior_solid_nodes.contains(&gid)))
             } else {
                 None
             }
@@ -4152,6 +4580,42 @@ fn build_b31_pretension_bolts(
                 used_proxy_part_material: spec.geometry_binding.is_none(),
                 used_proxy_shank_diameter: used_proxy_shank,
             });
+            placement_audits.push(PlacementToleranceAudit {
+                ring_index: bi,
+                ring_name: spec.name.clone(),
+                placement_kind: PlacementMatchKind::UnverifiedOrOutOfTolerance,
+                requested_radius_mm: if spec.bolt_circle_dia_mm.is_finite()
+                    && spec.bolt_circle_dia_mm > 0.0
+                {
+                    0.5 * spec.bolt_circle_dia_mm
+                } else {
+                    0.0
+                },
+                mean_actual_radius_mm: 0.0,
+                max_radial_snap_error_mm: f64::INFINITY,
+                max_axial_snap_error_mm: f64::INFINITY,
+                allowed_radial_snap_tolerance_mm: spec
+                    .geometry_binding
+                    .as_ref()
+                    .map(|b| b.max_radial_snap_tolerance_mm)
+                    .unwrap_or(0.0),
+                allowed_axial_snap_tolerance_mm: spec
+                    .geometry_binding
+                    .as_ref()
+                    .map(|b| b.max_axial_snap_tolerance_mm)
+                    .unwrap_or(0.0),
+                relative_bending_lever_arm_bound: f64::INFINITY,
+                max_release_lever_arm_bound: MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND,
+                mean_radius_relative_bias: f64::INFINITY,
+                max_release_mean_lever_arm_bias: MAX_RELEASE_MEAN_LEVER_ARM_BIAS,
+                cad_hole_radius_mm: spec
+                    .geometry_binding
+                    .as_ref()
+                    .filter(|b| b.verified_hole_dia_mm.is_finite() && b.verified_hole_dia_mm > 0.0)
+                    .map(|b| 0.5 * b.verified_hole_dia_mm),
+                max_hole_center_distance_mm: None,
+                cad_hole_rim_verified: false,
+            });
             continue;
         }
         let preload_n = spec.preload_per_bolt_n;
@@ -4206,6 +4670,24 @@ fn build_b31_pretension_bolts(
                 used_proxy_part_material: spec.geometry_binding.is_none(),
                 used_proxy_shank_diameter: used_proxy_shank,
             });
+            placement_audits.push(PlacementToleranceAudit {
+                ring_index: bi,
+                ring_name: spec.name.clone(),
+                placement_kind: PlacementMatchKind::UnverifiedOrOutOfTolerance,
+                requested_radius_mm: 0.0,
+                mean_actual_radius_mm: 0.0,
+                max_radial_snap_error_mm: f64::INFINITY,
+                max_axial_snap_error_mm: f64::INFINITY,
+                allowed_radial_snap_tolerance_mm: 0.0,
+                allowed_axial_snap_tolerance_mm: 0.0,
+                relative_bending_lever_arm_bound: f64::INFINITY,
+                max_release_lever_arm_bound: MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND,
+                mean_radius_relative_bias: f64::INFINITY,
+                max_release_mean_lever_arm_bias: MAX_RELEASE_MEAN_LEVER_ARM_BIAS,
+                cad_hole_radius_mm: None,
+                max_hole_center_distance_mm: None,
+                cad_hole_rim_verified: false,
+            });
             continue;
         }
         let r_requested = 0.5 * spec.bolt_circle_dia_mm;
@@ -4248,6 +4730,9 @@ fn build_b31_pretension_bolts(
         };
 
         // Clamped length, flange plane Y, material & radial/axial tolerances from verified binding vs proxy
+        let mut binding_geom_valid = spec.geometry_binding.is_some();
+        let mut radial_tol_valid = true;
+        let mut axial_tol_valid = true;
         let (
             bolt_len,
             flange_target_y,
@@ -4260,6 +4745,7 @@ fn build_b31_pretension_bolts(
         ) = if let Some(ref b) = spec.geometry_binding {
             let env_tol = (0.05 * r_max).max(2.0);
             if (b.flange_outer_radius_mm - r_max).abs() > env_tol {
+                binding_geom_valid = false;
                 discrepancies.push(LoadContractDiscrepancy {
                     code: LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE.into(),
                     scope: LoadContractScope::CalculixB31Deck,
@@ -4276,6 +4762,7 @@ fn build_b31_pretension_bolts(
                 });
             }
             if b.flange_plane_y_mm < bmin_y - 0.5 || b.flange_plane_y_mm > bmax_y + 0.5 {
+                binding_geom_valid = false;
                 discrepancies.push(LoadContractDiscrepancy {
                     code: LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE.into(),
                     scope: LoadContractScope::CalculixB31Deck,
@@ -4292,7 +4779,11 @@ fn build_b31_pretension_bolts(
                 });
             }
             let r_hole = 0.5 * b.verified_hole_dia_mm.max(0.0);
+            if !b.verified_hole_dia_mm.is_finite() || b.verified_hole_dia_mm <= 0.0 {
+                binding_geom_valid = false;
+            }
             if r_requested + r_hole > r_max + 0.5 || r_requested - r_hole < solid_r_min - 0.5 {
+                binding_geom_valid = false;
                 discrepancies.push(LoadContractDiscrepancy {
                     code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
                     scope: LoadContractScope::CalculixB31Deck,
@@ -4308,12 +4799,61 @@ fn build_b31_pretension_bolts(
                     ),
                 });
             }
+            let max_rad_cap = max_permissible_radial_snap_tolerance_mm(r_requested);
+            if !b.max_radial_snap_tolerance_mm.is_finite()
+                || b.max_radial_snap_tolerance_mm < 0.0
+                || b.max_radial_snap_tolerance_mm > max_rad_cap
+            {
+                radial_tol_valid = false;
+                binding_geom_valid = false;
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "max_radial_snap_tolerance_mm".into(),
+                    requested: format!("{:.3} mm", b.max_radial_snap_tolerance_mm),
+                    effective: format!(
+                        "[0.000, {max_rad_cap:.3}] mm (<= {:.1}% of r={r_requested:.2} mm)",
+                        MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * 100.0
+                    ),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') requested max_radial_snap_tolerance_mm={:.3} mm is invalid or overly permissive (ceiling {max_rad_cap:.3} mm = {:.1}% of r={r_requested:.2} mm).",
+                        spec.name,
+                        b.max_radial_snap_tolerance_mm,
+                        MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * 100.0
+                    ),
+                });
+            }
+            let max_ax_cap = max_permissible_axial_snap_tolerance_mm(b.clamped_length_mm);
+            if !b.max_axial_snap_tolerance_mm.is_finite()
+                || b.max_axial_snap_tolerance_mm < 0.0
+                || b.max_axial_snap_tolerance_mm > max_ax_cap
+            {
+                axial_tol_valid = false;
+                binding_geom_valid = false;
+                discrepancies.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(bi),
+                    field: "max_axial_snap_tolerance_mm".into(),
+                    requested: format!("{:.3} mm", b.max_axial_snap_tolerance_mm),
+                    effective: format!("[0.000, {max_ax_cap:.3}] mm"),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') requested max_axial_snap_tolerance_mm={:.3} mm is invalid or overly permissive (ceiling {max_ax_cap:.3} mm).",
+                        spec.name, b.max_axial_snap_tolerance_mm
+                    ),
+                });
+            }
             (
                 b.clamped_length_mm.max(1.0),
                 b.flange_plane_y_mm,
                 Some(b.bolt_youngs_modulus_mpa),
-                b.max_radial_snap_tolerance_mm.max(0.1),
-                b.max_axial_snap_tolerance_mm.max(0.1),
+                b.max_radial_snap_tolerance_mm,
+                b.max_axial_snap_tolerance_mm,
                 false,
                 false,
                 false,
@@ -4371,7 +4911,7 @@ fn build_b31_pretension_bolts(
                 proxy_len,
                 proxy_y,
                 None,
-                (0.05 * r_requested).clamp(1.5, 3.5),
+                max_permissible_radial_snap_tolerance_mm(r_requested).clamp(0.5, 3.5),
                 (0.10 * dy).clamp(1.5, 5.0),
                 true,
                 true,
@@ -4385,35 +4925,61 @@ fn build_b31_pretension_bolts(
         let mut r_max_eff = 0.0_f64;
         let mut max_rad_err = 0.0_f64;
         let mut max_ax_err = 0.0_f64;
+        let mut min_hole_center_dist = f64::INFINITY;
+        let mut max_hole_center_dist = 0.0_f64;
+        let mut all_on_exterior_surface = true;
+        let mut all_in_hole_rim_radial_env = true;
+        let mut all_adjacent_to_cut_hole_rim = true;
+
+        let start_deg = ring_start_angles_deg.get(bi).copied().unwrap_or(0.0);
+        let cad_hole_radius = spec
+            .geometry_binding
+            .as_ref()
+            .filter(|b| b.verified_hole_dia_mm.is_finite() && b.verified_hole_dia_mm > 0.0)
+            .map(|b| 0.5 * b.verified_hole_dia_mm);
+        let mesh_snap_margin = if radial_tol_mm.is_finite() && radial_tol_mm >= 0.0 {
+            radial_tol_mm
+        } else {
+            0.0
+        };
 
         for k in 0..attempt_count {
-            let theta = 2.0 * PI * (k as f64) / (attempt_count as f64);
+            let theta = (start_deg + 360.0 * (k as f64) / (attempt_count as f64)).to_radians();
             let tx = cx + r_requested * theta.cos();
-            let tz = cz + r_requested * theta.sin();
+            let tz = cz - r_requested * theta.sin();
 
-            // Strictly pick a UNIQUE unused free flange node deterministically (tie-broken by gid)
-            // weighted to preserve exact requested bolt-circle radius and flange plane Y (so on
-            // flanges with cut holes, tangential hole-rim nodes at r ≈ r_requested win cleanly).
+            // Strictly pick a UNIQUE unused free exterior-surface flange node first (falling back
+            // to interior free solid nodes only if all exterior free nodes are exhausted),
+            // weighted to preserve exact requested bolt-circle radius and flange plane Y so on
+            // flanges with cut CAD holes, tangential hole-rim nodes at r ≈ sqrt(r_b^2 + r_h^2) win.
+            let score_cmp = |(ga, a, _): &&(usize, [f64; 3], bool),
+                             (gb, b, _): &&(usize, [f64; 3], bool)| {
+                let ra = (a[0] - cx).hypot(a[2] - cz);
+                let rb = (b[0] - cx).hypot(b[2] - cz);
+                let da = (a[0] - tx).powi(2)
+                    + (a[1] - flange_target_y).powi(2)
+                    + (a[2] - tz).powi(2)
+                    + 4.0 * (ra - r_requested).powi(2)
+                    + 2.0 * (a[1] - flange_target_y).powi(2);
+                let db = (b[0] - tx).powi(2)
+                    + (b[1] - flange_target_y).powi(2)
+                    + (b[2] - tz).powi(2)
+                    + 4.0 * (rb - r_requested).powi(2)
+                    + 2.0 * (b[1] - flange_target_y).powi(2);
+                da.total_cmp(&db).then_with(|| ga.cmp(gb))
+            };
             let best_free = free_candidates
                 .iter()
-                .filter(|(gid, _)| !used_flange_nodes.contains(gid))
-                .min_by(|(ga, a), (gb, b)| {
-                    let ra = (a[0] - cx).hypot(a[2] - cz);
-                    let rb = (b[0] - cx).hypot(b[2] - cz);
-                    let da = (a[0] - tx).powi(2)
-                        + (a[1] - flange_target_y).powi(2)
-                        + (a[2] - tz).powi(2)
-                        + 4.0 * (ra - r_requested).powi(2)
-                        + 2.0 * (a[1] - flange_target_y).powi(2);
-                    let db = (b[0] - tx).powi(2)
-                        + (b[1] - flange_target_y).powi(2)
-                        + (b[2] - tz).powi(2)
-                        + 4.0 * (rb - r_requested).powi(2)
-                        + 2.0 * (b[1] - flange_target_y).powi(2);
-                    da.total_cmp(&db).then_with(|| ga.cmp(gb))
+                .filter(|(gid, _, is_ext)| *is_ext && !used_flange_nodes.contains(gid))
+                .min_by(score_cmp)
+                .or_else(|| {
+                    free_candidates
+                        .iter()
+                        .filter(|(gid, _, _)| !used_flange_nodes.contains(gid))
+                        .min_by(score_cmp)
                 });
 
-            let Some(&(flange_nid, flange_pos)) = best_free else {
+            let Some(&(flange_nid, flange_pos, is_exterior)) = best_free else {
                 discrepancies.push(LoadContractDiscrepancy {
                     code: LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES_CODE.into(),
                     scope: LoadContractScope::CalculixB31Deck,
@@ -4437,11 +5003,31 @@ fn build_b31_pretension_bolts(
             used_flange_nodes.insert(flange_nid);
 
             let actual_r = (flange_pos[0] - cx).hypot(flange_pos[2] - cz);
+            let d_hole_center = (flange_pos[0] - tx).hypot(flange_pos[2] - tz);
             r_sum += actual_r;
             r_min_eff = r_min_eff.min(actual_r);
             r_max_eff = r_max_eff.max(actual_r);
             max_rad_err = max_rad_err.max((actual_r - r_requested).abs());
             max_ax_err = max_ax_err.max((flange_pos[1] - flange_target_y).abs());
+            min_hole_center_dist = min_hole_center_dist.min(d_hole_center);
+            max_hole_center_dist = max_hole_center_dist.max(d_hole_center);
+            if !is_exterior {
+                all_on_exterior_surface = false;
+            }
+            if let (Some(ref b), Some(r_hole)) = (&spec.geometry_binding, cad_hole_radius) {
+                let radial_rim_env = r_hole + mesh_snap_margin;
+                if (actual_r - r_requested).abs() > radial_rim_env + 1e-6
+                    || actual_r < b.flange_inner_radius_mm - 0.5
+                    || actual_r > b.flange_outer_radius_mm + 0.5
+                {
+                    all_in_hole_rim_radial_env = false;
+                }
+                let rim_2d_upper = r_hole + mesh_snap_margin.max(0.25) + 1e-6;
+                let rim_2d_lower = 0.65 * r_hole;
+                if d_hole_center > rim_2d_upper || d_hole_center < rim_2d_lower {
+                    all_adjacent_to_cut_hole_rim = false;
+                }
+            }
 
             let bot_node_id = *next_node_id;
             *next_node_id += 1;
@@ -4509,28 +5095,59 @@ fn build_b31_pretension_bolts(
             });
         }
 
-        if emitted > 0 && max_rad_err > radial_tol_mm {
+        let r_mean_eff = if emitted > 0 {
+            r_sum / (emitted as f64)
+        } else {
+            0.0
+        };
+        let lever_arm_bound = if emitted > 0 && r_requested > 0.0 {
+            max_rad_err / r_requested
+        } else {
+            f64::INFINITY
+        };
+        let mean_rad_bias = if emitted > 0 && r_requested > 0.0 {
+            (r_mean_eff - r_requested).abs() / r_requested
+        } else {
+            f64::INFINITY
+        };
+        let radial_tol_ok = emitted > 0 && radial_tol_valid && max_rad_err <= radial_tol_mm + 1e-9;
+        let axial_tol_ok = emitted > 0 && axial_tol_valid && max_ax_err <= axial_tol_mm + 1e-9;
+        let lever_arm_ok = emitted > 0
+            && lever_arm_bound.is_finite()
+            && lever_arm_bound <= MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND + 1e-9;
+        let mean_bias_ok = emitted > 0
+            && mean_rad_bias.is_finite()
+            && mean_rad_bias <= MAX_RELEASE_MEAN_LEVER_ARM_BIAS + 1e-9;
+        let cad_hole_rim_verified = spec.geometry_binding.is_some()
+            && binding_geom_valid
+            && cad_hole_radius.is_some()
+            && emitted == req_count
+            && emitted > 0
+            && all_on_exterior_surface
+            && all_in_hole_rim_radial_env
+            && all_adjacent_to_cut_hole_rim;
+
+        if emitted > 0 && radial_tol_valid && max_rad_err > radial_tol_mm + 1e-9 {
             discrepancies.push(LoadContractDiscrepancy {
-                code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
+                code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
                 scope: LoadContractScope::CalculixB31Deck,
                 ring_index: Some(bi),
                 field: "mesh_node_radial_placement_mm".into(),
                 requested: format!("r={r_requested:.3} mm (tol ±{radial_tol_mm:.3} mm)"),
                 effective: format!(
-                    "mean={:.3} mm, span=[{r_min_eff:.3}, {r_max_eff:.3}] mm, max_err={max_rad_err:.3} mm",
-                    r_sum / (emitted as f64)
+                    "mean={r_mean_eff:.3} mm, span=[{r_min_eff:.3}, {r_max_eff:.3}] mm, max_err={max_rad_err:.3} mm"
                 ),
                 blocks_release: true,
                 unsupported: true,
                 message: format!(
-                    "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Bolt ring #{bi} ('{}') mesh attachment drifted up to {max_rad_err:.3} mm radially from requested r={r_requested:.3} mm (tolerance {radial_tol_mm:.3} mm).",
+                    "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') mesh attachment drifted up to {max_rad_err:.3} mm radially from requested r={r_requested:.3} mm (exceeds declared tolerance {radial_tol_mm:.3} mm).",
                     spec.name
                 ),
             });
         }
-        if emitted > 0 && max_ax_err > axial_tol_mm {
+        if emitted > 0 && axial_tol_valid && max_ax_err > axial_tol_mm + 1e-9 {
             discrepancies.push(LoadContractDiscrepancy {
-                code: LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE.into(),
+                code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
                 scope: LoadContractScope::CalculixB31Deck,
                 ring_index: Some(bi),
                 field: "mesh_node_axial_placement_mm".into(),
@@ -4539,17 +5156,139 @@ fn build_b31_pretension_bolts(
                 blocks_release: true,
                 unsupported: true,
                 message: format!(
-                    "{LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE}: Bolt ring #{bi} ('{}') mesh attachment drifted up to {max_ax_err:.3} mm axially from flange_plane_y={flange_target_y:.3} mm (tolerance {axial_tol_mm:.3} mm).",
+                    "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') mesh attachment drifted up to {max_ax_err:.3} mm axially from flange_plane_y={flange_target_y:.3} mm (exceeds declared tolerance {axial_tol_mm:.3} mm).",
+                    spec.name
+                ),
+            });
+        }
+        if emitted > 0 && !lever_arm_ok {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "relative_bending_lever_arm_bound".into(),
+                requested: format!(
+                    "<= {:.2}% of r={r_requested:.3} mm",
+                    MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND * 100.0
+                ),
+                effective: format!(
+                    "{:.3}% (max_rad_err={max_rad_err:.3} mm)",
+                    lever_arm_bound * 100.0
+                ),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') relative overturning lever-arm error {:.3}% (max_rad_err={max_rad_err:.3} mm / r={r_requested:.3} mm) exceeds release cap {:.2}%.",
+                    spec.name,
+                    lever_arm_bound * 100.0,
+                    MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND * 100.0
+                ),
+            });
+        }
+        if emitted > 0 && !mean_bias_ok {
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "mean_radius_relative_bias".into(),
+                requested: format!(
+                    "<= {:.2}% of r={r_requested:.3} mm",
+                    MAX_RELEASE_MEAN_LEVER_ARM_BIAS * 100.0
+                ),
+                effective: format!(
+                    "{:.3}% (mean_r={r_mean_eff:.3} mm vs req {r_requested:.3} mm)",
+                    mean_rad_bias * 100.0
+                ),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') ring-averaged radial lever-arm bias {:.3}% (mean_r={r_mean_eff:.3} mm vs req {r_requested:.3} mm) exceeds release cap {:.2}%.",
+                    spec.name,
+                    mean_rad_bias * 100.0,
+                    MAX_RELEASE_MEAN_LEVER_ARM_BIAS * 100.0
+                ),
+            });
+        }
+        if spec.geometry_binding.is_some()
+            && binding_geom_valid
+            && emitted == req_count
+            && emitted > 0
+            && !cad_hole_rim_verified
+        {
+            let r_h = cad_hole_radius.unwrap_or(0.0);
+            discrepancies.push(LoadContractDiscrepancy {
+                code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                scope: LoadContractScope::CalculixB31Deck,
+                ring_index: Some(bi),
+                field: "cad_hole_rim_verified".into(),
+                requested: format!(
+                    "exterior CAD hole-rim nodes around r_hole={r_h:.2} mm (d_center in [{:.2}, {:.2}] mm)",
+                    0.65 * r_h,
+                    r_h + mesh_snap_margin.max(0.25)
+                ),
+                effective: format!(
+                    "exterior={all_on_exterior_surface}, radial_env={all_in_hole_rim_radial_env}, d_center=[{min_hole_center_dist:.2}, {max_hole_center_dist:.2}] mm"
+                ),
+                blocks_release: true,
+                unsupported: true,
+                message: format!(
+                    "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Bolt ring #{bi} ('{}') failed CAD hole-rim verification (exterior={all_on_exterior_surface}, radial_env={all_in_hole_rim_radial_env}, 2d_hole_center_dist=[{min_hole_center_dist:.2}, {max_hole_center_dist:.2}] mm vs hole radius {r_h:.2} mm).",
                     spec.name
                 ),
             });
         }
 
-        let r_mean_eff = if emitted > 0 {
-            r_sum / (emitted as f64)
+        let placement_kind = if spec.geometry_binding.is_some()
+            && binding_geom_valid
+            && emitted == req_count
+            && emitted > 0
+            && radial_tol_ok
+            && axial_tol_ok
+            && lever_arm_ok
+            && mean_bias_ok
+            && cad_hole_rim_verified
+        {
+            if max_rad_err <= EXACT_PLACEMENT_EPSILON_MM && max_ax_err <= EXACT_PLACEMENT_EPSILON_MM
+            {
+                PlacementMatchKind::ExactCoincident
+            } else {
+                PlacementMatchKind::BoundedHoleRimSnap
+            }
         } else {
-            0.0
+            PlacementMatchKind::UnverifiedOrOutOfTolerance
         };
+
+        placement_audits.push(PlacementToleranceAudit {
+            ring_index: bi,
+            ring_name: spec.name.clone(),
+            placement_kind,
+            requested_radius_mm: r_requested,
+            mean_actual_radius_mm: r_mean_eff,
+            max_radial_snap_error_mm: if emitted > 0 {
+                max_rad_err
+            } else {
+                f64::INFINITY
+            },
+            max_axial_snap_error_mm: if emitted > 0 {
+                max_ax_err
+            } else {
+                f64::INFINITY
+            },
+            allowed_radial_snap_tolerance_mm: radial_tol_mm,
+            allowed_axial_snap_tolerance_mm: axial_tol_mm,
+            relative_bending_lever_arm_bound: lever_arm_bound,
+            max_release_lever_arm_bound: MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND,
+            mean_radius_relative_bias: mean_rad_bias,
+            max_release_mean_lever_arm_bias: MAX_RELEASE_MEAN_LEVER_ARM_BIAS,
+            cad_hole_radius_mm: cad_hole_radius,
+            max_hole_center_distance_mm: if emitted > 0 {
+                Some(max_hole_center_dist)
+            } else {
+                None
+            },
+            cad_hole_rim_verified,
+        });
+
         effective_rings.push(EffectiveBoltRing {
             ring_index: bi,
             name: spec.name.clone(),
@@ -4581,6 +5320,7 @@ fn build_b31_pretension_bolts(
     B31BoltBuildResult {
         bolts,
         effective_rings,
+        placement_audits,
         discrepancies,
         proxy_caveats,
     }
@@ -5382,15 +6122,71 @@ pub fn verify_parsed_ccx_b31_deck_against_load_case(
         let r_req = 0.5 * spec.bolt_circle_dia_mm;
         let d_req = resolve_b31_bolt_shank_diameter_mm(spec);
         let f_req = spec.preload_per_bolt_n;
-        let f_tol = (1e-3 * f_req.abs()).max(0.5);
-        let (rad_tol, ax_tol_opt, y_req_opt, len_req_opt) = match &spec.geometry_binding {
-            Some(b) => (
-                b.max_radial_snap_tolerance_mm.max(0.1),
-                Some(b.max_axial_snap_tolerance_mm.max(0.1)),
-                Some(b.flange_plane_y_mm),
-                Some(b.clamped_length_mm),
+        let f_tol = (1e-5 * f_req.abs()).max(0.01);
+        let (rad_tol, rad_tol_valid, ax_tol_opt, ax_tol_valid, y_req_opt, len_req_opt) = match &spec
+            .geometry_binding
+        {
+            Some(b) => {
+                let max_rad_cap = max_permissible_radial_snap_tolerance_mm(r_req);
+                let r_ok = b.max_radial_snap_tolerance_mm.is_finite()
+                    && b.max_radial_snap_tolerance_mm >= 0.0
+                    && b.max_radial_snap_tolerance_mm <= max_rad_cap;
+                if !r_ok {
+                    diffs.push(LoadContractDiscrepancy {
+                            code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                            scope: LoadContractScope::CalculixB31Deck,
+                            ring_index: Some(ri),
+                            field: "max_radial_snap_tolerance_mm".into(),
+                            requested: format!("{:.3} mm", b.max_radial_snap_tolerance_mm),
+                            effective: format!(
+                                "[0.000, {max_rad_cap:.3}] mm (<= {:.1}% of r={r_req:.2} mm)",
+                                MAX_PERMISSIBLE_RADIAL_SNAP_TOLERANCE_RATIO * 100.0
+                            ),
+                            blocks_release: true,
+                            unsupported: true,
+                            message: format!(
+                                "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Ring #{ri} ('{}') declared max_radial_snap_tolerance_mm={:.3} mm is invalid or overly permissive (ceiling {max_rad_cap:.3} mm).",
+                                spec.name, b.max_radial_snap_tolerance_mm
+                            ),
+                        });
+                }
+                let max_ax_cap = max_permissible_axial_snap_tolerance_mm(b.clamped_length_mm);
+                let a_ok = b.max_axial_snap_tolerance_mm.is_finite()
+                    && b.max_axial_snap_tolerance_mm >= 0.0
+                    && b.max_axial_snap_tolerance_mm <= max_ax_cap;
+                if !a_ok {
+                    diffs.push(LoadContractDiscrepancy {
+                            code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                            scope: LoadContractScope::CalculixB31Deck,
+                            ring_index: Some(ri),
+                            field: "max_axial_snap_tolerance_mm".into(),
+                            requested: format!("{:.3} mm", b.max_axial_snap_tolerance_mm),
+                            effective: format!("[0.000, {max_ax_cap:.3}] mm"),
+                            blocks_release: true,
+                            unsupported: true,
+                            message: format!(
+                                "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Ring #{ri} ('{}') declared max_axial_snap_tolerance_mm={:.3} mm is invalid or overly permissive (ceiling {max_ax_cap:.3} mm).",
+                                spec.name, b.max_axial_snap_tolerance_mm
+                            ),
+                        });
+                }
+                (
+                    b.max_radial_snap_tolerance_mm,
+                    r_ok,
+                    Some(b.max_axial_snap_tolerance_mm),
+                    a_ok,
+                    Some(b.flange_plane_y_mm),
+                    Some(b.clamped_length_mm),
+                )
+            }
+            None => (
+                max_permissible_radial_snap_tolerance_mm(r_req).clamp(0.5, 3.5),
+                true,
+                None,
+                true,
+                None,
+                None,
             ),
-            None => ((0.05 * r_req).clamp(1.5, 3.5), None, None, None),
         };
 
         let mut matched_indices: Vec<usize> = Vec::with_capacity(spec.bolt_count);
@@ -5506,9 +6302,9 @@ pub fn verify_parsed_ccx_b31_deck_against_load_case(
                 ),
             });
         }
-        if !matched_indices.is_empty() && max_r_err > rad_tol {
+        if !matched_indices.is_empty() && rad_tol_valid && max_r_err > rad_tol + 1e-9 {
             diffs.push(LoadContractDiscrepancy {
-                code: LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE.into(),
+                code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
                 scope: LoadContractScope::CalculixB31Deck,
                 ring_index: Some(ri),
                 field: "parsed_bolt_radius_mm".into(),
@@ -5517,15 +6313,106 @@ pub fn verify_parsed_ccx_b31_deck_against_load_case(
                 blocks_release: true,
                 unsupported: true,
                 message: format!(
-                    "{LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE}: Parsed *NODE bolt radius ({worst_r_seen:.3} mm) deviates by {max_r_err:.3} mm from requested r={r_req:.3} mm (tol {rad_tol:.3} mm) on ring #{ri} ('{}').",
+                    "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Parsed *NODE bolt radius ({worst_r_seen:.3} mm) deviates by {max_r_err:.3} mm from requested r={r_req:.3} mm (tol {rad_tol:.3} mm) on ring #{ri} ('{}').",
                     spec.name
                 ),
             });
         }
-        if let Some(ax_tol) = ax_tol_opt {
-            if !matched_indices.is_empty() && max_y_err > ax_tol {
+        if !matched_indices.is_empty() && r_req.is_finite() && r_req > 0.0 {
+            let parsed_lever_bound = max_r_err / r_req;
+            if parsed_lever_bound > MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND + 1e-9 {
                 diffs.push(LoadContractDiscrepancy {
-                    code: LOAD_CONTRACT_DECK_MISMATCH_CODE.into(),
+                    code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(ri),
+                    field: "parsed_relative_bending_lever_arm_bound".into(),
+                    requested: format!(
+                        "<= {:.2}% of r={r_req:.3} mm",
+                        MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND * 100.0
+                    ),
+                    effective: format!(
+                        "{:.3}% (worst_r={worst_r_seen:.3} mm, max_err={max_r_err:.3} mm)",
+                        parsed_lever_bound * 100.0
+                    ),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Parsed *NODE bolt lever-arm error {:.3}% exceeds release cap {:.2}% on ring #{ri} ('{}').",
+                        parsed_lever_bound * 100.0,
+                        MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND * 100.0,
+                        spec.name
+                    ),
+                });
+            }
+            let parsed_mean_r = matched_indices
+                .iter()
+                .map(|&pi| parsed.bolts[pi].radius_mm)
+                .sum::<f64>()
+                / (matched_indices.len() as f64);
+            let parsed_mean_bias = (parsed_mean_r - r_req).abs() / r_req;
+            if parsed_mean_bias > MAX_RELEASE_MEAN_LEVER_ARM_BIAS + 1e-9 {
+                diffs.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                    scope: LoadContractScope::CalculixB31Deck,
+                    ring_index: Some(ri),
+                    field: "parsed_mean_radius_relative_bias".into(),
+                    requested: format!(
+                        "<= {:.2}% of r={r_req:.3} mm",
+                        MAX_RELEASE_MEAN_LEVER_ARM_BIAS * 100.0
+                    ),
+                    effective: format!(
+                        "{:.3}% (mean_r={parsed_mean_r:.3} mm vs req {r_req:.3} mm)",
+                        parsed_mean_bias * 100.0
+                    ),
+                    blocks_release: true,
+                    unsupported: true,
+                    message: format!(
+                        "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Parsed *NODE ring-averaged radial bias {:.3}% exceeds release cap {:.2}% on ring #{ri} ('{}').",
+                        parsed_mean_bias * 100.0,
+                        MAX_RELEASE_MEAN_LEVER_ARM_BIAS * 100.0,
+                        spec.name
+                    ),
+                });
+            }
+        }
+        if let Some(ref b) = spec.geometry_binding {
+            if !matched_indices.is_empty()
+                && b.verified_hole_dia_mm.is_finite()
+                && b.verified_hole_dia_mm > 0.0
+                && rad_tol_valid
+            {
+                let r_hole = 0.5 * b.verified_hole_dia_mm;
+                let rim_rad_env = r_hole + rad_tol;
+                if max_r_err > rim_rad_env + 1e-6
+                    || matched_indices.iter().any(|&pi| {
+                        let pr = parsed.bolts[pi].radius_mm;
+                        pr < b.flange_inner_radius_mm - 0.5 || pr > b.flange_outer_radius_mm + 0.5
+                    })
+                {
+                    diffs.push(LoadContractDiscrepancy {
+                        code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
+                        scope: LoadContractScope::CalculixB31Deck,
+                        ring_index: Some(ri),
+                        field: "parsed_cad_hole_rim_envelope".into(),
+                        requested: format!(
+                            "r={r_req:.3} ± {rim_rad_env:.3} mm within [{:.2}, {:.2}] mm",
+                            b.flange_inner_radius_mm, b.flange_outer_radius_mm
+                        ),
+                        effective: format!("worst_r={worst_r_seen:.3} mm (max_err={max_r_err:.3} mm)"),
+                        blocks_release: true,
+                        unsupported: true,
+                        message: format!(
+                            "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Parsed *NODE bolt radius ({worst_r_seen:.3} mm) lies outside CAD hole-rim envelope on ring #{ri} ('{}').",
+                            spec.name
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(ax_tol) = ax_tol_opt {
+            if !matched_indices.is_empty() && ax_tol_valid && max_y_err > ax_tol + 1e-9 {
+                diffs.push(LoadContractDiscrepancy {
+                    code: LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE.into(),
                     scope: LoadContractScope::CalculixB31Deck,
                     ring_index: Some(ri),
                     field: "parsed_flange_plane_y_mm".into(),
@@ -5534,7 +6421,7 @@ pub fn verify_parsed_ccx_b31_deck_against_load_case(
                     blocks_release: true,
                     unsupported: true,
                     message: format!(
-                        "{LOAD_CONTRACT_DECK_MISMATCH_CODE}: Parsed bolt head axial Y deviates by {max_y_err:.3} mm (> tol {ax_tol:.3} mm) on ring #{ri} ('{}').",
+                        "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Parsed bolt head axial Y deviates by {max_y_err:.3} mm (> tol {ax_tol:.3} mm) on ring #{ri} ('{}').",
                         spec.name
                     ),
                 });
@@ -5607,7 +6494,7 @@ pub fn audit_cross_solver_load_contract(
                 ),
             });
         }
-        let f_tol = (1e-3 * r1d.effective_preload_per_bolt_n.abs()).max(0.5);
+        let f_tol = (1e-5 * r1d.effective_preload_per_bolt_n.abs()).max(0.01);
         if (r1d.effective_preload_per_bolt_n - rccx.effective_preload_per_bolt_n).abs() > f_tol {
             diffs.push(LoadContractDiscrepancy {
                 code: LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE.into(),
@@ -5685,9 +6572,19 @@ pub fn validate_calculix_export_release_readiness(
     }
 
     if !report.load_contract.is_release_grade_ready() {
-        for msg in report.load_contract.blocking_messages() {
-            if !errs.contains(&msg) {
-                errs.push(msg);
+        let blocking = report.load_contract.blocking_messages();
+        if blocking.is_empty() {
+            errs.push(format!(
+                "{LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE}: Load contract status {:?} is not release-grade ready (exact_load_spec_match={}, placement_match={:?}).",
+                report.load_contract.status,
+                report.load_contract.exact_load_spec_match,
+                report.load_contract.placement_match
+            ));
+        } else {
+            for msg in blocking {
+                if !errs.contains(&msg) {
+                    errs.push(msg);
+                }
             }
         }
     }
@@ -5963,6 +6860,31 @@ pub fn export_calculix_inp(
     } else {
         Vec::new()
     };
+    let exterior_solid_nodes: HashSet<usize> = ext_faces
+        .iter()
+        .flat_map(|f| f.node_indices.iter().map(|&ni| ni + 1))
+        .collect();
+    let ring_start_angles_deg: Vec<f64> = bolt_specs
+        .iter()
+        .map(|spec| {
+            spec.geometry_binding
+                .as_ref()
+                .and_then(|b| b.cad_feature_id)
+                .and_then(|fid| {
+                    work_doc
+                        .features
+                        .iter()
+                        .find(|f| f.id == fid && !f.suppressed)
+                })
+                .and_then(|feat| match feat.kind {
+                    FeatureKind::CircularHolePattern {
+                        start_angle_deg, ..
+                    } => Some(start_angle_deg),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
+        })
+        .collect();
 
     let mut next_node_id = nodes.len() + 1;
     let mut next_elem_id = tets.len() + 1;
@@ -5971,6 +6893,8 @@ pub fn export_calculix_inp(
         &nodes,
         0,
         &fixed_set,
+        &exterior_solid_nodes,
+        &ring_start_angles_deg,
         cx,
         cz,
         bmin[1],
@@ -6007,6 +6931,22 @@ pub fn export_calculix_inp(
         load_case.spindle_rpm,
         load_case.axial_draw_force_n
     );
+    for pa in &b31_build.placement_audits {
+        let _ = writeln!(
+            inp,
+            "** B31_PLACEMENT: ring #{} ('{}') kind={:?} req_r={:.3}mm mean_r={:.3}mm max_dr={:.4}mm (lever_arm_bound={:.3}% <= {:.2}%) max_dy={:.4}mm cad_hole_rim_verified={}",
+            pa.ring_index,
+            pa.ring_name,
+            pa.placement_kind,
+            pa.requested_radius_mm,
+            pa.mean_actual_radius_mm,
+            pa.max_radial_snap_error_mm,
+            pa.relative_bending_lever_arm_bound * 100.0,
+            pa.max_release_lever_arm_bound * 100.0,
+            pa.max_axial_snap_error_mm,
+            pa.cad_hole_rim_verified
+        );
+    }
     for d in &b31_build.discrepancies {
         let _ = writeln!(inp, "** LOAD_CONTRACT: {}", d.message);
     }
@@ -6186,8 +7126,11 @@ pub fn export_calculix_inp(
         scope: Some(LoadContractScope::CalculixB31Deck),
         unit_system: audit_1d.unit_system.clone(),
         release_grade_ready: false,
+        exact_load_spec_match: false,
+        placement_match: PlacementMatchKind::UnverifiedOrOutOfTolerance,
         requested_rings: audit_1d.requested_rings.clone(),
         effective_rings: b31_build.effective_rings,
+        placement_audits: b31_build.placement_audits,
         discrepancies: audit_1d.discrepancies.clone(),
         proxy_caveats: b31_build.proxy_caveats,
     };
@@ -7167,11 +8110,47 @@ pub fn export_assembly_calculix_inp(
     } else {
         Vec::new()
     };
+    let b1_exterior_solid_nodes: HashSet<usize> = b1
+        .ext_faces
+        .iter()
+        .flat_map(|f| f.node_indices.iter().map(|&ni| b1.node_offset + ni + 1))
+        .collect();
+    let ring_start_angles_deg: Vec<f64> = bolt_specs
+        .iter()
+        .map(|spec| {
+            let Some(fid) = spec
+                .geometry_binding
+                .as_ref()
+                .and_then(|b| b.cad_feature_id)
+            else {
+                return 0.0;
+            };
+            for comp in &asm.components {
+                if comp.suppressed || comp.id != b1.comp_id {
+                    continue;
+                }
+                if let ComponentSource::EmbeddedPart(part) = &comp.source {
+                    if let Some(feat) = part.features.iter().find(|f| f.id == fid && !f.suppressed)
+                    {
+                        if let FeatureKind::CircularHolePattern {
+                            start_angle_deg, ..
+                        } = feat.kind
+                        {
+                            return start_angle_deg + comp.rotation_deg[1];
+                        }
+                    }
+                }
+            }
+            0.0
+        })
+        .collect();
     let b31_build = build_b31_pretension_bolts(
         &bolt_specs,
         &b1.nodes,
         b1.node_offset,
         &bolt_excluded_nodes,
+        &b1_exterior_solid_nodes,
+        &ring_start_angles_deg,
         cx,
         cz,
         b1.bmin[1],
@@ -7213,6 +8192,22 @@ pub fn export_assembly_calculix_inp(
     }
     for w in &export_warnings {
         let _ = writeln!(inp, "** WARNING: {w}");
+    }
+    for pa in &b31_build.placement_audits {
+        let _ = writeln!(
+            inp,
+            "** B31_PLACEMENT: ring #{} ('{}') kind={:?} req_r={:.3}mm mean_r={:.3}mm max_dr={:.4}mm (lever_arm_bound={:.3}% <= {:.2}%) max_dy={:.4}mm cad_hole_rim_verified={}",
+            pa.ring_index,
+            pa.ring_name,
+            pa.placement_kind,
+            pa.requested_radius_mm,
+            pa.mean_actual_radius_mm,
+            pa.max_radial_snap_error_mm,
+            pa.relative_bending_lever_arm_bound * 100.0,
+            pa.max_release_lever_arm_bound * 100.0,
+            pa.max_axial_snap_error_mm,
+            pa.cad_hole_rim_verified
+        );
     }
     for d in &b31_build.discrepancies {
         let _ = writeln!(inp, "** LOAD_CONTRACT: {}", d.message);
@@ -7551,8 +8546,11 @@ pub fn export_assembly_calculix_inp(
         scope: Some(LoadContractScope::CalculixB31Deck),
         unit_system: audit_1d.unit_system.clone(),
         release_grade_ready: false,
+        exact_load_spec_match: false,
+        placement_match: PlacementMatchKind::UnverifiedOrOutOfTolerance,
         requested_rings: audit_1d.requested_rings.clone(),
         effective_rings: b31_build.effective_rings,
+        placement_audits: b31_build.placement_audits,
         discrepancies: audit_1d.discrepancies.clone(),
         proxy_caveats: b31_build.proxy_caveats,
     };

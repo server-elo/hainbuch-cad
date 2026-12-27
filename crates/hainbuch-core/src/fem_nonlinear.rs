@@ -227,6 +227,47 @@ fn scatter_nts_gap_rhs(
     }
 }
 
+/// Scatters the tangential stick-origin RHS contribution `+k_t * P_t * u_ref` (on slave B) and
+/// `-w * k_t * P_t * u_ref` (on master A) for an elastic-stick Signorini warm-start predictor,
+/// ensuring open-to-closed recontact initializes traction-free at `u_t == u_ref`.
+fn scatter_nts_stick_origin_rhs(
+    rhs: &mut [f64],
+    fixed_dof_set: &HashSet<usize>,
+    pair: &NtsContactPair,
+    off_a: usize,
+    off_b: usize,
+    k_t: f64,
+    u_ref: [f64; 3],
+) {
+    let nc = pair.n_pair;
+    let un = u_ref[0] * nc[0] + u_ref[1] * nc[1] + u_ref[2] * nc[2];
+    let ut_ref = [
+        u_ref[0] - un * nc[0],
+        u_ref[1] - un * nc[1],
+        u_ref[2] - un * nc[2],
+    ];
+    let db_base = 3 * (off_b + pair.slave_node);
+    for (axis, &ur) in ut_ref.iter().enumerate() {
+        let f_ref_t = k_t * ur;
+        if f_ref_t == 0.0 {
+            continue;
+        }
+        let db = db_base + axis;
+        if !fixed_dof_set.contains(&db) {
+            rhs[db] += f_ref_t;
+        }
+        for k in 0..3 {
+            let w = pair.master_weights[k];
+            if w > 0.0 {
+                let da = 3 * (off_a + pair.master_nodes[k]) + axis;
+                if !fixed_dof_set.contains(&da) {
+                    rhs[da] -= w * f_ref_t;
+                }
+            }
+        }
+    }
+}
+
 fn orthonormal_tangent_basis(nc: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let up = if nc[1].abs() < 0.9 {
         [0.0, 1.0, 0.0]
@@ -1281,6 +1322,25 @@ pub const CONTACT_COULOMB_SLIDING_THRESHOLD: f64 = 0.975;
 /// [`solve_nbody_contact_fem_incremental`] for irreversible Coulomb slip hysteresis and unloading).
 pub const ASM_CONTACT_REGULARIZED_MONOTONIC: &str = "ASM-CONTACT-REGULARIZED-MONOTONIC";
 
+/// Explicit assumption/caveat identifier documenting the SPD tangent approximation (omitting the
+/// unsymmetric normal-tangential Jacobian coupling `-mu * k_pen * (t (x) n)`) and fixed-pair
+/// small-sliding kinematics in incremental Coulomb return-mapping contact solves.
+pub const ASM_CONTACT_INCREMENTAL_SPD_SMALL_SLIDING: &str =
+    "ASM-CONTACT-INCREMENTAL-SPD-SMALL-SLIDING";
+
+/// Serialized `contact_history_model` tag for single-shot monotonic regularized contact solves
+/// (`path_history_supported == false`).
+pub const CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED: &str = "monotonic_single_shot_regularized";
+
+/// Serialized `contact_history_model` tag for multi-step incremental Coulomb return-mapping
+/// contact solves (`path_history_supported == true`).
+pub const CONTACT_HISTORY_MODEL_INCREMENTAL_RETURN_MAPPING: &str =
+    "incremental_coulomb_return_mapping";
+
+fn default_contact_history_model() -> String {
+    CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED.to_string()
+}
+
 /// Constitutive friction formulation used in a multi-body contact solve.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ContactFrictionFormulation {
@@ -1292,8 +1352,10 @@ pub enum ContactFrictionFormulation {
         sliding_threshold: f64,
     },
     /// Path-dependent incremental elastic-plastic Coulomb return-mapping
-    /// `f_t^trial = k_t * (u_t - u_t^p)`, exact yield criterion `||f_t^trial|| > mu * p_n`,
-    /// retaining permanent plastic slip `u_t^p` and non-negative frictional work across unloading.
+    /// `f_t^trial = k_t * P_t (u_t - u_ref)`, exact yield criterion `||f_t^trial|| > mu * p_n`,
+    /// cleanly separating the traction-free stick-spring reference origin `u_ref` from committed
+    /// true frictional plastic slip `u_p_fric` (`Delta u_p = 0` while gap is open) and
+    /// non-negative frictional work across loading, unloading, liftoff/recontact, and reverse shear.
     IncrementalCoulombReturnMapping { tangent_penalty_k_t_n_per_mm: f64 },
     /// Bonded or frictionless contact without a Coulomb friction cone.
     NoCoulombFriction,
@@ -1307,6 +1369,20 @@ pub struct ContactAssumptionCaveat {
 }
 
 /// Granular Coulomb traction-utilization & stick/near-slip/sliding regime diagnostics.
+///
+/// # State Variable Separation (`u_ref` vs. `u_p_fric`)
+/// In incremental return-mapping solves, three distinct per-pair states are maintained:
+/// 1. **`tangential_stick_origin_mm` (`u_ref`):** Tangential spring reference origin for the elastic
+///    trial traction `f_t^trial = k_t * P_t (u_t - u_ref)`. Updated to `u_t` when the gap is open
+///    (`g >= 0`) so subsequent recontact starts traction-free, and incremented by `+Delta u_p` during
+///    closed-contact Coulomb slip. Reported via `max_stick_origin_shift_mm` — NEVER as plastic slip.
+/// 2. **`plastic_slip_vec_mm` (`u_p_fric`):** Vectorial cumulative **true frictional plastic slip**,
+///    updated ONLY by closed-contact Coulomb return-mapping increments `Delta u_p` while `p_n > 0`
+///    and `||f_t^trial|| > mu * p_n`. Strictly unchanged (`Delta u_p = 0`) while the gap is open.
+///    Reported via `max_plastic_slip_mm`.
+/// 3. **`cumulative_plastic_slip_path_mm` (`sum ||Delta u_p||`) & `cumulative_frictional_dissipation_mj`:**
+///    Monotonically non-decreasing scalar frictional sliding path length and energy dissipation
+///    (`sum f_t . Delta u_p >= 0`), strictly unchanged (`+0`) during open-gap travel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContactCoulombDiagnostics {
     pub formulation: ContactFrictionFormulation,
@@ -1328,14 +1404,27 @@ pub struct ContactCoulombDiagnostics {
     pub global_coulomb_utilization: f64,
     /// Peak relative tangential displacement `max_i ||u_{t,i}||` across active pairs (mm).
     pub max_tangential_slip_mm: f64,
-    /// Peak committed irreversible plastic slip `max_i ||u_{t,i}^p||` (mm; `0.0` for reversible regularized solves).
+    /// Peak committed vectorial **true frictional plastic slip** `max_i ||u_{p,fric,i}||` (mm;
+    /// updated ONLY during closed compressive Coulomb slip, strictly unchanged while gap is open,
+    /// and `0.0` for reversible regularized solves).
     pub max_plastic_slip_mm: f64,
+    /// Peak cumulative scalar frictional sliding path length `max_i (sum ||Delta u_{p,fric,i}||)` (mm;
+    /// monotonically non-decreasing across forward & reverse closed-contact slip, strictly unchanged
+    /// during open-gap travel, and `0.0` for reversible regularized solves).
+    #[serde(default)]
+    pub max_cumulative_plastic_slip_path_mm: f64,
+    /// Peak tangential stick-spring reference origin shift `max_i ||u_{ref,i}||` (mm), tracking both
+    /// open-gap traction-free recontact resets (`u_ref <- u_t` when `g >= 0`) and closed-contact
+    /// plastic slip (`+Delta u_p`). This is a spring-origin reference state, NOT physical plastic slip.
+    #[serde(default)]
+    pub max_stick_origin_shift_mm: f64,
     /// Frictional dissipation accumulated during this step (mJ = N*mm; `0.0` for reversible regularized solves).
     pub step_frictional_dissipation_mj: f64,
     /// Cumulative frictional dissipation across all committed steps (mJ = N*mm).
     pub cumulative_frictional_dissipation_mj: f64,
     /// Explicit engineering assumption caveats (including `ASM-CONTACT-REGULARIZED-MONOTONIC`
-    /// whenever the monotonic reversible regularized solver is used).
+    /// for monotonic single-shot solves and `ASM-CONTACT-INCREMENTAL-SPD-SMALL-SLIDING` for
+    /// incremental return-mapping solves).
     pub assumption_caveats: Vec<ContactAssumptionCaveat>,
 }
 
@@ -1365,12 +1454,26 @@ pub struct IncrementalContactStepResult {
 }
 
 /// Complete multi-step 2-body incremental Coulomb return-mapping contact result.
+///
+/// Distinguishes true residual frictional plastic slip (`max_residual_plastic_slip_mm`,
+/// `max_i ||u_{p,fric,i}||`), cumulative frictional sliding path (`max_cumulative_plastic_slip_path_mm`,
+/// `max_i sum ||Delta u_{p,fric,i}||`), and stick-spring reference origin shift
+/// (`max_stick_origin_shift_mm`, `max_i ||u_{ref,i}||` including open-gap resets).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncrementalMultiBodyContactResult {
     pub steps: Vec<IncrementalContactStepResult>,
     pub all_steps_converged: bool,
     pub cumulative_frictional_dissipation_mj: f64,
+    /// Peak committed vectorial **true frictional plastic slip** `max_i ||u_{p,fric,i}||` at the
+    /// end of the load history (mm); strictly unaffected by open-gap travel.
     pub max_residual_plastic_slip_mm: f64,
+    /// Peak cumulative scalar frictional sliding path length `max_i (sum ||Delta u_{p,fric,i}||)` (mm).
+    #[serde(default)]
+    pub max_cumulative_plastic_slip_path_mm: f64,
+    /// Peak tangential stick-spring reference origin shift `max_i ||u_{ref,i}||` (mm), including
+    /// open-gap recontact resets (`u_ref != u_p_fric` whenever open-gap tangential motion occurred).
+    #[serde(default)]
+    pub max_stick_origin_shift_mm: f64,
 }
 
 /// Committed equilibrium state at one step of an incremental N-body Coulomb return-mapping solve.
@@ -1387,12 +1490,26 @@ pub struct IncrementalNBodyContactStepResult {
 }
 
 /// Complete multi-step N-body incremental Coulomb return-mapping contact result.
+///
+/// Distinguishes true residual frictional plastic slip (`max_residual_plastic_slip_mm`,
+/// `max_i ||u_{p,fric,i}||`), cumulative frictional sliding path (`max_cumulative_plastic_slip_path_mm`,
+/// `max_i sum ||Delta u_{p,fric,i}||`), and stick-spring reference origin shift
+/// (`max_stick_origin_shift_mm`, `max_i ||u_{ref,i}||` including open-gap resets).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncrementalNBodyContactResult {
     pub steps: Vec<IncrementalNBodyContactStepResult>,
     pub all_steps_converged: bool,
     pub cumulative_frictional_dissipation_mj: f64,
+    /// Peak committed vectorial **true frictional plastic slip** `max_i ||u_{p,fric,i}||` at the
+    /// end of the load history (mm); strictly unaffected by open-gap travel.
     pub max_residual_plastic_slip_mm: f64,
+    /// Peak cumulative scalar frictional sliding path length `max_i (sum ||Delta u_{p,fric,i}||)` (mm).
+    #[serde(default)]
+    pub max_cumulative_plastic_slip_path_mm: f64,
+    /// Peak tangential stick-spring reference origin shift `max_i ||u_{ref,i}||` (mm), including
+    /// open-gap recontact resets (`u_ref != u_p_fric` whenever open-gap tangential motion occurred).
+    #[serde(default)]
+    pub max_stick_origin_shift_mm: f64,
 }
 
 fn regularized_monotonic_caveats(mu: f64, eps_t_mm: f64) -> Vec<ContactAssumptionCaveat> {
@@ -1400,7 +1517,7 @@ fn regularized_monotonic_caveats(mu: f64, eps_t_mm: f64) -> Vec<ContactAssumptio
         vec![ContactAssumptionCaveat {
             id: ASM_CONTACT_REGULARIZED_MONOTONIC.to_string(),
             summary: format!(
-                "Single-shot contact uses smooth displacement-based Coulomb regularization f_t = mu*p_n*u_t/sqrt(||u_t||^2 + eps_t^2) (eps_t={eps_t_mm:.1e} mm, near-slip [{:.2}, {:.3}), sliding >= {:.3}). This formulation is path-independent/reversible under unloading (zero retained plastic slip u_t^p) and introduces ~4.39*eps_t regularization compliance at 97.5% saturation; use solve_multibody_contact_fem_incremental / solve_nbody_contact_fem_incremental for unloading hysteresis, permanent slip, and reverse shear.",
+                "Single-shot contact uses smooth displacement-based Coulomb regularization f_t = mu*p_n*u_t/sqrt(||u_t||^2 + eps_t^2) (eps_t={eps_t_mm:.1e} mm, near-slip [{:.2}, {:.3}), sliding >= {:.3}) with an SPD tangent approximation (omitting unsymmetric -mu*k_pen*(t (x) n) coupling) and fixed-pair small-sliding kinematics. This formulation is monotonic and path-independent/reversible under unloading (path_history_supported=false, zero retained plastic slip u_p_fric) and introduces ~4.39*eps_t regularization compliance at 97.5% saturation; use solve_multibody_contact_fem_incremental / solve_nbody_contact_fem_incremental / run_incremental_nbody_contact_on_snapshot for unloading hysteresis, open-gap recontact, permanent slip, and reverse shear.",
                 CONTACT_COULOMB_NEAR_SLIP_THRESHOLD,
                 CONTACT_COULOMB_SLIDING_THRESHOLD,
                 CONTACT_COULOMB_SLIDING_THRESHOLD
@@ -1409,6 +1526,46 @@ fn regularized_monotonic_caveats(mu: f64, eps_t_mm: f64) -> Vec<ContactAssumptio
     } else {
         Vec::new()
     }
+}
+
+fn single_shot_result_caveats(
+    is_bonded: bool,
+    mu: f64,
+    eps_t_mm: f64,
+) -> Vec<ContactAssumptionCaveat> {
+    if !is_bonded && mu > 0.0 {
+        regularized_monotonic_caveats(mu, eps_t_mm)
+    } else {
+        let mode_desc = if is_bonded {
+            "bonded single-shot"
+        } else {
+            "frictionless compression-only single-shot"
+        };
+        vec![ContactAssumptionCaveat {
+            id: ASM_CONTACT_REGULARIZED_MONOTONIC.to_string(),
+            summary: format!(
+                "Single-shot {mode_desc} NTS penalty contact solve (path_history_supported=false, fixed-pair small-sliding kinematics, SPD tangent). Does not track multi-step load-path history, unloading hysteresis, or open-gap recontact slip; use incremental return-mapping for multi-step path-dependent contact history."
+            ),
+        }]
+    }
+}
+
+fn incremental_return_mapping_caveats(
+    is_bonded: bool,
+    mu: f64,
+    k_t: f64,
+) -> Vec<ContactAssumptionCaveat> {
+    let detail = if !is_bonded && mu > 0.0 {
+        format!(
+            "Incremental Coulomb return-mapping (k_t={k_t:.3e} N/mm) separates tangential_stick_origin_mm (u_ref, reset to u_t on open gap g>=0 for traction-free recontact) from true frictional plastic slip plastic_slip_vec_mm (u_p_fric, updated ONLY during closed compressive Coulomb slip). Newton tangent uses an SPD approximation omitting unsymmetric normal-tangential Jacobian coupling -mu*k_pen*(t (x) n) (globalized with secant/line-search against the exact Signorini/Coulomb residual) under fixed-pair small-sliding NTS kinematics. Internal state variables (u_ref, u_p_fric) are solver-internal and not equated 1:1 with CalculiX internal slip variables."
+        )
+    } else {
+        "Incremental NTS penalty contact solve under fixed-pair small-sliding kinematics with SPD tangent (no Coulomb friction cone active in this mode).".to_string()
+    };
+    vec![ContactAssumptionCaveat {
+        id: ASM_CONTACT_INCREMENTAL_SPD_SMALL_SLIDING.to_string(),
+        summary: detail,
+    }]
 }
 
 /// Contact interface formulation between mating bodies in a multi-body FEM solve.
@@ -1503,6 +1660,19 @@ pub struct MultiBodyContactResult {
     /// Elastic bulk strain energy across all participating bodies (mJ = N*mm).
     #[serde(default)]
     pub strain_energy_mj: f64,
+    /// Explicit contact history formulation tag: `"monotonic_single_shot_regularized"` for
+    /// single-shot reversible solves or `"incremental_coulomb_return_mapping"` for path-dependent
+    /// multi-step incremental return-mapping solves.
+    #[serde(default = "default_contact_history_model")]
+    pub contact_history_model: String,
+    /// `false` for monotonic single-shot solves (reversible under unloading, no retained slip
+    /// history); `true` ONLY for incremental multi-step return-mapping solves.
+    #[serde(default)]
+    pub path_history_supported: bool,
+    /// Explicit solver/formulation caveats (monotonic reversibility, SPD tangent without
+    /// unsymmetric normal-tangential Jacobian coupling, fixed-pair small-sliding kinematics).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contact_model_caveats: Vec<ContactAssumptionCaveat>,
     /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<Box<crate::fem::MultiPhysicsIntegrityCertificate>>,
@@ -2409,6 +2579,7 @@ pub fn solve_multibody_contact_fem_with_diagnostics(
     } else {
         0.0
     };
+    let result_caveats = single_shot_result_caveats(is_bonded, mu, EPS_T_MM);
     let diagnostics = ContactCoulombDiagnostics {
         formulation: if !is_bonded && mu > 0.0 {
             ContactFrictionFormulation::RegularizedMonotonicReversible {
@@ -2430,6 +2601,8 @@ pub fn solve_multibody_contact_fem_with_diagnostics(
         global_coulomb_utilization,
         max_tangential_slip_mm,
         max_plastic_slip_mm: 0.0,
+        max_cumulative_plastic_slip_path_mm: 0.0,
+        max_stick_origin_shift_mm: 0.0,
         step_frictional_dissipation_mj: 0.0,
         cumulative_frictional_dissipation_mj: 0.0,
         assumption_caveats: if is_bonded {
@@ -2459,6 +2632,9 @@ pub fn solve_multibody_contact_fem_with_diagnostics(
             max_coulomb_violation_n,
             max_tension_contact_force_n,
             strain_energy_mj,
+            contact_history_model: CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED.to_string(),
+            path_history_supported: false,
+            contact_model_caveats: result_caveats,
             integrity: None,
         },
         diagnostics,
@@ -2466,10 +2642,34 @@ pub fn solve_multibody_contact_fem_with_diagnostics(
 }
 
 /// Solves path-dependent multi-step 2-body contact FEM using **exact incremental elastic-plastic
-/// Coulomb return-mapping** (`f_t^trial = k_t * (u_t - u_t^p)`, exact yield criterion
-/// `||f_t^trial|| > mu * p_n`, zero arbitrary `0.975` saturation threshold) with committed
-/// per-pair plastic slip history `u_t^p` across loading, partial unloading, full unloading, and
-/// reverse shear.
+/// Coulomb return-mapping** (`f_t^trial = k_t * P_t (u_t - u_ref)`, exact yield criterion
+/// `||f_t^trial|| > mu * p_n`, zero arbitrary `0.975` saturation threshold) with cleanly separated
+/// per-pair state across loading, partial/full unloading, gap-open liftoff, open-gap tangential
+/// translation, traction-free recontact, and reverse shear.
+///
+/// # State Variable Separation (`u_ref != u_p_fric`)
+/// - `tangential_stick_origin_mm` (`u_ref`): spring reference origin for traction-free recontact;
+///   reset to `u_t` while the gap is open (`g >= 0`) and advanced by `+Delta u_p` during
+///   closed-contact Coulomb slip. NEVER reported as plastic slip.
+/// - `plastic_slip_vec_mm` (`u_p_fric`): vectorial cumulative **true frictional plastic slip**,
+///   advanced ONLY by physical Coulomb return-mapping increments `Delta u_p` while in closed
+///   compressive contact (`g < 0`, `p_n > 0`, `||f_t^trial|| > mu * p_n`). Strictly unchanged
+///   (`Delta u_p = 0`) when the gap is open.
+/// - `cumulative_plastic_slip_path_mm` (`sum ||Delta u_p||`) & `cumulative_frictional_dissipation_mj`:
+///   non-decreasing scalar sliding path and frictional work (`sum f_t . Delta u_p >= 0`), strictly
+///   `0` during open-gap travel.
+///
+/// # Numerical Formulation & Honest Scope Boundaries
+/// - **SPD Tangent Approximation:** The Newton tangent matrix uses a symmetric positive-definite
+///   approximation omitting the unsymmetric normal-tangential Jacobian coupling `-mu * k_pen * (t (x) n)`,
+///   globalized via secant fallback and backtracking line-search against the exact nonlinear
+///   Signorini + Coulomb return-mapping residual `f_ext - f_int(u)`.
+/// - **Small-Sliding Kinematics:** Contact pairs are projected once in the reference configuration
+///   (no finite-sliding master-facet re-search).
+/// - **No 1:1 Internal-Variable Equivalence:** Internal solver states (`u_ref`, `u_p_fric`) are
+///   internal algorithmic state variables and are NOT equated 1:1 with CalculiX internal slip
+///   variables; cross-verification compares physical observables (reactions, displacements, gap
+///   clearance, contact status, and work balance).
 pub fn solve_multibody_contact_fem_incremental(
     input: &MultiBodyContactInput,
     steps: &[ContactLoadStep],
@@ -2739,12 +2939,23 @@ pub fn solve_multibody_contact_fem_incremental(
         }
     }
 
-    // Committed plastic slip vector u_t^p per pair (strictly orthogonal to nc)
-    let mut u_p_committed: Vec<[f64; 3]> = vec![[0.0; 3]; pairs.len()];
+    // Cleanly separated per-pair incremental contact states (all vectors strictly orthogonal to nc):
+    // 1. `tangential_stick_origin_mm` (`u_ref`): spring reference origin for traction-free recontact
+    //    (reset to `ut` on open gap `g >= 0`, advanced by `+Delta u_p` on closed-contact Coulomb slip).
+    // 2. `plastic_slip_vec_mm` (`u_p_fric`): vectorial cumulative TRUE frictional plastic slip
+    //    (updated ONLY by closed-contact Coulomb return-mapping increments `Delta u_p`; strictly
+    //    unchanged when gap is open).
+    // 3. `cumulative_plastic_slip_path_mm` (`sum ||Delta u_p||`): non-decreasing scalar frictional
+    //    sliding path length (strictly unchanged when gap is open).
+    let mut tangential_stick_origin_mm: Vec<[f64; 3]> = vec![[0.0; 3]; pairs.len()];
+    let mut plastic_slip_vec_mm: Vec<[f64; 3]> = vec![[0.0; 3]; pairs.len()];
+    let mut cumulative_plastic_slip_path_mm: Vec<f64> = vec![0.0; pairs.len()];
+    let mut prev_step_had_open_pairs = false;
     let mut u_vec = vec![0.0_f64; n_dof];
     let mut cumulative_frictional_dissipation_mj = 0.0_f64;
     let mut step_results: Vec<IncrementalContactStepResult> = Vec::with_capacity(steps.len());
     let mut all_steps_converged = true;
+    let inc_caveats = incremental_return_mapping_caveats(is_bonded, mu, k_t);
 
     for (step_idx, step) in steps.iter().enumerate() {
         if !step.bolt_pretension_n.is_finite() || step.bolt_pretension_n < 0.0 {
@@ -2822,52 +3033,7 @@ pub fn solve_multibody_contact_fem_incremental(
             u_vec = u_sol;
             step_converged = true;
         } else {
-            // Warm-start Stage 1 Signorini active-set predictor on initial step (handles flush g0 == 0
-            // without launching unpenalized rigid-body overshoot on iteration 0).
-            if step_idx == 0 {
-                let mut pred_active: Vec<bool> = pairs.iter().map(|p| p.g0 <= 0.0).collect();
-                for _pred_it in 0..6 {
-                    let mut triplets = base_triplets.clone();
-                    let mut rhs = f_vec.clone();
-                    for (pi, pair) in pairs.iter().enumerate() {
-                        let (kn, kt_p) = if pred_active[pi] {
-                            (k_pen, if mu > 0.0 { k_t } else { k_stab })
-                        } else {
-                            (k_stab, k_stab)
-                        };
-                        let mut kc = [[0.0_f64; 3]; 3];
-                        for r in 0..3 {
-                            for c in 0..3 {
-                                let nn = nc[r] * nc[c];
-                                let delta = if r == c { 1.0 } else { 0.0 };
-                                kc[r][c] = kn * nn + kt_p * (delta - nn);
-                            }
-                        }
-                        push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &kc);
-                        if pred_active[pi] && pair.g0.abs() > 0.0 {
-                            scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, 0, na, k_pen);
-                        }
-                    }
-                    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
-                    let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
-                    u_vec = u_sol;
-                    let mut changed = false;
-                    for (pi, pair) in pairs.iter().enumerate() {
-                        let du = nts_pair_du(pair, 0, na, &u_vec);
-                        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-                        let now_act = (pair.g0 + du_n) < 0.0;
-                        if now_act != pred_active[pi] {
-                            pred_active[pi] = now_act;
-                            changed = true;
-                        }
-                    }
-                    if !changed {
-                        break;
-                    }
-                }
-            }
-
-            // Exact incremental return-mapping residual evaluator at fixed u_p_committed
+            // Exact incremental return-mapping residual evaluator at fixed tangential_stick_origin_mm (u_ref)
             let eval_rm_residual = |u: &[f64]| -> (Vec<f64>, f64) {
                 let mut f_int = k_elastic.matvec(u);
                 for (pi, pair) in pairs.iter().enumerate() {
@@ -2886,8 +3052,8 @@ pub fn solve_multibody_contact_fem_incremental(
                                 du[1] - du_n * nc[1],
                                 du[2] - du_n * nc[2],
                             ];
-                            let up = u_p_committed[pi];
-                            let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                            let u_ref = tangential_stick_origin_mm[pi];
+                            let raw_e = [ut[0] - u_ref[0], ut[1] - u_ref[1], ut[2] - u_ref[2]];
                             let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
                             let e_tr = [
                                 raw_e[0] - en * nc[0],
@@ -2934,6 +3100,86 @@ pub fn solve_multibody_contact_fem_incremental(
                 (res, norm_sq.sqrt())
             };
 
+            // Warm-start Stage 1 Signorini active-set predictor on initial step OR when reclosing
+            // from a previously open contact state (bridges the open->closed stiffness jump cleanly
+            // while respecting the committed tangential_stick_origin_mm `u_ref` for traction-free recontact).
+            if step_idx == 0 || prev_step_had_open_pairs {
+                let (_, r_before_pred) = eval_rm_residual(&u_vec);
+                let mut u_pred = u_vec.clone();
+                let mut pred_active: Vec<bool> = if step_idx == 0 {
+                    pairs.iter().map(|p| p.g0 <= 0.0).collect()
+                } else {
+                    pairs
+                        .iter()
+                        .map(|p| {
+                            let du = nts_pair_du(p, 0, na, &u_vec);
+                            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                            (p.g0 + du_n) < 0.0
+                        })
+                        .collect()
+                };
+                for _pred_it in 0..8 {
+                    let mut triplets = base_triplets.clone();
+                    let mut rhs = f_vec.clone();
+                    for (pi, pair) in pairs.iter().enumerate() {
+                        let (kn, kt_p) = if pred_active[pi] {
+                            (k_pen, if mu > 0.0 { k_t } else { k_stab })
+                        } else {
+                            (k_stab, k_stab)
+                        };
+                        let mut kc = [[0.0_f64; 3]; 3];
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                let nn = nc[r] * nc[c];
+                                let delta = if r == c { 1.0 } else { 0.0 };
+                                kc[r][c] = kn * nn + kt_p * (delta - nn);
+                            }
+                        }
+                        push_nts_pair_block(&mut triplets, &fixed_dof_set, pair, 0, na, &kc);
+                        if pred_active[pi] {
+                            if pair.g0.abs() > 0.0 {
+                                scatter_nts_gap_rhs(&mut rhs, &fixed_dof_set, pair, 0, na, k_pen);
+                            }
+                            if mu > 0.0 {
+                                scatter_nts_stick_origin_rhs(
+                                    &mut rhs,
+                                    &fixed_dof_set,
+                                    pair,
+                                    0,
+                                    na,
+                                    k_t,
+                                    tangential_stick_origin_mm[pi],
+                                );
+                            }
+                        }
+                    }
+                    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+                    let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+                    u_pred = u_sol;
+                    let mut changed = false;
+                    for (pi, pair) in pairs.iter().enumerate() {
+                        let du = nts_pair_du(pair, 0, na, &u_pred);
+                        let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                        let now_act = (pair.g0 + du_n) < 0.0;
+                        if now_act != pred_active[pi] {
+                            pred_active[pi] = now_act;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                if step_idx == 0 {
+                    u_vec = u_pred;
+                } else {
+                    let (_, r_after_pred) = eval_rm_residual(&u_pred);
+                    if r_after_pred.is_finite() && r_after_pred < r_before_pred {
+                        u_vec = u_pred;
+                    }
+                }
+            }
+
             let mut use_secant_fallback = false;
             for _it in 0..64 {
                 as_iters += 1;
@@ -2956,8 +3202,8 @@ pub fn solve_multibody_contact_fem_incremental(
                             du[1] - du_n * nc[1],
                             du[2] - du_n * nc[2],
                         ];
-                        let up = u_p_committed[pi];
-                        let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                        let u_ref = tangential_stick_origin_mm[pi];
+                        let raw_e = [ut[0] - u_ref[0], ut[1] - u_ref[1], ut[2] - u_ref[2]];
                         let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
                         let e_tr = [
                             raw_e[0] - en * nc[0],
@@ -3048,7 +3294,8 @@ pub fn solve_multibody_contact_fem_incremental(
             }
         }
 
-        // Evaluate post-solve forces, commit plastic slip u_t^p if converged, and compute diagnostics
+        // Evaluate post-solve forces, commit separated stick-origin (`u_ref`) and true frictional
+        // plastic slip (`u_p_fric`, `cum_slip_path`) if converged, and compute diagnostics.
         let mut f_int_phys = k_elastic.matvec(&u_vec);
         let mut f_int_full = f_int_phys.clone();
         let mut transmitted_normal_force_n = 0.0_f64;
@@ -3060,12 +3307,13 @@ pub fn solve_multibody_contact_fem_incremental(
         let mut max_coulomb_utilization = 0.0_f64;
         let mut sum_coulomb_utilization = 0.0_f64;
         let mut max_tangential_slip_mm = 0.0_f64;
-        let mut max_plastic_slip_mm = 0.0_f64;
         let mut step_frictional_dissipation_mj = 0.0_f64;
         let mut max_contact_pressure_mpa = 0.0_f64;
         let mut max_coulomb_violation_n = 0.0_f64;
         let max_tension_contact_force_n = 0.0_f64;
-        let mut u_p_next = u_p_committed.clone();
+        let mut u_ref_next = tangential_stick_origin_mm.clone();
+        let mut u_p_fric_next = plastic_slip_vec_mm.clone();
+        let mut cum_slip_path_next = cumulative_plastic_slip_path_mm.clone();
 
         for (pi, pair) in pairs.iter().enumerate() {
             let du = nts_pair_du(pair, 0, na, &u_vec);
@@ -3110,8 +3358,8 @@ pub fn solve_multibody_contact_fem_incremental(
                         fc_phys_b[axis] -= pn * nc[axis];
                     }
                     if mu > 0.0 {
-                        let up = u_p_committed[pi];
-                        let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                        let u_ref = tangential_stick_origin_mm[pi];
+                        let raw_e = [ut[0] - u_ref[0], ut[1] - u_ref[1], ut[2] - u_ref[2]];
                         let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
                         let e_tr = [
                             raw_e[0] - en * nc[0],
@@ -3129,11 +3377,22 @@ pub fn solve_multibody_contact_fem_incremental(
                             let t_hat =
                                 [f_tr[0] / f_tr_mag, f_tr[1] / f_tr_mag, f_tr[2] / f_tr_mag];
                             let du_p_mag = (f_tr_mag - lim) / k_t;
-                            u_p_next[pi] = [
-                                up[0] + du_p_mag * t_hat[0],
-                                up[1] + du_p_mag * t_hat[1],
-                                up[2] + du_p_mag * t_hat[2],
+                            let du_p_vec = [
+                                du_p_mag * t_hat[0],
+                                du_p_mag * t_hat[1],
+                                du_p_mag * t_hat[2],
                             ];
+                            u_ref_next[pi] = [
+                                u_ref[0] + du_p_vec[0],
+                                u_ref[1] + du_p_vec[1],
+                                u_ref[2] + du_p_vec[2],
+                            ];
+                            u_p_fric_next[pi] = [
+                                u_p_fric_next[pi][0] + du_p_vec[0],
+                                u_p_fric_next[pi][1] + du_p_vec[1],
+                                u_p_fric_next[pi][2] + du_p_vec[2],
+                            ];
+                            cum_slip_path_next[pi] += du_p_mag;
                             step_frictional_dissipation_mj += lim * du_p_mag;
                             ([lim * t_hat[0], lim * t_hat[1], lim * t_hat[2]], true, 1.0)
                         } else {
@@ -3159,16 +3418,14 @@ pub fn solve_multibody_contact_fem_incremental(
                     } else {
                         stick_pairs += 1;
                     }
-                } else {
-                    // Gap opened: reset slip origin to current tangential offset so re-contact is traction-free
-                    u_p_next[pi] = ut;
+                } else if mu > 0.0 {
+                    // Gap opened (g >= 0): shift ONLY the tangential stick-spring reference origin
+                    // `u_ref` to current `ut` so subsequent recontact is traction-free.
+                    // True frictional plastic slip `u_p_fric` and cumulative sliding path
+                    // `cum_slip_path` are strictly unchanged (`Delta u_p = 0`).
+                    u_ref_next[pi] = ut;
                 }
             }
-            let up_mag = (u_p_next[pi][0] * u_p_next[pi][0]
-                + u_p_next[pi][1] * u_p_next[pi][1]
-                + u_p_next[pi][2] * u_p_next[pi][2])
-                .sqrt();
-            max_plastic_slip_mm = max_plastic_slip_mm.max(up_mag);
 
             let db = 3 * (na + pair.slave_node);
             for axis in 0..3 {
@@ -3187,19 +3444,36 @@ pub fn solve_multibody_contact_fem_incremental(
             }
         }
 
+        let open_contact_pairs = pairs.len().saturating_sub(active_pairs);
         if step_converged {
-            u_p_committed = u_p_next;
+            tangential_stick_origin_mm = u_ref_next;
+            plastic_slip_vec_mm = u_p_fric_next;
+            cumulative_plastic_slip_path_mm = cum_slip_path_next;
             cumulative_frictional_dissipation_mj += step_frictional_dissipation_mj;
+            prev_step_had_open_pairs = open_contact_pairs > 0;
         } else {
             all_steps_converged = false;
+            step_frictional_dissipation_mj = 0.0;
             u_vec = u_step_start;
         }
+
+        let max_plastic_slip_mm = plastic_slip_vec_mm
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let max_cumulative_plastic_slip_path_mm = cumulative_plastic_slip_path_mm
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let max_stick_origin_shift_mm = tangential_stick_origin_mm
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
 
         let transmitted_tangential_force_n = (ft_vec_sum[0] * ft_vec_sum[0]
             + ft_vec_sum[1] * ft_vec_sum[1]
             + ft_vec_sum[2] * ft_vec_sum[2])
             .sqrt();
-        let open_contact_pairs = pairs.len().saturating_sub(active_pairs);
 
         let mut res_phys_sq = 0.0_f64;
         let mut res_full_sq = 0.0_f64;
@@ -3294,6 +3568,9 @@ pub fn solve_multibody_contact_fem_incremental(
                 max_coulomb_violation_n,
                 max_tension_contact_force_n,
                 strain_energy_mj,
+                contact_history_model: CONTACT_HISTORY_MODEL_INCREMENTAL_RETURN_MAPPING.to_string(),
+                path_history_supported: true,
+                contact_model_caveats: inc_caveats.clone(),
                 integrity: None,
             },
             diagnostics: ContactCoulombDiagnostics {
@@ -3315,16 +3592,26 @@ pub fn solve_multibody_contact_fem_incremental(
                 global_coulomb_utilization,
                 max_tangential_slip_mm,
                 max_plastic_slip_mm,
+                max_cumulative_plastic_slip_path_mm,
+                max_stick_origin_shift_mm,
                 step_frictional_dissipation_mj,
                 cumulative_frictional_dissipation_mj,
-                assumption_caveats: Vec::new(),
+                assumption_caveats: inc_caveats.clone(),
             },
             displacements_mm,
             signed_tangential_force_n: ft_vec_sum,
         });
     }
 
-    let max_residual_plastic_slip_mm = u_p_committed
+    let max_residual_plastic_slip_mm = plastic_slip_vec_mm
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+        .fold(0.0_f64, f64::max);
+    let max_cumulative_plastic_slip_path_mm = cumulative_plastic_slip_path_mm
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let max_stick_origin_shift_mm = tangential_stick_origin_mm
         .iter()
         .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
         .fold(0.0_f64, f64::max);
@@ -3334,6 +3621,8 @@ pub fn solve_multibody_contact_fem_incremental(
         all_steps_converged,
         cumulative_frictional_dissipation_mj,
         max_residual_plastic_slip_mm,
+        max_cumulative_plastic_slip_path_mm,
+        max_stick_origin_shift_mm,
     })
 }
 
@@ -3418,6 +3707,19 @@ pub struct NBodyContactResult {
     /// Elastic bulk strain energy across all participating assembly bodies (mJ = N*mm).
     #[serde(default)]
     pub strain_energy_mj: f64,
+    /// Explicit contact history formulation tag: `"monotonic_single_shot_regularized"` for
+    /// single-shot reversible solves or `"incremental_coulomb_return_mapping"` for path-dependent
+    /// multi-step incremental return-mapping solves.
+    #[serde(default = "default_contact_history_model")]
+    pub contact_history_model: String,
+    /// `false` for monotonic single-shot solves (reversible under unloading, no retained slip
+    /// history); `true` ONLY for incremental multi-step return-mapping solves.
+    #[serde(default)]
+    pub path_history_supported: bool,
+    /// Explicit solver/formulation caveats (monotonic reversibility, SPD tangent without
+    /// unsymmetric normal-tangential Jacobian coupling, fixed-pair small-sliding kinematics).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contact_model_caveats: Vec<ContactAssumptionCaveat>,
     /// Optional Schema v3 cryptographic pre-solve & result-payload integrity certificate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<Box<crate::fem::MultiPhysicsIntegrityCertificate>>,
@@ -4875,6 +5177,7 @@ fn solve_nbody_contact_fem_impl(
     } else {
         0.0
     };
+    let result_caveats = single_shot_result_caveats(is_bonded_n, mu_report, EPS_T_MM);
     let diagnostics = ContactCoulombDiagnostics {
         formulation: if !is_bonded_n && mu_report > 0.0 {
             ContactFrictionFormulation::RegularizedMonotonicReversible {
@@ -4896,6 +5199,8 @@ fn solve_nbody_contact_fem_impl(
         global_coulomb_utilization,
         max_tangential_slip_mm,
         max_plastic_slip_mm: 0.0,
+        max_cumulative_plastic_slip_path_mm: 0.0,
+        max_stick_origin_shift_mm: 0.0,
         step_frictional_dissipation_mj: 0.0,
         cumulative_frictional_dissipation_mj: 0.0,
         assumption_caveats: if is_bonded_n {
@@ -4927,6 +5232,9 @@ fn solve_nbody_contact_fem_impl(
             max_coulomb_violation_n,
             max_tension_contact_force_n,
             strain_energy_mj,
+            contact_history_model: CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED.to_string(),
+            path_history_supported: false,
+            contact_model_caveats: result_caveats,
             integrity: None,
         },
         diagnostics,
@@ -4934,9 +5242,16 @@ fn solve_nbody_contact_fem_impl(
 }
 
 /// Solves path-dependent multi-step N-body assembly contact FEM using **exact incremental
-/// elastic-plastic Coulomb return-mapping** (`f_t^trial = k_t * (u_t - u_t^p)`, exact yield
-/// criterion `||f_t^trial|| > mu * p_n`) with committed per-pair plastic slip history across
-/// loading, partial unloading, full unloading, and reverse shear.
+/// elastic-plastic Coulomb return-mapping** (`f_t^trial = k_t * P_t (u_t - u_ref)`, exact yield
+/// criterion `||f_t^trial|| > mu * p_n`) with cleanly separated per-pair state across loading,
+/// partial/full unloading, gap-open liftoff, open-gap tangential translation, traction-free
+/// recontact, and reverse shear.
+///
+/// See [`solve_multibody_contact_fem_incremental`] for the full state-separation contract
+/// (`tangential_stick_origin_mm` `u_ref` vs. true frictional plastic slip `plastic_slip_vec_mm`
+/// `u_p_fric` vs. cumulative sliding path `cumulative_plastic_slip_path_mm`), the SPD tangent
+/// approximation (omitting unsymmetric `-mu * k_pen * (t (x) n)` coupling), and the fixed-pair
+/// small-sliding kinematics boundary.
 pub fn solve_nbody_contact_fem_incremental(
     input: &NBodyContactInput,
     steps: &[ContactLoadStep],
@@ -5250,11 +5565,19 @@ pub fn solve_nbody_contact_fem_incremental(
         _ => 0.0,
     };
     let total_pair_count: usize = interfaces_raw.iter().map(|it| it.pairs.len()).sum();
-    let mut u_p_committed: Vec<[f64; 3]> = vec![[0.0; 3]; total_pair_count];
+    // Cleanly separated per-pair states across all discovered interfaces:
+    // 1. `tangential_stick_origin_mm` (`u_ref`): spring origin for traction-free recontact & slip.
+    // 2. `plastic_slip_vec_mm` (`u_p_fric`): true frictional plastic slip (updated ONLY in closed slip).
+    // 3. `cumulative_plastic_slip_path_mm` (`sum ||Delta u_p||`): non-decreasing frictional slip path.
+    let mut tangential_stick_origin_mm: Vec<[f64; 3]> = vec![[0.0; 3]; total_pair_count];
+    let mut plastic_slip_vec_mm: Vec<[f64; 3]> = vec![[0.0; 3]; total_pair_count];
+    let mut cumulative_plastic_slip_path_mm: Vec<f64> = vec![0.0; total_pair_count];
+    let mut prev_step_had_open_pairs = false;
     let mut u_vec = vec![0.0_f64; n_dof];
     let mut cumulative_frictional_dissipation_mj = 0.0_f64;
     let mut step_results: Vec<IncrementalNBodyContactStepResult> = Vec::with_capacity(steps.len());
     let mut all_steps_converged = true;
+    let inc_caveats = incremental_return_mapping_caveats(is_bonded, mu, k_t);
 
     let load_off = node_offsets[input.loaded_body_index];
     let load_n = input.bodies[input.loaded_body_index].nodes_mm.len();
@@ -5367,80 +5690,6 @@ pub fn solve_nbody_contact_fem_incremental(
             u_vec = u_sol;
             step_converged = true;
         } else {
-            if step_idx == 0 {
-                let mut pred_active: Vec<bool> = interfaces_raw
-                    .iter()
-                    .flat_map(|it| it.pairs.iter().map(|p| p.g0 <= 0.0))
-                    .collect();
-                for _pred_it in 0..6 {
-                    let mut triplets = base_triplets.clone();
-                    let mut rhs = f_vec.clone();
-                    let mut gp = 0usize;
-                    for iface in &interfaces_raw {
-                        let off_i = node_offsets[iface.bi];
-                        let off_j = node_offsets[iface.bj];
-                        for pair in &iface.pairs {
-                            let nc = pair.n_pair;
-                            let (kn, kt_p) = if pred_active[gp] {
-                                (k_pen, if mu > 0.0 { k_t } else { k_stab })
-                            } else {
-                                (k_stab, k_stab)
-                            };
-                            let mut c_blk = [[0.0_f64; 3]; 3];
-                            for (r, row) in c_blk.iter_mut().enumerate() {
-                                for (c, cell) in row.iter_mut().enumerate() {
-                                    let nn = nc[r] * nc[c];
-                                    let delta = if r == c { 1.0 } else { 0.0 };
-                                    *cell = kn * nn + kt_p * (delta - nn);
-                                }
-                            }
-                            push_nts_pair_block(
-                                &mut triplets,
-                                &fixed_dof_set,
-                                pair,
-                                off_i,
-                                off_j,
-                                &c_blk,
-                            );
-                            if pred_active[gp] && pair.g0.abs() > 0.0 {
-                                scatter_nts_gap_rhs(
-                                    &mut rhs,
-                                    &fixed_dof_set,
-                                    pair,
-                                    off_i,
-                                    off_j,
-                                    k_pen,
-                                );
-                            }
-                            gp += 1;
-                        }
-                    }
-                    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
-                    let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
-                    u_vec = u_sol;
-                    let mut changed = false;
-                    let mut gp = 0usize;
-                    for iface in &interfaces_raw {
-                        let off_i = node_offsets[iface.bi];
-                        let off_j = node_offsets[iface.bj];
-                        for pair in &iface.pairs {
-                            let nc = pair.n_pair;
-                            let du = nts_pair_du(pair, off_i, off_j, &u_vec);
-                            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
-                            let now_act = (pair.g0 + du_n) < 0.0;
-                            if now_act != pred_active[gp] {
-                                pred_active[gp] = now_act;
-                                changed = true;
-                            }
-                            gp += 1;
-                        }
-                    }
-                    if !changed {
-                        break;
-                    }
-                }
-            }
-
             let eval_rm_residual = |u: &[f64]| -> (Vec<f64>, f64) {
                 let mut f_int = k_elastic.matvec(u);
                 let mut gp = 0usize;
@@ -5464,8 +5713,8 @@ pub fn solve_nbody_contact_fem_incremental(
                                     du[1] - du_n * nc[1],
                                     du[2] - du_n * nc[2],
                                 ];
-                                let up = u_p_committed[gp];
-                                let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                                let u_ref = tangential_stick_origin_mm[gp];
+                                let raw_e = [ut[0] - u_ref[0], ut[1] - u_ref[1], ut[2] - u_ref[2]];
                                 let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
                                 let e_tr = [
                                     raw_e[0] - en * nc[0],
@@ -5515,6 +5764,118 @@ pub fn solve_nbody_contact_fem_incremental(
                 (res, norm_sq.sqrt())
             };
 
+            if step_idx == 0 || prev_step_had_open_pairs {
+                let (_, r_before_pred) = eval_rm_residual(&u_vec);
+                let mut u_pred = u_vec.clone();
+                let mut pred_active: Vec<bool> = if step_idx == 0 {
+                    interfaces_raw
+                        .iter()
+                        .flat_map(|it| it.pairs.iter().map(|p| p.g0 <= 0.0))
+                        .collect()
+                } else {
+                    let mut v = Vec::with_capacity(total_pair_count);
+                    for iface in &interfaces_raw {
+                        let off_i = node_offsets[iface.bi];
+                        let off_j = node_offsets[iface.bj];
+                        for pair in &iface.pairs {
+                            let nc = pair.n_pair;
+                            let du = nts_pair_du(pair, off_i, off_j, &u_vec);
+                            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                            v.push((pair.g0 + du_n) < 0.0);
+                        }
+                    }
+                    v
+                };
+                for _pred_it in 0..8 {
+                    let mut triplets = base_triplets.clone();
+                    let mut rhs = f_vec.clone();
+                    let mut gp = 0usize;
+                    for iface in &interfaces_raw {
+                        let off_i = node_offsets[iface.bi];
+                        let off_j = node_offsets[iface.bj];
+                        for pair in &iface.pairs {
+                            let nc = pair.n_pair;
+                            let (kn, kt_p) = if pred_active[gp] {
+                                (k_pen, if mu > 0.0 { k_t } else { k_stab })
+                            } else {
+                                (k_stab, k_stab)
+                            };
+                            let mut c_blk = [[0.0_f64; 3]; 3];
+                            for (r, row) in c_blk.iter_mut().enumerate() {
+                                for (c, cell) in row.iter_mut().enumerate() {
+                                    let nn = nc[r] * nc[c];
+                                    let delta = if r == c { 1.0 } else { 0.0 };
+                                    *cell = kn * nn + kt_p * (delta - nn);
+                                }
+                            }
+                            push_nts_pair_block(
+                                &mut triplets,
+                                &fixed_dof_set,
+                                pair,
+                                off_i,
+                                off_j,
+                                &c_blk,
+                            );
+                            if pred_active[gp] {
+                                if pair.g0.abs() > 0.0 {
+                                    scatter_nts_gap_rhs(
+                                        &mut rhs,
+                                        &fixed_dof_set,
+                                        pair,
+                                        off_i,
+                                        off_j,
+                                        k_pen,
+                                    );
+                                }
+                                if mu > 0.0 {
+                                    scatter_nts_stick_origin_rhs(
+                                        &mut rhs,
+                                        &fixed_dof_set,
+                                        pair,
+                                        off_i,
+                                        off_j,
+                                        k_t,
+                                        tangential_stick_origin_mm[gp],
+                                    );
+                                }
+                            }
+                            gp += 1;
+                        }
+                    }
+                    let k_mat = SparseSymCsc::try_from_triplets(n_dof, &triplets)?;
+                    let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
+                    u_pred = u_sol;
+                    let mut changed = false;
+                    let mut gp = 0usize;
+                    for iface in &interfaces_raw {
+                        let off_i = node_offsets[iface.bi];
+                        let off_j = node_offsets[iface.bj];
+                        for pair in &iface.pairs {
+                            let nc = pair.n_pair;
+                            let du = nts_pair_du(pair, off_i, off_j, &u_pred);
+                            let du_n = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                            let now_act = (pair.g0 + du_n) < 0.0;
+                            if now_act != pred_active[gp] {
+                                pred_active[gp] = now_act;
+                                changed = true;
+                            }
+                            gp += 1;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                if step_idx == 0 {
+                    u_vec = u_pred;
+                } else {
+                    let (_, r_after_pred) = eval_rm_residual(&u_pred);
+                    if r_after_pred.is_finite() && r_after_pred < r_before_pred {
+                        u_vec = u_pred;
+                    }
+                }
+            }
+
             let mut use_secant_fallback = false;
             for _it in 0..64 {
                 as_iters += 1;
@@ -5543,8 +5904,8 @@ pub fn solve_nbody_contact_fem_incremental(
                                 du[1] - du_n * nc[1],
                                 du[2] - du_n * nc[2],
                             ];
-                            let up = u_p_committed[gp];
-                            let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                            let u_ref = tangential_stick_origin_mm[gp];
+                            let raw_e = [ut[0] - u_ref[0], ut[1] - u_ref[1], ut[2] - u_ref[2]];
                             let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
                             let e_tr = [
                                 raw_e[0] - en * nc[0],
@@ -5654,7 +6015,6 @@ pub fn solve_nbody_contact_fem_incremental(
         let mut max_coulomb_utilization = 0.0_f64;
         let mut sum_coulomb_utilization = 0.0_f64;
         let mut max_tangential_slip_mm = 0.0_f64;
-        let mut max_plastic_slip_mm = 0.0_f64;
         let mut step_frictional_dissipation_mj = 0.0_f64;
         let mut total_fn = 0.0_f64;
         let mut total_ft = 0.0_f64;
@@ -5662,7 +6022,9 @@ pub fn solve_nbody_contact_fem_incremental(
         let mut max_contact_pressure_mpa = 0.0_f64;
         let mut max_coulomb_violation_n = 0.0_f64;
         let max_tension_contact_force_n = 0.0_f64;
-        let mut u_p_next = u_p_committed.clone();
+        let mut u_ref_next = tangential_stick_origin_mm.clone();
+        let mut u_p_fric_next = plastic_slip_vec_mm.clone();
+        let mut cum_slip_path_next = cumulative_plastic_slip_path_mm.clone();
         let mut gp = 0usize;
 
         for iface in &interfaces_raw {
@@ -5715,8 +6077,8 @@ pub fn solve_nbody_contact_fem_incremental(
                             fc_phys_j[axis] -= pn * nc[axis];
                         }
                         if mu > 0.0 {
-                            let up = u_p_committed[gp];
-                            let raw_e = [ut[0] - up[0], ut[1] - up[1], ut[2] - up[2]];
+                            let u_ref = tangential_stick_origin_mm[gp];
+                            let raw_e = [ut[0] - u_ref[0], ut[1] - u_ref[1], ut[2] - u_ref[2]];
                             let en = raw_e[0] * nc[0] + raw_e[1] * nc[1] + raw_e[2] * nc[2];
                             let e_tr = [
                                 raw_e[0] - en * nc[0],
@@ -5734,11 +6096,22 @@ pub fn solve_nbody_contact_fem_incremental(
                                 let t_hat =
                                     [f_tr[0] / f_tr_mag, f_tr[1] / f_tr_mag, f_tr[2] / f_tr_mag];
                                 let du_p_mag = (f_tr_mag - lim) / k_t;
-                                u_p_next[gp] = [
-                                    up[0] + du_p_mag * t_hat[0],
-                                    up[1] + du_p_mag * t_hat[1],
-                                    up[2] + du_p_mag * t_hat[2],
+                                let du_p_vec = [
+                                    du_p_mag * t_hat[0],
+                                    du_p_mag * t_hat[1],
+                                    du_p_mag * t_hat[2],
                                 ];
+                                u_ref_next[gp] = [
+                                    u_ref[0] + du_p_vec[0],
+                                    u_ref[1] + du_p_vec[1],
+                                    u_ref[2] + du_p_vec[2],
+                                ];
+                                u_p_fric_next[gp] = [
+                                    u_p_fric_next[gp][0] + du_p_vec[0],
+                                    u_p_fric_next[gp][1] + du_p_vec[1],
+                                    u_p_fric_next[gp][2] + du_p_vec[2],
+                                ];
+                                cum_slip_path_next[gp] += du_p_mag;
                                 step_frictional_dissipation_mj += lim * du_p_mag;
                                 ([lim * t_hat[0], lim * t_hat[1], lim * t_hat[2]], true, 1.0)
                             } else {
@@ -5765,15 +6138,13 @@ pub fn solve_nbody_contact_fem_incremental(
                         } else {
                             total_stick += 1;
                         }
-                    } else {
-                        u_p_next[gp] = ut;
+                    } else if mu > 0.0 {
+                        // Gap opened (g >= 0): shift ONLY stick origin `u_ref` to `ut` for
+                        // traction-free recontact; leave true plastic slip `u_p_fric` and
+                        // cumulative sliding path strictly unchanged (`Delta u_p = 0`).
+                        u_ref_next[gp] = ut;
                     }
                 }
-                let up_mag = (u_p_next[gp][0] * u_p_next[gp][0]
-                    + u_p_next[gp][1] * u_p_next[gp][1]
-                    + u_p_next[gp][2] * u_p_next[gp][2])
-                    .sqrt();
-                max_plastic_slip_mm = max_plastic_slip_mm.max(up_mag);
 
                 let db = 3 * (off_j + pair.slave_node);
                 for axis in 0..3 {
@@ -5817,15 +6188,31 @@ pub fn solve_nbody_contact_fem_incremental(
             });
         }
 
+        let total_open_pairs = total_pair_count.saturating_sub(total_active);
         if step_converged {
-            u_p_committed = u_p_next;
+            tangential_stick_origin_mm = u_ref_next;
+            plastic_slip_vec_mm = u_p_fric_next;
+            cumulative_plastic_slip_path_mm = cum_slip_path_next;
             cumulative_frictional_dissipation_mj += step_frictional_dissipation_mj;
+            prev_step_had_open_pairs = total_open_pairs > 0;
         } else {
             all_steps_converged = false;
+            step_frictional_dissipation_mj = 0.0;
             u_vec = u_step_start;
         }
 
-        let total_open_pairs = total_pair_count.saturating_sub(total_active);
+        let max_plastic_slip_mm = plastic_slip_vec_mm
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let max_cumulative_plastic_slip_path_mm = cumulative_plastic_slip_path_mm
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let max_stick_origin_shift_mm = tangential_stick_origin_mm
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0_f64, f64::max);
         let mut res_phys_sq = 0.0_f64;
         let mut res_full_sq = 0.0_f64;
         for d in 0..n_dof {
@@ -5921,6 +6308,9 @@ pub fn solve_nbody_contact_fem_incremental(
                 max_coulomb_violation_n,
                 max_tension_contact_force_n,
                 strain_energy_mj,
+                contact_history_model: CONTACT_HISTORY_MODEL_INCREMENTAL_RETURN_MAPPING.to_string(),
+                path_history_supported: true,
+                contact_model_caveats: inc_caveats.clone(),
                 integrity: None,
             },
             diagnostics: ContactCoulombDiagnostics {
@@ -5942,16 +6332,26 @@ pub fn solve_nbody_contact_fem_incremental(
                 global_coulomb_utilization,
                 max_tangential_slip_mm,
                 max_plastic_slip_mm,
+                max_cumulative_plastic_slip_path_mm,
+                max_stick_origin_shift_mm,
                 step_frictional_dissipation_mj,
                 cumulative_frictional_dissipation_mj,
-                assumption_caveats: Vec::new(),
+                assumption_caveats: inc_caveats.clone(),
             },
             displacements_mm,
             signed_tangential_force_n: total_signed_ft,
         });
     }
 
-    let max_residual_plastic_slip_mm = u_p_committed
+    let max_residual_plastic_slip_mm = plastic_slip_vec_mm
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+        .fold(0.0_f64, f64::max);
+    let max_cumulative_plastic_slip_path_mm = cumulative_plastic_slip_path_mm
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let max_stick_origin_shift_mm = tangential_stick_origin_mm
         .iter()
         .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
         .fold(0.0_f64, f64::max);
@@ -5961,6 +6361,8 @@ pub fn solve_nbody_contact_fem_incremental(
         all_steps_converged,
         cumulative_frictional_dissipation_mj,
         max_residual_plastic_slip_mm,
+        max_cumulative_plastic_slip_path_mm,
+        max_stick_origin_shift_mm,
     })
 }
 
@@ -7355,5 +7757,100 @@ mod tests {
             saw_non_converged,
             "Test should exercise the non-converged NLGEOM branch and verify NaN stiffening ratio"
         );
+    }
+
+    #[test]
+    fn contact_history_metadata_and_serde_defaults_are_backwards_compatible() {
+        let (na, ta) = make_rh_tet4_box([0.0, 0.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let (nb, tb) = make_rh_tet4_box([0.0, 10.0, 0.0], [20.0, 10.0, 20.0], [2, 1, 2]);
+        let fix_a: Vec<usize> = na
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[1].abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let top_b: Vec<usize> = nb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - 20.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let loads: Vec<(usize, [f64; 3])> =
+            top_b.iter().map(|&i| (i, [100.0, -1_000.0, 0.0])).collect();
+
+        let (r2, d2) = solve_multibody_contact_fem_with_diagnostics(
+            &MultiBodyContactInput {
+                body_a: steel_body("A", na.clone(), ta.clone()),
+                body_b: steel_body("B", nb.clone(), tb.clone()),
+                contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+                contact_normal_a_to_b: [0.0, 1.0, 0.0],
+                contact_tolerance_mm: 0.1,
+                contact_area_mm2: 400.0,
+                bolt_pretension_n: 0.0,
+                fixed_nodes_a: fix_a.clone(),
+                fixed_dofs_a: vec![],
+                fixed_dofs_b: vec![],
+                nodal_forces_b_n: loads.clone(),
+            },
+            200.0,
+        )
+        .expect("single-shot 2B");
+        assert_eq!(
+            r2.contact_history_model,
+            CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED
+        );
+        assert!(!r2.path_history_supported);
+        assert!(!r2.contact_model_caveats.is_empty());
+        assert_eq!(d2.max_plastic_slip_mm, 0.0);
+        assert_eq!(d2.max_cumulative_plastic_slip_path_mm, 0.0);
+        assert_eq!(d2.max_stick_origin_shift_mm, 0.0);
+
+        let rn = solve_nbody_contact_fem(&NBodyContactInput {
+            bodies: vec![steel_body("A", na, ta), steel_body("B", nb, tb)],
+            contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+            contact_tolerance_mm: 0.1,
+            fixed_body_index: 0,
+            fixed_nodes: fix_a,
+            fixed_dofs: vec![],
+            loaded_body_index: 1,
+            nodal_forces_n: loads,
+            bolt_pretension_n: 0.0,
+        })
+        .expect("single-shot NB");
+        assert_eq!(
+            rn.contact_history_model,
+            CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED
+        );
+        assert!(!rn.path_history_supported);
+        assert!(!rn.contact_model_caveats.is_empty());
+
+        // Legacy JSON missing new #[serde(default)] fields must still deserialize cleanly!
+        let mut val_2b = serde_json::to_value(&r2).expect("to_value 2B");
+        if let Some(obj) = val_2b.as_object_mut() {
+            obj.remove("contact_history_model");
+            obj.remove("path_history_supported");
+            obj.remove("contact_model_caveats");
+        }
+        let legacy_2b: MultiBodyContactResult =
+            serde_json::from_value(val_2b).expect("legacy 2B deserialize");
+        assert_eq!(
+            legacy_2b.contact_history_model,
+            CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED
+        );
+        assert!(!legacy_2b.path_history_supported);
+
+        let mut val_nb = serde_json::to_value(&rn).expect("to_value NB");
+        if let Some(obj) = val_nb.as_object_mut() {
+            obj.remove("contact_history_model");
+            obj.remove("path_history_supported");
+            obj.remove("contact_model_caveats");
+        }
+        let legacy_nb: NBodyContactResult =
+            serde_json::from_value(val_nb).expect("legacy NB deserialize");
+        assert_eq!(
+            legacy_nb.contact_history_model,
+            CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED
+        );
+        assert!(!legacy_nb.path_history_supported);
     }
 }

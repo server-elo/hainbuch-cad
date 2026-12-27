@@ -90,13 +90,117 @@ pub struct StepValidationReport {
     pub summary_de: String,
 }
 
+/// Maximum ASCII BREP size (`256 KiB`) embedded directly inside persisted
+/// [`StepImportSupplementalProvenance`] records so `.hcad`/`.hcproj` files stay compact while
+/// preserving construction/PMI patches such as NIST FTC-07 `'Fill.1'` losslessly.
+pub const MAX_PERSISTED_SUPPLEMENTAL_BREP_BYTES: usize = 256 * 1024;
+
+/// Persistent source provenance & geometry-completeness record for an imported STEP feature,
+/// explicitly documenting when supplemental construction/PMI surfaces (such as NIST FTC-07
+/// `'Fill.1'`) were separated from the primary solid B-Rep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepImportSupplementalProvenance {
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    pub classification: hainbuch_kernel::StepMixedGeometryClassification,
+    /// Explicitly `true` whenever supplemental/mixed shells or faces were separated from the
+    /// primary modeling solid (marking the primary solid geometry-incomplete wrt supplemental
+    /// construction surfaces while preserving full source provenance).
+    #[serde(default)]
+    pub supplemental_geometry_omitted_from_primary_solid: bool,
+    pub supplemental_shell_count: u32,
+    pub supplemental_open_shell_count: u32,
+    pub supplemental_closed_shell_count: u32,
+    pub supplemental_face_count: u32,
+    pub supplemental_area_mm2: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_entity_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_bbox_min_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_bbox_max_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    pub supplemental_preview_triangle_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_brep_ascii: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguity_reasons: Vec<String>,
+}
+
+impl StepImportSupplementalProvenance {
+    /// Reconstructs the preserved separated supplemental surface geometry (e.g. NIST FTC-07
+    /// `'Fill.1'`) as a live OpenCASCADE [`hainbuch_kernel::BrepSolid`] for inspection,
+    /// tessellation, or separate export.
+    pub fn restore_supplemental_shape(&self) -> Result<Option<hainbuch_kernel::BrepSolid>, String> {
+        let Some(ref brep) = self.supplemental_brep_ascii else {
+            return Ok(None);
+        };
+        hainbuch_kernel::BrepSolid::from_brep_ascii(brep)
+            .map(Some)
+            .map_err(|e| format!("Supplemental BREP reconstruction failed: {e}"))
+    }
+}
+
 /// Combined STEP geometry classification and CAx-IF GVP evaluation report recorded per imported STEP feature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepImportEvaluationReport {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
     pub classification: hainbuch_kernel::StepImportClassification,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gvp: Option<StepValidationReport>,
+    #[serde(default)]
+    pub supplemental_geometry_omitted_from_primary_solid: bool,
+    #[serde(default)]
+    pub supplemental_preview_triangle_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_brep_ascii: Option<String>,
+}
+
+impl StepImportEvaluationReport {
+    /// Reconstructs the separated supplemental B-Rep surface geometry (if present) as a live
+    /// OpenCASCADE [`hainbuch_kernel::BrepSolid`].
+    pub fn restore_supplemental_shape(&self) -> Result<Option<hainbuch_kernel::BrepSolid>, String> {
+        let Some(ref brep) = self.supplemental_brep_ascii else {
+            return Ok(None);
+        };
+        hainbuch_kernel::BrepSolid::from_brep_ascii(brep)
+            .map(Some)
+            .map_err(|e| format!("Supplemental BREP reconstruction failed: {e}"))
+    }
+
+    /// Projects this evaluation report into a persistent [`StepImportSupplementalProvenance`]
+    /// suitable for storage on [`crate::PartDocument`] across `.hcad`/`.hcproj` save/reopen.
+    pub fn to_supplemental_provenance(&self) -> StepImportSupplementalProvenance {
+        let embedded_brep = self
+            .supplemental_brep_ascii
+            .as_ref()
+            .filter(|s| s.len() <= MAX_PERSISTED_SUPPLEMENTAL_BREP_BYTES)
+            .cloned();
+        StepImportSupplementalProvenance {
+            source_path: self.path.clone(),
+            source_sha256: self.source_sha256.clone(),
+            classification: self.classification.mixed_geometry_classification,
+            supplemental_geometry_omitted_from_primary_solid: self
+                .supplemental_geometry_omitted_from_primary_solid
+                || self
+                    .classification
+                    .supplemental_geometry_omitted_from_primary_solid,
+            supplemental_shell_count: self.classification.supplemental_shell_count,
+            supplemental_open_shell_count: self.classification.supplemental_open_shell_count,
+            supplemental_closed_shell_count: self.classification.supplemental_closed_shell_count,
+            supplemental_face_count: self.classification.supplemental_face_count,
+            supplemental_area_mm2: self.classification.supplemental_area_mm2,
+            supplemental_entity_names: self.classification.supplemental_entity_names.clone(),
+            supplemental_bbox_min_mm: self.classification.supplemental_bbox_min_mm,
+            supplemental_bbox_max_mm: self.classification.supplemental_bbox_max_mm,
+            supplemental_preview_triangle_count: self.supplemental_preview_triangle_count,
+            supplemental_brep_ascii: embedded_brep,
+            ambiguity_reasons: self.classification.ambiguity_reasons.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1812,11 +1916,17 @@ pub struct XcafPmiDimension {
     pub kind: String,
     pub value: f64,
     pub is_plus_minus: bool,
+    /// Raw OCCT XCAF `GetLowerTolValue()` magnitude (negated relative to ISO signed lower deviation).
     pub lower_tol: f64,
+    /// Signed lower tolerance deviation (`-lower_tol` when `is_plus_minus`, avoiding `-0.0`).
+    #[serde(default)]
+    pub lower_tol_signed: f64,
     pub upper_tol: f64,
     pub is_range: bool,
     pub lower_bound: f64,
     pub upper_bound: f64,
+    #[serde(default)]
+    pub is_angular: bool,
     pub semantic_name: String,
     pub face_ids_first: Vec<u32>,
     pub face_ids_second: Vec<u32>,
@@ -1829,6 +1939,17 @@ pub struct XcafPmiGeomTolerance {
     pub value_mm: f64,
     pub is_diametral: bool,
     pub datum_letters: Vec<String>,
+    /// Material requirement modifier read from OCCT XCAF (`""`, `"M"`, or `"L"`).
+    #[serde(default)]
+    pub material_requirement: String,
+    /// Zone modifier read from OCCT XCAF (`""`, `"projected"`, `"runout"`, `"non_uniform"`).
+    #[serde(default)]
+    pub zone_modifier: String,
+    #[serde(default)]
+    pub zone_modifier_value_mm: f64,
+    /// Additional XCAF modifiers (`"STATISTICAL_TOLERANCE"`, `"FREE_STATE"`, `"TANGENT_PLANE"`, etc.).
+    #[serde(default)]
+    pub modifiers: Vec<String>,
     pub semantic_name: String,
     pub face_ids: Vec<u32>,
 }
@@ -3429,10 +3550,10 @@ pub fn audit_step_part21_graph(step_text: &str) -> StepPart21GraphAudit {
         if ent.kind == "DATUM_SYSTEM" {
             datum_system_count += 1;
         }
-        if ent.kind == "DIMENSIONAL_SIZE" {
+        if ent.kind == "DIMENSIONAL_SIZE" || ent.kind == "ANGULAR_SIZE" {
             dimensional_size_count += 1;
         }
-        if ent.kind == "DIMENSIONAL_LOCATION" {
+        if ent.kind == "DIMENSIONAL_LOCATION" || ent.kind == "ANGULAR_LOCATION" {
             dimensional_location_count += 1;
         }
         if classify_geom_tol_kind(ent).is_some() {
@@ -3607,6 +3728,42 @@ pub struct StepPmiUnsupportedRecord {
     pub detail: String,
 }
 
+/// Typed OCCT-XCAF-verified geometric tolerance modifier attached to a hydrated `pmi_gdt`
+/// callout on [`crate::PartDocument`] (persisted across `.hcad`/`.hcproj` save/reopen).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydratedStepGdtModifier {
+    /// Index into `PartDocument::pmi_gdt`.
+    pub gdt_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_entity_id: Option<u64>,
+    pub modifier: hainbuch_kernel::PmiGdtModifier,
+}
+
+/// Maps an ISO 10303-242 tolerance-level modifier token to a verified native OCCT 7.9.3 XCAF
+/// [`hainbuch_kernel::PmiGdtModifier`].
+///
+/// Only modifiers proven to round-trip faithfully through BOTH Part-21 inspection AND independent
+/// OCCT 7.9.3 `STEPCAFControl_Reader` readback are returned as `Some(...)`. Any modifier dropped
+/// or mangled by OCCT 7.9.3 (notably `PROJECTED_ZONE` `(P)`, `DEFINED_AREA_UNIT`, `COMPOSITE_FCF`,
+/// `UNEQUAL_BILATERAL`, datum-level modifiers) returns `None` and remains strictly fail-closed.
+pub fn map_step_modifier_to_native_xcaf(mod_code: &str) -> Option<hainbuch_kernel::PmiGdtModifier> {
+    let up = mod_code.trim().trim_matches('.').to_ascii_uppercase();
+    match up.as_str() {
+        "MAXIMUM_MATERIAL_REQUIREMENT" | "M" | "(M)" | "MMC" => {
+            Some(hainbuch_kernel::PmiGdtModifier::MaximumMaterialRequirement)
+        }
+        "LEAST_MATERIAL_REQUIREMENT" | "L" | "(L)" | "LMC" => {
+            Some(hainbuch_kernel::PmiGdtModifier::LeastMaterialRequirement)
+        }
+        "STATISTICAL_TOLERANCE" | "ST" | "<ST>" => {
+            Some(hainbuch_kernel::PmiGdtModifier::StatisticalTolerance)
+        }
+        "FREE_STATE" | "F" | "(F)" => Some(hainbuch_kernel::PmiGdtModifier::FreeState),
+        "TANGENT_PLANE" | "T" | "(T)" => Some(hainbuch_kernel::PmiGdtModifier::TangentPlane),
+        _ => None,
+    }
+}
+
 /// Summary report from hydrating ISO 10303-242 semantic PMI into a [`crate::PartDocument`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepPmiHydrationReport {
@@ -3620,6 +3777,8 @@ pub struct StepPmiHydrationReport {
     pub hydrated_datums: usize,
     pub total_step_gdt: usize,
     pub hydrated_gdt: usize,
+    #[serde(default)]
+    pub hydrated_gdt_modifiers: usize,
     pub total_step_dimensions: usize,
     pub hydrated_dimensions: usize,
     pub unresolved_target_count: usize,
@@ -3636,6 +3795,7 @@ pub struct StepPmiHydrationReport {
 pub struct StepPmiHydrationOutput {
     pub datums: Vec<crate::drawing::DatumTag>,
     pub gdt: Vec<crate::drawing::GdtCallout>,
+    pub gdt_modifiers: Vec<HydratedStepGdtModifier>,
     pub dimensions: Vec<HydratedStepDimension>,
     pub unsupported_or_complex: Vec<StepPmiUnsupportedRecord>,
     pub report: StepPmiHydrationReport,
@@ -4270,6 +4430,7 @@ pub fn hydrate_step_semantic_pmi_from_parts(
     let mut hydrated_datums: Vec<crate::drawing::DatumTag> = Vec::new();
     let mut hydrated_datum_letters: BTreeSet<String> = BTreeSet::new();
     let mut hydrated_gdt: Vec<crate::drawing::GdtCallout> = Vec::new();
+    let mut hydrated_gdt_modifiers: Vec<HydratedStepGdtModifier> = Vec::new();
     let mut hydrated_dimensions: Vec<HydratedStepDimension> = Vec::new();
     let mut unsupported_or_complex: Vec<StepPmiUnsupportedRecord> = Vec::new();
     let mut warnings = pmi.warnings.clone();
@@ -4385,6 +4546,7 @@ pub fn hydrate_step_semantic_pmi_from_parts(
         }
 
         let can_hydrate = primary.is_some() && missing_datums.is_empty();
+        let mut hydrated_gdt_idx: Option<usize> = None;
         if let Some(prim) = primary.filter(|_| missing_datums.is_empty()) {
             let mod_suffix = if mod_badges.is_empty() {
                 String::new()
@@ -4404,6 +4566,7 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                     gt.value_mm
                 )
             };
+            let idx_now = hydrated_gdt.len();
             hydrated_gdt.push(crate::drawing::GdtCallout {
                 symbol: sym,
                 tolerance_mm: gt.value_mm,
@@ -4413,6 +4576,7 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                 tnp_face_key: prim.tnp_face_key.clone(),
                 target_face_signature: prim.target_face_signature.clone(),
             });
+            hydrated_gdt_idx = Some(idx_now);
         } else {
             unresolved_target_count += 1;
             let detail = if primary.is_none() {
@@ -4438,8 +4602,33 @@ pub fn hydrate_step_semantic_pmi_from_parts(
             });
         }
 
-        // Transparently record EVERY unsupported/complex modifier fail-closed (never silently dropped!).
+        // Persist OCCT-7.9.3-verified native tolerance modifiers ((M), (L), <ST>, (F), (T))
+        // directly into `hydrated_gdt_modifiers` when the base callout hydrated cleanly, and
+        // record EVERY non-exportable/complex modifier fail-closed (never silently dropped!).
+        let mut seen_native_mods: BTreeSet<hainbuch_kernel::PmiGdtModifier> = BTreeSet::new();
         for m in &gt.modifiers {
+            if let (Some(gidx), Some(native_mod)) =
+                (hydrated_gdt_idx, map_step_modifier_to_native_xcaf(m))
+            {
+                let ml_conflict = (native_mod
+                    == hainbuch_kernel::PmiGdtModifier::MaximumMaterialRequirement
+                    && seen_native_mods
+                        .contains(&hainbuch_kernel::PmiGdtModifier::LeastMaterialRequirement))
+                    || (native_mod == hainbuch_kernel::PmiGdtModifier::LeastMaterialRequirement
+                        && seen_native_mods.contains(
+                            &hainbuch_kernel::PmiGdtModifier::MaximumMaterialRequirement,
+                        ));
+                if !ml_conflict {
+                    if seen_native_mods.insert(native_mod) {
+                        hydrated_gdt_modifiers.push(HydratedStepGdtModifier {
+                            gdt_index: gidx,
+                            step_entity_id: Some(gt.entity_id),
+                            modifier: native_mod,
+                        });
+                    }
+                    continue;
+                }
+            }
             let (ukind, badge) = classify_unsupported_modifier(m);
             let extra = if ukind == StepPmiUnsupportedKind::ProjectedToleranceZone {
                 gt.projected_zone_length_mm
@@ -4461,6 +4650,8 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                 ),
             });
         }
+        // Datum-level modifiers (e.g. | B(M)) are NOT natively round-tripped via simple SetDatum
+        // and MUST remain fail-closed!
         for dm in &gt.datum_modifiers {
             let (ukind, badge) = classify_unsupported_modifier(dm);
             unsupported_or_complex.push(StepPmiUnsupportedRecord {
@@ -4579,6 +4770,7 @@ pub fn hydrate_step_semantic_pmi_from_parts(
         hydrated_datums: hydrated_datums.len(),
         total_step_gdt: pmi.geom_tolerances.len(),
         hydrated_gdt: hydrated_gdt.len(),
+        hydrated_gdt_modifiers: hydrated_gdt_modifiers.len(),
         total_step_dimensions: pmi.dimensions.len(),
         hydrated_dimensions: hydrated_dimensions.len(),
         unresolved_target_count,
@@ -4590,6 +4782,7 @@ pub fn hydrate_step_semantic_pmi_from_parts(
     StepPmiHydrationOutput {
         datums: hydrated_datums,
         gdt: hydrated_gdt,
+        gdt_modifiers: hydrated_gdt_modifiers,
         dimensions: hydrated_dimensions,
         unsupported_or_complex,
         report,

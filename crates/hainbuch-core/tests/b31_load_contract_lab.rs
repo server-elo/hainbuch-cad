@@ -16,14 +16,17 @@ use hainbuch_core::tolerance_scan::{
     validate_load_case_against_assembly, validate_load_case_against_part,
     validate_tolerance_scan_release_readiness, verify_parsed_ccx_b31_deck_against_load_case,
     BoltGeometryBinding, BoltPreloadSpec, CalculixExportConfig, LoadCaseProvenance,
-    LoadContractStatus, ScanLoadCase, FASTENER_SPEC_INCONSISTENT_CODE, FASTENER_SPEC_MISSING_CODE,
+    LoadContractAudit, LoadContractStatus, PlacementMatchKind, ScanLoadCase,
+    EXACT_PLACEMENT_EPSILON_MM, FASTENER_SPEC_INCONSISTENT_CODE, FASTENER_SPEC_MISSING_CODE,
     FASTENER_SPEC_UNVERIFIED_CODE, LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE,
     LOAD_CONTRACT_CROSS_SOLVER_MISMATCH_CODE, LOAD_CONTRACT_DECK_MISMATCH_CODE,
     LOAD_CONTRACT_DEMO_DEFAULT_CODE, LOAD_CONTRACT_INSUFFICIENT_FLANGE_NODES_CODE,
     LOAD_CONTRACT_INVALID_INPUT_CODE, LOAD_CONTRACT_OPERATING_LOAD_CLAMPED_CODE,
-    LOAD_CONTRACT_PRELOAD_MISMATCH_CODE, LOAD_CONTRACT_PROXY_GEOMETRY_CODE,
-    LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE, LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
-    LOAD_CONTRACT_UNIT_MISMATCH_CODE, MAX_SUPPORTED_BOLTS_PER_RING,
+    LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE, LOAD_CONTRACT_PRELOAD_MISMATCH_CODE,
+    LOAD_CONTRACT_PROXY_GEOMETRY_CODE, LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE,
+    LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE, LOAD_CONTRACT_UNIT_MISMATCH_CODE,
+    MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND, MAX_RELEASE_MEAN_LEVER_ARM_BIAS,
+    MAX_SUPPORTED_BOLTS_PER_RING,
 };
 use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
 use hainbuch_sketch::Sketch2D;
@@ -202,6 +205,22 @@ fn test_01_thirteen_bolts_no_silent_clamp_and_cad_binding_gate() {
         run_release_grade_tolerance_scan("Flange13", &lc13, &default_chuck_tolerance_specs(), 32)
             .expect("bound 13-bolt ring passes release-grade 1D scan");
     assert_eq!(scan13.load_contract.status, LoadContractStatus::ExactMatch);
+    assert!(scan13.load_contract.exact_load_spec_match);
+    assert_eq!(
+        scan13.load_contract.placement_match,
+        PlacementMatchKind::ExactCoincident
+    );
+    assert!(scan13.load_contract.is_release_grade_ready());
+    assert_eq!(scan13.load_contract.placement_audits.len(), 1);
+    assert_eq!(
+        scan13.load_contract.placement_audits[0].max_radial_snap_error_mm,
+        0.0
+    );
+    assert_eq!(
+        scan13.load_contract.placement_audits[0].relative_bending_lever_arm_bound,
+        0.0
+    );
+    assert!(scan13.load_contract.placement_audits[0].cad_hole_rim_verified);
     assert_eq!(scan13.load_contract.requested_rings[0].bolt_count, 13);
     assert_eq!(
         scan13.load_contract.effective_rings[0].effective_bolt_count,
@@ -219,9 +238,46 @@ fn test_01_thirteen_bolts_no_silent_clamp_and_cad_binding_gate() {
     let txt13 = std::fs::read_to_string(&inp13).expect("read 13-bolt .inp");
     cleanup_ccx_artifacts(&inp13);
 
-    assert_eq!(rep13.load_contract.status, LoadContractStatus::ExactMatch);
+    // 3D Gmsh mesh snaps B31 head nodes onto the physical CAD hole rim (r ≈ 60.22 mm vs 60.00 mm):
+    // MUST report ExactLoadWithinPlacementTolerance (NEVER misleading bit-exact ExactMatch!),
+    // while proving exact 13/13 count, exact *CLOAD preload (0.0 N delta), bounded lever-arm error,
+    // verified CAD hole-rim attachment, and release-grade readiness.
+    assert_ne!(
+        rep13.load_contract.status,
+        LoadContractStatus::ExactMatch,
+        "Discrete 3D hole-rim snap (Δr > 1e-6 mm) MUST NOT claim bit-exact ExactMatch"
+    );
+    assert_eq!(
+        rep13.load_contract.status,
+        LoadContractStatus::ExactLoadWithinPlacementTolerance
+    );
+    assert!(rep13.load_contract.exact_load_spec_match);
+    assert_eq!(
+        rep13.load_contract.placement_match,
+        PlacementMatchKind::BoundedHoleRimSnap
+    );
+    assert!(rep13.load_contract.is_release_grade_ready());
     assert!(rep13.export_warnings.is_empty());
     assert_eq!(rep13.bolt_pretension_sections, 13);
+    assert_eq!(rep13.load_contract.placement_audits.len(), 1);
+    let pa13 = &rep13.load_contract.placement_audits[0];
+    assert_eq!(pa13.placement_kind, PlacementMatchKind::BoundedHoleRimSnap);
+    assert!((pa13.requested_radius_mm - 60.0).abs() < 1e-9);
+    assert!(pa13.max_radial_snap_error_mm > EXACT_PLACEMENT_EPSILON_MM);
+    assert!(pa13.max_radial_snap_error_mm <= pa13.allowed_radial_snap_tolerance_mm);
+    assert!(pa13.max_axial_snap_error_mm <= pa13.allowed_axial_snap_tolerance_mm);
+    assert!(
+        (pa13.relative_bending_lever_arm_bound - (pa13.max_radial_snap_error_mm / 60.0)).abs()
+            < 1e-12
+    );
+    assert!(pa13.relative_bending_lever_arm_bound <= MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND);
+    assert!(
+        (pa13.mean_radius_relative_bias - ((pa13.mean_actual_radius_mm - 60.0).abs() / 60.0)).abs()
+            < 1e-12
+    );
+    assert!(pa13.mean_radius_relative_bias <= MAX_RELEASE_MEAN_LEVER_ARM_BIAS);
+    assert!(pa13.cad_hole_rim_verified);
+    assert!(txt13.contains("** B31_PLACEMENT:"));
 
     // Independently parse the ACTUALLY GENERATED .inp file
     let parsed13 = parse_generated_ccx_b31_deck(&txt13);
@@ -235,6 +291,15 @@ fn test_01_thirteen_bolts_no_silent_clamp_and_cad_binding_gate() {
     assert_eq!(parsed13.rings.len(), 1);
     assert_eq!(parsed13.rings[0].bolt_count, 13);
     assert!((parsed13.rings[0].mean_radius_mm - 60.0).abs() <= 2.5);
+    let max_cload_delta_n = parsed13
+        .bolts
+        .iter()
+        .map(|b| (b.cload_preload_n.unwrap_or(0.0) - bolt13.preload_per_bolt_n).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_cload_delta_n <= 1e-3,
+        "13-bolt *CLOAD preload must match verbatim (0.0 N clamp), max_delta={max_cload_delta_n:.6} N"
+    );
     assert!(
         verify_parsed_ccx_b31_deck_against_load_case(&parsed13, &lc13).is_empty(),
         "parsed 13-bolt deck must match requested load contract"
@@ -273,11 +338,23 @@ fn test_01_thirteen_bolts_no_silent_clamp_and_cad_binding_gate() {
         .any(|d| d.code == LOAD_CONTRACT_BOLT_COUNT_MISMATCH_CODE));
 
     eprintln!(
-        "[TEST 01 PASS] 13 bolts: parsed_b31={} pt={} cloads={} mean_r={:.2}mm (req 60.00mm)",
+        "[TEST 01 PASS] 13 bolts: status={:?} exact_spec={} parsed_b31={} pt={} cloads={} cload_delta={:.6}N req_r={:.3}mm mean_r={:.3}mm (mean_bias={:.3}% <= {:.2}%) max_dr={:.4}mm (max_lever_bound={:.3}% <= {:.2}%) max_dy={:.4}mm max_hole_d={:.3}mm hole_rim_verified={}",
+        rep13.load_contract.status,
+        rep13.load_contract.exact_load_spec_match,
         parsed13.b31_element_count,
         parsed13.pretension_section_count,
         parsed13.step1_pretension_cload_count,
-        parsed13.rings[0].mean_radius_mm
+        max_cload_delta_n,
+        pa13.requested_radius_mm,
+        pa13.mean_actual_radius_mm,
+        pa13.mean_radius_relative_bias * 100.0,
+        pa13.max_release_mean_lever_arm_bias * 100.0,
+        pa13.max_radial_snap_error_mm,
+        pa13.relative_bending_lever_arm_bound * 100.0,
+        pa13.max_release_lever_arm_bound * 100.0,
+        pa13.max_axial_snap_error_mm,
+        pa13.max_hole_center_distance_mm.unwrap_or(0.0),
+        pa13.cad_hole_rim_verified
     );
 }
 
@@ -799,7 +876,7 @@ fn test_07_spoofed_bindings_proxy_caveats_and_tampered_deck_detection() {
         .expect("Lochkreis1")
         .id;
     let valid_binding =
-        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.5, 2.5)
+        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.0, 2.5)
             .expect("valid binding");
     let mut bad_stiff_bolt = BoltPreloadSpec::explicit_verified_bound(
         "DN110_6xM10",
@@ -988,8 +1065,21 @@ fn test_08_positive_control_two_concentric_rings_parsed_deck_and_live_ccx_2_23()
         .expect("release-grade 2-ring CCX export must pass");
     let txt_2r = std::fs::read_to_string(&inp_2r).expect("read 2-ring .inp");
 
-    assert_eq!(rep_2r.load_contract.status, LoadContractStatus::ExactMatch);
+    assert_eq!(
+        rep_2r.load_contract.status,
+        LoadContractStatus::ExactLoadWithinPlacementTolerance
+    );
+    assert!(rep_2r.load_contract.exact_load_spec_match);
+    assert_eq!(
+        rep_2r.load_contract.placement_match,
+        PlacementMatchKind::BoundedHoleRimSnap
+    );
     assert!(rep_2r.load_contract.is_release_grade_ready());
+    assert_eq!(rep_2r.load_contract.placement_audits.len(), 2);
+    for pa in &rep_2r.load_contract.placement_audits {
+        assert!(pa.cad_hole_rim_verified);
+        assert!(pa.relative_bending_lever_arm_bound <= MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND);
+    }
     assert!(rep_2r.export_warnings.is_empty());
     assert_eq!(rep_2r.bolt_pretension_sections, 14);
     assert!(txt_2r.contains("*MATERIAL, NAME=MAT_BOLT_STEEL"));
@@ -1129,7 +1219,7 @@ fn test_09_empty_bolts_operating_clamps_and_assembly_release_contract() {
         .expect("Lochkreis1")
         .id;
     let binding =
-        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.5, 2.5)
+        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.0, 2.5)
             .expect("DN110 binding");
     let bolt = BoltPreloadSpec::explicit_verified_bound(
         "DN110_6xM10",
@@ -1201,7 +1291,18 @@ fn test_09_empty_bolts_operating_clamps_and_assembly_release_contract() {
         .expect("verified 2-body assembly release-grade export must pass");
     let asm_txt = std::fs::read_to_string(&p_asm).expect("read asm .inp");
     cleanup_ccx_artifacts(&p_asm);
-    assert_eq!(asm_rep.load_contract.status, LoadContractStatus::ExactMatch);
+    assert_eq!(
+        asm_rep.load_contract.status,
+        LoadContractStatus::ExactLoadWithinPlacementTolerance
+    );
+    assert!(asm_rep.load_contract.exact_load_spec_match);
+    assert!(asm_rep.load_contract.is_release_grade_ready());
+    assert_eq!(asm_rep.load_contract.placement_audits.len(), 1);
+    assert!(asm_rep.load_contract.placement_audits[0].cad_hole_rim_verified);
+    assert!(
+        asm_rep.load_contract.placement_audits[0].relative_bending_lever_arm_bound
+            <= MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND
+    );
     assert!(asm_rep.export_warnings.is_empty());
     let parsed_asm = parse_generated_ccx_b31_deck(&asm_txt);
     assert_eq!(parsed_asm.b31_element_count, 12);
@@ -1223,5 +1324,339 @@ fn test_09_empty_bolts_operating_clamps_and_assembly_release_contract() {
     eprintln!(
         "[TEST 09 PASS] Empty bolts=0 (no fabrication), {} operating clamp traps caught, 2-body assembly release export parsed {} B31 elements",
         clamp_count, parsed_asm.b31_element_count
+    );
+}
+
+#[test]
+fn test_10_placement_tolerance_bounds_overly_permissive_tight_and_unholed_fail_closed() {
+    let (flange13, fids) = make_bolted_flange(
+        "Flange_13xM10_PlacementAudit",
+        180.0,
+        40.0,
+        24.0,
+        76.0,
+        28.0,
+        &[("Ring_13xM10_LK120", 120.0, 10.5, 13)],
+    );
+    let cfg = CalculixExportConfig {
+        auto_defeature: false,
+        grid_resolution: 6,
+        ..CalculixExportConfig::default()
+    };
+
+    // 1. Overly permissive snap tolerance (15.0 mm on r = 60.0 mm => 25% > 5% ceiling)
+    //    AND negative / NaN / +Inf snap tolerances MUST fail closed at EVERY entry point!
+    for &bad_rad_tol in &[15.0_f64, 3.5, -0.5, f64::NAN, f64::INFINITY] {
+        let from_err = BoltGeometryBinding::from_part_hole_pattern(
+            &flange13,
+            fids[0],
+            24.0,
+            24.0,
+            bad_rad_tol,
+            2.5,
+        )
+        .expect_err(&format!(
+            "from_part_hole_pattern must reject max_radial_snap_tolerance_mm={bad_rad_tol}"
+        ));
+        assert!(
+            from_err.contains(LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE),
+            "Expected LOAD_CONTRACT_PLACEMENT_TOLERANCE for tol={bad_rad_tol}, got: {from_err}"
+        );
+
+        let mut manual_binding =
+            BoltGeometryBinding::from_part_hole_pattern(&flange13, fids[0], 24.0, 24.0, 2.5, 2.5)
+                .expect("valid base binding");
+        manual_binding.max_radial_snap_tolerance_mm = bad_rad_tol;
+        assert!(
+            BoltPreloadSpec::explicit_verified_bound(
+                "OverPermissive",
+                13,
+                120.0,
+                "M10",
+                "12.9",
+                "SpindleFlange",
+                1_800_000.0,
+                manual_binding.clone(),
+            )
+            .is_err(),
+            "explicit_verified_bound must reject tol={bad_rad_tol}"
+        );
+
+        // Even if caller mutates BoltGeometryBinding AFTER construction, 1D & CCX gates MUST block!
+        let mut bypassed_bolt = BoltPreloadSpec::explicit_verified_bound(
+            "BypassedPermissive",
+            13,
+            120.0,
+            "M10",
+            "12.9",
+            "SpindleFlange",
+            1_800_000.0,
+            BoltGeometryBinding::from_part_hole_pattern(&flange13, fids[0], 24.0, 24.0, 2.5, 2.5)
+                .expect("valid binding"),
+        )
+        .expect("valid bound bolt");
+        if let Some(ref mut gb) = bypassed_bolt.geometry_binding {
+            gb.max_radial_snap_tolerance_mm = bad_rad_tol;
+        }
+        let bypassed_lc = ScanLoadCase {
+            bolts: vec![bypassed_bolt],
+            ..ScanLoadCase::default()
+        }
+        .with_verified_operating_envelope("LC_BAD_TOL", "TEST-SPEC")
+        .expect("envelope");
+
+        let audit_1d = audit_1d_load_contract(&bypassed_lc);
+        assert_eq!(audit_1d.status, LoadContractStatus::BlockedUnsupported);
+        assert!(!audit_1d.is_release_grade_ready());
+        assert!(audit_1d
+            .discrepancies
+            .iter()
+            .any(|d| d.code == LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE));
+        assert!(validate_tolerance_scan_release_readiness(&bypassed_lc).is_err());
+
+        let rel_path = temp_inp_path("bad_rad_tol_rel");
+        let _ = std::fs::remove_file(&rel_path);
+        assert!(
+            export_release_grade_calculix_inp(&flange13, &bypassed_lc, &cfg, &rel_path).is_err()
+        );
+        assert!(!rel_path.exists());
+    }
+
+    // 2. Actual mesh snap (~0.22 mm) exceeding a valid tight caller bound (0.05 mm) MUST fail closed
+    //    (ZERO silent `.max(0.1)` widening!) while still recording exact_load_spec_match == true.
+    let tight_binding =
+        BoltGeometryBinding::from_part_hole_pattern(&flange13, fids[0], 24.0, 24.0, 0.05, 2.5)
+            .expect("0.05 mm is a valid tight radial snap tolerance");
+    let tight_bolt = BoltPreloadSpec::explicit_verified_bound(
+        "TightSnap_13xM10",
+        13,
+        120.0,
+        "M10",
+        "12.9",
+        "SpindleFlange",
+        1_800_000.0,
+        tight_binding,
+    )
+    .expect("tight bound bolt");
+    let tight_lc = ScanLoadCase {
+        bolts: vec![tight_bolt],
+        ..ScanLoadCase::default()
+    }
+    .with_verified_operating_envelope("LC_TIGHT_SNAP", "TEST-SPEC")
+    .expect("envelope");
+    // Pure 1D has zero mesh discretization error, so 1D passes ExactMatch cleanly:
+    assert_eq!(
+        audit_1d_load_contract(&tight_lc).status,
+        LoadContractStatus::ExactMatch
+    );
+    // 3D release export MUST fail closed because actual Gmsh hole-rim snap (~0.22 mm) > 0.05 mm!
+    let tight_rel_p = temp_inp_path("tight_snap_rel_blocked");
+    let _ = std::fs::remove_file(&tight_rel_p);
+    let tight_err = export_release_grade_calculix_inp(&flange13, &tight_lc, &cfg, &tight_rel_p)
+        .expect_err("0.22 mm mesh snap exceeding 0.05 mm tight tolerance MUST fail closed");
+    assert!(!tight_rel_p.exists());
+    assert!(
+        tight_err
+            .to_string()
+            .contains(LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE),
+        "Expected LOAD_CONTRACT_PLACEMENT_TOLERANCE, got: {tight_err}"
+    );
+    // Exploratory 3D export inspects exact_load_spec_match=true vs BlockedUnsupported placement!
+    let tight_exp_p = temp_inp_path("tight_snap_exp");
+    let tight_rep = export_calculix_inp(&flange13, &tight_lc, &cfg, &tight_exp_p)
+        .expect("exploratory export with tight snap tolerance");
+    let tight_txt = std::fs::read_to_string(&tight_exp_p).expect("read tight .inp");
+    cleanup_ccx_artifacts(&tight_exp_p);
+    assert_eq!(
+        tight_rep.load_contract.status,
+        LoadContractStatus::BlockedUnsupported
+    );
+    assert!(
+        tight_rep.load_contract.exact_load_spec_match,
+        "Discrete count/preload/shank are exact even when mesh snap exceeds tight 0.05 mm bound"
+    );
+    assert_eq!(
+        tight_rep.load_contract.placement_match,
+        PlacementMatchKind::UnverifiedOrOutOfTolerance
+    );
+    assert!(!tight_rep.load_contract.is_release_grade_ready());
+    let parsed_tight = parse_generated_ccx_b31_deck(&tight_txt);
+    let tight_deck_diffs = verify_parsed_ccx_b31_deck_against_load_case(&parsed_tight, &tight_lc);
+    assert!(
+        tight_deck_diffs
+            .iter()
+            .any(|d| d.code == LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE),
+        "Independent deck verifier must enforce 0.05 mm radial snap tolerance without .max(0.1) clamp: {tight_deck_diffs:?}"
+    );
+
+    // 3. Un-holed solid flange (NO cut holes in B-Rep!) MUST fail CAD hole-rim verification
+    //    even if a manual BoltGeometryBinding (cad_feature_id: None) claims 13x Ø10.5 mm holes!
+    let (unholed_flange, _) =
+        make_bolted_flange("Unholed_Flange", 180.0, 40.0, 24.0, 76.0, 28.0, &[]);
+    let spoofed_unholed_binding = BoltGeometryBinding {
+        cad_feature_id: None,
+        cad_interface_id: "Spoofed_Unholed_LK120".into(),
+        verified_hole_count: 13,
+        verified_bolt_circle_dia_mm: 120.0,
+        verified_hole_dia_mm: 10.5,
+        flange_plane_y_mm: 24.0,
+        clamped_length_mm: 24.0,
+        flange_outer_radius_mm: 90.0,
+        flange_inner_radius_mm: 20.0,
+        max_radial_snap_tolerance_mm: 2.5,
+        max_axial_snap_tolerance_mm: 2.5,
+        bolt_youngs_modulus_mpa: 210_000.0,
+    };
+    let unholed_bolt = BoltPreloadSpec::explicit_verified_bound(
+        "SpoofedUnholed_13xM10",
+        13,
+        120.0,
+        "M10",
+        "12.9",
+        "SpindleFlange",
+        1_800_000.0,
+        spoofed_unholed_binding,
+    )
+    .expect("structurally consistent binding");
+    let unholed_lc = ScanLoadCase {
+        bolts: vec![unholed_bolt],
+        ..ScanLoadCase::default()
+    }
+    .with_verified_operating_envelope("LC_UNHOLED", "TEST-SPEC")
+    .expect("envelope");
+    let unholed_exp_p = temp_inp_path("unholed_exp");
+    let unholed_rep = export_calculix_inp(&unholed_flange, &unholed_lc, &cfg, &unholed_exp_p)
+        .expect("exploratory export on un-holed solid");
+    cleanup_ccx_artifacts(&unholed_exp_p);
+    assert!(
+        !unholed_rep.load_contract.placement_audits[0].cad_hole_rim_verified,
+        "Un-holed solid flange attaching inside claimed hole void MUST fail cad_hole_rim_verified"
+    );
+    assert_eq!(
+        unholed_rep.load_contract.status,
+        LoadContractStatus::BlockedUnsupported
+    );
+    assert!(!unholed_rep.load_contract.is_release_grade_ready());
+    let unholed_rel_p = temp_inp_path("unholed_rel_blocked");
+    let _ = std::fs::remove_file(&unholed_rel_p);
+    assert!(
+        export_release_grade_calculix_inp(&unholed_flange, &unholed_lc, &cfg, &unholed_rel_p)
+            .is_err()
+    );
+    assert!(!unholed_rel_p.exists());
+
+    // 4. Direct LoadContractAudit::is_release_grade_ready() invariant hardening & legacy JSON fail-closed
+    let base_valid_p = temp_inp_path("audit_invariant_base");
+    let valid_binding =
+        BoltGeometryBinding::from_part_hole_pattern(&flange13, fids[0], 24.0, 24.0, 2.5, 2.5)
+            .expect("valid binding");
+    let valid_lc = ScanLoadCase {
+        bolts: vec![BoltPreloadSpec::explicit_verified_bound(
+            "Valid13",
+            13,
+            120.0,
+            "M10",
+            "12.9",
+            "SpindleFlange",
+            1_800_000.0,
+            valid_binding,
+        )
+        .expect("valid bolt")],
+        ..ScanLoadCase::default()
+    }
+    .with_verified_operating_envelope("LC_VALID_INV", "TEST-SPEC")
+    .expect("envelope");
+    let valid_rep = export_release_grade_calculix_inp(&flange13, &valid_lc, &cfg, &base_valid_p)
+        .expect("valid release export");
+    cleanup_ccx_artifacts(&base_valid_p);
+    assert!(valid_rep.load_contract.is_release_grade_ready());
+
+    // (a) Claiming ExactMatch with non-zero radial snap error MUST fail is_release_grade_ready()
+    let mut fake_exact = valid_rep.load_contract.clone();
+    fake_exact.status = LoadContractStatus::ExactMatch;
+    fake_exact.placement_match = PlacementMatchKind::ExactCoincident;
+    assert!(!fake_exact.is_release_grade_ready());
+
+    // (b1) Single-bolt lever-arm bound > 3.5% MUST fail is_release_grade_ready() even when <= 2.5 mm caller tol!
+    let mut bad_lever = valid_rep.load_contract.clone();
+    bad_lever.placement_audits[0].max_radial_snap_error_mm = 2.4; // 4.0% of 60 mm > 3.5% cap (yet <= 2.5 mm caller tol)
+    bad_lever.placement_audits[0].relative_bending_lever_arm_bound = 2.4 / 60.0;
+    assert!(!bad_lever.is_release_grade_ready());
+
+    // (b2) Ring-averaged radial bias > 1.5% MUST fail is_release_grade_ready() even when max snap <= 3.5%!
+    let mut bad_mean_bias = valid_rep.load_contract.clone();
+    bad_mean_bias.placement_audits[0].mean_actual_radius_mm = 61.2; // +2.0% systematic bias > 1.5% cap
+    bad_mean_bias.placement_audits[0].mean_radius_relative_bias = 1.2 / 60.0;
+    assert!(!bad_mean_bias.is_release_grade_ready());
+
+    // (c) cad_hole_rim_verified == false MUST fail is_release_grade_ready()
+    let mut bad_rim = valid_rep.load_contract.clone();
+    bad_rim.placement_audits[0].cad_hole_rim_verified = false;
+    assert!(!bad_rim.is_release_grade_ready());
+
+    // (d) exact_load_spec_match == false MUST fail is_release_grade_ready()
+    let mut bad_spec = valid_rep.load_contract.clone();
+    bad_spec.exact_load_spec_match = false;
+    assert!(!bad_spec.is_release_grade_ready());
+
+    // (e) Legacy LoadContractAudit JSON without placement_audits/exact_load_spec_match fails closed
+    let mut legacy_val = serde_json::to_value(&valid_rep.load_contract).expect("serialize audit");
+    if let Some(obj) = legacy_val.as_object_mut() {
+        obj.remove("exact_load_spec_match");
+        obj.remove("placement_match");
+        obj.remove("placement_audits");
+    }
+    let legacy_audit: LoadContractAudit =
+        serde_json::from_value(legacy_val).expect("deserialize legacy LoadContractAudit");
+    assert!(!legacy_audit.is_release_grade_ready());
+
+    // 5. Rotated CAD CircularHolePattern (start_angle_deg = 15.0 deg) MUST align with actual CAD
+    //    hole centers and pass CAD hole-rim verification + ExactLoadWithinPlacementTolerance!
+    let (mut rot_flange, _) =
+        make_bolted_flange("Rotated_6xM10_Flange", 180.0, 40.0, 24.0, 76.0, 28.0, &[]);
+    let rot_fid = rot_flange.push_feature(
+        "RotRing_6xM10_Start15deg",
+        FeatureKind::CircularHolePattern {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            bolt_circle_dia_mm: 120.0,
+            hole_dia_mm: 10.5,
+            count: 6,
+            start_angle_deg: 15.0,
+            depth_mm: 28.0,
+            through_all: true,
+        },
+    );
+    let rot_binding =
+        BoltGeometryBinding::from_part_hole_pattern(&rot_flange, rot_fid, 24.0, 24.0, 2.5, 2.5)
+            .expect("rotated ring binding");
+    let rot_lc = ScanLoadCase {
+        bolts: vec![BoltPreloadSpec::explicit_verified_bound(
+            "Rot6xM10",
+            6,
+            120.0,
+            "M10",
+            "12.9",
+            "SpindleFlange",
+            1_800_000.0,
+            rot_binding,
+        )
+        .expect("rotated bolt")],
+        ..ScanLoadCase::default()
+    }
+    .with_verified_operating_envelope("LC_ROT_15DEG", "TEST-SPEC")
+    .expect("envelope");
+    let rot_p = temp_inp_path("rot_15deg_release");
+    let rot_rep = export_release_grade_calculix_inp(&rot_flange, &rot_lc, &cfg, &rot_p)
+        .expect("rotated start_angle_deg=15deg hole pattern must pass release export");
+    cleanup_ccx_artifacts(&rot_p);
+    assert_eq!(
+        rot_rep.load_contract.status,
+        LoadContractStatus::ExactLoadWithinPlacementTolerance
+    );
+    assert!(rot_rep.load_contract.is_release_grade_ready());
+    assert!(rot_rep.load_contract.placement_audits[0].cad_hole_rim_verified);
+
+    eprintln!(
+        "[TEST 10 PASS] Overly permissive snap tol (15mm/3.5mm/neg/NaN/Inf), tight 0.05mm snap exceed, un-holed flange rim spoof, 5 audit tamper invariants, and 15deg rotated hole pattern all verified"
     );
 }

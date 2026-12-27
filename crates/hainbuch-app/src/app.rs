@@ -2270,34 +2270,143 @@ impl HainbuchCadApp {
         if !is_step || self.ctrl.solid.is_none() || self.ctrl.mesh.faces.is_empty() {
             return String::new();
         }
+        let mut notes: Vec<String> = Vec::new();
         match self.ctrl.doc.hydrate_step_semantic_pmi(
             path,
             &self.ctrl.mesh,
             &self.ctrl.tnp_registry,
         ) {
             Ok(rep) => {
-                if rep.hydrated_datums == 0
-                    && rep.hydrated_gdt == 0
-                    && rep.hydrated_dimensions == 0
-                    && rep.unsupported_or_complex_count == 0
+                if rep.hydrated_datums > 0
+                    || rep.hydrated_gdt > 0
+                    || rep.hydrated_dimensions > 0
+                    || rep.unsupported_or_complex_count > 0
                 {
-                    String::new()
-                } else if rep.is_release_grade_complete {
-                    format!(
-                        " — AP242 PMI hydriert: {} Bezuege, {} GD&T, {} Masse (SI)",
-                        rep.hydrated_datums, rep.hydrated_gdt, rep.hydrated_dimensions
-                    )
-                } else {
-                    format!(
-                        " — AP242 PMI hydriert: {} Bezuege, {} GD&T, {} Masse ({} komplexe/ungeloeste Hinweise)",
-                        rep.hydrated_datums,
-                        rep.hydrated_gdt,
-                        rep.hydrated_dimensions,
-                        rep.unsupported_or_complex_count
-                    )
+                    if rep.is_release_grade_complete {
+                        notes.push(format!(
+                            "AP242 PMI hydriert: {} Bezuege, {} GD&T [{} Mod.], {} Masse (SI)",
+                            rep.hydrated_datums,
+                            rep.hydrated_gdt,
+                            rep.hydrated_gdt_modifiers,
+                            rep.hydrated_dimensions
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "AP242 PMI hydriert: {} Bezuege, {} GD&T [{} Mod.], {} Masse ({} komplexe/ungeloeste Hinweise)",
+                            rep.hydrated_datums,
+                            rep.hydrated_gdt,
+                            rep.hydrated_gdt_modifiers,
+                            rep.hydrated_dimensions,
+                            rep.unsupported_or_complex_count
+                        ));
+                    }
                 }
             }
-            Err(_) => String::new(),
+            Err(_) => {
+                self.ctrl.doc.record_step_import_provenance_from_file(path);
+            }
+        }
+        if let Some(prov) = self
+            .ctrl
+            .doc
+            .step_import_provenance
+            .iter()
+            .find(|p| p.supplemental_geometry_omitted_from_primary_solid)
+        {
+            let names = if prov.supplemental_entity_names.is_empty() {
+                "Hilfsflaechen".to_string()
+            } else {
+                prov.supplemental_entity_names.join(", ")
+            };
+            notes.push(format!(
+                "{} abgetrennte Konstruktions-Shell(s) [{names}] ({:.2} mm²) nicht im Hauptkoerper (Provenienz gesichert)",
+                prov.supplemental_shell_count, prov.supplemental_area_mm2
+            ));
+        }
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", notes.join("; "))
+        }
+    }
+
+    /// Exports the current Desktop `PartDocument` + solid to STEP AP242 + semantic PMI via the
+    /// unified fail-closed [`hainbuch_core::drawing::export_document_step_ap242_with_fidelity`]
+    /// pipeline.
+    ///
+    /// - When `allow_lossy` is `false` (default release-grade policy), export is refused BEFORE
+    ///   creating or writing any file if ANY PMI datum, GD&T callout, modifier, dimensional
+    ///   tolerance, product-wide callout, or separated supplemental geometry cannot be exported
+    ///   losslessly.
+    /// - When `allow_lossy` is `true`, performs an explicit exploratory export and surfaces the
+    ///   exact quantified semantic-loss warning visibly in `self.status_toast`.
+    pub(crate) fn export_step_ap242_to_path(
+        &mut self,
+        p: &std::path::Path,
+        allow_lossy: bool,
+    ) -> Result<hainbuch_core::drawing::StepPmiExportReport, String> {
+        if self.ctrl.solid.is_none() {
+            let msg = "Kein gueltiger 3D-Koerper fuer STEP-AP242-Export vorhanden".to_string();
+            self.status_toast = format!("STEP-AP242-Export fehlgeschlagen: {msg}");
+            return Err(msg);
+        }
+        self.ctrl
+            .doc
+            .sync_pmi_bindings(&self.ctrl.mesh, &self.ctrl.tnp_registry);
+        self.workspaces.drawing.drawing_cfg.datum_tags = self.ctrl.doc.pmi_datums.clone();
+        self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
+        let Some(ref solid) = self.ctrl.solid else {
+            let msg = "Kein gueltiger 3D-Koerper fuer STEP-AP242-Export vorhanden".to_string();
+            self.status_toast = format!("STEP-AP242-Export fehlgeschlagen: {msg}");
+            return Err(msg);
+        };
+        let drw = hainbuch_core::drawing::generate_drawing(
+            &self.ctrl.doc,
+            solid,
+            &self.ctrl.mesh,
+            &self.ctrl.mass_props,
+            self.ctrl.mass_grams,
+            &self.workspaces.drawing.drawing_cfg,
+        );
+        let policy = if allow_lossy {
+            hainbuch_core::drawing::StepAp242ExportFidelityPolicy::ExploratoryAllowLoss
+        } else {
+            hainbuch_core::drawing::StepAp242ExportFidelityPolicy::StrictLossless
+        };
+        match hainbuch_core::drawing::export_document_step_ap242_with_fidelity(
+            &self.ctrl.doc,
+            solid,
+            &drw,
+            p,
+            Some(&self.ctrl.tnp_registry),
+            false,
+            policy,
+        ) {
+            Ok(rep) => {
+                if rep.semantic_loss_report.is_lossless {
+                    self.status_toast = format!(
+                        "STEP AP242 + PMI verlustfrei exportiert ({} Bezuege, {} GD&T [{} Mod.], {} Dim.): {}",
+                        rep.bound_datum_count,
+                        rep.bound_gdt_count,
+                        rep.bound_gdt_modifier_count,
+                        rep.bound_dimension_count,
+                        p.display()
+                    );
+                } else {
+                    self.status_toast = format!(
+                        "STEP AP242 EXPLORATIV (NICHT VERLUSTFREI!) exportiert — {}: {}",
+                        rep.semantic_loss_report.summary,
+                        p.display()
+                    );
+                }
+                Ok(rep)
+            }
+            Err(e) => {
+                self.status_toast = format!(
+                    "STEP-AP242-Export blockiert (Verlustschutz aktiv, keine Datei geschrieben): {e}"
+                );
+                Err(e)
+            }
         }
     }
 
@@ -2920,49 +3029,7 @@ impl HainbuchCadApp {
                         .add_filter("STEP AP242 + PMI", &["step", "stp"])
                         .save_file()
                     {
-                        self.ctrl
-                            .doc
-                            .sync_pmi_bindings(&self.ctrl.mesh, &self.ctrl.tnp_registry);
-                        self.workspaces.drawing.drawing_cfg.datum_tags =
-                            self.ctrl.doc.pmi_datums.clone();
-                        self.workspaces.drawing.drawing_cfg.gdt_callouts =
-                            self.ctrl.doc.pmi_gdt.clone();
-                        if let Some(ref solid) = self.ctrl.solid {
-                            let drw = hainbuch_core::drawing::generate_drawing(
-                                &self.ctrl.doc,
-                                solid,
-                                &self.ctrl.mesh,
-                                &self.ctrl.mass_props,
-                                self.ctrl.mass_grams,
-                                &self.workspaces.drawing.drawing_cfg,
-                            );
-                            match hainbuch_core::drawing::export_step_ap242_with_pmi_verified(
-                                solid,
-                                &drw,
-                                &p,
-                                Some(&self.ctrl.tnp_registry),
-                                false,
-                            ) {
-                                Ok(rep) => {
-                                    let warn_suffix = if rep.unbound_count > 0 {
-                                        format!(" [!] {} ungebunden", rep.unbound_count)
-                                    } else {
-                                        String::new()
-                                    };
-                                    self.status_toast = format!(
-                                        "STEP AP242 + PMI exportiert ({} Bezüge, {} GD&T gebunden{}): {}",
-                                        rep.bound_datum_count,
-                                        rep.bound_gdt_count,
-                                        warn_suffix,
-                                        p.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    self.status_toast =
-                                        format!("STEP-AP242-Export fehlgeschlagen: {e}")
-                                }
-                            }
-                        }
+                        let _ = self.export_step_ap242_to_path(&p, false);
                     }
                 }
             }
@@ -10227,6 +10294,120 @@ mod tests {
             app_open.workspaces.drawing.drawing_cfg.gdt_callouts,
             app_open.ctrl.doc.pmi_gdt
         );
+
+        // 6. Fail-closed Desktop AP242 Export Gate (`export_step_ap242_to_path`):
+        //    - Strict mode (`allow_lossy = false`): MUST refuse BEFORE creating any STEP or
+        //      .pmi.json file because `(P)` ProjectedToleranceZone and `T19` ProductWide cannot
+        //      be represented losslessly in OCCT XCAF!
+        let strict_out = tmp.join("strict_refused_ap242.step");
+        let strict_res = app.export_step_ap242_to_path(&strict_out, false);
+        assert!(
+            strict_res.is_err(),
+            "Desktop strict export MUST fail closed when (P) and T19 are present"
+        );
+        assert!(
+            !strict_out.exists(),
+            "Strict fail-closed refusal MUST NOT create the STEP file on disk"
+        );
+        assert!(
+            !strict_out.with_extension("pmi.json").exists(),
+            "Strict fail-closed refusal MUST NOT create the .pmi.json sidecar on disk"
+        );
+        assert!(
+            app.status_toast.contains("blockiert")
+                && app.status_toast.contains("keine Datei geschrieben"),
+            "Desktop error toast must clearly state export was blocked without writing: {}",
+            app.status_toast
+        );
+
+        //    - Conscious exploratory opt-in (`allow_lossy = true`): writes STEP with native XCAF
+        //      D1 dimension, AND surfaces prominent quantified semantic-loss warning in toast!
+        let expl_out = tmp.join("exploratory_ap242.step");
+        let expl_rep = app
+            .export_step_ap242_to_path(&expl_out, true)
+            .expect("explicit exploratory AP242 export should succeed with quantified loss report");
+        assert!(expl_out.exists() && expl_out.with_extension("pmi.json").exists());
+        assert!(!expl_rep.semantic_loss_report.is_lossless);
+        assert_eq!(expl_rep.bound_datum_count, 3);
+        assert_eq!(expl_rep.bound_gdt_count, 2);
+        assert_eq!(expl_rep.bound_dimension_count, 1);
+        assert_eq!(
+            expl_rep
+                .semantic_loss_report
+                .degraded_or_unsupported_modifier_count,
+            1
+        );
+        assert_eq!(
+            expl_rep
+                .semantic_loss_report
+                .omitted_product_wide_callout_count,
+            1
+        );
+        assert!(
+            app.status_toast.contains("EXPLORATIV")
+                && app.status_toast.contains("NICHT VERLUSTFREI")
+                && app.status_toast.contains("SEMANTISCHER VERLUST"),
+            "Exploratory export toast must prominently warn about quantified semantic loss: {}",
+            app.status_toast
+        );
+        let expl_xcaf = hainbuch_core::step_validation::inspect_step_xcaf_pmi(&expl_out)
+            .expect("OCCT XCAF readback of Desktop exploratory export");
+        assert_eq!(expl_xcaf.dimensions.len(), 1);
+        assert!((expl_xcaf.dimensions[0].value - 6.350).abs() < 1e-4);
+        assert!((expl_xcaf.dimensions[0].upper_tol - 0.0762).abs() < 1e-4);
+
+        // 7. Clean lossless Desktop document (Datums + D1 + native (M), zero (P)/T19/Fill.1):
+        //    strict mode (`allow_lossy = false`) MUST succeed with `is_lossless == true` and
+        //    full round-trip of D1 + (M)!
+        let clean_step = tmp.join("clean_d1_mmc_source.step");
+        let mut clean_doc = src_doc.clone();
+        clean_doc
+            .pmi_gdt_modifiers
+            .push(hainbuch_core::step_validation::HydratedStepGdtModifier {
+                gdt_index: 1,
+                step_entity_id: None,
+                modifier: hainbuch_kernel::PmiGdtModifier::MaximumMaterialRequirement,
+            });
+        clean_doc
+            .pmi_dimensions
+            .push(hainbuch_core::step_validation::HydratedStepDimension {
+                step_entity_id: 15130,
+                kind: hainbuch_core::step_validation::StepPmiDimensionKind::Size,
+                name: "diameter".into(),
+                is_angular: false,
+                source_unit_name: "mm".into(),
+                nominal_si: Some(6.350),
+                lower_tol_si: Some(0.0),
+                upper_tol_si: Some(0.0762),
+                lower_limit_si: None,
+                upper_limit_si: None,
+                formatted_si: "Ø6.350 +0.0762/+0.0000 mm".into(),
+                target_face_id: Some(face_b.id),
+                tnp_face_key: src_out.tnp_registry.face_id_to_key.get(&face_b.id).cloned(),
+                target_face_signature: Some(hainbuch_core::FaceSignature::from(face_b)),
+                target_faces: Vec::new(),
+                secondary_faces: Vec::new(),
+            });
+        let mut clean_app = HainbuchCadApp::new_headless_for_test(clean_doc);
+        let clean_rep = clean_app
+            .export_step_ap242_to_path(&clean_step, false)
+            .expect("lossless Desktop document with D1 + (M) must pass strict lossless gate");
+        assert!(clean_rep.semantic_loss_report.is_lossless);
+        assert_eq!(clean_rep.bound_dimension_count, 1);
+        assert_eq!(clean_rep.bound_gdt_modifier_count, 1);
+        assert!(
+            clean_app.status_toast.contains("verlustfrei"),
+            "Clean lossless export toast should confirm lossless export: {}",
+            clean_app.status_toast
+        );
+        let clean_xcaf = hainbuch_core::step_validation::inspect_step_xcaf_pmi(&clean_step)
+            .expect("XCAF readback of clean lossless Desktop export");
+        assert_eq!(clean_xcaf.dimensions.len(), 1);
+        assert!((clean_xcaf.dimensions[0].value - 6.350).abs() < 1e-4);
+        assert!(clean_xcaf
+            .geom_tolerances
+            .iter()
+            .any(|g| g.material_requirement == "M"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

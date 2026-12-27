@@ -27,7 +27,9 @@ use hainbuch_core::fem::{
     run_multibody_contact_analysis, run_nbody_assembly_contact_analysis, BoundarySide, FemConfig,
     FemMesherKind,
 };
-use hainbuch_core::fem_physics::{ContactMode, MultiBodyContactResult, NBodyContactResult};
+use hainbuch_core::fem_physics::{
+    ContactAssumptionCaveat, ContactMode, MultiBodyContactResult, NBodyContactResult,
+};
 use hainbuch_core::{generate_toolbox_part_document, MaterialKind, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
 use std::collections::HashSet;
@@ -880,6 +882,51 @@ impl AssemblyWorkspaceState {
 pub enum AssemblyUiAction {
     None,
     OpenCalculixLabFromAssembly,
+}
+
+/// Formats an explicit, honest contact history-model banner for Desktop readouts so a monotonic
+/// single-shot regularized solve (`path_history_supported == false`) is NEVER presented as a
+/// path-dependent multi-step unloading/recontact contact history.
+pub(crate) fn format_contact_history_badge(
+    contact_history_model: &str,
+    path_history_supported: bool,
+) -> String {
+    if path_history_supported {
+        format!(
+            "Kontakt-Historie: Inkrementelles Return-Mapping ({contact_history_model}, path_history_supported=true | SPD-Tangente ohne unsym. Normal-Tangential-Kopplung, Kleingleiten)"
+        )
+    } else {
+        format!(
+            "Kontakt-Historie: Monoton-Einzelschritt ({contact_history_model}, path_history_supported=false — KEINE Entlastungs-/Spalt-Wiederkontakt-/Rueckwaertsgleit-Historie; SPD-Tangente, Kleingleiten)"
+        )
+    }
+}
+
+/// Formats structured equilibrium, open-pair, and formulation-caveat metadata for Desktop contact
+/// readouts (without claiming external physical test-bench validation).
+pub(crate) fn format_contact_caveat_summary(
+    caveats: &[ContactAssumptionCaveat],
+    equilibrium_error_rel: f64,
+    open_pairs: usize,
+    path_history_supported: bool,
+) -> String {
+    let ids = if caveats.is_empty() {
+        "none".to_string()
+    } else {
+        caveats
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let history_hint = if path_history_supported {
+        "Pfadhistorie aktiv (getrennter Haft-Ursprung u_ref vs. echter Reibschlupf u_p_fric)"
+    } else {
+        "Fuer Pfadhistorie/Entlastung/Wiederkontakt: explizite Lastschrittfolge (run_incremental_nbody_contact_on_snapshot / CalculiX-Lab)"
+    };
+    format!(
+        "Diagnose: eq_rel={equilibrium_error_rel:.2e} | offen={open_pairs} Paare | Caveats=[{ids}] | {history_hint} | nicht physisch pruefstandsvalidiert"
+    )
 }
 
 pub fn ui_assembly(
@@ -2365,7 +2412,13 @@ pub fn ui_assembly(
                     250.0,
                     0.0..=500_000.0,
                 );
-                if ui.button("Kontakt-FEM berechnen").clicked() {
+                if ui
+                    .button("Kontakt-FEM berechnen")
+                    .on_hover_text(
+                        "Einzelschritt-Kontakt-FEM (monoton/regularisiert, path_history_supported=false — keine mehrstufige Entlastungs- oder Wiederkontakthistorie)",
+                    )
+                    .clicked()
+                {
                     if let Some(ref out) = state.assembly_out {
                         let ia = out.components.iter().position(|c| c.id == state.mate_comp_a);
                         let ib = out.components.iter().position(|c| c.id == state.mate_comp_b);
@@ -2424,7 +2477,9 @@ pub fn ui_assembly(
                 }
                 if ui
                     .button("N-Koerper Kontakt-FEM (Alle)")
-                    .on_hover_text("Automatische Kontakterkennung ueber alle Baugruppen-Bauteile")
+                    .on_hover_text(
+                        "Automatische Kontakterkennung ueber alle Baugruppen-Bauteile — Einzelschritt monoton/regularisiert (path_history_supported=false; keine mehrstufige Pfadhistorie)",
+                    )
                     .clicked()
                 {
                     if let Some(ref out) = state.assembly_out {
@@ -2476,6 +2531,13 @@ pub fn ui_assembly(
                     }
                 }
             });
+            ui.label(
+                RichText::new(
+                    "Hinweis: Die Baugruppen-Schnellberechnung nutzt einen monotonen Einzelschritt-Kontaktloeser (path_history_supported=false, reversibel bei Entlastung, SPD-Tangente, Kleingleiten). Pfadabhaengige Entlastung, Spalt-Wiederkontakt oder Rueckwaertsgleiten erfordern explizite Lastschritte (run_incremental_nbody_contact_on_snapshot / CalculiX-Lab).",
+                )
+                .small()
+                .color(CAD_MUTED),
+            );
             if let Some(ref cres) = state.contact_result {
                 match cres {
                     Ok(cr) => {
@@ -2483,10 +2545,11 @@ pub fn ui_assembly(
                         ui.colored_label(
                             CAD_GREEN,
                             format!(
-                                "Kontakt-Ergebnis: {}/{} Paare aktiv ({} Gleit., {} It.) | Fn={} | Ft={} | p={} | u_max={:.5} {} | s_vM={}",
+                                "Kontakt-Ergebnis: {}/{} Paare aktiv ({} Gleit., {} offen, {} It.) | Fn={} | Ft={} | p={} | u_max={:.5} {} | s_vM={}",
                                 cr.active_contact_pairs,
                                 cr.total_candidate_pairs,
                                 cr.sliding_contact_pairs,
+                                cr.open_contact_pairs,
                                 cr.active_set_iterations,
                                 unit.format_force_n(cr.transmitted_normal_force_n),
                                 unit.format_force_n(cr.transmitted_tangential_force_n),
@@ -2495,6 +2558,28 @@ pub fn ui_assembly(
                                 unit.length_suffix(),
                                 unit.format_stress_mpa(cr.max_von_mises_mpa)
                             ),
+                        );
+                        ui.label(
+                            RichText::new(format_contact_history_badge(
+                                &cr.contact_history_model,
+                                cr.path_history_supported,
+                            ))
+                            .small()
+                            .color(if cr.path_history_supported {
+                                CAD_BLUE
+                            } else {
+                                CAD_AMBER
+                            }),
+                        );
+                        ui.label(
+                            RichText::new(format_contact_caveat_summary(
+                                &cr.contact_model_caveats,
+                                cr.equilibrium_error_rel,
+                                cr.open_contact_pairs,
+                                cr.path_history_supported,
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
                         );
                     }
                     Err(e) => {
@@ -2509,16 +2594,39 @@ pub fn ui_assembly(
                         ui.colored_label(
                             CAD_BLUE,
                             format!(
-                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit.) | Fn={} | Ft={} | s_vM={}",
+                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit., {} offen) | Fn={} | Ft={} | s_vM={}",
                                 nr.body_count,
                                 nr.interface_count,
                                 nr.dof_count,
                                 nr.total_active_pairs,
                                 nr.total_sliding_pairs,
+                                nr.total_open_pairs,
                                 unit.format_force_n(nr.total_transmitted_normal_force_n),
                                 unit.format_force_n(nr.total_transmitted_tangential_force_n),
                                 unit.format_stress_mpa(nr.max_von_mises_mpa)
                             ),
+                        );
+                        ui.label(
+                            RichText::new(format_contact_history_badge(
+                                &nr.contact_history_model,
+                                nr.path_history_supported,
+                            ))
+                            .small()
+                            .color(if nr.path_history_supported {
+                                CAD_BLUE
+                            } else {
+                                CAD_AMBER
+                            }),
+                        );
+                        ui.label(
+                            RichText::new(format_contact_caveat_summary(
+                                &nr.contact_model_caveats,
+                                nr.equilibrium_error_rel,
+                                nr.total_open_pairs,
+                                nr.path_history_supported,
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
                         );
                     }
                     Err(e) => {
@@ -3297,5 +3405,53 @@ mod tests {
                 < 1e-6,
             "transform_local_mesh_to_world must preserve exact 1 um midpoint_f64 delta at 250 m"
         );
+    }
+
+    #[test]
+    fn contact_history_readout_explicitly_distinguishes_monotonic_vs_incremental() {
+        use hainbuch_core::fem_physics::{
+            ContactAssumptionCaveat, ASM_CONTACT_INCREMENTAL_SPD_SMALL_SLIDING,
+            ASM_CONTACT_REGULARIZED_MONOTONIC, CONTACT_HISTORY_MODEL_INCREMENTAL_RETURN_MAPPING,
+            CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED,
+        };
+
+        let mono_badge =
+            format_contact_history_badge(CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED, false);
+        assert!(mono_badge.contains("monotonic_single_shot_regularized"));
+        assert!(mono_badge.contains("path_history_supported=false"));
+        assert!(mono_badge.contains("KEINE Entlastungs-"));
+        assert!(mono_badge.contains("SPD-Tangente"));
+
+        let mono_summary = format_contact_caveat_summary(
+            &[ContactAssumptionCaveat {
+                id: ASM_CONTACT_REGULARIZED_MONOTONIC.into(),
+                summary: "monotonic".into(),
+            }],
+            1.2e-6,
+            3,
+            false,
+        );
+        assert!(mono_summary.contains(ASM_CONTACT_REGULARIZED_MONOTONIC));
+        assert!(mono_summary.contains("offen=3"));
+        assert!(mono_summary.contains("run_incremental_nbody_contact_on_snapshot"));
+        assert!(mono_summary.contains("nicht physisch pruefstandsvalidiert"));
+
+        let inc_badge =
+            format_contact_history_badge(CONTACT_HISTORY_MODEL_INCREMENTAL_RETURN_MAPPING, true);
+        assert!(inc_badge.contains("incremental_coulomb_return_mapping"));
+        assert!(inc_badge.contains("path_history_supported=true"));
+        assert!(inc_badge.contains("SPD-Tangente"));
+
+        let inc_summary = format_contact_caveat_summary(
+            &[ContactAssumptionCaveat {
+                id: ASM_CONTACT_INCREMENTAL_SPD_SMALL_SLIDING.into(),
+                summary: "incremental".into(),
+            }],
+            2.5e-7,
+            0,
+            true,
+        );
+        assert!(inc_summary.contains(ASM_CONTACT_INCREMENTAL_SPD_SMALL_SLIDING));
+        assert!(inc_summary.contains("u_ref vs. echter Reibschlupf u_p_fric"));
     }
 }

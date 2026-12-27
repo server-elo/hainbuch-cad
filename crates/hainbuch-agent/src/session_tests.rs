@@ -2814,3 +2814,345 @@ fn regression_mcp_strict_u32_validation_transactional_guards_and_sandbox_isolati
         "failed cad_design_table(activate) must preserve last valid 3D solid"
     );
 }
+
+#[test]
+fn mcp_step_ap242_export_fail_closed_vs_exploratory_and_lossless_d1_mmc_roundtrip() {
+    use hainbuch_core::drawing::{
+        export_document_step_ap242_with_fidelity, generate_drawing, DatumTag, DrawingDocument,
+        GdtCallout, GdtSymbol, StepAp242ExportFidelityPolicy,
+    };
+    use hainbuch_core::step_validation::{
+        audit_step_part21_graph, inspect_step_xcaf_pmi, parse_step_ap242_semantic_pmi,
+        HydratedStepDimension, HydratedStepGdtModifier, StepPmiDimensionKind,
+    };
+    use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    let tmp = PrivateTempDir::new("mcp_ap242_fidelity").expect("temp dir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    // 1. Build a real machined block with Ø6.350 mm Datum B bore + Datum A top plane
+    let mut src_doc = PartDocument::empty("McpPmiSource");
+    let mut sk_base = Sketch2D::new();
+    sk_base.add_constrained_rect(-40.0, -25.0, 80.0, 50.0);
+    let f_sk = src_doc.push_feature(
+        "Sketch_Base",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_base,
+        },
+    );
+    src_doc.push_feature(
+        "Extrude_Base",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: f_sk,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_bore = Sketch2D::new();
+    sk_bore.add_circle(-20.0, 0.0, 3.175, false);
+    let f_sk_bore = src_doc.push_feature(
+        "Sketch_BoreB",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_bore,
+        },
+    );
+    src_doc.push_feature(
+        "Cut_BoreB",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_bore,
+            depth_mm: 30.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let src_out = src_doc.rebuild(0.25);
+    assert!(!src_out.has_errors());
+    let src_solid = src_out.solid.as_ref().expect("solid");
+    let face_a = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.95)
+        .expect("Datum A");
+    let face_b = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && (2.0 * f.radius_mm - 6.350).abs() < 0.05)
+        .expect("Datum B bore");
+
+    src_doc.pmi_datums.extend([
+        DatumTag {
+            letter: "A".into(),
+            x_mm: 15.0,
+            y_mm: 15.0,
+            target_face_id: Some(face_a.id),
+            ..Default::default()
+        },
+        DatumTag {
+            letter: "B".into(),
+            x_mm: 35.0,
+            y_mm: 15.0,
+            target_face_id: Some(face_b.id),
+            ..Default::default()
+        },
+    ]);
+    src_doc.pmi_gdt.push(GdtCallout {
+        symbol: GdtSymbol::Position,
+        tolerance_mm: 0.254,
+        datum: "A".into(),
+        note: "Pos_MMC Ø0.254 (M) | A".into(),
+        target_face_id: Some(face_b.id),
+        ..Default::default()
+    });
+    src_doc.pmi_gdt_modifiers.push(HydratedStepGdtModifier {
+        gdt_index: 0,
+        step_entity_id: None,
+        modifier: hainbuch_kernel::PmiGdtModifier::MaximumMaterialRequirement,
+    });
+    src_doc.pmi_dimensions.push(HydratedStepDimension {
+        step_entity_id: 15130,
+        kind: StepPmiDimensionKind::Size,
+        name: "diameter".into(),
+        is_angular: false,
+        source_unit_name: "mm".into(),
+        nominal_si: Some(6.350),
+        lower_tol_si: Some(0.0),
+        upper_tol_si: Some(0.0762),
+        lower_limit_si: None,
+        upper_limit_si: None,
+        formatted_si: "Ø6.350 +0.0762/+0.0000 mm".into(),
+        target_face_id: Some(face_b.id),
+        tnp_face_key: src_out.tnp_registry.face_id_to_key.get(&face_b.id).cloned(),
+        target_face_signature: Some(hainbuch_core::FaceSignature::from(face_b)),
+        target_faces: Vec::new(),
+        secondary_faces: Vec::new(),
+    });
+    src_doc.sync_pmi_bindings(&src_out.mesh, &src_out.tnp_registry);
+
+    // Export a CLEAN AP242 STEP containing ONLY natively round-trippable Datums + D1 + (M)
+    let clean_src_step = ws.join("clean_d1_mmc.step");
+    let drw_cfg = DrawingDocument::for_part(&src_doc);
+    let drw = generate_drawing(
+        &src_doc,
+        src_solid,
+        &src_out.mesh,
+        &src_out.mass_props,
+        src_out.mass_grams,
+        &drw_cfg,
+    );
+    let src_rep = export_document_step_ap242_with_fidelity(
+        &src_doc,
+        src_solid,
+        &drw,
+        &clean_src_step,
+        Some(&src_out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect("clean D1 + (M) source export must succeed strictly");
+    assert!(src_rep.semantic_loss_report.is_lossless);
+    assert_eq!(src_rep.bound_dimension_count, 1);
+    assert_eq!(src_rep.bound_gdt_modifier_count, 1);
+
+    // 2. Agent/MCP imports the CLEAN AP242 STEP and exports strictly lossless by default!
+    let mut sess_clean =
+        AgentSession::new_empty("McpCleanImport").with_workspace_root(Some(ws.clone()));
+    let r_imp_clean = sess_clean.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "import_step", "path": "clean_d1_mmc.step" }),
+    );
+    assert!(
+        !r_imp_clean.is_error,
+        "import_step clean failed: {}",
+        r_imp_clean.payload
+    );
+    assert_eq!(
+        r_imp_clean.payload["pmi_hydration_report"]["is_release_grade_complete"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        r_imp_clean.payload["pmi_hydration_report"]["hydrated_gdt_modifiers"].as_u64(),
+        Some(1)
+    );
+    let clean_out_step = ws.join("mcp_clean_reexport.step");
+    let r_exp_clean = sess_clean.call_tool(
+        "cad_export",
+        &json!({ "format": "step_ap242", "output_path": "mcp_clean_reexport.step" }),
+    );
+    assert!(
+        !r_exp_clean.is_error,
+        "clean lossless MCP step_ap242 export failed: {}",
+        r_exp_clean.payload
+    );
+    assert_eq!(r_exp_clean.payload["is_lossless_pmi"].as_bool(), Some(true));
+    assert_eq!(
+        r_exp_clean.payload["bound_dimension_count"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        r_exp_clean.payload["bound_gdt_modifier_count"].as_u64(),
+        Some(1)
+    );
+    assert!(clean_out_step.exists());
+    let rt_xcaf = inspect_step_xcaf_pmi(&clean_out_step).expect("XCAF readback");
+    assert_eq!(rt_xcaf.dimensions.len(), 1);
+    assert!((rt_xcaf.dimensions[0].value - 6.350).abs() < 1e-4);
+    assert!((rt_xcaf.dimensions[0].upper_tol - 0.0762).abs() < 1e-4);
+    assert!(rt_xcaf
+        .geom_tolerances
+        .iter()
+        .any(|g| g.material_requirement == "M"));
+
+    // 3. Enrich STEP with non-exportable (P) ProjectedToleranceZone + T19 ProductWide general profile
+    let raw_clean = std::fs::read_to_string(&clean_src_step).expect("read clean STEP");
+    let parsed_clean = parse_step_ap242_semantic_pmi(&raw_clean);
+    let pos_eid = parsed_clean.geom_tolerances[0].entity_id;
+    let df_b = parsed_clean
+        .datums
+        .iter()
+        .find(|d| d.letter == "B")
+        .and_then(|d| d.datum_feature_entity_id)
+        .expect("Datum B");
+    let mut max_id = 0u64;
+    let mut pds_id = 0u64;
+    for stmt in raw_clean.split(';') {
+        let t = stmt.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            if let Some(eq) = rest.find('=') {
+                if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                    max_id = max_id.max(id);
+                    if rest[eq + 1..]
+                        .trim()
+                        .starts_with("PRODUCT_DEFINITION_SHAPE(")
+                        && pds_id == 0
+                    {
+                        pds_id = id;
+                    }
+                }
+            }
+        }
+    }
+    let b = max_id + 100;
+    let lossy_extra = format!(
+        "#{0} = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+         #{1} = TOLERANCE_ZONE_FORM('cylindrical or circular');\n\
+         #{2} = TOLERANCE_ZONE('',$,#{pds_id},.F.,(#{pos_eid}),#{1});\n\
+         #{3} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(10.795),#{0});\n\
+         #{4} = PROJECTED_ZONE_DEFINITION(#{2},(),#{df_b},#{3});\n\
+         #{5} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.524),#{0});\n\
+         #{6} = SURFACE_PROFILE_TOLERANCE('GeneralProfile.T19','',#{5},#{pds_id});\n",
+        b,
+        b + 1,
+        b + 2,
+        b + 3,
+        b + 4,
+        b + 5,
+        b + 6,
+    );
+    let endsec = raw_clean.rfind("ENDSEC;").expect("DATA ENDSEC");
+    let mut lossy_step = String::with_capacity(raw_clean.len() + lossy_extra.len() + 8);
+    lossy_step.push_str(&raw_clean[..endsec]);
+    lossy_step.push_str(&lossy_extra);
+    lossy_step.push_str(&raw_clean[endsec..]);
+    let lossy_src_path = ws.join("lossy_p_t19.step");
+    std::fs::write(&lossy_src_path, &lossy_step).expect("write lossy STEP");
+
+    let mut sess_lossy =
+        AgentSession::new_empty("McpLossyImport").with_workspace_root(Some(ws.clone()));
+    let r_imp_lossy = sess_lossy.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "import_step", "path": "lossy_p_t19.step" }),
+    );
+    assert!(
+        !r_imp_lossy.is_error,
+        "import lossy failed: {}",
+        r_imp_lossy.payload
+    );
+    assert_eq!(
+        r_imp_lossy.payload["pmi_hydration_report"]["is_release_grade_complete"].as_bool(),
+        Some(false)
+    );
+
+    // Default `cad_export` step_ap242 MUST FAIL CLOSED BEFORE creating any file!
+    let strict_refused = ws.join("mcp_strict_refused.step");
+    let r_strict = sess_lossy.call_tool(
+        "cad_export",
+        &json!({ "format": "step_ap242", "output_path": "mcp_strict_refused.step" }),
+    );
+    assert!(
+        r_strict.is_error,
+        "Default MCP step_ap242 MUST fail closed on (P) + T19: {}",
+        r_strict.payload
+    );
+    assert!(
+        !strict_refused.exists(),
+        "Refused strict export MUST NOT create the STEP file on disk"
+    );
+    assert!(
+        !strict_refused.with_extension("pmi.json").exists(),
+        "Refused strict export MUST NOT create the .pmi.json sidecar on disk"
+    );
+    assert_eq!(
+        r_strict.payload["details"]["is_lossless_pmi"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        r_strict.payload["details"]["file_written"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        r_strict.payload["details"]["semantic_loss_report"]
+            ["degraded_or_unsupported_modifier_count"]
+            .as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        r_strict.payload["details"]["semantic_loss_report"]["omitted_product_wide_callout_count"]
+            .as_u64(),
+        Some(1)
+    );
+
+    // Explicit `allow_lossy_pmi_export: true` writes STEP (with native D1 + (M)!) AND returns
+    // quantified `semantic_loss_report` with `is_lossless_pmi: false`!
+    let expl_step = ws.join("mcp_exploratory.step");
+    let r_expl = sess_lossy.call_tool(
+        "cad_export",
+        &json!({
+            "format": "step_ap242",
+            "output_path": "mcp_exploratory.step",
+            "allow_lossy_pmi_export": true
+        }),
+    );
+    assert!(
+        !r_expl.is_error,
+        "Explicit allow_lossy_pmi_export=true failed: {}",
+        r_expl.payload
+    );
+    assert!(expl_step.exists() && expl_step.with_extension("pmi.json").exists());
+    assert_eq!(r_expl.payload["is_lossless_pmi"].as_bool(), Some(false));
+    assert_eq!(r_expl.payload["bound_dimension_count"].as_u64(), Some(1));
+    assert_eq!(r_expl.payload["bound_gdt_modifier_count"].as_u64(), Some(1));
+    assert_eq!(
+        r_expl.payload["semantic_loss_report"]["omitted_product_wide_callout_count"].as_u64(),
+        Some(1)
+    );
+    let expl_txt = std::fs::read_to_string(&expl_step).expect("read exploratory STEP");
+    let expl_graph = audit_step_part21_graph(&expl_txt);
+    assert!(expl_graph.dangling_refs.is_empty() && expl_graph.issues.is_empty());
+    let expl_pmi = parse_step_ap242_semantic_pmi(&expl_txt);
+    assert_eq!(expl_pmi.dimensions.len(), 1);
+    assert!((expl_pmi.dimensions[0].nominal_mm.unwrap() - 6.350).abs() < 1e-4);
+    assert!(expl_pmi.geom_tolerances[0]
+        .modifiers
+        .iter()
+        .any(|m| m == "MAXIMUM_MATERIAL_REQUIREMENT"));
+}

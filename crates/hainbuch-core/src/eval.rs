@@ -2,8 +2,8 @@
 
 use crate::dag::DependencyGraph;
 use crate::document::{
-    apply_feature_field, import_cad_file_classified, BooleanOp, FeatureKind, FeatureNode,
-    PartDocument,
+    apply_feature_field, import_cad_file_classified_with_supplemental, BooleanOp, FeatureKind,
+    FeatureNode, PartDocument,
 };
 pub(crate) use crate::eval_profiles::extend_sweep_cutter_spine;
 use crate::eval_profiles::{extrude_profiles_nested, profile_to_polygon_2d};
@@ -3906,15 +3906,25 @@ impl EvalState {
                     ));
                 }
             }
-            FeatureKind::ImportedStep { path } => match import_cad_file_classified(path) {
-                Ok((imported, cls_opt)) => {
-                    let is_step = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                        e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp")
-                    });
-                    let mut gvp_opt = None;
-                    if is_step {
-                        if let Some(ref cls) = cls_opt {
-                            match cls.mixed_geometry_classification {
+            FeatureKind::ImportedStep { path } => {
+                match import_cad_file_classified_with_supplemental(path) {
+                    Ok((imported, cls_opt, supp_shape_opt)) => {
+                        let is_step = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp")
+                        });
+                        let mut gvp_opt = None;
+                        let mut source_sha256: Option<String> = None;
+                        let (supp_preview_tris, supp_brep_ascii) = match supp_shape_opt.as_ref() {
+                            Some(supp) => {
+                                let tris = supp.tessellate(0.5, 0.35).indices.len() / 3;
+                                let brep = supp.brep_ascii().ok();
+                                (tris, brep)
+                            }
+                            None => (0, None),
+                        };
+                        if is_step {
+                            if let Some(ref cls) = cls_opt {
+                                match cls.mixed_geometry_classification {
                                 hainbuch_kernel::StepMixedGeometryClassification::SolidWithSupplementalSurfaces => {
                                     let names = if cls.supplemental_entity_names.is_empty() {
                                         String::new()
@@ -3925,10 +3935,11 @@ impl EvalState {
                                         feat.id,
                                         DiagCode::Kernel,
                                         format!(
-                                            "STEP-Import: {} ergaenzende Konstruktions-/Hilfs-Shell(s) ({} Flaeche(n), {:.2} mm²){names} vom Haupt-Volumenkoerper getrennt",
+                                            "STEP-Import: {} ergaenzende Konstruktions-/Hilfs-Shell(s) ({} Flaeche(n), {:.2} mm²){names} vom Haupt-Volumenkoerper getrennt (im Hauptkoerper nicht enthalten; B-Rep-Provenienz separat gesichert, {} Vorschau-Dreiecke)",
                                             cls.supplemental_shell_count,
                                             cls.supplemental_face_count,
-                                            cls.supplemental_area_mm2
+                                            cls.supplemental_area_mm2,
+                                            supp_preview_tris
                                         ),
                                     ));
                                 }
@@ -3937,7 +3948,7 @@ impl EvalState {
                                         feat.id,
                                         DiagCode::Kernel,
                                         format!(
-                                            "STEP-Import WARNUNG (unklare/nicht unterstuetzte Mischgeometrie): {} zusaetzliche Shell(s) ({} Flaeche(n), {:.2} mm²) ausserhalb des Volumenkoerpers erkannt: {}",
+                                            "STEP-Import WARNUNG (unklare/nicht unterstuetzte Mischgeometrie): {} zusaetzliche Shell(s) ({} Flaeche(n), {:.2} mm²) ausserhalb des Volumenkoerpers erkannt (separat in Provenienz gesichert): {}",
                                             cls.supplemental_shell_count,
                                             cls.supplemental_face_count,
                                             cls.supplemental_area_mm2,
@@ -3960,16 +3971,17 @@ impl EvalState {
                                 hainbuch_kernel::StepMixedGeometryClassification::CleanSingleSolid
                                 | hainbuch_kernel::StepMixedGeometryClassification::CleanMultiSolid => {}
                             }
-                        }
-                        if let Ok(step_txt) = std::fs::read_to_string(path) {
-                            let mp = imported.mass_properties();
-                            let char_len = (mp.bbox_max[0] - mp.bbox_min[0])
-                                .abs()
-                                .max((mp.bbox_max[1] - mp.bbox_min[1]).abs())
-                                .max((mp.bbox_max[2] - mp.bbox_min[2]).abs())
-                                .max(1.0);
-                            let gvp =
-                                crate::step_validation::verify_step_validation_properties_classified(
+                            }
+                            if let Ok(step_bytes) = std::fs::read(path) {
+                                source_sha256 = Some(crate::drawing::sha256_hex(&step_bytes));
+                                if let Ok(step_txt) = String::from_utf8(step_bytes) {
+                                    let mp = imported.mass_properties();
+                                    let char_len = (mp.bbox_max[0] - mp.bbox_min[0])
+                                        .abs()
+                                        .max((mp.bbox_max[1] - mp.bbox_min[1]).abs())
+                                        .max((mp.bbox_max[2] - mp.bbox_min[2]).abs())
+                                        .max(1.0);
+                                    let gvp = crate::step_validation::verify_step_validation_properties_classified(
                                     &step_txt,
                                     mp.volume_mm3,
                                     mp.surface_area_mm2,
@@ -3979,34 +3991,41 @@ impl EvalState {
                                     crate::step_validation::CAXIF_DEFAULT_REL_TOL,
                                     cls_opt.as_ref(),
                                 );
-                            if gvp.status
-                                == crate::step_validation::StepValidationStatus::Discrepancy
-                            {
-                                self.diagnostics.push(FeatureDiagnostic::warning(
-                                    feat.id,
-                                    DiagCode::Kernel,
-                                    gvp.summary_de.clone(),
-                                ));
+                                    if gvp.status
+                                        == crate::step_validation::StepValidationStatus::Discrepancy
+                                    {
+                                        self.diagnostics.push(FeatureDiagnostic::warning(
+                                            feat.id,
+                                            DiagCode::Kernel,
+                                            gvp.summary_de.clone(),
+                                        ));
+                                    }
+                                    gvp_opt = Some(gvp);
+                                }
                             }
-                            gvp_opt = Some(gvp);
                         }
+                        if let Some(cls) = cls_opt {
+                            let supp_omitted = cls.supplemental_geometry_omitted_from_primary_solid;
+                            self.step_import_reports.insert(
+                                feat.id,
+                                crate::step_validation::StepImportEvaluationReport {
+                                    path: path.display().to_string(),
+                                    source_sha256,
+                                    classification: cls,
+                                    gvp: gvp_opt,
+                                    supplemental_geometry_omitted_from_primary_solid: supp_omitted,
+                                    supplemental_preview_triangle_count: supp_preview_tris,
+                                    supplemental_brep_ascii: supp_brep_ascii,
+                                },
+                            );
+                        }
+                        self.apply_boolean_or_restore(feat.id, imported, false);
                     }
-                    if let Some(cls) = cls_opt {
-                        self.step_import_reports.insert(
-                            feat.id,
-                            crate::step_validation::StepImportEvaluationReport {
-                                path: path.display().to_string(),
-                                classification: cls,
-                                gvp: gvp_opt,
-                            },
-                        );
-                    }
-                    self.apply_boolean_or_restore(feat.id, imported, false);
+                    Err(e) => self
+                        .diagnostics
+                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
                 }
-                Err(e) => self
-                    .diagnostics
-                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
-            },
+            }
             FeatureKind::SketchOnFace {
                 face_id,
                 face_signature,

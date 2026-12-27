@@ -891,6 +891,10 @@ fn multiphysics_v3_negative_gates_fail_closed_across_solve_attach_and_release() 
         max_coulomb_violation_n: 0.0,
         max_tension_contact_force_n: 0.0,
         strain_energy_mj: 0.5,
+        contact_history_model:
+            hainbuch_core::fem_physics::CONTACT_HISTORY_MODEL_MONOTONIC_REGULARIZED.to_string(),
+        path_history_supported: false,
+        contact_model_caveats: Vec::new(),
         integrity: None,
     };
     let contact_wrapped = wrap_exploratory_multiphysics_result(

@@ -3417,6 +3417,13 @@ pub fn compute_multibody_contact_result_payload_sha256(
         "contact.max_tension_contact_force_n",
     )?;
     push_f64_canonical(&mut buf, res.strain_energy_mj, "contact.strain_energy_mj")?;
+    push_len_prefixed_bytes(&mut buf, res.contact_history_model.as_bytes());
+    buf.push(u8::from(res.path_history_supported));
+    buf.extend_from_slice(&(res.contact_model_caveats.len() as u64).to_le_bytes());
+    for caveat in &res.contact_model_caveats {
+        push_len_prefixed_bytes(&mut buf, caveat.id.as_bytes());
+        push_len_prefixed_bytes(&mut buf, caveat.summary.as_bytes());
+    }
     Ok(crate::drawing::sha256_hex(&buf))
 }
 
@@ -3472,6 +3479,13 @@ pub fn compute_nbody_contact_result_payload_sha256(
         buf.extend_from_slice(&(iface.sliding_pairs as u64).to_le_bytes());
         push_f64_canonical(&mut buf, iface.normal_force_n, "ncontact.iface.fn")?;
         push_f64_canonical(&mut buf, iface.tangential_force_n, "ncontact.iface.ft")?;
+    }
+    push_len_prefixed_bytes(&mut buf, res.contact_history_model.as_bytes());
+    buf.push(u8::from(res.path_history_supported));
+    buf.extend_from_slice(&(res.contact_model_caveats.len() as u64).to_le_bytes());
+    for caveat in &res.contact_model_caveats {
+        push_len_prefixed_bytes(&mut buf, caveat.id.as_bytes());
+        push_len_prefixed_bytes(&mut buf, caveat.summary.as_bytes());
     }
     Ok(crate::drawing::sha256_hex(&buf))
 }
@@ -17721,10 +17735,121 @@ fn run_elastoplastic_analysis_internal_bound(
     Ok(res)
 }
 
-/// Authoritative snapshot-bound 2-body contact FEM entry point binding BOTH participating CAD
-/// `BrepSolid`s, their `f64` world poses/transforms, per-body `MeshProvenanceTrust`, materials,
-/// contact interface parameters (`friction_mu`, `bolt_pretension_n`, `contact_tolerance_mm`,
-/// `penalty_scale`), discrete multi-body volume meshes & contact BCs, and solved outputs.
+/// Single external load step for snapshot-bound incremental N-body contact FEM
+/// ([`run_incremental_nbody_contact_on_snapshot`]).
+///
+/// Applies resultant force `force_n` (`[Fx, Fy, Fz]` in N) distributed across the loaded body's
+/// selected boundary nodes plus optional axial `bolt_pretension_n` (N, `>= 0`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotContactLoadStep {
+    pub label: String,
+    pub force_n: [f64; 3],
+    #[serde(default)]
+    pub bolt_pretension_n: f64,
+}
+
+type SnapshotNBodyContactSetup = (
+    Vec<crate::fem_physics::ContactBodyMesh>,
+    Vec<usize>,
+    Vec<usize>,
+    f64,
+);
+
+fn build_nbody_contact_meshes_and_bcs_from_snapshot(
+    snapshot: &MultiBodyContactSnapshot,
+    config: &MultiBodyContactFemConfig,
+    ctx: &crate::job::JobContext,
+) -> Result<SnapshotNBodyContactSetup, String> {
+    let mut bodies = Vec::with_capacity(snapshot.body_count());
+    let mut fixed_nodes = Vec::new();
+    let mut load_nodes = Vec::new();
+    let mut max_clmax = 0.0_f64;
+
+    for (idx, entry) in snapshot.bodies.iter().enumerate() {
+        if let Some(ref prov) = entry.tessellation_provenance {
+            prov.verify_against(&entry.solid, &entry.mesh)?;
+        }
+        let (mut nodes, tets, clmax) = build_conformal_tet4_for_multiphysics_ctx(
+            &entry.solid,
+            &entry.mass_props,
+            config.base.grid_resolution,
+            ctx,
+        )?;
+        max_clmax = max_clmax.max(clmax);
+        let apply_tf = !is_identity_transform_4x4(&entry.summary.world_transform_4x4);
+        if idx == config.fixed_body_index && !config.base.fixed_face_ids.is_empty() {
+            fixed_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &config.base.fixed_face_ids,
+                config.base.fixed_side,
+                clmax,
+            );
+        }
+        if idx == config.loaded_body_index && !config.base.load_face_ids.is_empty() {
+            load_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &config.base.load_face_ids,
+                config.base.load_side,
+                clmax,
+            );
+        }
+        if apply_tf {
+            for p in &mut nodes {
+                *p = apply_transform_4x4_to_point(*p, &entry.summary.world_transform_4x4);
+            }
+        }
+        if idx == config.fixed_body_index && config.base.fixed_face_ids.is_empty() {
+            fixed_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &[],
+                config.base.fixed_side,
+                clmax,
+            );
+        }
+        if idx == config.loaded_body_index && config.base.load_face_ids.is_empty() {
+            load_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &entry.mesh,
+                &[],
+                config.base.load_side,
+                clmax,
+            );
+        }
+        let mat = entry.summary.material;
+        bodies.push(crate::fem_physics::ContactBodyMesh {
+            name: entry.summary.name.clone(),
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: mat.youngs_modulus_mpa(),
+            poissons_ratio: mat.poissons_ratio(),
+            yield_strength_mpa: mat.yield_strength_mpa(),
+        });
+    }
+    if config.fixed_body_index == config.loaded_body_index {
+        let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
+        load_nodes.retain(|nid| !fixed_set.contains(nid));
+    }
+    if fixed_nodes.is_empty() || load_nodes.is_empty() {
+        return Err("N-body contact fixed or load boundary has no mesh nodes".into());
+    }
+    Ok((bodies, fixed_nodes, load_nodes, max_clmax))
+}
+
+/// Authoritative snapshot-bound **monotonic single-shot** 2-body contact FEM entry point binding
+/// BOTH participating CAD `BrepSolid`s, their `f64` world poses/transforms, per-body
+/// `MeshProvenanceTrust`, materials, contact interface parameters (`friction_mu`,
+/// `bolt_pretension_n`, `contact_tolerance_mm`, `penalty_scale`), discrete multi-body volume
+/// meshes & contact BCs, and solved outputs.
+///
+/// **History-Model Contract:** Always executes a single-shot regularized monotonic solve
+/// (`contact_history_model == "monotonic_single_shot_regularized"`,
+/// `path_history_supported == false`). It does NOT represent path-dependent unloading hysteresis,
+/// gap-open/recontact, or reverse shear; use [`run_incremental_nbody_contact_on_snapshot`] or
+/// [`crate::fem_physics::solve_multibody_contact_fem_incremental`] with an explicit load-step
+/// sequence when contact path history is required.
 pub fn run_multibody_contact_on_snapshot(
     snapshot: &MultiBodyContactSnapshot,
     config: &MultiBodyContactFemConfig,
@@ -17921,9 +18046,17 @@ pub fn run_multibody_contact_on_snapshot(
     Ok(res)
 }
 
-/// Authoritative snapshot-bound N-body assembly contact FEM entry point binding ALL `N >= 2`
-/// participating CAD `BrepSolid`s, world poses/transforms, per-body `MeshProvenanceTrust`,
-/// materials, contact mode/friction/preload, discrete volume meshes & BCs, and solved outputs.
+/// Authoritative snapshot-bound **monotonic single-shot** N-body assembly contact FEM entry point
+/// binding ALL `N >= 2` participating CAD `BrepSolid`s, world poses/transforms, per-body
+/// `MeshProvenanceTrust`, materials, contact mode/friction/preload, discrete volume meshes & BCs,
+/// and solved outputs.
+///
+/// **History-Model Contract:** Always executes a single-shot regularized monotonic solve
+/// (`contact_history_model == "monotonic_single_shot_regularized"`,
+/// `path_history_supported == false`). Neither Desktop UI nor MCP JSON should interpret this
+/// single-shot solve as path-dependent contact history; for unloading hysteresis, open-gap
+/// recontact, or reverse shear, supply an explicit sequence of [`SnapshotContactLoadStep`] steps
+/// to [`run_incremental_nbody_contact_on_snapshot`].
 pub fn run_nbody_contact_on_snapshot(
     snapshot: &MultiBodyContactSnapshot,
     config: &MultiBodyContactFemConfig,
@@ -17938,81 +18071,8 @@ pub fn run_nbody_contact_on_snapshot(
         return Err("N-body contact force_n magnitude must be finite and <= 1e12 N".into());
     }
 
-    let mut bodies = Vec::with_capacity(snapshot.body_count());
-    let mut fixed_nodes = Vec::new();
-    let mut load_nodes = Vec::new();
-    let mut max_clmax = 0.0_f64;
-
-    for (idx, entry) in snapshot.bodies.iter().enumerate() {
-        if let Some(ref prov) = entry.tessellation_provenance {
-            prov.verify_against(&entry.solid, &entry.mesh)?;
-        }
-        let (mut nodes, tets, clmax) = build_conformal_tet4_for_multiphysics_ctx(
-            &entry.solid,
-            &entry.mass_props,
-            config.base.grid_resolution,
-            ctx,
-        )?;
-        max_clmax = max_clmax.max(clmax);
-        let apply_tf = !is_identity_transform_4x4(&entry.summary.world_transform_4x4);
-        if idx == config.fixed_body_index && !config.base.fixed_face_ids.is_empty() {
-            fixed_nodes = select_multiphysics_bc_nodes(
-                &nodes,
-                &entry.mesh,
-                &config.base.fixed_face_ids,
-                config.base.fixed_side,
-                clmax,
-            );
-        }
-        if idx == config.loaded_body_index && !config.base.load_face_ids.is_empty() {
-            load_nodes = select_multiphysics_bc_nodes(
-                &nodes,
-                &entry.mesh,
-                &config.base.load_face_ids,
-                config.base.load_side,
-                clmax,
-            );
-        }
-        if apply_tf {
-            for p in &mut nodes {
-                *p = apply_transform_4x4_to_point(*p, &entry.summary.world_transform_4x4);
-            }
-        }
-        if idx == config.fixed_body_index && config.base.fixed_face_ids.is_empty() {
-            fixed_nodes = select_multiphysics_bc_nodes(
-                &nodes,
-                &entry.mesh,
-                &[],
-                config.base.fixed_side,
-                clmax,
-            );
-        }
-        if idx == config.loaded_body_index && config.base.load_face_ids.is_empty() {
-            load_nodes = select_multiphysics_bc_nodes(
-                &nodes,
-                &entry.mesh,
-                &[],
-                config.base.load_side,
-                clmax,
-            );
-        }
-        let mat = entry.summary.material;
-        bodies.push(crate::fem_physics::ContactBodyMesh {
-            name: entry.summary.name.clone(),
-            nodes_mm: nodes,
-            tets,
-            youngs_modulus_mpa: mat.youngs_modulus_mpa(),
-            poissons_ratio: mat.poissons_ratio(),
-            yield_strength_mpa: mat.yield_strength_mpa(),
-        });
-    }
-    if config.fixed_body_index == config.loaded_body_index {
-        let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
-        load_nodes.retain(|nid| !fixed_set.contains(nid));
-    }
-    if fixed_nodes.is_empty() || load_nodes.is_empty() {
-        return Err("N-body contact fixed or load boundary has no mesh nodes".into());
-    }
+    let (bodies, fixed_nodes, load_nodes, max_clmax) =
+        build_nbody_contact_meshes_and_bcs_from_snapshot(snapshot, config, ctx)?;
     let inv_n = 1.0 / (load_nodes.len() as f64);
     let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
         .into_iter()
@@ -18100,6 +18160,97 @@ pub fn run_nbody_contact_on_snapshot(
     )?;
     res.integrity = Some(Box::new(cert));
     Ok(res)
+}
+
+/// Snapshot-bound **path-dependent incremental** N-body assembly contact FEM entry point using
+/// exact Coulomb return-mapping with cleanly separated `tangential_stick_origin_mm` (`u_ref`) and
+/// true frictional plastic slip `plastic_slip_vec_mm` (`u_p_fric`).
+///
+/// Requires an explicit multi-step load sequence (`load_steps`) because contact path history
+/// (loading, unloading hysteresis, gap-open/recontact, reverse shear) cannot be inferred from a
+/// single static force vector. Every returned step result carries
+/// `contact_history_model == "incremental_coulomb_return_mapping"`,
+/// `path_history_supported == true`, and explicit SPD-tangent / small-sliding caveats.
+///
+/// Note: If an intermediate load step lifts off into an open gap, ensure the loaded body has
+/// kinematic support (e.g., via an elastic guide/flexure in the assembly geometry) so it remains
+/// statically nonsingular in open contact; floating unconstrained rigid bodies fail Pillar 2
+/// static equilibrium (`equilibrium_error_rel > 1e-2`).
+pub fn run_incremental_nbody_contact_on_snapshot(
+    snapshot: &MultiBodyContactSnapshot,
+    config: &MultiBodyContactFemConfig,
+    load_steps: &[SnapshotContactLoadStep],
+    ctx: &crate::job::JobContext,
+) -> Result<crate::fem_physics::IncrementalNBodyContactResult, String> {
+    ctx.check().map_err(|e| e.to_string())?;
+    if load_steps.is_empty() {
+        return Err(
+            "run_incremental_nbody_contact_on_snapshot requires at least one SnapshotContactLoadStep"
+                .into(),
+        );
+    }
+    let _physics_cfg_sha = compute_contact_physics_config_fingerprint_v3(config, snapshot)?;
+    for (si, step) in load_steps.iter().enumerate() {
+        if !step.force_n.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "Incremental contact step {si} ('{}') has non-finite force_n",
+                step.label
+            ));
+        }
+        let mag = step.force_n[0]
+            .hypot(step.force_n[1])
+            .hypot(step.force_n[2]);
+        if !mag.is_finite() || mag > 1e12 {
+            return Err(format!(
+                "Incremental contact step {si} ('{}') force_n magnitude must be <= 1e12 N",
+                step.label
+            ));
+        }
+        if !step.bolt_pretension_n.is_finite() || step.bolt_pretension_n < 0.0 {
+            return Err(format!(
+                "Incremental contact step {si} ('{}') has invalid bolt_pretension_n={}",
+                step.label, step.bolt_pretension_n
+            ));
+        }
+    }
+    let (bodies, fixed_nodes, load_nodes, _max_clmax) =
+        build_nbody_contact_meshes_and_bcs_from_snapshot(snapshot, config, ctx)?;
+    let inv_n = 1.0 / (load_nodes.len() as f64);
+    let steps: Vec<crate::fem_physics::ContactLoadStep> = load_steps
+        .iter()
+        .map(|s| crate::fem_physics::ContactLoadStep {
+            label: s.label.clone(),
+            nodal_forces_n: load_nodes
+                .iter()
+                .map(|&nid| {
+                    (
+                        nid,
+                        [
+                            s.force_n[0] * inv_n,
+                            s.force_n[1] * inv_n,
+                            s.force_n[2] * inv_n,
+                        ],
+                    )
+                })
+                .collect(),
+            bolt_pretension_n: s.bolt_pretension_n,
+        })
+        .collect();
+    crate::fem_physics::solve_nbody_contact_fem_incremental(
+        &crate::fem_physics::NBodyContactInput {
+            bodies,
+            contact_mode: config.contact_mode,
+            contact_tolerance_mm: config.contact_tolerance_mm,
+            fixed_body_index: config.fixed_body_index,
+            fixed_nodes,
+            fixed_dofs: vec![],
+            loaded_body_index: config.loaded_body_index,
+            nodal_forces_n: vec![],
+            bolt_pretension_n: config.bolt_pretension_n,
+        },
+        &steps,
+        config.penalty_scale,
+    )
 }
 
 /// Runs live 3D multi-body assembly contact FEM (`Bonded`, `FrictionlessCompressionOnly`, or

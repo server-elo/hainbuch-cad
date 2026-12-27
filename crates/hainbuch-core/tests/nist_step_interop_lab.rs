@@ -12,20 +12,22 @@
 //! Project (17 U.S.C. § 105 public domain; use does not imply NIST recommendation or endorsement).
 
 use hainbuch_core::drawing::{
-    export_step_ap242_with_pmi_verified, generate_drawing, sha256_hex, DatumTag, DrawingDocument,
-    GdtCallout, GdtSymbol, StepPmiBindingSource,
+    export_document_step_ap242_with_fidelity, export_step_ap242_with_pmi_verified,
+    generate_drawing, sha256_hex, DatumTag, DrawingDocument, GdtCallout, GdtSymbol,
+    StepAp242ExportFidelityPolicy, StepPmiBindingSource,
 };
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::step_validation::{
     audit_step_part21_graph, inject_step_validation_properties, inspect_step_xcaf_pmi,
     parse_step_ap242_semantic_pmi, verify_step_validation_properties,
-    verify_step_validation_properties_classified, StepGvpGeometryScope, StepPmiDimensionKind,
-    StepPmiFaceSurfaceKind, StepPmiGeomTolKind, StepPmiUnsupportedKind, StepValidationStatus,
-    CAXIF_DEFAULT_REL_TOL,
+    verify_step_validation_properties_classified, HydratedStepDimension, HydratedStepGdtModifier,
+    StepGvpGeometryScope, StepPmiDimensionKind, StepPmiFaceSurfaceKind, StepPmiGeomTolKind,
+    StepPmiUnsupportedKind, StepValidationStatus, CAXIF_DEFAULT_REL_TOL,
 };
 use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
 use hainbuch_kernel::{
-    AssemblyStepPart, BrepSolid, StepImportClassification, StepMixedGeometryClassification,
+    AssemblyStepPart, BrepSolid, PmiGdtModifier, StepImportClassification,
+    StepMixedGeometryClassification,
 };
 use hainbuch_sketch::Sketch2D;
 use std::path::{Path, PathBuf};
@@ -47,34 +49,71 @@ const NIST_FTC07_REF_COG_IN: [f64; 3] = [0.0302177316, -2.5415861506, 0.00138317
 const NIST_FTC07_REF_BBOX_MIN_IN: [f64; 3] = [-6.1339745962, -4.85, -4.3839745962];
 const NIST_FTC07_REF_BBOX_MAX_IN: [f64; 3] = [6.1339745962, 0.5, 4.3839745962];
 
-fn locate_nist_ftc07_files() -> Option<(PathBuf, PathBuf)> {
+fn env_require_nist_enabled() -> bool {
+    std::env::var("HAINBUCH_REQUIRE_NIST")
+        .ok()
+        .is_some_and(|v| {
+            let low = v.trim().to_ascii_lowercase();
+            matches!(low.as_str(), "1" | "true" | "yes" | "on")
+        })
+}
+
+fn resolve_nist_ftc07_files(
+    require_nist: bool,
+    override_dir: Option<&Path>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_dir) = std::env::var("HAINBUCH_NIST_FTC07_DIR") {
-        if !env_dir.trim().is_empty() {
-            candidates.push(PathBuf::from(env_dir));
+    if let Some(dir) = override_dir {
+        if !dir.as_os_str().is_empty() {
+            candidates.push(dir.to_path_buf());
         }
     }
-    candidates.push(PathBuf::from(
-        "/Users/lorenc/.gemini/antigravity/brain/5125d339-525a-463b-8e6b-681af048aa98/scratch/nist/NIST-PMI-STEP-Files",
-    ));
-    candidates.push(PathBuf::from(
-        "/Users/lorenc/.gemini/antigravity/brain/74ec69c9-12e7-4854-bd08-42d87f5310b8/scratch/nist/NIST-PMI-STEP-Files",
-    ));
+    if candidates.is_empty() {
+        candidates.push(PathBuf::from(
+            "/Users/lorenc/.gemini/antigravity/brain/d9ff71df-4296-4959-a4cf-c9f922e5d5f6/scratch/nist/NIST-PMI-STEP-Files",
+        ));
+        candidates.push(PathBuf::from(
+            "/Users/lorenc/.gemini/antigravity/brain/5125d339-525a-463b-8e6b-681af048aa98/scratch/nist/NIST-PMI-STEP-Files",
+        ));
+        candidates.push(PathBuf::from(
+            "/Users/lorenc/.gemini/antigravity/brain/74ec69c9-12e7-4854-bd08-42d87f5310b8/scratch/nist/NIST-PMI-STEP-Files",
+        ));
+    }
 
-    for base in candidates {
+    for base in &candidates {
         let ap203 = base
             .join("AP203 geometry only")
             .join("nist_ftc_07_asme1_rd.stp");
         let ap242 = base.join("nist_ftc_07_asme1_ap242-e2.stp");
         if ap203.is_file() && ap242.is_file() {
-            return Some((ap203, ap242));
+            return Ok(Some((ap203, ap242)));
         }
         let flat_ap203 = base.join("nist_ftc_07_asme1_rd.stp");
         if flat_ap203.is_file() && ap242.is_file() {
-            return Some((flat_ap203, ap242));
+            return Ok(Some((flat_ap203, ap242)));
         }
     }
-    None
+
+    if require_nist {
+        let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+        return Err(format!(
+            "HAINBUCH_REQUIRE_NIST=1 is set, but the official SHA-256-pinned NIST FTC-07 files \
+             ('nist_ftc_07_asme1_rd.stp' & 'nist_ftc_07_asme1_ap242-e2.stp') were NOT found! \
+             Set HAINBUCH_NIST_FTC07_DIR to the directory containing the official NIST FTC-07 \
+             STEP files. Searched: {:?}",
+            searched
+        ));
+    }
+    Ok(None)
+}
+
+fn locate_nist_ftc07_files_checked() -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let override_dir = std::env::var("HAINBUCH_NIST_FTC07_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    resolve_nist_ftc07_files(env_require_nist_enabled(), override_dir.as_deref())
 }
 
 fn import_via_desktop_pipeline(step_path: &Path) -> (PartDocument, hainbuch_core::RebuildOutput) {
@@ -155,10 +194,33 @@ fn assert_pmi_roundtrip_preserved(reloaded: &PartDocument, original: &PartDocume
             b.target_face_signature.as_ref(),
         );
     }
+    assert_eq!(reloaded.pmi_gdt_modifiers, original.pmi_gdt_modifiers);
     assert_eq!(
         reloaded.pmi_unsupported_or_complex,
         original.pmi_unsupported_or_complex
     );
+    assert_eq!(
+        reloaded.step_import_provenance.len(),
+        original.step_import_provenance.len()
+    );
+    for (a, b) in reloaded
+        .step_import_provenance
+        .iter()
+        .zip(&original.step_import_provenance)
+    {
+        assert_eq!(a.source_path, b.source_path);
+        assert_eq!(a.source_sha256, b.source_sha256);
+        assert_eq!(
+            a.supplemental_geometry_omitted_from_primary_solid,
+            b.supplemental_geometry_omitted_from_primary_solid
+        );
+        assert_eq!(a.supplemental_shell_count, b.supplemental_shell_count);
+        assert_eq!(a.supplemental_entity_names, b.supplemental_entity_names);
+        assert_eq!(
+            a.supplemental_brep_ascii.is_some(),
+            b.supplemental_brep_ascii.is_some()
+        );
+    }
     assert_eq!(
         reloaded.pmi_hydration_report.as_ref().map(|r| (
             r.hydrated_datums,
@@ -178,14 +240,46 @@ fn assert_pmi_roundtrip_preserved(reloaded: &PartDocument, original: &PartDocume
 }
 
 #[test]
+fn require_nist_env_gate_fails_closed_when_official_files_missing() {
+    let empty_dir = std::env::temp_dir().join(format!(
+        "hainbuch_require_nist_empty_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).expect("create empty dir");
+
+    let strict_res = resolve_nist_ftc07_files(true, Some(&empty_dir));
+    assert!(
+        strict_res.is_err(),
+        "HAINBUCH_REQUIRE_NIST=1 MUST fail closed when official NIST FTC-07 files are missing"
+    );
+    let err_msg = strict_res.unwrap_err();
+    assert!(
+        err_msg.contains("HAINBUCH_REQUIRE_NIST=1")
+            && err_msg.contains("nist_ftc_07_asme1_ap242-e2.stp"),
+        "Diagnostic must clearly explain missing mandatory NIST files: {err_msg}"
+    );
+
+    let optional_res = resolve_nist_ftc07_files(false, Some(&empty_dir))
+        .expect("optional CI mode should return Ok(None) when files are absent");
+    assert!(optional_res.is_none());
+
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
 fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
-    let Some((ap203_path, ap242_path)) = locate_nist_ftc07_files() else {
-        println!(
-            "[NIST FTC-07] External official NIST STEP files not present locally; \
-             set HAINBUCH_NIST_FTC07_DIR to run live FTC-07 verification (CI uses the \
-             self-contained NIST-schema regression tests in this suite)."
-        );
-        return;
+    let (ap203_path, ap242_path) = match locate_nist_ftc07_files_checked() {
+        Ok(Some(paths)) => paths,
+        Ok(None) => {
+            println!(
+                "[NIST FTC-07] External official NIST STEP files not present locally; \
+                 set HAINBUCH_NIST_FTC07_DIR to run live FTC-07 verification (or set \
+                 HAINBUCH_REQUIRE_NIST=1 to require live FTC-07 verification and fail closed)."
+            );
+            return;
+        }
+        Err(msg) => panic!("{msg}"),
     };
 
     // Verify exact SHA-256 provenance of the official NIST FTC-07 AP203 & AP242-e2 datasets.
@@ -413,6 +507,33 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .any(|n| n == "Fill.1"));
     assert!((cls_242.supplemental_area_mm2 - 15.59).abs() < 0.5);
     assert!(cls_242.ambiguity_reasons.is_empty());
+    assert!(cls_242.supplemental_geometry_omitted_from_primary_solid);
+    assert!(step_rep_242.supplemental_geometry_omitted_from_primary_solid);
+    assert_eq!(
+        step_rep_242.source_sha256.as_deref(),
+        Some(NIST_FTC07_AP242_SHA256)
+    );
+    assert!(
+        step_rep_242.supplemental_preview_triangle_count > 0,
+        "Separated 'Fill.1' supplemental shells must retain tessellatable preview triangles"
+    );
+    let restored_fill1 = step_rep_242
+        .restore_supplemental_shape()
+        .expect("restore Fill.1 supplemental BREP")
+        .expect("Fill.1 supplemental shape must be preserved, not discarded");
+    let fill1_mp = restored_fill1.mass_properties();
+    assert!(
+        (fill1_mp.surface_area_mm2 - 15.59).abs() < 0.5,
+        "Restored Fill.1 area must match ~15.59 mm2, got {}",
+        fill1_mp.surface_area_mm2
+    );
+    doc_242.record_step_import_provenance(&out_242.step_import_reports);
+    assert_eq!(doc_242.step_import_provenance.len(), 1);
+    assert!(
+        doc_242.step_import_provenance[0].supplemental_geometry_omitted_from_primary_solid
+            && doc_242.step_import_provenance[0].source_sha256.as_deref()
+                == Some(NIST_FTC07_AP242_SHA256)
+    );
 
     // Exact match to AP203 solid & NIST independent reference
     let vol_rel_242 = (mp_242.volume_mm3 - ref_vol_mm3).abs() / ref_vol_mm3;
@@ -626,7 +747,29 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .iter()
         .all(|fb| fb.target_face_id.is_some()));
 
-    // Verify T19 General Profile, (M) MMC, and composite FCFs are flagged fail-closed!
+    // Verify T19 General Profile, (P), DefinedAreaUnit, and composite FCFs remain fail-closed,
+    // while OCCT-7.9.3-verified tolerance modifiers (4x (M) + 1x <ST> = 5) hydrate natively!
+    assert_eq!(
+        hyd_rep.hydrated_gdt_modifiers, 5,
+        "NIST FTC-07 has 4x (M) + 1x <ST> tolerance modifiers natively supported by OCCT 7.9.3"
+    );
+    assert_eq!(doc_242.pmi_gdt_modifiers.len(), 5);
+    assert_eq!(
+        doc_242
+            .pmi_gdt_modifiers
+            .iter()
+            .filter(|m| m.modifier == PmiGdtModifier::MaximumMaterialRequirement)
+            .count(),
+        4
+    );
+    assert_eq!(
+        doc_242
+            .pmi_gdt_modifiers
+            .iter()
+            .filter(|m| m.modifier == PmiGdtModifier::StatisticalTolerance)
+            .count(),
+        1
+    );
     assert!(doc_242.pmi_unsupported_or_complex.iter().any(|u| {
         u.step_entity_id == 13917
             && u.kind == StepPmiUnsupportedKind::ProductWideWithoutExplicitFaces
@@ -634,11 +777,16 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
     assert!(doc_242
         .pmi_unsupported_or_complex
         .iter()
-        .any(|u| u.kind == StepPmiUnsupportedKind::MaterialConditionModifier));
+        .any(|u| u.kind == StepPmiUnsupportedKind::DefinedAreaUnit));
     assert!(doc_242
         .pmi_unsupported_or_complex
         .iter()
         .any(|u| u.kind == StepPmiUnsupportedKind::CompositeFeatureControlFrame));
+    assert_eq!(
+        doc_242.pmi_unsupported_or_complex.len(),
+        18,
+        "18 genuinely non-exportable NIST FTC-07 items (4x (P) + 1x DefinedAreaUnit + 12x composite + 1x T19) must remain fail-closed"
+    );
 
     // Lifecycle 1: Save / Reopen (.hcad JSON AND .hcproj archive) preserves ALL hydrated PMI!
     let life_dir = std::env::temp_dir().join(format!(
@@ -662,7 +810,8 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .expect("reopen .hcproj");
     assert_pmi_roundtrip_preserved(&pkg_reloaded.part, &doc_242);
 
-    // Lifecycle 2: AP242 Export Round-Trip on live hydrated NIST FTC-07 PartDocument
+    // Lifecycle 2: Fail-Closed Fidelity Gate + Native XCAF D1 & Modifier AP242 Export Round-Trip
+    // on live hydrated NIST FTC-07 PartDocument!
     let drw_242_out = generate_drawing(
         &doc_242,
         solid_242,
@@ -671,22 +820,78 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         out_242.mass_grams,
         &drw_242_cfg,
     );
+    // 2a. StrictLossless MUST fail closed BEFORE writing any byte to disk!
+    let strict_refused_path = life_dir.join("ftc07_strict_refused_ap242.step");
+    let strict_err = export_document_step_ap242_with_fidelity(
+        &doc_242,
+        solid_242,
+        &drw_242_out,
+        &strict_refused_path,
+        Some(&out_242.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect_err("NIST FTC-07 has (P), DefinedAreaUnit, composite FCFs, T19, Fill.1 -> StrictLossless MUST refuse");
+    assert!(
+        !strict_refused_path.exists() && !strict_refused_path.with_extension("pmi.json").exists(),
+        "StrictLossless refusal MUST NOT write STEP or .pmi.json to disk! err={strict_err}"
+    );
+
+    // 2b. Explicit ExploratoryAllowLoss exports all natively supported PMI (including D1 + (M) + <ST>)
+    //     while returning a quantified StepAp242SemanticLossReport!
     let rt_step_path = life_dir.join("ftc07_reexported_ap242.step");
-    let rt_export_rep = export_step_ap242_with_pmi_verified(
+    let rt_export_rep = export_document_step_ap242_with_fidelity(
+        &doc_242,
         solid_242,
         &drw_242_out,
         &rt_step_path,
         Some(&out_242.tnp_registry),
         true,
+        StepAp242ExportFidelityPolicy::ExploratoryAllowLoss,
     )
-    .expect("strict TNP AP242 export of hydrated NIST FTC-07");
+    .expect("explicit exploratory AP242 export of hydrated NIST FTC-07");
+    let loss_rep = &rt_export_rep.semantic_loss_report;
+    println!(
+        "[FTC-07 AP242-e2 RE-EXPORT] lossless={} datums={} gdt={} mods={} dims={} \
+         omitted_dims={} unsupp_mods={} prod_wide={} composite={} supp_omitted={}",
+        loss_rep.is_lossless,
+        rt_export_rep.bound_datum_count,
+        rt_export_rep.bound_gdt_count,
+        rt_export_rep.bound_gdt_modifier_count,
+        rt_export_rep.bound_dimension_count,
+        loss_rep.omitted_dimension_count,
+        loss_rep.degraded_or_unsupported_modifier_count,
+        loss_rep.omitted_product_wide_callout_count,
+        loss_rep.omitted_composite_fcf_count,
+        loss_rep.supplemental_geometry_omitted
+    );
+    assert!(!loss_rep.is_lossless);
     assert_eq!(rt_export_rep.bound_datum_count, 5);
     assert_eq!(rt_export_rep.bound_gdt_count, doc_242.pmi_gdt.len());
-    assert_eq!(rt_export_rep.unbound_count, 0);
+    assert_eq!(rt_export_rep.bound_gdt_modifier_count, 5);
+    assert_eq!(
+        rt_export_rep.bound_dimension_count, 13,
+        "All 12 DIMENSIONAL_SIZE specs (incl. D1, D17) + 1 face-bound DIMENSIONAL_LOCATION (#15939) must export natively, got {}",
+        rt_export_rep.bound_dimension_count
+    );
+    assert_eq!(
+        loss_rep.omitted_dimension_count, 4,
+        "4 EDGE_CURVE-targeted DIMENSIONAL_LOCATION specs (#15178/#15285/#15466/#15545) must remain omitted fail-closed, got {}",
+        loss_rep.omitted_dimension_count
+    );
+    assert_eq!(loss_rep.unbound_datum_count, 0);
+    assert_eq!(loss_rep.unbound_gdt_count, 0);
+    assert_eq!(rt_export_rep.unbound_count, 4);
+    assert_eq!(loss_rep.omitted_product_wide_callout_count, 1);
+    assert_eq!(loss_rep.omitted_composite_fcf_count, 12);
+    assert_eq!(loss_rep.degraded_or_unsupported_modifier_count, 5); // 4x (P) + 1x DefinedAreaUnit
+    assert!(loss_rep.supplemental_geometry_omitted);
     assert!(rt_export_rep
         .bindings
         .iter()
+        .filter(|b| b.binding_source != StepPmiBindingSource::Unbound)
         .all(|b| b.binding_source == StepPmiBindingSource::ExplicitTnp));
+
     let rt_step_txt = std::fs::read_to_string(&rt_step_path).expect("read re-exported STEP");
     let rt_graph = audit_step_part21_graph(&rt_step_txt);
     assert!(rt_graph.dangling_refs.is_empty());
@@ -696,9 +901,94 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         "rt issues: {:?}",
         rt_graph.issues
     );
+    assert!(
+        rt_graph.dimensional_size_count >= 12,
+        "Expected native DIMENSIONAL_SIZE entities in re-exported FTC-07, got {}",
+        rt_graph.dimensional_size_count
+    );
+
+    // Pure-Rust Part-21 readback proves D1 (Ø6.350 +0.0762/-0.0000 mm) + 4x (M) + 1x <ST>!
+    let rt_pmi = parse_step_ap242_semantic_pmi(&rt_step_txt);
+    let rt_p21_d1 = rt_pmi
+        .dimensions
+        .iter()
+        .find(|d| {
+            d.kind == StepPmiDimensionKind::Size
+                && d.name.eq_ignore_ascii_case("diameter")
+                && d.nominal_mm.is_some_and(|v| (v - 6.350).abs() < 1e-4)
+                && d.upper_tol_mm.is_some_and(|v| (v - 0.0762).abs() < 1e-4)
+                && d.lower_tol_mm.is_some_and(|v| v.abs() < 1e-6)
+        })
+        .expect("Part-21 readback must contain native D1 (Ø6.350 +0.0762/-0.0000 mm)");
+    assert_eq!(
+        rt_p21_d1.target_face_entity_ids.len(),
+        2,
+        "Re-exported D1 must bind both Datum B cylindrical half-faces"
+    );
+    assert_eq!(
+        rt_pmi
+            .geom_tolerances
+            .iter()
+            .filter(|g| g
+                .modifiers
+                .iter()
+                .any(|m| m == "MAXIMUM_MATERIAL_REQUIREMENT"))
+            .count(),
+        4,
+        "All 4 NIST FTC-07 (M) MMC tolerances must round-trip in Part-21"
+    );
+    assert_eq!(
+        rt_pmi
+            .geom_tolerances
+            .iter()
+            .filter(|g| g.modifiers.iter().any(|m| m == "STATISTICAL_TOLERANCE"))
+            .count(),
+        1,
+        "NIST FTC-07 <ST> Statistical Tolerance must round-trip in Part-21"
+    );
+
+    // Independent OCCT STEPCAFControl_Reader readback proves D1 + 4x (M) + 1x <ST>!
     let rt_xcaf =
         inspect_step_xcaf_pmi(&rt_step_path).expect("XCAF readback of re-exported FTC-07");
     assert_eq!(rt_xcaf.geom_tolerances.len(), doc_242.pmi_gdt.len());
+    assert_eq!(
+        rt_xcaf.dimensions.len(),
+        rt_export_rep.bound_dimension_count
+    );
+    let rt_xcaf_d1 = rt_xcaf
+        .dimensions
+        .iter()
+        .find(|d| {
+            d.kind == "diameter"
+                && (d.value - 6.350).abs() < 1e-4
+                && d.is_plus_minus
+                && (d.upper_tol - 0.0762).abs() < 1e-4
+                && d.lower_tol_signed.abs() < 1e-6
+        })
+        .expect("OCCT XCAF readback must contain native D1 (Ø6.350 +0.0762/-0.0000 mm)");
+    assert_eq!(
+        rt_xcaf_d1.face_ids_first.len(),
+        2,
+        "OCCT XCAF readback D1 must bind both Datum B cylindrical half-faces"
+    );
+    assert_eq!(
+        rt_xcaf
+            .geom_tolerances
+            .iter()
+            .filter(|g| g.material_requirement == "M")
+            .count(),
+        4,
+        "All 4 NIST FTC-07 (M) MMC tolerances must round-trip in OCCT XCAF readback"
+    );
+    assert_eq!(
+        rt_xcaf
+            .geom_tolerances
+            .iter()
+            .filter(|g| g.modifiers.iter().any(|m| m == "STATISTICAL_TOLERANCE"))
+            .count(),
+        1,
+        "NIST FTC-07 <ST> Statistical Tolerance must round-trip in OCCT XCAF readback"
+    );
     let rt_t2 = rt_xcaf
         .geom_tolerances
         .iter()
@@ -2401,7 +2691,7 @@ fn ci_reproducible_mixed_solid_pmi_hydration_and_full_lifecycle() {
     assert!(t3_after_f.is_cylindrical && t3_after_f.centroid[0] > 15.0);
     assert!(edited.pmi_dimensions[0].target_face_id.is_some());
 
-    // 5. Strict AP242 Export Round-Trip + Part-21 Graph Audit + OCCT XCAF Readback!
+    // 5. Fail-Closed Fidelity Gate + Native XCAF D1 Re-Export + Part-21 Graph + OCCT XCAF Readback!
     let edit_solid = edit_out.solid.as_ref().expect("edited solid");
     let edit_drw_cfg = DrawingDocument::for_part(&edited);
     let edit_drw = generate_drawing(
@@ -2412,25 +2702,53 @@ fn ci_reproducible_mixed_solid_pmi_hydration_and_full_lifecycle() {
         edit_out.mass_grams,
         &edit_drw_cfg,
     );
+    let refused_path = tmp.join("ci_strict_refused_after_tnp_edit.step");
+    let strict_err = export_document_step_ap242_with_fidelity(
+        &edited,
+        edit_solid,
+        &edit_drw,
+        &refused_path,
+        Some(&edit_out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    );
+    assert!(
+        strict_err.is_err(),
+        "CI fixture with (P), T19, and Fill.1 MUST fail closed under StrictLossless"
+    );
+    assert!(
+        !refused_path.exists() && !refused_path.with_extension("pmi.json").exists(),
+        "Refused StrictLossless export MUST NOT create files on disk"
+    );
+
     let rt_path = tmp.join("ci_reexported_after_tnp_edit.step");
-    let rt_rep = export_step_ap242_with_pmi_verified(
+    let rt_rep = export_document_step_ap242_with_fidelity(
+        &edited,
         edit_solid,
         &edit_drw,
         &rt_path,
         Some(&edit_out.tnp_registry),
         true,
+        StepAp242ExportFidelityPolicy::ExploratoryAllowLoss,
     )
-    .expect("strict TNP AP242 re-export after TNP-Edit");
+    .expect("explicit exploratory TNP AP242 re-export after TNP-Edit");
+    assert!(!rt_rep.semantic_loss_report.is_lossless);
     assert_eq!(rt_rep.bound_datum_count, 3);
     assert_eq!(rt_rep.bound_gdt_count, 2);
+    assert_eq!(rt_rep.bound_dimension_count, 1);
     assert_eq!(rt_rep.unbound_count, 0);
+    assert!(rt_rep.semantic_loss_report.supplemental_geometry_omitted);
     let rt_txt = std::fs::read_to_string(&rt_path).expect("read re-exported STEP");
     let rt_graph = audit_step_part21_graph(&rt_txt);
     assert!(rt_graph.dangling_refs.is_empty());
     assert!(rt_graph.invalid_unit_entities.is_empty());
     assert!(rt_graph.issues.is_empty());
+    assert_eq!(rt_graph.dimensional_size_count, 1);
     let rt_xcaf = inspect_step_xcaf_pmi(&rt_path).expect("XCAF readback");
     assert_eq!(rt_xcaf.geom_tolerances.len(), 2);
+    assert_eq!(rt_xcaf.dimensions.len(), 1);
+    assert!((rt_xcaf.dimensions[0].value - 6.350).abs() < 1e-4);
+    assert!((rt_xcaf.dimensions[0].upper_tol - 0.0762).abs() < 1e-4);
     let x_t2 = rt_xcaf
         .geom_tolerances
         .iter()
@@ -2443,6 +2761,354 @@ fn ci_reproducible_mixed_solid_pmi_hydration_and_full_lifecycle() {
         .find(|g| g.kind == "position")
         .expect("XCAF T3");
     assert!((x_t3.value_mm - 0.508).abs() < 1e-4 && x_t3.is_diametral);
+
+    // Verify Fill.1 supplemental provenance survived Save/Reopen and reconstructs live B-Rep!
+    assert_eq!(rep.classification.supplemental_shell_count, 2);
+    assert!(rep.supplemental_geometry_omitted_from_primary_solid);
+    assert!(rep.supplemental_preview_triangle_count > 0);
+    let restored_ci_fill = rep
+        .restore_supplemental_shape()
+        .expect("restore CI Fill.1")
+        .expect("CI Fill.1 shape preserved");
+    assert!((restored_ci_fill.mass_properties().surface_area_mm2 - 8.0).abs() < 0.1);
+    assert_eq!(doc_re.step_import_provenance.len(), 1);
+    assert!(doc_re.step_import_provenance[0].supplemental_geometry_omitted_from_primary_solid);
+    let restored_from_doc = doc_re.step_import_provenance[0]
+        .restore_supplemental_shape()
+        .expect("restore Fill.1 from persisted PartDocument")
+        .expect("persisted Fill.1 BREP available after .hcad reload");
+    assert!((restored_from_doc.mass_properties().surface_area_mm2 - 8.0).abs() < 0.1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ci_reproducible_xcaf_d1_and_modifier_strict_lossless_roundtrip() {
+    // 100% self-contained CI-reproducible proof of:
+    // - Native OCCT XCAF D1 (Ø6.350 +0.0762/-0.0000 mm), signed linear distance (24.0 -0.05/+0.10 mm),
+    //   and angular location (pi/2 +/- 0.01 rad) export
+    // - Native OCCT XCAF verified GDT modifiers (M), (L), <ST>
+    // - StrictLossless gate passing with `is_lossless == true` when zero non-exportable PMI exists
+    // - Full round-trip via BOTH pure-Rust Part-21 graph audit + parser AND OCCT STEPCAFControl_Reader!
+    let tmp = std::env::temp_dir().join(format!(
+        "hainbuch_ci_strict_lossless_d1_mod_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let mut doc = PartDocument::empty("CI_Lossless_D1_Mod");
+    let mut sk = Sketch2D::new();
+    sk.add_constrained_rect(-40.0, -25.0, 80.0, 50.0);
+    let f_sk = doc.push_feature(
+        "Sketch_Base",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Extrude_Base",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: f_sk,
+            depth_mm: 24.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_b = Sketch2D::new();
+    sk_b.add_circle(-20.0, 0.0, 3.175, false);
+    let f_sk_b = doc.push_feature(
+        "Sketch_BoreB",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_b,
+        },
+    );
+    doc.push_feature(
+        "Cut_BoreB",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_b,
+            depth_mm: 30.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out = doc.rebuild(0.25);
+    assert!(!out.has_errors());
+    let solid = out.solid.as_ref().expect("solid");
+
+    let f_top = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.95)
+        .expect("top plane");
+    let f_bot = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] < -0.95)
+        .expect("bottom plane");
+    let f_side = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[0] < -0.95)
+        .expect("side plane");
+    let f_bore = out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && (2.0 * f.radius_mm - 6.350).abs() < 0.05)
+        .expect("Datum B bore");
+
+    doc.pmi_datums.extend([
+        DatumTag {
+            letter: "A".into(),
+            x_mm: 15.0,
+            y_mm: 15.0,
+            target_face_id: Some(f_top.id),
+            ..Default::default()
+        },
+        DatumTag {
+            letter: "B".into(),
+            x_mm: 35.0,
+            y_mm: 15.0,
+            target_face_id: Some(f_bore.id),
+            ..Default::default()
+        },
+    ]);
+    doc.pmi_gdt.extend([
+        GdtCallout {
+            symbol: GdtSymbol::Position,
+            tolerance_mm: 0.254,
+            datum: "A".into(),
+            note: "Position Ø0.254 (M) | A".into(),
+            target_face_id: Some(f_bore.id),
+            ..Default::default()
+        },
+        GdtCallout {
+            symbol: GdtSymbol::Flatness,
+            tolerance_mm: 0.050,
+            datum: String::new(),
+            note: "Flatness 0.050 <ST>".into(),
+            target_face_id: Some(f_top.id),
+            ..Default::default()
+        },
+    ]);
+    doc.pmi_gdt_modifiers.extend([
+        HydratedStepGdtModifier {
+            gdt_index: 0,
+            step_entity_id: None,
+            modifier: PmiGdtModifier::MaximumMaterialRequirement,
+        },
+        HydratedStepGdtModifier {
+            gdt_index: 1,
+            step_entity_id: None,
+            modifier: PmiGdtModifier::StatisticalTolerance,
+        },
+    ]);
+    let mk_fb = |f: &hainbuch_kernel::FaceInfo, eid: u64| {
+        hainbuch_core::step_validation::HydratedStepFaceBinding {
+            step_face_entity_id: eid,
+            target_face_id: Some(f.id),
+            tnp_face_key: out.tnp_registry.face_id_to_key.get(&f.id).cloned(),
+            target_face_signature: Some(hainbuch_core::FaceSignature::from(f)),
+            match_source: "Explicit".into(),
+        }
+    };
+    doc.pmi_dimensions.extend([
+        HydratedStepDimension {
+            step_entity_id: 15130,
+            kind: StepPmiDimensionKind::Size,
+            name: "diameter".into(),
+            is_angular: false,
+            source_unit_name: "mm".into(),
+            nominal_si: Some(6.350),
+            lower_tol_si: Some(0.0),
+            upper_tol_si: Some(0.0762),
+            lower_limit_si: None,
+            upper_limit_si: None,
+            formatted_si: "Ø6.350 +0.0762/+0.0000 mm".into(),
+            target_face_id: Some(f_bore.id),
+            tnp_face_key: out.tnp_registry.face_id_to_key.get(&f_bore.id).cloned(),
+            target_face_signature: Some(hainbuch_core::FaceSignature::from(f_bore)),
+            target_faces: vec![mk_fb(f_bore, 1001)],
+            secondary_faces: Vec::new(),
+        },
+        HydratedStepDimension {
+            step_entity_id: 15178,
+            kind: StepPmiDimensionKind::Location,
+            name: "linear distance".into(),
+            is_angular: false,
+            source_unit_name: "mm".into(),
+            nominal_si: Some(24.0),
+            lower_tol_si: Some(-0.05),
+            upper_tol_si: Some(0.10),
+            lower_limit_si: None,
+            upper_limit_si: None,
+            formatted_si: "24.000 +0.1000/-0.0500 mm".into(),
+            target_face_id: Some(f_top.id),
+            tnp_face_key: out.tnp_registry.face_id_to_key.get(&f_top.id).cloned(),
+            target_face_signature: Some(hainbuch_core::FaceSignature::from(f_top)),
+            target_faces: vec![mk_fb(f_top, 1002)],
+            secondary_faces: vec![mk_fb(f_bot, 1003)],
+        },
+        HydratedStepDimension {
+            step_entity_id: 15200,
+            kind: StepPmiDimensionKind::Location,
+            name: "angular".into(),
+            is_angular: true,
+            source_unit_name: "rad".into(),
+            nominal_si: Some(std::f64::consts::FRAC_PI_2),
+            lower_tol_si: Some(-0.01),
+            upper_tol_si: Some(0.01),
+            lower_limit_si: None,
+            upper_limit_si: None,
+            formatted_si: "1.571 ±0.0100 rad".into(),
+            target_face_id: Some(f_top.id),
+            tnp_face_key: out.tnp_registry.face_id_to_key.get(&f_top.id).cloned(),
+            target_face_signature: Some(hainbuch_core::FaceSignature::from(f_top)),
+            target_faces: vec![mk_fb(f_top, 1004)],
+            secondary_faces: vec![mk_fb(f_side, 1005)],
+        },
+    ]);
+    doc.sync_pmi_bindings(&out.mesh, &out.tnp_registry);
+
+    let drw_cfg = DrawingDocument::for_part(&doc);
+    let drw = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &drw_cfg,
+    );
+    let step_path = tmp.join("strict_lossless_d1_mod.step");
+    let exp_rep = export_document_step_ap242_with_fidelity(
+        &doc,
+        solid,
+        &drw,
+        &step_path,
+        Some(&out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect("clean D1 + linear + angular + (M) + <ST> must pass StrictLossless");
+    assert!(exp_rep.semantic_loss_report.is_lossless);
+    assert_eq!(exp_rep.bound_datum_count, 2);
+    assert_eq!(exp_rep.bound_gdt_count, 2);
+    assert_eq!(exp_rep.bound_gdt_modifier_count, 2);
+    assert_eq!(exp_rep.bound_dimension_count, 3);
+
+    let txt = std::fs::read_to_string(&step_path).expect("read exported STEP");
+    let graph = audit_step_part21_graph(&txt);
+    assert!(
+        graph.dangling_refs.is_empty()
+            && graph.invalid_unit_entities.is_empty()
+            && graph.issues.is_empty(),
+        "Strict lossless Part-21 graph audit failed: {:?}",
+        graph.issues
+    );
+    assert_eq!(graph.dimensional_size_count, 1);
+    assert_eq!(graph.dimensional_location_count, 2);
+
+    // Pure-Rust Part-21 semantic verification in strict SI (mm + rad)
+    let pmi = parse_step_ap242_semantic_pmi(&txt);
+    assert_eq!(pmi.dimensions.len(), 3);
+    let p_d1 = pmi
+        .dimensions
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case("diameter"))
+        .expect("Part-21 D1");
+    assert!((p_d1.nominal_mm.unwrap() - 6.350).abs() < 1e-6);
+    assert!((p_d1.upper_tol_mm.unwrap() - 0.0762).abs() < 1e-6);
+    assert!(p_d1.lower_tol_mm.unwrap().abs() < 1e-6);
+
+    let p_lin = pmi
+        .dimensions
+        .iter()
+        .find(|d| d.kind == StepPmiDimensionKind::Location && !d.is_angular)
+        .expect("Part-21 linear distance");
+    assert!((p_lin.nominal_mm.unwrap() - 24.0).abs() < 1e-6);
+    assert!((p_lin.lower_tol_mm.unwrap() + 0.05).abs() < 1e-6);
+    assert!((p_lin.upper_tol_mm.unwrap() - 0.10).abs() < 1e-6);
+
+    let p_ang = pmi
+        .dimensions
+        .iter()
+        .find(|d| d.is_angular)
+        .expect("Part-21 angular location");
+    assert!((p_ang.nominal_rad.unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    assert!((p_ang.lower_tol_rad.unwrap() + 0.01).abs() < 1e-6);
+    assert!((p_ang.upper_tol_rad.unwrap() - 0.01).abs() < 1e-6);
+
+    assert!(pmi.geom_tolerances.iter().any(|g| g
+        .modifiers
+        .iter()
+        .any(|m| m == "MAXIMUM_MATERIAL_REQUIREMENT")));
+    assert!(pmi
+        .geom_tolerances
+        .iter()
+        .any(|g| g.modifiers.iter().any(|m| m == "STATISTICAL_TOLERANCE")));
+
+    // Independent OCCT STEPCAFControl_Reader readback verification
+    let xcaf = inspect_step_xcaf_pmi(&step_path).expect("OCCT XCAF readback");
+    assert_eq!(xcaf.dimensions.len(), 3);
+    let x_d1 = xcaf
+        .dimensions
+        .iter()
+        .find(|d| d.kind == "diameter")
+        .expect("XCAF D1");
+    assert!((x_d1.value - 6.350).abs() < 1e-4);
+    assert!((x_d1.upper_tol - 0.0762).abs() < 1e-4);
+    assert!(x_d1.lower_tol_signed.abs() < 1e-6);
+    let x_lin = xcaf
+        .dimensions
+        .iter()
+        .find(|d| d.kind == "linear_distance")
+        .expect("XCAF linear distance");
+    assert!((x_lin.value - 24.0).abs() < 1e-4);
+    assert!((x_lin.lower_tol_signed + 0.05).abs() < 1e-4);
+    assert!((x_lin.upper_tol - 0.10).abs() < 1e-4);
+    let x_ang = xcaf
+        .dimensions
+        .iter()
+        .find(|d| d.is_angular)
+        .expect("XCAF angular location");
+    // Honest OCCT 7.9.3 quirk check: Part-21 stores exact SI radians (pi/2 rad), while OCCT
+    // STEPCAFControl_Reader converts angular nominal to degrees (90.0 deg).
+    assert!((x_ang.value - 90.0).abs() < 1e-4);
+    assert!(xcaf
+        .geom_tolerances
+        .iter()
+        .any(|g| g.material_requirement == "M"));
+    assert!(xcaf
+        .geom_tolerances
+        .iter()
+        .any(|g| g.modifiers.iter().any(|m| m == "STATISTICAL_TOLERANCE")));
+
+    // Round-trip re-import & hydration into a fresh PartDocument must achieve
+    // `is_release_grade_complete == true` and pass StrictLossless AGAIN!
+    let (mut doc_rt, out_rt) = import_via_desktop_pipeline(&step_path);
+    assert!(!out_rt.has_errors());
+    let hyd_rt = doc_rt
+        .hydrate_step_semantic_pmi(&step_path, &out_rt.mesh, &out_rt.tnp_registry)
+        .expect("re-hydrate exported lossless AP242 STEP");
+    assert!(
+        hyd_rt.is_release_grade_complete,
+        "Re-hydrated lossless D1 + (M) + <ST> STEP must be release_grade_complete! warnings={:?}, unsupported={:?}",
+        hyd_rt.warnings,
+        doc_rt.pmi_unsupported_or_complex
+    );
+    assert_eq!(hyd_rt.hydrated_datums, 2);
+    assert_eq!(hyd_rt.hydrated_gdt, 2);
+    assert_eq!(hyd_rt.hydrated_gdt_modifiers, 2);
+    assert_eq!(hyd_rt.hydrated_dimensions, 3);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

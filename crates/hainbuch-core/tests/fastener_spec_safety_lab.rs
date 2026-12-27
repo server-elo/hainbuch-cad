@@ -21,10 +21,11 @@ use hainbuch_core::tolerance_scan::{
     infer_scan_params_from_assembly, infer_scan_params_from_part, parse_generated_ccx_b31_deck,
     run_assembly_tolerance_scan, run_release_grade_tolerance_scan, validate_load_case_against_part,
     validate_tolerance_scan_release_readiness, BoltGeometryBinding, BoltPreloadSpec,
-    CalculixExportConfig, FastenerSpecProvenance, LoadContractStatus, ScanLoadCase,
-    AMBIGUOUS_HOLE_DIAMETER_CODE, FASTENER_SPEC_INCONSISTENT_CODE, FASTENER_SPEC_MISSING_CODE,
-    FASTENER_SPEC_UNVERIFIED_CODE, LOAD_CONTRACT_DEMO_DEFAULT_CODE,
-    LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE, LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE,
+    CalculixExportConfig, FastenerSpecProvenance, LoadContractStatus, PlacementMatchKind,
+    ScanLoadCase, AMBIGUOUS_HOLE_DIAMETER_CODE, FASTENER_SPEC_INCONSISTENT_CODE,
+    FASTENER_SPEC_MISSING_CODE, FASTENER_SPEC_UNVERIFIED_CODE, LOAD_CONTRACT_DEMO_DEFAULT_CODE,
+    LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE, LOAD_CONTRACT_RADIUS_OUT_OF_ENVELOPE_CODE,
+    LOAD_CONTRACT_UNBOUND_GEOMETRY_CODE, MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND,
     UNVERIFIED_EXPLORATORY_SCREENING_PRELOAD_N,
 };
 use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
@@ -414,7 +415,7 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
         .expect("Lochkreis1 in sample_hainbuch_flange")
         .id;
     let flange_binding =
-        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.5, 2.5)
+        BoltGeometryBinding::from_part_hole_pattern(&flange, lochkreis_fid, 18.0, 18.0, 2.0, 2.5)
             .expect("derive CAD BoltGeometryBinding from sample_hainbuch_flange Lochkreis1");
 
     let bolt_m10 = BoltPreloadSpec::explicit_verified_bound(
@@ -500,6 +501,12 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
     assert!(rep_ok.release_grade_fastener_verified);
     assert!(rep_ok.fastener_spec_diagnostics.is_empty());
     assert_eq!(rep_ok.load_contract.status, LoadContractStatus::ExactMatch);
+    assert!(rep_ok.load_contract.exact_load_spec_match);
+    assert_eq!(
+        rep_ok.load_contract.placement_match,
+        PlacementMatchKind::ExactCoincident
+    );
+    assert!(rep_ok.load_contract.is_release_grade_ready());
 
     // AP140 bolts (LK 104.8 & LK 112.0) MUST be blocked fail-closed when applied to the smaller Ø110 mm flange!
     let mismatch_part_errs = validate_load_case_against_part(&flange, &lc_verified).expect_err(
@@ -533,7 +540,22 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
             .expect("release-grade verified DN110 export");
     let inp_txt = std::fs::read_to_string(&tmp_inp).expect("read verified .inp");
     let _ = std::fs::remove_file(&tmp_inp);
-    assert_eq!(ccx_rep.load_contract.status, LoadContractStatus::ExactMatch);
+    assert_eq!(
+        ccx_rep.load_contract.status,
+        LoadContractStatus::ExactLoadWithinPlacementTolerance
+    );
+    assert!(ccx_rep.load_contract.exact_load_spec_match);
+    assert_eq!(
+        ccx_rep.load_contract.placement_match,
+        PlacementMatchKind::BoundedHoleRimSnap
+    );
+    assert!(ccx_rep.load_contract.is_release_grade_ready());
+    assert_eq!(ccx_rep.load_contract.placement_audits.len(), 1);
+    assert!(ccx_rep.load_contract.placement_audits[0].cad_hole_rim_verified);
+    assert!(
+        ccx_rep.load_contract.placement_audits[0].relative_bending_lever_arm_bound
+            <= MAX_RELEASE_LEVER_ARM_SENSITIVITY_BOUND
+    );
     assert!(
         ccx_rep.export_warnings.is_empty(),
         "Explicit verified bound bolts should emit zero export_warnings, got {:?}",
@@ -632,6 +654,25 @@ fn test_03_explicit_verified_m10_and_m8_12_9_pass_and_tampering_blocks() {
         )
         .is_err(),
         "M10 bound to Ø18.0 mm hole must be rejected"
+    );
+
+    // (h) Overly permissive snap tolerance (> 5% of r_bolt = 2.20 mm on r = 44 mm) MUST fail closed!
+    let mut wide_snap_binding = bolt_m10.geometry_binding.clone().expect("binding present");
+    wide_snap_binding.max_radial_snap_tolerance_mm = 15.0;
+    let wide_snap_err = BoltPreloadSpec::explicit_verified_bound(
+        "TooWideSnap",
+        6,
+        88.0,
+        "M10",
+        "12.9",
+        "Flange",
+        1_800_000.0,
+        wide_snap_binding,
+    )
+    .expect_err("15.0 mm snap tolerance on r=44 mm flange must fail closed");
+    assert!(
+        wide_snap_err.contains(LOAD_CONTRACT_PLACEMENT_TOLERANCE_CODE),
+        "Expected LOAD_CONTRACT_PLACEMENT_TOLERANCE, got: {wide_snap_err}"
     );
 
     eprintln!(

@@ -1079,15 +1079,111 @@ pub struct PmiDatumSpec {
     pub face_id: u32,
 }
 
+/// OCCT 7.9.3 round-trip-verified ISO 10303-242 geometric tolerance modifiers natively exported
+/// into `GEOMETRIC_TOLERANCE_WITH_MODIFIERS(...)` and read back cleanly via `STEPCAFControl_Reader`.
+///
+/// NOTE: Projected tolerance zone `(P)` is intentionally excluded because OCCT 7.9.3
+/// `STEPCAFControl_Writer` emits a mangled `RUNOUT_ZONE_ORIENTATION` instead of
+/// `PROJECTED_ZONE_DEFINITION` and drops `(P)` on readback; callers MUST treat `(P)` fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PmiGdtModifier {
+    /// Maximum Material Requirement `(M)` -> `MAXIMUM_MATERIAL_REQUIREMENT`.
+    MaximumMaterialRequirement,
+    /// Least Material Requirement `(L)` -> `LEAST_MATERIAL_REQUIREMENT`.
+    LeastMaterialRequirement,
+    /// Statistical Tolerance `<ST>` -> `STATISTICAL_TOLERANCE`.
+    StatisticalTolerance,
+    /// Free State `(F)` -> `FREE_STATE`.
+    FreeState,
+    /// Tangent Plane `(T)` -> `TANGENT_PLANE`.
+    TangentPlane,
+}
+
+impl PmiGdtModifier {
+    pub fn bit(self) -> u32 {
+        match self {
+            Self::MaximumMaterialRequirement => 1u32 << 0,
+            Self::LeastMaterialRequirement => 1u32 << 1,
+            Self::StatisticalTolerance => 1u32 << 2,
+            Self::FreeState => 1u32 << 3,
+            Self::TangentPlane => 1u32 << 4,
+        }
+    }
+
+    pub fn iso_code(self) -> &'static str {
+        match self {
+            Self::MaximumMaterialRequirement => "MAXIMUM_MATERIAL_REQUIREMENT",
+            Self::LeastMaterialRequirement => "LEAST_MATERIAL_REQUIREMENT",
+            Self::StatisticalTolerance => "STATISTICAL_TOLERANCE",
+            Self::FreeState => "FREE_STATE",
+            Self::TangentPlane => "TANGENT_PLANE",
+        }
+    }
+
+    pub fn symbol_badge(self) -> &'static str {
+        match self {
+            Self::MaximumMaterialRequirement => "(M)",
+            Self::LeastMaterialRequirement => "(L)",
+            Self::StatisticalTolerance => "<ST>",
+            Self::FreeState => "(F)",
+            Self::TangentPlane => "(T)",
+        }
+    }
+}
+
+/// Native OCCT XCAF `XCAFDimTolObjects_DimensionType` kinds supported for ISO 10303-242
+/// `DIMENSIONAL_SIZE` / `DIMENSIONAL_LOCATION` / `ANGULAR_*` semantic PMI export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum PmiDimensionKind {
+    SizeDiameter = 0,
+    SizeRadius = 1,
+    SizeThickness = 2,
+    LocationLinearDistance = 3,
+    SizeAngular = 4,
+    LocationAngular = 5,
+}
+
+/// Semantic ISO 10303-242 Dimensional Tolerance specification exported natively via OCCT
+/// `XCAFDimTolObjects_DimensionObject` in strict SI units (`mm` linear, `rad` angular).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PmiDimensionSpec {
+    pub kind: PmiDimensionKind,
+    pub name: String,
+    /// 1-based B-Rep face IDs for the primary feature (`DIMENSIONAL_SIZE` or first element of `DIMENSIONAL_LOCATION`).
+    pub first_face_ids: Vec<u32>,
+    /// 1-based B-Rep face IDs for the secondary feature (required for `Location*` dimensions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub second_face_ids: Vec<u32>,
+    /// Nominal value in SI (`mm` or `rad`), used when `lower_limit_si`/`upper_limit_si` are absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_si: Option<f64>,
+    /// Signed lower deviation in SI (`mm` or `rad`, e.g. `0.0` or `-0.05`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_tol_si: Option<f64>,
+    /// Signed upper deviation in SI (`mm` or `rad`, e.g. `+0.0762` or `+0.05`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_tol_si: Option<f64>,
+    /// Explicit lower range bound in SI (`mm` or `rad`, e.g. NIST D17 `R0.3048..0.5588 mm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_limit_si: Option<f64>,
+    /// Explicit upper range bound in SI (`mm` or `rad`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_limit_si: Option<f64>,
+}
+
 /// Semantic ISO 10303-242 Geometric Tolerance (GD&T) entity attached to a B-Rep face.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmiGdtSpec {
     pub gdt_type: PmiGdtKind,
     pub tolerance_mm: f64,
-    /// 1-based B-Rep face index (0 falls back to face 1).
+    /// 1-based B-Rep face index (0 is rejected by OCCT bridge).
     pub face_id: u32,
     pub datum_letter: String,
     pub note: String,
+    /// OCCT 7.9.3 round-trip-verified native XCAF GDT modifiers (`(M)`, `(L)`, `<ST>`, `(F)`, `(T)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<PmiGdtModifier>,
 }
 
 /// Classification of top-level B-Rep geometry encountered while importing a STEP file.
@@ -1132,10 +1228,27 @@ pub struct StepImportClassification {
     pub supplemental_area_mm2: f64,
     pub raw_compound_volume_mm3: f64,
     pub raw_compound_area_mm2: f64,
+    /// Explicitly `true` whenever standalone supplemental/mixed shells or faces were separated
+    /// out of the primary modeling solid (`SolidWithSupplementalSurfaces` or `AmbiguousMixedGeometry`).
+    #[serde(default)]
+    pub supplemental_geometry_omitted_from_primary_solid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_bbox_min_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_bbox_max_mm: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supplemental_entity_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguity_reasons: Vec<String>,
+}
+
+/// Complete classified STEP import result preserving BOTH the clean primary B-Rep geometry
+/// AND any separated supplemental/mixed surface geometry (e.g. NIST FTC-07 `'Fill.1'` shells)
+/// so supplemental construction/PMI surfaces are never silently discarded.
+pub struct StepClassifiedImportOutput {
+    pub primary_solid: BrepSolid,
+    pub classification: StepImportClassification,
+    pub supplemental_shape: Option<BrepSolid>,
 }
 
 /// Topological provenance role captured from OCCT `BRepTools_History` (`Modified`/`Generated`/`IsRemoved`).
@@ -4879,6 +4992,222 @@ impl BrepSolid {
 
     /// Exports this B-Rep solid using native OCCT **XCAF `XCAFDoc_DimTolTool`** +
     /// **`STEPCAFControl_Writer::SetDimTolMode(true)`** so downstream CAD/CMM systems read real
+    /// ISO 10303-242 semantic `GEOMETRIC_TOLERANCE` (including verified native modifiers `(M)`,
+    /// `(L)`, `<ST>`, `(F)`, `(T)`), `DATUM`, and `DIMENSIONAL_SIZE` / `DIMENSIONAL_LOCATION` /
+    /// `ANGULAR_*` entities bound directly to B-Rep faces.
+    pub fn export_step_ap242_semantic_pmi_with_dimensions(
+        &self,
+        path: &Path,
+        part_name: &str,
+        gdts: &[PmiGdtSpec],
+        datums: &[PmiDatumSpec],
+        dimensions: &[PmiDimensionSpec],
+    ) -> Result<(), KernelError> {
+        #[repr(C)]
+        struct PmiDatumExtC {
+            letter: *const std::ffi::c_char,
+            face_id: u32,
+        }
+
+        #[repr(C)]
+        struct PmiGdtExtC {
+            gdt_type: u32,
+            tolerance_mm: f64,
+            face_id: u32,
+            datum_letter: *const std::ffi::c_char,
+            note: *const std::ffi::c_char,
+            modifier_bits: u32,
+        }
+
+        #[repr(C)]
+        struct PmiDimExtC {
+            dim_kind: u32,
+            name: *const std::ffi::c_char,
+            first_face_ids: *const u32,
+            first_face_count: usize,
+            second_face_ids: *const u32,
+            second_face_count: usize,
+            has_nominal: u8,
+            nominal_si: f64,
+            has_plus_minus: u8,
+            lower_tol_si: f64,
+            upper_tol_si: f64,
+            has_range: u8,
+            lower_limit_si: f64,
+            upper_limit_si: f64,
+        }
+
+        extern "C" {
+            fn hainbuch_export_step_ap242_semantic_pmi_ext(
+                shape: *const ffi::ShapeHandle,
+                path_utf8: *const std::ffi::c_char,
+                part_name_utf8: *const std::ffi::c_char,
+                gdts: *const PmiGdtExtC,
+                n_gdts: usize,
+                datums: *const PmiDatumExtC,
+                n_datums: usize,
+                dims: *const PmiDimExtC,
+                n_dims: usize,
+                err_out: *mut *mut std::ffi::c_char,
+            ) -> bool;
+            fn hainbuch_free_c_string(ptr: *mut std::ffi::c_char);
+        }
+
+        struct CStrGuard(*mut std::ffi::c_char);
+        impl Drop for CStrGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Pointer allocated via `hainbuch::dup_c_string` and freed once here.
+                    unsafe {
+                        hainbuch_free_c_string(self.0);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+
+        let Some(shape_ref) = self.inner.as_ref() else {
+            return Err(KernelError {
+                code: KernelErrorCode::NullShape,
+                message: "Cannot export null shape to STEP AP242 PMI".into(),
+            });
+        };
+        let s = path.to_string_lossy();
+        let c_path = std::ffi::CString::new(s.as_ref()).map_err(|_| KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "STEP export path contains interior NUL byte".into(),
+        })?;
+        let c_part_name = std::ffi::CString::new(part_name).map_err(|_| KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "STEP part_name contains interior NUL byte".into(),
+        })?;
+
+        // Keep owned CStrings alive across the FFI call.
+        let mut datum_cstrings = Vec::with_capacity(datums.len());
+        let mut c_datums = Vec::with_capacity(datums.len());
+        for d in datums {
+            let cs = std::ffi::CString::new(d.letter.as_str()).map_err(|_| KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "PMI datum letter contains interior NUL byte".into(),
+            })?;
+            c_datums.push(PmiDatumExtC {
+                letter: cs.as_ptr(),
+                face_id: d.face_id,
+            });
+            datum_cstrings.push(cs);
+        }
+
+        let mut gdt_cstrings: Vec<(std::ffi::CString, std::ffi::CString)> =
+            Vec::with_capacity(gdts.len());
+        let mut c_gdts = Vec::with_capacity(gdts.len());
+        for g in gdts {
+            let cd = std::ffi::CString::new(g.datum_letter.as_str()).map_err(|_| KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "PMI GD&T datum_letter contains interior NUL byte".into(),
+            })?;
+            let cn = std::ffi::CString::new(g.note.as_str()).map_err(|_| KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "PMI GD&T note contains interior NUL byte".into(),
+            })?;
+            let mut bits = 0u32;
+            for &m in &g.modifiers {
+                bits |= m.bit();
+            }
+            c_gdts.push(PmiGdtExtC {
+                gdt_type: g.gdt_type as u32,
+                tolerance_mm: g.tolerance_mm,
+                face_id: g.face_id,
+                datum_letter: cd.as_ptr(),
+                note: cn.as_ptr(),
+                modifier_bits: bits,
+            });
+            gdt_cstrings.push((cd, cn));
+        }
+
+        let mut dim_cstrings = Vec::with_capacity(dimensions.len());
+        let mut c_dims = Vec::with_capacity(dimensions.len());
+        for d in dimensions {
+            let cn = std::ffi::CString::new(d.name.as_str()).map_err(|_| KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "PMI dimension name contains interior NUL byte".into(),
+            })?;
+            let has_range = d.lower_limit_si.is_some() && d.upper_limit_si.is_some();
+            let has_nominal = d.nominal_si.is_some();
+            let has_plus_minus =
+                !has_range && (d.lower_tol_si.is_some() || d.upper_tol_si.is_some());
+            c_dims.push(PmiDimExtC {
+                dim_kind: d.kind as u32,
+                name: cn.as_ptr(),
+                first_face_ids: if d.first_face_ids.is_empty() {
+                    std::ptr::null()
+                } else {
+                    d.first_face_ids.as_ptr()
+                },
+                first_face_count: d.first_face_ids.len(),
+                second_face_ids: if d.second_face_ids.is_empty() {
+                    std::ptr::null()
+                } else {
+                    d.second_face_ids.as_ptr()
+                },
+                second_face_count: d.second_face_ids.len(),
+                has_nominal: u8::from(has_nominal),
+                nominal_si: d.nominal_si.unwrap_or(0.0),
+                has_plus_minus: u8::from(has_plus_minus),
+                lower_tol_si: d.lower_tol_si.unwrap_or(0.0),
+                upper_tol_si: d.upper_tol_si.unwrap_or(0.0),
+                has_range: u8::from(has_range),
+                lower_limit_si: d.lower_limit_si.unwrap_or(0.0),
+                upper_limit_si: d.upper_limit_si.unwrap_or(0.0),
+            });
+            dim_cstrings.push(cn);
+        }
+
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: All CStrings and Vec backing buffers remain alive until after the FFI call.
+        let ok = unsafe {
+            hainbuch_export_step_ap242_semantic_pmi_ext(
+                shape_ref as *const ffi::ShapeHandle,
+                c_path.as_ptr(),
+                c_part_name.as_ptr(),
+                if c_gdts.is_empty() {
+                    std::ptr::null()
+                } else {
+                    c_gdts.as_ptr()
+                },
+                c_gdts.len(),
+                if c_datums.is_empty() {
+                    std::ptr::null()
+                } else {
+                    c_datums.as_ptr()
+                },
+                c_datums.len(),
+                if c_dims.is_empty() {
+                    std::ptr::null()
+                } else {
+                    c_dims.as_ptr()
+                },
+                c_dims.len(),
+                &mut err_ptr,
+            )
+        };
+        let _err_guard = CStrGuard(err_ptr);
+        drop((datum_cstrings, gdt_cstrings, dim_cstrings));
+        if !ok {
+            let msg = if err_ptr.is_null() {
+                "OCCT STEP AP242 PMI export failed without error message".to_string()
+            } else {
+                // SAFETY: `err_ptr` is non-null and NUL-terminated while `_err_guard` is alive.
+                unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(parse_kernel_message(&msg));
+        }
+        Ok(())
+    }
+
+    /// Exports this B-Rep solid using native OCCT **XCAF `XCAFDoc_DimTolTool`** +
+    /// **`STEPCAFControl_Writer::SetDimTolMode(true)`** so downstream CAD/CMM systems read real
     /// ISO 10303-242 semantic `GEOMETRIC_TOLERANCE` and `DATUM` entities bound directly to B-Rep faces.
     pub fn export_step_ap242_semantic_pmi(
         &self,
@@ -4887,32 +5216,35 @@ impl BrepSolid {
         gdts: &[PmiGdtSpec],
         datums: &[PmiDatumSpec],
     ) -> Result<(), KernelError> {
-        let s = path.to_string_lossy();
-        let ffi_gdts: Vec<ffi::PmiGdtFfi> = gdts
-            .iter()
-            .map(|g| ffi::PmiGdtFfi {
-                gdt_type: g.gdt_type as u32,
-                tolerance_mm: g.tolerance_mm,
-                face_id: g.face_id,
-                datum_letter: g.datum_letter.clone(),
-                note: g.note.clone(),
-            })
-            .collect();
-        let ffi_datums: Vec<ffi::PmiDatumFfi> = datums
-            .iter()
-            .map(|d| ffi::PmiDatumFfi {
-                letter: d.letter.clone(),
-                face_id: d.face_id,
-            })
-            .collect();
-        ffi::export_step_ap242_semantic_pmi_file(
-            &self.inner,
-            &s,
-            part_name,
-            &ffi_gdts,
-            &ffi_datums,
-        )?;
-        Ok(())
+        if gdts.iter().all(|g| g.modifiers.is_empty()) {
+            let s = path.to_string_lossy();
+            let ffi_gdts: Vec<ffi::PmiGdtFfi> = gdts
+                .iter()
+                .map(|g| ffi::PmiGdtFfi {
+                    gdt_type: g.gdt_type as u32,
+                    tolerance_mm: g.tolerance_mm,
+                    face_id: g.face_id,
+                    datum_letter: g.datum_letter.clone(),
+                    note: g.note.clone(),
+                })
+                .collect();
+            let ffi_datums: Vec<ffi::PmiDatumFfi> = datums
+                .iter()
+                .map(|d| ffi::PmiDatumFfi {
+                    letter: d.letter.clone(),
+                    face_id: d.face_id,
+                })
+                .collect();
+            ffi::export_step_ap242_semantic_pmi_file(
+                &self.inner,
+                &s,
+                part_name,
+                &ffi_gdts,
+                &ffi_datums,
+            )?;
+            return Ok(());
+        }
+        self.export_step_ap242_semantic_pmi_with_dimensions(path, part_name, gdts, datums, &[])
     }
 
     /// Stitches/sews all B-Rep faces of this shape within `tolerance_mm` using OCCT
@@ -5111,11 +5443,12 @@ impl BrepSolid {
     }
 
     /// Imports a STEP file with explicit classification and separation of primary manifold
-    /// solid(s) vs. supplemental construction/PMI open shells, shell-only geometry, multi-solid
-    /// assemblies, and ambiguous mixed geometry.
-    pub fn import_step_classified(
+    /// solid(s) vs. supplemental construction/PMI open shells, preserving the separated
+    /// supplemental B-Rep geometry (e.g. NIST FTC-07 `'Fill.1'` shells) alongside provenance so
+    /// supplemental surfaces are never silently discarded.
+    pub fn import_step_classified_with_supplemental(
         path: &Path,
-    ) -> Result<(Self, StepImportClassification), KernelError> {
+    ) -> Result<StepClassifiedImportOutput, KernelError> {
         #[repr(C)]
         struct StepImportClassificationC {
             classification_code: u32,
@@ -5136,14 +5469,18 @@ impl BrepSolid {
             supplemental_area_mm2: f64,
             raw_compound_volume_mm3: f64,
             raw_compound_area_mm2: f64,
+            has_supplemental_bbox: u8,
+            supplemental_bbox_min_mm: [f64; 3],
+            supplemental_bbox_max_mm: [f64; 3],
             supplemental_names_lines: *mut std::ffi::c_char,
             ambiguity_reasons_lines: *mut std::ffi::c_char,
         }
 
         extern "C" {
-            fn hainbuch_import_step_classified(
+            fn hainbuch_import_step_classified_with_supplemental(
                 path_utf8: *const std::ffi::c_char,
                 cls_out: *mut StepImportClassificationC,
+                supplemental_out: *mut *mut ffi::ShapeHandle,
                 err_out: *mut *mut std::ffi::c_char,
             ) -> *mut ffi::ShapeHandle;
             fn hainbuch_free_c_string(ptr: *mut std::ffi::c_char);
@@ -5187,19 +5524,33 @@ impl BrepSolid {
             supplemental_area_mm2: 0.0,
             raw_compound_volume_mm3: 0.0,
             raw_compound_area_mm2: 0.0,
+            has_supplemental_bbox: 0,
+            supplemental_bbox_min_mm: [0.0; 3],
+            supplemental_bbox_max_mm: [0.0; 3],
             supplemental_names_lines: std::ptr::null_mut(),
             ambiguity_reasons_lines: std::ptr::null_mut(),
         };
+        let mut raw_supp: *mut ffi::ShapeHandle = std::ptr::null_mut();
         let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
 
         // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string; out pointers are valid.
-        let raw_shape =
-            unsafe { hainbuch_import_step_classified(c_path.as_ptr(), &mut raw_cls, &mut err_ptr) };
+        let raw_shape = unsafe {
+            hainbuch_import_step_classified_with_supplemental(
+                c_path.as_ptr(),
+                &mut raw_cls,
+                &mut raw_supp,
+                &mut err_ptr,
+            )
+        };
         let _err_guard = CStrGuard(err_ptr);
         let _names_guard = CStrGuard(raw_cls.supplemental_names_lines);
         let _reasons_guard = CStrGuard(raw_cls.ambiguity_reasons_lines);
 
         if raw_shape.is_null() {
+            if !raw_supp.is_null() {
+                // SAFETY: Reclaim any supplemental handle if primary returned null.
+                let _ = unsafe { cxx::UniquePtr::from_raw(raw_supp) };
+            }
             let msg = if err_ptr.is_null() {
                 "OCCT classified STEP import returned null without error message".to_string()
             } else {
@@ -5231,6 +5582,12 @@ impl BrepSolid {
             3 => StepMixedGeometryClassification::SolidWithSupplementalSurfaces,
             _ => StepMixedGeometryClassification::AmbiguousMixedGeometry,
         };
+        let supplemental_omitted = matches!(
+            mixed_geometry_classification,
+            StepMixedGeometryClassification::SolidWithSupplementalSurfaces
+                | StepMixedGeometryClassification::AmbiguousMixedGeometry
+        ) || raw_cls.supplemental_shell_count > 0
+            || raw_cls.supplemental_face_count > 0;
         let cls = StepImportClassification {
             mixed_geometry_classification,
             solid_count: raw_cls.solid_count,
@@ -5250,6 +5607,11 @@ impl BrepSolid {
             supplemental_area_mm2: raw_cls.supplemental_area_mm2,
             raw_compound_volume_mm3: raw_cls.raw_compound_volume_mm3,
             raw_compound_area_mm2: raw_cls.raw_compound_area_mm2,
+            supplemental_geometry_omitted_from_primary_solid: supplemental_omitted,
+            supplemental_bbox_min_mm: (raw_cls.has_supplemental_bbox != 0)
+                .then_some(raw_cls.supplemental_bbox_min_mm),
+            supplemental_bbox_max_mm: (raw_cls.has_supplemental_bbox != 0)
+                .then_some(raw_cls.supplemental_bbox_max_mm),
             supplemental_entity_names: parse_lines(raw_cls.supplemental_names_lines),
             ambiguity_reasons: parse_lines(raw_cls.ambiguity_reasons_lines),
         };
@@ -5257,8 +5619,77 @@ impl BrepSolid {
         // SAFETY: `raw_shape` was produced by `std::unique_ptr<hainbuch::ShapeHandle>::release()`
         // and transfers ownership directly into `cxx::UniquePtr<ffi::ShapeHandle>`.
         let unique = unsafe { cxx::UniquePtr::from_raw(raw_shape) };
-        let solid = Self::from_raw(unique)?;
-        Ok((solid, cls))
+        let primary_solid = Self::from_raw(unique)?;
+        let supplemental_shape = if raw_supp.is_null() {
+            None
+        } else {
+            // SAFETY: `raw_supp` was produced by `std::unique_ptr<hainbuch::ShapeHandle>::release()`.
+            let unique_supp = unsafe { cxx::UniquePtr::from_raw(raw_supp) };
+            Some(Self::from_raw(unique_supp)?)
+        };
+        Ok(StepClassifiedImportOutput {
+            primary_solid,
+            classification: cls,
+            supplemental_shape,
+        })
+    }
+
+    /// Imports a STEP file with explicit classification and separation of primary manifold
+    /// solid(s) vs. supplemental construction/PMI open shells, shell-only geometry, multi-solid
+    /// assemblies, and ambiguous mixed geometry.
+    pub fn import_step_classified(
+        path: &Path,
+    ) -> Result<(Self, StepImportClassification), KernelError> {
+        let out = Self::import_step_classified_with_supplemental(path)?;
+        Ok((out.primary_solid, out.classification))
+    }
+
+    /// Reconstructs an OpenCASCADE B-Rep shape (solid or open supplemental surface) directly from
+    /// an ASCII BREP payload produced by [`Self::brep_ascii`].
+    pub fn from_brep_ascii(brep_ascii: &str) -> Result<Self, KernelError> {
+        extern "C" {
+            fn hainbuch_import_brep_ascii(
+                brep_utf8: *const std::ffi::c_char,
+                err_out: *mut *mut std::ffi::c_char,
+            ) -> *mut ffi::ShapeHandle;
+            fn hainbuch_free_c_string(ptr: *mut std::ffi::c_char);
+        }
+
+        struct CStrGuard(*mut std::ffi::c_char);
+        impl Drop for CStrGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Pointer was allocated via `hainbuch::dup_c_string` and freed once.
+                    unsafe {
+                        hainbuch_free_c_string(self.0);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+
+        let c_brep = std::ffi::CString::new(brep_ascii).map_err(|_| KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "BREP ASCII payload contains interior NUL byte".into(),
+        })?;
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: `c_brep` is a valid NUL-terminated C string; `err_ptr` is a valid out-pointer.
+        let raw_shape = unsafe { hainbuch_import_brep_ascii(c_brep.as_ptr(), &mut err_ptr) };
+        let _err_guard = CStrGuard(err_ptr);
+        if raw_shape.is_null() {
+            let msg = if err_ptr.is_null() {
+                "OCCT BREP ASCII import returned null without error message".to_string()
+            } else {
+                // SAFETY: `err_ptr` is non-null and NUL-terminated for the lifetime of `_err_guard`.
+                unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(parse_kernel_message(&msg));
+        }
+        // SAFETY: Ownership of `raw_shape` transfers directly into `cxx::UniquePtr`.
+        let unique = unsafe { cxx::UniquePtr::from_raw(raw_shape) };
+        Self::from_raw(unique)
     }
 
     /// Independently inspects ISO 10303-242 semantic PMI inside a STEP file via OpenCASCADE
@@ -8052,6 +8483,7 @@ mod tests {
                 face_id: 1,
                 datum_letter: String::new(),
                 note: "Auflageflaeche".into(),
+                modifiers: Vec::new(),
             },
             PmiGdtSpec {
                 gdt_type: PmiGdtKind::Perpendicularity,
@@ -8059,6 +8491,7 @@ mod tests {
                 face_id: 2,
                 datum_letter: "A".into(),
                 note: "Bezug A".into(),
+                modifiers: Vec::new(),
             },
         ];
         block
@@ -10437,6 +10870,7 @@ mod tests {
                 face_id: 2,
                 datum_letter: "UNREGISTERED".into(),
                 note: String::new(),
+                modifiers: Vec::new(),
             }],
             &[PmiDatumSpec {
                 letter: "A".into(),
@@ -10456,6 +10890,7 @@ mod tests {
                 face_id: 0,
                 datum_letter: String::new(),
                 note: String::new(),
+                modifiers: Vec::new(),
             }],
             &[],
         );
@@ -10471,6 +10906,7 @@ mod tests {
                 face_id: 1, // Planar box face
                 datum_letter: String::new(),
                 note: String::new(),
+                modifiers: Vec::new(),
             }],
             &[],
         );
@@ -12716,5 +13152,234 @@ END-ISO-10303-21;
         let _ = std::fs::remove_file(&base_path);
         let _ = std::fs::remove_file(&supp_path);
         let _ = std::fs::remove_file(&ambig_path);
+    }
+
+    #[test]
+    fn export_step_ap242_xcaf_dimensions_and_verified_modifiers_roundtrip() {
+        // Build block with Ø6.350 mm (NIST D1) through-bore and export native XCAF D1 + linear +
+        // angular + range dimensions AND verified modifiers (M), (L), <ST>, (F), (T)!
+        let box_s = BrepSolid::make_box([80.0, 20.0, 50.0], [-40.0, 0.0, -25.0]).expect("box");
+        let bore_s = BrepSolid::make_cylinder(3.175, 30.0, [-20.0, -5.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cyl");
+        let part = box_s.cut(&bore_s).expect("cut bore");
+        let mesh = part.tessellate(0.3, 0.3);
+        let plane_top = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.95)
+            .expect("top plane")
+            .id;
+        let plane_bot = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] < -0.95)
+            .expect("bottom plane")
+            .id;
+        let bore_cyl = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && (2.0_f64 * f.radius_mm - 6.350).abs() < 0.05)
+            .expect("D1 bore cylinder")
+            .id;
+
+        let datums = vec![PmiDatumSpec {
+            letter: "A".into(),
+            face_id: plane_top,
+        }];
+        let gdts = vec![
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Position,
+                tolerance_mm: 0.254,
+                face_id: bore_cyl,
+                datum_letter: "A".into(),
+                note: "Pos_MMC".into(),
+                modifiers: vec![PmiGdtModifier::MaximumMaterialRequirement],
+            },
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Position,
+                tolerance_mm: 0.127,
+                face_id: bore_cyl,
+                datum_letter: "A".into(),
+                note: "Pos_LMC".into(),
+                modifiers: vec![PmiGdtModifier::LeastMaterialRequirement],
+            },
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Flatness,
+                tolerance_mm: 0.050,
+                face_id: plane_top,
+                datum_letter: String::new(),
+                note: "Flat_Mods".into(),
+                modifiers: vec![
+                    PmiGdtModifier::StatisticalTolerance,
+                    PmiGdtModifier::FreeState,
+                    PmiGdtModifier::TangentPlane,
+                ],
+            },
+        ];
+        let dims = vec![
+            PmiDimensionSpec {
+                kind: PmiDimensionKind::SizeDiameter,
+                name: "D1".into(),
+                first_face_ids: vec![bore_cyl],
+                second_face_ids: Vec::new(),
+                nominal_si: Some(6.350),
+                lower_tol_si: Some(0.0),
+                upper_tol_si: Some(0.0762),
+                lower_limit_si: None,
+                upper_limit_si: None,
+            },
+            PmiDimensionSpec {
+                kind: PmiDimensionKind::LocationLinearDistance,
+                name: "Height".into(),
+                first_face_ids: vec![plane_top],
+                second_face_ids: vec![plane_bot],
+                nominal_si: Some(20.0),
+                lower_tol_si: Some(-0.05),
+                upper_tol_si: Some(0.10),
+                lower_limit_si: None,
+                upper_limit_si: None,
+            },
+            PmiDimensionSpec {
+                kind: PmiDimensionKind::SizeRadius,
+                name: "D17_Range".into(),
+                first_face_ids: vec![bore_cyl],
+                second_face_ids: Vec::new(),
+                nominal_si: None,
+                lower_tol_si: None,
+                upper_tol_si: None,
+                lower_limit_si: Some(0.3048),
+                upper_limit_si: Some(0.5588),
+            },
+        ];
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_xcaf_d1_mod_{}.step",
+            std::process::id()
+        ));
+        part.export_step_ap242_semantic_pmi_with_dimensions(
+            &tmp,
+            "D1_Mod_Block",
+            &gdts,
+            &datums,
+            &dims,
+        )
+        .expect("export native XCAF dimensions + modifiers");
+
+        let step_txt = std::fs::read_to_string(&tmp).expect("read STEP");
+        assert!(step_txt.contains("DIMENSIONAL_SIZE("));
+        assert!(step_txt.contains("DIMENSIONAL_LOCATION("));
+        assert!(step_txt.contains("PLUS_MINUS_TOLERANCE("));
+        assert!(step_txt.contains("TOLERANCE_VALUE("));
+        assert!(step_txt.contains("MAXIMUM_MATERIAL_REQUIREMENT"));
+        assert!(step_txt.contains("LEAST_MATERIAL_REQUIREMENT"));
+        assert!(step_txt.contains("STATISTICAL_TOLERANCE"));
+        assert!(step_txt.contains("FREE_STATE"));
+        assert!(step_txt.contains("TANGENT_PLANE"));
+
+        let xcaf_json = BrepSolid::inspect_step_xcaf_pmi_json(&tmp).expect("XCAF readback");
+        assert!(
+            xcaf_json.contains("\"kind\":\"diameter\"")
+                && xcaf_json.contains("\"value\":6.35")
+                && xcaf_json.contains("\"upper_tol\":0.0762"),
+            "Expected D1 diameter 6.35 +0.0762/-0.0 in XCAF readback, got: {xcaf_json}"
+        );
+        assert!(
+            xcaf_json.contains("\"kind\":\"linear_distance\"")
+                && xcaf_json.contains("\"value\":20")
+                && xcaf_json.contains("\"lower_tol_signed\":-0.05")
+                && xcaf_json.contains("\"upper_tol\":0.1"),
+            "Expected signed linear tolerance -0.05/+0.10 in XCAF readback, got: {xcaf_json}"
+        );
+        assert!(
+            xcaf_json.contains("\"lower_bound\":0.3048")
+                && xcaf_json.contains("\"upper_bound\":0.5588"),
+            "Expected D17 range bounds in XCAF readback, got: {xcaf_json}"
+        );
+        assert!(
+            xcaf_json.contains("\"material_requirement\":\"M\"")
+                && xcaf_json.contains("\"material_requirement\":\"L\"")
+                && xcaf_json.contains("\"STATISTICAL_TOLERANCE\"")
+                && xcaf_json.contains("\"FREE_STATE\"")
+                && xcaf_json.contains("\"TANGENT_PLANE\""),
+            "Expected all verified GDT modifiers in XCAF readback, got: {xcaf_json}"
+        );
+
+        // Verify contradictory (M)+(L) is rejected fail-closed!
+        let bad_ml = part.export_step_ap242_semantic_pmi_with_dimensions(
+            &tmp,
+            "BadML",
+            &[PmiGdtSpec {
+                gdt_type: PmiGdtKind::Position,
+                tolerance_mm: 0.1,
+                face_id: bore_cyl,
+                datum_letter: "A".into(),
+                note: String::new(),
+                modifiers: vec![
+                    PmiGdtModifier::MaximumMaterialRequirement,
+                    PmiGdtModifier::LeastMaterialRequirement,
+                ],
+            }],
+            &datums,
+            &[],
+        );
+        assert_eq!(bad_ml.unwrap_err().code, KernelErrorCode::InvalidInput);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn import_step_classified_with_supplemental_preserves_fill1_geometry_and_brep_ascii() {
+        let base_box = BrepSolid::make_box([50.0, 50.0, 50.0], [0.0, 0.0, 0.0]).expect("50mm cube");
+        let base_path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_supp_preserve_base_{}.step",
+            std::process::id()
+        ));
+        let supp_path = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_supp_preserve_{}.step",
+            std::process::id()
+        ));
+        base_box
+            .export_step_ap242(&base_path)
+            .expect("export base cube");
+        let base_txt = std::fs::read_to_string(&base_path).expect("read base STEP");
+        let supp_txt =
+            inject_open_surface_rep_into_step(&base_txt, "Fill.1", 90.0, 0.0, 90.0, 2.0, 2.0);
+        std::fs::write(&supp_path, &supp_txt).expect("write mixed STEP");
+
+        let out = BrepSolid::import_step_classified_with_supplemental(&supp_path)
+            .expect("classified import with supplemental");
+        assert_eq!(
+            out.classification.mixed_geometry_classification,
+            StepMixedGeometryClassification::SolidWithSupplementalSurfaces
+        );
+        assert!(
+            out.classification
+                .supplemental_geometry_omitted_from_primary_solid
+        );
+        let bmin = out
+            .classification
+            .supplemental_bbox_min_mm
+            .expect("supplemental bbox min");
+        let bmax = out
+            .classification
+            .supplemental_bbox_max_mm
+            .expect("supplemental bbox max");
+        assert!((bmin[0] - 90.0).abs() < 1e-3 && (bmax[0] - 92.0).abs() < 1e-3);
+
+        let supp = out
+            .supplemental_shape
+            .as_ref()
+            .expect("Fill.1 supplemental shape must be preserved, not discarded");
+        let supp_mp = supp.mass_properties();
+        assert!((supp_mp.surface_area_mm2 - 4.0).abs() < 1e-2);
+        let supp_mesh = supp.tessellate(0.5, 0.35);
+        assert!(!supp_mesh.indices.is_empty());
+
+        // Verify exact BREP ASCII round-trip of the separated Fill.1 open surface!
+        let brep_txt = supp.brep_ascii().expect("export Fill.1 brep_ascii");
+        let restored =
+            BrepSolid::from_brep_ascii(&brep_txt).expect("restore Fill.1 from brep_ascii");
+        assert!((restored.mass_properties().surface_area_mm2 - 4.0).abs() < 1e-2);
+
+        let _ = std::fs::remove_file(&base_path);
+        let _ = std::fs::remove_file(&supp_path);
     }
 }

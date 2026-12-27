@@ -111,6 +111,7 @@
 #include <StepShape_OpenShell.hxx>
 #include <StepShape_Shell.hxx>
 #include <StepShape_ShellBasedSurfaceModel.hxx>
+#include <StepShape_ToleranceValue.hxx>
 #include <TopTools_MapOfShape.hxx>
 #include <TransferBRep.hxx>
 #include <Transfer_TransientProcess.hxx>
@@ -156,9 +157,12 @@
 #include <XCAFDimTolObjects_DatumObject.hxx>
 #include <XCAFDimTolObjects_DimensionObject.hxx>
 #include <XCAFDimTolObjects_DimensionType.hxx>
+#include <XCAFDimTolObjects_GeomToleranceMatReqModif.hxx>
+#include <XCAFDimTolObjects_GeomToleranceModif.hxx>
 #include <XCAFDimTolObjects_GeomToleranceObject.hxx>
 #include <XCAFDimTolObjects_GeomToleranceType.hxx>
 #include <XCAFDimTolObjects_GeomToleranceTypeValue.hxx>
+#include <XCAFDimTolObjects_GeomToleranceZoneModif.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_Datum.hxx>
 #include <XCAFDoc_DimTolTool.hxx>
@@ -5188,6 +5192,67 @@ static inline double compute_shell_offset_tol(double min_thickness_mm) {
     return std::clamp(std::min(scaled, 0.02 * t), 1e-7, 2.5e-4);
 }
 
+// Captures GeomAbs_Arc join ShellOffset faces generated from concave interior edges and
+// vertices of `in_shape` (plus deterministic ShellOffset fallback for any remaining internal
+// arc-cap face omitted by OCCT's MakeOffset::Generated), mirroring attach_fillet_chamfer_history.
+template <typename ShellOp>
+static void attach_shell_join_edge_vertex_history(
+    ShapeHandle& res,
+    const TopoDS_Shape& in_shape,
+    ShellOp& mk,
+    uint32_t n_in_faces,
+    const TopTools_IndexedMapOfShape& out_faces,
+    const Handle(BRepTools_History)& fix_hist,
+    std::vector<bool>& recorded) {
+    TopTools_IndexedMapOfShape in_edges, in_verts;
+    TopExp::MapShapes(in_shape, TopAbs_EDGE, in_edges);
+    TopExp::MapShapes(in_shape, TopAbs_VERTEX, in_verts);
+
+    const uint32_t edge_src_base = n_in_faces;
+    for (int ei = 1; ei <= in_edges.Extent(); ++ei) {
+        uint32_t e_split = 0;
+        const TopTools_ListOfShape& egens = mk.Generated(in_edges(ei));
+        for (TopTools_ListOfShape::Iterator it(egens); it.More(); it.Next()) {
+            std::vector<uint32_t> fids;
+            collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+            for (uint32_t oid : fids) {
+                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                    recorded[oid] = true;
+                    res.face_history.push_back(
+                        {oid, 6, edge_src_base + static_cast<uint32_t>(ei), e_split++});
+                }
+            }
+        }
+    }
+
+    const uint32_t vert_src_base = edge_src_base + safe_map_extent(in_edges);
+    for (int vi = 1; vi <= in_verts.Extent(); ++vi) {
+        uint32_t v_split = 0;
+        const TopTools_ListOfShape& vgens = mk.Generated(in_verts(vi));
+        for (TopTools_ListOfShape::Iterator it(vgens); it.More(); it.Next()) {
+            std::vector<uint32_t> fids;
+            collect_resolved_face_ids(it.Value(), out_faces, fix_hist, fids);
+            for (uint32_t oid : fids) {
+                if (oid >= 1 && oid < recorded.size() && !recorded[oid]) {
+                    recorded[oid] = true;
+                    res.face_history.push_back(
+                        {oid, 6, vert_src_base + static_cast<uint32_t>(vi), v_split++});
+                }
+            }
+        }
+    }
+
+    const uint32_t fallback_src_base = vert_src_base + safe_map_extent(in_verts);
+    for (int oid = 1; oid <= out_faces.Extent(); ++oid) {
+        const size_t idx = static_cast<size_t>(oid);
+        if (idx < recorded.size() && !recorded[idx]) {
+            recorded[idx] = true;
+            res.face_history.push_back(
+                {static_cast<uint32_t>(oid), 6, fallback_src_base + static_cast<uint32_t>(oid), 0});
+        }
+    }
+}
+
 std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
@@ -5324,6 +5389,8 @@ std::unique_ptr<ShapeHandle> apply_shell(
                     }
                 }
             }
+            attach_shell_join_edge_vertex_history(
+                *res, shape.shape, mk, n_faces, out_faces, fix_hist, recorded);
         }
         return res;
     } catch (const Standard_Failure& ex) {
@@ -5546,6 +5613,8 @@ std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
                             }
                         }
                     }
+                    attach_shell_join_edge_vertex_history(
+                        *res, shape.shape, mk, n_faces, out_faces, fix_hist, recorded);
                 }
                 break;
             } catch (const std::exception& e) {
@@ -10830,12 +10899,62 @@ static XCAFDimTolObjects_GeomToleranceType map_pmi_gdt_type(uint32_t code) {
     }
 }
 
-void export_step_ap242_semantic_pmi_file(
+static XCAFDimTolObjects_DimensionType map_pmi_dim_kind(uint32_t code) {
+    switch (code) {
+        case 0: return XCAFDimTolObjects_DimensionType_Size_Diameter;
+        case 1: return XCAFDimTolObjects_DimensionType_Size_Radius;
+        case 2: return XCAFDimTolObjects_DimensionType_Size_Thickness;
+        case 3: return XCAFDimTolObjects_DimensionType_Location_LinearDistance;
+        case 4: return XCAFDimTolObjects_DimensionType_Size_Angular;
+        case 5: return XCAFDimTolObjects_DimensionType_Location_Angular;
+        default:
+            throw std::runtime_error(
+                "E_INVALID_INPUT|PMI dim_kind code out of range (expected 0..=5)");
+    }
+}
+
+struct PmiDatumInputCpp {
+    std::string letter;
+    uint32_t face_id = 0;
+};
+
+struct PmiGdtInputCpp {
+    uint32_t gdt_type = 0;
+    double tolerance_mm = 0.0;
+    uint32_t face_id = 0;
+    std::string datum_letter;
+    std::string note;
+    // Bitmask of OCCT 7.9.3 round-trip-verified native XCAF GDT modifiers:
+    //   bit 0 (0x01): MAXIMUM_MATERIAL_REQUIREMENT (M)
+    //   bit 1 (0x02): LEAST_MATERIAL_REQUIREMENT   (L)
+    //   bit 2 (0x04): STATISTICAL_TOLERANCE        <ST>
+    //   bit 3 (0x08): FREE_STATE                   (F)
+    //   bit 4 (0x10): TANGENT_PLANE                (T)
+    uint32_t modifier_bits = 0;
+};
+
+struct PmiDimInputCpp {
+    uint32_t dim_kind = 0;
+    std::string name;
+    std::vector<uint32_t> first_face_ids;
+    std::vector<uint32_t> second_face_ids;
+    bool has_nominal = false;
+    double nominal_si = 0.0;
+    bool has_plus_minus = false;
+    double lower_tol_si = 0.0;
+    double upper_tol_si = 0.0;
+    bool has_range = false;
+    double lower_limit_si = 0.0;
+    double upper_limit_si = 0.0;
+};
+
+static void export_step_ap242_semantic_pmi_impl(
     const ShapeHandle& shape,
-    rust::Str path,
-    rust::Str part_name,
-    rust::Slice<const PmiGdtFfi> gdts,
-    rust::Slice<const PmiDatumFfi> datums) {
+    const std::string& p,
+    const std::string& raw_part_name,
+    const std::vector<PmiGdtInputCpp>& gdts,
+    const std::vector<PmiDatumInputCpp>& datums,
+    const std::vector<PmiDimInputCpp>& dims) {
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ExportSTEPPMI");
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export null shape to STEP AP242 PMI");
@@ -10844,9 +10963,8 @@ void export_step_ap242_semantic_pmi_file(
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
         STEPControl_Controller::Init();
-        std::string p = to_std_string(path);
         std::string clean_part_name = sanitize_step_name(
-            to_std_string(part_name),
+            raw_part_name,
             stem_from_path(p, "Hainbuch_Part"));
 
         struct SchemaRestorer {
@@ -10952,7 +11070,7 @@ void export_step_ap242_semantic_pmi_file(
         std::map<std::string, TDF_Label> datum_face_labels;
         std::vector<std::string> datum_letter_order;
         for (const auto& d : datums) {
-            std::string letter = trim_ascii(to_std_string(d.letter));
+            std::string letter = trim_ascii(d.letter);
             if (letter.empty()) {
                 throw std::runtime_error("E_INVALID_INPUT|PMI datum letter cannot be empty");
             }
@@ -10996,11 +11114,20 @@ void export_step_ap242_semantic_pmi_file(
             return dat_lab;
         };
 
-        // 2. Register semantic ISO-GPS Geometric Tolerances (GD&T) linked to faces and Datums
+        // 2. Register semantic ISO-GPS Geometric Tolerances (GD&T) linked to faces and Datums,
+        //    including OCCT 7.9.3 round-trip-verified native modifiers (M), (L), <ST>, (F), (T).
         for (const auto& g : gdts) {
             if (!std::isfinite(g.tolerance_mm) || g.tolerance_mm <= 0.0) {
                 throw std::runtime_error(
                     "E_INVALID_INPUT|PMI geometric tolerance_mm must be finite and > 0");
+            }
+            if ((g.modifier_bits & ~0x1Fu) != 0u) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI geometric tolerance contains unsupported modifier bit(s)");
+            }
+            if ((g.modifier_bits & 0x01u) != 0u && (g.modifier_bits & 0x02u) != 0u) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI geometric tolerance cannot set both MMC (M) and LMC (L)");
             }
             TDF_Label flab = get_face_label(g.face_id);
             // Validate B-Rep surface-type compatibility so cylindrical tolerances never attach
@@ -11030,7 +11157,7 @@ void export_step_ap242_semantic_pmi_file(
             gobj->SetType(map_pmi_gdt_type(g.gdt_type));
             gobj->SetValue(g.tolerance_mm);
             bool diametral = (g.gdt_type == 9 || g.gdt_type == 10);
-            std::string note = to_std_string(g.note);
+            const std::string& note = g.note;
             if (!diametral && g.gdt_type == 7) {
                 const TopoDS_Face& target_face = TopoDS::Face(face_map(static_cast<int>(g.face_id)));
                 BRepAdaptor_Surface surf(target_face, Standard_False);
@@ -11042,6 +11169,22 @@ void export_step_ap242_semantic_pmi_file(
             gobj->SetTypeOfValue(
                 diametral ? XCAFDimTolObjects_GeomToleranceTypeValue_Diameter
                           : XCAFDimTolObjects_GeomToleranceTypeValue_None);
+            // Set material condition modifier via SetMaterialRequirementModifier ONLY (never also
+            // calling AddModifier for M/L, which causes OCCT 7.9.3 to emit duplicate enum tokens).
+            if ((g.modifier_bits & 0x01u) != 0u) {
+                gobj->SetMaterialRequirementModifier(XCAFDimTolObjects_GeomToleranceMatReqModif_M);
+            } else if ((g.modifier_bits & 0x02u) != 0u) {
+                gobj->SetMaterialRequirementModifier(XCAFDimTolObjects_GeomToleranceMatReqModif_L);
+            }
+            if ((g.modifier_bits & 0x04u) != 0u) {
+                gobj->AddModifier(XCAFDimTolObjects_GeomToleranceModif_Statistical_Tolerance);
+            }
+            if ((g.modifier_bits & 0x08u) != 0u) {
+                gobj->AddModifier(XCAFDimTolObjects_GeomToleranceModif_Free_State);
+            }
+            if ((g.modifier_bits & 0x10u) != 0u) {
+                gobj->AddModifier(XCAFDimTolObjects_GeomToleranceModif_Tangent_Plane);
+            }
             if (!note.empty()) {
                 gobj->SetSemanticName(new TCollection_HAsciiString(note.c_str()));
             }
@@ -11051,7 +11194,7 @@ void export_step_ap242_semantic_pmi_file(
             }
             dimtol_tool->SetGeomTolerance(flab, gt_lab);
 
-            std::string dref = trim_ascii(to_std_string(g.datum_letter));
+            std::string dref = trim_ascii(g.datum_letter);
             if (!dref.empty()) {
                 std::vector<std::string> resolved_letters;
                 if (datum_face_labels.find(dref) != datum_face_labels.end()) {
@@ -11100,6 +11243,97 @@ void export_step_ap242_semantic_pmi_file(
             }
         }
 
+        // 3. Register native OCCT XCAF semantic dimensional tolerances (`XCAFDimTolObjects_DimensionObject`)
+        //    emitting ISO 10303-242 `DIMENSIONAL_SIZE` / `DIMENSIONAL_LOCATION` / `ANGULAR_*` +
+        //    `PLUS_MINUS_TOLERANCE` / `TOLERANCE_VALUE` (or lower/upper range bounds) in strict SI
+        //    (`mm` for linear/diameter/radius, `rad` for angular).
+        for (const auto& dim : dims) {
+            if (dim.first_face_ids.empty()) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI dimension requires at least one explicit first_face_id");
+            }
+            const bool is_location = (dim.dim_kind == 3u || dim.dim_kind == 5u);
+            if (is_location && dim.second_face_ids.empty()) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI location dimension requires at least one explicit second_face_id");
+            }
+            const XCAFDimTolObjects_DimensionType xcaf_dim_type = map_pmi_dim_kind(dim.dim_kind);
+            Handle(XCAFDimTolObjects_DimensionObject) dobj =
+                new XCAFDimTolObjects_DimensionObject();
+            dobj->SetType(xcaf_dim_type);
+
+            if (dim.has_range) {
+                if (!std::isfinite(dim.lower_limit_si) || !std::isfinite(dim.upper_limit_si) ||
+                    dim.lower_limit_si > dim.upper_limit_si) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|PMI range dimension bounds must be finite with lower <= upper");
+                }
+                if (!is_location && dim.lower_limit_si <= 0.0) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|PMI size range dimension lower limit must be > 0");
+                }
+                dobj->SetLowerBound(dim.lower_limit_si);
+                dobj->SetUpperBound(dim.upper_limit_si);
+            } else if (dim.has_nominal) {
+                if (!std::isfinite(dim.nominal_si)) {
+                    throw std::runtime_error("E_INVALID_INPUT|PMI dimension nominal_si must be finite");
+                }
+                if (!is_location && dim.nominal_si <= 0.0) {
+                    throw std::runtime_error(
+                        "E_INVALID_INPUT|PMI size dimension nominal_si must be > 0");
+                }
+                dobj->SetValue(dim.nominal_si);
+                if (dim.has_plus_minus) {
+                    if (!std::isfinite(dim.lower_tol_si) || !std::isfinite(dim.upper_tol_si) ||
+                        dim.lower_tol_si > dim.upper_tol_si) {
+                        throw std::runtime_error(
+                            "E_INVALID_INPUT|PMI dimension plus/minus tolerances must be finite with lower <= upper");
+                    }
+                    // OCCT XCAF convention: SetLowerTolValue takes the negated signed lower
+                    // deviation so STEPCAFControl_Writer emits exact ISO 10303-242 signed
+                    // `TOLERANCE_VALUE(lower_tol_si, upper_tol_si)`.
+                    const double xcaf_lo =
+                        (std::abs(dim.lower_tol_si) < 1e-15) ? 0.0 : -dim.lower_tol_si;
+                    const double xcaf_hi =
+                        (std::abs(dim.upper_tol_si) < 1e-15) ? 0.0 : dim.upper_tol_si;
+                    dobj->SetLowerTolValue(xcaf_lo);
+                    dobj->SetUpperTolValue(xcaf_hi);
+                }
+            } else {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|PMI dimension must specify either nominal_si or range limits");
+            }
+
+            if (!dim.name.empty()) {
+                dobj->SetSemanticName(new TCollection_HAsciiString(dim.name.c_str()));
+            }
+
+            TDF_LabelSequence first_seq;
+            std::set<uint32_t> seen_first;
+            for (uint32_t fid : dim.first_face_ids) {
+                if (seen_first.insert(fid).second) {
+                    first_seq.Append(get_face_label(fid));
+                }
+            }
+            TDF_LabelSequence second_seq;
+            std::set<uint32_t> seen_second;
+            for (uint32_t fid : dim.second_face_ids) {
+                if (seen_second.insert(fid).second) {
+                    second_seq.Append(get_face_label(fid));
+                }
+            }
+
+            TDF_Label dim_lab = dimtol_tool->AddDimension();
+            if (dim_lab.IsNull()) {
+                throw std::runtime_error("E_IO|OCCT XCAF AddDimension returned null label");
+            }
+            Handle(XCAFDoc_Dimension) dim_attr = XCAFDoc_Dimension::Set(dim_lab);
+            if (!dim_attr.IsNull()) {
+                dim_attr->SetObject(dobj);
+            }
+            dimtol_tool->SetDimension(first_seq, second_seq, dim_lab);
+        }
+
         shape_tool->UpdateAssemblies();
 
         STEPCAFControl_Writer writer;
@@ -11110,27 +11344,35 @@ void export_step_ap242_semantic_pmi_file(
             throw std::runtime_error("E_IO|OCCT STEPCAFControl_Writer AP242 PMI Transfer failed");
         }
 
-        // Work around OCCT 7.9 STEPCAFControl_Writer GDT unit defects before writing Part-21:
-        // 1. OCCT emits SI_UNIT($,.METRE.) instead of SI_UNIT(.MILLI.,.METRE.) on GeometricTolerance
-        //    LENGTH_MEASURE_WITH_UNIT magnitudes even when write.step.unit=MM and XCAF length unit=MM
-        //    (causing a 1000x tolerance inflation on readback).
+        // Work around OCCT 7.9 STEPCAFControl_Writer unit defects before writing Part-21:
+        // 1. OCCT can emit SI_UNIT($,.METRE.) instead of SI_UNIT(.MILLI.,.METRE.) on
+        //    GeometricTolerance / ToleranceValue LENGTH_MEASURE_WITH_UNIT magnitudes even when
+        //    write.step.unit=MM and XCAF length unit=MM (causing 1000x tolerance inflation).
         // 2. OCCT emits PLANE_ANGLE_UNIT() SI_UNIT($,.METRE.) instead of SI_UNIT($,.RADIAN.) inside
         //    RUNOUT_ZONE_ORIENTATION for cylindrical/diametral tolerance zones.
         Handle(StepData_StepModel) step_model = writer.ChangeWriter().Model();
         if (!step_model.IsNull()) {
+            auto normalize_mwu_mm = [](const Handle(StepBasic_MeasureWithUnit)& mwu) {
+                if (mwu.IsNull()) {
+                    return;
+                }
+                Handle(StepBasic_SiUnit) si =
+                    Handle(StepBasic_SiUnit)::DownCast(mwu->UnitComponent().NamedUnit());
+                if (!si.IsNull() && si->Name() == StepBasic_sunMetre && !si->HasPrefix()) {
+                    si->SetPrefix(StepBasic_spMilli);
+                }
+            };
             const Standard_Integer nb_ents = step_model->NbEntities();
             for (Standard_Integer idx = 1; idx <= nb_ents; ++idx) {
                 Handle(Standard_Transient) ent = step_model->Value(idx);
                 if (Handle(StepDimTol_GeometricTolerance) gt =
                         Handle(StepDimTol_GeometricTolerance)::DownCast(ent)) {
-                    Handle(StepBasic_MeasureWithUnit) mwu = gt->Magnitude();
-                    if (!mwu.IsNull()) {
-                        Handle(StepBasic_SiUnit) si =
-                            Handle(StepBasic_SiUnit)::DownCast(mwu->UnitComponent().NamedUnit());
-                        if (!si.IsNull() && si->Name() == StepBasic_sunMetre && !si->HasPrefix()) {
-                            si->SetPrefix(StepBasic_spMilli);
-                        }
-                    }
+                    normalize_mwu_mm(gt->Magnitude());
+                }
+                if (Handle(StepShape_ToleranceValue) tv =
+                        Handle(StepShape_ToleranceValue)::DownCast(ent)) {
+                    normalize_mwu_mm(Handle(StepBasic_MeasureWithUnit)::DownCast(tv->LowerBound()));
+                    normalize_mwu_mm(Handle(StepBasic_MeasureWithUnit)::DownCast(tv->UpperBound()));
                 }
                 if (Handle(StepBasic_SiUnitAndPlaneAngleUnit) pa =
                         Handle(StepBasic_SiUnitAndPlaneAngleUnit)::DownCast(ent)) {
@@ -11154,6 +11396,42 @@ void export_step_ap242_semantic_pmi_file(
     } catch (...) {
         throw std::runtime_error("E_IO|Unknown C++ exception in export_step_ap242_semantic_pmi_file");
     }
+}
+
+void export_step_ap242_semantic_pmi_file(
+    const ShapeHandle& shape,
+    rust::Str path,
+    rust::Str part_name,
+    rust::Slice<const PmiGdtFfi> gdts,
+    rust::Slice<const PmiDatumFfi> datums) {
+    std::vector<PmiGdtInputCpp> gdt_vec;
+    gdt_vec.reserve(gdts.size());
+    for (const auto& g : gdts) {
+        PmiGdtInputCpp item;
+        item.gdt_type = g.gdt_type;
+        item.tolerance_mm = g.tolerance_mm;
+        item.face_id = g.face_id;
+        item.datum_letter = to_std_string(g.datum_letter);
+        item.note = to_std_string(g.note);
+        item.modifier_bits = 0u;
+        gdt_vec.push_back(std::move(item));
+    }
+    std::vector<PmiDatumInputCpp> datum_vec;
+    datum_vec.reserve(datums.size());
+    for (const auto& d : datums) {
+        PmiDatumInputCpp item;
+        item.letter = to_std_string(d.letter);
+        item.face_id = d.face_id;
+        datum_vec.push_back(std::move(item));
+    }
+    std::vector<PmiDimInputCpp> empty_dims;
+    export_step_ap242_semantic_pmi_impl(
+        shape,
+        to_std_string(path),
+        to_std_string(part_name),
+        gdt_vec,
+        datum_vec,
+        empty_dims);
 }
 
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name) {
@@ -11350,6 +11628,9 @@ struct StepImportClassificationCpp {
     double supplemental_area_mm2 = 0.0;
     double raw_compound_volume_mm3 = 0.0;
     double raw_compound_area_mm2 = 0.0;
+    bool has_supplemental_bbox = false;
+    double supplemental_bbox_min_mm[3] = {0.0, 0.0, 0.0};
+    double supplemental_bbox_max_mm[3] = {0.0, 0.0, 0.0};
     std::vector<std::string> supplemental_entity_names;
     std::vector<std::string> ambiguity_reasons;
 };
@@ -11385,7 +11666,8 @@ static std::unique_ptr<ShapeHandle> finalize_open_surface_shape(
 
 static std::unique_ptr<ShapeHandle> import_step_classified_impl(
     const std::string& p,
-    StepImportClassificationCpp& cls) {
+    StepImportClassificationCpp& cls,
+    std::unique_ptr<ShapeHandle>* supplemental_out = nullptr) {
     OcctScopedLock kernel_lock(g_occt_kernel_mutex, "ImportSTEP");
     try {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
@@ -11702,6 +11984,53 @@ static std::unique_ptr<ShapeHandle> import_step_classified_impl(
         cls.supplemental_closed_shell_count = supp_closed_shells;
         cls.supplemental_face_count = supp_faces;
         cls.supplemental_area_mm2 = supp_area;
+
+        // Preserve the separated supplemental/mixed surface geometry cleanly (for provenance,
+        // bounding-box reporting, tessellation preview, or re-export) rather than discarding it.
+        {
+            BRep_Builder supp_builder;
+            TopoDS_Compound supp_comp;
+            supp_builder.MakeCompound(supp_comp);
+            for (Standard_Integer i = 1; i <= standalone_shell_map.Extent(); ++i) {
+                supp_builder.Add(supp_comp, standalone_shell_map(i));
+            }
+            for (Standard_Integer i = 1; i <= standalone_face_map.Extent(); ++i) {
+                supp_builder.Add(supp_comp, standalone_face_map(i));
+            }
+            TopoDS_Shape supp_raw =
+                (standalone_shell_map.Extent() == 1 && standalone_face_map.Extent() == 0)
+                    ? standalone_shell_map(1)
+                    : TopoDS_Shape(supp_comp);
+            Bnd_Box supp_box;
+            BRepBndLib::AddOptimal(supp_raw, supp_box, Standard_False, Standard_False);
+            if (supp_box.IsVoid()) {
+                BRepBndLib::Add(supp_raw, supp_box);
+            }
+            if (!supp_box.IsVoid()) {
+                double sx0 = 0.0, sy0 = 0.0, sz0 = 0.0, sx1 = 0.0, sy1 = 0.0, sz1 = 0.0;
+                supp_box.Get(sx0, sy0, sz0, sx1, sy1, sz1);
+                if (std::isfinite(sx0) && std::isfinite(sy0) && std::isfinite(sz0) &&
+                    std::isfinite(sx1) && std::isfinite(sy1) && std::isfinite(sz1)) {
+                    cls.has_supplemental_bbox = true;
+                    cls.supplemental_bbox_min_mm[0] = sx0;
+                    cls.supplemental_bbox_min_mm[1] = sy0;
+                    cls.supplemental_bbox_min_mm[2] = sz0;
+                    cls.supplemental_bbox_max_mm[0] = sx1;
+                    cls.supplemental_bbox_max_mm[1] = sy1;
+                    cls.supplemental_bbox_max_mm[2] = sz1;
+                }
+            }
+            if (supplemental_out != nullptr) {
+                try {
+                    *supplemental_out =
+                        finalize_open_surface_shape(supp_raw, "ImportStepSupplemental");
+                } catch (...) {
+                    // Never abort a valid primary solid import if a construction patch has minor
+                    // BRepCheck blemishes; preserve the raw OCCT supplemental shape intact.
+                    *supplemental_out = std::make_unique<ShapeHandle>(supp_raw);
+                }
+            }
+        }
 
         constexpr double kMaxSupplementalAreaRatio = 0.05; // 5% of primary solid surface area
         const double area_ratio =
@@ -17323,6 +17652,46 @@ static const char* xcaf_dim_kind_name(XCAFDimTolObjects_DimensionType t) {
     }
 }
 
+static const char* xcaf_geom_tol_modif_name(XCAFDimTolObjects_GeomToleranceModif m) {
+    switch (m) {
+        case XCAFDimTolObjects_GeomToleranceModif_Any_Cross_Section: return "ANY_CROSS_SECTION";
+        case XCAFDimTolObjects_GeomToleranceModif_Common_Zone: return "COMMON_ZONE";
+        case XCAFDimTolObjects_GeomToleranceModif_Each_Radial_Element: return "EACH_RADIAL_ELEMENT";
+        case XCAFDimTolObjects_GeomToleranceModif_Free_State: return "FREE_STATE";
+        case XCAFDimTolObjects_GeomToleranceModif_Least_Material_Requirement: return "LEAST_MATERIAL_REQUIREMENT";
+        case XCAFDimTolObjects_GeomToleranceModif_Line_Element: return "LINE_ELEMENT";
+        case XCAFDimTolObjects_GeomToleranceModif_Major_Diameter: return "MAJOR_DIAMETER";
+        case XCAFDimTolObjects_GeomToleranceModif_Maximum_Material_Requirement: return "MAXIMUM_MATERIAL_REQUIREMENT";
+        case XCAFDimTolObjects_GeomToleranceModif_Minor_Diameter: return "MINOR_DIAMETER";
+        case XCAFDimTolObjects_GeomToleranceModif_Not_Convex: return "NOT_CONVEX";
+        case XCAFDimTolObjects_GeomToleranceModif_Pitch_Diameter: return "PITCH_DIAMETER";
+        case XCAFDimTolObjects_GeomToleranceModif_Reciprocity_Requirement: return "RECIPROCITY_REQUIREMENT";
+        case XCAFDimTolObjects_GeomToleranceModif_Separate_Requirement: return "SEPARATE_REQUIREMENT";
+        case XCAFDimTolObjects_GeomToleranceModif_Statistical_Tolerance: return "STATISTICAL_TOLERANCE";
+        case XCAFDimTolObjects_GeomToleranceModif_Tangent_Plane: return "TANGENT_PLANE";
+        case XCAFDimTolObjects_GeomToleranceModif_All_Around: return "ALL_AROUND";
+        case XCAFDimTolObjects_GeomToleranceModif_All_Over: return "ALL_OVER";
+        default: return "UNKNOWN";
+    }
+}
+
+static const char* xcaf_mat_req_name(XCAFDimTolObjects_GeomToleranceMatReqModif m) {
+    switch (m) {
+        case XCAFDimTolObjects_GeomToleranceMatReqModif_M: return "M";
+        case XCAFDimTolObjects_GeomToleranceMatReqModif_L: return "L";
+        default: return "";
+    }
+}
+
+static const char* xcaf_zone_modif_name(XCAFDimTolObjects_GeomToleranceZoneModif z) {
+    switch (z) {
+        case XCAFDimTolObjects_GeomToleranceZoneModif_Projected: return "projected";
+        case XCAFDimTolObjects_GeomToleranceZoneModif_Runout: return "runout";
+        case XCAFDimTolObjects_GeomToleranceZoneModif_NonUniform: return "non_uniform";
+        default: return "";
+    }
+}
+
 static char* dup_c_string(const std::string& s) {
     char* buf = static_cast<char*>(std::malloc(s.size() + 1));
     if (buf != nullptr) {
@@ -17495,15 +17864,25 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
         std::vector<uint32_t> fids2 = collect_face_ids(f2);
         if (!first_dim) os << ',';
         first_dim = false;
+        const double raw_lo = finite_or_zero(obj->GetLowerTolValue());
+        const double raw_hi = finite_or_zero(obj->GetUpperTolValue());
+        const bool is_pm = obj->IsDimWithPlusMinusTolerance();
+        const double signed_lo =
+            is_pm ? ((std::abs(raw_lo) < 1e-15) ? 0.0 : -raw_lo) : 0.0;
+        const bool is_ang =
+            (obj->GetType() == XCAFDimTolObjects_DimensionType_Location_Angular ||
+             obj->GetType() == XCAFDimTolObjects_DimensionType_Size_Angular);
         os << "{\"kind\":";
         append_json_escaped(os, xcaf_dim_kind_name(obj->GetType()));
         os << ",\"value\":" << finite_or_zero(obj->GetValue())
-           << ",\"is_plus_minus\":" << (obj->IsDimWithPlusMinusTolerance() ? "true" : "false")
-           << ",\"lower_tol\":" << finite_or_zero(obj->GetLowerTolValue())
-           << ",\"upper_tol\":" << finite_or_zero(obj->GetUpperTolValue())
+           << ",\"is_plus_minus\":" << (is_pm ? "true" : "false")
+           << ",\"lower_tol\":" << raw_lo
+           << ",\"lower_tol_signed\":" << signed_lo
+           << ",\"upper_tol\":" << raw_hi
            << ",\"is_range\":" << (obj->IsDimWithRange() ? "true" : "false")
            << ",\"lower_bound\":" << finite_or_zero(obj->GetLowerBound())
            << ",\"upper_bound\":" << finite_or_zero(obj->GetUpperBound())
+           << ",\"is_angular\":" << (is_ang ? "true" : "false")
            << ",\"semantic_name\":";
         append_json_escaped(os, xcaf_hstring_to_std(obj->GetSemanticName()));
         os << ",\"face_ids_first\":";
@@ -17559,6 +17938,17 @@ static std::string inspect_step_xcaf_pmi_json_impl(const std::string& path) {
         for (size_t k = 0; k < ordered_datums.size(); ++k) {
             if (k > 0) os << ',';
             append_json_escaped(os, ordered_datums[k].second);
+        }
+        const XCAFDimTolObjects_GeomToleranceModifiersSequence xcaf_mods = obj->GetModifiers();
+        os << "],\"material_requirement\":";
+        append_json_escaped(os, xcaf_mat_req_name(obj->GetMaterialRequirementModifier()));
+        os << ",\"zone_modifier\":";
+        append_json_escaped(os, xcaf_zone_modif_name(obj->GetZoneModifier()));
+        os << ",\"zone_modifier_value_mm\":" << finite_or_zero(obj->GetValueOfZoneModifier())
+           << ",\"modifiers\":[";
+        for (Standard_Integer mk = 1; mk <= xcaf_mods.Length(); ++mk) {
+            if (mk > 1) os << ',';
+            append_json_escaped(os, xcaf_geom_tol_modif_name(xcaf_mods.Value(mk)));
         }
         os << "],\"semantic_name\":";
         append_json_escaped(os, xcaf_hstring_to_std(obj->GetSemanticName()));
@@ -17715,16 +18105,54 @@ struct StepImportClassificationC {
     double supplemental_area_mm2;
     double raw_compound_volume_mm3;
     double raw_compound_area_mm2;
+    uint8_t has_supplemental_bbox;
+    double supplemental_bbox_min_mm[3];
+    double supplemental_bbox_max_mm[3];
     char* supplemental_names_lines;
     char* ambiguity_reasons_lines;
 };
 
-hainbuch::ShapeHandle* hainbuch_import_step_classified(
+struct PmiDatumExtC {
+    const char* letter;
+    uint32_t face_id;
+};
+
+struct PmiGdtExtC {
+    uint32_t gdt_type;
+    double tolerance_mm;
+    uint32_t face_id;
+    const char* datum_letter;
+    const char* note;
+    uint32_t modifier_bits;
+};
+
+struct PmiDimExtC {
+    uint32_t dim_kind;
+    const char* name;
+    const uint32_t* first_face_ids;
+    size_t first_face_count;
+    const uint32_t* second_face_ids;
+    size_t second_face_count;
+    uint8_t has_nominal;
+    double nominal_si;
+    uint8_t has_plus_minus;
+    double lower_tol_si;
+    double upper_tol_si;
+    uint8_t has_range;
+    double lower_limit_si;
+    double upper_limit_si;
+};
+
+hainbuch::ShapeHandle* hainbuch_import_step_classified_with_supplemental(
     const char* path_utf8,
     StepImportClassificationC* cls_out,
+    hainbuch::ShapeHandle** supplemental_out,
     char** err_out) {
     if (err_out != nullptr) {
         *err_out = nullptr;
+    }
+    if (supplemental_out != nullptr) {
+        *supplemental_out = nullptr;
     }
     if (cls_out != nullptr) {
         std::memset(cls_out, 0, sizeof(StepImportClassificationC));
@@ -17737,8 +18165,12 @@ hainbuch::ShapeHandle* hainbuch_import_step_classified(
     }
     try {
         hainbuch::StepImportClassificationCpp cls;
+        std::unique_ptr<hainbuch::ShapeHandle> supp_handle;
         std::unique_ptr<hainbuch::ShapeHandle> handle =
-            hainbuch::import_step_classified_impl(std::string(path_utf8), cls);
+            hainbuch::import_step_classified_impl(
+                std::string(path_utf8),
+                cls,
+                (supplemental_out != nullptr) ? &supp_handle : nullptr);
         if (cls_out != nullptr) {
             cls_out->classification_code = cls.classification_code;
             cls_out->solid_count = cls.solid_count;
@@ -17758,6 +18190,11 @@ hainbuch::ShapeHandle* hainbuch_import_step_classified(
             cls_out->supplemental_area_mm2 = cls.supplemental_area_mm2;
             cls_out->raw_compound_volume_mm3 = cls.raw_compound_volume_mm3;
             cls_out->raw_compound_area_mm2 = cls.raw_compound_area_mm2;
+            cls_out->has_supplemental_bbox = cls.has_supplemental_bbox ? 1u : 0u;
+            for (int k = 0; k < 3; ++k) {
+                cls_out->supplemental_bbox_min_mm[k] = cls.supplemental_bbox_min_mm[k];
+                cls_out->supplemental_bbox_max_mm[k] = cls.supplemental_bbox_max_mm[k];
+            }
 
             std::string names_joined;
             for (size_t i = 0; i < cls.supplemental_entity_names.size(); ++i) {
@@ -17777,6 +18214,9 @@ hainbuch::ShapeHandle* hainbuch_import_step_classified(
                 cls_out->ambiguity_reasons_lines = hainbuch::dup_c_string(reasons_joined);
             }
         }
+        if (supplemental_out != nullptr && supp_handle) {
+            *supplemental_out = supp_handle.release();
+        }
         return handle.release();
     } catch (const Standard_Failure& ex) {
         if (err_out != nullptr) {
@@ -17792,6 +18232,174 @@ hainbuch::ShapeHandle* hainbuch_import_step_classified(
     } catch (...) {
         if (err_out != nullptr) {
             *err_out = hainbuch::dup_c_string("E_IO|Unknown C++ exception in hainbuch_import_step_classified");
+        }
+        return nullptr;
+    }
+}
+
+hainbuch::ShapeHandle* hainbuch_import_step_classified(
+    const char* path_utf8,
+    StepImportClassificationC* cls_out,
+    char** err_out) {
+    return hainbuch_import_step_classified_with_supplemental(path_utf8, cls_out, nullptr, err_out);
+}
+
+bool hainbuch_export_step_ap242_semantic_pmi_ext(
+    const hainbuch::ShapeHandle* shape,
+    const char* path_utf8,
+    const char* part_name_utf8,
+    const PmiGdtExtC* gdts,
+    size_t n_gdts,
+    const PmiDatumExtC* datums,
+    size_t n_datums,
+    const PmiDimExtC* dims,
+    size_t n_dims,
+    char** err_out) {
+    if (err_out != nullptr) {
+        *err_out = nullptr;
+    }
+    if (shape == nullptr) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_NULL_SHAPE|Null shape pointer passed to AP242 PMI export");
+        }
+        return false;
+    }
+    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_INVALID_INPUT|STEP export path cannot be empty");
+        }
+        return false;
+    }
+    try {
+        std::vector<hainbuch::PmiGdtInputCpp> gdt_vec;
+        gdt_vec.reserve(n_gdts);
+        for (size_t i = 0; i < n_gdts; ++i) {
+            hainbuch::PmiGdtInputCpp item;
+            item.gdt_type = gdts[i].gdt_type;
+            item.tolerance_mm = gdts[i].tolerance_mm;
+            item.face_id = gdts[i].face_id;
+            item.datum_letter = (gdts[i].datum_letter != nullptr) ? std::string(gdts[i].datum_letter) : std::string();
+            item.note = (gdts[i].note != nullptr) ? std::string(gdts[i].note) : std::string();
+            item.modifier_bits = gdts[i].modifier_bits;
+            gdt_vec.push_back(std::move(item));
+        }
+
+        std::vector<hainbuch::PmiDatumInputCpp> datum_vec;
+        datum_vec.reserve(n_datums);
+        for (size_t i = 0; i < n_datums; ++i) {
+            hainbuch::PmiDatumInputCpp item;
+            item.letter = (datums[i].letter != nullptr) ? std::string(datums[i].letter) : std::string();
+            item.face_id = datums[i].face_id;
+            datum_vec.push_back(std::move(item));
+        }
+
+        std::vector<hainbuch::PmiDimInputCpp> dim_vec;
+        dim_vec.reserve(n_dims);
+        for (size_t i = 0; i < n_dims; ++i) {
+            hainbuch::PmiDimInputCpp item;
+            item.dim_kind = dims[i].dim_kind;
+            item.name = (dims[i].name != nullptr) ? std::string(dims[i].name) : std::string();
+            if (dims[i].first_face_ids != nullptr && dims[i].first_face_count > 0) {
+                item.first_face_ids.assign(
+                    dims[i].first_face_ids,
+                    dims[i].first_face_ids + dims[i].first_face_count);
+            }
+            if (dims[i].second_face_ids != nullptr && dims[i].second_face_count > 0) {
+                item.second_face_ids.assign(
+                    dims[i].second_face_ids,
+                    dims[i].second_face_ids + dims[i].second_face_count);
+            }
+            item.has_nominal = dims[i].has_nominal != 0;
+            item.nominal_si = dims[i].nominal_si;
+            item.has_plus_minus = dims[i].has_plus_minus != 0;
+            item.lower_tol_si = dims[i].lower_tol_si;
+            item.upper_tol_si = dims[i].upper_tol_si;
+            item.has_range = dims[i].has_range != 0;
+            item.lower_limit_si = dims[i].lower_limit_si;
+            item.upper_limit_si = dims[i].upper_limit_si;
+            dim_vec.push_back(std::move(item));
+        }
+
+        std::string pname = (part_name_utf8 != nullptr) ? std::string(part_name_utf8) : std::string();
+        hainbuch::export_step_ap242_semantic_pmi_impl(
+            *shape,
+            std::string(path_utf8),
+            pname,
+            gdt_vec,
+            datum_vec,
+            dim_vec);
+        return true;
+    } catch (const Standard_Failure& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(
+                std::string("E_IO|OCCT STEP AP242 PMI export error: ") + hainbuch::occt_err_msg(ex));
+        }
+        return false;
+    } catch (const std::exception& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(ex.what());
+        }
+        return false;
+    } catch (...) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_IO|Unknown C++ exception in hainbuch_export_step_ap242_semantic_pmi_ext");
+        }
+        return false;
+    }
+}
+
+hainbuch::ShapeHandle* hainbuch_import_brep_ascii(
+    const char* brep_utf8,
+    char** err_out) {
+    if (err_out != nullptr) {
+        *err_out = nullptr;
+    }
+    if (brep_utf8 == nullptr || brep_utf8[0] == '\0') {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_INVALID_INPUT|BREP ASCII payload cannot be empty");
+        }
+        return nullptr;
+    }
+    try {
+        hainbuch::OcctScopedLock lock(hainbuch::g_occt_kernel_mutex, "ImportBrepAscii");
+        std::istringstream iss(brep_utf8);
+        iss.imbue(std::locale::classic());
+        BRep_Builder builder;
+        TopoDS_Shape s;
+        BRepTools::Read(s, iss, builder);
+        if (s.IsNull()) {
+            if (err_out != nullptr) {
+                *err_out = hainbuch::dup_c_string("E_IO|OCCT BREP ASCII read produced null shape");
+            }
+            return nullptr;
+        }
+        TopTools_IndexedMapOfShape solids;
+        TopExp::MapShapes(s, TopAbs_SOLID, solids);
+        std::unique_ptr<hainbuch::ShapeHandle> handle;
+        if (solids.Extent() > 0) {
+            handle = hainbuch::finalize_solid(s, "ImportBrepAscii");
+        } else {
+            try {
+                handle = hainbuch::finalize_open_surface_shape(s, "ImportBrepAsciiSurface");
+            } catch (...) {
+                handle = std::make_unique<hainbuch::ShapeHandle>(s);
+            }
+        }
+        return handle.release();
+    } catch (const Standard_Failure& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(
+                std::string("E_IO|OCCT BREP ASCII import error: ") + hainbuch::occt_err_msg(ex));
+        }
+        return nullptr;
+    } catch (const std::exception& ex) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string(ex.what());
+        }
+        return nullptr;
+    } catch (...) {
+        if (err_out != nullptr) {
+            *err_out = hainbuch::dup_c_string("E_IO|Unknown C++ exception in hainbuch_import_brep_ascii");
         }
         return nullptr;
     }
