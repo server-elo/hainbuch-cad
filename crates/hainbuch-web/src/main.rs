@@ -2056,6 +2056,7 @@ fn sample_hainbuch_bracket() -> PartDocument {
 
     let sig = |x: f32| EdgeSignature {
         midpoint: [x, 8.0, -40.0],
+        midpoint_world_f64: Some([f64::from(x), 8.0, -40.0]),
         length_mm: 16.0,
         is_circular: false,
         radius_mm: 0.0,

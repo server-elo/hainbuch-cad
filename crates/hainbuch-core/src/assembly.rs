@@ -751,6 +751,204 @@ fn default_next_id() -> u32 {
     1
 }
 
+/// Content-addressed `Weak`-backed deduplication pool for immutable [`PartDocument`] snapshots.
+///
+/// Allows multi-step Undo/Redo snapshot stacks on large assemblies (`N = 48..256+` instances
+/// sharing a few unique parametric parts) to share one `Arc<PartDocument>` per unique part
+/// content across all retained snapshots without breaking [`ComponentSource::EmbeddedPart`]
+/// ownership or leaking evicted snapshots.
+#[derive(Debug, Default)]
+pub struct PartInternPool {
+    entries: HashMap<String, std::sync::Weak<PartDocument>>,
+}
+
+impl PartInternPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interns `part` by exact SHA-256 over its complete serialized JSON representation,
+    /// returning a shared `Arc<PartDocument>` when an identical live entry already exists.
+    pub fn intern(&mut self, part: &PartDocument) -> std::sync::Arc<PartDocument> {
+        let Ok(bytes) = serde_json::to_vec(part) else {
+            return std::sync::Arc::new(part.clone());
+        };
+        let key = crate::drawing::sha256_hex(&bytes);
+        if let Some(existing) = self.entries.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if self.entries.len() >= 256 {
+            self.entries.retain(|_, w| w.strong_count() > 0);
+        }
+        let arc = std::sync::Arc::new(part.clone());
+        self.entries.insert(key, std::sync::Arc::downgrade(&arc));
+        arc
+    }
+
+    /// Number of currently live (strongly referenced) deduplicated `PartDocument` entries.
+    pub fn live_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
+    /// Drops expired weak references from the pool.
+    pub fn prune_expired(&mut self) {
+        self.entries.retain(|_, w| w.strong_count() > 0);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompactComponentSource {
+    EmbeddedPart(std::sync::Arc<PartDocument>),
+    StepFile { path: PathBuf },
+    SubAssembly(std::sync::Arc<CompactAssemblySnapshot>),
+}
+
+#[derive(Debug, Clone)]
+struct CompactAssemblyComponent {
+    id: ComponentId,
+    name: String,
+    part_number: String,
+    source: CompactComponentSource,
+    translation_mm: [f64; 3],
+    rotation_deg: [f64; 3],
+    fixed: bool,
+    flexible: bool,
+    suppressed: bool,
+    color: [f32; 3],
+    material: Option<MaterialKind>,
+}
+
+/// Lossless, structurally shared Undo/Redo snapshot of an [`AssemblyDocument`].
+///
+/// Shares identical [`PartDocument`] payloads via `Arc<PartDocument>` across instances and
+/// snapshot history while preserving every component, subassembly, mate, pattern, assembly
+/// feature, in-context link, configuration, and private monotonic ID counter bit-for-bit.
+#[derive(Debug, Clone)]
+pub struct CompactAssemblySnapshot {
+    schema_version: u32,
+    name: String,
+    components: Vec<CompactAssemblyComponent>,
+    mates: Vec<AssemblyMate>,
+    patterns: Vec<AssemblyPattern>,
+    assembly_features: Vec<AssemblyFeature>,
+    in_context_links: Vec<InContextLink>,
+    configurations: Vec<AssemblyConfiguration>,
+    active_configuration: Option<String>,
+    exploded_factor: f64,
+    next_comp_id: ComponentId,
+    next_mate_id: MateId,
+    next_pattern_id: u32,
+    next_link_id: u32,
+}
+
+impl AssemblyDocument {
+    /// Captures a lossless, structurally shared [`CompactAssemblySnapshot`] using `pool`
+    /// to deduplicate identical embedded [`PartDocument`] payloads.
+    pub fn to_compact_snapshot(&self, pool: &mut PartInternPool) -> CompactAssemblySnapshot {
+        let components = self
+            .components
+            .iter()
+            .map(|c| {
+                let source = match &c.source {
+                    ComponentSource::EmbeddedPart(part) => {
+                        CompactComponentSource::EmbeddedPart(pool.intern(part))
+                    }
+                    ComponentSource::StepFile { path } => {
+                        CompactComponentSource::StepFile { path: path.clone() }
+                    }
+                    ComponentSource::SubAssembly(sub) => CompactComponentSource::SubAssembly(
+                        std::sync::Arc::new(sub.to_compact_snapshot(pool)),
+                    ),
+                };
+                CompactAssemblyComponent {
+                    id: c.id,
+                    name: c.name.clone(),
+                    part_number: c.part_number.clone(),
+                    source,
+                    translation_mm: c.translation_mm,
+                    rotation_deg: c.rotation_deg,
+                    fixed: c.fixed,
+                    flexible: c.flexible,
+                    suppressed: c.suppressed,
+                    color: c.color,
+                    material: c.material,
+                }
+            })
+            .collect();
+        CompactAssemblySnapshot {
+            schema_version: self.schema_version,
+            name: self.name.clone(),
+            components,
+            mates: self.mates.clone(),
+            patterns: self.patterns.clone(),
+            assembly_features: self.assembly_features.clone(),
+            in_context_links: self.in_context_links.clone(),
+            configurations: self.configurations.clone(),
+            active_configuration: self.active_configuration.clone(),
+            exploded_factor: self.exploded_factor,
+            next_comp_id: self.next_comp_id,
+            next_mate_id: self.next_mate_id,
+            next_pattern_id: self.next_pattern_id,
+            next_link_id: self.next_link_id,
+        }
+    }
+}
+
+impl CompactAssemblySnapshot {
+    /// Materializes a full [`AssemblyDocument`] identical to the snapshotted state.
+    pub fn to_document(&self) -> AssemblyDocument {
+        let components = self
+            .components
+            .iter()
+            .map(|c| {
+                let source = match &c.source {
+                    CompactComponentSource::EmbeddedPart(part) => {
+                        ComponentSource::EmbeddedPart(Box::new((**part).clone()))
+                    }
+                    CompactComponentSource::StepFile { path } => {
+                        ComponentSource::StepFile { path: path.clone() }
+                    }
+                    CompactComponentSource::SubAssembly(sub) => {
+                        ComponentSource::SubAssembly(Box::new(sub.to_document()))
+                    }
+                };
+                AssemblyComponent {
+                    id: c.id,
+                    name: c.name.clone(),
+                    part_number: c.part_number.clone(),
+                    source,
+                    translation_mm: c.translation_mm,
+                    rotation_deg: c.rotation_deg,
+                    fixed: c.fixed,
+                    flexible: c.flexible,
+                    suppressed: c.suppressed,
+                    color: c.color,
+                    material: c.material,
+                }
+            })
+            .collect();
+        AssemblyDocument {
+            schema_version: self.schema_version,
+            name: self.name.clone(),
+            components,
+            mates: self.mates.clone(),
+            patterns: self.patterns.clone(),
+            assembly_features: self.assembly_features.clone(),
+            in_context_links: self.in_context_links.clone(),
+            configurations: self.configurations.clone(),
+            active_configuration: self.active_configuration.clone(),
+            exploded_factor: self.exploded_factor,
+            next_comp_id: self.next_comp_id,
+            next_mate_id: self.next_mate_id,
+            next_pattern_id: self.next_pattern_id,
+            next_link_id: self.next_link_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssemblyCollision {
     pub comp_a_id: ComponentId,
@@ -10127,16 +10325,27 @@ impl SparseGivensQr {
         (k, u_mat)
     }
 
-    /// Exact `O(nnz(R))` reverse dependency propagation through upper-triangular `R` in reverse pivot order.
-    /// Marks every coordinate `col` that is either a free column (`pivot_rank[col].is_none()`) or depends
-    /// transitively on a free column during back-substitution. Any coordinate with `movable[col] == false`
-    /// is mathematically proven identically zero across the entire nullspace `ker(R)`.
+    /// `O(nnz(R))` algebraic nullspace support detection through upper-triangular `R`.
+    ///
+    /// First computes exact symbolic reachability from free columns (`pivot_rank[c].is_none()`)
+    /// so unreachable pivot columns are skipped in O(1). For symbolically reachable pivot columns,
+    /// runs `8` deterministic independent back-substitutions `v^(k) in ker(R)` (`R v^(k) = 0`)
+    /// using SplitMix64 continuous-mantissa free-coordinate probes so orthogonal Givens fill-in
+    /// that algebraically cancels to zero (e.g. a genuinely grounded/locked subset coupled to a
+    /// `rem > 64` floating chain) is NOT falsely marked movable (`Unverified`), while every free
+    /// coordinate, weak uncancelled coupling, or ill-conditioned/non-finite pivot remains strictly
+    /// marked movable (never falsely `FullyConstrained`).
     fn movable_coordinates(&self) -> Vec<bool> {
-        let mut movable = vec![false; self.n_cols];
+        let mut sym_movable = vec![false; self.n_cols];
+        let mut free_cols = Vec::new();
         for c in 0..self.n_cols {
             if self.pivot_rank[c].is_none() {
-                movable[c] = true;
+                sym_movable[c] = true;
+                free_cols.push(c);
             }
+        }
+        if free_cols.is_empty() {
+            return sym_movable;
         }
         for &(piv_col, ref cols) in self.r_rows.iter().rev() {
             let diag_abs = cols
@@ -10146,9 +10355,68 @@ impl SparseGivensQr {
             let coup_tol = (diag_abs * 1e-12).max(1e-15);
             if cols
                 .iter()
-                .any(|&(c, v)| c != piv_col && v.abs() > coup_tol && movable[c])
+                .any(|&(c, v)| c != piv_col && v.abs() > coup_tol && sym_movable[c])
             {
-                movable[piv_col] = true;
+                sym_movable[piv_col] = true;
+            }
+        }
+
+        let mut movable = vec![false; self.n_cols];
+        for &fc in &free_cols {
+            movable[fc] = true;
+        }
+
+        const N_PROBES: usize = 8;
+        let mut v = vec![0.0_f64; self.n_cols];
+        for probe_idx in 0..N_PROBES {
+            v.fill(0.0);
+            for (fi, &fc) in free_cols.iter().enumerate() {
+                let mut z = ((probe_idx as u64).wrapping_add(1))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((fi as u64).wrapping_add(0x517C_C1B7_2722_0A95))
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    ^ (fc as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let sign = if (z & 1) == 0 { 1.0 } else { -1.0 };
+                let frac = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                v[fc] = sign * (0.25 + 0.75 * frac);
+            }
+            for &(piv_col, ref cols) in self.r_rows.iter().rev() {
+                if !sym_movable[piv_col] {
+                    continue;
+                }
+                let diag = cols
+                    .binary_search_by_key(&piv_col, |&(c, _)| c)
+                    .ok()
+                    .map_or(0.0, |idx| cols[idx].1);
+                if !diag.is_finite() || diag.abs() <= 1e-15 {
+                    movable[piv_col] = true;
+                    continue;
+                }
+                let mut sum = 0.0_f64;
+                let mut abs_sum = 0.0_f64;
+                for &(col, val) in cols {
+                    if col != piv_col {
+                        let term = val * v[col];
+                        sum += term;
+                        abs_sum += term.abs();
+                    }
+                }
+                let inv_diag = 1.0 / diag;
+                let v_piv = -sum * inv_diag;
+                let row_scale = abs_sum * inv_diag.abs();
+                if !v_piv.is_finite() || !row_scale.is_finite() {
+                    movable[piv_col] = true;
+                    v[piv_col] = 0.0;
+                    continue;
+                }
+                v[piv_col] = v_piv;
+                let cancel_tol = (row_scale * 1e-10).max(1e-12);
+                if v_piv.abs() > cancel_tol {
+                    movable[piv_col] = true;
+                }
             }
         }
         movable

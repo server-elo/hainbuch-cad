@@ -1766,6 +1766,10 @@ pub struct StepPmiDatumRecord {
     pub datum_feature_entity_id: Option<u64>,
     pub target_face_entity_ids: Vec<u64>,
     pub target_faces: Vec<StepTargetFaceInfo>,
+    /// Any non-`ADVANCED_FACE` geometry items (e.g. `EDGE_CURVE`, `VERTEX_POINT`) bound via
+    /// `GEOMETRIC_ITEM_SPECIFIC_USAGE` to this datum aspect (surfaced fail-closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_face_target_entity_ids: Vec<(u64, String)>,
 }
 
 /// Kind of ISO 10303-242 semantic dimensional characteristic.
@@ -1810,6 +1814,15 @@ pub struct StepPmiDimensionRecord {
     pub lower_limit_rad: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upper_limit_rad: Option<f64>,
+    /// Whether the Part-21 entity explicitly declared a secondary `SHAPE_ASPECT` reference.
+    #[serde(default)]
+    pub has_secondary_aspect_ref: bool,
+    /// Non-`ADVANCED_FACE` items (e.g. `EDGE_CURVE`) referenced on the primary aspect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_non_face_entity_ids: Vec<(u64, String)>,
+    /// Non-`ADVANCED_FACE` items (e.g. `EDGE_CURVE`) referenced on the secondary aspect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_non_face_entity_ids: Vec<(u64, String)>,
 }
 
 /// ISO 10303-242 Geometric Tolerance characteristic type.
@@ -1855,6 +1868,9 @@ pub struct StepPmiGeomToleranceRecord {
     pub is_composite_member: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datum_modifiers: Vec<String>,
+    /// Non-`ADVANCED_FACE` items (e.g. `EDGE_CURVE`) referenced on the tolerance target aspect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_face_target_entity_ids: Vec<(u64, String)>,
 }
 
 /// Complete ISO 10303-242 semantic PMI report extracted directly from Part-21 STEP text.
@@ -2335,49 +2351,55 @@ fn extract_face_boundary_points_mm(
             let eargs = split_p21_args(&ec.args_raw);
             let v1_id = eargs.get(1).and_then(|a| parse_p21_ref(a));
             let v2_id = eargs.get(2).and_then(|a| parse_p21_ref(a));
-            if let Some(p1) = v1_id.and_then(&vertex_point_mm) {
+            let p1_opt = v1_id.and_then(&vertex_point_mm);
+            let p2_opt = v2_id.and_then(&vertex_point_mm);
+            if let Some(p1) = p1_opt {
                 push_pt(p1);
             }
-            if let Some(p2) = v2_id.and_then(&vertex_point_mm) {
+            if let Some(p2) = p2_opt {
                 if v2_id != v1_id {
                     push_pt(p2);
                 }
             }
-            // For closed full circles (v1 == v2), sample 4 cardinal points in the circle plane
-            // so bounding box & centroid reflect the full circle rather than just the single seam vertex.
-            if v1_id.is_some() && v1_id == v2_id {
-                if let Some(curve_id) = eargs.get(3).and_then(|a| parse_p21_ref(a)) {
-                    if let Some(curve) = entities.get(&curve_id) {
-                        if curve.kind == "CIRCLE" {
-                            let cargs = split_p21_args(&curve.args_raw);
-                            if let (Some(ax_id), Some(r_nat)) = (
-                                cargs.get(1).and_then(|a| parse_p21_ref(a)),
-                                cargs.get(2).and_then(|a| parse_p21_f64(a)),
-                            ) {
-                                let r_mm = r_nat * length_scale_mm;
-                                if r_mm.is_finite() && r_mm > 0.0 {
-                                    if let Some((Some(c), Some(z), x_opt)) =
-                                        extract_axis2_placement(entities, ax_id, length_scale_mm)
-                                    {
-                                        let u = x_opt.unwrap_or_else(|| {
-                                            let seed = if z[0].abs() < 0.9 {
-                                                [1.0, 0.0, 0.0]
-                                            } else {
-                                                [0.0, 1.0, 0.0]
-                                            };
-                                            unitize_vec3([
-                                                z[1] * seed[2] - z[2] * seed[1],
-                                                z[2] * seed[0] - z[0] * seed[2],
-                                                z[0] * seed[1] - z[1] * seed[0],
-                                            ])
-                                            .unwrap_or([1.0, 0.0, 0.0])
-                                        });
-                                        let v = unitize_vec3([
-                                            z[1] * u[2] - z[2] * u[1],
-                                            z[2] * u[0] - z[0] * u[2],
-                                            z[0] * u[1] - z[1] * u[0],
+            let same_sense = !eargs
+                .get(4)
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case(".F."));
+            // Sample interior points along curved edges (`CIRCLE` full circles & partial arcs, and
+            // `B_SPLINE_CURVE*` control poles) so split half-cylinders and fillet arcs sharing
+            // identical seam vertices still obtain distinct, true 3D bounding boxes and centroids!
+            if let Some(curve_id) = eargs.get(3).and_then(|a| parse_p21_ref(a)) {
+                if let Some(curve) = entities.get(&curve_id) {
+                    if curve.kind == "CIRCLE" {
+                        let cargs = split_p21_args(&curve.args_raw);
+                        if let (Some(ax_id), Some(r_nat)) = (
+                            cargs.get(1).and_then(|a| parse_p21_ref(a)),
+                            cargs.get(2).and_then(|a| parse_p21_f64(a)),
+                        ) {
+                            let r_mm = r_nat * length_scale_mm;
+                            if r_mm.is_finite() && r_mm > 0.0 {
+                                if let Some((Some(c), Some(z), x_opt)) =
+                                    extract_axis2_placement(entities, ax_id, length_scale_mm)
+                                {
+                                    let u = x_opt.unwrap_or_else(|| {
+                                        let seed = if z[0].abs() < 0.9 {
+                                            [1.0, 0.0, 0.0]
+                                        } else {
+                                            [0.0, 1.0, 0.0]
+                                        };
+                                        unitize_vec3([
+                                            z[1] * seed[2] - z[2] * seed[1],
+                                            z[2] * seed[0] - z[0] * seed[2],
+                                            z[0] * seed[1] - z[1] * seed[0],
                                         ])
-                                        .unwrap_or([0.0, 1.0, 0.0]);
+                                        .unwrap_or([1.0, 0.0, 0.0])
+                                    });
+                                    let v = unitize_vec3([
+                                        z[1] * u[2] - z[2] * u[1],
+                                        z[2] * u[0] - z[0] * u[2],
+                                        z[0] * u[1] - z[1] * u[0],
+                                    ])
+                                    .unwrap_or([0.0, 1.0, 0.0]);
+                                    if v1_id.is_some() && v1_id == v2_id {
                                         for (su, sv) in
                                             [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
                                         {
@@ -2387,6 +2409,79 @@ fn extract_face_boundary_points_mm(
                                                 c[2] + r_mm * (su * u[2] + sv * v[2]),
                                             ]);
                                         }
+                                    } else if let (Some(p1), Some(p2)) = (p1_opt, p2_opt) {
+                                        let d1 = [p1[0] - c[0], p1[1] - c[1], p1[2] - c[2]];
+                                        let d2 = [p2[0] - c[0], p2[1] - c[1], p2[2] - c[2]];
+                                        let t1 = vec3_dot_f64(d1, v).atan2(vec3_dot_f64(d1, u));
+                                        let t2 = vec3_dot_f64(d2, v).atan2(vec3_dot_f64(d2, u));
+                                        let tau = std::f64::consts::TAU;
+                                        let (sign, raw_dt) = if same_sense {
+                                            (1.0, (t2 - t1).rem_euclid(tau))
+                                        } else {
+                                            (-1.0, (t1 - t2).rem_euclid(tau))
+                                        };
+                                        let dt = if raw_dt < 1e-6 { tau } else { raw_dt };
+                                        for frac in [0.25_f64, 0.5, 0.75] {
+                                            let ang = t1 + sign * frac * dt;
+                                            let (s_ang, c_ang) = ang.sin_cos();
+                                            push_pt([
+                                                c[0] + r_mm * (c_ang * u[0] + s_ang * v[0]),
+                                                c[1] + r_mm * (c_ang * u[1] + s_ang * v[1]),
+                                                c[2] + r_mm * (c_ang * u[2] + s_ang * v[2]),
+                                            ]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if curve.kind == "B_SPLINE_CURVE_WITH_KNOTS"
+                        || curve.kind == "B_SPLINE_CURVE"
+                        || (curve.kind == "__COMPLEX__"
+                            && curve
+                                .args_raw
+                                .to_ascii_uppercase()
+                                .contains("B_SPLINE_CURVE"))
+                    {
+                        let cp_ids = if curve.kind == "__COMPLEX__" {
+                            extract_clause_paren_inner(&curve.args_raw, "B_SPLINE_CURVE")
+                                .and_then(|inner| {
+                                    split_p21_args(inner).get(1).map(|a| parse_p21_ref_list(a))
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            split_p21_args(&curve.args_raw)
+                                .get(2)
+                                .map(|a| parse_p21_ref_list(a))
+                                .unwrap_or_default()
+                        };
+                        let cps: Vec<[f64; 3]> = cp_ids
+                            .into_iter()
+                            .filter_map(|cp_id| {
+                                let cp = entities.get(&cp_id)?;
+                                if cp.kind != "CARTESIAN_POINT" {
+                                    return None;
+                                }
+                                let p = split_p21_args(&cp.args_raw)
+                                    .get(1)
+                                    .and_then(|a| parse_p21_vec3(a))?;
+                                Some([
+                                    p[0] * length_scale_mm,
+                                    p[1] * length_scale_mm,
+                                    p[2] * length_scale_mm,
+                                ])
+                            })
+                            .collect();
+                        if cps.len() >= 3 {
+                            let interior = &cps[1..cps.len() - 1];
+                            if interior.len() <= 3 {
+                                for &pt in interior {
+                                    push_pt(pt);
+                                }
+                            } else {
+                                let n = interior.len();
+                                for idx in [n / 4, n / 2, (3 * n) / 4] {
+                                    if let Some(&pt) = interior.get(idx) {
+                                        push_pt(pt);
                                     }
                                 }
                             }
@@ -2768,9 +2863,10 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
     };
     let geom_scale_mm = file_length_scale_mm.unwrap_or(1.0);
 
-    // Build SHAPE_ASPECT -> target ADVANCED_FACE graph via GEOMETRIC_ITEM_SPECIFIC_USAGE
-    // and SHAPE_ASPECT_RELATIONSHIP (composite/group aspects).
+    // Build SHAPE_ASPECT -> target ADVANCED_FACE (and non-face, e.g. EDGE_CURVE) graph via
+    // GEOMETRIC_ITEM_SPECIFIC_USAGE and SHAPE_ASPECT_RELATIONSHIP (composite/group aspects).
     let mut gisu_faces_by_aspect: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut gisu_non_face_by_aspect: BTreeMap<u64, Vec<(u64, String)>> = BTreeMap::new();
     let mut aspect_children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut datum_to_feature: BTreeMap<u64, u64> = BTreeMap::new();
     let mut dim_char_reps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -2788,11 +2884,20 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
                     args.get(2).and_then(|a| parse_p21_ref(a)),
                     args.get(4).and_then(|a| parse_p21_ref(a)),
                 ) {
-                    if entities
-                        .get(&item_id)
-                        .is_some_and(|e| e.kind == "ADVANCED_FACE")
-                    {
-                        gisu_faces_by_aspect.entry(sa_id).or_default().push(item_id);
+                    if let Some(target_ent) = entities.get(&item_id) {
+                        if target_ent.kind == "ADVANCED_FACE" {
+                            gisu_faces_by_aspect.entry(sa_id).or_default().push(item_id);
+                        } else {
+                            gisu_non_face_by_aspect
+                                .entry(sa_id)
+                                .or_default()
+                                .push((item_id, target_ent.kind.clone()));
+                        }
+                    } else {
+                        gisu_non_face_by_aspect
+                            .entry(sa_id)
+                            .or_default()
+                            .push((item_id, "MISSING_ENTITY".into()));
                     }
                 }
             }
@@ -2940,6 +3045,34 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
         faces
     };
 
+    let resolve_aspect_non_face_items = |root_sa: u64| -> Vec<(u64, String)> {
+        let mut items = Vec::new();
+        let mut seen_items: BTreeSet<u64> = BTreeSet::new();
+        let mut seen_sa: BTreeSet<u64> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<(u64, usize)> = std::collections::VecDeque::new();
+        seen_sa.insert(root_sa);
+        queue.push_back((root_sa, 0));
+        while let Some((sa, depth)) = queue.pop_front() {
+            if let Some(direct) = gisu_non_face_by_aspect.get(&sa) {
+                for (iid, kind) in direct {
+                    if seen_items.insert(*iid) {
+                        items.push((*iid, kind.clone()));
+                    }
+                }
+            }
+            if depth < 32 {
+                if let Some(kids) = aspect_children.get(&sa) {
+                    for &kid in kids {
+                        if seen_sa.insert(kid) {
+                            queue.push_back((kid, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        items
+    };
+
     let build_face_infos = |face_ids: &[u64]| -> Vec<StepTargetFaceInfo> {
         face_ids
             .iter()
@@ -2965,6 +3098,8 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
         }
         let df_id = datum_to_feature.get(&ent.id).copied();
         let face_ids = df_id.map_or_else(Vec::new, &resolve_aspect_faces);
+        let non_face_target_entity_ids =
+            df_id.map_or_else(Vec::new, &resolve_aspect_non_face_items);
         let target_faces = build_face_infos(&face_ids);
         datums.push(StepPmiDatumRecord {
             datum_entity_id: ent.id,
@@ -2972,6 +3107,7 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             datum_feature_entity_id: df_id,
             target_face_entity_ids: face_ids,
             target_faces,
+            non_face_target_entity_ids,
         });
     }
 
@@ -3188,6 +3324,10 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
 
         let target_face_entity_ids = primary_sa.map_or_else(Vec::new, &resolve_aspect_faces);
         let secondary_face_entity_ids = secondary_sa.map_or_else(Vec::new, &resolve_aspect_faces);
+        let primary_non_face_entity_ids =
+            primary_sa.map_or_else(Vec::new, &resolve_aspect_non_face_items);
+        let secondary_non_face_entity_ids =
+            secondary_sa.map_or_else(Vec::new, &resolve_aspect_non_face_items);
         let target_faces = build_face_infos(&target_face_entity_ids);
         let secondary_faces = build_face_infos(&secondary_face_entity_ids);
 
@@ -3216,6 +3356,9 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             upper_tol_rad,
             lower_limit_rad,
             upper_limit_rad,
+            has_secondary_aspect_ref: secondary_sa.is_some(),
+            primary_non_face_entity_ids,
+            secondary_non_face_entity_ids,
         });
     }
 
@@ -3366,6 +3509,8 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             .and_then(|tid| entities.get(&tid))
             .is_some_and(|t| t.kind == "PRODUCT_DEFINITION_SHAPE");
         let target_face_entity_ids = target_sa_id.map_or_else(Vec::new, &resolve_aspect_faces);
+        let non_face_target_entity_ids =
+            target_sa_id.map_or_else(Vec::new, &resolve_aspect_non_face_items);
         let target_faces = build_face_infos(&target_face_entity_ids);
 
         geom_tolerances.push(StepPmiGeomToleranceRecord {
@@ -3384,6 +3529,7 @@ pub fn parse_step_ap242_semantic_pmi(step_text: &str) -> StepAp242PmiReport {
             projected_zone_length_mm,
             is_composite_member,
             datum_modifiers,
+            non_face_target_entity_ids,
         });
     }
 
@@ -3582,7 +3728,10 @@ pub fn audit_step_part21_graph(step_text: &str) -> StepPart21GraphAudit {
         }
     }
     for dim in &pmi.dimensions {
-        if !dim.target_face_entity_ids.is_empty() {
+        let has_required_faces = !dim.target_face_entity_ids.is_empty()
+            && (dim.kind != StepPmiDimensionKind::Location
+                || !dim.secondary_face_entity_ids.is_empty());
+        if has_required_faces {
             pmi_aspects_with_valid_faces += 1;
         } else {
             pmi_aspects_without_faces += 1;
@@ -3700,6 +3849,120 @@ pub struct HydratedStepDimension {
     pub secondary_faces: Vec<HydratedStepFaceBinding>,
 }
 
+impl HydratedStepDimension {
+    /// Expected number of member faces on the primary feature aspect.
+    pub fn expected_primary_members(&self) -> usize {
+        if !self.target_faces.is_empty() {
+            self.target_faces.len()
+        } else {
+            usize::from(self.target_face_id.is_some() || self.tnp_face_key.is_some())
+        }
+    }
+
+    /// Number of currently resolved member faces on the primary feature aspect.
+    pub fn resolved_primary_members(&self) -> usize {
+        if !self.target_faces.is_empty() {
+            self.target_faces
+                .iter()
+                .filter(|fb| fb.target_face_id.is_some())
+                .count()
+        } else {
+            usize::from(self.target_face_id.is_some())
+        }
+    }
+
+    /// Expected number of member faces on the secondary feature aspect (non-zero for `Location`).
+    pub fn expected_secondary_members(&self) -> usize {
+        self.secondary_faces.len()
+    }
+
+    /// Number of currently resolved member faces on the secondary feature aspect.
+    pub fn resolved_secondary_members(&self) -> usize {
+        self.secondary_faces
+            .iter()
+            .filter(|fb| fb.target_face_id.is_some())
+            .count()
+    }
+
+    /// Whether this dimension requires a secondary feature reference (`DIMENSIONAL_LOCATION` / `ANGULAR_LOCATION`).
+    pub fn requires_secondary_target(&self) -> bool {
+        self.kind == StepPmiDimensionKind::Location
+    }
+
+    /// True if any declared primary or secondary multi-face member failed to resolve.
+    pub fn has_partial_member_loss(&self) -> bool {
+        let prim_partial = !self.target_faces.is_empty()
+            && self.resolved_primary_members() < self.target_faces.len();
+        let sec_partial = !self.secondary_faces.is_empty()
+            && self.resolved_secondary_members() < self.secondary_faces.len();
+        prim_partial || sec_partial
+    }
+}
+
+/// Persistent multi-face binding scope (`resolved_members / expected_members`) for a hydrated
+/// ISO 10303-242 Datum feature (e.g. split cylindrical Datum B or coplanar multi-pad Datum A),
+/// surviving `.hcad`/`.hcproj` Save/Reopen and parametric TNP-Edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydratedStepDatumScope {
+    pub letter: String,
+    pub datum_entity_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_feature_entity_id: Option<u64>,
+    pub expected_members: usize,
+    pub resolved_members: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_faces: Vec<HydratedStepFaceBinding>,
+}
+
+impl HydratedStepDatumScope {
+    pub fn is_complete(&self) -> bool {
+        self.expected_members > 0 && self.resolved_members >= self.expected_members
+    }
+
+    pub fn resolved_live_face_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for fb in &self.member_faces {
+            if let Some(fid) = fb.target_face_id {
+                if !out.contains(&fid) {
+                    out.push(fid);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Persistent multi-face binding scope (`resolved_members / expected_members`) for a hydrated
+/// ISO 10303-242 GD&T feature control frame, surviving `.hcad`/`.hcproj` Save/Reopen and TNP-Edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydratedStepGdtScope {
+    /// Index into `PartDocument::pmi_gdt`.
+    pub gdt_index: usize,
+    pub step_entity_id: u64,
+    pub expected_members: usize,
+    pub resolved_members: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_faces: Vec<HydratedStepFaceBinding>,
+}
+
+impl HydratedStepGdtScope {
+    pub fn is_complete(&self) -> bool {
+        self.expected_members > 0 && self.resolved_members >= self.expected_members
+    }
+
+    pub fn resolved_live_face_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for fb in &self.member_faces {
+            if let Some(fid) = fb.target_face_id {
+                if !out.contains(&fid) {
+                    out.push(fid);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Explicit fail-closed category for unsupported, complex, or unresolved STEP AP242 PMI items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepPmiUnsupportedKind {
@@ -3713,6 +3976,16 @@ pub enum StepPmiUnsupportedKind {
     UnsupportedToleranceType,
     UnresolvedTargetFace,
     UnresolvableUnit,
+    /// Two or more live B-Rep faces matched a STEP target face with indistinguishable 3D geometry
+    /// (fail-closed: never broken by arbitrary `FaceId` tie-breaker or cross-feature XCAF union).
+    AmbiguousTargetFace,
+    /// A multi-face STEP feature (`COMPOSITE_SHAPE_ASPECT` / split cylinder / multi-pad datum)
+    /// resolved only a strict subset of its expected member faces (`resolved < expected`).
+    PartialMultiFaceResolution,
+    /// A two-feature dimension (`DIMENSIONAL_LOCATION` / `ANGULAR_LOCATION`) lacked a resolved
+    /// required secondary feature reference (missing aspect, unreachable face, or non-face
+    /// `EDGE_CURVE` target).
+    MissingRequiredSecondaryTarget,
 }
 
 /// Transparent fail-closed record of an unsupported/complex PMI construct or unresolved target
@@ -3782,9 +4055,16 @@ pub struct StepPmiHydrationReport {
     pub total_step_dimensions: usize,
     pub hydrated_dimensions: usize,
     pub unresolved_target_count: usize,
+    #[serde(default)]
+    pub ambiguous_target_count: usize,
+    #[serde(default)]
+    pub partial_multi_face_count: usize,
+    #[serde(default)]
+    pub missing_secondary_target_count: usize,
     pub unsupported_or_complex_count: usize,
-    /// Fail-closed release-readiness gate: `true` ONLY when every datum, dimension, and tolerance
-    /// resolved cleanly to live solid faces in SI units with zero unsupported/complex modifiers.
+    /// Fail-closed release-readiness gate: `true` ONLY when every datum, dimension (primary AND
+    /// required secondary roles), and tolerance resolved all expected members cleanly and
+    /// unambiguously to live solid faces in SI units with zero unsupported/complex modifiers.
     pub is_release_grade_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -3794,7 +4074,9 @@ pub struct StepPmiHydrationReport {
 #[derive(Debug, Clone)]
 pub struct StepPmiHydrationOutput {
     pub datums: Vec<crate::drawing::DatumTag>,
+    pub datum_scopes: Vec<HydratedStepDatumScope>,
     pub gdt: Vec<crate::drawing::GdtCallout>,
+    pub gdt_scopes: Vec<HydratedStepGdtScope>,
     pub gdt_modifiers: Vec<HydratedStepGdtModifier>,
     pub dimensions: Vec<HydratedStepDimension>,
     pub unsupported_or_complex: Vec<StepPmiUnsupportedRecord>,
@@ -3909,8 +4191,9 @@ fn surface_kind_matches_xcaf_str(live: hainbuch_kernel::SurfaceKind, xcaf_kind: 
 }
 
 /// Maps XCAF `STEPCAFControl_Reader` face IDs to live imported solid `FaceInfo::id` strictly by
-/// 6-DOF 3D geometric correspondence (surface type, area, centroid, normal, bbox, radius) — NEVER
-/// blindly trusting raw face indices across readers.
+/// unambiguous 6-DOF 3D geometric correspondence (surface type, area, centroid, normal, bbox, radius)
+/// — NEVER blindly trusting raw face indices across readers or tie-breaking ambiguous matches by
+/// arbitrary `FaceId`.
 fn map_xcaf_faces_to_live_solid(
     xcaf: &StepXcafPmiReport,
     mesh: &hainbuch_kernel::RenderMesh,
@@ -3918,8 +4201,9 @@ fn map_xcaf_faces_to_live_solid(
 ) -> BTreeMap<u32, u32> {
     let mut out = BTreeMap::new();
     let pos_tol = (char_len_mm * 1e-3).clamp(0.05, 0.5);
+    let ambig_eps = (char_len_mm * 2e-4).clamp(0.02, 0.15);
     for xg in &xcaf.face_geometries {
-        let mut best: Option<(u32, f64)> = None;
+        let mut cands: Vec<(u32, f64)> = Vec::new();
         for f in &mesh.faces {
             if !surface_kind_matches_xcaf_str(f.surface_type, &xg.surface_kind) {
                 continue;
@@ -3958,32 +4242,63 @@ fn map_xcaf_faces_to_live_solid(
                 }
             }
             let score = cen_dist + 0.5 * bdiff + 5.0 * area_rel;
-            if best.is_none_or(|(_, s)| score < s) {
-                best = Some((f.id, score));
-            }
+            cands.push((f.id, score));
         }
-        if let Some((live_id, _)) = best {
-            out.insert(xg.face_id, live_id);
+        cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some(&(best_id, s0)) = cands.first() {
+            let is_ambig = cands
+                .get(1)
+                .is_some_and(|&(_, s1)| (s1 - s0) <= ambig_eps && s1 <= s0 * 1.25 + ambig_eps);
+            if !is_ambig {
+                out.insert(xg.face_id, best_id);
+            }
         }
     }
     out
 }
 
-/// Resolves a single STEP Part-21 `StepTargetFaceInfo` to a live solid face strictly via 3D
+enum StepFaceMatchOutcome {
+    Resolved { live_face_id: u32 },
+    Ambiguous { candidate_face_ids: Vec<u32> },
+    Unresolved,
+}
+
+/// Resolves a single STEP Part-21 `StepTargetFaceInfo` to a live solid face strictly via pure 3D
 /// geometric correspondence (surface type, cylinder axis/diameter, plane normal/offset, and
-/// boundary vertex bbox/centroid), optionally cross-checked against geometrically mapped XCAF
-/// candidate faces. Fails closed (`None`) if no live face matches within tight geometric tolerances.
+/// boundary vertex/arc/B-spline bbox & centroid). Fails closed as `Ambiguous` when two or more
+/// live faces are geometrically indistinguishable (NEVER tie-breaking by arbitrary `FaceId` or
+/// allowing a cross-feature XCAF hint union to override geometric distance).
 fn resolve_step_face_to_live_solid(
     step_face: &StepTargetFaceInfo,
     mesh: &hainbuch_kernel::RenderMesh,
     char_len_mm: f64,
-    xcaf_hint_live_ids: Option<&BTreeSet<u32>>,
-    already_claimed: &BTreeSet<u32>,
-) -> Option<(u32, String)> {
+) -> StepFaceMatchOutcome {
     let linear_tol = (char_len_mm * 1e-3).clamp(0.05, 0.5);
     let bbox_tol = (char_len_mm * 5e-3).clamp(0.5, 3.0);
+    let ambig_eps = (char_len_mm * 2e-4).clamp(0.02, 0.15);
 
-    let mut candidates: Vec<(u32, f64, bool)> = Vec::new();
+    let has_plane_geom = step_face.plane_normal.is_some() && step_face.plane_origin_mm.is_some();
+    let has_vertex_bbox =
+        step_face.vertex_bbox_min_mm.is_some() && step_face.vertex_bbox_max_mm.is_some();
+    match step_face.surface_kind {
+        StepPmiFaceSurfaceKind::Plane => {
+            if !has_plane_geom && !has_vertex_bbox {
+                return StepFaceMatchOutcome::Unresolved;
+            }
+        }
+        StepPmiFaceSurfaceKind::Cylinder => {
+            if step_face.cylinder_diameter_mm.is_none() && !has_plane_geom && !has_vertex_bbox {
+                return StepFaceMatchOutcome::Unresolved;
+            }
+        }
+        _ => {
+            if !has_vertex_bbox {
+                return StepFaceMatchOutcome::Unresolved;
+            }
+        }
+    }
+
+    let mut candidates: Vec<(u32, f64)> = Vec::new();
     for f in &mesh.faces {
         if !surface_kind_matches_step(f.surface_type, step_face.surface_kind) {
             continue;
@@ -4035,9 +4350,10 @@ fn resolve_step_face_to_live_solid(
                     if !gap.is_finite() || gap > bbox_tol + r_pad {
                         continue;
                     }
-                    score += gap;
+                    let bdiff = bbox_corner_diff_f64(fbmin, fbmax, vbmin, vbmax);
+                    score += gap + 0.5 * bdiff;
                     if let Some(vcen) = step_face.vertex_centroid_mm {
-                        score += 0.25 * vec3_dist_f64(cen, vcen);
+                        score += 0.5 * vec3_dist_f64(cen, vcen);
                     }
                 }
             }
@@ -4121,40 +4437,37 @@ fn resolve_step_face_to_live_solid(
                         score += 0.25 * vec3_dist_f64(cen, vcen);
                     }
                 } else {
-                    // Fail closed when neither analytic surface parameters nor boundary vertices exist.
                     continue;
                 }
             }
         }
 
-        let in_xcaf = xcaf_hint_live_ids.is_some_and(|set| set.contains(&f.id));
-        candidates.push((f.id, score, in_xcaf));
+        candidates.push((f.id, score));
     }
 
     if candidates.is_empty() {
-        return None;
+        return StepFaceMatchOutcome::Unresolved;
     }
 
-    // Prefer candidates cross-validated by OCCT XCAF face geometry, then unclaimed faces,
-    // then tightest geometric score, tie-broken deterministically by lowest face_id.
-    candidates.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| {
-                already_claimed
-                    .contains(&a.0)
-                    .cmp(&already_claimed.contains(&b.0))
-            })
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let (best_id, s0) = candidates[0];
+    if let Some(&(_, s1)) = candidates.get(1) {
+        if (s1 - s0) <= ambig_eps && s1 <= s0 * 1.25 + ambig_eps {
+            let mut tied: Vec<u32> = candidates
+                .iter()
+                .filter(|&&(_, s)| (s - s0) <= ambig_eps && s <= s0 * 1.25 + ambig_eps)
+                .map(|&(id, _)| id)
+                .collect();
+            tied.sort_unstable();
+            return StepFaceMatchOutcome::Ambiguous {
+                candidate_face_ids: tied,
+            };
+        }
+    }
 
-    let (best_id, _best_score, in_xcaf) = candidates[0];
-    let src = if in_xcaf {
-        "Part21+XcafGeomMatch".to_string()
-    } else {
-        "Part21GeomMatch".to_string()
-    };
-    Some((best_id, src))
+    StepFaceMatchOutcome::Resolved {
+        live_face_id: best_id,
+    }
 }
 
 fn step_geom_tol_kind_to_gdt_symbol(kind: StepPmiGeomTolKind) -> Option<crate::drawing::GdtSymbol> {
@@ -4323,89 +4636,179 @@ pub fn hydrate_step_semantic_pmi_from_parts(
         .map(|xcaf| map_xcaf_faces_to_live_solid(xcaf, mesh, char_len_mm))
         .unwrap_or_default();
 
-    let xcaf_datum_hints = |letter: &str| -> Option<BTreeSet<u32>> {
-        let xcaf = xcaf_opt?;
-        let mut set = BTreeSet::new();
-        for d in &xcaf.datums {
-            if d.name.trim().eq_ignore_ascii_case(letter) {
-                for xfid in &d.face_ids {
-                    if let Some(&live_id) = xcaf_to_live.get(xfid) {
-                        set.insert(live_id);
-                    }
-                }
-            }
-        }
-        (!set.is_empty()).then_some(set)
-    };
+    struct ResolvedFaceList {
+        bindings: Vec<HydratedStepFaceBinding>,
+        ambiguous_entries: Vec<(u64, Vec<u32>)>,
+    }
 
-    let xcaf_gdt_hints = |gt: &StepPmiGeomToleranceRecord| -> Option<BTreeSet<u32>> {
-        let xcaf = xcaf_opt?;
-        let kind_str = match gt.kind {
-            StepPmiGeomTolKind::Flatness => "flatness",
-            StepPmiGeomTolKind::Straightness => "straightness",
-            StepPmiGeomTolKind::Circularity => "circularity",
-            StepPmiGeomTolKind::Cylindricity => "cylindricity",
-            StepPmiGeomTolKind::ProfileOfLine => "profile_of_line",
-            StepPmiGeomTolKind::ProfileOfSurface => "profile_of_surface",
-            StepPmiGeomTolKind::Parallelism => "parallelism",
-            StepPmiGeomTolKind::Perpendicularity => "perpendicularity",
-            StepPmiGeomTolKind::Angularity => "angularity",
-            StepPmiGeomTolKind::Position => "position",
-            StepPmiGeomTolKind::Concentricity => "concentricity",
-            StepPmiGeomTolKind::Coaxiality => "coaxiality",
-            StepPmiGeomTolKind::Symmetry => "symmetry",
-            StepPmiGeomTolKind::CircularRunout => "circular_runout",
-            StepPmiGeomTolKind::TotalRunout => "total_runout",
-            StepPmiGeomTolKind::Unknown => "",
-        };
-        let mut set = BTreeSet::new();
-        for xgt in &xcaf.geom_tolerances {
-            if xgt.kind == kind_str
-                && (xgt.value_mm - gt.value_mm).abs() <= (gt.value_mm * 0.01).max(1e-3)
-                && xgt.datum_letters == gt.datum_letters
-            {
-                for xfid in &xgt.face_ids {
-                    if let Some(&live_id) = xcaf_to_live.get(xfid) {
-                        set.insert(live_id);
-                    }
-                }
-            }
-        }
-        (!set.is_empty()).then_some(set)
-    };
-
-    let resolve_face_list = |step_faces: &[StepTargetFaceInfo],
-                             xcaf_hints: Option<&BTreeSet<u32>>|
-     -> Vec<HydratedStepFaceBinding> {
-        let mut claimed = BTreeSet::new();
-        let mut out = Vec::with_capacity(step_faces.len());
+    // Resolve STEP Part-21 faces strictly by pure 3D geometry first (never letting XCAF unions
+    // override geometric distance or break true ties!).
+    let resolve_face_list_pure = |step_faces: &[StepTargetFaceInfo]| -> ResolvedFaceList {
+        let mut bindings = Vec::with_capacity(step_faces.len());
+        let mut ambiguous_entries: Vec<(u64, Vec<u32>)> = Vec::new();
         for sf in step_faces {
-            if let Some((live_id, src)) =
-                resolve_step_face_to_live_solid(sf, mesh, char_len_mm, xcaf_hints, &claimed)
-            {
-                claimed.insert(live_id);
-                let tnp_face_key = tnp_registry.face_id_to_key.get(&live_id).cloned();
-                let target_face_signature = face_by_id(live_id).map(crate::FaceSignature::from);
-                out.push(HydratedStepFaceBinding {
-                    step_face_entity_id: sf.entity_id,
-                    target_face_id: Some(live_id),
-                    tnp_face_key,
-                    target_face_signature,
-                    match_source: src,
-                });
-            } else {
-                out.push(HydratedStepFaceBinding {
-                    step_face_entity_id: sf.entity_id,
-                    target_face_id: None,
-                    tnp_face_key: None,
-                    target_face_signature: None,
-                    match_source: "Unresolved".into(),
-                });
+            match resolve_step_face_to_live_solid(sf, mesh, char_len_mm) {
+                StepFaceMatchOutcome::Resolved { live_face_id } => {
+                    let tnp_face_key = tnp_registry.face_id_to_key.get(&live_face_id).cloned();
+                    let target_face_signature =
+                        face_by_id(live_face_id).map(crate::FaceSignature::from);
+                    bindings.push(HydratedStepFaceBinding {
+                        step_face_entity_id: sf.entity_id,
+                        target_face_id: Some(live_face_id),
+                        tnp_face_key,
+                        target_face_signature,
+                        match_source: "Part21GeomMatch".into(),
+                    });
+                }
+                StepFaceMatchOutcome::Ambiguous { candidate_face_ids } => {
+                    let src = format!("Ambiguous({candidate_face_ids:?})");
+                    ambiguous_entries.push((sf.entity_id, candidate_face_ids));
+                    bindings.push(HydratedStepFaceBinding {
+                        step_face_entity_id: sf.entity_id,
+                        target_face_id: None,
+                        tnp_face_key: None,
+                        target_face_signature: None,
+                        match_source: src,
+                    });
+                }
+                StepFaceMatchOutcome::Unresolved => {
+                    bindings.push(HydratedStepFaceBinding {
+                        step_face_entity_id: sf.entity_id,
+                        target_face_id: None,
+                        tnp_face_key: None,
+                        target_face_signature: None,
+                        match_source: "Unresolved".into(),
+                    });
+                }
             }
         }
-        out
+        ResolvedFaceList {
+            bindings,
+            ambiguous_entries,
+        }
     };
 
+    // Entity-identity XCAF corroboration for Datums: only corroborates live faces belonging to
+    // an XCAF datum with matching letter AND matching mapped 3D live face geometry.
+    let corroborate_datum_bindings_with_xcaf =
+        |letter: &str, bindings: &mut [HydratedStepFaceBinding]| {
+            let Some(xcaf) = xcaf_opt else {
+                return;
+            };
+            let resolved_set: BTreeSet<u32> =
+                bindings.iter().filter_map(|b| b.target_face_id).collect();
+            if resolved_set.is_empty() {
+                return;
+            }
+            let mut corroborated: BTreeSet<u32> = BTreeSet::new();
+            for d in &xcaf.datums {
+                if !d.name.trim().eq_ignore_ascii_case(letter) {
+                    continue;
+                }
+                let x_live: BTreeSet<u32> = d
+                    .face_ids
+                    .iter()
+                    .filter_map(|xfid| xcaf_to_live.get(xfid).copied())
+                    .collect();
+                if x_live.is_empty() {
+                    continue;
+                }
+                if resolved_set.iter().any(|id| x_live.contains(id)) {
+                    for id in &resolved_set {
+                        if x_live.contains(id) {
+                            corroborated.insert(*id);
+                        }
+                    }
+                }
+            }
+            for b in bindings.iter_mut() {
+                if let Some(fid) = b.target_face_id {
+                    if corroborated.contains(&fid) {
+                        b.match_source = "Part21+XcafGeomMatch".into();
+                    }
+                }
+            }
+        };
+
+    // Entity-identity XCAF corroboration for GD&T: NEVER unions `(kind, value, datum)` across
+    // distinct features! Each Part-21 GDT is matched strictly to an individual XCAF GDT entry
+    // whose geometrically mapped live faces corroborate THIS Part-21 GDT's resolved live faces
+    // (with optional semantic_name tie-check).
+    let corroborate_gdt_bindings_with_xcaf =
+        |gt: &StepPmiGeomToleranceRecord, bindings: &mut [HydratedStepFaceBinding]| {
+            let Some(xcaf) = xcaf_opt else {
+                return;
+            };
+            let resolved_set: BTreeSet<u32> =
+                bindings.iter().filter_map(|b| b.target_face_id).collect();
+            if resolved_set.is_empty() {
+                return;
+            }
+            let kind_str = match gt.kind {
+                StepPmiGeomTolKind::Flatness => "flatness",
+                StepPmiGeomTolKind::Straightness => "straightness",
+                StepPmiGeomTolKind::Circularity => "circularity",
+                StepPmiGeomTolKind::Cylindricity => "cylindricity",
+                StepPmiGeomTolKind::ProfileOfLine => "profile_of_line",
+                StepPmiGeomTolKind::ProfileOfSurface => "profile_of_surface",
+                StepPmiGeomTolKind::Parallelism => "parallelism",
+                StepPmiGeomTolKind::Perpendicularity => "perpendicularity",
+                StepPmiGeomTolKind::Angularity => "angularity",
+                StepPmiGeomTolKind::Position => "position",
+                StepPmiGeomTolKind::Concentricity => "concentricity",
+                StepPmiGeomTolKind::Coaxiality => "coaxiality",
+                StepPmiGeomTolKind::Symmetry => "symmetry",
+                StepPmiGeomTolKind::CircularRunout => "circular_runout",
+                StepPmiGeomTolKind::TotalRunout => "total_runout",
+                StepPmiGeomTolKind::Unknown => "",
+            };
+            let gt_name_clean = gt.name.trim();
+            let mut matched_x_live: Option<BTreeSet<u32>> = None;
+            let mut best_rank: (bool, usize) = (false, 0);
+            for xgt in &xcaf.geom_tolerances {
+                if xgt.kind != kind_str
+                    || (xgt.value_mm - gt.value_mm).abs() > (gt.value_mm * 0.01).max(1e-3)
+                    || xgt.datum_letters != gt.datum_letters
+                {
+                    continue;
+                }
+                let x_live: BTreeSet<u32> = xgt
+                    .face_ids
+                    .iter()
+                    .filter_map(|xfid| xcaf_to_live.get(xfid).copied())
+                    .collect();
+                if x_live.is_empty() {
+                    continue;
+                }
+                // Strict entity-identity check: XCAF entry MUST share genuine live geometry with
+                // THIS Part-21 GDT's own resolved faces (zero cross-feature union!).
+                let overlap = resolved_set.intersection(&x_live).count();
+                if overlap == 0 || !resolved_set.is_subset(&x_live) {
+                    continue;
+                }
+                let x_name = xgt.semantic_name.trim();
+                let name_exact = !gt_name_clean.is_empty()
+                    && !x_name.is_empty()
+                    && gt_name_clean.eq_ignore_ascii_case(x_name);
+                let rank = (name_exact, overlap);
+                if matched_x_live.is_none() || rank > best_rank {
+                    best_rank = rank;
+                    matched_x_live = Some(x_live);
+                }
+            }
+            if let Some(x_live) = matched_x_live {
+                for b in bindings.iter_mut() {
+                    if let Some(fid) = b.target_face_id {
+                        if x_live.contains(&fid) {
+                            b.match_source = "Part21+XcafGeomMatch".into();
+                        }
+                    }
+                }
+            }
+        };
+
+    // Deterministic geometric display-anchor selection for multi-face features:
+    // largest area first, then lexicographical 3D centroid (100% invariant to face ID ordering!).
     fn pick_primary_binding<'a>(
         bindings: &'a [HydratedStepFaceBinding],
         mesh: &hainbuch_kernel::RenderMesh,
@@ -4421,41 +4824,128 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                         return None;
                     }
                 }
-                Some((b, f.area_mm2, fid))
+                let cen = face_centroid_f64(f);
+                Some((b, f.area_mm2, cen))
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .max_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| b.2[0].total_cmp(&a.2[0]))
+                    .then_with(|| b.2[1].total_cmp(&a.2[1]))
+                    .then_with(|| b.2[2].total_cmp(&a.2[2]))
+            })
             .map(|(b, _, _)| b)
     }
 
+    let format_non_face_list = |items: &[(u64, String)]| -> String {
+        items
+            .iter()
+            .take(4)
+            .map(|(id, kind)| format!("#{id} ({kind})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
     let mut hydrated_datums: Vec<crate::drawing::DatumTag> = Vec::new();
+    let mut hydrated_datum_scopes: Vec<HydratedStepDatumScope> = Vec::new();
     let mut hydrated_datum_letters: BTreeSet<String> = BTreeSet::new();
     let mut hydrated_gdt: Vec<crate::drawing::GdtCallout> = Vec::new();
+    let mut hydrated_gdt_scopes: Vec<HydratedStepGdtScope> = Vec::new();
     let mut hydrated_gdt_modifiers: Vec<HydratedStepGdtModifier> = Vec::new();
     let mut hydrated_dimensions: Vec<HydratedStepDimension> = Vec::new();
     let mut unsupported_or_complex: Vec<StepPmiUnsupportedRecord> = Vec::new();
     let mut warnings = pmi.warnings.clone();
     let mut unresolved_target_count = 0usize;
+    let mut ambiguous_target_count = 0usize;
+    let mut partial_multi_face_count = 0usize;
+    let mut missing_secondary_target_count = 0usize;
 
-    // 1. Hydrate Datums (A, B, C, ...)
+    // 1. Hydrate Datums (A, B, C, ...) with full multi-face member scope tracking
     for (idx, d) in pmi.datums.iter().enumerate() {
         let letter = d.letter.trim().to_uppercase();
         if letter.is_empty() || hydrated_datum_letters.contains(&letter) {
             continue;
         }
-        let hints = xcaf_datum_hints(&letter);
-        let bindings = resolve_face_list(&d.target_faces, hints.as_ref());
-        if let Some(primary) = pick_primary_binding(&bindings, mesh, None) {
+        let mut res = resolve_face_list_pure(&d.target_faces);
+        corroborate_datum_bindings_with_xcaf(&letter, &mut res.bindings);
+        let expected_members = d.target_faces.len() + d.non_face_target_entity_ids.len();
+        let resolved_members = res
+            .bindings
+            .iter()
+            .filter(|b| b.target_face_id.is_some())
+            .count();
+        let mut datum_failed_integrity = false;
+
+        if !res.ambiguous_entries.is_empty() {
+            ambiguous_target_count += 1;
+            datum_failed_integrity = true;
+            let ambig_desc = res
+                .ambiguous_entries
+                .iter()
+                .map(|(eid, cands)| format!("#{eid} -> Live-Flaechen {cands:?}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let msg = format!(
+                "STEP Datum '{letter}' (#{}) besitzt geometrisch mehrdeutige Zielflaeche(n): {ambig_desc} (fail-closed, kein beliebiger FaceId-Tie-Breaker).",
+                d.datum_entity_id
+            );
+            warnings.push(msg.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DATUM".into(),
+                step_entity_id: d.datum_entity_id,
+                label: format!("Datum {letter}"),
+                kind: StepPmiUnsupportedKind::AmbiguousTargetFace,
+                modifier_code: "AMBIGUOUS_TARGET_FACE".into(),
+                hydrated_base_callout: resolved_members > 0,
+                detail: msg,
+            });
+        }
+
+        if let Some(primary) = pick_primary_binding(&res.bindings, mesh, None) {
             hydrated_datum_letters.insert(letter.clone());
             hydrated_datums.push(crate::drawing::DatumTag {
-                letter,
+                letter: letter.clone(),
                 x_mm: 20.0 + (idx as f64) * 18.0,
                 y_mm: 20.0,
                 target_face_id: primary.target_face_id,
                 tnp_face_key: primary.tnp_face_key.clone(),
                 target_face_signature: primary.target_face_signature.clone(),
             });
-        } else {
-            unresolved_target_count += 1;
+            hydrated_datum_scopes.push(HydratedStepDatumScope {
+                letter: letter.clone(),
+                datum_entity_id: d.datum_entity_id,
+                datum_feature_entity_id: d.datum_feature_entity_id,
+                expected_members,
+                resolved_members,
+                member_faces: res.bindings,
+            });
+            if resolved_members < expected_members {
+                partial_multi_face_count += 1;
+                datum_failed_integrity = true;
+                let non_face_note = if d.non_face_target_entity_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (inkl. nicht-flaechengebundener Elemente: {})",
+                        format_non_face_list(&d.non_face_target_entity_ids)
+                    )
+                };
+                let msg = format!(
+                    "STEP Datum '{letter}' (#{}) nur teilweise aufgeloest: {resolved_members}/{expected_members} Teilflaechen zugeordnet{non_face_note} (sichtbare Teilinfo, aber nicht release-vollstaendig).",
+                    d.datum_entity_id
+                );
+                warnings.push(msg.clone());
+                unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                    entity_kind: "DATUM".into(),
+                    step_entity_id: d.datum_entity_id,
+                    label: format!("Datum {letter}"),
+                    kind: StepPmiUnsupportedKind::PartialMultiFaceResolution,
+                    modifier_code: format!("PARTIAL_{resolved_members}_OF_{expected_members}"),
+                    hydrated_base_callout: true,
+                    detail: msg,
+                });
+            }
+        } else if res.ambiguous_entries.is_empty() {
+            datum_failed_integrity = true;
             let msg = format!(
                 "STEP Datum '{letter}' (#{}) konnte keiner Live-B-Rep-Flaeche geometrisch eindeutig zugeordnet werden (fail-closed, nicht geraten).",
                 d.datum_entity_id
@@ -4471,9 +4961,14 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                 detail: msg,
             });
         }
+
+        if datum_failed_integrity {
+            unresolved_target_count += 1;
+        }
     }
 
-    // 2. Hydrate Semantic Geometric Tolerances (GD&T)
+    // 2. Hydrate Semantic Geometric Tolerances (GD&T) with entity-identity XCAF corroboration
+    //    and complete multi-face member scope verification
     for gt in &pmi.geom_tolerances {
         let drf = gt.datum_letters.join("|");
         let dia_sym = if gt.is_diametral { "Ø" } else { "" };
@@ -4517,9 +5012,19 @@ pub fn hydrate_step_semantic_pmi_from_parts(
             continue;
         };
 
-        let hints = xcaf_gdt_hints(gt);
-        let bindings = resolve_face_list(&gt.target_faces, hints.as_ref());
-        let primary = pick_primary_binding(&bindings, mesh, Some(sym));
+        let mut res = resolve_face_list_pure(&gt.target_faces);
+        corroborate_gdt_bindings_with_xcaf(gt, &mut res.bindings);
+        let primary = pick_primary_binding(&res.bindings, mesh, Some(sym)).cloned();
+        let expected_members = gt.target_faces.len() + gt.non_face_target_entity_ids.len();
+        let compatible_resolved_members = res
+            .bindings
+            .iter()
+            .filter(|b| {
+                b.target_face_id
+                    .and_then(face_by_id)
+                    .is_some_and(|f| gdt_symbol_compatible_with_live_face(sym, f))
+            })
+            .count();
 
         let missing_datums: Vec<String> = gt
             .datum_letters
@@ -4545,7 +5050,33 @@ pub fn hydrate_step_semantic_pmi_from_parts(
             mod_badges.push(dm.clone());
         }
 
+        let mut gdt_failed_integrity = false;
         let can_hydrate = primary.is_some() && missing_datums.is_empty();
+        if !res.ambiguous_entries.is_empty() {
+            ambiguous_target_count += 1;
+            gdt_failed_integrity = true;
+            let ambig_desc = res
+                .ambiguous_entries
+                .iter()
+                .map(|(eid, cands)| format!("#{eid} -> Live-Flaechen {cands:?}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let detail = format!(
+                "STEP #{} ({}) besitzt geometrisch mehrdeutige Zielflaeche(n): {ambig_desc} (fail-closed, kein beliebiger FaceId-Tie-Breaker).",
+                gt.entity_id, gt.name
+            );
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "GDT".into(),
+                step_entity_id: gt.entity_id,
+                label: base_label.clone(),
+                kind: StepPmiUnsupportedKind::AmbiguousTargetFace,
+                modifier_code: "AMBIGUOUS_TARGET_FACE".into(),
+                hydrated_base_callout: can_hydrate,
+                detail,
+            });
+        }
+
         let mut hydrated_gdt_idx: Option<usize> = None;
         if let Some(prim) = primary.filter(|_| missing_datums.is_empty()) {
             let mod_suffix = if mod_badges.is_empty() {
@@ -4576,18 +5107,53 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                 tnp_face_key: prim.tnp_face_key.clone(),
                 target_face_signature: prim.target_face_signature.clone(),
             });
+            hydrated_gdt_scopes.push(HydratedStepGdtScope {
+                gdt_index: idx_now,
+                step_entity_id: gt.entity_id,
+                expected_members,
+                resolved_members: compatible_resolved_members,
+                member_faces: res.bindings,
+            });
             hydrated_gdt_idx = Some(idx_now);
-        } else {
-            unresolved_target_count += 1;
-            let detail = if primary.is_none() {
-                format!(
-                    "STEP #{} ({}) konnte keiner kompatiblen Live-B-Rep-Flaeche geometrisch zugeordnet werden (fail-closed).",
+            if compatible_resolved_members < expected_members {
+                partial_multi_face_count += 1;
+                gdt_failed_integrity = true;
+                let non_face_note = if gt.non_face_target_entity_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (inkl. nicht-flaechengebundener Elemente: {})",
+                        format_non_face_list(&gt.non_face_target_entity_ids)
+                    )
+                };
+                let detail = format!(
+                    "STEP #{} ({}) nur teilweise aufgeloest: {compatible_resolved_members}/{expected_members} kompatible Teilflaechen zugeordnet{non_face_note} (sichtbare Teilinfo, nicht release-vollstaendig).",
                     gt.entity_id, gt.name
-                )
-            } else {
+                );
+                warnings.push(detail.clone());
+                unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                    entity_kind: "GDT".into(),
+                    step_entity_id: gt.entity_id,
+                    label: base_label.clone(),
+                    kind: StepPmiUnsupportedKind::PartialMultiFaceResolution,
+                    modifier_code: format!(
+                        "PARTIAL_{compatible_resolved_members}_OF_{expected_members}"
+                    ),
+                    hydrated_base_callout: true,
+                    detail,
+                });
+            }
+        } else if res.ambiguous_entries.is_empty() || !missing_datums.is_empty() {
+            gdt_failed_integrity = true;
+            let detail = if !missing_datums.is_empty() {
                 format!(
                     "STEP #{} ({}) referenziert unaufgeloeste Bezuege {:?} (fail-closed).",
                     gt.entity_id, gt.name, missing_datums
+                )
+            } else {
+                format!(
+                    "STEP #{} ({}) konnte keiner kompatiblen Live-B-Rep-Flaeche geometrisch zugeordnet werden (fail-closed).",
+                    gt.entity_id, gt.name
                 )
             };
             warnings.push(detail.clone());
@@ -4600,6 +5166,10 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                 hydrated_base_callout: false,
                 detail,
             });
+        }
+
+        if gdt_failed_integrity {
+            unresolved_target_count += 1;
         }
 
         // Persist OCCT-7.9.3-verified native tolerance modifiers ((M), (L), <ST>, (F), (T))
@@ -4669,7 +5239,8 @@ pub fn hydrate_step_semantic_pmi_from_parts(
         }
     }
 
-    // 3. Hydrate Semantic Dimensional Tolerances (strict SI: mm / rad)
+    // 3. Hydrate Semantic Dimensional Tolerances (strict SI: mm / rad) with complete primary,
+    //    required-secondary, partial-member, and ambiguity integrity enforcement!
     for dim in &pmi.dimensions {
         let nom_si = if dim.is_angular {
             dim.nominal_rad
@@ -4714,14 +5285,68 @@ pub fn hydrate_step_semantic_pmi_from_parts(
             continue;
         }
 
-        let target_faces = resolve_face_list(&dim.target_faces, None);
-        let secondary_faces = resolve_face_list(&dim.secondary_faces, None);
+        let prim_res = resolve_face_list_pure(&dim.target_faces);
+        let sec_res = resolve_face_list_pure(&dim.secondary_faces);
+        let target_faces = prim_res.bindings;
+        let secondary_faces = sec_res.bindings;
         let primary = pick_primary_binding(&target_faces, mesh, None);
 
-        if primary.is_none() {
-            unresolved_target_count += 1;
+        let prim_expected = dim.target_faces.len() + dim.primary_non_face_entity_ids.len();
+        let prim_resolved = target_faces
+            .iter()
+            .filter(|b| b.target_face_id.is_some())
+            .count();
+        let sec_expected = dim.secondary_faces.len() + dim.secondary_non_face_entity_ids.len();
+        let sec_resolved = secondary_faces
+            .iter()
+            .filter(|b| b.target_face_id.is_some())
+            .count();
+        let requires_secondary =
+            dim.kind == StepPmiDimensionKind::Location || dim.has_secondary_aspect_ref;
+        let mut dim_failed_integrity = false;
+
+        // 3a. Ambiguous primary or secondary face match -> fail-closed AmbiguousTargetFace
+        if !prim_res.ambiguous_entries.is_empty() || !sec_res.ambiguous_entries.is_empty() {
+            ambiguous_target_count += 1;
+            dim_failed_integrity = true;
+            let mut parts: Vec<String> = Vec::new();
+            for (eid, cands) in &prim_res.ambiguous_entries {
+                parts.push(format!("Primaer #{eid} -> Live-Flaechen {cands:?}"));
+            }
+            for (eid, cands) in &sec_res.ambiguous_entries {
+                parts.push(format!("Sekundaer #{eid} -> Live-Flaechen {cands:?}"));
+            }
             let detail = format!(
-                "STEP Dimension #{} ('{}' = {formatted_si}) konnte keiner Live-B-Rep-Flaeche geometrisch zugeordnet werden.",
+                "STEP Dimension #{} ('{}' = {formatted_si}) besitzt geometrisch mehrdeutige Zielflaeche(n): {} (fail-closed, kein beliebiger FaceId-Tie-Breaker).",
+                dim.entity_id,
+                dim.name,
+                parts.join("; ")
+            );
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DIMENSION".into(),
+                step_entity_id: dim.entity_id,
+                label: formatted_si.clone(),
+                kind: StepPmiUnsupportedKind::AmbiguousTargetFace,
+                modifier_code: "AMBIGUOUS_TARGET_FACE".into(),
+                hydrated_base_callout: primary.is_some(),
+                detail,
+            });
+        }
+
+        // 3b. Missing primary feature reference
+        if primary.is_none() && prim_res.ambiguous_entries.is_empty() {
+            dim_failed_integrity = true;
+            let non_face_note = if dim.primary_non_face_entity_ids.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (Primaer-Aspekt referenziert nicht-flaechengebundene Elemente: {})",
+                    format_non_face_list(&dim.primary_non_face_entity_ids)
+                )
+            };
+            let detail = format!(
+                "STEP Dimension #{} ('{}' = {formatted_si}) konnte keiner Live-B-Rep-Primaerflaeche geometrisch zugeordnet werden{non_face_note}.",
                 dim.entity_id, dim.name
             );
             warnings.push(detail.clone());
@@ -4730,10 +5355,93 @@ pub fn hydrate_step_semantic_pmi_from_parts(
                 step_entity_id: dim.entity_id,
                 label: formatted_si.clone(),
                 kind: StepPmiUnsupportedKind::UnresolvedTargetFace,
-                modifier_code: "UNRESOLVED_FACE".into(),
+                modifier_code: "UNRESOLVED_PRIMARY_FACE".into(),
                 hydrated_base_callout: false,
                 detail,
             });
+        } else if prim_resolved > 0 && prim_resolved < prim_expected {
+            // 3c. Partial multi-face primary resolution (visible partial info allowed, NOT complete!)
+            partial_multi_face_count += 1;
+            dim_failed_integrity = true;
+            let detail = format!(
+                "STEP Dimension #{} ('{}' = {formatted_si}) Primaer-Feature nur teilweise aufgeloest: {prim_resolved}/{prim_expected} Teilflaechen zugeordnet (nicht release-vollstaendig).",
+                dim.entity_id, dim.name
+            );
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DIMENSION".into(),
+                step_entity_id: dim.entity_id,
+                label: formatted_si.clone(),
+                kind: StepPmiUnsupportedKind::PartialMultiFaceResolution,
+                modifier_code: format!("PARTIAL_PRIMARY_{prim_resolved}_OF_{prim_expected}"),
+                hydrated_base_callout: true,
+                detail,
+            });
+        }
+
+        // 3d. Required secondary role for DIMENSIONAL_LOCATION / ANGULAR_LOCATION
+        if requires_secondary && sec_resolved == 0 && sec_res.ambiguous_entries.is_empty() {
+            missing_secondary_target_count += 1;
+            dim_failed_integrity = true;
+            let (mod_code, reason) = if !dim.secondary_non_face_entity_ids.is_empty() {
+                (
+                    "NON_FACE_SECONDARY_TARGET".to_string(),
+                    format!(
+                        "Sekundaer-Aspekt referenziert nicht-flaechengebundene STEP-Elemente ({})",
+                        format_non_face_list(&dim.secondary_non_face_entity_ids)
+                    ),
+                )
+            } else if !dim.secondary_faces.is_empty() {
+                (
+                    "UNRESOLVED_SECONDARY_FACE".to_string(),
+                    format!(
+                        "alle {} deklarierten Sekundaer-Flaeche(n) konnten keiner Live-B-Rep-Flaeche zugeordnet werden",
+                        dim.secondary_faces.len()
+                    ),
+                )
+            } else {
+                (
+                    "MISSING_SECONDARY_ASPECT".to_string(),
+                    "erforderlicher Sekundaer-Aspekt fehlt oder enthaelt keine aufloesbaren Ziel-Elemente"
+                        .to_string(),
+                )
+            };
+            let detail = format!(
+                "STEP Lage-Dimension #{} ('{}' = {formatted_si}): {reason} (fail-closed).",
+                dim.entity_id, dim.name
+            );
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DIMENSION".into(),
+                step_entity_id: dim.entity_id,
+                label: formatted_si.clone(),
+                kind: StepPmiUnsupportedKind::MissingRequiredSecondaryTarget,
+                modifier_code: mod_code,
+                hydrated_base_callout: false,
+                detail,
+            });
+        } else if sec_resolved > 0 && sec_resolved < sec_expected {
+            // 3e. Partial multi-face secondary resolution (visible partial info allowed, NOT complete!)
+            partial_multi_face_count += 1;
+            dim_failed_integrity = true;
+            let detail = format!(
+                "STEP Lage-Dimension #{} ('{}' = {formatted_si}) Sekundaer-Feature nur teilweise aufgeloest: {sec_resolved}/{sec_expected} Teilflaechen zugeordnet (nicht release-vollstaendig).",
+                dim.entity_id, dim.name
+            );
+            warnings.push(detail.clone());
+            unsupported_or_complex.push(StepPmiUnsupportedRecord {
+                entity_kind: "DIMENSION".into(),
+                step_entity_id: dim.entity_id,
+                label: formatted_si.clone(),
+                kind: StepPmiUnsupportedKind::PartialMultiFaceResolution,
+                modifier_code: format!("PARTIAL_SECONDARY_{sec_resolved}_OF_{sec_expected}"),
+                hydrated_base_callout: true,
+                detail,
+            });
+        }
+
+        if dim_failed_integrity {
+            unresolved_target_count += 1;
         }
 
         hydrated_dimensions.push(HydratedStepDimension {
@@ -4758,6 +5466,9 @@ pub fn hydrate_step_semantic_pmi_from_parts(
 
     let is_release_grade_complete = unsupported_or_complex.is_empty()
         && unresolved_target_count == 0
+        && ambiguous_target_count == 0
+        && partial_multi_face_count == 0
+        && missing_secondary_target_count == 0
         && pmi.warnings.is_empty();
 
     let report = StepPmiHydrationReport {
@@ -4774,6 +5485,9 @@ pub fn hydrate_step_semantic_pmi_from_parts(
         total_step_dimensions: pmi.dimensions.len(),
         hydrated_dimensions: hydrated_dimensions.len(),
         unresolved_target_count,
+        ambiguous_target_count,
+        partial_multi_face_count,
+        missing_secondary_target_count,
         unsupported_or_complex_count: unsupported_or_complex.len(),
         is_release_grade_complete,
         warnings,
@@ -4781,7 +5495,9 @@ pub fn hydrate_step_semantic_pmi_from_parts(
 
     StepPmiHydrationOutput {
         datums: hydrated_datums,
+        datum_scopes: hydrated_datum_scopes,
         gdt: hydrated_gdt,
+        gdt_scopes: hydrated_gdt_scopes,
         gdt_modifiers: hydrated_gdt_modifiers,
         dimensions: hydrated_dimensions,
         unsupported_or_complex,

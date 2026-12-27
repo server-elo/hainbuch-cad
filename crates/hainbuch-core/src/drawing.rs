@@ -595,6 +595,8 @@ pub enum StepAp242SemanticLossCategory {
     CompositeFeatureControlFrame,
     IncompleteHydrationReport,
     SupplementalGeometryOmitted,
+    PartialMultiFaceBinding,
+    AmbiguousTargetFace,
 }
 
 /// Itemized semantic-loss entry reported by [`StepAp242SemanticLossReport`].
@@ -830,25 +832,9 @@ fn prepare_step_ap242_pmi_payload(
     fidelity_policy: StepAp242ExportFidelityPolicy,
 ) -> PreparedStepAp242Payload {
     let mesh = solid.tessellate(0.4, 0.35);
-    let char_len_mm = {
-        let mut bmin = [f64::INFINITY; 3];
-        let mut bmax = [f64::NEG_INFINITY; 3];
-        for f in &mesh.faces {
-            for k in 0..3 {
-                bmin[k] = bmin[k].min(f64::from(f.bbox_min[k]));
-                bmax[k] = bmax[k].max(f64::from(f.bbox_max[k]));
-            }
-        }
-        if bmin[0].is_finite() && bmax[0].is_finite() {
-            ((bmax[0] - bmin[0]).powi(2)
-                + (bmax[1] - bmin[1]).powi(2)
-                + (bmax[2] - bmin[2]).powi(2))
-            .sqrt()
-            .max(1.0)
-        } else {
-            100.0
-        }
-    };
+    let char_len_mm = crate::naming::mesh_bbox_diagonal_f64(&mesh)
+        .map(|d| d.max(1.0))
+        .unwrap_or(100.0);
     let face_by_id = |fid: u32| -> Option<&hainbuch_kernel::FaceInfo> {
         mesh.faces.iter().find(|f| f.id == fid)
     };
@@ -869,6 +855,43 @@ fn prepare_step_ap242_pmi_payload(
     let mut bound_datum_letters: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut pmi_datums: Vec<hainbuch_kernel::PmiDatumSpec> = Vec::new();
+    let mut partial_datum_entity_ids: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
+    let mut partial_gdt_entity_ids: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
+    let mut omitted_dim_entity_ids: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
+    let mut partial_dim_entity_ids: std::collections::BTreeSet<u64> =
+        std::collections::BTreeSet::new();
+
+    let resolve_scope_face = |tnp_key: Option<&crate::tnp::TnpFaceKey>,
+                              fid_opt: Option<u32>,
+                              sig_opt: Option<&crate::FaceSignature>|
+     -> Option<(u32, StepPmiBindingSource)> {
+        if let Some(tk) = tnp_key {
+            if let Some(reg) = tnp_registry {
+                if let crate::tnp::TnpResolutionOutcome::Resolved(hits) =
+                    reg.resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne)
+                {
+                    if hits.len() == 1 && face_by_id(hits[0]).is_some() {
+                        return Some((hits[0], StepPmiBindingSource::ExplicitTnp));
+                    }
+                }
+            }
+        }
+        if let Some(fid) = fid_opt {
+            if let Some(f) = face_by_id(fid) {
+                if let Some(sig) = sig_opt {
+                    if sig.matches_live_face(f, char_len_mm) {
+                        return Some((fid, StepPmiBindingSource::VerifiedFaceSignature));
+                    }
+                } else if !strict_bindings {
+                    return Some((fid, StepPmiBindingSource::ExplicitFaceId));
+                }
+            }
+        }
+        None
+    };
 
     // 1. Resolve explicit Datum tags strictly without round-robin index guessing
     for dt in &drw.config.datum_tags {
@@ -975,10 +998,46 @@ fn prepare_step_ap242_pmi_payload(
                 bound_datum_normals.push(f.normal);
             }
             bound_datum_letters.insert(letter.clone());
-            pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
-                letter: letter.clone(),
-                face_id: fid,
-            });
+            let mut datum_member_fids: Vec<u32> = vec![fid];
+            if let Some(scope) = doc_opt.and_then(|doc| {
+                doc.pmi_datum_scopes
+                    .iter()
+                    .find(|s| s.letter.trim().eq_ignore_ascii_case(&letter))
+            }) {
+                let mut resolved_members = 0usize;
+                for fb in &scope.member_faces {
+                    if let Some((mfid, _)) = resolve_scope_face(
+                        fb.tnp_face_key.as_ref(),
+                        fb.target_face_id,
+                        fb.target_face_signature.as_ref(),
+                    ) {
+                        resolved_members += 1;
+                        if !datum_member_fids.contains(&mfid) {
+                            datum_member_fids.push(mfid);
+                        }
+                    }
+                }
+                if scope.expected_members > 0 && resolved_members < scope.expected_members {
+                    partial_datum_entity_ids.insert(scope.datum_entity_id);
+                    let detail = format!(
+                        "Datum '{letter}' (#{}) hat nur {resolved_members}/{} aufgeloeste Teilflaechen (unvollstaendiger Mehrfach-Bezug — im StrictLossless-Modus blockiert).",
+                        scope.datum_entity_id, scope.expected_members
+                    );
+                    report.warnings.push(detail.clone());
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::PartialMultiFaceBinding,
+                        label: format!("Datum {letter}"),
+                        step_entity_id: Some(scope.datum_entity_id),
+                        detail,
+                    });
+                }
+            }
+            for mfid in datum_member_fids {
+                pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
+                    letter: letter.clone(),
+                    face_id: mfid,
+                });
+            }
             report.bindings.push(StepPmiBindingEntry {
                 entity_kind: "DATUM".into(),
                 label: letter,
@@ -1206,6 +1265,7 @@ fn prepare_step_ap242_pmi_payload(
             .and_then(|(fid, src, reason)| face_by_id(fid).map(|f| (fid, f, src, reason)))
         {
             let mut mods: Vec<hainbuch_kernel::PmiGdtModifier> = Vec::new();
+            let mut extra_face_ids: Vec<u32> = Vec::new();
             if let Some(doc) = doc_opt {
                 let note_eid = parse_step_entity_id_from_note(&g.note);
                 let mut seen_mods: std::collections::BTreeSet<hainbuch_kernel::PmiGdtModifier> =
@@ -1220,12 +1280,52 @@ fn prepare_step_ap242_pmi_payload(
                         mods.push(gm.modifier);
                     }
                 }
+                if let Some(scope) = doc.pmi_gdt_scopes.iter().find(|gs| {
+                    if let Some(neid) = note_eid {
+                        gs.step_entity_id == neid
+                    } else {
+                        gs.gdt_index == g_idx && drw.config.gdt_callouts.len() == doc.pmi_gdt.len()
+                    }
+                }) {
+                    let mut resolved_members = 0usize;
+                    for fb in &scope.member_faces {
+                        if let Some((mfid, _)) = resolve_scope_face(
+                            fb.tnp_face_key.as_ref(),
+                            fb.target_face_id,
+                            fb.target_face_signature.as_ref(),
+                        ) {
+                            if face_by_id(mfid)
+                                .is_some_and(|mf| gdt_surface_compatible(g.symbol, mf))
+                            {
+                                resolved_members += 1;
+                                if mfid != fid && !extra_face_ids.contains(&mfid) {
+                                    extra_face_ids.push(mfid);
+                                }
+                            }
+                        }
+                    }
+                    if scope.expected_members > 0 && resolved_members < scope.expected_members {
+                        partial_gdt_entity_ids.insert(scope.step_entity_id);
+                        let detail = format!(
+                            "GD&T {label} (#{}) hat nur {resolved_members}/{} aufgeloeste kompatible Teilflaechen (unvollstaendiges Mehrfach-Feature — im StrictLossless-Modus blockiert).",
+                            scope.step_entity_id, scope.expected_members
+                        );
+                        report.warnings.push(detail.clone());
+                        loss.loss_items.push(StepAp242SemanticLossItem {
+                            category: StepAp242SemanticLossCategory::PartialMultiFaceBinding,
+                            label: label.clone(),
+                            step_entity_id: Some(scope.step_entity_id),
+                            detail,
+                        });
+                    }
+                }
             }
             exported_gdt_modifier_count += mods.len();
             pmi_gdts.push(hainbuch_kernel::PmiGdtSpec {
                 gdt_type: gdt_symbol_to_pmi_kind(g.symbol),
                 tolerance_mm: g.tolerance_mm,
                 face_id: fid,
+                extra_face_ids,
                 datum_letter: dref_raw,
                 note: g.note.clone(),
                 modifiers: mods,
@@ -1265,45 +1365,19 @@ fn prepare_step_ap242_pmi_payload(
     // 3. Resolve hydrated ISO 10303-242 dimensional tolerances (D1..D17, angular, range)
     //    for native OCCT XCAF `XCAFDimTolObjects_DimensionObject` export.
     let mut pmi_dims: Vec<hainbuch_kernel::PmiDimensionSpec> = Vec::new();
-    let resolve_dim_face = |tnp_key: Option<&crate::tnp::TnpFaceKey>,
-                            fid_opt: Option<u32>,
-                            sig_opt: Option<&crate::FaceSignature>|
-     -> Option<(u32, StepPmiBindingSource)> {
-        if let Some(tk) = tnp_key {
-            if let Some(reg) = tnp_registry {
-                if let crate::tnp::TnpResolutionOutcome::Resolved(hits) =
-                    reg.resolve_face_with_policy(tk, crate::tnp::TnpResolutionPolicy::ExactOne)
-                {
-                    if hits.len() == 1 && face_by_id(hits[0]).is_some() {
-                        return Some((hits[0], StepPmiBindingSource::ExplicitTnp));
-                    }
-                }
-            }
-        }
-        if let Some(fid) = fid_opt {
-            if let Some(f) = face_by_id(fid) {
-                if let Some(sig) = sig_opt {
-                    if sig.matches_live_face(f, char_len_mm) {
-                        return Some((fid, StepPmiBindingSource::VerifiedFaceSignature));
-                    }
-                } else if !strict_bindings {
-                    return Some((fid, StepPmiBindingSource::ExplicitFaceId));
-                }
-            }
-        }
-        None
-    };
 
     if let Some(doc) = doc_opt {
         for dim in &doc.pmi_dimensions {
             let mut first_ids: Vec<u32> = Vec::new();
             let mut primary_source = StepPmiBindingSource::Unbound;
+            let mut resolved_primary_members = 0usize;
             for fb in &dim.target_faces {
-                if let Some((fid, src)) = resolve_dim_face(
+                if let Some((fid, src)) = resolve_scope_face(
                     fb.tnp_face_key.as_ref(),
                     fb.target_face_id,
                     fb.target_face_signature.as_ref(),
                 ) {
+                    resolved_primary_members += 1;
                     if !first_ids.contains(&fid) {
                         first_ids.push(fid);
                         if primary_source == StepPmiBindingSource::Unbound {
@@ -1312,8 +1386,8 @@ fn prepare_step_ap242_pmi_payload(
                     }
                 }
             }
-            if first_ids.is_empty() {
-                if let Some((fid, src)) = resolve_dim_face(
+            if first_ids.is_empty() && dim.target_faces.is_empty() {
+                if let Some((fid, src)) = resolve_scope_face(
                     dim.tnp_face_key.as_ref(),
                     dim.target_face_id,
                     dim.target_face_signature.as_ref(),
@@ -1324,12 +1398,14 @@ fn prepare_step_ap242_pmi_payload(
             }
 
             let mut second_ids: Vec<u32> = Vec::new();
+            let mut resolved_secondary_members = 0usize;
             for fb in &dim.secondary_faces {
-                if let Some((fid, _)) = resolve_dim_face(
+                if let Some((fid, _)) = resolve_scope_face(
                     fb.tnp_face_key.as_ref(),
                     fb.target_face_id,
                     fb.target_face_signature.as_ref(),
                 ) {
+                    resolved_secondary_members += 1;
                     if !second_ids.contains(&fid) {
                         second_ids.push(fid);
                     }
@@ -1383,9 +1459,28 @@ fn prepare_step_ap242_pmi_payload(
 
             let faces_ok = !first_ids.is_empty() && (!is_location || !second_ids.is_empty());
             let values_ok = has_valid_range || has_valid_nominal;
+            let primary_partial =
+                !dim.target_faces.is_empty() && resolved_primary_members < dim.target_faces.len();
+            let secondary_partial = !dim.secondary_faces.is_empty()
+                && resolved_secondary_members < dim.secondary_faces.len();
             let label = format!("STEP #{} {}", dim.step_entity_id, dim.formatted_si);
 
             if faces_ok && values_ok {
+                if primary_partial || secondary_partial {
+                    partial_dim_entity_ids.insert(dim.step_entity_id);
+                    let detail = format!(
+                        "Dimension {label} hat unvollstaendige Mehrfach-Flächenbindung (Primaer {resolved_primary_members}/{}, Sekundaer {resolved_secondary_members}/{}) — im StrictLossless-Modus blockiert.",
+                        dim.target_faces.len(),
+                        dim.secondary_faces.len()
+                    );
+                    report.warnings.push(detail.clone());
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::PartialMultiFaceBinding,
+                        label: label.clone(),
+                        step_entity_id: Some(dim.step_entity_id),
+                        detail,
+                    });
+                }
                 let first_fid = first_ids[0];
                 let surf_kind = face_by_id(first_fid).map(|f| f.surface_type);
                 pmi_dims.push(hainbuch_kernel::PmiDimensionSpec {
@@ -1441,6 +1536,7 @@ fn prepare_step_ap242_pmi_payload(
                         "Dimension {label} ohne gültige SI-Nenn-/Grenzwertdaten (nicht in XCAF STEP-PMI exportiert)"
                     )
                 };
+                omitted_dim_entity_ids.insert(dim.step_entity_id);
                 report.warnings.push(detail.clone());
                 loss.omitted_dimension_count += 1;
                 loss.loss_items.push(StepAp242SemanticLossItem {
@@ -1461,16 +1557,28 @@ fn prepare_step_ap242_pmi_payload(
         }
 
         // 4. Audit all fail-closed unsupported/complex PMI records from PartDocument
+        //    (deduplicated against omitted/partial entities already itemized in Steps 1–3 so
+        //    counters like `omitted_dimension_count` never double-count!)
         for u in &doc.pmi_unsupported_or_complex {
             use crate::step_validation::StepPmiUnsupportedKind as UK;
-            let cat = match u.kind {
+            match u.kind {
                 UK::ProductWideWithoutExplicitFaces => {
                     loss.omitted_product_wide_callout_count += 1;
-                    StepAp242SemanticLossCategory::ProductWideWithoutExplicitFaces
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::ProductWideWithoutExplicitFaces,
+                        label: u.label.clone(),
+                        step_entity_id: Some(u.step_entity_id),
+                        detail: u.detail.clone(),
+                    });
                 }
                 UK::CompositeFeatureControlFrame => {
                     loss.omitted_composite_fcf_count += 1;
-                    StepAp242SemanticLossCategory::CompositeFeatureControlFrame
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::CompositeFeatureControlFrame,
+                        label: u.label.clone(),
+                        step_entity_id: Some(u.step_entity_id),
+                        detail: u.detail.clone(),
+                    });
                 }
                 UK::ProjectedToleranceZone
                 | UK::MaterialConditionModifier
@@ -1479,27 +1587,92 @@ fn prepare_step_ap242_pmi_payload(
                 | UK::OtherComplexModifier
                 | UK::UnsupportedToleranceType => {
                     loss.degraded_or_unsupported_modifier_count += 1;
-                    StepAp242SemanticLossCategory::UnsupportedModifier
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::UnsupportedModifier,
+                        label: u.label.clone(),
+                        step_entity_id: Some(u.step_entity_id),
+                        detail: u.detail.clone(),
+                    });
+                }
+                UK::MissingRequiredSecondaryTarget => {
+                    if u.entity_kind == "DIMENSION"
+                        && omitted_dim_entity_ids.contains(&u.step_entity_id)
+                    {
+                        continue;
+                    }
+                    loss.omitted_dimension_count += 1;
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::UnexportedDimension,
+                        label: u.label.clone(),
+                        step_entity_id: Some(u.step_entity_id),
+                        detail: u.detail.clone(),
+                    });
+                }
+                UK::PartialMultiFaceResolution => {
+                    let already_itemized = (u.entity_kind == "DIMENSION"
+                        && (omitted_dim_entity_ids.contains(&u.step_entity_id)
+                            || partial_dim_entity_ids.contains(&u.step_entity_id)))
+                        || (u.entity_kind == "DATUM"
+                            && partial_datum_entity_ids.contains(&u.step_entity_id))
+                        || (u.entity_kind == "GDT"
+                            && partial_gdt_entity_ids.contains(&u.step_entity_id));
+                    if !already_itemized {
+                        loss.loss_items.push(StepAp242SemanticLossItem {
+                            category: StepAp242SemanticLossCategory::PartialMultiFaceBinding,
+                            label: u.label.clone(),
+                            step_entity_id: Some(u.step_entity_id),
+                            detail: u.detail.clone(),
+                        });
+                    }
+                }
+                UK::AmbiguousTargetFace => {
+                    if u.entity_kind == "DIMENSION" {
+                        if !omitted_dim_entity_ids.contains(&u.step_entity_id) {
+                            loss.omitted_dimension_count += 1;
+                        }
+                    } else if u.entity_kind == "DATUM" {
+                        loss.unbound_datum_count += 1;
+                    } else {
+                        loss.unbound_gdt_count += 1;
+                    }
+                    loss.loss_items.push(StepAp242SemanticLossItem {
+                        category: StepAp242SemanticLossCategory::AmbiguousTargetFace,
+                        label: u.label.clone(),
+                        step_entity_id: Some(u.step_entity_id),
+                        detail: u.detail.clone(),
+                    });
                 }
                 UK::UnresolvedTargetFace | UK::UnresolvableUnit => {
                     if u.entity_kind == "DIMENSION" {
+                        if omitted_dim_entity_ids.contains(&u.step_entity_id) {
+                            continue;
+                        }
                         loss.omitted_dimension_count += 1;
-                        StepAp242SemanticLossCategory::UnexportedDimension
+                        loss.loss_items.push(StepAp242SemanticLossItem {
+                            category: StepAp242SemanticLossCategory::UnexportedDimension,
+                            label: u.label.clone(),
+                            step_entity_id: Some(u.step_entity_id),
+                            detail: u.detail.clone(),
+                        });
                     } else if u.entity_kind == "DATUM" {
                         loss.unbound_datum_count += 1;
-                        StepAp242SemanticLossCategory::UnboundDatum
+                        loss.loss_items.push(StepAp242SemanticLossItem {
+                            category: StepAp242SemanticLossCategory::UnboundDatum,
+                            label: u.label.clone(),
+                            step_entity_id: Some(u.step_entity_id),
+                            detail: u.detail.clone(),
+                        });
                     } else {
                         loss.unbound_gdt_count += 1;
-                        StepAp242SemanticLossCategory::UnboundGdt
+                        loss.loss_items.push(StepAp242SemanticLossItem {
+                            category: StepAp242SemanticLossCategory::UnboundGdt,
+                            label: u.label.clone(),
+                            step_entity_id: Some(u.step_entity_id),
+                            detail: u.detail.clone(),
+                        });
                     }
                 }
-            };
-            loss.loss_items.push(StepAp242SemanticLossItem {
-                category: cat,
-                label: u.label.clone(),
-                step_entity_id: Some(u.step_entity_id),
-                detail: u.detail.clone(),
-            });
+            }
         }
 
         if let Some(ref hrep) = doc.pmi_hydration_report {
@@ -1544,7 +1717,7 @@ fn prepare_step_ap242_pmi_payload(
         }
     }
 
-    report.bound_datum_count = pmi_datums.len();
+    report.bound_datum_count = bound_datum_letters.len();
     report.bound_gdt_count = pmi_gdts.len();
     report.bound_gdt_modifier_count = exported_gdt_modifier_count;
     report.bound_dimension_count = pmi_dims.len();
@@ -1607,6 +1780,24 @@ fn prepare_step_ap242_pmi_payload(
                 "{} Composite-FCF-Segment(e)",
                 loss.omitted_composite_fcf_count
             ));
+        }
+        let partial_cnt = loss
+            .loss_items
+            .iter()
+            .filter(|it| it.category == StepAp242SemanticLossCategory::PartialMultiFaceBinding)
+            .count();
+        if partial_cnt > 0 {
+            parts.push(format!(
+                "{partial_cnt} unvollstaendige Mehrfach-Bindung(en)"
+            ));
+        }
+        let ambig_cnt = loss
+            .loss_items
+            .iter()
+            .filter(|it| it.category == StepAp242SemanticLossCategory::AmbiguousTargetFace)
+            .count();
+        if ambig_cnt > 0 {
+            parts.push(format!("{ambig_cnt} mehrdeutige Zielflaeche(n)"));
         }
         if loss.supplemental_geometry_omitted {
             parts.push("abgetrennte Hilfsflaechen (z. B. Fill.1) nicht im Hauptkoerper".into());
@@ -1850,7 +2041,9 @@ fn export_step_ap242_internal(
         "general_tolerance": drw.config.general_tolerance,
         "surface_finish": drw.config.surface_finish,
         "datum_tags": drw.config.datum_tags,
+        "datum_scopes": doc_opt.map(|d| &d.pmi_datum_scopes),
         "gdt_callouts": drw.config.gdt_callouts,
+        "gdt_scopes": doc_opt.map(|d| &d.pmi_gdt_scopes),
         "bound_gdt_modifier_count": report.bound_gdt_modifier_count,
         "bound_dimension_count": report.bound_dimension_count,
         "pmi_bindings": report.bindings,

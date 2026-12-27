@@ -962,6 +962,7 @@ fn broken_sketch_on_face_preserves_last_valid_solid_and_blocks_parent_delete() {
         bbox_max: None,
         is_internal: None,
         adjacency_hash: 0,
+        ..Default::default()
     };
     let mut sk2 = Sketch2D::new();
     sk2.add_circle(0.0, 0.0, 8.0, false);
@@ -1531,6 +1532,7 @@ fn ref_plane_preview_returns_none_instead_of_stale_face_id_fallback() {
         bbox_max: None,
         is_internal: None,
         adjacency_hash: 0,
+        ..Default::default()
     };
     let def_parallel = RefPlaneDef::ParallelToFace {
         face_id: 1, // valid numeric ID on solid, MUST NOT be used as fallback!
@@ -3815,4 +3817,103 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
         fixed_out.mass_props.volume_mm3,
         filleted_out.mass_props.volume_mm3
     );
+}
+
+#[test]
+fn face_and_edge_signature_f64_precision_and_legacy_fail_closed() {
+    use crate::naming::{resolve_edges, SignaturePrecision};
+
+    let y0 = 750_000.0_f64;
+    let face_a = hainbuch_kernel::FaceInfo {
+        id: 11,
+        area_mm2: 100.0,
+        centroid: [0.0, y0 as f32, 0.0],
+        centroid_f64: Some([0.0, y0, 0.0]),
+        normal: [0.0, 1.0, 0.0],
+        is_planar: true,
+        surface_type: SurfaceKind::Plane,
+        bbox_min: [-5.0, y0 as f32, -5.0],
+        bbox_max: [5.0, y0 as f32, 5.0],
+        bbox_min_f64: Some([-5.0, y0, -5.0]),
+        bbox_max_f64: Some([5.0, y0, 5.0]),
+        ..Default::default()
+    };
+    let face_b = hainbuch_kernel::FaceInfo {
+        id: 22,
+        centroid: [0.0, (y0 + 0.005) as f32, 0.0],
+        centroid_f64: Some([0.0, y0 + 0.005, 0.0]),
+        bbox_min: [-5.0, (y0 + 0.005) as f32, -5.0],
+        bbox_max: [5.0, (y0 + 0.005) as f32, 5.0],
+        bbox_min_f64: Some([-5.0, y0 + 0.005, -5.0]),
+        bbox_max_f64: Some([5.0, y0 + 0.005, 5.0]),
+        ..face_a.clone()
+    };
+    assert_eq!(face_a.centroid[1], face_b.centroid[1]);
+
+    let exact_sig = FaceSignature::from(&face_a);
+    assert_eq!(
+        exact_sig.precision_provenance(),
+        SignaturePrecision::ExactF64
+    );
+    assert!(exact_sig.matches_live_face(&face_a, 2.0));
+    assert!(!exact_sig.matches_live_face(&face_b, 2.0));
+
+    let mut mesh = RenderMesh::default();
+    mesh.faces.push(face_a.clone());
+    mesh.faces.push(face_b);
+    let r_exact = resolve_faces(&mesh, &[], &[exact_sig]);
+    assert_eq!(r_exact.ids, vec![11]);
+    assert!(r_exact.ambiguous.is_empty());
+
+    // Legacy f32-only signature (no *_world_f64) must fail closed on 5 um neighbors at 750 m
+    let legacy_sig = FaceSignature {
+        centroid: face_a.centroid,
+        normal: face_a.normal,
+        is_planar: true,
+        surface_type: Some(SurfaceKind::Plane),
+        bbox_min: Some(face_a.bbox_min),
+        bbox_max: Some(face_a.bbox_max),
+        area_mm2: Some(100.0),
+        is_internal: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        legacy_sig.precision_provenance(),
+        SignaturePrecision::LegacyF32Quantized
+    );
+    let r_leg = resolve_faces(&mesh, &[], &[legacy_sig]);
+    assert!(r_leg.ids.is_empty());
+    assert_eq!(r_leg.ambiguous, vec![0]);
+
+    // Same for EdgeSignature at 750 m
+    let edge_a = hainbuch_kernel::EdgeInfo {
+        id: 31,
+        length_mm: 20.0,
+        midpoint: [0.0, y0 as f32, 0.0],
+        midpoint_f64: Some([0.0, y0, 0.0]),
+        curve_type: CurveKind::Line,
+        tangent: [0.0, 0.0, 1.0],
+        bbox_min: [0.0, y0 as f32, -10.0],
+        bbox_max: [0.0, y0 as f32, 10.0],
+        bbox_min_f64: Some([0.0, y0, -10.0]),
+        bbox_max_f64: Some([0.0, y0, 10.0]),
+        ..Default::default()
+    };
+    let edge_b = hainbuch_kernel::EdgeInfo {
+        id: 32,
+        midpoint: [0.0, (y0 + 0.005) as f32, 0.0],
+        midpoint_f64: Some([0.0, y0 + 0.005, 0.0]),
+        bbox_min: [0.0, (y0 + 0.005) as f32, -10.0],
+        bbox_max: [0.0, (y0 + 0.005) as f32, 10.0],
+        bbox_min_f64: Some([0.0, y0 + 0.005, -10.0]),
+        bbox_max_f64: Some([0.0, y0 + 0.005, 10.0]),
+        ..edge_a.clone()
+    };
+    let mut emesh = RenderMesh::default();
+    emesh.edges.push(edge_a.clone());
+    emesh.edges.push(edge_b);
+    let exact_esig = EdgeSignature::from(&edge_a);
+    let re_exact = resolve_edges(&emesh, &[], &[exact_esig]);
+    assert_eq!(re_exact.ids, vec![31]);
+    assert!(re_exact.ambiguous.is_empty());
 }

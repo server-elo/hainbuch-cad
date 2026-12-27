@@ -509,11 +509,7 @@ impl EvalState {
             return base;
         };
         self.ensure_tnp_fingerprints();
-        let centroid_mm = [
-            f64::from(s.centroid[0]),
-            f64::from(s.centroid[1]),
-            f64::from(s.centroid[2]),
-        ];
+        let centroid_mm = s.centroid_world_f64();
         let normal = [
             f64::from(s.normal[0]),
             f64::from(s.normal[1]),
@@ -574,27 +570,26 @@ impl EvalState {
         let Some(s) = sig else {
             return base;
         };
-        let (Some(curve_kind), Some(tangent), Some(bmin), Some(bmax)) =
-            (s.curve_type, s.tangent, s.bbox_min, s.bbox_max)
-        else {
+        let (Some(curve_kind), Some(tangent), Some(bmin), Some(bmax)) = (
+            s.curve_type,
+            s.tangent,
+            s.bbox_min_world_f64(),
+            s.bbox_max_world_f64(),
+        ) else {
             return base;
         };
         self.ensure_tnp_fingerprints();
         let hint = crate::tnp::TnpEdgeFingerprint {
             curve_kind,
             length_mm: s.length_mm,
-            midpoint_mm: [
-                f64::from(s.midpoint[0]),
-                f64::from(s.midpoint[1]),
-                f64::from(s.midpoint[2]),
-            ],
+            midpoint_mm: s.midpoint_world_f64(),
             tangent: [
                 f64::from(tangent[0]),
                 f64::from(tangent[1]),
                 f64::from(tangent[2]),
             ],
-            bbox_min_mm: [f64::from(bmin[0]), f64::from(bmin[1]), f64::from(bmin[2])],
-            bbox_max_mm: [f64::from(bmax[0]), f64::from(bmax[1]), f64::from(bmax[2])],
+            bbox_min_mm: bmin,
+            bbox_max_mm: bmax,
             is_circular: s.is_circular,
             radius_mm: s.radius_mm,
         };

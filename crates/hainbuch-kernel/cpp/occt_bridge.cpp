@@ -10922,6 +10922,7 @@ struct PmiGdtInputCpp {
     uint32_t gdt_type = 0;
     double tolerance_mm = 0.0;
     uint32_t face_id = 0;
+    std::vector<uint32_t> extra_face_ids;
     std::string datum_letter;
     std::string note;
     // Bitmask of OCCT 7.9.3 round-trip-verified native XCAF GDT modifiers:
@@ -11062,12 +11063,16 @@ static void export_step_ap242_semantic_pmi_impl(
         };
 
         // 1. Validate & map semantic XCAF Datums (A, B, C...) to target B-Rep face labels.
-        // OCCT STEPCAFControl_Writer only emits DATUM_REFERENCE_COMPARTMENT / DATUM_SYSTEM
-        // entries when XCAFDimTolObjects_DatumObject::SetPosition(1..N) is populated (1=primary,
-        // 2=secondary, 3=tertiary). We therefore allocate cached per-(letter, position) datum
-        // labels so arbitrary DRF orders (e.g. A|B|C and B|A in the same part) export cleanly
-        // without dropping orientation tolerances such as PERPENDICULARITY_TOLERANCE.
-        std::map<std::string, TDF_Label> datum_face_labels;
+        // Multiple PmiDatumInputCpp entries sharing the same letter accumulate into a single
+        // multi-face DATUM_FEATURE (`COMPOSITE_SHAPE_ASPECT`) preserving full multi-pad /
+        // split-cylinder scope. OCCT STEPCAFControl_Writer only emits DATUM_REFERENCE_COMPARTMENT
+        // / DATUM_SYSTEM entries when XCAFDimTolObjects_DatumObject::SetPosition(1..N) is
+        // populated (1=primary, 2=secondary, 3=tertiary). We therefore allocate cached
+        // per-(letter, position) datum labels so arbitrary DRF orders (e.g. A|B|C and B|A in the
+        // same part) export cleanly without dropping orientation tolerances such as
+        // PERPENDICULARITY_TOLERANCE.
+        std::map<std::string, std::vector<TDF_Label>> datum_face_labels;
+        std::map<std::string, std::set<uint32_t>> datum_seen_face_ids;
         std::vector<std::string> datum_letter_order;
         for (const auto& d : datums) {
             std::string letter = trim_ascii(d.letter);
@@ -11078,7 +11083,9 @@ static void export_step_ap242_semantic_pmi_impl(
             if (datum_face_labels.find(letter) == datum_face_labels.end()) {
                 datum_letter_order.push_back(letter);
             }
-            datum_face_labels[letter] = flab;
+            if (datum_seen_face_ids[letter].insert(d.face_id).second) {
+                datum_face_labels[letter].push_back(flab);
+            }
         }
 
         std::map<std::pair<std::string, int>, TDF_Label> datum_slot_labels;
@@ -11090,7 +11097,7 @@ static void export_step_ap242_semantic_pmi_impl(
                 return it->second;
             }
             auto fit = datum_face_labels.find(letter);
-            if (fit == datum_face_labels.end()) {
+            if (fit == datum_face_labels.end() || fit->second.empty()) {
                 throw std::runtime_error(
                     "E_INVALID_INPUT|PMI GD&T references unregistered datum '" + letter + "'");
             }
@@ -11107,7 +11114,9 @@ static void export_step_ap242_semantic_pmi_impl(
                 dat_attr->SetObject(dobj);
             }
             TDF_LabelSequence seq;
-            seq.Append(fit->second);
+            for (const TDF_Label& flab : fit->second) {
+                seq.Append(flab);
+            }
             dimtol_tool->SetDatum(seq, dat_lab);
             datum_slot_labels[key] = dat_lab;
             registered_datum_letters.insert(letter);
@@ -11129,24 +11138,36 @@ static void export_step_ap242_semantic_pmi_impl(
                 throw std::runtime_error(
                     "E_INVALID_INPUT|PMI geometric tolerance cannot set both MMC (M) and LMC (L)");
             }
-            TDF_Label flab = get_face_label(g.face_id);
-            // Validate B-Rep surface-type compatibility so cylindrical tolerances never attach
-            // to flat planes and flatness never attaches to curved surfaces.
-            {
-                const TopoDS_Face& target_face = TopoDS::Face(face_map(static_cast<int>(g.face_id)));
+            TDF_LabelSequence gdt_face_seq;
+            std::set<uint32_t> gdt_seen_fids;
+            std::vector<uint32_t> all_gdt_fids;
+            all_gdt_fids.reserve(1 + g.extra_face_ids.size());
+            all_gdt_fids.push_back(g.face_id);
+            for (uint32_t efid : g.extra_face_ids) {
+                all_gdt_fids.push_back(efid);
+            }
+            for (uint32_t cur_fid : all_gdt_fids) {
+                if (!gdt_seen_fids.insert(cur_fid).second) {
+                    continue;
+                }
+                TDF_Label cur_flab = get_face_label(cur_fid);
+                // Validate B-Rep surface-type compatibility on every member face so cylindrical
+                // tolerances never attach to flat planes and flatness never attaches to curved surfaces.
+                const TopoDS_Face& target_face = TopoDS::Face(face_map(static_cast<int>(cur_fid)));
                 BRepAdaptor_Surface surf(target_face, Standard_False);
                 GeomAbs_SurfaceType st = surf.GetType();
                 if (g.gdt_type == 0 && st != GeomAbs_Plane) {
                     throw std::runtime_error(
                         "E_INVALID_INPUT|PMI Flatness requires a planar B-Rep face (face_id=" +
-                        std::to_string(g.face_id) + ")");
+                        std::to_string(cur_fid) + ")");
                 }
                 if ((g.gdt_type == 2 || g.gdt_type == 3 || g.gdt_type == 10 || g.gdt_type == 11)
                     && st == GeomAbs_Plane) {
                     throw std::runtime_error(
                         "E_INVALID_INPUT|PMI circular/cylindrical/runout tolerance cannot attach to a planar B-Rep face (face_id=" +
-                        std::to_string(g.face_id) + ")");
+                        std::to_string(cur_fid) + ")");
                 }
+                gdt_face_seq.Append(cur_flab);
             }
             TDF_Label gt_lab = dimtol_tool->AddGeomTolerance();
             if (gt_lab.IsNull()) {
@@ -11192,7 +11213,11 @@ static void export_step_ap242_semantic_pmi_impl(
             if (!gt_attr.IsNull()) {
                 gt_attr->SetObject(gobj);
             }
-            dimtol_tool->SetGeomTolerance(flab, gt_lab);
+            if (gdt_face_seq.Length() == 1) {
+                dimtol_tool->SetGeomTolerance(gdt_face_seq.Value(1), gt_lab);
+            } else {
+                dimtol_tool->SetGeomTolerance(gdt_face_seq, gt_lab);
+            }
 
             std::string dref = trim_ascii(g.datum_letter);
             if (!dref.empty()) {
@@ -18121,6 +18146,8 @@ struct PmiGdtExtC {
     uint32_t gdt_type;
     double tolerance_mm;
     uint32_t face_id;
+    const uint32_t* extra_face_ids;
+    size_t extra_face_count;
     const char* datum_letter;
     const char* note;
     uint32_t modifier_bits;
@@ -18278,6 +18305,11 @@ bool hainbuch_export_step_ap242_semantic_pmi_ext(
             item.gdt_type = gdts[i].gdt_type;
             item.tolerance_mm = gdts[i].tolerance_mm;
             item.face_id = gdts[i].face_id;
+            if (gdts[i].extra_face_ids != nullptr && gdts[i].extra_face_count > 0) {
+                item.extra_face_ids.assign(
+                    gdts[i].extra_face_ids,
+                    gdts[i].extra_face_ids + gdts[i].extra_face_count);
+            }
             item.datum_letter = (gdts[i].datum_letter != nullptr) ? std::string(gdts[i].datum_letter) : std::string();
             item.note = (gdts[i].note != nullptr) ? std::string(gdts[i].note) : std::string();
             item.modifier_bits = gdts[i].modifier_bits;

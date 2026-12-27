@@ -686,9 +686,17 @@ pub struct PartDocument {
     /// Persistent 3D MBD / PMI datum tags saved natively in `.hcad` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pmi_datums: Vec<crate::drawing::DatumTag>,
+    /// Persistent multi-face binding scopes (`resolved_members / expected_members`) for hydrated
+    /// ISO 10303-242 Datums (e.g. split cylindrical Datum B or multi-pad Datum A).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_datum_scopes: Vec<crate::step_validation::HydratedStepDatumScope>,
     /// Persistent 3D MBD / PMI GD&T feature control frames saved natively in `.hcad` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pmi_gdt: Vec<crate::drawing::GdtCallout>,
+    /// Persistent multi-face binding scopes (`resolved_members / expected_members`) for hydrated
+    /// ISO 10303-242 GD&T callouts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmi_gdt_scopes: Vec<crate::step_validation::HydratedStepGdtScope>,
     /// Persistent OCCT-XCAF-verified native GD&T modifiers (`(M)`, `(L)`, `<ST>`, `(F)`, `(T)`)
     /// attached to `pmi_gdt` entries and saved natively in `.hcad` / `.hcproj` documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -740,7 +748,9 @@ impl PartDocument {
             tnp_face_refs: HashMap::new(),
             tnp_edge_refs: HashMap::new(),
             pmi_datums: Vec::new(),
+            pmi_datum_scopes: Vec::new(),
             pmi_gdt: Vec::new(),
+            pmi_gdt_scopes: Vec::new(),
             pmi_gdt_modifiers: Vec::new(),
             pmi_dimensions: Vec::new(),
             pmi_unsupported_or_complex: Vec::new(),
@@ -830,12 +840,40 @@ impl PartDocument {
                 &mut dt.target_face_signature,
             );
         }
+        for scope in &mut self.pmi_datum_scopes {
+            for fb in &mut scope.member_faces {
+                sync_one(
+                    &mut fb.target_face_id,
+                    &mut fb.tnp_face_key,
+                    &mut fb.target_face_signature,
+                );
+            }
+            scope.resolved_members = scope
+                .member_faces
+                .iter()
+                .filter(|fb| fb.target_face_id.is_some())
+                .count();
+        }
         for g in &mut self.pmi_gdt {
             sync_one(
                 &mut g.target_face_id,
                 &mut g.tnp_face_key,
                 &mut g.target_face_signature,
             );
+        }
+        for scope in &mut self.pmi_gdt_scopes {
+            for fb in &mut scope.member_faces {
+                sync_one(
+                    &mut fb.target_face_id,
+                    &mut fb.tnp_face_key,
+                    &mut fb.target_face_signature,
+                );
+            }
+            scope.resolved_members = scope
+                .member_faces
+                .iter()
+                .filter(|fb| fb.target_face_id.is_some())
+                .count();
         }
         for dim in &mut self.pmi_dimensions {
             sync_one(
@@ -955,14 +993,26 @@ impl PartDocument {
             .iter()
             .map(|d| d.letter.trim().to_uppercase())
             .collect();
+        let mut added_datum_letters: HashSet<String> = HashSet::new();
         for dt in hydrated.datums {
             let key = dt.letter.trim().to_uppercase();
-            if existing_datum_letters.insert(key) {
+            if existing_datum_letters.insert(key.clone()) {
+                added_datum_letters.insert(key);
                 self.pmi_datums.push(dt);
+            }
+        }
+        for ds in hydrated.datum_scopes {
+            let key = ds.letter.trim().to_uppercase();
+            if added_datum_letters.contains(&key) {
+                self.pmi_datum_scopes.push(ds);
             }
         }
         let base_gdt_idx = self.pmi_gdt.len();
         self.pmi_gdt.extend(hydrated.gdt);
+        for mut gs in hydrated.gdt_scopes {
+            gs.gdt_index += base_gdt_idx;
+            self.pmi_gdt_scopes.push(gs);
+        }
         for mut gm in hydrated.gdt_modifiers {
             gm.gdt_index += base_gdt_idx;
             self.pmi_gdt_modifiers.push(gm);

@@ -4166,6 +4166,20 @@ fn v19_9_scale_relative_rank_normalized_nullspace_and_sparse_qr_pivoting() {
         "weak coupling 1e-7*x0 + x1 = 0 couples x1 to free x0 -> both movable"
     );
 
+    // 2b. Algebraic Givens fill-in cancellation: inserting tilted coupling (x0 + x1 - x2 - x3 = 0)
+    //     BEFORE locking x0 = 0, x1 = 0 leaves fill-in on free column x3 inside R rows for x0/x1,
+    //     yet ker(R) strictly forces x0 == x1 == 0! movable_coordinates() must return [false, false, true, true].
+    let mut qr_cancel = SparseGivensQr::new(4);
+    assert!(qr_cancel.insert_row(vec![(0, 1.0), (1, 1.0), (2, -1.0), (3, -1.0)], 1e-6));
+    assert!(qr_cancel.insert_row(vec![(0, 1.0)], 1e-6));
+    assert!(qr_cancel.insert_row(vec![(1, 1.0)], 1e-6));
+    assert_eq!(qr_cancel.rank, 3);
+    assert_eq!(
+        qr_cancel.movable_coordinates(),
+        vec![false, false, true, true],
+        "Givens fill-in cancellation must keep locked coordinates (0, 1) strictly immovable"
+    );
+
     // 3. Large-coordinate & large-span (1e6 mm) ungrounded sparse chain (>120 DOFs) with duplicate Distance mates:
     //    scale-relative rank tolerance `1e-6 * ||J||_inf` prevents FD noise from inflating rank!
     let dummy = PartDocument::empty("FarNode");

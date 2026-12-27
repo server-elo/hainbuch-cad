@@ -70,6 +70,9 @@ fn resolve_nist_ftc07_files(
     }
     if candidates.is_empty() {
         candidates.push(PathBuf::from(
+            "/Users/lorenc/.gemini/antigravity/brain/fce404e0-a83d-4def-b061-249253923d1b/scratch/nist/NIST-PMI-STEP-Files",
+        ));
+        candidates.push(PathBuf::from(
             "/Users/lorenc/.gemini/antigravity/brain/d9ff71df-4296-4959-a4cf-c9f922e5d5f6/scratch/nist/NIST-PMI-STEP-Files",
         ));
         candidates.push(PathBuf::from(
@@ -184,6 +187,17 @@ fn assert_pmi_roundtrip_preserved(reloaded: &PartDocument, original: &PartDocume
         assert_eq!(a.target_face_id, b.target_face_id);
         assert_eq!(a.tnp_face_key, b.tnp_face_key);
         assert_eq!(a.target_faces.len(), b.target_faces.len());
+        assert_eq!(a.secondary_faces.len(), b.secondary_faces.len());
+        for (fa, fb) in a.target_faces.iter().zip(&b.target_faces) {
+            assert_eq!(fa.step_face_entity_id, fb.step_face_entity_id);
+            assert_eq!(fa.target_face_id, fb.target_face_id);
+            assert_eq!(fa.tnp_face_key, fb.tnp_face_key);
+        }
+        for (sa, sb) in a.secondary_faces.iter().zip(&b.secondary_faces) {
+            assert_eq!(sa.step_face_entity_id, sb.step_face_entity_id);
+            assert_eq!(sa.target_face_id, sb.target_face_id);
+            assert_eq!(sa.tnp_face_key, sb.tnp_face_key);
+        }
         if let (Some(na), Some(nb)) = (a.nominal_si, b.nominal_si) {
             assert!((na - nb).abs() < 1e-12);
         } else {
@@ -193,6 +207,34 @@ fn assert_pmi_roundtrip_preserved(reloaded: &PartDocument, original: &PartDocume
             a.target_face_signature.as_ref(),
             b.target_face_signature.as_ref(),
         );
+    }
+    assert_eq!(
+        reloaded.pmi_datum_scopes.len(),
+        original.pmi_datum_scopes.len()
+    );
+    for (a, b) in reloaded
+        .pmi_datum_scopes
+        .iter()
+        .zip(&original.pmi_datum_scopes)
+    {
+        assert_eq!(a.letter, b.letter);
+        assert_eq!(a.datum_entity_id, b.datum_entity_id);
+        assert_eq!(a.expected_members, b.expected_members);
+        assert_eq!(a.resolved_members, b.resolved_members);
+        assert_eq!(a.member_faces.len(), b.member_faces.len());
+        for (ma, mb) in a.member_faces.iter().zip(&b.member_faces) {
+            assert_eq!(ma.step_face_entity_id, mb.step_face_entity_id);
+            assert_eq!(ma.target_face_id, mb.target_face_id);
+            assert_eq!(ma.tnp_face_key, mb.tnp_face_key);
+        }
+    }
+    assert_eq!(reloaded.pmi_gdt_scopes.len(), original.pmi_gdt_scopes.len());
+    for (a, b) in reloaded.pmi_gdt_scopes.iter().zip(&original.pmi_gdt_scopes) {
+        assert_eq!(a.gdt_index, b.gdt_index);
+        assert_eq!(a.step_entity_id, b.step_entity_id);
+        assert_eq!(a.expected_members, b.expected_members);
+        assert_eq!(a.resolved_members, b.resolved_members);
+        assert_eq!(a.member_faces.len(), b.member_faces.len());
     }
     assert_eq!(reloaded.pmi_gdt_modifiers, original.pmi_gdt_modifiers);
     assert_eq!(
@@ -602,7 +644,7 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .expect("hydrate NIST FTC-07 AP242 semantic PMI into PartDocument");
     println!(
         "[FTC-07 AP242-e2 HYDRATED] datums={}/{} gdt={}/{} dims={}/{} unresolved={} \
-         unsupported_or_complex={} release_grade_complete={}",
+         ambig={} partial={} missing_sec={} unsupported_or_complex={} release_grade_complete={}",
         hyd_rep.hydrated_datums,
         hyd_rep.total_step_datums,
         hyd_rep.hydrated_gdt,
@@ -610,6 +652,9 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         hyd_rep.hydrated_dimensions,
         hyd_rep.total_step_dimensions,
         hyd_rep.unresolved_target_count,
+        hyd_rep.ambiguous_target_count,
+        hyd_rep.partial_multi_face_count,
+        hyd_rep.missing_secondary_target_count,
         hyd_rep.unsupported_or_complex_count,
         hyd_rep.is_release_grade_complete
     );
@@ -617,20 +662,145 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
     assert_eq!(hyd_rep.total_step_datums, 5);
     assert_eq!(hyd_rep.hydrated_dimensions, 17);
     assert_eq!(hyd_rep.total_step_dimensions, 17);
-    assert!(
-        hyd_rep.hydrated_gdt >= 25,
-        "expected >=25 face-bound hydrated GDTs (all 26 face-bound out of 27), got {}",
-        hyd_rep.hydrated_gdt
+    assert_eq!(
+        hyd_rep.hydrated_gdt, 26,
+        "expected all 26 face-bound GDTs out of 27 (T19 #13917 is product-wide)"
+    );
+    // Cycle 10 strict reference-integrity audit on live official NIST FTC-07:
+    // - 0 ambiguous target matches across all 304 solid faces!
+    // - 4 EDGE_CURVE-targeted DIMENSIONAL_LOCATION specs (#15178/#15285/#15466/#15545) are now
+    //   caught fail-closed AT IMPORT TIME (`missing_secondary_target_count == 4`) instead of
+    //   silently reporting `unresolved == 0`.
+    // - 2 composite Surface Profile specs (#15026/#15036, aspect #14886) carry 31 ADVANCED_FACEs
+    //   + 1 upstream NIST translator EDGE_CURVE (#3048) -> caught fail-closed as
+    //   `PartialMultiFaceResolution` (31/32, `partial_multi_face_count == 2`).
+    assert_eq!(
+        hyd_rep.ambiguous_target_count, 0,
+        "all live NIST FTC-07 explicit faces must resolve unambiguously: {:?}",
+        hyd_rep.warnings
     );
     assert_eq!(
-        hyd_rep.unresolved_target_count, 0,
-        "all explicit face-bound NIST FTC-07 targets must resolve geometrically: {:?}",
+        hyd_rep.missing_secondary_target_count, 4,
+        "exact 4 EDGE_CURVE-targeted DIMENSIONAL_LOCATION specs (#15178/#15285/#15466/#15545) must fail closed at import"
+    );
+    assert_eq!(
+        hyd_rep.partial_multi_face_count, 2,
+        "exact 2 GDT specs (#15026/#15036 on #14886 containing EDGE_CURVE #3048) must report 31/32 partial resolution"
+    );
+    assert_eq!(
+        hyd_rep.unresolved_target_count, 6,
+        "4 EDGE_CURVE location dims + 2 partial #14886 GDTs = 6 unresolved integrity findings: {:?}",
         hyd_rep.warnings
     );
     assert!(
         !hyd_rep.is_release_grade_complete,
-        "NIST FTC-07 has (P), (M), <ST>, unit-area, composite FCFs, and product-wide T19 -> MUST fail closed!"
+        "NIST FTC-07 has (P), (M), <ST>, unit-area, composite FCFs, product-wide T19, 4 EDGE_CURVE dims & #3048 -> MUST fail closed!"
     );
+
+    // Verify all 5 multi-face Datums A..E preserve exact expected/resolved member counts!
+    let expected_datum_members = [("A", 2usize), ("B", 2), ("C", 2), ("D", 4), ("E", 4)];
+    assert_eq!(doc_242.pmi_datum_scopes.len(), 5);
+    for (letter, exp_cnt) in expected_datum_members {
+        let scope = doc_242
+            .pmi_datum_scopes
+            .iter()
+            .find(|s| s.letter == letter)
+            .unwrap_or_else(|| panic!("Missing DatumScope {letter}"));
+        assert_eq!(
+            scope.expected_members, exp_cnt,
+            "Datum {letter} expected member count"
+        );
+        assert_eq!(
+            scope.resolved_members, exp_cnt,
+            "Datum {letter} must resolve 100% of its {exp_cnt} member faces"
+        );
+        assert!(scope.is_complete());
+        assert_eq!(
+            scope.resolved_live_face_ids().len(),
+            exp_cnt,
+            "Datum {letter} must bind {exp_cnt} distinct live faces"
+        );
+    }
+
+    // Verify all 13 face-bound NIST FTC-07 dimensions (12 DIMENSIONAL_SIZE + #15939 DIMENSIONAL_LOCATION)
+    // resolved 100% of BOTH primary AND required secondary members with zero partial loss!
+    let edge_curve_dim_ids = [15178u64, 15285, 15466, 15545];
+    let mut full_face_dims = 0usize;
+    for d in &doc_242.pmi_dimensions {
+        if edge_curve_dim_ids.contains(&d.step_entity_id) {
+            assert_eq!(d.kind, StepPmiDimensionKind::Location);
+            assert!(
+                d.resolved_primary_members() > 0 && d.resolved_secondary_members() == 0,
+                "EDGE_CURVE dim #{} must have primary faces and 0 face-bound secondary faces",
+                d.step_entity_id
+            );
+            assert!(
+                doc_242.pmi_unsupported_or_complex.iter().any(|u| {
+                    u.step_entity_id == d.step_entity_id
+                        && u.kind == StepPmiUnsupportedKind::MissingRequiredSecondaryTarget
+                        && u.detail.contains("EDGE_CURVE")
+                }),
+                "EDGE_CURVE dim #{} must record MissingRequiredSecondaryTarget naming EDGE_CURVE",
+                d.step_entity_id
+            );
+        } else {
+            assert!(
+                !d.has_partial_member_loss(),
+                "Face-bound NIST dim #{} must have 0 partial member loss (prim={}/{}, sec={}/{})",
+                d.step_entity_id,
+                d.resolved_primary_members(),
+                d.expected_primary_members(),
+                d.resolved_secondary_members(),
+                d.expected_secondary_members()
+            );
+            assert!(
+                d.resolved_primary_members() == d.expected_primary_members()
+                    && d.expected_primary_members() > 0
+            );
+            if d.step_entity_id == 15939 {
+                assert_eq!(d.kind, StepPmiDimensionKind::Location);
+                assert_eq!(d.expected_primary_members(), 4);
+                assert_eq!(d.resolved_primary_members(), 4);
+                assert_eq!(d.expected_secondary_members(), 4);
+                assert_eq!(d.resolved_secondary_members(), 4);
+            } else {
+                assert_eq!(d.kind, StepPmiDimensionKind::Size);
+                assert_eq!(d.expected_secondary_members(), 0);
+            }
+            full_face_dims += 1;
+        }
+    }
+    assert_eq!(
+        full_face_dims, 13,
+        "All 13/17 face-bound NIST FTC-07 dimensions (12 Size + #15939 Location) must resolve 100%"
+    );
+
+    // Verify all 4 live FTC-07 face-bound duplicate-(kind, value, datum) GDT collision pairs
+    // bind strictly to their OWN distinct live face sets (zero XCAF cross-wiring)!
+    for (eid_a, eid_b) in [
+        (14544u64, 14781u64),
+        (14579, 14816),
+        (14614, 15076),
+        (14623, 15085),
+    ] {
+        let sa = doc_242
+            .pmi_gdt_scopes
+            .iter()
+            .find(|s| s.step_entity_id == eid_a)
+            .unwrap_or_else(|| panic!("Missing GDT scope #{eid_a}"));
+        let sb = doc_242
+            .pmi_gdt_scopes
+            .iter()
+            .find(|s| s.step_entity_id == eid_b)
+            .unwrap_or_else(|| panic!("Missing GDT scope #{eid_b}"));
+        assert!(sa.is_complete() && sb.is_complete());
+        let fa: std::collections::BTreeSet<u32> = sa.resolved_live_face_ids().into_iter().collect();
+        let fb: std::collections::BTreeSet<u32> = sb.resolved_live_face_ids().into_iter().collect();
+        assert!(
+            fa.is_disjoint(&fb),
+            "Duplicate-spec GDT pair #{eid_a} and #{eid_b} MUST bind disjoint live faces (got {fa:?} vs {fb:?})"
+        );
+    }
 
     // Check every hydrated datum A..E has real target_face_id + tnp_face_key + target_face_signature
     for letter in ["A", "B", "C", "D", "E"] {
@@ -784,8 +954,8 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .any(|u| u.kind == StepPmiUnsupportedKind::CompositeFeatureControlFrame));
     assert_eq!(
         doc_242.pmi_unsupported_or_complex.len(),
-        18,
-        "18 genuinely non-exportable NIST FTC-07 items (4x (P) + 1x DefinedAreaUnit + 12x composite + 1x T19) must remain fail-closed"
+        24,
+        "24 genuinely non-exportable/incomplete NIST FTC-07 items (4x (P) + 1x DefinedAreaUnit + 12x composite + 1x T19 + 4x EDGE_CURVE secondary dims + 2x #14886 partial 31/32 due to EDGE_CURVE #3048) must remain fail-closed"
     );
 
     // Lifecycle 1: Save / Reopen (.hcad JSON AND .hcproj archive) preserves ALL hydrated PMI!
@@ -996,6 +1166,11 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .expect("re-exported T2 perpendicularity in XCAF");
     assert!(rt_t2.is_diametral);
     assert_eq!(rt_t2.datum_letters, vec!["A".to_string()]);
+    assert_eq!(
+        rt_t2.face_ids.len(),
+        2,
+        "Re-exported T2 must preserve BOTH Datum B half-cylinder faces natively in OCCT XCAF"
+    );
     let rt_t3 = rt_xcaf
         .geom_tolerances
         .iter()
@@ -1003,6 +1178,24 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
         .expect("re-exported T3 position in XCAF");
     assert!(rt_t3.is_diametral);
     assert_eq!(rt_t3.datum_letters, vec!["A".to_string(), "B".to_string()]);
+    assert_eq!(
+        rt_t3.face_ids.len(),
+        2,
+        "Re-exported T3 must preserve BOTH Datum C half-cylinder faces natively in OCCT XCAF"
+    );
+    // Verify multi-face Datums A (2), B (2), C (2), D (4), E (4) also round-tripped in Part-21!
+    for (letter, exp_cnt) in [("A", 2usize), ("B", 2), ("C", 2), ("D", 4), ("E", 4)] {
+        let rt_d = rt_pmi
+            .datums
+            .iter()
+            .find(|d| d.letter == letter)
+            .unwrap_or_else(|| panic!("Re-exported Part-21 Datum {letter}"));
+        assert_eq!(
+            rt_d.target_face_entity_ids.len(),
+            exp_cnt,
+            "Re-exported Datum {letter} must preserve all {exp_cnt} multi-face members"
+        );
+    }
 
     // Lifecycle 3: TNP-Edit on live NIST FTC-07 solid (add a parametric ExtrudeCut pocket at
     // a clear interior region on bottom plane Y=-123.19 mm, away from Datum B/C/A bores!)
@@ -1101,6 +1294,25 @@ fn nist_ftc07_live_ap203_and_ap242_desktop_import_and_semantic_pmi_audit() {
     assert!(
         edited_d1.target_face_id.is_some() && edited_d1.tnp_face_key.is_some(),
         "D1 must survive TNP-Edit with live face_id and TNP key"
+    );
+    assert_eq!(
+        edited_d1.resolved_primary_members(),
+        2,
+        "D1 must retain 2/2 resolved member bindings through UnifySameDomain merge"
+    );
+    let edited_dat_b_scope = edited_242
+        .pmi_datum_scopes
+        .iter()
+        .find(|s| s.letter == "B")
+        .expect("Datum B scope after TNP-Edit");
+    assert_eq!(
+        edited_dat_b_scope.resolved_members, 2,
+        "Datum B scope must retain 2/2 resolved member bindings after UnifySameDomain merge"
+    );
+    assert_eq!(
+        edited_dat_b_scope.resolved_live_face_ids(),
+        vec![edited_t2_fid],
+        "Both merged Datum B half-cylinder keys must converge cleanly onto the unified 360-deg cylinder"
     );
     let _ = std::fs::remove_dir_all(&life_dir);
 
@@ -3109,6 +3321,1640 @@ fn ci_reproducible_xcaf_d1_and_modifier_strict_lossless_roundtrip() {
     assert_eq!(hyd_rt.hydrated_gdt, 2);
     assert_eq!(hyd_rt.hydrated_gdt_modifiers, 2);
     assert_eq!(hyd_rt.hydrated_dimensions, 3);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn find_step_header_ids(step_txt: &str) -> (u64, u64, u64, u64) {
+    let mut max_id = 0u64;
+    let mut pds_id = 0u64;
+    let mut ctx_id = 0u64;
+    let mut absr_id = 0u64;
+    for stmt in step_txt.split(';') {
+        let t = stmt.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            if let Some(eq) = rest.find('=') {
+                if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                    max_id = max_id.max(id);
+                    let rhs = rest[eq + 1..].trim();
+                    if rhs.starts_with("PRODUCT_DEFINITION_SHAPE(") && pds_id == 0 {
+                        pds_id = id;
+                    }
+                    if rhs.starts_with("ADVANCED_BREP_SHAPE_REPRESENTATION(") && absr_id == 0 {
+                        absr_id = id;
+                    }
+                    if rhs.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+                        && rhs.contains("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                        && ctx_id == 0
+                    {
+                        ctx_id = id;
+                    }
+                }
+            }
+        }
+    }
+    (max_id, pds_id, ctx_id, absr_id)
+}
+
+fn find_mm_unit_id(step_txt: &str) -> u64 {
+    for stmt in step_txt.split(';') {
+        let t = stmt.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            if let Some(eq) = rest.find('=') {
+                if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                    let rhs = rest[eq + 1..].trim().to_ascii_uppercase();
+                    if rhs.contains("LENGTH_UNIT") && rhs.contains("SI_UNIT(.MILLI.,.METRE.)") {
+                        return id;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn append_before_data_endsec(step_txt: &str, extra: &str) -> String {
+    let pos = step_txt.rfind("ENDSEC;").expect("DATA ENDSEC;");
+    let mut out = String::with_capacity(step_txt.len() + extra.len() + 8);
+    out.push_str(&step_txt[..pos]);
+    out.push_str(extra);
+    out.push_str(&step_txt[pos..]);
+    out
+}
+
+fn build_stepped_twin_bore_solid() -> (PartDocument, hainbuch_core::RebuildOutput) {
+    // 80 x 30 x 50 mm block with:
+    // - Central shallow slot across top (X in [-1, +1], Z in [-25, +25], depth 6 mm from Y=30 -> Y=24)
+    //   creating TWO coplanar top pads on Y=30 (TopLeft X in [-40,-1], TopRight X in [+1,+40])
+    //   with a narrow 2 mm slot gap!
+    // - Two distinct Ø10 mm through-bores at X=-22, Z=0 (BoreLeft) and X=+22, Z=0 (BoreRight).
+    let mut doc = PartDocument::empty("Cycle10_StepRefIntegrity_Block");
+    let mut sk_base = Sketch2D::new();
+    sk_base.add_constrained_rect(-40.0, -25.0, 80.0, 50.0);
+    let f_sk_base = doc.push_feature(
+        "Sketch_Base",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_base,
+        },
+    );
+    doc.push_feature(
+        "Extrude_Base",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: f_sk_base,
+            depth_mm: 30.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_slot = Sketch2D::new();
+    sk_slot.add_constrained_rect(-1.0, -30.0, 2.0, 60.0);
+    let f_sk_slot = doc.push_feature(
+        "Sketch_TopSplitSlot",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 30.0),
+            plane_feature_id: None,
+            sketch: sk_slot,
+        },
+    );
+    doc.push_feature(
+        "Cut_TopSplitSlot",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_slot,
+            depth_mm: 6.0,
+            through_all: false,
+            symmetric: false,
+            reverse: true,
+        },
+    );
+    let mut sk_bl = Sketch2D::new();
+    sk_bl.add_circle(-22.0, 0.0, 5.0, false);
+    let f_sk_bl = doc.push_feature(
+        "Sketch_BoreLeft",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_bl,
+        },
+    );
+    doc.push_feature(
+        "Cut_BoreLeft",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_bl,
+            depth_mm: 35.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_br = Sketch2D::new();
+    sk_br.add_circle(22.0, 0.0, 5.0, false);
+    let f_sk_br = doc.push_feature(
+        "Sketch_BoreRight",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_br,
+        },
+    );
+    doc.push_feature(
+        "Cut_BoreRight",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_br,
+            depth_mm: 35.0,
+            through_all: true,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out = doc.rebuild(0.25);
+    assert!(
+        !out.has_errors(),
+        "stepped twin-bore rebuild failed: {:?}",
+        out.diagnostics
+    );
+    (doc, out)
+}
+
+fn rewrite_step_entity_ids_and_reverse_faces(step_txt: &str, id_offset: u64) -> String {
+    // Remaps EVERY `#id` via a strictly order-reversing bijection `new_id = id_offset + (max_id - old_id)`
+    // AND reverses the face-id list inside `CLOSED_SHELL('',(...))` and `SHAPE_ASPECT_RELATIONSHIP`
+    // order, proving hydration resolves strictly by 3D geometry & role (NEVER by `#id` or position!).
+    let mut max_id = 0u64;
+    let bytes = step_txt.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(id) = step_txt[start..j].parse::<u64>() {
+                    max_id = max_id.max(id);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let remap = |old: u64| -> u64 { id_offset + (max_id - old) + 1 };
+    let mut remapped = String::with_capacity(step_txt.len() + 64);
+    let mut idx = 0usize;
+    in_str = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_str {
+            remapped.push(b as char);
+            if b == b'\'' {
+                if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
+                    remapped.push('\'');
+                    idx += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            remapped.push('\'');
+            idx += 1;
+            continue;
+        }
+        if b == b'#' {
+            let start = idx + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(old_id) = step_txt[start..j].parse::<u64>() {
+                    remapped.push('#');
+                    remapped.push_str(&remap(old_id).to_string());
+                    idx = j;
+                    continue;
+                }
+            }
+        }
+        remapped.push(b as char);
+        idx += 1;
+    }
+
+    // Reverse CLOSED_SHELL face list order and reverse DATA statement order!
+    let data_pos = remapped.find("DATA;").expect("DATA;") + 5;
+    let endsec_pos = remapped[data_pos..].find("ENDSEC;").expect("ENDSEC;") + data_pos;
+    let header_part = &remapped[..data_pos];
+    let data_part = &remapped[data_pos..endsec_pos];
+    let tail_part = &remapped[endsec_pos..];
+
+    let mut stmts: Vec<String> = data_part
+        .split(';')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|stmt| {
+            if let Some(cs_pos) = stmt.find("CLOSED_SHELL(") {
+                if let Some(list_start) = stmt[cs_pos..].find(",(") {
+                    let abs_start = cs_pos + list_start + 2;
+                    if let Some(list_end) = stmt[abs_start..].find(')') {
+                        let abs_end = abs_start + list_end;
+                        let mut refs: Vec<&str> = stmt[abs_start..abs_end]
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        refs.reverse();
+                        let mut rebuilt = String::with_capacity(stmt.len());
+                        rebuilt.push_str(&stmt[..abs_start]);
+                        rebuilt.push_str(&refs.join(","));
+                        rebuilt.push_str(&stmt[abs_end..]);
+                        return format!("{rebuilt};");
+                    }
+                }
+            }
+            format!("{stmt};")
+        })
+        .collect();
+    stmts.reverse();
+
+    let mut out = String::with_capacity(remapped.len() + 32);
+    out.push_str(header_part);
+    out.push('\n');
+    for s in stmts {
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out.push_str(tail_part);
+    out
+}
+
+struct SteppedTwinBoreStepIds {
+    max_id: u64,
+    pds_id: u64,
+    ctx_id: u64,
+    absr_id: u64,
+    mm_id: u64,
+    top_left_fid: u64,
+    top_right_fid: u64,
+    bottom_fid: u64,
+    floor_fid: u64,
+    bore_left_fids: Vec<u64>,
+    bore_right_fids: Vec<u64>,
+    any_edge_curve_id: u64,
+}
+
+fn discover_stepped_twin_bore_step_faces(base_txt: &str) -> SteppedTwinBoreStepIds {
+    let (max_id, pds_id, ctx_id, absr_id) = find_step_header_ids(base_txt);
+    let mm_id = find_mm_unit_id(base_txt);
+    assert!(pds_id > 0 && ctx_id > 0 && absr_id > 0 && mm_id > 0);
+
+    let mut adv_face_ids: Vec<u64> = Vec::new();
+    let mut any_edge_curve_id = 0u64;
+    for stmt in base_txt.split(';') {
+        let t = stmt.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            if let Some(eq) = rest.find('=') {
+                if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                    let rhs = rest[eq + 1..].trim();
+                    if rhs.starts_with("ADVANCED_FACE(") {
+                        adv_face_ids.push(id);
+                    } else if rhs.starts_with("EDGE_CURVE(") && any_edge_curve_id == 0 {
+                        any_edge_curve_id = id;
+                    }
+                }
+            }
+        }
+    }
+    let mut probe_extra = String::new();
+    let mut cur = max_id + 100;
+    for (idx, &fid) in adv_face_ids.iter().enumerate() {
+        let sa = cur;
+        let gisu = cur + 1;
+        let df = cur + 2;
+        let sar1 = cur + 3;
+        let dat = cur + 4;
+        let sar2 = cur + 5;
+        cur += 6;
+        probe_extra.push_str(&format!(
+            "#{sa} = SHAPE_ASPECT('F{idx}',$,#{pds_id},.T.);\n\
+             #{gisu} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{sa},#{absr_id},#{fid});\n\
+             #{df} = ( COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('DF{idx}','',#{pds_id},.T.) );\n\
+             #{sar1} = SHAPE_ASPECT_RELATIONSHIP('','',#{df},#{sa});\n\
+             #{dat} = DATUM('',$,#{pds_id},.F.,'D{idx}');\n\
+             #{sar2} = SHAPE_ASPECT_RELATIONSHIP('',$,#{df},#{dat});\n"
+        ));
+    }
+    let probe_pmi =
+        parse_step_ap242_semantic_pmi(&append_before_data_endsec(base_txt, &probe_extra));
+    let mut top_left_fid = 0u64;
+    let mut top_right_fid = 0u64;
+    let mut bottom_fid = 0u64;
+    let mut floor_fid = 0u64;
+    let mut bore_left_fids: Vec<u64> = Vec::new();
+    let mut bore_right_fids: Vec<u64> = Vec::new();
+    for d in &probe_pmi.datums {
+        if let Some(f) = d.target_faces.first() {
+            match f.surface_kind {
+                StepPmiFaceSurfaceKind::Plane => {
+                    if let (Some(n), Some(o), Some(vc)) =
+                        (f.plane_normal, f.plane_origin_mm, f.vertex_centroid_mm)
+                    {
+                        if n[1].abs() > 0.95 {
+                            if (o[1] - 30.0).abs() < 0.1 && vc[0] < -5.0 {
+                                top_left_fid = f.entity_id;
+                            } else if (o[1] - 30.0).abs() < 0.1 && vc[0] > 5.0 {
+                                top_right_fid = f.entity_id;
+                            } else if o[1].abs() < 0.1 {
+                                bottom_fid = f.entity_id;
+                            } else if (o[1] - 24.0).abs() < 0.1 {
+                                floor_fid = f.entity_id;
+                            }
+                        }
+                    }
+                }
+                StepPmiFaceSurfaceKind::Cylinder => {
+                    if let Some(o) = f.plane_origin_mm {
+                        if (o[0] + 22.0).abs() < 1.0 {
+                            bore_left_fids.push(f.entity_id);
+                        } else if (o[0] - 22.0).abs() < 1.0 {
+                            bore_right_fids.push(f.entity_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        top_left_fid > 0
+            && top_right_fid > 0
+            && bottom_fid > 0
+            && floor_fid > 0
+            && !bore_left_fids.is_empty()
+            && !bore_right_fids.is_empty()
+            && any_edge_curve_id > 0
+    );
+    SteppedTwinBoreStepIds {
+        max_id,
+        pds_id,
+        ctx_id,
+        absr_id,
+        mm_id,
+        top_left_fid,
+        top_right_fid,
+        bottom_fid,
+        floor_fid,
+        bore_left_fids,
+        bore_right_fids,
+        any_edge_curve_id,
+    }
+}
+
+#[test]
+fn cycle10_step_import_secondary_role_partial_member_and_ambiguity_gate() {
+    // Comprehensive self-contained Cycle 10 P1 regression suite covering ALL 6 scenarios:
+    // (a) Valid primary + secondary pair -> complete & StrictLossless passes
+    // (b) Unreachable AND EDGE_CURVE missing required secondary role -> unresolved > 0,
+    //     is_release_grade_complete = false, MissingRequiredSecondaryTarget, StrictLossless blocked!
+    // (c) Swapped STEP entity IDs & reversed CLOSED_SHELL/aspect face order -> identical live
+    //     primary & secondary faces by genuine 3D geometry & role (NEVER positional index!)
+    // (d) Genuine single-feature DIMENSIONAL_SIZE diameter control -> complete & StrictLossless passes
+    // (e) Partially missing members in 2-face composite aspect (1/2) on Dimension AND Datum ->
+    //     visible partial info preserved, BUT is_release_grade_complete = false & StrictLossless blocked!
+    // (f) Ambiguous geometric match (2 indistinguishable coplanar Y=30 candidates) -> fail-closed
+    //     AmbiguousTargetFace, NEVER arbitrary FaceId tie-breaker, StrictLossless blocked!
+    let tmp =
+        std::env::temp_dir().join(format!("hainbuch_c10_ref_integrity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let (_src_doc, src_out) = build_stepped_twin_bore_solid();
+    let solid = src_out.solid.as_ref().expect("solid");
+    let base_path = tmp.join("base_solid.step");
+    solid
+        .export_step_ap242(&base_path)
+        .expect("export base STEP");
+    let base_txt = std::fs::read_to_string(&base_path).expect("read base STEP");
+    let SteppedTwinBoreStepIds {
+        max_id,
+        pds_id,
+        ctx_id,
+        absr_id,
+        mm_id,
+        top_left_fid,
+        top_right_fid,
+        bottom_fid,
+        floor_fid,
+        bore_left_fids,
+        bore_right_fids: _bore_right_fids,
+        any_edge_curve_id,
+    } = discover_stepped_twin_bore_step_faces(&base_txt);
+    let b = max_id + 500;
+
+    let offbody_plane = format!(
+        "#{0} = CARTESIAN_POINT('',(0.0,999.0,0.0));\n\
+         #{1} = DIRECTION('',(0.0,1.0,0.0));\n\
+         #{2} = DIRECTION('',(1.0,0.0,0.0));\n\
+         #{3} = AXIS2_PLACEMENT_3D('',#{0},#{1},#{2});\n\
+         #{4} = PLANE('',#{3});\n\
+         #{5} = ADVANCED_FACE('OffBody_Y999',(),#{4},.T.);\n",
+        b,
+        b + 1,
+        b + 2,
+        b + 3,
+        b + 4,
+        b + 5
+    );
+    let offbody_fid = b + 5;
+    let ambig_plane = format!(
+        "#{0} = CARTESIAN_POINT('',(0.0,30.0,0.0));\n\
+         #{1} = DIRECTION('',(0.0,1.0,0.0));\n\
+         #{2} = DIRECTION('',(1.0,0.0,0.0));\n\
+         #{3} = AXIS2_PLACEMENT_3D('',#{0},#{1},#{2});\n\
+         #{4} = PLANE('',#{3});\n\
+         #{5} = ADVANCED_FACE('Ambig_Y30_NoBounds',(),#{4},.T.);\n",
+        b + 10,
+        b + 11,
+        b + 12,
+        b + 13,
+        b + 14,
+        b + 15
+    );
+    let ambig_fid = b + 15;
+
+    let hydrate_and_check_strict = |name: &str, step_text: &str| {
+        let p = tmp.join(format!("{name}.step"));
+        std::fs::write(&p, step_text).expect("write scenario STEP");
+        let (mut doc, out) = import_via_desktop_pipeline(&p);
+        assert!(
+            !out.has_errors(),
+            "{name}: import error {:?}",
+            out.diagnostics
+        );
+        let hrep = doc
+            .hydrate_step_semantic_pmi(&p, &out.mesh, &out.tnp_registry)
+            .expect("hydrate scenario PMI");
+        let drw_cfg = DrawingDocument::for_part(&doc);
+        let drw = generate_drawing(
+            &doc,
+            out.solid.as_ref().expect("solid"),
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &drw_cfg,
+        );
+        let strict_out = tmp.join(format!("{name}_strict_out.step"));
+        let strict_res = export_document_step_ap242_with_fidelity(
+            &doc,
+            out.solid.as_ref().expect("solid"),
+            &drw,
+            &strict_out,
+            Some(&out.tnp_registry),
+            true,
+            StepAp242ExportFidelityPolicy::StrictLossless,
+        );
+        (doc, out, hrep, strict_res, strict_out)
+    };
+
+    // --- (a) Valid two-role DIMENSIONAL_LOCATION pair (2-face Top -> Bottom = 30.0 +/- 0.05 mm) ---
+    let step_a = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "#{0} = COMPOSITE_SHAPE_ASPECT('TopPads','',#{pds_id},.T.);\n\
+             #{1} = SHAPE_ASPECT('TopL',$,#{pds_id},.T.);\n\
+             #{2} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{1},#{absr_id},#{top_left_fid});\n\
+             #{3} = SHAPE_ASPECT('TopR',$,#{pds_id},.T.);\n\
+             #{4} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{3},#{absr_id},#{top_right_fid});\n\
+             #{5} = SHAPE_ASPECT_RELATIONSHIP('','',#{0},#{1});\n\
+             #{6} = SHAPE_ASPECT_RELATIONSHIP('','',#{0},#{3});\n\
+             #{7} = SHAPE_ASPECT('BotPlane',$,#{pds_id},.T.);\n\
+             #{8} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{7},#{absr_id},#{bottom_fid});\n\
+             #{9} = DIMENSIONAL_LOCATION('linear distance','',#{0},#{7});\n\
+             #{10} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(30.0),#{mm_id}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{11} = SHAPE_DIMENSION_REPRESENTATION('',(#{10}),#{ctx_id});\n\
+             #{12} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{9},#{11});\n\
+             #{13} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.05),#{mm_id});\n\
+             #{14} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#{mm_id});\n\
+             #{15} = TOLERANCE_VALUE(#{13},#{14});\n\
+             #{16} = PLUS_MINUS_TOLERANCE(#{15},#{9});\n",
+            b + 20, b + 21, b + 22, b + 23, b + 24, b + 25, b + 26, b + 27, b + 28,
+            b + 29, b + 30, b + 31, b + 32, b + 33, b + 34, b + 35, b + 36
+        ),
+    );
+    let (doc_a, out_a, rep_a, strict_a, _strict_a_path) =
+        hydrate_and_check_strict("case_a_valid_pair", &step_a);
+    assert_eq!(rep_a.unresolved_target_count, 0);
+    assert_eq!(rep_a.missing_secondary_target_count, 0);
+    assert_eq!(rep_a.partial_multi_face_count, 0);
+    assert_eq!(rep_a.ambiguous_target_count, 0);
+    assert!(rep_a.is_release_grade_complete);
+    let exp_a = strict_a.expect("(a) Valid pair must pass StrictLossless");
+    assert!(exp_a.semantic_loss_report.is_lossless);
+    assert_eq!(exp_a.bound_dimension_count, 1);
+    let dim_a = &doc_a.pmi_dimensions[0];
+    assert_eq!(dim_a.resolved_primary_members(), 2);
+    assert_eq!(dim_a.resolved_secondary_members(), 1);
+    let a_prim_centroids: std::collections::BTreeSet<[i64; 3]> = dim_a
+        .target_faces
+        .iter()
+        .map(|fb| {
+            let f = out_a
+                .mesh
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == fb.target_face_id)
+                .expect("live prim face");
+            let c = f.centroid_world_f64();
+            [
+                (c[0] * 100.0).round() as i64,
+                (c[1] * 100.0).round() as i64,
+                (c[2] * 100.0).round() as i64,
+            ]
+        })
+        .collect();
+    let a_sec_centroids: std::collections::BTreeSet<[i64; 3]> = dim_a
+        .secondary_faces
+        .iter()
+        .map(|fb| {
+            let f = out_a
+                .mesh
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == fb.target_face_id)
+                .expect("live sec face");
+            let c = f.centroid_world_f64();
+            [
+                (c[0] * 100.0).round() as i64,
+                (c[1] * 100.0).round() as i64,
+                (c[2] * 100.0).round() as i64,
+            ]
+        })
+        .collect();
+
+    // --- (b1) Unreachable secondary face -> fail-closed & StrictLossless pre-write block! ---
+    let step_b1 = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "{offbody_plane}\
+             #{0} = SHAPE_ASPECT('PrimaryFloor',$,#{pds_id},.T.);\n\
+             #{1} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{0},#{absr_id},#{floor_fid});\n\
+             #{2} = SHAPE_ASPECT('UnreachableSec',$,#{pds_id},.T.);\n\
+             #{3} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{2},#{absr_id},#{offbody_fid});\n\
+             #{4} = DIMENSIONAL_LOCATION('linear distance','',#{0},#{2});\n\
+             #{5} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(24.0),#{mm_id}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{6} = SHAPE_DIMENSION_REPRESENTATION('',(#{5}),#{ctx_id});\n\
+             #{7} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{4},#{6});\n",
+            b + 20, b + 21, b + 22, b + 23, b + 24, b + 25, b + 26, b + 27
+        ),
+    );
+    let (doc_b1, _out_b1, rep_b1, strict_b1, strict_b1_path) =
+        hydrate_and_check_strict("case_b1_unreachable_sec", &step_b1);
+    assert!(rep_b1.unresolved_target_count > 0);
+    assert_eq!(rep_b1.missing_secondary_target_count, 1);
+    assert!(!rep_b1.is_release_grade_complete);
+    assert!(doc_b1
+        .pmi_unsupported_or_complex
+        .iter()
+        .any(|u| u.kind == StepPmiUnsupportedKind::MissingRequiredSecondaryTarget));
+    assert!(
+        strict_b1.is_err(),
+        "(b1) Unreachable secondary role MUST block StrictLossless"
+    );
+    assert!(
+        !strict_b1_path.exists() && !strict_b1_path.with_extension("pmi.json").exists(),
+        "(b1) StrictLossless refusal MUST NOT create any file on disk"
+    );
+
+    // --- (b2) Non-face (EDGE_CURVE) secondary target -> fail-closed & StrictLossless block! ---
+    let step_b2 = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "#{0} = SHAPE_ASPECT('PrimaryFloor',$,#{pds_id},.T.);\n\
+             #{1} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{0},#{absr_id},#{floor_fid});\n\
+             #{2} = SHAPE_ASPECT('EdgeSec',$,#{pds_id},.T.);\n\
+             #{3} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{2},#{absr_id},#{any_edge_curve_id});\n\
+             #{4} = DIMENSIONAL_LOCATION('linear distance','',#{0},#{2});\n\
+             #{5} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(24.0),#{mm_id}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{6} = SHAPE_DIMENSION_REPRESENTATION('',(#{5}),#{ctx_id});\n\
+             #{7} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{4},#{6});\n",
+            b + 20, b + 21, b + 22, b + 23, b + 24, b + 25, b + 26, b + 27
+        ),
+    );
+    let (doc_b2, _out_b2, rep_b2, strict_b2, strict_b2_path) =
+        hydrate_and_check_strict("case_b2_edge_curve_sec", &step_b2);
+    assert!(rep_b2.unresolved_target_count > 0);
+    assert_eq!(rep_b2.missing_secondary_target_count, 1);
+    assert!(!rep_b2.is_release_grade_complete);
+    assert!(doc_b2.pmi_unsupported_or_complex.iter().any(|u| {
+        u.kind == StepPmiUnsupportedKind::MissingRequiredSecondaryTarget
+            && u.detail.contains("EDGE_CURVE")
+    }));
+    assert!(strict_b2.is_err());
+    assert!(!strict_b2_path.exists() && !strict_b2_path.with_extension("pmi.json").exists());
+
+    // --- (c) Swapped STEP entity IDs & reversed CLOSED_SHELL + DATA statement order ---
+    let step_c = rewrite_step_entity_ids_and_reverse_faces(&step_a, 50_000);
+    let (doc_c, out_c, rep_c, strict_c, _strict_c_path) =
+        hydrate_and_check_strict("case_c_swapped_ids_reversed_faces", &step_c);
+    assert!(
+        rep_c.is_release_grade_complete && rep_c.unresolved_target_count == 0,
+        "(c) Swapped IDs & reversed face order must stay 100% complete: {:?}",
+        rep_c.warnings
+    );
+    assert!(
+        strict_c
+            .expect("(c) must pass StrictLossless")
+            .semantic_loss_report
+            .is_lossless
+    );
+    let dim_c = &doc_c.pmi_dimensions[0];
+    let c_prim_centroids: std::collections::BTreeSet<[i64; 3]> = dim_c
+        .target_faces
+        .iter()
+        .map(|fb| {
+            let f = out_c
+                .mesh
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == fb.target_face_id)
+                .expect("live prim face c");
+            let c = f.centroid_world_f64();
+            [
+                (c[0] * 100.0).round() as i64,
+                (c[1] * 100.0).round() as i64,
+                (c[2] * 100.0).round() as i64,
+            ]
+        })
+        .collect();
+    let c_sec_centroids: std::collections::BTreeSet<[i64; 3]> = dim_c
+        .secondary_faces
+        .iter()
+        .map(|fb| {
+            let f = out_c
+                .mesh
+                .faces
+                .iter()
+                .find(|f| Some(f.id) == fb.target_face_id)
+                .expect("live sec face c");
+            let c = f.centroid_world_f64();
+            [
+                (c[0] * 100.0).round() as i64,
+                (c[1] * 100.0).round() as i64,
+                (c[2] * 100.0).round() as i64,
+            ]
+        })
+        .collect();
+    assert_eq!(
+        c_prim_centroids, a_prim_centroids,
+        "(c) Swapped STEP IDs / reversed faces MUST resolve exact same 3D primary faces"
+    );
+    assert_eq!(
+        c_sec_centroids, a_sec_centroids,
+        "(c) Swapped STEP IDs / reversed faces MUST resolve exact same 3D secondary face"
+    );
+
+    // --- (d) Single-feature DIMENSIONAL_SIZE diameter control (NO required secondary role!) ---
+    let bore_l_fid = bore_left_fids[0];
+    let step_d = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "#{0} = SHAPE_ASPECT('BoreL',$,#{pds_id},.T.);\n\
+             #{1} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{0},#{absr_id},#{bore_l_fid});\n\
+             #{2} = DIMENSIONAL_SIZE(#{0},'diameter');\n\
+             #{3} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(10.0),#{mm_id}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{4} = SHAPE_DIMENSION_REPRESENTATION('',(#{3}),#{ctx_id});\n\
+             #{5} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{2},#{4});\n",
+            b + 20, b + 21, b + 22, b + 23, b + 24, b + 25
+        ),
+    );
+    let (doc_d, _out_d, rep_d, strict_d, _strict_d_path) =
+        hydrate_and_check_strict("case_d_single_feature_size", &step_d);
+    assert_eq!(rep_d.unresolved_target_count, 0);
+    assert_eq!(rep_d.missing_secondary_target_count, 0);
+    assert!(rep_d.is_release_grade_complete);
+    assert_eq!(doc_d.pmi_dimensions[0].expected_secondary_members(), 0);
+    assert!(
+        strict_d
+            .expect("(d) Single-feature DIMENSIONAL_SIZE must pass StrictLossless")
+            .semantic_loss_report
+            .is_lossless
+    );
+
+    // --- (e) Partially missing members in a 2-face composite aspect (1/2 resolved) ---
+    let step_e = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "{offbody_plane}\
+             #{0} = ( COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('PartialDatumA','',#{pds_id},.T.) );\n\
+             #{1} = SHAPE_ASPECT('M1',$,#{pds_id},.T.);\n\
+             #{2} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{1},#{absr_id},#{top_left_fid});\n\
+             #{3} = SHAPE_ASPECT('M2',$,#{pds_id},.T.);\n\
+             #{4} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{3},#{absr_id},#{offbody_fid});\n\
+             #{5} = SHAPE_ASPECT_RELATIONSHIP('','',#{0},#{1});\n\
+             #{6} = SHAPE_ASPECT_RELATIONSHIP('','',#{0},#{3});\n\
+             #{7} = DATUM('',$,#{pds_id},.F.,'A');\n\
+             #{8} = SHAPE_ASPECT_RELATIONSHIP('',$,#{0},#{7});\n\
+             #{9} = SHAPE_ASPECT('SecBot',$,#{pds_id},.T.);\n\
+             #{10} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{9},#{absr_id},#{bottom_fid});\n\
+             #{11} = DIMENSIONAL_LOCATION('linear distance','',#{0},#{9});\n\
+             #{12} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(30.0),#{mm_id}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{13} = SHAPE_DIMENSION_REPRESENTATION('',(#{12}),#{ctx_id});\n\
+             #{14} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{11},#{13});\n",
+            b + 20, b + 21, b + 22, b + 23, b + 24, b + 25, b + 26, b + 27, b + 28,
+            b + 29, b + 30, b + 31, b + 32, b + 33, b + 34
+        ),
+    );
+    let (doc_e, _out_e, rep_e, strict_e, strict_e_path) =
+        hydrate_and_check_strict("case_e_partial_multiface", &step_e);
+    assert!(rep_e.unresolved_target_count >= 2);
+    assert!(rep_e.partial_multi_face_count >= 2);
+    assert!(!rep_e.is_release_grade_complete);
+    // Visible partial info preserved on BOTH Datum A (1/2) AND Dimension (1/2):
+    assert_eq!(doc_e.pmi_datum_scopes.len(), 1);
+    assert_eq!(doc_e.pmi_datum_scopes[0].expected_members, 2);
+    assert_eq!(doc_e.pmi_datum_scopes[0].resolved_members, 1);
+    assert_eq!(doc_e.pmi_dimensions[0].expected_primary_members(), 2);
+    assert_eq!(doc_e.pmi_dimensions[0].resolved_primary_members(), 1);
+    assert!(
+        doc_e
+            .pmi_unsupported_or_complex
+            .iter()
+            .filter(|u| u.kind == StepPmiUnsupportedKind::PartialMultiFaceResolution)
+            .count()
+            >= 2
+    );
+    assert!(
+        strict_e.is_err(),
+        "(e) Partial 1/2 multi-face MUST block StrictLossless"
+    );
+    assert!(!strict_e_path.exists() && !strict_e_path.with_extension("pmi.json").exists());
+
+    // --- (f) Ambiguous geometric match (Y=30 plane with no bounds vs TopLeft & TopRight) ---
+    let step_f = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "{ambig_plane}\
+             #{0} = SHAPE_ASPECT('AmbigTop',$,#{pds_id},.T.);\n\
+             #{1} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{0},#{absr_id},#{ambig_fid});\n\
+             #{2} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.015),#{mm_id});\n\
+             #{3} = FLATNESS_TOLERANCE('Flat_Ambig','',#{2},#{0});\n",
+            b + 20,
+            b + 21,
+            b + 22,
+            b + 23
+        ),
+    );
+    let (doc_f, _out_f, rep_f, strict_f, strict_f_path) =
+        hydrate_and_check_strict("case_f_ambiguous_geom", &step_f);
+    assert!(rep_f.unresolved_target_count > 0);
+    assert_eq!(rep_f.ambiguous_target_count, 1);
+    assert!(!rep_f.is_release_grade_complete);
+    assert!(
+        doc_f.pmi_gdt.is_empty(),
+        "(f) Ambiguous geometric match MUST NOT pick an arbitrary FaceId"
+    );
+    assert!(doc_f
+        .pmi_unsupported_or_complex
+        .iter()
+        .any(|u| u.kind == StepPmiUnsupportedKind::AmbiguousTargetFace));
+    assert!(
+        strict_f.is_err(),
+        "(f) Ambiguous target MUST block StrictLossless"
+    );
+    assert!(!strict_f_path.exists() && !strict_f_path.with_extension("pmi.json").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cycle10_duplicate_gdt_spec_entity_identity_vs_xcaf_hints() {
+    // Dedicated regression test for Requirement 2 (GDT Entity Identity vs XCAF Hints):
+    // 1. Two distinct Ø10 mm bores (BoreLeft X=-22, BoreRight X=+22) each carrying the EXACT SAME
+    //    GDT spec (`Perpendicularity Ø0.025 | A`, identical name `'Perp_SameSpec'`).
+    //    - Real STEP + OCCT XCAF round-trip: each binds strictly to its OWN bore (zero cross-wiring!)
+    //      and achieves `is_release_grade_complete == true` + `StrictLossless` PASS!
+    //    - Partial XCAF (only hinting BoreRight): BoreLeft STILL binds strictly to BoreLeft
+    //      (`Part21GeomMatch`), NEVER hijacked onto BoreRight!
+    // 2. Ambiguous Part-21 GDT sharing exact `(Flatness, 0.015, [])` with a second unambiguous GDT
+    //    whose face IS hinted in XCAF -> ambiguous GDT MUST fail closed as `AmbiguousTargetFace`,
+    //    NEVER grabbing the other GDT's XCAF hint!
+    // 3. Adversarial close-candidate test (synthetic twin-face mesh within bbox_tol, XCAF hinting
+    //    only face 2) -> face 1's GDT MUST stay on face 1 (geometric score 0.0 beats XCAF hint on
+    //    face 2; ZERO cross-wiring!).
+    let tmp = std::env::temp_dir().join(format!("hainbuch_c10_dup_gdt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let (_src_doc, src_out) = build_stepped_twin_bore_solid();
+    let solid = src_out.solid.as_ref().expect("solid");
+    let base_path = tmp.join("base_solid.step");
+    solid
+        .export_step_ap242(&base_path)
+        .expect("export base STEP");
+    let base_txt = std::fs::read_to_string(&base_path).expect("read base STEP");
+    let SteppedTwinBoreStepIds {
+        max_id,
+        pds_id,
+        ctx_id: _ctx_id,
+        absr_id,
+        mm_id,
+        top_left_fid,
+        top_right_fid,
+        bottom_fid,
+        floor_fid: _floor_fid,
+        bore_left_fids,
+        bore_right_fids,
+        any_edge_curve_id: _edge_id,
+    } = discover_stepped_twin_bore_step_faces(&base_txt);
+
+    // 1. Export real AP242 STEP via Hainbuch XCAF with TWO identical `Perpendicularity Ø0.025 | A`
+    //    specs on BoreLeft and BoreRight, then re-import & hydrate with real OCCT XCAF readback!
+    let live_bot = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] < -0.95)
+        .expect("bottom");
+    let live_bl = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && f.centroid_world_f64()[0] < -15.0)
+        .expect("BoreLeft");
+    let live_br = src_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical && f.centroid_world_f64()[0] > 15.0)
+        .expect("BoreRight");
+    let mut dup_doc = PartDocument::empty("DupGdtTwoBores");
+    dup_doc.pmi_datums.push(DatumTag {
+        letter: "A".into(),
+        x_mm: 15.0,
+        y_mm: 15.0,
+        target_face_id: Some(live_bot.id),
+        ..Default::default()
+    });
+    dup_doc.pmi_gdt.extend([
+        GdtCallout {
+            symbol: GdtSymbol::Perpendicularity,
+            tolerance_mm: 0.025,
+            datum: "A".into(),
+            note: "Perp_SameSpec Ø0.025 | A".into(),
+            target_face_id: Some(live_bl.id),
+            ..Default::default()
+        },
+        GdtCallout {
+            symbol: GdtSymbol::Perpendicularity,
+            tolerance_mm: 0.025,
+            datum: "A".into(),
+            note: "Perp_SameSpec Ø0.025 | A".into(),
+            target_face_id: Some(live_br.id),
+            ..Default::default()
+        },
+    ]);
+    dup_doc.sync_pmi_bindings(&src_out.mesh, &src_out.tnp_registry);
+    let dup_drw_cfg = DrawingDocument::for_part(&dup_doc);
+    let dup_drw = generate_drawing(
+        &dup_doc,
+        solid,
+        &src_out.mesh,
+        &src_out.mass_props,
+        src_out.mass_grams,
+        &dup_drw_cfg,
+    );
+    let dup_step_path = tmp.join("dup_gdt_two_bores.step");
+    let dup_exp = export_document_step_ap242_with_fidelity(
+        &dup_doc,
+        solid,
+        &dup_drw,
+        &dup_step_path,
+        Some(&src_out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect("export duplicate-spec twin-bore AP242");
+    assert!(dup_exp.semantic_loss_report.is_lossless);
+    assert_eq!(dup_exp.bound_gdt_count, 2);
+
+    // Re-import & hydrate with real OCCT STEPCAFControl_Reader XCAF readback!
+    let (mut rt_doc, rt_out) = import_via_desktop_pipeline(&dup_step_path);
+    assert!(!rt_out.has_errors());
+    let rt_rep = rt_doc
+        .hydrate_step_semantic_pmi(&dup_step_path, &rt_out.mesh, &rt_out.tnp_registry)
+        .expect("re-hydrate duplicate-spec twin-bore STEP");
+    assert!(
+        rt_rep.is_release_grade_complete && rt_rep.unresolved_target_count == 0,
+        "Duplicate-spec twin-bore STEP must hydrate 100% cleanly: {:?}",
+        rt_rep.warnings
+    );
+    assert_eq!(rt_doc.pmi_gdt.len(), 2);
+    assert_eq!(rt_doc.pmi_gdt_scopes.len(), 2);
+    let f0 = rt_doc.pmi_gdt[0].target_face_id.expect("gdt0 face");
+    let f1 = rt_doc.pmi_gdt[1].target_face_id.expect("gdt1 face");
+    assert_ne!(
+        f0, f1,
+        "Identical-spec GDTs on two distinct bores MUST bind two distinct bore faces!"
+    );
+    let x0 = rt_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == f0)
+        .expect("f0")
+        .centroid_world_f64()[0];
+    let x1 = rt_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == f1)
+        .expect("f1")
+        .centroid_world_f64()[0];
+    assert!(
+        (x0 < -15.0 && x1 > 15.0) || (x0 > 15.0 && x1 < -15.0),
+        "Expected one GDT on X=-22 bore and one on X=+22 bore, got x0={x0}, x1={x1}"
+    );
+    assert!(
+        rt_doc.pmi_gdt_scopes.iter().all(|s| s
+            .member_faces
+            .iter()
+            .all(|fb| fb.match_source == "Part21+XcafGeomMatch")),
+        "Each duplicate-spec GDT must be individually corroborated by its OWN XCAF entry: {:?}",
+        rt_doc.pmi_gdt_scopes
+    );
+
+    // 2. Ambiguous Part-21 GDT + unambiguous identical-spec GDT with XCAF hinting ONLY the second:
+    //    the ambiguous GDT MUST NOT grab the second GDT's XCAF hint!
+    let (_imp_doc, imp_out) = import_via_desktop_pipeline(&base_path);
+    let live_tr = imp_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.95 && f.centroid_world_f64()[0] > 5.0)
+        .expect("live TopRight");
+    let b = max_id + 600;
+    let step_ambig_dup = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "#{0} = CARTESIAN_POINT('',(0.0,30.0,0.0));\n\
+             #{1} = DIRECTION('',(0.0,1.0,0.0));\n\
+             #{2} = DIRECTION('',(1.0,0.0,0.0));\n\
+             #{3} = AXIS2_PLACEMENT_3D('',#{0},#{1},#{2});\n\
+             #{4} = PLANE('',#{3});\n\
+             #{5} = ADVANCED_FACE('Ambig_Y30_NoBounds',(),#{4},.T.);\n\
+             #{6} = SHAPE_ASPECT('AmbigPad',$,#{pds_id},.T.);\n\
+             #{7} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{6},#{absr_id},#{5});\n\
+             #{8} = SHAPE_ASPECT('RightPad',$,#{pds_id},.T.);\n\
+             #{9} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{8},#{absr_id},#{top_right_fid});\n\
+             #{10} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.015),#{mm_id});\n\
+             #{11} = FLATNESS_TOLERANCE('Flat_SameSpec','',#{10},#{6});\n\
+             #{12} = FLATNESS_TOLERANCE('Flat_SameSpec','',#{10},#{8});\n",
+            b,
+            b + 1,
+            b + 2,
+            b + 3,
+            b + 4,
+            b + 5,
+            b + 6,
+            b + 7,
+            b + 8,
+            b + 9,
+            b + 10,
+            b + 11,
+            b + 12
+        ),
+    );
+    let xcaf_right_only = hainbuch_core::step_validation::StepXcafPmiReport {
+        occt_version: "7.9.3-synthetic".into(),
+        root_count: 1,
+        root_face_count: imp_out.mesh.faces.len(),
+        datums: Vec::new(),
+        dimensions: Vec::new(),
+        geom_tolerances: vec![hainbuch_core::step_validation::XcafPmiGeomTolerance {
+            kind: "flatness".into(),
+            value_mm: 0.015,
+            is_diametral: false,
+            datum_letters: Vec::new(),
+            material_requirement: String::new(),
+            zone_modifier: String::new(),
+            zone_modifier_value_mm: 0.0,
+            modifiers: Vec::new(),
+            semantic_name: "Flat_SameSpec".into(),
+            face_ids: vec![live_tr.id],
+        }],
+        face_geometries: vec![hainbuch_core::step_validation::XcafPmiFaceGeometry {
+            face_id: live_tr.id,
+            surface_kind: "plane".into(),
+            area_mm2: live_tr.area_mm2,
+            centroid_mm: live_tr.centroid_world_f64(),
+            normal: [
+                f64::from(live_tr.normal[0]),
+                f64::from(live_tr.normal[1]),
+                f64::from(live_tr.normal[2]),
+            ],
+            radius_mm: 0.0,
+            axis_origin_mm: live_tr.centroid_world_f64(),
+            bbox_min_mm: live_tr.bbox_min_world_f64(),
+            bbox_max_mm: live_tr.bbox_max_world_f64(),
+        }],
+    };
+    let hyd_ambig_dup = hainbuch_core::step_validation::hydrate_step_semantic_pmi_from_parts(
+        &base_path,
+        &step_ambig_dup,
+        Some(&xcaf_right_only),
+        &imp_out.mesh,
+        &imp_out.tnp_registry,
+    );
+    assert_eq!(
+        hyd_ambig_dup.gdt.len(),
+        1,
+        "Only the unambiguous RightPad GDT may hydrate; ambiguous GDT MUST NOT hijack RightPad's XCAF hint!"
+    );
+    assert_eq!(hyd_ambig_dup.gdt[0].target_face_id, Some(live_tr.id));
+    assert_eq!(hyd_ambig_dup.report.ambiguous_target_count, 1);
+    assert!(!hyd_ambig_dup.report.is_release_grade_complete);
+    assert!(hyd_ambig_dup.unsupported_or_complex.iter().any(|u| {
+        u.step_entity_id == b + 11 && u.kind == StepPmiUnsupportedKind::AmbiguousTargetFace
+    }));
+
+    // 3. Adversarial close-pad XCAF cross-wiring resistance:
+    //    Two distinct coplanar faces on Y=30 separated by 0.25 mm (BOTH inside bbox_tol!)
+    //    carrying identical `Flatness 0.015`, while XCAF ONLY hints Face 2.
+    //    Face 1's GDT MUST still bind strictly to Face 1 (`Part21GeomMatch`, ZERO cross-wiring!)
+    //    and Face 2's GDT binds strictly to Face 2 (`Part21+XcafGeomMatch`)!
+    let synth_mesh = hainbuch_kernel::RenderMesh {
+        faces: vec![
+            hainbuch_kernel::FaceInfo {
+                id: 10,
+                centroid: [-1.125, 30.0, 0.0],
+                centroid_f64: Some([-1.125, 30.0, 0.0]),
+                normal: [0.0, 1.0, 0.0],
+                area_mm2: 20.0,
+                is_planar: true,
+                is_cylindrical: false,
+                radius_mm: 0.0,
+                cyl_u_span_rad: 0.0,
+                cyl_v_span_mm: 0.0,
+                has_closed_circular_edge: false,
+                axis_origin: [0.0, 30.0, 0.0],
+                axis_origin_f64: Some([0.0, 30.0, 0.0]),
+                is_internal: false,
+                surface_type: hainbuch_kernel::SurfaceKind::Plane,
+                bbox_min: [-2.125, 30.0, -5.0],
+                bbox_max: [-0.125, 30.0, 5.0],
+                bbox_min_f64: Some([-2.125, 30.0, -5.0]),
+                bbox_max_f64: Some([-0.125, 30.0, 5.0]),
+                adjacency_hash: 101,
+            },
+            hainbuch_kernel::FaceInfo {
+                id: 20,
+                centroid: [1.125, 30.0, 0.0],
+                centroid_f64: Some([1.125, 30.0, 0.0]),
+                normal: [0.0, 1.0, 0.0],
+                area_mm2: 20.0,
+                is_planar: true,
+                is_cylindrical: false,
+                radius_mm: 0.0,
+                cyl_u_span_rad: 0.0,
+                cyl_v_span_mm: 0.0,
+                has_closed_circular_edge: false,
+                axis_origin: [0.0, 30.0, 0.0],
+                axis_origin_f64: Some([0.0, 30.0, 0.0]),
+                is_internal: false,
+                surface_type: hainbuch_kernel::SurfaceKind::Plane,
+                bbox_min: [0.125, 30.0, -5.0],
+                bbox_max: [2.125, 30.0, 5.0],
+                bbox_min_f64: Some([0.125, 30.0, -5.0]),
+                bbox_max_f64: Some([2.125, 30.0, 5.0]),
+                adjacency_hash: 202,
+            },
+        ],
+        ..Default::default()
+    };
+    let close_step = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#2 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1)) REPRESENTATION_CONTEXT('','3D') );
+#3 = PRODUCT_DEFINITION_SHAPE('','',#4);
+#5 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(),#2);
+#10 = CARTESIAN_POINT('',(-2.125,30.0,-5.0));
+#11 = CARTESIAN_POINT('',(-0.125,30.0,-5.0));
+#12 = CARTESIAN_POINT('',(-0.125,30.0,5.0));
+#13 = CARTESIAN_POINT('',(-2.125,30.0,5.0));
+#14 = VERTEX_POINT('',#10);
+#15 = VERTEX_POINT('',#11);
+#16 = VERTEX_POINT('',#12);
+#17 = VERTEX_POINT('',#13);
+#18 = EDGE_CURVE('',#14,#15,#90,.T.);
+#19 = EDGE_CURVE('',#15,#16,#90,.T.);
+#20 = EDGE_CURVE('',#16,#17,#90,.T.);
+#21 = EDGE_CURVE('',#17,#14,#90,.T.);
+#22 = ORIENTED_EDGE('',*,*,#18,.T.);
+#23 = ORIENTED_EDGE('',*,*,#19,.T.);
+#24 = ORIENTED_EDGE('',*,*,#20,.T.);
+#25 = ORIENTED_EDGE('',*,*,#21,.T.);
+#26 = EDGE_LOOP('',(#22,#23,#24,#25));
+#27 = FACE_OUTER_BOUND('',#26,.T.);
+#28 = DIRECTION('',(0.0,1.0,0.0));
+#29 = DIRECTION('',(1.0,0.0,0.0));
+#30 = AXIS2_PLACEMENT_3D('',#10,#28,#29);
+#31 = PLANE('',#30);
+#32 = ADVANCED_FACE('ClosePad1',(#27),#31,.T.);
+#40 = CARTESIAN_POINT('',(0.125,30.0,-5.0));
+#41 = CARTESIAN_POINT('',(2.125,30.0,-5.0));
+#42 = CARTESIAN_POINT('',(2.125,30.0,5.0));
+#43 = CARTESIAN_POINT('',(0.125,30.0,5.0));
+#44 = VERTEX_POINT('',#40);
+#45 = VERTEX_POINT('',#41);
+#46 = VERTEX_POINT('',#42);
+#47 = VERTEX_POINT('',#43);
+#48 = EDGE_CURVE('',#44,#45,#90,.T.);
+#49 = EDGE_CURVE('',#45,#46,#90,.T.);
+#50 = EDGE_CURVE('',#46,#47,#90,.T.);
+#51 = EDGE_CURVE('',#47,#44,#90,.T.);
+#52 = ORIENTED_EDGE('',*,*,#48,.T.);
+#53 = ORIENTED_EDGE('',*,*,#49,.T.);
+#54 = ORIENTED_EDGE('',*,*,#50,.T.);
+#55 = ORIENTED_EDGE('',*,*,#51,.T.);
+#56 = EDGE_LOOP('',(#52,#53,#54,#55));
+#57 = FACE_OUTER_BOUND('',#56,.T.);
+#58 = AXIS2_PLACEMENT_3D('',#40,#28,#29);
+#59 = PLANE('',#58);
+#60 = ADVANCED_FACE('ClosePad2',(#57),#59,.T.);
+#70 = SHAPE_ASPECT('SA_Pad1',$,#3,.T.);
+#71 = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#70,#5,#32);
+#72 = SHAPE_ASPECT('SA_Pad2',$,#3,.T.);
+#73 = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#72,#5,#60);
+#74 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.015),#1);
+#75 = FLATNESS_TOLERANCE('Flat_Close','',#74,#70);
+#76 = FLATNESS_TOLERANCE('Flat_Close','',#74,#72);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let xcaf_pad2_only = hainbuch_core::step_validation::StepXcafPmiReport {
+        occt_version: "7.9.3-synthetic".into(),
+        root_count: 1,
+        root_face_count: 2,
+        datums: Vec::new(),
+        dimensions: Vec::new(),
+        geom_tolerances: vec![hainbuch_core::step_validation::XcafPmiGeomTolerance {
+            kind: "flatness".into(),
+            value_mm: 0.015,
+            is_diametral: false,
+            datum_letters: Vec::new(),
+            material_requirement: String::new(),
+            zone_modifier: String::new(),
+            zone_modifier_value_mm: 0.0,
+            modifiers: Vec::new(),
+            semantic_name: "Flat_Close".into(),
+            face_ids: vec![20],
+        }],
+        face_geometries: vec![hainbuch_core::step_validation::XcafPmiFaceGeometry {
+            face_id: 20,
+            surface_kind: "plane".into(),
+            area_mm2: 20.0,
+            centroid_mm: [1.125, 30.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            radius_mm: 0.0,
+            axis_origin_mm: [0.0, 30.0, 0.0],
+            bbox_min_mm: [0.125, 30.0, -5.0],
+            bbox_max_mm: [2.125, 30.0, 5.0],
+        }],
+    };
+    let empty_tnp = hainbuch_core::tnp::TnpRegistry::default();
+    let hyd_close = hainbuch_core::step_validation::hydrate_step_semantic_pmi_from_parts(
+        Path::new("close_pads.step"),
+        close_step,
+        Some(&xcaf_pad2_only),
+        &synth_mesh,
+        &empty_tnp,
+    );
+    assert!(hyd_close.report.is_release_grade_complete);
+    assert_eq!(hyd_close.gdt.len(), 2);
+    assert_eq!(
+        hyd_close.gdt[0].target_face_id,
+        Some(10),
+        "ClosePad1 (#75) MUST bind strictly to Face 10 and NEVER be cross-wired onto Face 20 via XCAF union!"
+    );
+    assert_eq!(
+        hyd_close.gdt[1].target_face_id,
+        Some(20),
+        "ClosePad2 (#76) MUST bind strictly to Face 20"
+    );
+    assert_eq!(
+        hyd_close.gdt_scopes[0].member_faces[0].match_source,
+        "Part21GeomMatch"
+    );
+    assert_eq!(
+        hyd_close.gdt_scopes[1].member_faces[0].match_source,
+        "Part21+XcafGeomMatch"
+    );
+
+    // Silence unused-variable clippy warnings for helper tuple destructuring
+    let _ = (top_left_fid, bottom_fid, bore_left_fids, bore_right_fids);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cycle10_multiface_datum_scope_save_reopen_tnp_merge_and_destructive_edit_undo() {
+    // Dedicated regression test for Requirement 3 (Multi-Face Datum Scope & TNP / Edit / Save / Reopen):
+    // 1. Hydrate a clean 2-pad coplanar Datum A (TopLeft + TopRight = 2/2) + BoreLeft Datum B (1/1)
+    //    + DIMENSIONAL_LOCATION (2-face Top -> Bottom = 30.0 +/- 0.05 mm) -> `is_release_grade_complete == true`.
+    // 2. Verify `.hcad` & `.hcproj` Save/Reopen preserves `pmi_datum_scopes` (2/2) & `pmi_dimensions`
+    //    primary (2/2) & secondary (1/1) bindings intact.
+    // 3. Verify `StrictLossless` AP242 export writes BOTH Datum A pads natively into ISO 10303-242
+    //    `DATUM_FEATURE` (`COMPOSITE_SHAPE_ASPECT`), verified via BOTH Part-21 AND OCCT XCAF readback!
+    // 4. Parametric TNP-Edit #1 (`UnifySameDomain` merge): fill the 2 mm top slot flush with Y=30 so
+    //    TopLeft + TopRight merge into 1 unified Y=30 face -> BOTH Datum A member TNP keys resolve
+    //    via merge ancestry (`resolved_members == 2 == expected_members`, `resolved_live_face_ids().len() == 1`),
+    //    preserving StrictLossless!
+    // 5. Parametric TNP-Edit #2 (destructive cut removing TopRight pad) -> Datum A scope drops to `1/2`,
+    //    `StrictLossless` IMMEDIATELY refuses pre-write (`!path.exists()`), then Undo restores `2/2`
+    //    and `StrictLossless` passes again!
+    let tmp = std::env::temp_dir().join(format!(
+        "hainbuch_c10_datum_scope_life_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let (_src_doc, src_out) = build_stepped_twin_bore_solid();
+    let solid = src_out.solid.as_ref().expect("solid");
+    let base_path = tmp.join("base_solid.step");
+    solid
+        .export_step_ap242(&base_path)
+        .expect("export base STEP");
+    let base_txt = std::fs::read_to_string(&base_path).expect("read base STEP");
+    let SteppedTwinBoreStepIds {
+        max_id,
+        pds_id,
+        ctx_id,
+        absr_id,
+        mm_id,
+        top_left_fid,
+        top_right_fid,
+        bottom_fid,
+        floor_fid: _floor_fid,
+        bore_left_fids,
+        bore_right_fids: _bore_right_fids,
+        any_edge_curve_id: _edge_id,
+    } = discover_stepped_twin_bore_step_faces(&base_txt);
+    let b = max_id + 700;
+    let bore_l_fid = bore_left_fids[0];
+    let step_multi_datum = append_before_data_endsec(
+        &base_txt,
+        &format!(
+            "#{0} = ( COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('DatumA_2Pads','',#{pds_id},.T.) );\n\
+             #{1} = SHAPE_ASPECT('PadL',$,#{pds_id},.T.);\n\
+             #{2} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{1},#{absr_id},#{top_left_fid});\n\
+             #{3} = SHAPE_ASPECT('PadR',$,#{pds_id},.T.);\n\
+             #{4} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{3},#{absr_id},#{top_right_fid});\n\
+             #{5} = SHAPE_ASPECT_RELATIONSHIP('','',#{0},#{1});\n\
+             #{6} = SHAPE_ASPECT_RELATIONSHIP('','',#{0},#{3});\n\
+             #{7} = DATUM('',$,#{pds_id},.F.,'A');\n\
+             #{8} = SHAPE_ASPECT_RELATIONSHIP('',$,#{0},#{7});\n\
+             #{9} = ( COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('DatumB_Bore','',#{pds_id},.T.) );\n\
+             #{10} = SHAPE_ASPECT('BoreL',$,#{pds_id},.T.);\n\
+             #{11} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{10},#{absr_id},#{bore_l_fid});\n\
+             #{12} = SHAPE_ASPECT_RELATIONSHIP('','',#{9},#{10});\n\
+             #{13} = DATUM('',$,#{pds_id},.F.,'B');\n\
+             #{14} = SHAPE_ASPECT_RELATIONSHIP('',$,#{9},#{13});\n\
+             #{15} = SHAPE_ASPECT('BotPlane',$,#{pds_id},.T.);\n\
+             #{16} = GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{15},#{absr_id},#{bottom_fid});\n\
+             #{17} = DIMENSIONAL_LOCATION('linear distance','',#{0},#{15});\n\
+             #{18} = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(30.0),#{mm_id}) REPRESENTATION_ITEM('nominal value') );\n\
+             #{19} = SHAPE_DIMENSION_REPRESENTATION('',(#{18}),#{ctx_id});\n\
+             #{20} = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{17},#{19});\n\
+             #{21} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.05),#{mm_id});\n\
+             #{22} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#{mm_id});\n\
+             #{23} = TOLERANCE_VALUE(#{21},#{22});\n\
+             #{24} = PLUS_MINUS_TOLERANCE(#{23},#{17});\n\
+             #{25} = DATUM_REFERENCE_COMPARTMENT('','',#{pds_id},.F.,(#{7}),$);\n\
+             #{26} = DATUM_SYSTEM('DS_A','',#{pds_id},.F.,(#{25}));\n\
+             #{27} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.04),#{mm_id});\n\
+             #{28} = ( GEOMETRIC_TOLERANCE('BotParA','',#{27},#{15}) GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#{26})) PARALLELISM_TOLERANCE() );\n\
+             #{29} = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.02),#{mm_id});\n\
+             #{30} = FLATNESS_TOLERANCE('TopPadsFlat','',#{29},#{0});\n",
+            b,
+            b + 1,
+            b + 2,
+            b + 3,
+            b + 4,
+            b + 5,
+            b + 6,
+            b + 7,
+            b + 8,
+            b + 9,
+            b + 10,
+            b + 11,
+            b + 12,
+            b + 13,
+            b + 14,
+            b + 15,
+            b + 16,
+            b + 17,
+            b + 18,
+            b + 19,
+            b + 20,
+            b + 21,
+            b + 22,
+            b + 23,
+            b + 24,
+            b + 25,
+            b + 26,
+            b + 27,
+            b + 28,
+            b + 29,
+            b + 30
+        ),
+    );
+    let step_in = tmp.join("multi_datum_in.step");
+    std::fs::write(&step_in, &step_multi_datum).expect("write multi_datum_in.step");
+
+    let (mut doc, out) = import_via_desktop_pipeline(&step_in);
+    assert!(!out.has_errors());
+    let hrep = doc
+        .hydrate_step_semantic_pmi(&step_in, &out.mesh, &out.tnp_registry)
+        .expect("hydrate multi-face datum STEP");
+    assert!(
+        hrep.is_release_grade_complete && hrep.unresolved_target_count == 0,
+        "Multi-face Datum A (2/2) STEP must hydrate cleanly: {:?}",
+        hrep.warnings
+    );
+    let dat_a = doc
+        .pmi_datum_scopes
+        .iter()
+        .find(|s| s.letter == "A")
+        .expect("Datum A scope");
+    assert_eq!(dat_a.expected_members, 2);
+    assert_eq!(dat_a.resolved_members, 2);
+    assert_eq!(dat_a.resolved_live_face_ids().len(), 2);
+
+    // 2. Save / Reopen (.hcad & .hcproj)
+    let hcad_p = tmp.join("multi_datum.hcad");
+    doc.save_to_file(&hcad_p).expect("save .hcad");
+    let reloaded_hcad = PartDocument::load_from_file(&hcad_p).expect("load .hcad");
+    assert_pmi_roundtrip_preserved(&reloaded_hcad, &doc);
+
+    let hcproj_p = tmp.join("multi_datum.hcproj");
+    let drw_cfg = DrawingDocument::for_part(&doc);
+    ProjectPackage::from_part(doc.clone(), Some(drw_cfg.clone()), None)
+        .save_hcproj(&hcproj_p)
+        .expect("save .hcproj");
+    let (pkg_re, _) =
+        ProjectPackage::recover_and_open_hcproj(&hcproj_p, &tmp.join("ext")).expect("open .hcproj");
+    assert_pmi_roundtrip_preserved(&pkg_re.part, &doc);
+
+    // 3. StrictLossless AP242 export + Part-21 & OCCT XCAF readback of BOTH Datum A pads!
+    let drw = generate_drawing(
+        &doc,
+        out.solid.as_ref().expect("solid"),
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &drw_cfg,
+    );
+    let exp_path = tmp.join("multi_datum_strict_export.step");
+    let exp_rep = export_document_step_ap242_with_fidelity(
+        &doc,
+        out.solid.as_ref().expect("solid"),
+        &drw,
+        &exp_path,
+        Some(&out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect("StrictLossless export of multi-face Datum A");
+    assert!(exp_rep.semantic_loss_report.is_lossless);
+    assert_eq!(exp_rep.bound_datum_count, 2);
+    assert_eq!(exp_rep.bound_gdt_count, 2);
+    assert_eq!(exp_rep.bound_dimension_count, 1);
+    let exp_txt = std::fs::read_to_string(&exp_path).expect("read exported STEP");
+    let exp_pmi = parse_step_ap242_semantic_pmi(&exp_txt);
+    let exp_dat_a = exp_pmi
+        .datums
+        .iter()
+        .find(|d| d.letter == "A")
+        .expect("exported Datum A");
+    assert_eq!(
+        exp_dat_a.target_face_entity_ids.len(),
+        2,
+        "Part-21 export MUST preserve BOTH Datum A pads"
+    );
+    let exp_xcaf = inspect_step_xcaf_pmi(&exp_path).expect("XCAF readback");
+    let x_dat_a = exp_xcaf
+        .datums
+        .iter()
+        .find(|d| d.name == "A")
+        .expect("XCAF Datum A");
+    assert_eq!(
+        x_dat_a.face_ids.len(),
+        2,
+        "OCCT XCAF readback MUST preserve BOTH Datum A pads"
+    );
+    let x_flat = exp_xcaf
+        .geom_tolerances
+        .iter()
+        .find(|g| g.kind == "flatness")
+        .expect("XCAF Flatness on 2 pads");
+    assert_eq!(
+        x_flat.face_ids.len(),
+        2,
+        "OCCT XCAF readback MUST preserve BOTH Flatness pads"
+    );
+
+    // 4. TNP-Edit #1 (UnifySameDomain merge): fill the 2 mm top slot flush with Y=30!
+    let mut merged_doc = doc.clone();
+    let mut sk_fill = Sketch2D::new();
+    sk_fill.add_constrained_rect(-1.0, -25.0, 2.0, 50.0);
+    let f_sk_fill = merged_doc.push_feature(
+        "Sketch_FillTopSlot",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 24.0),
+            plane_feature_id: None,
+            sketch: sk_fill,
+        },
+    );
+    merged_doc.push_feature(
+        "Boss_FillTopSlot",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: f_sk_fill,
+            depth_mm: 6.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let merged_out = merged_doc.rebuild(0.25);
+    assert!(
+        !merged_out.has_errors(),
+        "merge edit failed: {:?}",
+        merged_out.diagnostics
+    );
+    merged_doc.sync_pmi_bindings(&merged_out.mesh, &merged_out.tnp_registry);
+    let merged_dat_a = merged_doc
+        .pmi_datum_scopes
+        .iter()
+        .find(|s| s.letter == "A")
+        .expect("Datum A after merge");
+    assert_eq!(
+        merged_dat_a.resolved_members, 2,
+        "UnifySameDomain merge MUST keep BOTH Datum A member keys resolved (2/2)!"
+    );
+    assert_eq!(
+        merged_dat_a.resolved_live_face_ids().len(),
+        1,
+        "Merged TopLeft + TopRight must converge onto 1 unified Y=30 top face"
+    );
+    assert_eq!(merged_doc.pmi_dimensions[0].resolved_primary_members(), 2);
+    assert_eq!(merged_doc.pmi_dimensions[0].resolved_secondary_members(), 1);
+    let merged_drw_cfg = DrawingDocument::for_part(&merged_doc);
+    let merged_drw = generate_drawing(
+        &merged_doc,
+        merged_out.solid.as_ref().expect("merged solid"),
+        &merged_out.mesh,
+        &merged_out.mass_props,
+        merged_out.mass_grams,
+        &merged_drw_cfg,
+    );
+    let merged_exp_path = tmp.join("multi_datum_merged_strict.step");
+    let merged_exp = export_document_step_ap242_with_fidelity(
+        &merged_doc,
+        merged_out.solid.as_ref().expect("merged solid"),
+        &merged_drw,
+        &merged_exp_path,
+        Some(&merged_out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect("Merged 2/2 Datum A must still pass StrictLossless");
+    assert!(merged_exp.semantic_loss_report.is_lossless);
+
+    // 5. TNP-Edit #2 (destructive cut removing TopRight pad completely) + Undo restore!
+    let mut cut_doc = doc.clone();
+    let mut sk_kill_right = Sketch2D::new();
+    sk_kill_right.add_constrained_rect(0.0, -30.0, 45.0, 60.0);
+    let f_sk_kill = cut_doc.push_feature(
+        "Sketch_RemoveTopRight",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 30.0),
+            plane_feature_id: None,
+            sketch: sk_kill_right,
+        },
+    );
+    cut_doc.push_feature(
+        "Cut_RemoveTopRight",
+        FeatureKind::ExtrudeCut {
+            sketch_id: f_sk_kill,
+            depth_mm: 10.0,
+            through_all: false,
+            symmetric: false,
+            reverse: true,
+        },
+    );
+    let cut_out = cut_doc.rebuild(0.25);
+    assert!(!cut_out.has_errors());
+    cut_doc.sync_pmi_bindings(&cut_out.mesh, &cut_out.tnp_registry);
+    let cut_dat_a = cut_doc
+        .pmi_datum_scopes
+        .iter()
+        .find(|s| s.letter == "A")
+        .expect("Datum A after destructive cut");
+    assert_eq!(
+        cut_dat_a.resolved_members, 1,
+        "Destructive cut removing TopRight MUST drop Datum A scope from 2/2 to 1/2!"
+    );
+    assert_eq!(cut_dat_a.expected_members, 2);
+    assert_eq!(cut_doc.pmi_dimensions[0].resolved_primary_members(), 1);
+    assert_eq!(cut_doc.pmi_dimensions[0].expected_primary_members(), 2);
+
+    let cut_drw_cfg = DrawingDocument::for_part(&cut_doc);
+    let cut_drw = generate_drawing(
+        &cut_doc,
+        cut_out.solid.as_ref().expect("cut solid"),
+        &cut_out.mesh,
+        &cut_out.mass_props,
+        cut_out.mass_grams,
+        &cut_drw_cfg,
+    );
+    let refused_cut_path = tmp.join("multi_datum_cut_refused.step");
+    let cut_strict_res = export_document_step_ap242_with_fidelity(
+        &cut_doc,
+        cut_out.solid.as_ref().expect("cut solid"),
+        &cut_drw,
+        &refused_cut_path,
+        Some(&cut_out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    );
+    assert!(
+        cut_strict_res.is_err(),
+        "Degraded 1/2 Datum A & Dimension after destructive cut MUST block StrictLossless!"
+    );
+    assert!(
+        !refused_cut_path.exists() && !refused_cut_path.with_extension("pmi.json").exists(),
+        "Refused StrictLossless export after destructive cut MUST NOT write any file"
+    );
+
+    // Undo destructive cut (truncate back to original feature stack & resync bindings) -> restores 2/2!
+    cut_doc.features.truncate(doc.features.len());
+    let undo_out = cut_doc.rebuild(0.25);
+    assert!(!undo_out.has_errors());
+    cut_doc.sync_pmi_bindings(&undo_out.mesh, &undo_out.tnp_registry);
+    let undo_dat_a = cut_doc
+        .pmi_datum_scopes
+        .iter()
+        .find(|s| s.letter == "A")
+        .expect("Datum A after undo");
+    assert_eq!(undo_dat_a.resolved_members, 2);
+    assert_eq!(undo_dat_a.resolved_live_face_ids().len(), 2);
+    assert_eq!(cut_doc.pmi_dimensions[0].resolved_primary_members(), 2);
+    let undo_drw_cfg = DrawingDocument::for_part(&cut_doc);
+    let undo_drw = generate_drawing(
+        &cut_doc,
+        undo_out.solid.as_ref().expect("undo solid"),
+        &undo_out.mesh,
+        &undo_out.mass_props,
+        undo_out.mass_grams,
+        &undo_drw_cfg,
+    );
+    let undo_exp_path = tmp.join("multi_datum_after_undo_strict.step");
+    let undo_exp = export_document_step_ap242_with_fidelity(
+        &cut_doc,
+        undo_out.solid.as_ref().expect("undo solid"),
+        &undo_drw,
+        &undo_exp_path,
+        Some(&undo_out.tnp_registry),
+        true,
+        StepAp242ExportFidelityPolicy::StrictLossless,
+    )
+    .expect("Undoing destructive cut must cleanly restore 2/2 Datum A and pass StrictLossless");
+    assert!(undo_exp.semantic_loss_report.is_lossless);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

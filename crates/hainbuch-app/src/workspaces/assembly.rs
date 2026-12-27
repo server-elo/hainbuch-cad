@@ -20,8 +20,8 @@ use glam::{Mat4, Vec3};
 use hainbuch_core::assembly::{
     bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
     AssemblyComponent, AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus,
-    ComponentDofStatus, ComponentSource, InContextLink, InContextSource, MateAxis, MateKind,
-    MateStatus, MotionKind, MotionStudyReport,
+    CompactAssemblySnapshot, ComponentDofStatus, ComponentSource, InContextLink, InContextSource,
+    MateAxis, MateKind, MateStatus, MotionKind, MotionStudyReport, PartInternPool,
 };
 use hainbuch_core::fem::{
     run_multibody_contact_analysis, run_nbody_assembly_contact_analysis, BoundarySide, FemConfig,
@@ -140,7 +140,7 @@ pub fn measure_assembly_anchor_distance_mm_f64(a: &AssemblyFacePick, b: &Assembl
 
 #[derive(Clone)]
 struct AssemblyWorkspaceSnapshot {
-    assembly: AssemblyDocument,
+    assembly: Arc<CompactAssemblySnapshot>,
     hidden_components: HashSet<u32>,
     selected_comp: Option<u32>,
     doc_generation: u64,
@@ -172,6 +172,8 @@ pub struct AssemblyWorkspaceState {
     pub solve_deflection_mm: f64,
     bvh_dirty_comp_ids: Vec<u32>,
     bvh_dirty_all: bool,
+    part_intern_pool: PartInternPool,
+    last_doc_snapshot: Option<(u64, Arc<CompactAssemblySnapshot>)>,
     undo_stack: Vec<AssemblyWorkspaceSnapshot>,
     redo_stack: Vec<AssemblyWorkspaceSnapshot>,
 
@@ -252,6 +254,8 @@ impl Default for AssemblyWorkspaceState {
             solve_deflection_mm: 0.35,
             bvh_dirty_comp_ids: Vec::new(),
             bvh_dirty_all: true,
+            part_intern_pool: PartInternPool::new(),
+            last_doc_snapshot: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             gpu_mesh: Arc::new(RenderMesh::default()),
@@ -374,8 +378,10 @@ impl AssemblyWorkspaceState {
         self.hidden_version = self.hidden_version.saturating_add(1);
         self.bvh_dirty_comp_ids.clear();
         self.bvh_dirty_all = true;
+        self.last_doc_snapshot = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.part_intern_pool.prune_expired();
         self.assembly_bvh.invalidate();
         self.link_src_comp = a;
         self.link_tgt_comp = b;
@@ -385,20 +391,61 @@ impl AssemblyWorkspaceState {
         self.fit_camera_on_next_solve = true;
     }
 
-    /// Captures the current document/visibility/selection snapshot onto the undo stack
-    /// (bounded to 64 entries) and clears the redo stack.
-    pub fn push_undo_snapshot(&mut self) {
-        const MAX_UNDO: usize = 64;
-        if self.undo_stack.len() >= MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(AssemblyWorkspaceSnapshot {
-            assembly: self.assembly.clone(),
+    fn capture_workspace_snapshot(&mut self, reuse_cached_doc: bool) -> AssemblyWorkspaceSnapshot {
+        let doc_arc = if reuse_cached_doc {
+            if let Some((gen, ref cached)) = self.last_doc_snapshot {
+                if gen == self.doc_generation {
+                    Arc::clone(cached)
+                } else {
+                    let fresh = Arc::new(
+                        self.assembly
+                            .to_compact_snapshot(&mut self.part_intern_pool),
+                    );
+                    self.last_doc_snapshot = Some((self.doc_generation, Arc::clone(&fresh)));
+                    fresh
+                }
+            } else {
+                let fresh = Arc::new(
+                    self.assembly
+                        .to_compact_snapshot(&mut self.part_intern_pool),
+                );
+                self.last_doc_snapshot = Some((self.doc_generation, Arc::clone(&fresh)));
+                fresh
+            }
+        } else {
+            let fresh = Arc::new(
+                self.assembly
+                    .to_compact_snapshot(&mut self.part_intern_pool),
+            );
+            self.last_doc_snapshot = Some((self.doc_generation, Arc::clone(&fresh)));
+            fresh
+        };
+        AssemblyWorkspaceSnapshot {
+            assembly: doc_arc,
             hidden_components: self.hidden_components.clone(),
             selected_comp: self.selected_comp,
             doc_generation: self.doc_generation,
-        });
+        }
+    }
+
+    fn push_undo_snapshot_inner(&mut self, reuse_cached_doc: bool) {
+        const MAX_UNDO: usize = 64;
+        let snap = self.capture_workspace_snapshot(reuse_cached_doc);
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
         self.redo_stack.clear();
+        if !reuse_cached_doc {
+            self.last_doc_snapshot = None;
+        }
+    }
+
+    /// Captures the current document/visibility/selection snapshot onto the undo stack
+    /// (bounded to 64 entries, structurally sharing immutable `PartDocument` payloads)
+    /// and clears the redo stack.
+    pub fn push_undo_snapshot(&mut self) {
+        self.push_undo_snapshot_inner(false);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -417,12 +464,9 @@ impl AssemblyWorkspaceState {
             return false;
         };
         let cur_doc_gen = self.doc_generation;
-        self.redo_stack.push(AssemblyWorkspaceSnapshot {
-            assembly: self.assembly.clone(),
-            hidden_components: self.hidden_components.clone(),
-            selected_comp: self.selected_comp,
-            doc_generation: cur_doc_gen,
-        });
+        let reuse = prev.doc_generation == cur_doc_gen;
+        let cur_snap = self.capture_workspace_snapshot(reuse);
+        self.redo_stack.push(cur_snap);
         self.restore_snapshot(prev, cur_doc_gen);
         true
     }
@@ -433,12 +477,9 @@ impl AssemblyWorkspaceState {
             return false;
         };
         let cur_doc_gen = self.doc_generation;
-        self.undo_stack.push(AssemblyWorkspaceSnapshot {
-            assembly: self.assembly.clone(),
-            hidden_components: self.hidden_components.clone(),
-            selected_comp: self.selected_comp,
-            doc_generation: cur_doc_gen,
-        });
+        let reuse = next.doc_generation == cur_doc_gen;
+        let cur_snap = self.capture_workspace_snapshot(reuse);
+        self.undo_stack.push(cur_snap);
         self.restore_snapshot(next, cur_doc_gen);
         true
     }
@@ -446,7 +487,10 @@ impl AssemblyWorkspaceState {
     fn restore_snapshot(&mut self, snap: AssemblyWorkspaceSnapshot, prev_doc_gen: u64) {
         let had_solved = self.assembly_out.is_some();
         let doc_changed = snap.doc_generation != prev_doc_gen;
-        self.assembly = snap.assembly;
+        if doc_changed {
+            self.assembly = snap.assembly.to_document();
+        }
+        self.last_doc_snapshot = Some((snap.doc_generation, Arc::clone(&snap.assembly)));
         self.hidden_components = snap.hidden_components;
         self.selected_comp = snap.selected_comp;
         self.doc_generation = snap.doc_generation;
@@ -524,6 +568,7 @@ impl AssemblyWorkspaceState {
     pub fn mark_scene_dirty(&mut self) {
         self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
         self.doc_generation = self.doc_generation.saturating_add(1);
+        self.last_doc_snapshot = None;
         self.bvh_dirty_comp_ids.clear();
         self.bvh_dirty_all = true;
         self.assembly_bvh.invalidate_scene_token();
@@ -627,12 +672,7 @@ impl AssemblyWorkspaceState {
         comp_id: u32,
         target_sub_id: u32,
     ) -> Option<u32> {
-        let snap = AssemblyWorkspaceSnapshot {
-            assembly: self.assembly.clone(),
-            hidden_components: self.hidden_components.clone(),
-            selected_comp: self.selected_comp,
-            doc_generation: self.doc_generation,
-        };
+        let snap = self.capture_workspace_snapshot(false);
         let new_child_id = self
             .assembly
             .reparent_component_into_subassembly(comp_id, target_sub_id)?;
@@ -642,6 +682,7 @@ impl AssemblyWorkspaceState {
         }
         self.undo_stack.push(snap);
         self.redo_stack.clear();
+        self.last_doc_snapshot = None;
 
         self.hidden_components.remove(&comp_id);
         if self.selected_comp == Some(comp_id) {
@@ -671,12 +712,7 @@ impl AssemblyWorkspaceState {
         sub_id: u32,
         child_id: u32,
     ) -> Option<u32> {
-        let snap = AssemblyWorkspaceSnapshot {
-            assembly: self.assembly.clone(),
-            hidden_components: self.hidden_components.clone(),
-            selected_comp: self.selected_comp,
-            doc_generation: self.doc_generation,
-        };
+        let snap = self.capture_workspace_snapshot(false);
         let new_top_id = self
             .assembly
             .reparent_component_out_of_subassembly(sub_id, child_id)?;
@@ -686,6 +722,7 @@ impl AssemblyWorkspaceState {
         }
         self.undo_stack.push(snap);
         self.redo_stack.clear();
+        self.last_doc_snapshot = None;
 
         self.picked_face_a = None;
         self.last_pick = None;
@@ -736,7 +773,7 @@ impl AssemblyWorkspaceState {
         if !would_change {
             return;
         }
-        self.push_undo_snapshot();
+        self.push_undo_snapshot_inner(true);
         if visible {
             self.hidden_components.remove(&comp_id);
         } else {
@@ -758,7 +795,7 @@ impl AssemblyWorkspaceState {
         if self.hidden_components == hidden {
             return;
         }
-        self.push_undo_snapshot();
+        self.push_undo_snapshot_inner(true);
         self.hidden_components = hidden;
         self.hidden_version = self.hidden_version.saturating_add(1);
         self.bvh_scene_epoch = self.bvh_scene_epoch.saturating_add(1);
@@ -1161,12 +1198,7 @@ pub fn ui_assembly(
             }
         }
         if let Some(an) = activate_name {
-            let pre_cfg_snap = AssemblyWorkspaceSnapshot {
-                assembly: state.assembly.clone(),
-                hidden_components: state.hidden_components.clone(),
-                selected_comp: state.selected_comp,
-                doc_generation: state.doc_generation,
-            };
+            let pre_cfg_snap = state.capture_workspace_snapshot(false);
             if let Ok(()) = state.assembly.activate_configuration(&an) {
                 const MAX_UNDO: usize = 64;
                 if state.undo_stack.len() >= MAX_UNDO {
@@ -1174,6 +1206,7 @@ pub fn ui_assembly(
                 }
                 state.undo_stack.push(pre_cfg_snap);
                 state.redo_stack.clear();
+                state.last_doc_snapshot = None;
                 state.doc_generation = state.doc_generation.saturating_add(1);
                 need_solve = true;
                 user_mutated = true;
@@ -3453,5 +3486,754 @@ mod tests {
         );
         assert!(inc_summary.contains(ASM_CONTACT_INCREMENTAL_SPD_SMALL_SLIDING));
         assert!(inc_summary.contains("u_ref vs. echter Reibschlupf u_p_fric"));
+    }
+
+    #[test]
+    fn probe_4_workspace_48_occt_nested_subasm_72_mutations_undo_redo_bvh_and_rss() {
+        use hainbuch_core::cache::cache_stats;
+        use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+        use std::time::Instant;
+
+        let t0 = Instant::now();
+        let rss_mib =
+            || -> f64 { cache_stats().process_rss_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0) };
+
+        let make_box = |name: &str, w: f64, h: f64, d: f64, mat: MaterialKind| -> PartDocument {
+            let mut p = PartDocument::empty(name);
+            p.material = mat;
+            let mut sk = Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, w, h, false);
+            let s = p.push_feature(
+                "Sk",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            p.push_feature(
+                "Boss",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: s,
+                    depth_mm: d,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            p
+        };
+
+        let make_collar =
+            |name: &str, r_out: f64, r_in: f64, d: f64, mat: MaterialKind| -> PartDocument {
+                let mut p = PartDocument::empty(name);
+                p.material = mat;
+                let mut sk1 = Sketch2D::new();
+                sk1.add_circle(0.0, 0.0, r_out, false);
+                let s1 = p.push_feature(
+                    "SkOut",
+                    FeatureKind::Sketch {
+                        plane: PlaneRef::new(BasePlane::Top, 0.0),
+                        plane_feature_id: None,
+                        sketch: sk1,
+                    },
+                );
+                p.push_feature(
+                    "BossOut",
+                    FeatureKind::ExtrudeBoss {
+                        sketch_id: s1,
+                        depth_mm: d,
+                        symmetric: false,
+                        reverse: false,
+                    },
+                );
+                let mut sk2 = Sketch2D::new();
+                sk2.add_circle(0.0, 0.0, r_in, false);
+                let s2 = p.push_feature(
+                    "SkIn",
+                    FeatureKind::Sketch {
+                        plane: PlaneRef::new(BasePlane::Top, 0.0),
+                        plane_feature_id: None,
+                        sketch: sk2,
+                    },
+                );
+                p.push_feature(
+                    "CutIn",
+                    FeatureKind::ExtrudeCut {
+                        sketch_id: s2,
+                        depth_mm: d,
+                        through_all: true,
+                        symmetric: false,
+                        reverse: false,
+                    },
+                );
+                p
+            };
+
+        // 4 unique real OCCT parts x 12 instances = 48 real OCCT shared-geometry instances
+        // organized across 2 nested SubAssemblies (6 parts each) + 36 top-level components.
+        let parts = [
+            make_box(
+                "PartA_Block",
+                18.0,
+                18.0,
+                18.0,
+                MaterialKind::AlloySteel42CrMo4,
+            ),
+            make_collar("PartB_Collar", 10.0, 4.0, 16.0, MaterialKind::Stainless304),
+            make_box("PartC_Jaw", 16.0, 20.0, 14.0, MaterialKind::Aluminum6061),
+            make_collar(
+                "PartD_Bushing",
+                9.0,
+                4.5,
+                18.0,
+                MaterialKind::TitaniumTi6Al4V,
+            ),
+        ];
+
+        let mut sub_a = AssemblyDocument::empty("NestedSub_A");
+        for k in 0..6usize {
+            sub_a.add_part_component(
+                format!("SubA_Part_{k}"),
+                format!("PA-{:02}", k % 4),
+                parts[k % 4].clone(),
+                [(k as f64) * 90.0, 0.0, 0.0],
+                [0.0; 3],
+                k == 0,
+                [0.45, 0.62, 0.78],
+            );
+        }
+
+        let mut sub_b = AssemblyDocument::empty("NestedSub_B");
+        for k in 0..6usize {
+            sub_b.add_part_component(
+                format!("SubB_Part_{k}"),
+                format!("PB-{:02}", (k + 2) % 4),
+                parts[(k + 2) % 4].clone(),
+                [(k as f64) * 90.0, 0.0, 0.0],
+                [0.0; 3],
+                k == 0,
+                [0.75, 0.52, 0.44],
+            );
+        }
+
+        let mut asm = AssemblyDocument::empty("Probe4_Workspace48");
+        let mut top_ids: Vec<u32> = Vec::with_capacity(36);
+        for i in 0..36usize {
+            let col = (i % 6) as f64;
+            let row = (i / 6) as f64;
+            let cid = asm.add_part_component(
+                format!("TopPart_{i:02}"),
+                format!("TP-{:02}", i % 4),
+                parts[i % 4].clone(),
+                [col * 90.0, 0.0, row * 90.0],
+                [0.0; 3],
+                i == 0,
+                [0.55, 0.65, 0.72],
+            );
+            top_ids.push(cid);
+        }
+        let sub_a_id = asm.add_subassembly_component(
+            "SubContainer_A",
+            "SUB-A",
+            sub_a,
+            [0.0, 200.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.45, 0.62, 0.78],
+        );
+        let sub_b_id = asm.add_subassembly_component(
+            "SubContainer_B",
+            "SUB-B",
+            sub_b,
+            [0.0, -200.0, 0.0],
+            [0.0, 30.0, 0.0],
+            true,
+            [0.75, 0.52, 0.44],
+        );
+
+        let mut ws = AssemblyWorkspaceState {
+            solve_deflection_mm: 0.55,
+            ..Default::default()
+        };
+        ws.load_assembly(asm);
+        let bvh_stats0 = ws.resolve_and_sync().expect("initial resolve_and_sync");
+        assert_eq!(bvh_stats0.tlas_leaf_count, 48);
+
+        let sub_child_count = |ws: &AssemblyWorkspaceState, sub_id: u32| -> usize {
+            ws.assembly
+                .components
+                .iter()
+                .find(|c| c.id == sub_id)
+                .and_then(|c| match &c.source {
+                    ComponentSource::SubAssembly(s) => Some(s.components.len()),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+
+        type Ray3 = ([f64; 3], [f64; 3]);
+        type RayHitSig = Option<(u32, u64, u32, [f64; 3])>;
+
+        // Helper: generate deterministic rays aimed at active visible leaf centers (plus an extra
+        // ray targeting a specific world point such as a pre-reparent old position) and verify
+        // `< 1 µm` parity between `ws.assembly_bvh()` and a freshly synced `AssemblyBvh`.
+        let check_bvh_parity = |ws: &mut AssemblyWorkspaceState,
+                                extra_rays: &[Ray3],
+                                label: &str|
+         -> (Vec<Ray3>, Vec<RayHitSig>, f64) {
+            ws.sync_assembly_bvh().expect("sync ws bvh");
+            let out = ws.assembly_out_arc().expect("solved output active");
+            let mut rays: Vec<([f64; 3], [f64; 3])> = extra_rays.to_vec();
+            // Sample rays on first, middle, and last visible leaves (covering both top-level and subassemblies!)
+            let mut visible_leaf_centers: Vec<[f64; 3]> = Vec::new();
+            for comp in &out.components {
+                if ws.is_component_hidden(comp.id) {
+                    continue;
+                }
+                for leaf in &comp.leaf_instances {
+                    visible_leaf_centers.push([
+                        0.5 * (leaf.world_bbox_min_f64[0] + leaf.world_bbox_max_f64[0]),
+                        0.5 * (leaf.world_bbox_min_f64[1] + leaf.world_bbox_max_f64[1]),
+                        0.5 * (leaf.world_bbox_min_f64[2] + leaf.world_bbox_max_f64[2]),
+                    ]);
+                }
+            }
+            for &idx in &[
+                0usize,
+                visible_leaf_centers.len() / 2,
+                visible_leaf_centers.len().saturating_sub(1),
+            ] {
+                if let Some(&c) = visible_leaf_centers.get(idx) {
+                    // Cast ray from +Y/+Z oblique angle directly through leaf AABB center
+                    let orig = [c[0], c[1] + 80.0, c[2] + 40.0];
+                    let dir_raw = [c[0] - orig[0], c[1] - orig[1], c[2] - orig[2]];
+                    let len = (dir_raw[0] * dir_raw[0]
+                        + dir_raw[1] * dir_raw[1]
+                        + dir_raw[2] * dir_raw[2])
+                        .sqrt();
+                    rays.push((orig, [dir_raw[0] / len, dir_raw[1] / len, dir_raw[2] / len]));
+                }
+            }
+
+            let mut fresh = AssemblyBvh::new();
+            fresh.sync(out.as_ref(), ws.hidden_components(), ws.revision);
+            let mut hits = Vec::with_capacity(rays.len());
+            let mut max_err_mm = 0.0_f64;
+            for (ri, &(orig, dir)) in rays.iter().enumerate() {
+                let h_ws = ws.assembly_bvh().raycast_rel_f64([0.0; 3], orig, dir);
+                let h_fr = fresh.raycast_rel_f64([0.0; 3], orig, dir);
+                match (&h_ws, &h_fr) {
+                    (None, None) => hits.push(None),
+                    (Some(a), Some(b)) => {
+                        assert_eq!(
+                                (a.comp_id, a.leaf_id, a.face_id, &a.leaf_path),
+                                (b.comp_id, b.leaf_id, b.face_id, &b.leaf_path),
+                                "[{label}] ray #{ri} BVH stale hit mismatch: ws=({},{},{},{:?}) vs fresh=({},{},{},{:?})",
+                                a.comp_id, a.leaf_id, a.face_id, a.leaf_path,
+                                b.comp_id, b.leaf_id, b.face_id, b.leaf_path,
+                            );
+                        let d = ((a.hit_point_mm_f64[0] - b.hit_point_mm_f64[0]).powi(2)
+                            + (a.hit_point_mm_f64[1] - b.hit_point_mm_f64[1]).powi(2)
+                            + (a.hit_point_mm_f64[2] - b.hit_point_mm_f64[2]).powi(2))
+                        .sqrt();
+                        assert!(
+                            d < 1e-3,
+                            "[{label}] ray #{ri} hit point drift {d:.3e} mm >= 1 um"
+                        );
+                        max_err_mm = max_err_mm.max(d);
+                        hits.push(Some((a.comp_id, a.leaf_id, a.face_id, a.hit_point_mm_f64)));
+                    }
+                    _ => panic!(
+                        "[{label}] ray #{ri} BVH hit/miss desync: ws={:?} vs fresh={:?}",
+                        h_ws.as_ref().map(|h| (h.comp_id, h.leaf_id)),
+                        h_fr.as_ref().map(|h| (h.comp_id, h.leaf_id)),
+                    ),
+                }
+            }
+            (rays, hits, max_err_mm)
+        };
+
+        #[derive(Clone)]
+        struct StepRecord {
+            was_visibility_only: bool,
+            hidden: HashSet<u32>,
+            exploded_factor: f64,
+            top_count: usize,
+            sub_a_children: usize,
+            sub_b_children: usize,
+            rays: Vec<Ray3>,
+            hits: Vec<RayHitSig>,
+        }
+
+        let mut records: Vec<StepRecord> = Vec::with_capacity(73);
+        let (rays0, hits0, err0) = check_bvh_parity(&mut ws, &[], "Probe4_init");
+        let mut max_pick_err_mm = err0;
+        records.push(StepRecord {
+            was_visibility_only: false,
+            hidden: ws.hidden_components().clone(),
+            exploded_factor: ws.assembly.exploded_factor,
+            top_count: ws.assembly.components.len(),
+            sub_a_children: sub_child_count(&ws, sub_a_id),
+            sub_b_children: sub_child_count(&ws, sub_b_id),
+            rays: rays0,
+            hits: hits0,
+        });
+
+        // Dedicated pools so every one of the 72 mutations is guaranteed non-no-op and deterministic:
+        // top_ids[1..=12] -> pose edits
+        // top_ids[13..=18] -> visibility toggles
+        // top_ids[19..=24] -> suppression toggles
+        // top_ids[25..=35] -> reparent into SubA / SubB (plus reparented-out IDs back to root)
+        let mut reparent_pool_top: Vec<u32> = top_ids[25..=35].to_vec();
+        let mut reparent_into_count = 0usize;
+        let mut reparent_out_count = 0usize;
+        let mut visibility_skip_forward = 0usize;
+
+        let rss_before_72 = rss_mib();
+        let t_mut = Instant::now();
+
+        for step in 1..=72usize {
+            let prev_solved_gen = ws.solved_generation();
+            let mut extra_rays: Vec<([f64; 3], [f64; 3])> = Vec::new();
+            let was_visibility_only = match step % 6 {
+                1 => {
+                    // Pure visibility toggle -> MUST NOT bump solved_generation!
+                    let cid = top_ids[13 + ((step / 6) % 6)];
+                    let now_vis = ws.is_component_hidden(cid);
+                    // Cast ray directly at toggled component center to verify visibility toggle in BVH
+                    if let Some(c) = ws
+                        .assembly_out()
+                        .and_then(|o| o.components.iter().find(|c| c.id == cid))
+                    {
+                        if let Some(leaf) = c.leaf_instances.first() {
+                            let ctr = [
+                                0.5 * (leaf.world_bbox_min_f64[0] + leaf.world_bbox_max_f64[0]),
+                                0.5 * (leaf.world_bbox_min_f64[1] + leaf.world_bbox_max_f64[1]),
+                                0.5 * (leaf.world_bbox_min_f64[2] + leaf.world_bbox_max_f64[2]),
+                            ];
+                            extra_rays.push(([ctr[0], ctr[1] + 60.0, ctr[2]], [0.0, -1.0, 0.0]));
+                        }
+                    }
+                    ws.set_component_visibility(cid, now_vis);
+                    assert_eq!(
+                        ws.solved_generation(),
+                        prev_solved_gen,
+                        "[step {step}] pure visibility toggle MUST NOT trigger redundant solve!"
+                    );
+                    visibility_skip_forward += 1;
+                    true
+                }
+                2 => {
+                    // Pose edit -> MUST bump solved_generation and update BVH
+                    let idx = (step / 6) % 12;
+                    let cid = top_ids[1 + idx];
+                    let old_t = ws
+                        .assembly
+                        .components
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .expect("pose target exists")
+                        .translation_mm;
+                    extra_rays.push(([old_t[0], old_t[1] + 60.0, old_t[2]], [0.0, -1.0, 0.0]));
+                    let new_t = [old_t[0] + 14.0, old_t[1] + 5.0, old_t[2] - 7.0];
+                    let new_r = [0.0, ((step as f64) * 7.5) % 90.0, 0.0];
+                    assert!(ws.set_component_pose(cid, new_t, new_r));
+                    assert!(ws.solved_generation() > prev_solved_gen);
+                    extra_rays.push(([new_t[0], new_t[1] + 60.0, new_t[2]], [0.0, -1.0, 0.0]));
+                    false
+                }
+                3 => {
+                    // Component suppression toggle -> MUST bump solved_generation
+                    let cid = top_ids[19 + ((step / 6) % 6)];
+                    let cur_sup = ws
+                        .assembly
+                        .components
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .expect("supp target exists")
+                        .suppressed;
+                    assert!(ws.set_component_suppressed(cid, !cur_sup));
+                    assert!(ws.solved_generation() > prev_solved_gen);
+                    false
+                }
+                4 => {
+                    // Exploded factor edit -> MUST bump solved_generation
+                    let f = ((step / 6) as f64 + 1.0) * 0.08;
+                    ws.set_exploded_factor(f);
+                    assert!(ws.solved_generation() > prev_solved_gen);
+                    false
+                }
+                5 => {
+                    // Reparent top-level component INTO SubA or SubB -> MUST bump solved_generation & compose M_sub * M_child
+                    let target_sub = if reparent_into_count.is_multiple_of(2) {
+                        sub_a_id
+                    } else {
+                        sub_b_id
+                    };
+                    let cid = reparent_pool_top.remove(0);
+                    let old_t = ws
+                        .assembly
+                        .components
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .expect("reparent_in source exists")
+                        .translation_mm;
+                    // Ray at OLD top-level position (must NOT hit stale BVH leaf after reparent!)
+                    extra_rays.push(([old_t[0], old_t[1] + 60.0, old_t[2]], [0.0, -1.0, 0.0]));
+                    let new_child_id = ws
+                        .reparent_component_into_subassembly(cid, target_sub)
+                        .expect("reparent_component_into_subassembly must succeed");
+                    assert!(new_child_id > 0);
+                    assert!(ws.solved_generation() > prev_solved_gen);
+                    reparent_into_count += 1;
+                    false
+                }
+                0 => {
+                    // Reparent child component OUT of SubA or SubB back to root -> MUST bump solved_generation & update BVH
+                    let src_sub = if reparent_out_count.is_multiple_of(2) {
+                        sub_a_id
+                    } else {
+                        sub_b_id
+                    };
+                    let child_id = ws
+                        .assembly
+                        .components
+                        .iter()
+                        .find(|c| c.id == src_sub)
+                        .and_then(|c| match &c.source {
+                            ComponentSource::SubAssembly(s) => s.components.last().map(|ch| ch.id),
+                            _ => None,
+                        })
+                        .expect("subassembly has child to reparent out");
+                    let new_top_id = ws
+                        .reparent_component_out_of_subassembly(src_sub, child_id)
+                        .expect("reparent_component_out_of_subassembly must succeed");
+                    assert!(ws.solved_generation() > prev_solved_gen);
+                    reparent_pool_top.push(new_top_id);
+                    reparent_out_count += 1;
+                    false
+                }
+                _ => unreachable!(),
+            };
+
+            let (rays, hits, err_mm) =
+                check_bvh_parity(&mut ws, &extra_rays, &format!("Probe4_fwd_step{step}"));
+            max_pick_err_mm = max_pick_err_mm.max(err_mm);
+            records.push(StepRecord {
+                was_visibility_only,
+                hidden: ws.hidden_components().clone(),
+                exploded_factor: ws.assembly.exploded_factor,
+                top_count: ws.assembly.components.len(),
+                sub_a_children: sub_child_count(&ws, sub_a_id),
+                sub_b_children: sub_child_count(&ws, sub_b_id),
+                rays,
+                hits,
+            });
+        }
+        let dt_mut_s = t_mut.elapsed().as_secs_f64();
+        let rss_after_72 = rss_mib();
+        let rss_delta_72 = rss_after_72 - rss_before_72;
+
+        // Verify MAX_UNDO = 64 ring eviction (72 pushed -> oldest 8 evicted!)
+        assert_eq!(
+            ws.undo_stack.len(),
+            64,
+            "72 mutations must evict oldest 8 snapshots leaving undo_stack.len() == 64"
+        );
+        assert!(ws.redo_stack.is_empty());
+        assert_eq!(visibility_skip_forward, 12);
+        assert_eq!(reparent_into_count, 12);
+        assert_eq!(reparent_out_count, 12);
+
+        // Undo 64 times (step 72 -> 8) verifying visibility solve-skip, reparent restore, and < 1 um BVH parity
+        let t_undo = Instant::now();
+        let mut vis_skip_undo = 0usize;
+        for step in (9..=72usize).rev() {
+            let prev_solved_gen = ws.solved_generation();
+            assert!(ws.undo(), "undo step {step} -> {} must succeed", step - 1);
+            if records[step].was_visibility_only {
+                assert_eq!(
+                    ws.solved_generation(),
+                    prev_solved_gen,
+                    "[Undo {step}->{}] pure visibility undo MUST leave solved_generation unchanged!",
+                    step - 1
+                );
+                vis_skip_undo += 1;
+            } else {
+                assert!(
+                    ws.solved_generation() > prev_solved_gen,
+                    "[Undo {step}->{}] document edit undo MUST bump solved_generation!",
+                    step - 1
+                );
+            }
+            let target = &records[step - 1];
+            assert_eq!(ws.hidden_components(), &target.hidden);
+            assert!((ws.assembly.exploded_factor - target.exploded_factor).abs() < 1e-12);
+            assert_eq!(ws.assembly.components.len(), target.top_count);
+            assert_eq!(sub_child_count(&ws, sub_a_id), target.sub_a_children);
+            assert_eq!(sub_child_count(&ws, sub_b_id), target.sub_b_children);
+
+            let (_, undo_hits, err_mm) = check_bvh_parity(
+                &mut ws,
+                &target.rays,
+                &format!("Probe4_undo_to_{}", step - 1),
+            );
+            max_pick_err_mm = max_pick_err_mm.max(err_mm);
+            for (ri, (exp, got)) in target.hits.iter().zip(undo_hits.iter()).enumerate() {
+                match (exp, got) {
+                    (None, None) => {}
+                    (Some((ec, el, ef, ep)), Some((gc, gl, gf, gp))) => {
+                        assert_eq!(
+                            (ec, el, ef),
+                            (gc, gl, gf),
+                            "[Undo to {}] ray #{ri} expected hit ({ec},{el},{ef}) got ({gc},{gl},{gf})",
+                            step - 1
+                        );
+                        let d = ((ep[0] - gp[0]).powi(2)
+                            + (ep[1] - gp[1]).powi(2)
+                            + (ep[2] - gp[2]).powi(2))
+                        .sqrt();
+                        assert!(
+                            d < 1e-3,
+                            "[Undo to {}] ray #{ri} hit drift {d:.3e} mm",
+                            step - 1
+                        );
+                        max_pick_err_mm = max_pick_err_mm.max(d);
+                    }
+                    _ => panic!(
+                        "[Undo to {}] ray #{ri} visibility/leaf mismatch: exp={exp:?} got={got:?}",
+                        step - 1
+                    ),
+                }
+            }
+        }
+        assert!(
+            !ws.can_undo(),
+            "after 64 undos, oldest 8 evicted -> can_undo() must be false"
+        );
+        assert_eq!(ws.undo_stack.len(), 0);
+        assert_eq!(ws.redo_stack.len(), 64);
+        let dt_undo_s = t_undo.elapsed().as_secs_f64();
+
+        // Redo 64 times (step 8 -> 72) verifying visibility solve-skip, reparent redo, and < 1 um BVH parity
+        let t_redo = Instant::now();
+        let mut vis_skip_redo = 0usize;
+        for (step, target) in records.iter().enumerate().take(73).skip(9) {
+            let prev_solved_gen = ws.solved_generation();
+            assert!(ws.redo(), "redo step {} -> {step} must succeed", step - 1);
+            if target.was_visibility_only {
+                assert_eq!(
+                    ws.solved_generation(),
+                    prev_solved_gen,
+                    "[Redo {}->{step}] pure visibility redo MUST leave solved_generation unchanged!",
+                    step - 1
+                );
+                vis_skip_redo += 1;
+            } else {
+                assert!(
+                    ws.solved_generation() > prev_solved_gen,
+                    "[Redo {}->{step}] document edit redo MUST bump solved_generation!",
+                    step - 1
+                );
+            }
+            assert_eq!(ws.hidden_components(), &target.hidden);
+            assert!((ws.assembly.exploded_factor - target.exploded_factor).abs() < 1e-12);
+            assert_eq!(ws.assembly.components.len(), target.top_count);
+            assert_eq!(sub_child_count(&ws, sub_a_id), target.sub_a_children);
+            assert_eq!(sub_child_count(&ws, sub_b_id), target.sub_b_children);
+
+            let (_, redo_hits, err_mm) =
+                check_bvh_parity(&mut ws, &target.rays, &format!("Probe4_redo_to_{step}"));
+            max_pick_err_mm = max_pick_err_mm.max(err_mm);
+            for (ri, (exp, got)) in target.hits.iter().zip(redo_hits.iter()).enumerate() {
+                match (exp, got) {
+                    (None, None) => {}
+                    (Some((ec, el, ef, ep)), Some((gc, gl, gf, gp))) => {
+                        assert_eq!((ec, el, ef), (gc, gl, gf));
+                        let d = ((ep[0] - gp[0]).powi(2)
+                            + (ep[1] - gp[1]).powi(2)
+                            + (ep[2] - gp[2]).powi(2))
+                        .sqrt();
+                        assert!(d < 1e-3, "[Redo to {step}] ray #{ri} hit drift {d:.3e} mm");
+                        max_pick_err_mm = max_pick_err_mm.max(d);
+                    }
+                    _ => panic!(
+                        "[Redo to {step}] ray #{ri} visibility/leaf mismatch: exp={exp:?} got={got:?}"
+                    ),
+                }
+            }
+        }
+        assert!(!ws.can_redo());
+        assert_eq!(ws.undo_stack.len(), 64);
+        assert_eq!(ws.redo_stack.len(), 0);
+        assert_eq!(vis_skip_undo, vis_skip_redo);
+        assert!(
+            vis_skip_undo >= 10,
+            "expected >= 10 pure visibility undos skipped"
+        );
+
+        let dt_redo_s = t_redo.elapsed().as_secs_f64();
+        let dt_total_s = t0.elapsed().as_secs_f64();
+        let rss_end = rss_mib();
+        let single_threaded = std::env::args().any(|a| a == "--test-threads=1")
+            || std::env::var("RUST_TEST_THREADS").as_deref() == Ok("1");
+        assert!(
+            ws.part_intern_pool.live_count() <= 4,
+            "4 unique OCCT parts must intern to <= 4 live PartDocuments across 64 snapshots, got {}",
+            ws.part_intern_pool.live_count()
+        );
+        eprintln!(
+            "[PROBE 4 Workspace N=48+2Sub] PASS | 72_mut({dt_mut_s:.2}s) + 64_undo({dt_undo_s:.2}s) + 64_redo({dt_redo_s:.2}s) total={dt_total_s:.2}s | evicted=8 undo_cap=64 interned={} | vis_solve_skips=(fwd={visibility_skip_forward}, undo={vis_skip_undo}, redo={vis_skip_redo}) | max_bvh_pick_err={max_pick_err_mm:.2e}mm | rss_72_delta={rss_delta_72:+.1}MiB rss_end={rss_end:.1}MiB",
+            ws.part_intern_pool.live_count()
+        );
+        if single_threaded {
+            assert!(
+                rss_delta_72 < 128.0,
+                "OS RSS delta across 72 snapshot pushes ({rss_delta_72:.1} MiB) exceeded 128 MiB budget"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_4b_workspace_n256_snapshot_rss_telemetry() {
+        use hainbuch_core::cache::cache_stats;
+        use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+        use std::time::Instant;
+
+        let rss_mib =
+            || -> f64 { cache_stats().process_rss_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0) };
+        let make_box = |name: &str, mat: MaterialKind| -> PartDocument {
+            let mut p = PartDocument::empty(name);
+            p.material = mat;
+            let mut sk = Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+            let s = p.push_feature(
+                "Sk",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            p.push_feature(
+                "Boss",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: s,
+                    depth_mm: 15.0,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            p
+        };
+
+        let unique_parts = [
+            PartDocument::sample_hainbuch_flange(),
+            PartDocument::sample_hainbuch_flange(),
+            make_box("Spannbacke", MaterialKind::AlloySteel42CrMo4),
+            make_box("Distanzring", MaterialKind::Aluminum6061),
+        ];
+
+        let mut asm = AssemblyDocument::empty("Probe4B_N256_RSS");
+        let mut ids = Vec::with_capacity(256);
+        for i in 0..256usize {
+            ids.push(asm.add_part_component(
+                format!("Comp_{i:03}"),
+                format!("P-{:02}", i % 4),
+                unique_parts[i % 4].clone(),
+                [(i % 16) as f64 * 120.0, (i / 16) as f64 * 120.0, 0.0],
+                [0.0; 3],
+                i == 0,
+                [0.6, 0.65, 0.7],
+            ));
+        }
+
+        // Case A: 64 pure visibility toggles on N=256 (assembly_out = None to isolate snapshot memory!)
+        let mut ws_vis = AssemblyWorkspaceState::default();
+        ws_vis.load_assembly(asm.clone());
+        let rss_vis_0 = rss_mib();
+        let t_vis = Instant::now();
+        for step in 0..64usize {
+            let cid = ids[1 + (step % 255)];
+            let target_vis = ws_vis.is_component_hidden(cid);
+            ws_vis.set_component_visibility(cid, target_vis);
+        }
+        let dt_vis_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
+        let rss_vis_1 = rss_mib();
+        let vis_delta_mib = rss_vis_1 - rss_vis_0;
+        assert_eq!(ws_vis.undo_stack.len(), 64);
+        assert!(
+            ws_vis.part_intern_pool.live_count() <= 3,
+            "expected <= 3 deduplicated PartDocuments in vis_only pool, got {}",
+            ws_vis.part_intern_pool.live_count()
+        );
+        // Verify all 64 visibility snapshots share the exact same Arc<CompactAssemblySnapshot>
+        assert!(
+            ws_vis
+                .undo_stack
+                .windows(2)
+                .all(|w| Arc::ptr_eq(&w[0].assembly, &w[1].assembly)),
+            "pure visibility snapshots MUST share a single Arc<CompactAssemblySnapshot>"
+        );
+
+        // Case B: 64 pose mutations on N=256 (assembly_out = None to isolate snapshot memory!)
+        let initial_hash = hainbuch_core::evidence::ContentHash::from_json(&asm);
+        let mut ws_pose = AssemblyWorkspaceState::default();
+        ws_pose.load_assembly(asm);
+        let rss_pose_0 = rss_mib();
+        let t_pose = Instant::now();
+        for step in 0..64usize {
+            let cid = ids[1 + (step % 255)];
+            assert!(ws_pose.set_component_pose(cid, [(step as f64) * 5.0, 10.0, 20.0], [0.0; 3]));
+        }
+        let dt_pose_ms = t_pose.elapsed().as_secs_f64() * 1000.0;
+        let rss_pose_1 = rss_mib();
+        let pose_delta_mib = rss_pose_1 - rss_pose_0;
+        let tip_hash = hainbuch_core::evidence::ContentHash::from_json(&ws_pose.assembly);
+        assert_eq!(ws_pose.undo_stack.len(), 64);
+        assert!(
+            ws_pose.part_intern_pool.live_count() <= 3,
+            "expected <= 3 deduplicated PartDocuments in pose pool, got {}",
+            ws_pose.part_intern_pool.live_count()
+        );
+        // Full 64-step Undo -> initial_hash and 64-step Redo -> tip_hash prove lossless round-trip!
+        for _ in 0..64 {
+            assert!(ws_pose.undo());
+        }
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&ws_pose.assembly),
+            initial_hash,
+            "64-step compact snapshot Undo must restore bit-identical ContentHash"
+        );
+        for _ in 0..64 {
+            assert!(ws_pose.redo());
+        }
+        assert_eq!(
+            hainbuch_core::evidence::ContentHash::from_json(&ws_pose.assembly),
+            tip_hash,
+            "64-step compact snapshot Redo must restore bit-identical ContentHash"
+        );
+
+        let single_threaded = std::env::args().any(|a| a == "--test-threads=1")
+            || std::env::var("RUST_TEST_THREADS").as_deref() == Ok("1");
+        eprintln!(
+            "[PROBE 4B Workspace N=256 x 64 Snapshots] vis_only: delta={vis_delta_mib:+.1}MiB ({dt_vis_ms:.1}ms, interned={}, rss={rss_vis_1:.1}MiB) | pose_edits: delta={pose_delta_mib:+.1}MiB ({dt_pose_ms:.1}ms, interned={}, rss={rss_pose_1:.1}MiB)",
+            ws_vis.part_intern_pool.live_count(),
+            ws_pose.part_intern_pool.live_count(),
+        );
+        if single_threaded {
+            assert!(
+                vis_delta_mib < 8.0,
+                "pure visibility 64-snapshot RSS delta ({vis_delta_mib:.1} MiB) must stay < 8 MiB"
+            );
+            assert!(
+                pose_delta_mib < 24.0,
+                "compact pose-edit 64-snapshot RSS delta ({pose_delta_mib:.1} MiB) must stay < 24 MiB"
+            );
+        }
+        drop(ws_vis);
+        drop(ws_pose);
     }
 }

@@ -1172,13 +1172,17 @@ pub struct PmiDimensionSpec {
     pub upper_limit_si: Option<f64>,
 }
 
-/// Semantic ISO 10303-242 Geometric Tolerance (GD&T) entity attached to a B-Rep face.
+/// Semantic ISO 10303-242 Geometric Tolerance (GD&T) entity attached to one or more B-Rep faces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmiGdtSpec {
     pub gdt_type: PmiGdtKind,
     pub tolerance_mm: f64,
-    /// 1-based B-Rep face index (0 is rejected by OCCT bridge).
+    /// Primary 1-based B-Rep face index (0 is rejected by OCCT bridge).
     pub face_id: u32,
+    /// Optional additional 1-based B-Rep face indices for multi-face GD&T targets
+    /// (exported natively via XCAF `SetGeomTolerance(TDF_LabelSequence, ...)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_face_ids: Vec<u32>,
     pub datum_letter: String,
     pub note: String,
     /// OCCT 7.9.3 round-trip-verified native XCAF GDT modifiers (`(M)`, `(L)`, `<ST>`, `(F)`, `(T)`).
@@ -5014,6 +5018,8 @@ impl BrepSolid {
             gdt_type: u32,
             tolerance_mm: f64,
             face_id: u32,
+            extra_face_ids: *const u32,
+            extra_face_count: usize,
             datum_letter: *const std::ffi::c_char,
             note: *const std::ffi::c_char,
             modifier_bits: u32,
@@ -5117,6 +5123,12 @@ impl BrepSolid {
                 gdt_type: g.gdt_type as u32,
                 tolerance_mm: g.tolerance_mm,
                 face_id: g.face_id,
+                extra_face_ids: if g.extra_face_ids.is_empty() {
+                    std::ptr::null()
+                } else {
+                    g.extra_face_ids.as_ptr()
+                },
+                extra_face_count: g.extra_face_ids.len(),
                 datum_letter: cd.as_ptr(),
                 note: cn.as_ptr(),
                 modifier_bits: bits,
@@ -8481,6 +8493,7 @@ mod tests {
                 gdt_type: PmiGdtKind::Flatness,
                 tolerance_mm: 0.02,
                 face_id: 1,
+                extra_face_ids: Vec::new(),
                 datum_letter: String::new(),
                 note: "Auflageflaeche".into(),
                 modifiers: Vec::new(),
@@ -8489,6 +8502,7 @@ mod tests {
                 gdt_type: PmiGdtKind::Perpendicularity,
                 tolerance_mm: 0.05,
                 face_id: 2,
+                extra_face_ids: Vec::new(),
                 datum_letter: "A".into(),
                 note: "Bezug A".into(),
                 modifiers: Vec::new(),
@@ -10868,6 +10882,7 @@ mod tests {
                 gdt_type: PmiGdtKind::Perpendicularity,
                 tolerance_mm: 0.05,
                 face_id: 2,
+                extra_face_ids: Vec::new(),
                 datum_letter: "UNREGISTERED".into(),
                 note: String::new(),
                 modifiers: Vec::new(),
@@ -10888,6 +10903,7 @@ mod tests {
                 gdt_type: PmiGdtKind::Flatness,
                 tolerance_mm: 0.02,
                 face_id: 0,
+                extra_face_ids: Vec::new(),
                 datum_letter: String::new(),
                 note: String::new(),
                 modifiers: Vec::new(),
@@ -10904,6 +10920,7 @@ mod tests {
                 gdt_type: PmiGdtKind::Cylindricity,
                 tolerance_mm: 0.02,
                 face_id: 1, // Planar box face
+                extra_face_ids: Vec::new(),
                 datum_letter: String::new(),
                 note: String::new(),
                 modifiers: Vec::new(),
@@ -13191,6 +13208,7 @@ END-ISO-10303-21;
                 gdt_type: PmiGdtKind::Position,
                 tolerance_mm: 0.254,
                 face_id: bore_cyl,
+                extra_face_ids: Vec::new(),
                 datum_letter: "A".into(),
                 note: "Pos_MMC".into(),
                 modifiers: vec![PmiGdtModifier::MaximumMaterialRequirement],
@@ -13199,6 +13217,7 @@ END-ISO-10303-21;
                 gdt_type: PmiGdtKind::Position,
                 tolerance_mm: 0.127,
                 face_id: bore_cyl,
+                extra_face_ids: Vec::new(),
                 datum_letter: "A".into(),
                 note: "Pos_LMC".into(),
                 modifiers: vec![PmiGdtModifier::LeastMaterialRequirement],
@@ -13207,6 +13226,7 @@ END-ISO-10303-21;
                 gdt_type: PmiGdtKind::Flatness,
                 tolerance_mm: 0.050,
                 face_id: plane_top,
+                extra_face_ids: Vec::new(),
                 datum_letter: String::new(),
                 note: "Flat_Mods".into(),
                 modifiers: vec![
@@ -13311,6 +13331,7 @@ END-ISO-10303-21;
                 gdt_type: PmiGdtKind::Position,
                 tolerance_mm: 0.1,
                 face_id: bore_cyl,
+                extra_face_ids: Vec::new(),
                 datum_letter: "A".into(),
                 note: String::new(),
                 modifiers: vec![
@@ -13381,5 +13402,141 @@ END-ISO-10303-21;
 
         let _ = std::fs::remove_file(&base_path);
         let _ = std::fs::remove_file(&supp_path);
+    }
+
+    #[test]
+    fn export_step_ap242_multiface_datum_and_gdt_xcaf_roundtrip() {
+        // Two coplanar pads on Y=20 separated by a central slot (so two distinct planar faces).
+        let base = BrepSolid::make_box([60.0, 20.0, 30.0], [0.0, 0.0, 0.0]).expect("base box");
+        let slot = BrepSolid::make_box([12.0, 8.0, 36.0], [24.0, 14.0, -3.0]).expect("center slot");
+        let part = base.cut(&slot).expect("cut center slot");
+        let mesh = part.tessellate(0.5, 0.35);
+        let mut top_pads: Vec<u32> = mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_planar && f.normal[1] > 0.9 && (f.centroid[1] - 20.0).abs() < 0.25)
+            .map(|f| f.id)
+            .collect();
+        top_pads.sort_unstable();
+        assert_eq!(
+            top_pads.len(),
+            2,
+            "Expected 2 coplanar top pad faces, got {top_pads:?}"
+        );
+
+        let bot_plane = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] < -0.9 && f.centroid[1].abs() < 0.25)
+            .expect("bottom plane face")
+            .id;
+
+        let datums = vec![
+            PmiDatumSpec {
+                letter: "A".into(),
+                face_id: top_pads[0],
+            },
+            PmiDatumSpec {
+                letter: "A".into(),
+                face_id: top_pads[1],
+            },
+        ];
+        let gdts = vec![
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Flatness,
+                tolerance_mm: 0.025,
+                face_id: top_pads[0],
+                extra_face_ids: vec![top_pads[1]],
+                datum_letter: String::new(),
+                note: "MultiPadFlat".into(),
+                modifiers: Vec::new(),
+            },
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Parallelism,
+                tolerance_mm: 0.040,
+                face_id: bot_plane,
+                extra_face_ids: Vec::new(),
+                datum_letter: "A".into(),
+                note: "BotParA".into(),
+                modifiers: Vec::new(),
+            },
+        ];
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_kernel_multiface_pmi_{}.step",
+            std::process::id()
+        ));
+        part.export_step_ap242_semantic_pmi_with_dimensions(
+            &tmp,
+            "MultiPad_Block",
+            &gdts,
+            &datums,
+            &[],
+        )
+        .expect("export multi-face datum & GDT");
+
+        let step_txt = std::fs::read_to_string(&tmp).expect("read multi-face STEP");
+        assert!(
+            step_txt.contains("COMPOSITE_SHAPE_ASPECT()") && step_txt.contains("DATUM_FEATURE()"),
+            "Expected ISO 10303-242 multi-face COMPOSITE_SHAPE_ASPECT + DATUM_FEATURE in Part-21"
+        );
+
+        let xcaf_json = BrepSolid::inspect_step_xcaf_pmi_json(&tmp).expect("XCAF readback");
+        let extract_first_face_ids = |section_key: &str| -> Vec<u32> {
+            let sec_start = xcaf_json
+                .find(section_key)
+                .unwrap_or_else(|| panic!("Missing {section_key} in XCAF JSON: {xcaf_json}"));
+            let sec = &xcaf_json[sec_start..];
+            let key = "\"face_ids\":[";
+            let fstart = sec
+                .find(key)
+                .unwrap_or_else(|| panic!("Missing {key} under {section_key}: {xcaf_json}"))
+                + key.len();
+            let fend = sec[fstart..].find(']').unwrap_or_else(|| {
+                panic!("Unterminated face_ids under {section_key}: {xcaf_json}")
+            });
+            sec[fstart..fstart + fend]
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<u32>()
+                        .unwrap_or_else(|e| panic!("Bad face id `{s}`: {e}"))
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            xcaf_json.matches("\"name\":\"A\"").count(),
+            1,
+            "Multi-face Datum A must export as 1 composite datum entity, got: {xcaf_json}"
+        );
+        let datum_faces = extract_first_face_ids("\"datums\":[");
+        assert_eq!(
+            datum_faces.len(),
+            2,
+            "Datum A must read back BOTH coplanar pad faces in XCAF, got: {datum_faces:?} / {xcaf_json}"
+        );
+        assert_ne!(datum_faces[0], datum_faces[1]);
+
+        assert_eq!(
+            xcaf_json.matches("\"kind\":\"flatness\"").count(),
+            1,
+            "Multi-face Flatness GDT must export as 1 composite GDT entity, got: {xcaf_json}"
+        );
+        let gdt_faces = extract_first_face_ids("\"kind\":\"flatness\"");
+        assert_eq!(
+            gdt_faces.len(),
+            2,
+            "Multi-face Flatness GDT must read back BOTH coplanar pad faces in XCAF, got: {gdt_faces:?} / {xcaf_json}"
+        );
+        assert_ne!(gdt_faces[0], gdt_faces[1]);
+        assert!(
+            xcaf_json.contains("\"kind\":\"parallelism\"")
+                && xcaf_json.contains("\"datum_letters\":[\"A\"]"),
+            "Expected Parallelism | A linked to multi-face Datum A, got: {xcaf_json}"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
